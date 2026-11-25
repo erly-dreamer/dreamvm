@@ -12435,264 +12435,150 @@ fn eval_fun_info_or_to_list(
         vec![(ka, ks)]
     };
 
-    let mut pairs_built = Vec::with_capacity(keys.len());
-    for (ka, ks) in &keys {
-        let val = if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
-            let m_atom = (packed >> 32) as u32;
-            let f_atom = packed as u32;
-            let ar = words.first().and_then(|w| w.as_small()).unwrap_or(0);
-            match ks.as_str() {
-                "module" => RawWord::atom(m_atom),
-                "name" => RawWord::atom(f_atom),
-                "arity" => RawWord::small(ar),
-                "env" => RawWord::nil(),
-                "type" => RawWord::atom(atoms.intern("external")),
-                "pid" | "index" | "new_index" | "new_uniq" | "uniq" => {
-                    RawWord::atom(ATOM_UNDEFINED)
-                }
-                _ => {
-                    return Err(raise_beam_error(
-                        env,
-                        pc,
-                        reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    ));
-                }
-            }
-        } else if (flags & CLOSURE_FLAG_NATIVE_FUN) != 0 {
-            let m_atom = (packed >> 32) as u32;
-            let ar = (packed & 0xFF) as i64;
-            let callable = resolve_native_callable_from_word(env, words.first().copied());
-            let uniq128 = callable.as_ref().map_or(0u128, |c| c.uniq());
-            let creator_pid = callable
-                .as_ref()
-                .map(|c| c.creator_pid())
-                .filter(|w| w.as_pid().is_some())
-                .unwrap_or_else(|| fun_info_init_pid(env));
-            let name_atom = callable
-                .as_ref()
-                .map(|c| atoms.intern(c.name()))
-                .unwrap_or_else(|| atoms.intern("-native_fun-"));
-            match ks.as_str() {
-                "pid" => creator_pid,
-                "module" => RawWord::atom(m_atom),
-                "new_index" => RawWord::small(0),
-                "new_uniq" => {
-                    let bytes16 = uniq128.to_be_bytes();
-                    let base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(&pairs_built);
-                    let Some((bw, ov)) = env.heap.with_heap_mut(|h| {
-                        dreamvm_core_heap::binary::alloc_binary_raw(h, &bytes16)
-                    }) else {
-                        env.saved_words.truncate(base);
-                        return Err(Err(TurnOutcome::fault(FAULT_BAD_INSN)));
-                    };
-                    let mut bin_w = bw;
-                    if let Some(ov_ref) = ov {
-                        env.saved_words.push(bin_w);
-                        gc_turn_roots(env, Some(&ov_ref), 0);
-                        bin_w = env.saved_words.pop().unwrap_or(bin_w);
+    // The closure payload and the result pairs can both move when a later key allocates.
+    let roots = env.saved_words.len();
+    env.saved_words.extend(words);
+    let pairs = env.saved_words.len();
+    let result = (|| {
+        for (ka, ks) in &keys {
+            let words = &env.saved_words[roots..pairs];
+            let val = if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+                let m_atom = (packed >> 32) as u32;
+                let f_atom = packed as u32;
+                let ar = words.first().and_then(|w| w.as_small()).unwrap_or(0);
+                match ks.as_str() {
+                    "module" => RawWord::atom(m_atom),
+                    "name" => RawWord::atom(f_atom),
+                    "arity" => RawWord::small(ar),
+                    "env" => RawWord::nil(),
+                    "type" => RawWord::atom(atoms.intern("external")),
+                    "pid" | "index" | "new_index" | "new_uniq" | "uniq" => {
+                        RawWord::atom(ATOM_UNDEFINED)
                     }
-                    pairs_built.copy_from_slice(&env.saved_words[base..]);
-                    env.saved_words.truncate(base);
-                    bin_w
-                }
-                "index" => RawWord::small(0),
-                "uniq" => RawWord::small((uniq128 as u32 & 0x07FF_FFFF) as i64),
-                "name" => RawWord::atom(name_atom),
-                "arity" => RawWord::small(ar),
-                "type" => RawWord::atom(atoms.intern("local")),
-                "env" => {
-                    let base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(&pairs_built);
-                    let fv_base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(&words);
-                    let mut l = RawWord::nil();
-                    for i in (0..words.len()).rev() {
-                        env.saved_words.push(l);
-                        let item = env.saved_words[fv_base + i];
-                        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                        l = alloc_cons_gc(env, item, prev);
+                    _ => {
+                        return Err(None);
                     }
-                    env.saved_words.truncate(fv_base);
-                    pairs_built.copy_from_slice(&env.saved_words[base..fv_base]);
-                    env.saved_words.truncate(base);
-                    l
                 }
-                _ => {
-                    return Err(raise_beam_error(
-                        env,
-                        pc,
-                        reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    ));
-                }
-            }
-        } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
-            let new_idx = (packed >> 32) as u32;
-            let m_atom = packed as u32;
-            let meta0 = words.first().and_then(|w| w.as_small()).unwrap_or(0);
-            let ar = (meta0 >> 32) & 0xFF;
-            let old_idx = (meta0 as u32) as i32;
-            let old_uniq = words.get(1).and_then(|w| w.as_small()).unwrap_or(0) as u32;
-            let uniq_bin = words.get(2).copied().unwrap_or(RawWord::nil());
-            let free_vars = words.get(4..).unwrap_or(&[]);
-            match ks.as_str() {
-                "pid" => fun_info_init_pid(env),
-                "module" => RawWord::atom(m_atom),
-                "new_index" => RawWord::small(i64::from(new_idx)),
-                "new_uniq" => uniq_bin,
-                "index" => RawWord::small(i64::from(old_idx)),
-                "uniq" => RawWord::small(i64::from(old_uniq)),
-                "arity" => RawWord::small(ar),
-                "type" => RawWord::atom(atoms.intern("local")),
-                "name" => {
-                    let resolved_name = env
-                        .code_server
-                        .and_then(|cs| cs.active_id_of(m_atom))
-                        .and_then(|id| env.code_server?.get_by_id(id))
-                        .and_then(|m| {
-                            m.lambdas
-                                .iter()
-                                .rev()
-                                .find(|l| l.index == new_idx && i64::from(l.arity) == ar)
-                                .map(|l| l.fun_atom)
-                        })
-                        .unwrap_or_else(|| atoms.intern("-fun-"));
-                    RawWord::atom(resolved_name)
-                }
-                "env" => {
-                    let base = env.saved_words.len();
-                    for &fv in &*pairs_built {
-                        env.saved_words.push(fv);
+            } else if (flags & CLOSURE_FLAG_NATIVE_FUN) != 0 {
+                let m_atom = (packed >> 32) as u32;
+                let ar = (packed & 0xFF) as i64;
+                let callable = resolve_native_callable_from_word(env, words.first().copied());
+                let uniq128 = callable.as_ref().map_or(0u128, |c| c.uniq());
+                let creator_pid = callable
+                    .as_ref()
+                    .map(|c| c.creator_pid())
+                    .filter(|w| w.as_pid().is_some())
+                    .unwrap_or_else(|| fun_info_init_pid(env));
+                let name_atom = callable
+                    .as_ref()
+                    .map(|c| atoms.intern(c.name()))
+                    .unwrap_or_else(|| atoms.intern("-native_fun-"));
+                match ks.as_str() {
+                    "pid" => creator_pid,
+                    "module" => RawWord::atom(m_atom),
+                    "new_index" => RawWord::small(0),
+                    "new_uniq" => alloc_binary_gc(env, &uniq128.to_be_bytes()).map_err(Some)?,
+                    "index" => RawWord::small(0),
+                    "uniq" => RawWord::small((uniq128 as u32 & 0x07FF_FFFF) as i64),
+                    "name" => RawWord::atom(name_atom),
+                    "arity" => RawWord::small(ar),
+                    "type" => RawWord::atom(atoms.intern("local")),
+                    "env" => fun_info_root_list(env, roots..pairs),
+                    _ => {
+                        return Err(None);
                     }
-                    let fv_base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(free_vars);
-                    let mut l = RawWord::nil();
-                    for i in (0..free_vars.len()).rev() {
-                        env.saved_words.push(l);
-                        let item = env.saved_words[fv_base + i];
-                        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                        l = alloc_cons_gc(env, item, prev);
+                }
+            } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
+                let new_idx = (packed >> 32) as u32;
+                let m_atom = packed as u32;
+                let meta0 = words.first().and_then(|w| w.as_small()).unwrap_or(0);
+                let ar = (meta0 >> 32) & 0xFF;
+                let old_idx = (meta0 as u32) as i32;
+                let old_uniq = words.get(1).and_then(|w| w.as_small()).unwrap_or(0) as u32;
+                let uniq_bin = words.get(2).copied().unwrap_or(RawWord::nil());
+                match ks.as_str() {
+                    "pid" => fun_info_init_pid(env),
+                    "module" => RawWord::atom(m_atom),
+                    "new_index" => RawWord::small(i64::from(new_idx)),
+                    "new_uniq" => uniq_bin,
+                    "index" => RawWord::small(i64::from(old_idx)),
+                    "uniq" => RawWord::small(i64::from(old_uniq)),
+                    "arity" => RawWord::small(ar),
+                    "type" => RawWord::atom(atoms.intern("local")),
+                    "name" => {
+                        let resolved_name = env
+                            .code_server
+                            .and_then(|cs| cs.active_id_of(m_atom))
+                            .and_then(|id| env.code_server?.get_by_id(id))
+                            .and_then(|m| {
+                                m.lambdas
+                                    .iter()
+                                    .rev()
+                                    .find(|l| l.index == new_idx && i64::from(l.arity) == ar)
+                                    .map(|l| l.fun_atom)
+                            })
+                            .unwrap_or_else(|| atoms.intern("-fun-"));
+                        RawWord::atom(resolved_name)
                     }
-                    env.saved_words.truncate(fv_base);
-                    pairs_built.copy_from_slice(&env.saved_words[base..fv_base]);
-                    env.saved_words.truncate(base);
-                    l
+                    "env" => fun_info_root_list(env, (roots + 4).min(pairs)..pairs),
+                    _ => {
+                        return Err(None);
+                    }
                 }
-                _ => {
-                    return Err(raise_beam_error(
-                        env,
-                        pc,
-                        reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    ));
+            } else {
+                let lam_idx = (packed >> 32) as usize;
+                let tmod = local_fun_code(env.code_server, env.module, flags, packed);
+                let Some(tm) = tmod else {
+                    return Err(None);
+                };
+                let Some(lam) = tm.lambdas().get(lam_idx).copied() else {
+                    return Err(None);
+                };
+                match ks.as_str() {
+                    "pid" => fun_info_init_pid(env),
+                    "module" => RawWord::atom(tm.module()),
+                    "new_index" => RawWord::small(i64::from(lam.index)),
+                    "new_uniq" => alloc_binary_gc(env, &tm.md5()).map_err(Some)?,
+                    "index" => RawWord::small(i64::from(lam.old_index)),
+                    "uniq" => RawWord::small(i64::from(lam.old_uniq)),
+                    "name" => local_fun_name(&tm, &lam),
+                    "arity" => RawWord::small(i64::from(lam.arity)),
+                    "type" => RawWord::atom(atoms.intern("local")),
+                    "env" => fun_info_root_list(env, roots..pairs),
+                    _ => {
+                        return Err(None);
+                    }
                 }
-            }
+            };
+            let pair = alloc_tuple_gc(env, &[RawWord::atom(*ka), val]);
+            env.saved_words.push(pair);
+        }
+        if arity == 2 {
+            Ok(env.saved_words[pairs])
         } else {
-            let lam_idx = (packed >> 32) as usize;
-            let tmod = local_fun_code(env.code_server, env.module, flags, packed);
-            let Some(tm) = tmod else {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            };
-            let Some(lam) = tm.lambdas().get(lam_idx).copied() else {
-                return Err(raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                ));
-            };
-            match ks.as_str() {
-                "pid" => fun_info_init_pid(env),
-                "module" => RawWord::atom(tm.module()),
-                "new_index" => RawWord::small(i64::from(lam.index)),
-                "new_uniq" => {
-                    let md5 = tm.md5();
-                    let base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(&pairs_built);
-                    let Some((bw, ov)) = env
-                        .heap
-                        .with_heap_mut(|h| dreamvm_core_heap::binary::alloc_binary_raw(h, &md5))
-                    else {
-                        env.saved_words.truncate(base);
-                        return Err(Err(TurnOutcome::fault(FAULT_BAD_INSN)));
-                    };
-                    let mut bin_w = bw;
-                    if let Some(ov_ref) = ov {
-                        env.saved_words.push(bin_w);
-                        gc_turn_roots(env, Some(&ov_ref), 0);
-                        bin_w = env.saved_words.pop().unwrap_or(bin_w);
-                    }
-                    pairs_built.copy_from_slice(&env.saved_words[base..]);
-                    env.saved_words.truncate(base);
-                    bin_w
-                }
-                "index" => RawWord::small(i64::from(lam.old_index)),
-                "uniq" => RawWord::small(i64::from(lam.old_uniq)),
-                "name" => local_fun_name(&tm, &lam),
-                "arity" => RawWord::small(i64::from(lam.arity)),
-                "type" => RawWord::atom(atoms.intern("local")),
-                "env" => {
-                    let base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(&pairs_built);
-                    let fv_base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(&words);
-                    let mut l = RawWord::nil();
-                    for i in (0..words.len()).rev() {
-                        env.saved_words.push(l);
-                        let item = env.saved_words[fv_base + i];
-                        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                        l = alloc_cons_gc(env, item, prev);
-                    }
-                    env.saved_words.truncate(fv_base);
-                    pairs_built.copy_from_slice(&env.saved_words[base..fv_base]);
-                    env.saved_words.truncate(base);
-                    l
-                }
-                _ => {
-                    return Err(raise_beam_error(
-                        env,
-                        pc,
-                        reds,
-                        ATOM_ERROR,
-                        RawWord::atom(ATOM_BADARG),
-                    ));
-                }
-            }
-        };
-        let base = env.saved_words.len();
-        env.saved_words.extend_from_slice(&pairs_built);
-        let pair = alloc_tuple_gc(env, &[RawWord::atom(*ka), val]);
-        pairs_built.copy_from_slice(&env.saved_words[base..]);
-        env.saved_words.truncate(base);
-        pairs_built.push(pair);
+            Ok(fun_info_root_list(env, pairs..pairs + keys.len()))
+        }
+    })();
+    env.saved_words.truncate(roots);
+    match result {
+        Ok(value) => Ok(value),
+        Err(Some(fault)) => Err(Err(fault)),
+        Err(None) => Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        )),
     }
+}
 
-    if arity == 2 {
-        return Ok(pairs_built[0]);
+fn fun_info_root_list(env: &mut InterpTurnEnv<'_, '_>, roots: core::ops::Range<usize>) -> RawWord {
+    let mut list = RawWord::nil();
+    for i in roots.rev() {
+        list = alloc_cons_gc(env, env.saved_words[i], list);
     }
-    let base = env.saved_words.len();
-    env.saved_words.extend_from_slice(&pairs_built);
-    let mut out = RawWord::nil();
-    for i in (0..pairs_built.len()).rev() {
-        env.saved_words.push(out);
-        let p = env.saved_words[base + i];
-        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-        out = alloc_cons_gc(env, p, prev);
-    }
-    env.saved_words.truncate(base);
-    Ok(out)
+    list
 }
 
 fn eval_records_bif(
@@ -13640,13 +13526,7 @@ fn eval_finish_loading_bif(
     };
     let outcome = cs.take_code_op_outcome(env.self_pid.0);
 
-    type PreparedEntry = (
-        dreamvm_core_heap::cold_resources::ColdHandleId,
-        u32,
-        [u8; 32],
-        bool,
-        Option<dreamvm_core_code::StagedImage>,
-    );
+    type PreparedEntry = (dreamvm_core_heap::cold_resources::ColdHandleId, u32, bool);
     let mut entries: Vec<PreparedEntry> = Vec::with_capacity(ids.len());
     for &id in &ids {
         let Some(info) =
@@ -13659,14 +13539,7 @@ fn eval_finish_loading_bif(
                             .get_active(p.mod_atom)
                             .is_some_and(|m| m.raw_sha256 == p.raw_sha256);
                     let was_consumed = p.consumed.load(core::sync::atomic::Ordering::Acquire);
-                    let image = (!already_active).then(|| {
-                        let decoded = p.module.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        decoded.map_or_else(
-                            || dreamvm_core_code::StagedImage::Bytes(p.bytes.clone()),
-                            dreamvm_core_code::StagedImage::Decoded,
-                        )
-                    });
-                    (p.mod_atom, p.raw_sha256, was_consumed, image)
+                    (p.mod_atom, already_active, was_consumed)
                 })
         else {
             return Err(raise_beam_error(
@@ -13686,19 +13559,16 @@ fn eval_finish_loading_bif(
                 RawWord::atom(ATOM_BADARG),
             ));
         }
-        entries.push((id, info.0, info.1, info.3.is_none(), info.3));
+        entries.push((id, info.0, info.1));
     }
 
     // Check duplicate modules in the batch.
-    let mut seen = Vec::with_capacity(entries.len());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut duplicated = std::collections::BTreeSet::new();
     let mut dups = Vec::new();
-    for &(_, mod_a, _, _, _) in &entries {
-        if seen.contains(&mod_a) {
-            if !dups.contains(&mod_a) {
-                dups.push(mod_a);
-            }
-        } else {
-            seen.push(mod_a);
+    for &(_, mod_a, _) in &entries {
+        if !seen.insert(mod_a) && duplicated.insert(mod_a) {
+            dups.push(mod_a);
         }
     }
     if !dups.is_empty() {
@@ -13719,7 +13589,7 @@ fn eval_finish_loading_bif(
         // must reach the new generation: yield until the view has it.
         if entries
             .iter()
-            .any(|&(_, mod_a, _, _, _)| cs.has_pending_on_load(mod_a))
+            .any(|&(_, mod_a, _)| cs.has_pending_on_load(mod_a))
         {
             cs.record_code_op_outcome(env.self_pid.0, dreamvm_core_code::CodeOpOutcome::Loaded);
             *env.pc = pc as u32;
@@ -13733,7 +13603,7 @@ fn eval_finish_loading_bif(
     // The last image is staged with its `on_load` function still to run, which the caller
     // does (`erlang:call_on_load_function/1`) before `finish_after_on_load/2`.
     if outcome == Some(dreamvm_core_code::CodeOpOutcome::OnLoadPending)
-        && let Some(&(_, pending, _, _, _)) = entries.iter().rev().find(|entry| !entry.3)
+        && let Some(&(_, pending, _)) = entries.iter().rev().find(|entry| !entry.2)
     {
         consume_all(&ids);
         let list = alloc_cons_gc(env, RawWord::atom(pending), RawWord::nil());
@@ -13744,7 +13614,7 @@ fn eval_finish_loading_bif(
     // The last image this call waited for ran an `on_load` function that did not
     // return `ok`; `code_server` answers `{error, on_load_failure}` for it.
     if outcome == Some(dreamvm_core_code::CodeOpOutcome::OnLoadFailed)
-        && let Some(&(_, failed, _, _, _)) = entries.iter().rev().find(|entry| !entry.3)
+        && let Some(&(_, failed, _)) = entries.iter().rev().find(|entry| !entry.2)
     {
         consume_all(&ids);
         let list = alloc_cons_gc(env, RawWord::atom(failed), RawWord::nil());
@@ -13755,8 +13625,8 @@ fn eval_finish_loading_bif(
     // `finish_loading_1`: a module that has both current and old code must be purged first.
     let not_purged: Vec<u32> = entries
         .iter()
-        .filter(|&&(_, _, _, already_active, _)| !already_active)
-        .map(|&(_, mod_a, _, _, _)| mod_a)
+        .filter(|&&(_, _, already_active)| !already_active)
+        .map(|&(_, mod_a, _)| mod_a)
         .filter(|&mod_a| cs.active_id_of(mod_a).is_some() && cs.old_id_of(mod_a).is_some())
         .collect();
     if !not_purged.is_empty() {
@@ -13770,12 +13640,25 @@ fn eval_finish_loading_bif(
         return Ok(alloc_tuple_gc(env, &[tag, list_restored]));
     }
 
-    let to_install: Vec<(u32, dreamvm_core_code::StagedImage)> = entries
+    // The caller's input list keeps these validated resources alive until handoff.
+    let to_install: Vec<_> = entries
         .into_iter()
-        .filter_map(|(_, mod_a, _, already_active, image)| {
-            image
-                .filter(|_| !already_active)
-                .map(|image| (mod_a, image))
+        .filter(|&(_, _, already_active)| !already_active)
+        .map(|(id, mod_a, _)| {
+            let image = cs
+                .resources
+                .with_resource::<PreparedBeamCold, _>(id.slot_idx, id.generation, |p| {
+                    p.module
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .map_or_else(
+                            || dreamvm_core_code::StagedImage::Bytes(p.bytes.clone()),
+                            dreamvm_core_code::StagedImage::Decoded,
+                        )
+                })
+                .expect("validated prepared resource is rooted by the input list");
+            (mod_a, image)
         })
         .collect();
     let wait_mod = to_install.last().map(|&(mod_a, _)| mod_a);

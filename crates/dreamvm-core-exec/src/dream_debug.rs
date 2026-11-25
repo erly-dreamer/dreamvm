@@ -1,6 +1,7 @@
 //! Native `dreamvm_debug` BIFs (`ShadowRing` arming & inspection, per-actor CoW
 //! line breakpoints on standard `.beam` bytecode, and `process` / `tree` / dev `node`
-//! scoped freezes with mandatory `120s` auto-thaw leases).
+//! scoped freezes with auto-thaw leases of 120 seconds by default. Explicit
+//! positive leases are capped at 600 seconds.
 
 use dreamvm_core_actor::{
     DEFAULT_FREEZE_LEASE_MS, DebugControlOp, DebugGuardrailEvent, DetachedTerm, FreezeScope,
@@ -26,7 +27,9 @@ pub fn lease_suspender_word(lease_id: u64) -> RawWord {
     RawWord::local_pid(0xFFFE, 1, (lease_id & 0xFFFF_FFFF) as u32)
 }
 
-/// Evaluates `dreamvm_debug:*` BIFs inside the scheduler kernel.
+/// Evaluates `dreamvm_debug:*` BIFs inside the scheduler kernel. Charlist and
+/// UTF-8 binary context labels admit up to 512 Unicode scalar values. Lineage
+/// reports token senders or unambiguous recent flight candidates.
 pub fn try_eval_dreamvm_debug_bif(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -59,27 +62,28 @@ pub fn try_eval_dreamvm_debug_bif(
         ("arm_break", 2) => arm_break(env, kctx, pc, reds),
         ("breakpoint", 3) => set_cow_breakpoint(env, pc, reds),
         ("breakpoints", 1) => get_cow_breakpoints(env, pc, reds),
-        ("freeze", 2) => freeze_scope(env, kctx, pc, reds, DEFAULT_FREEZE_LEASE_MS),
+        ("freeze", 2) => freeze_scope(env, kctx, pc, reds, arity, DEFAULT_FREEZE_LEASE_MS),
         ("freeze", 3) => {
             let Some(ms) = env.regs[2].as_small().filter(|&m| m > 0) else {
                 return Some(badarg(env, pc, reds, fname, arity));
             };
-            freeze_scope(env, kctx, pc, reds, ms as u64)
+            freeze_scope(env, kctx, pc, reds, arity, ms as u64)
         }
         ("thaw", 1) => thaw_lease(env, kctx, pc, reds),
         ("guardrails", 0) => list_guardrails(env, kctx),
         ("arm_lineage", 2) => arm_lineage(env, kctx, pc, reds),
         ("lineage", 1) => lineage_get(env, kctx, pc, reds),
-        ("arm_context", 1) => arm_context_current(env, kctx, pc, reds),
+        ("arm_context", 1) => arm_context_current(env, kctx, pc, reds, ("dreamvm_debug", fname)),
         ("arm_context", 2) => arm_context_rule_or_pid(env, kctx, pc, reds),
-        ("context_info", 1) => get_context_info(env, kctx, pc, reds),
-        ("incident_info", 1) => get_incident_info(env, kctx, pc, reds),
+        ("context_info", 1) => get_context_info(env, kctx, pc, reds, ("dreamvm_debug", fname)),
+        ("incident_info", 1) => get_incident_info(env, kctx, pc, reds, ("dreamvm_debug", fname)),
         _ => unreachable!(),
     })
 }
 
 /// Evaluates `dreamvm:*` provenance/context BIFs (`dreamvm:context/1`, `dreamvm:context_info/1`,
-/// `dreamvm:incident_info/1`).
+/// `dreamvm:incident_info/1`). Charlist and UTF-8 binary labels admit up to
+/// 512 Unicode scalar values.
 pub fn try_eval_dreamvm_bif(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -89,9 +93,9 @@ pub fn try_eval_dreamvm_bif(
     arity: u8,
 ) -> Option<BifResult> {
     match (fname, arity) {
-        ("context", 1) => Some(arm_context_current(env, kctx, pc, reds)),
-        ("context_info", 1) => Some(get_context_info(env, kctx, pc, reds)),
-        ("incident_info", 1) => Some(get_incident_info(env, kctx, pc, reds)),
+        ("context", 1) => Some(arm_context_current(env, kctx, pc, reds, ("dreamvm", fname))),
+        ("context_info", 1) => Some(get_context_info(env, kctx, pc, reds, ("dreamvm", fname))),
+        ("incident_info", 1) => Some(get_incident_info(env, kctx, pc, reds, ("dreamvm", fname))),
         _ => None,
     }
 }
@@ -103,9 +107,19 @@ fn badarg(
     fname: &str,
     arity: u8,
 ) -> BifResult {
+    badarg_at(env, pc, reds, ("dreamvm_debug", fname), arity)
+}
+
+fn badarg_at(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    (module, function): (&str, &str),
+    arity: u8,
+) -> BifResult {
     let atoms = env.atoms.expect("a BIF call has an atom table");
-    let m = atoms.intern("dreamvm_debug");
-    let f = atoms.intern(fname);
+    let m = atoms.intern(module);
+    let f = atoms.intern(function);
     let r = atoms.intern("badarg");
     let args: Vec<RawWord> = env.regs[..usize::from(arity)].to_vec();
     Err(raise_bif_error_with_frame(
@@ -539,20 +553,21 @@ fn freeze_scope(
     kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
     reds: u32,
+    arity: u8,
     lease_ms: u64,
 ) -> BifResult {
     let (spec, scope_w) = (env.regs[0], env.regs[1]);
     let (Some(atoms), Some(cs)) = (env.atoms, env.code_server) else {
-        return badarg(env, pc, reds, "freeze", 2);
+        return badarg(env, pc, reds, "freeze", arity);
     };
     let Some(scope_atom) = scope_w.as_atom() else {
-        return badarg(env, pc, reds, "freeze", 2);
+        return badarg(env, pc, reds, "freeze", arity);
     };
     let scope = match atoms.resolve(scope_atom).as_deref() {
         Some("process") => FreezeScope::Process,
         Some("tree") => FreezeScope::Tree,
         Some("node") => FreezeScope::Node,
-        _ => return badarg(env, pc, reds, "freeze", 2),
+        _ => return badarg(env, pc, reds, "freeze", arity),
     };
     if scope == FreezeScope::Node && !cs.debugger.enabled() {
         let now_ms = env.timer_wheel.current_ms;
@@ -577,19 +592,19 @@ fn freeze_scope(
     let targets: Vec<RawWord> = match scope {
         FreezeScope::Process => {
             let Ok(target_opt) = resolve_target_pid(kctx, spec) else {
-                return badarg(env, pc, reds, "freeze", 2);
+                return badarg(env, pc, reds, "freeze", arity);
             };
             let Some(t) = target_opt else {
                 return Ok(RawWord::atom(atoms.intern("noproc")));
             };
             if t == env.self_pid {
-                return badarg(env, pc, reds, "freeze", 2);
+                return badarg(env, pc, reds, "freeze", arity);
             }
             vec![t]
         }
         FreezeScope::Tree => {
             let Ok(target_opt) = resolve_target_pid(kctx, spec) else {
-                return badarg(env, pc, reds, "freeze", 2);
+                return badarg(env, pc, reds, "freeze", arity);
             };
             let Some(root) = target_opt else {
                 return Ok(RawWord::atom(atoms.intern("noproc")));
@@ -716,6 +731,8 @@ fn _is_tuple(w: RawWord) -> bool {
 }
 
 /// Builds `#{armed => Bool, entries => [...]}` for `dreamvm_debug:lineage/1`.
+/// A sender is taken from a delivered trace token or inferred from recent flight
+/// records with a single candidate. Ambiguous or absent evidence yields `unknown`.
 pub(crate) fn build_lineage_map(env: &mut InterpTurnEnv<'_, '_>, armed_gate: bool) -> RawWord {
     let Some(atoms) = env.atoms else {
         return RawWord::nil();
@@ -882,7 +899,9 @@ fn lineage_get(
     ))
 }
 
+/// Binary and charlist labels admit up to 512 Unicode scalar values.
 fn read_text_or_atom(env: &InterpTurnEnv<'_, '_>, w: RawWord) -> Option<String> {
+    const MAX_LABEL_CHARS: usize = 512;
     let atoms = env.atoms?;
     if let Some(a) = w.as_atom() {
         return atoms.resolve(a);
@@ -890,11 +909,16 @@ fn read_text_or_atom(env: &InterpTurnEnv<'_, '_>, w: RawWord) -> Option<String> 
     env.heap
         .with_turn_read(w, |read, bw| {
             if let Some(bv) = dreamvm_core_heap::binary::read_binary(read, bw) {
-                return std::str::from_utf8(bv.as_slice()).ok().map(str::to_owned);
+                let bytes = bv.as_slice();
+                if bytes.len() > 4 * MAX_LABEL_CHARS {
+                    return None;
+                }
+                let label = std::str::from_utf8(bytes).ok()?;
+                return (label.chars().count() <= MAX_LABEL_CHARS).then(|| label.to_owned());
             }
             let mut cur = bw;
             let mut out = String::new();
-            for _ in 0..512 {
+            for _ in 0..MAX_LABEL_CHARS {
                 if cur.raw().is_nil() {
                     return Some(out);
                 }
@@ -903,7 +927,7 @@ fn read_text_or_atom(env: &InterpTurnEnv<'_, '_>, w: RawWord) -> Option<String> 
                 out.push(char::from_u32(cp)?);
                 cur = t;
             }
-            None
+            cur.raw().is_nil().then_some(out)
         })
         .flatten()
 }
@@ -913,10 +937,11 @@ fn arm_context_current(
     kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
     reds: u32,
+    invocation: (&str, &str),
 ) -> BifResult {
     let arg = env.regs[0];
     let Some(atoms) = env.atoms else {
-        return badarg(env, pc, reds, "arm_context", 1);
+        return badarg_at(env, pc, reds, invocation, 1);
     };
     if arg == RawWord::atom(ATOM_FALSE) || arg == RawWord::atom(atoms.intern("clear")) {
         if let Some(cold) = env.cold_suspended.as_mut() {
@@ -943,7 +968,7 @@ fn arm_context_current(
     } else if let Some(s) = read_text_or_atom(env, arg) {
         s
     } else {
-        return badarg(env, pc, reds, "arm_context", 1);
+        return badarg_at(env, pc, reds, invocation, 1);
     };
     let now_ns = env.timer_wheel.current_ms.saturating_mul(1_000_000);
     let tok = crate::provenance::arm_explicit_context(
@@ -1151,10 +1176,11 @@ fn get_context_info(
     kctx: &KernelTurnCtx<'_>,
     pc: usize,
     reds: u32,
+    invocation: (&str, &str),
 ) -> BifResult {
     let spec = env.regs[0];
     let Some(atoms) = env.atoms else {
-        return badarg(env, pc, reds, "context_info", 1);
+        return badarg_at(env, pc, reds, invocation, 1);
     };
     if spec == RawWord::atom(atoms.intern("self")) {
         let Some(tok) = env
@@ -1219,7 +1245,7 @@ fn get_context_info(
             ],
         ));
     }
-    badarg(env, pc, reds, "context_info", 1)
+    badarg_at(env, pc, reds, invocation, 1)
 }
 
 fn build_incident_map(
@@ -1284,10 +1310,11 @@ fn get_incident_info(
     kctx: &KernelTurnCtx<'_>,
     pc: usize,
     reds: u32,
+    invocation: (&str, &str),
 ) -> BifResult {
     let spec = env.regs[0];
     let Some(atoms) = env.atoms else {
-        return badarg(env, pc, reds, "incident_info", 1);
+        return badarg_at(env, pc, reds, invocation, 1);
     };
     let all = kctx.dir.incidents.recent();
     if spec == RawWord::atom(atoms.intern("latest")) {
@@ -1333,5 +1360,5 @@ fn get_incident_info(
             ],
         ));
     }
-    badarg(env, pc, reds, "incident_info", 1)
+    badarg_at(env, pc, reds, invocation, 1)
 }

@@ -1,0 +1,451 @@
+//! Regression probes through the real BEAM loader and interpreter.
+
+#![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use dreamvm_core_actor::{
+    ActorStatus, DebugControlOp, DetachedTerm, ExecutionHome, SignalEnvelope,
+};
+use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_exec::runtime::{SchedulerRuntime, SimDriver};
+use dreamvm_core_exec::snapshot_cbor::{SnapshotOptions, capture_live_crashdump};
+use dreamvm_core_exec::{DREAMVM_USER_IO_BEAM, SimCluster};
+use dreamvm_core_word::{ATOM_TRUE, RawWord};
+use dreamvm_test::toolchain::output_bounded;
+use erly_crashdump::cbor::{NodeInfo, PeerInfo};
+
+const MODULE: &str = "exec_regression_probe";
+const CRATE_DIR: &str = env!("CARGO_MANIFEST_DIR");
+
+fn scratch() -> PathBuf {
+    let path =
+        std::env::temp_dir().join(format!("dreamvm_exec_regressions_{}", std::process::id()));
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn compile(dir: &Path, files: &[&str], export_all: bool) {
+    let mut command = Command::new("mise");
+    command
+        .current_dir(CRATE_DIR)
+        .args(["exec", "--", "erlc", "+deterministic"]);
+    if export_all {
+        command.arg("+export_all");
+    }
+    let output = output_bounded(
+        command
+            .arg("-o")
+            .arg(dir)
+            .args(files)
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(3),
+    );
+    assert!(output.status.success(), "{output:?}");
+}
+
+fn otp(dir: &Path, eval: &str) -> std::process::Output {
+    output_bounded(
+        Command::new("mise")
+            .current_dir(CRATE_DIR)
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .args([
+                "exec",
+                "--",
+                "bash",
+                "-c",
+                "cd \"$1\" && exec erl +S 2 -noshell -pa . -eval \"$2\"",
+                "erl",
+            ])
+            .arg(dir)
+            .arg(eval),
+        Duration::from_secs(4),
+    )
+}
+
+fn probe() -> &'static [u8] {
+    static PROBE: OnceLock<Vec<u8>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        let dir = scratch();
+        compile(&dir, &["tests/exec_regression_probe.erl"], false);
+        std::fs::read(dir.join("exec_regression_probe.beam")).unwrap()
+    })
+}
+
+fn sim() -> SimCluster {
+    let mut sim = SimCluster::new(1, 42);
+    let module = load_beam_module(probe(), &sim.atoms).unwrap();
+    sim.load_beam_module(module, 100, 100).unwrap();
+    sim
+}
+
+fn assert_true(sim: &SimCluster, pid: RawWord) {
+    let result = sim.completed_record(pid).expect("actor must complete");
+    assert!(
+        matches!(result.normal_return, Some(DetachedTerm::Immediate(w)) if w == RawWord::atom(ATOM_TRUE)),
+        "unexpected result: {result:?}"
+    );
+}
+
+fn resume_with_full_nursery(sim: &mut SimCluster, pid: RawWord) {
+    sim.run_until_quiescent(1_000, 100);
+    let (_, _, slot) = pid.as_pid().unwrap();
+    let actor = sim.shards[0]
+        .slots
+        .get_mut(slot as usize)
+        .unwrap()
+        .as_mut()
+        .unwrap();
+    assert_eq!(actor.hot.status, ActorStatus::WaitingRecv);
+    let heap = &mut actor.exec.heap;
+    heap.young[heap.young_top..].fill(RawWord::NIL);
+    heap.young_top = heap.young_alloc_limit();
+    let go = RawWord::atom(sim.atoms.intern("go"));
+    assert!(sim.send_external(pid, DetachedTerm::immediate(go)));
+    sim.run_until_quiescent(1_000, 100);
+}
+
+#[test]
+fn debugger_errors_name_the_called_mfa() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "debug_frames", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+}
+
+#[test]
+fn debugger_text_limit_matches_for_binary_and_charlist() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "debug_labels", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+}
+
+#[test]
+fn fun_info_keeps_a_heap_owned_capture_live() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(
+        MODULE,
+        "fun_capture",
+        &[DetachedTerm::immediate(RawWord::small(51))],
+    );
+    resume_with_full_nursery(&mut sim, pid);
+    assert_true(&sim, pid);
+}
+
+#[test]
+fn refused_system_task_replies_with_the_original_heap_owned_id() {
+    let mut sim = sim();
+    let dead = sim.spawn_beam_mfa(MODULE, "fault", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    let pid = sim.spawn_beam_mfa(
+        MODULE,
+        "task_id_on_refusal",
+        &[DetachedTerm::immediate(dead)],
+    );
+    resume_with_full_nursery(&mut sim, pid);
+    assert_true(&sim, pid);
+}
+
+#[test]
+fn fun_and_system_task_results_match_otp() {
+    probe();
+    let result = otp(
+        &scratch(),
+        r#"
+        self() ! go,
+        true = exec_regression_probe:fun_capture(51),
+        {Dead, Ref} = spawn_monitor(fun() -> ok end),
+        receive {'DOWN', Ref, process, Dead, normal} -> ok end,
+        self() ! go,
+        true = exec_regression_probe:task_id_on_refusal(Dead),
+        io:format("OTP fun capture and system task reply match~n"), halt().
+    "#,
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"OTP fun capture and system task reply match\n"
+    );
+}
+
+#[test]
+fn headless_io_startup_and_requests() {
+    let dir = scratch();
+    compile(
+        &dir,
+        &["sources/dreamvm_user_io.erl", "tests/headless_io_tests.erl"],
+        true,
+    );
+    let result = otp(
+        &dir,
+        r#"
+        lists:foreach(fun(F) ->
+            ok = apply(headless_io_tests, F, []), io:format("~p ok~n", [F])
+        end, [registration, preloaded, eof, split_utf8, batch]), halt().
+    "#,
+    );
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn exiting_application_controller_clears_the_marker() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "application_controller_exit", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+    assert!(!sim.code_server.has_real_application_controller());
+}
+
+#[test]
+fn dead_local_send_keeps_the_causal_serial() {
+    let mut sim = sim();
+    let dead = sim.spawn_beam_mfa(MODULE, "fault", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    let pid = sim.spawn_beam_mfa(
+        MODULE,
+        "dead_send_context",
+        &[DetachedTerm::immediate(dead)],
+    );
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+}
+
+#[test]
+fn lineage_does_not_treat_payload_pids_as_senders() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "unknown_lineage_sender", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+}
+
+#[test]
+fn process_info_fallback_uses_only_published_target_data() {
+    let mut sim = SimCluster::new(2, 42);
+    let module = load_beam_module(probe(), &sim.atoms).unwrap();
+    sim.load_beam_module(module, 100, 100).unwrap();
+    let target = sim.spawn_beam_mfa(MODULE, "wait", &[]);
+    let caller = sim.spawn_beam_mfa(
+        MODULE,
+        "inspect_foreign_telemetry",
+        &[DetachedTerm::immediate(target)],
+    );
+    sim.run_until_quiescent(1_000, 100);
+    let (target_shard, _, _) = target.as_pid().unwrap();
+    let (caller_shard, _, caller_slot) = caller.as_pid().unwrap();
+    assert_ne!(target_shard, caller_shard);
+    let actor = sim.shards[caller_shard as usize]
+        .slots
+        .get_mut(caller_slot as usize)
+        .unwrap()
+        .as_mut()
+        .unwrap();
+    assert_eq!(actor.hot.status, ActorStatus::WaitingRecv);
+    // A home that cannot answer returns this empty telemetry fallback marker.
+    actor
+        .exec
+        .cold_suspended
+        .as_mut()
+        .unwrap()
+        .process_info_reply = Some(DetachedTerm::immediate(RawWord::NIL));
+    assert!(sim.dir.send_signal(
+        target,
+        SignalEnvelope::DebugControl(DebugControlOp::ArmStateLineage { on: false })
+    ));
+    assert_eq!(
+        sim.dir.slot_for_pid(target).unwrap().pending_signal_len(),
+        1
+    );
+    assert!(sim.send_external(
+        caller,
+        DetachedTerm::immediate(RawWord::atom(sim.atoms.intern("go")))
+    ));
+    assert!(sim.shards[caller_shard as usize].step_one_turn(1_000));
+    assert_true(&sim, caller);
+}
+
+#[test]
+fn cooperative_cross_module_turn_retains_the_entered_image() {
+    let mut runtime = SchedulerRuntime::new(SimDriver::new(0, false));
+    let target = runtime
+        .code_server
+        .register_module(load_beam_module(DREAMVM_USER_IO_BEAM, &runtime.atoms).unwrap());
+    let entry = runtime
+        .code_server
+        .register_module(load_beam_module(probe(), &runtime.atoms).unwrap());
+    let pid = runtime.spawn_beam(entry, RawWord::NIL, 32, 64);
+    let id = runtime.atoms.intern(MODULE);
+    let fun = runtime.atoms.intern("module_switch");
+    let (module_id, pc) = runtime.code_server.resolve_export(id, fun, 0).unwrap();
+    let actor = runtime.actors.get_mut(pid).unwrap();
+    actor.hot.pc = pc;
+    let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+        unreachable!()
+    };
+    beam.active_mod_id = module_id;
+    runtime.run_until_quiescent(100, 1);
+    let actor = runtime.actors.get(pid).unwrap();
+    assert_eq!(actor.hot.status, ActorStatus::WaitingRecv);
+    let ExecutionHome::Beam(beam) = &actor.exec.home else {
+        unreachable!()
+    };
+    assert!(Arc::ptr_eq(&beam.module, &target));
+}
+
+#[test]
+fn refused_loading_batch_preserves_the_prepared_image() {
+    let mut sim = sim();
+    let mut heap = dreamvm_core_heap::RegionOwner::with_capacity(16, 0);
+    let (bytes, overflow) = heap
+        .with_heap_mut(|heap| {
+            dreamvm_core_heap::binary::alloc_binary_raw(heap, DREAMVM_USER_IO_BEAM)
+        })
+        .unwrap();
+    assert!(overflow.is_none());
+    let image = DetachedTerm::from_owner(&mut heap, bytes);
+    let pid = sim.spawn_beam_mfa(MODULE, "load_after_refusal", &[image]);
+    assert!(sim.shards[0].step_one_turn(1_000));
+    let (_, image, _, _) = sim.code_server.pop_staged_binary_load().unwrap_or_else(|| {
+        panic!(
+            "retry must queue an image, outcome {:?}",
+            sim.completed_record(pid)
+        )
+    });
+    assert!(matches!(image, dreamvm_core_code::StagedImage::Decoded(_)));
+}
+
+#[test]
+fn incident_exports_the_observed_budget_and_rejects_other_faults() {
+    use dreamvm_core_exec::incident_export::reconstruct_sim_scenario_from_incident as export;
+
+    let mut sim = sim();
+    sim.spawn_beam_mfa(MODULE, "fault", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    let mut dump = capture_live_crashdump(
+        &sim.dir,
+        Some(&sim.code_server),
+        &sim.atoms,
+        &SnapshotOptions {
+            slogan: "unrelated partition".into(),
+            ..SnapshotOptions::default()
+        },
+    );
+    let incident = dump.incidents.last().unwrap().clone();
+    let mut other = incident.clone();
+    other.incident_id += 1;
+    other.exit_reason = "enospc".into();
+    dump.incidents.push(other);
+    dump.node = Some(NodeInfo {
+        name: "node_a@sim".into(),
+        creation: None,
+        peers: vec![peer(0)],
+    });
+    let beam = [probe().to_vec()];
+    let scenario = export(
+        &dump,
+        Some(incident.incident_id),
+        &beam,
+        Some((MODULE, "fault")),
+        false,
+    )
+    .unwrap();
+    assert_eq!(scenario.max_turns, 2_000);
+    assert!(scenario.faults.is_empty());
+    assert!(
+        export(
+            &dump,
+            Some(incident.incident_id),
+            &beam,
+            Some((MODULE, "other_fault")),
+            true
+        )
+        .is_err()
+    );
+    let err = export(
+        &dump,
+        Some(incident.incident_id),
+        &[],
+        Some((MODULE, "fault")),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("exec_regression_probe:fault/0 is missing"),
+        "{err}"
+    );
+}
+
+#[test]
+fn incident_fingerprint_survives_a_pid_change_in_the_reason() {
+    use dreamvm_core_exec::incident_export::reconstruct_sim_scenario_from_incident as export;
+
+    let mut sim = sim();
+    sim.spawn_beam_mfa(MODULE, "wait", &[]);
+    sim.spawn_beam_mfa(MODULE, "fault_with_pid", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    let mut dump = capture_live_crashdump(
+        &sim.dir,
+        Some(&sim.code_server),
+        &sim.atoms,
+        &SnapshotOptions::default(),
+    );
+    let incident = dump.incidents.last().unwrap();
+    assert_ne!(incident.fingerprint, 0);
+    let beam = [probe().to_vec()];
+    let entry = Some((MODULE, "fault_with_pid"));
+    let artifact = export(&dump, None, &beam, entry, true).unwrap();
+    assert_ne!(
+        artifact.failure_reason,
+        format!("incident:{}", incident.exit_reason)
+    );
+
+    // A dump without a fingerprint still needs a matching reason.
+    dump.incidents.last_mut().unwrap().fingerprint = 0;
+    assert!(export(&dump, None, &beam, entry, false).is_err());
+}
+
+#[test]
+fn incident_rejects_unsupported_node_count_and_missing_entry_arguments() {
+    use dreamvm_core_exec::incident_export::reconstruct_sim_scenario_from_incident as export;
+    let mut sim = sim();
+    sim.spawn_beam_mfa(MODULE, "fault", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    let mut dump = capture_live_crashdump(
+        &sim.dir,
+        Some(&sim.code_server),
+        &sim.atoms,
+        &SnapshotOptions::default(),
+    );
+    let inc = dump.incidents.last_mut().unwrap();
+    inc.stitched_stack = vec![format!("{MODULE}:fault/1")];
+    dump.processes.clear();
+    let err = export(&dump, None, &[probe().to_vec()], None, false).unwrap_err();
+    assert!(err.contains("requires arguments"), "{err}");
+    dump.node = Some(NodeInfo {
+        name: "node_a@sim".into(),
+        creation: None,
+        peers: (0..dreamvm_core_exec::sim_cluster_multi::MAX_SIM_NODES)
+            .map(peer)
+            .collect(),
+    });
+    let err = export(
+        &dump,
+        None,
+        &[probe().to_vec()],
+        Some((MODULE, "fault")),
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("node count"), "{err}");
+}
+
+fn peer(index: usize) -> PeerInfo {
+    PeerInfo {
+        name: format!("peer{index}@sim"),
+        visibility: "visible".into(),
+        creation: None,
+    }
+}

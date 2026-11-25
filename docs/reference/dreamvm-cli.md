@@ -666,10 +666,12 @@ CBOR crash snapshot or prints the live `dreamvm_debug:arm_lineage/2` and
 `dreamvm_debug:lineage/1` calls for a process, and `dreamvm debug arm-context`
 formats ingress `CausalToken` rules (`dreamvm_debug:arm_context/1,2`).
 
-`dreamvm incident export` reconstructs a deterministic `.sim.cbor` simulation
-fixture from a crash-frozen CBOR dump (`FlightRing` events, unread mailbox
-heads, `CausalToken`, and `StateLineage`) and minimizes its schedule with
-`ddmin`.
+`dreamvm incident export` writes a deterministic `.sim.cbor` fixture after it
+reproduces the selected incident from a zero-arity entry point. Pass `--pa`
+with the directories containing the application's compiled `.beam` files.
+Use `--module` and `--function` to supply a zero-arity entry if the dump cannot
+identify one. The command reports an error if it cannot load the entry or
+reproduce the incident. It minimizes the reproduced schedule by default.
 
 `dreamvm bisect` binary-searches git commits between `--good` and `--bad`
 against a fixed `.sim.cbor` scenario inside an isolated temporary git worktree.

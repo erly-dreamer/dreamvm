@@ -451,6 +451,10 @@ fn send_local_message(
     priority: bool,
 ) -> u32 {
     let seq_token = crate::trace_ops::on_send(env, kctx, to, target, msg);
+    let to_self = target == env.self_pid;
+    if !to_self && !kctx.dir.is_alive(target) {
+        return 0;
+    }
     let causal_token = if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0 {
         crate::provenance::prepare_causal_hop(
             env.cold_suspended,
@@ -463,7 +467,6 @@ fn send_local_message(
     } else {
         None
     };
-    let to_self = target == env.self_pid;
     if to_self
         && seq_token.is_none()
         && causal_token.is_none()
@@ -472,9 +475,6 @@ fn send_local_message(
     {
         env.mailbox.hold_self_send(msg);
         kctx.events.push(KernelTurnEvent::HeldSelfSend { target });
-        return 0;
-    }
-    if !to_self && !kctx.dir.is_alive(target) {
         return 0;
     }
     let payload = DetachedTerm::from_owner_sharing_literals(env.heap, msg);
@@ -4311,7 +4311,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     Some((kind_a, req_id, arg_a))
                 })
                 .flatten();
-            let Some((kind_a, req_id, arg_a)) = parsed_req else {
+            let Some((kind_a, mut req_id, arg_a)) = parsed_req else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -4337,6 +4337,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     };
                     if target == env.self_pid {
                         true
+                    } else if !kctx.dir.is_alive(target) {
+                        false
                     } else {
                         // The target collects on its own scheduler and answers; one
                         // that is gone answers `false` (`noproc_res`, erl_process.c).
@@ -4358,20 +4360,17 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                         let reply_false = DetachedTerm::from_owner(env.heap, reply_false);
                         // In signal order behind this process's earlier signals, such as
                         // a trace change; a target that is gone answers `false`.
-                        if kctx.dir.is_alive(target) {
-                            kctx.events.push(KernelTurnEvent::TargetRequest {
-                                target,
-                                signal: SignalEnvelope::GarbageCollect {
-                                    requester,
-                                    major,
-                                    reply_true,
-                                    reply_false,
-                                },
-                                dead_reply: None,
-                            });
-                            return Some(Ok(RawWord::atom(ATOM_OK)));
-                        }
-                        false
+                        kctx.events.push(KernelTurnEvent::TargetRequest {
+                            target,
+                            signal: SignalEnvelope::GarbageCollect {
+                                requester,
+                                major,
+                                reply_true,
+                                reply_false,
+                            },
+                            dead_reply: None,
+                        });
+                        return Some(Ok(RawWord::atom(ATOM_OK)));
                     }
                 }
                 Some("check_process_code") => {
@@ -4392,12 +4391,16 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                                 ],
                             );
                             let reply_true = DetachedTerm::from_owner(env.heap, reply_true);
-                            let id_now = env.saved_words.pop().unwrap_or(req_id);
                             let reply_false = alloc_tuple_gc(
                                 env,
-                                &[RawWord::atom(kind_a), id_now, RawWord::atom(ATOM_FALSE)],
+                                &[
+                                    RawWord::atom(kind_a),
+                                    env.saved_words[env.saved_words.len() - 1],
+                                    RawWord::atom(ATOM_FALSE),
+                                ],
                             );
                             let reply_false = DetachedTerm::from_owner(env.heap, reply_false);
+                            req_id = env.saved_words.pop().expect("system task ID is rooted");
                             if kctx.dir.send_signal(
                                 target,
                                 SignalEnvelope::CheckProcessCode {
@@ -4423,12 +4426,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     )));
                 }
             };
-            env.saved_words.push(req_id);
-            let id_restored = env.saved_words.pop().unwrap_or(req_id);
-            let reply = alloc_tuple_gc(
-                env,
-                &[RawWord::atom(kind_a), id_restored, bool_word(res_bool)],
-            );
+            let reply = alloc_tuple_gc(env, &[RawWord::atom(kind_a), req_id, bool_word(res_bool)]);
             if requester == env.self_pid {
                 env.mailbox.push_back(reply);
             } else {
@@ -7598,11 +7596,7 @@ fn eval_one_process_info_item(
             }
             "message_queue_len" => {
                 flush_self_turn_signals(env, kctx, false);
-                let queued = kctx
-                    .dir
-                    .slot_for_pid(env.self_pid)
-                    .map_or(0, |s| s.pending_signal_len() as usize);
-                RawWord::small((env.mailbox.unread_len(*env.msg_head) + queued) as i64)
+                RawWord::small(env.mailbox.unread_len(*env.msg_head) as i64)
             }
             "messages" => {
                 flush_self_turn_signals(env, kctx, false);
@@ -7780,9 +7774,7 @@ fn eval_one_process_info_item(
                 message_queue_data_atom(atoms, slot.is_off_heap_message_queue())
             }
             "message_queue_len" => {
-                let unread = slot.msg_queue_len.load(Ordering::Acquire);
-                let queued = slot.pending_signal_len();
-                RawWord::small(i64::from(unread.saturating_add(queued)))
+                RawWord::small(i64::from(slot.msg_queue_len.load(Ordering::Acquire)))
             }
             "trap_exit" => bool_word((slot.proc_flags_bits.load(Ordering::Acquire) & 1) != 0),
             "priority_messages" => bool_word(
@@ -7806,20 +7798,9 @@ fn eval_one_process_info_item(
                 .whereis_name(atoms.intern("user"))
                 .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
                 .unwrap_or(target),
-            "priority" => RawWord::atom(
-                atoms.intern(
-                    env.cold_suspended
-                        .as_ref()
-                        .map_or(dreamvm_core_actor::ProcessPriority::Normal, |c| c.priority)
-                        .name(),
-                ),
-            ),
-            "error_handler" => RawWord::atom(
-                env.cold_suspended
-                    .as_ref()
-                    .and_then(|c| c.error_handler)
-                    .unwrap_or_else(|| atoms.intern("error_handler")),
-            ),
+            // The answering process owns these fields. Use the defaults when it cannot reply.
+            "priority" => RawWord::atom(atoms.intern("normal")),
+            "error_handler" => RawWord::atom(atoms.intern("error_handler")),
             "monitors" => {
                 let (held, _) = lookup_foreign_monitor_snapshot(kctx.dir, target);
                 format_monitors_list(env, kctx, &held)
@@ -12648,6 +12629,16 @@ impl SchedulerShard {
         }
         let pid = actor.hot.pid;
         remove_foreign_monitor_snapshot(&self.dir, pid);
+        // Retire the controller's marker while the exiting process still owns the name.
+        if self
+            .dir
+            .registered_name_of(pid)
+            .is_some_and(|name| self.atoms.eq_str(name, "application_controller"))
+        {
+            self.code_server
+                .real_application_controller
+                .store(false, Ordering::Release);
+        }
         // The name is free before linked processes see the exit.
         self.dir.unregister_pid(pid);
         if self.dir.monitor_flags.get() & dreamvm_core_actor::trace_registry::MONITOR_RECEIVER != 0
@@ -12817,16 +12808,9 @@ impl SchedulerShard {
             }
         }
         drop(actor);
-        let ac_atom = self.atoms.intern("application_controller");
-        let was_ac = self.dir.whereis_name(ac_atom) == Some(pid);
         self.dir.release_pid(pid);
         if let Some(generation) = self.guests.remove(&slot_idx) {
             self.dir.shards[self.sched_id as usize].release_guest_slot(slot_idx, generation);
-        }
-        if was_ac {
-            self.code_server
-                .real_application_controller
-                .store(false, Ordering::Release);
         }
         if let Some(subs) = self.dir.subsystems() {
             let reason_atom = reason.as_atom().unwrap_or(ATOM_NORMAL);

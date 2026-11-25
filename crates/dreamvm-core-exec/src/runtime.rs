@@ -10,7 +10,7 @@ use std::time::Instant;
 use dreamvm_core_actor::{
     Actor, ActorStatus, ActorTable, AsyncActorBody, AsyncPoll, AsyncTurnCtx, ExecutionHome,
     LocalTimerWheel, OutboundMsg, TimerToken, TurnOutcome, TurnOutcomeView, XRegFile,
-    enqueue_down_tuple,
+    enqueue_down_tuple, enqueue_exit_tuple,
 };
 use dreamvm_core_code::{CodeModule, CodeServer, NUM_F_REGS};
 use dreamvm_core_heap::OriginAlloc;
@@ -29,10 +29,11 @@ pub trait RuntimeDriver {
         None
     }
 
-    /// Invoked when `run_queue` drains while actors remain parked on `LocalTimerWheel`.
-    /// Returning `Some(advance_to_ms)` deterministically advances the wheel clock and wakes
-    /// expired timers without sleeping OS threads.
+    /// On idle, return the next wheel time to advance to, if this driver advances automatically.
     fn on_quiescent_timers(&mut self, earliest_deadline_ms: Option<u64>) -> Option<u64>;
+
+    /// Synchronizes a virtual clock with the wheel after an explicit advance.
+    fn sync_time(&mut self, _now_ms: u64) {}
 }
 
 /// Monotonic wall-clock runtime driver (`std::time::Instant`).
@@ -97,11 +98,14 @@ impl RuntimeDriver for SimDriver {
         if !self.auto_advance {
             return None;
         }
-        let next = earliest_deadline_ms?;
-        let target = next.max(self.virtual_ms);
-        self.virtual_ms = target;
+        self.sync_time(earliest_deadline_ms?);
+        let target = self.virtual_ms;
         self.wake_epochs_ms.push(target);
         Some(target)
+    }
+
+    fn sync_time(&mut self, now_ms: u64) {
+        self.virtual_ms = self.virtual_ms.max(now_ms);
     }
 }
 
@@ -115,7 +119,8 @@ pub fn turn_entry_fast_pc(actor: &Actor) -> Option<u32> {
 }
 
 /// Executes one scheduler turn of `reduction_budget` reductions on `actor`, returning
-/// the 16-byte `TurnOutcome` directly in `(rax, rdx)`.
+/// the 16-byte `TurnOutcome` directly in `(rax, rdx)`. The cooperative driver
+/// runs BEAM and Rust async homes. Other homes require the sharded runtime.
 pub fn poll_actor_turn_with_code(
     actor: &mut Actor,
     reduction_budget: u32,
@@ -170,6 +175,11 @@ pub fn poll_actor_turn_with_code(
             let out = run_turn(&mut env);
             let x_window = env.x_window;
             beam.active_mod_id = active_id;
+            if let Some(module) = code_server.and_then(|cs| cs.get_arc_by_id(active_id))
+                && !Arc::ptr_eq(&beam.module, module)
+            {
+                beam.module = Arc::clone(module);
+            }
             xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
             actor.hot.y_top = beam.saved_words.len() as u32;
             out
@@ -202,7 +212,8 @@ pub fn poll_actor_turn_with_code(
                 AsyncPoll::Fault(code) => TurnOutcome::fault(code),
             }
         }
-        _ => TurnOutcome::YIELD,
+        // Homes this cooperative runtime does not drive (see the supported list above).
+        _ => TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_INSN),
     };
 
     actor.bill_unpaid_collections();
@@ -262,7 +273,7 @@ impl Default for WorkerScratch {
     }
 }
 
-/// Cooperative single-scheduler runtime parameterized over `D: RuntimeDriver`.
+/// Cooperative single-scheduler runtime for BEAM and Rust async homes.
 pub struct SchedulerRuntime<D: RuntimeDriver> {
     pub driver: D,
     pub code_server: CodeServer,
@@ -336,6 +347,17 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
     }
 
     pub fn link(&mut self, pid_a: RawWord, pid_b: RawWord) -> bool {
+        let live = |pid| {
+            self.actors.get(pid).is_some_and(|actor| {
+                !matches!(
+                    actor.hot.status,
+                    ActorStatus::Completed | ActorStatus::Faulted
+                )
+            })
+        };
+        if !live(pid_a) || !live(pid_b) {
+            return false;
+        }
         self.actors.link_direct(pid_a, pid_b)
     }
 
@@ -389,13 +411,14 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
     /// Runs ready actors until `run_queue` drains (and, when `driver` advances timers on
     /// quiescence like `SimDriver`, jumps across timer epochs until no runnable or timed
     /// actors remain or `max_turns` is reached).
+    /// With `RealDriver`, call [`Self::advance_time`] with the current driver time to settle timers.
     pub fn run_until_quiescent(&mut self, reduction_budget: u32, max_turns: usize) -> usize {
         let mut turns = 0;
         while turns < max_turns {
             let Some(pid) = self.run_queue.pop_front() else {
                 let earliest = self.timer_wheel.earliest_active_deadline();
                 if let Some(target_ms) = self.driver.on_quiescent_timers(earliest) {
-                    self.advance_time(target_ms);
+                    self.settle_timers(target_ms);
                     if !self.run_queue.is_empty() {
                         continue;
                     }
@@ -475,33 +498,12 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
 
             match outcome.view() {
                 TurnOutcomeView::Completed(_) | TurnOutcomeView::Fault(_) => {
-                    let reason_word = match outcome.view() {
-                        TurnOutcomeView::Completed(_) => RawWord::atom(ATOM_NORMAL),
-                        TurnOutcomeView::Fault(code) => RawWord::small(code as i64),
-                        _ => unreachable!(),
+                    let fault = if let TurnOutcomeView::Fault(code) = outcome.view() {
+                        Some(code)
+                    } else {
+                        None
                     };
-                    let monitors = self.actors.slots[slot]
-                        .as_mut()
-                        .map(|a| {
-                            core::mem::replace(
-                                &mut a.exec.monitors,
-                                Vec::new_in(OriginAlloc::new()),
-                            )
-                        })
-                        .unwrap_or_else(|| Vec::new_in(OriginAlloc::new()));
-                    for mon in monitors {
-                        if let Some(obs) = self.actors.get_mut(mon.observer_pid)
-                            && enqueue_down_tuple(
-                                obs,
-                                mon.monitor_ref,
-                                pid,
-                                reason_word,
-                                &mut self.timer_wheel,
-                            )
-                        {
-                            self.run_queue.push_back(mon.observer_pid);
-                        }
-                    }
+                    self.settle_exit(pid, fault);
                 }
                 TurnOutcomeView::Yield | TurnOutcomeView::Trap => {
                     self.run_queue.push_back(pid);
@@ -529,9 +531,69 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
         turns
     }
 
-    /// Advances `timer_wheel` to `target_ms`, waking any `WaitingTimer` actors with `:timeout`
-    /// and invalidating any active `reply_alias_token` on timeout!
+    fn settle_exit(&mut self, pid: RawWord, fault: Option<u32>) {
+        let reason = fault.map_or(RawWord::atom(ATOM_NORMAL), |code| {
+            RawWord::small(i64::from(code))
+        });
+        let mut pending = Vec::new();
+        let mut next = Some(pid);
+        while let Some(pid) = next {
+            let actor = self.actors.get_mut(pid).expect("exiting actor is resident");
+            let links = std::mem::replace(&mut actor.exec.links, Vec::new_in(OriginAlloc::new()));
+            let monitors =
+                std::mem::replace(&mut actor.exec.monitors, Vec::new_in(OriginAlloc::new()));
+            if actor.hot.active_timer.is_some() {
+                self.timer_wheel.cancel(actor.hot.active_timer);
+                actor.hot.active_timer = TimerToken::NONE;
+            }
+            for linked in links {
+                let Some(peer) = self.actors.get_mut(linked) else {
+                    continue;
+                };
+                peer.exec.links.retain(|&p| p != pid);
+                if matches!(
+                    peer.hot.status,
+                    ActorStatus::Completed | ActorStatus::Faulted
+                ) {
+                    continue;
+                }
+                if peer.hot.trap_exit {
+                    if enqueue_exit_tuple(peer, pid, reason, &mut self.timer_wheel) {
+                        self.run_queue.push_back(linked);
+                    }
+                } else if let Some(code) = fault {
+                    peer.hot.status = ActorStatus::Faulted;
+                    peer.exec
+                        .cold_suspended
+                        .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
+                        .fault_code = code;
+                    pending.push(linked);
+                }
+            }
+            for mon in monitors {
+                if let Some(obs) = self.actors.get_mut(mon.observer_pid)
+                    && !matches!(
+                        obs.hot.status,
+                        ActorStatus::Completed | ActorStatus::Faulted
+                    )
+                    && enqueue_down_tuple(obs, mon.monitor_ref, pid, reason, &mut self.timer_wheel)
+                {
+                    self.run_queue.push_back(mon.observer_pid);
+                }
+            }
+            next = pending.pop();
+        }
+    }
+
+    /// Advances the wheel and virtual clock to `target_ms`. A timer wake clears the reply alias,
+    /// resumes BEAM `receive ... after` at its timeout instruction, or enqueues `timeout` for a
+    /// Rust async actor.
     pub fn advance_time(&mut self, target_ms: u64) {
+        self.settle_timers(target_ms);
+        self.driver.sync_time(self.timer_wheel.current_ms);
+    }
+
+    fn settle_timers(&mut self, target_ms: u64) {
         self.scratch.expired_pids.clear();
         self.timer_wheel
             .advance_to(target_ms, &mut self.scratch.expired_pids);
@@ -562,6 +624,79 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
                 actor.hot.status = ActorStatus::Runnable;
                 self.run_queue.push_back(pid);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Return(AsyncPoll);
+
+    impl AsyncActorBody for Return {
+        fn poll_turn(&mut self, _ctx: &mut AsyncTurnCtx<'_>) -> AsyncPoll {
+            self.0
+        }
+    }
+
+    #[test]
+    fn cooperative_manual_advance_updates_the_virtual_clock() {
+        let mut runtime = SchedulerRuntime::new(SimDriver::new(10, false));
+        runtime.advance_time(20);
+        runtime.advance_time(15);
+        assert_eq!(runtime.timer_wheel.current_ms, 20);
+        assert_eq!(runtime.driver.now_ms(), 20);
+    }
+
+    #[test]
+    fn cooperative_exit_retires_links_and_notifies_trapping_peer() {
+        let mut runtime = SchedulerRuntime::new(SimDriver::new(0, false));
+        let watcher =
+            runtime.spawn_rust_async(Box::new(Return(AsyncPoll::WaitTimerMs(100))), 16, 16);
+        let peer =
+            runtime.spawn_rust_async(Box::new(Return(AsyncPoll::Ready(RawWord::NIL))), 16, 16);
+        runtime.actors.get_mut(watcher).unwrap().hot.trap_exit = true;
+        assert!(runtime.link(watcher, peer));
+        assert_eq!(runtime.run_until_quiescent(100, 2), 2);
+        let actor = runtime.actors.get(watcher).unwrap();
+        assert!(actor.exec.links.is_empty());
+        assert!(runtime.actors.get(peer).unwrap().exec.links.is_empty());
+        assert_eq!(actor.hot.status, ActorStatus::Runnable);
+        assert_eq!(actor.hot.active_timer, TimerToken::NONE);
+        let message = actor.exec.mailbox.entries[0];
+        actor
+            .exec
+            .heap
+            .with_turn_read(message, |read, word| {
+                assert_eq!(
+                    read.tuple_element_1based(word, 1).unwrap().as_atom(),
+                    Some(dreamvm_core_word::ATOM_EXIT_UPPER)
+                );
+                assert_eq!(read.tuple_element_1based(word, 2).unwrap().raw(), peer);
+                assert_eq!(
+                    read.tuple_element_1based(word, 3).unwrap().as_atom(),
+                    Some(ATOM_NORMAL)
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn cooperative_link_fault_reaches_peers_once() {
+        let mut runtime = SchedulerRuntime::new(SimDriver::new(0, false));
+        let first = runtime.spawn_rust_async(Box::new(Return(AsyncPoll::Fault(77))), 16, 16);
+        let next = runtime.spawn_rust_async(Box::new(Return(AsyncPoll::WaitRecv)), 16, 16);
+        let last = runtime.spawn_rust_async(Box::new(Return(AsyncPoll::WaitRecv)), 16, 16);
+        assert!(runtime.link(first, next));
+        assert!(runtime.link(next, last));
+        assert!(runtime.link(last, first));
+        assert_eq!(runtime.run_until_quiescent(100, 10), 1);
+        for pid in [first, next, last] {
+            let actor = runtime.actors.get(pid).unwrap();
+            assert_eq!(actor.hot.status, ActorStatus::Faulted);
+            assert_eq!(actor.exec.cold_suspended.as_ref().unwrap().fault_code, 77);
+            assert!(actor.exec.links.is_empty());
         }
     }
 }

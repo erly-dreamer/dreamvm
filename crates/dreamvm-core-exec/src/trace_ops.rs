@@ -2384,27 +2384,52 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
         kc.events
             .push(crate::cluster::KernelTurnEvent::MessageReceived { msg_fp32 });
     }
-    crate::provenance::apply_received_causal_token(kc.gates, env.cold_suspended, arrived_causal);
     if (*kc.gates & gate_bits::STATE_LINEAGE) != 0 {
         let msg_hash = crate::provenance::digest_word_bounded(env.heap, msg_word, 4);
-        let causal_ref = env
-            .cold_suspended
-            .as_deref()
-            .and_then(|c| c.causal_token.as_deref());
-        let sender_pid = crate::provenance::infer_message_sender_pid(
-            env.heap,
-            msg_word,
-            causal_ref,
-            None,
-            kc.dir,
-            env.self_pid,
-        );
+        // Only tokens delivered with this message can establish its sender.
+        let causal_sender = match &arrived_causal {
+            dreamvm_core_actor::MessageCausalToken::Token(token)
+                if token.parent_pid.as_pid().is_some() =>
+            {
+                Some(token.parent_pid)
+            }
+            _ => None,
+        };
+        let seq_sender = match &arrived {
+            Some(dreamvm_core_actor::MessageSeqToken::Token(token))
+                if token.reset_epoch >= kc.dir.seq_reset_epoch() =>
+            {
+                match &token.sender {
+                    DetachedTerm::Immediate(pid) if pid.as_pid().is_some() => Some(*pid),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let sender_pid = causal_sender
+            .or(seq_sender)
+            .or_else(|| {
+                if matches!(
+                    arrived_causal,
+                    dreamvm_core_actor::MessageCausalToken::Reset
+                ) {
+                    crate::provenance::flight_sender_candidate(
+                        kc.dir,
+                        env.self_pid,
+                        crate::provenance::fingerprint_from_digest(msg_hash),
+                    )
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(RawWord::NIL);
         let cold = ensure_cold_state(env.cold_suspended);
         let lineage = cold
             .state_lineage
             .get_or_insert_with(|| Box::new(dreamvm_core_actor::StateLineageRing::new()));
         lineage.note_inbound_message(sender_pid, msg_hash);
     }
+    crate::provenance::apply_received_causal_token(kc.gates, env.cold_suspended, arrived_causal);
     let cur_ep = sync_actor_seq_epoch(env.cold_suspended, kc.gates, kc.dir);
     let arrived = match arrived {
         // A system message, such as a `DOWN`, leaves the token as it is.

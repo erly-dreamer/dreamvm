@@ -4,16 +4,16 @@
 #![forbid(unsafe_code)]
 
 use dreamvm_core_actor::{
-    Actor, CAUSAL_FLAG_CRASH_REPORT, CausalToken, ColdSuspendedState, ExecutionHome,
+    Actor, CAUSAL_FLAG_CRASH_REPORT, CausalToken, ColdSuspendedState, DetachedTerm, ExecutionHome,
     MessageCausalToken, PidSlotDirectory, StateLineageRing, gate_bits,
 };
 use dreamvm_core_heap::binary::read_binary;
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
-use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner, TurnRead};
+use dreamvm_core_heap::{OffHeapBinTable, OriginAlloc, Processes, RegionOwner, TurnRead};
 use dreamvm_core_word::{
     AtomTable, BrandWord, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP,
     HDR_FLOAT, HDR_HAMT_NODE, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_SUBTAG_MASK, RawWord, TAG_BOXED,
-    TAG_CONS, TAG_MASK, TAG_TUPLE,
+    TAG_CONS, TAG_TUPLE,
 };
 
 #[inline]
@@ -36,8 +36,9 @@ pub fn digest_str_fnv1a(s: &str) -> u64 {
     fnv1a_bytes(0xCBF2_9CE4_8422_2325, s.as_bytes())
 }
 
-/// Computes a fast, strictly bounded (`<= 64` nodes, `<= max_depth` levels) 64-bit
-/// structural digest over `root` inside `read`.
+/// Computes a 64-bit structural digest over `root` inside `read`. The digest
+/// visits up to 64 terms and `max_depth` levels. Map traversal collects entries
+/// before the digest samples the first 16 pairs.
 #[must_use]
 pub fn digest_turn_read_bounded(read: &TurnRead<'_, '_>, root: RawWord, max_depth: usize) -> u64 {
     let mut h: u64 = 0xCBF2_9CE4_8422_2325;
@@ -93,7 +94,7 @@ pub fn digest_turn_read_bounded(read: &TurnRead<'_, '_>, root: RawWord, max_dept
                 match hdr & HDR_SUBTAG_MASK {
                     HDR_FLATMAP | HDR_HAMT_NODE => {
                         let pairs = collect_map_pairs(read, w);
-                        h = fnv1a_u64(h, 0x4A90_0000 | (pairs.len() as u64));
+                        h = fnv1a_u64(h, 0x4A90_0000 | pairs.len() as u64);
                         for &(k, v) in pairs.iter().take(16).rev() {
                             stack.push((v, depth + 1));
                             stack.push((k, depth + 1));
@@ -106,7 +107,11 @@ pub fn digest_turn_read_bounded(read: &TurnRead<'_, '_>, root: RawWord, max_dept
                         }
                     }
                     HDR_BIG_INT | HDR_EXTERNAL_ID => {
-                        let payload = RawWord::header_payload(hdr).min(8);
+                        let payload = if hdr & HDR_SUBTAG_MASK == HDR_EXTERNAL_ID {
+                            dreamvm_core_word::erly_bridge::external_id_words(hdr) - 1
+                        } else {
+                            RawWord::header_payload(hdr).min(8)
+                        };
                         h = fnv1a_u64(h, hdr);
                         for off in 1..=payload {
                             if let Some(&limb) = slice.get(idx + off) {
@@ -154,7 +159,7 @@ pub fn digest_turn_read_bounded(read: &TurnRead<'_, '_>, root: RawWord, max_dept
     h
 }
 
-/// Computes a bounded 64-bit structural digest of `root` on `heap`.
+/// Computes a sampled 64-bit structural digest of `root` on `heap`.
 #[must_use]
 pub fn digest_word_bounded(heap: &RegionOwner, root: RawWord, max_depth: usize) -> u64 {
     if !root.is_direct_ptr() || root.0 == EMPTY_TUPLE_RAW {
@@ -166,25 +171,69 @@ pub fn digest_word_bounded(heap: &RegionOwner, root: RawWord, max_depth: usize) 
     .unwrap_or_else(|| fnv1a_u64(0xCBF2_9CE4_8422_2325, root.0))
 }
 
-/// Computes a non-zero 32-bit structural message fingerprint for `FlightEvent` causal
-/// `Send <-> Recv` matching across selective `receive`, priority aliases, and multi-node ETF.
+/// Computes a non-zero 32-bit message fingerprint for matching flight records.
+/// The digest samples structure and uses local identity encodings and map traversal order.
 #[inline]
 #[must_use]
 pub fn fingerprint_word_32(heap: &RegionOwner, root: RawWord) -> u32 {
-    let d64 = digest_word_bounded(heap, root, 4);
+    fingerprint_from_digest(digest_word_bounded(heap, root, 4))
+}
+
+pub(crate) fn fingerprint_from_digest(d64: u64) -> u32 {
     ((d64 ^ (d64 >> 32)) as u32).max(1)
 }
 
-/// Computes the exact [`fingerprint_word_32`] of a [`dreamvm_core_actor::DetachedTerm`].
+/// Computes [`fingerprint_word_32`] directly over detached words when they are
+/// self-contained. Terms sharing binary backing or literal custody are first
+/// materialized to resolve their backing through the heap's read view.
 #[must_use]
-pub fn fingerprint_detached_32(term: &dreamvm_core_actor::DetachedTerm) -> u32 {
-    if let dreamvm_core_actor::DetachedTerm::Immediate(w) = term {
-        let d64 = fnv1a_u64(0xCBF2_9CE4_8422_2325, w.0);
-        return ((d64 ^ (d64 >> 32)) as u32).max(1);
+pub fn fingerprint_detached_32(term: &DetachedTerm) -> u32 {
+    let (root, words) = match term {
+        DetachedTerm::Immediate(w) => {
+            return fingerprint_from_digest(fnv1a_u64(0xCBF2_9CE4_8422_2325, w.0));
+        }
+        DetachedTerm::InlineWords { root, len, words } => {
+            (*root, &words[..usize::from(*len).min(words.len())])
+        }
+        DetachedTerm::Slab(slab)
+            if slab.shared_bins.is_empty() && slab.custody.literals().is_none() =>
+        {
+            (slab.root, slab.words.as_slice())
+        }
+        DetachedTerm::Slab(_) => {
+            let mut tmp = RegionOwner::with_capacity(16, 0);
+            let rw = term.materialize_into(&mut tmp);
+            return fingerprint_word_32(&tmp, rw);
+        }
+    };
+    let bins = OffHeapBinTable::new();
+    let read = TurnRead::new([&[], &[], &[], words], &bins);
+    fingerprint_from_digest(digest_turn_read_bounded(&read, root, 4))
+}
+
+/// Returns a sender candidate when all matching flight records identify the same PID.
+/// A basic flight event can lack a fingerprint, so it still counts as a candidate.
+pub(crate) fn flight_sender_candidate(
+    dir: &PidSlotDirectory,
+    receiver: RawWord,
+    fingerprint: u32,
+) -> Option<RawWord> {
+    let mut sender = None;
+    for ring in &dir.shard_flight_rings {
+        for ev in ring.snapshot_tail(64) {
+            if ev.kind == dreamvm_core_actor::FlightKind::Send
+                && ev.peer_or_aux == receiver.0
+                && (ev.reductions == 0 || ev.reductions == fingerprint)
+                && ev.actor_pid.as_pid().is_some()
+            {
+                if sender.is_some_and(|pid| pid != ev.actor_pid) {
+                    return None;
+                }
+                sender = Some(ev.actor_pid);
+            }
+        }
     }
-    let mut tmp = RegionOwner::with_capacity(16, 0);
-    let rw = term.clone().materialize_into(&mut tmp);
-    fingerprint_word_32(&tmp, rw)
+    sender
 }
 
 /// Computes a bounded 64-bit structural digest over a slice of state words + `process_dict`.
@@ -225,69 +274,6 @@ pub fn digest_actor_beam_state(actor: &Actor) -> u64 {
     } else {
         digest_words_and_pdict(&actor.exec.heap, &actor.hot.x)
     }
-}
-
-/// Infers the best-known sender PID of `msg_word` arriving at `self_pid`.
-#[must_use]
-pub fn infer_message_sender_pid(
-    heap: &RegionOwner,
-    msg_word: RawWord,
-    causal: Option<&CausalToken>,
-    seq_sender: Option<RawWord>,
-    dir: &PidSlotDirectory,
-    self_pid: RawWord,
-) -> RawWord {
-    if let Some(ctok) = causal
-        && ctok.parent_pid.as_pid().is_some()
-    {
-        return ctok.parent_pid;
-    }
-    if let Some(sp) = seq_sender.filter(|w| w.as_pid().is_some()) {
-        return sp;
-    }
-    // Check common OTP envelopes: `{'$gen_call', {FromPid, _Tag}, _Req}` or `{FromPid, ...}`.
-    if (msg_word.0 & TAG_MASK) == TAG_TUPLE
-        && let Some(found) = heap
-            .with_turn_read(msg_word, |read, bw| {
-                let arity = read.tuple_arity(bw)?;
-                if arity >= 1
-                    && let Some(e1) = read.tuple_element_1based(bw, 1)
-                    && e1.raw().as_pid().is_some()
-                {
-                    return Some(e1.raw());
-                }
-                if arity >= 2
-                    && let Some(e2) = read.tuple_element_1based(bw, 2)
-                    && (e2.raw().0 & TAG_MASK) == TAG_TUPLE
-                    && read.tuple_arity(e2).unwrap_or(0) >= 1
-                    && let Some(from_w) = read.tuple_element_1based(e2, 1)
-                    && from_w.raw().as_pid().is_some()
-                {
-                    return Some(from_w.raw());
-                }
-                None
-            })
-            .flatten()
-    {
-        return found;
-    }
-    // Fallback: latest `FlightKind::Send` targeting `self_pid` in `shard_flight_rings`.
-    let online = dir.online_schedulers();
-    let mut best_seq = 0_u64;
-    let mut best_sender = RawWord::NIL;
-    for ring in dir.shard_flight_rings.iter().take(online) {
-        for ev in ring.snapshot_tail(64).into_iter().rev() {
-            if ev.kind == dreamvm_core_actor::FlightKind::Send
-                && ev.peer_or_aux == self_pid.0
-                && ev.seq >= best_seq
-            {
-                best_seq = ev.seq;
-                best_sender = ev.actor_pid;
-                break;
-            }
-        }
-    }
-    best_sender
 }
 
 /// Prepares an outbound `CausalToken` hop (`serial + 1`) when `cold.causal_token` is armed,
@@ -430,4 +416,56 @@ pub fn stage_dist_causal_token(token: Option<Box<CausalToken>>) {
 #[must_use]
 pub fn take_dist_causal_token() -> Option<Box<CausalToken>> {
     PENDING_DIST_CAUSAL.with(|slot| slot.borrow_mut().take())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_word::{HeaderSubtag, HeaderWord, SPACE_YOUNG};
+
+    #[test]
+    fn external_pid_digest_reads_only_its_identity_word() {
+        let mut heap = RegionOwner::with_capacity(8, 2);
+        let root = RawWord::direct(TAG_BOXED, SPACE_YOUNG, 0);
+        heap.young_top = 3;
+        for slot in [0, 5] {
+            let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, 0, slot).0);
+            heap.young[..3].copy_from_slice(&[hdr, RawWord(17), RawWord(29)]);
+            let first = digest_word_bounded(&heap, root, 4);
+            heap.young[2] = RawWord(30);
+            assert_eq!(first, digest_word_bounded(&heap, root, 4));
+            heap.young[1] = RawWord(18);
+            assert_ne!(first, digest_word_bounded(&heap, root, 4));
+        }
+    }
+
+    #[test]
+    fn detached_slab_fingerprint_matches_heap_fingerprint() {
+        let mut heap = RegionOwner::with_capacity(512, 2);
+        let root = (0..256).rev().fold(RawWord::NIL, |tail, n| {
+            heap.try_alloc_cons(RawWord::small(n), tail).unwrap()
+        });
+        let detached = DetachedTerm::from_owner(&mut heap, root);
+        assert!(matches!(detached, DetachedTerm::Slab(_)));
+        assert_eq!(
+            fingerprint_detached_32(&detached),
+            fingerprint_word_32(&heap, root)
+        );
+    }
+
+    #[test]
+    fn flight_sender_ignores_other_fingerprints_and_rejects_ambiguity() {
+        use dreamvm_core_actor::FlightKind;
+
+        let dir = PidSlotDirectory::new(2, 0, 0, 0);
+        let first = RawWord::local_pid(0, 1, 1);
+        let other = RawWord::local_pid(1, 1, 1);
+        let receiver = RawWord::local_pid(1, 1, 2);
+        let rings = &dir.shard_flight_rings;
+        rings[0].record(0, first, 0, FlightKind::Send, 7, receiver.0);
+        rings[1].record(1, other, 0, FlightKind::Send, 13, receiver.0);
+        assert_eq!(flight_sender_candidate(&dir, receiver, 7), Some(first));
+        rings[1].record(1, other, 0, FlightKind::Send, 7, receiver.0);
+        assert_eq!(flight_sender_candidate(&dir, receiver, 7), None);
+    }
 }

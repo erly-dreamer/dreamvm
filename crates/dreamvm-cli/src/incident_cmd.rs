@@ -33,7 +33,7 @@ pub(crate) enum IncidentSubcommand {
         /// Output `.sim.cbor` scenario path.
         #[arg(long, value_name = "OUT")]
         out: PathBuf,
-        /// Optional `.beam` file or directory paths used to verify and `ddmin`-minimize the reproducer.
+        /// `.beam` files or directories containing code that reproduces the incident (required for export).
         #[arg(long = "pa", value_name = "PATH")]
         pa: Vec<PathBuf>,
         /// Optional entrypoint module override (`Module:Function/0`).

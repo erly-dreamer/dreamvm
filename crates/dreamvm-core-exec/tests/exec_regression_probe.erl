@@ -1,0 +1,113 @@
+-module(exec_regression_probe).
+%% Compile with the pinned OTP toolchain before loading the probe into DREAM.
+-export([debug_frames/0, debug_labels/0, fun_capture/1, fault/0,
+         application_controller_exit/0, register_controller/0,
+         other_fault/0, task_id_on_refusal/1, module_switch/0,
+         load_after_refusal/1, dead_send_context/1, unknown_lineage_sender/0,
+         inspect_foreign_telemetry/1, wait/0, fault_with_pid/0]).
+-compile({no_inline, [id/1]}).
+
+id(X) -> X.
+
+debug_frames() ->
+    Arg = id({invalid}),
+    true = badarg_frame(dreamvm, context, [Arg]),
+    true = badarg_frame(dreamvm, context_info, [Arg]),
+    true = badarg_frame(dreamvm, incident_info, [Arg]),
+    true = badarg_frame(dreamvm_debug, arm_context, [Arg]),
+    true = badarg_frame(dreamvm_debug, freeze, [Arg, self(), 10]),
+    true = badarg_frame(dreamvm_debug, freeze, [process, Arg, 10]),
+    true.
+
+badarg_frame(M, F, Args) ->
+    try apply(M, F, Args) of
+        _ -> false
+    catch
+        error:badarg:Frames ->
+            case Frames of
+                [{M, F, Args, _} | _] -> true;
+                _ -> error({wrong_frame, Frames})
+            end
+    end.
+
+debug_labels() ->
+    {Label, Bin} = make_label(id(512), [], <<>>),
+    {ok, _} = dreamvm:context(Label),
+    {ok, _} = dreamvm:context(Bin),
+    true = badarg_frame(dreamvm, context, [[97 | Label]]),
+    true = badarg_frame(dreamvm, context, [<<97, Bin/binary>>]),
+    true.
+
+make_label(0, List, Bin) -> {List, Bin};
+make_label(N, List, Bin) ->
+    make_label(N - 1, [16#20ac | List], <<Bin/binary, 16#20ac/utf8>>).
+
+fun_capture(Arg) ->
+    Capture = {id(Arg), [id(11), id(22), id(33)]},
+    Fun = fun() -> Capture end,
+    receive go -> ok end,
+    %% The one-argument BIF allocates metadata before it reaches the environment.
+    Info = erlang:fun_info(Fun),
+    verify_capture(Info, Capture).
+
+verify_capture([{env, [Capture]} | _], Capture) -> true;
+verify_capture([_ | Rest], Capture) -> verify_capture(Rest, Capture);
+verify_capture([], _) -> false.
+
+application_controller_exit() ->
+    {Pid, Ref} = spawn_monitor(?MODULE, register_controller, []),
+    receive {'DOWN', Ref, process, Pid, normal} ->
+        whereis(application_controller) =:= undefined
+    after 100 -> false
+    end.
+
+register_controller() -> register(application_controller, self()).
+
+fault() -> error(replay_failure).
+fault_with_pid() -> error({replay_failure, self()}).
+other_fault() -> error(other_failure).
+
+task_id_on_refusal(Dead) ->
+    Id = {id(1), [id(2), id(3), id(4)]},
+    Req = {garbage_collect, Id, major},
+    receive go -> ok end,
+    ok = erts_internal:request_system_task(Dead, normal, Req),
+    receive {garbage_collect, Id, false} -> true
+    after 100 -> false
+    end.
+
+module_switch() -> dreamvm_user_io:standard_error_writer_loop().
+
+load_after_refusal(Bytes) ->
+    Ref = erts_internal:prepare_loading(dreamvm_user_io, Bytes),
+    {duplicated, [dreamvm_user_io]} = erlang:finish_loading([Ref, Ref]),
+    erlang:finish_loading([Ref]).
+
+dead_send_context(Dead) ->
+    {ok, _} = dreamvm:context(dead_send),
+    {ok, #{current_serial := Serial}} = dreamvm:context_info(self),
+    Dead ! discarded,
+    {ok, #{current_serial := Serial}} = dreamvm:context_info(self),
+    true.
+
+unknown_lineage_sender() ->
+    ok = dreamvm_debug:arm_lineage(self(), true),
+    self() ! {self(), payload},
+    lineage_loop(0).
+
+lineage_loop(State) ->
+    receive
+        {_Pid, payload} -> lineage_loop(State + 1)
+    after 0 ->
+        {ok, #{entries := [#{sender := unknown}]}} = dreamvm_debug:lineage(self()),
+        State =:= 1
+    end.
+
+wait() -> receive stop -> ok end.
+
+inspect_foreign_telemetry(Target) ->
+    process_flag(priority, high),
+    process_flag(error_handler, caller_handler),
+    receive go -> ok end,
+    process_info(Target, [message_queue_len, priority, error_handler]) =:=
+        [{message_queue_len, 0}, {priority, normal}, {error_handler, error_handler}].
