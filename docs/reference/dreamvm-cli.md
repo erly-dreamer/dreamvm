@@ -724,7 +724,7 @@ heap memory totals, and process rows sorted by `reductions`,
 processes, `--grains` on a live local or `--node` VM to inspect virtual-actor
 (`dreamvm::grain` and `:dreamvm_grain`) residency, forwarder stubs, activation
 and passivation totals, fast-lane binary snapshot vs. portable ETF restore counts,
-activation semaphore queue depth, active durable reminders, `StaleEpoch` and
+active durable reminders, `StaleEpoch` and
 quorum-lease kills, and hot grains (offline `--dump` files do not carry grain
 host counters), `--node` (with `--cookie`, `--epmd-address`, and `--name`) to
 query a live distributed node over Erlang distribution RPC, or `--dump FILE` to

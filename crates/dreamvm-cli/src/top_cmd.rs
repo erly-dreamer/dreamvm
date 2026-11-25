@@ -110,7 +110,6 @@ struct TopGrains {
     stale_epoch_kills: u64,
     active_reminders: u64,
     activations_in_flight: u64,
-    activations_queued: u64,
     fast_lane_restores: u64,
     etf_fallback_restores: u64,
     hot_grains: Vec<TopHotGrain>,
@@ -260,7 +259,7 @@ fn render_human_table(report: &TopReport) -> String {
     if let Some(ref g) = report.grains {
         let _ = writeln!(
             out,
-            "grains: types={}  active={}  stubs={}  activations={}  passivations={}  stale_kills={}  reminders={}  sem_q={}",
+            "grains: types={}  active={}  stubs={}  activations={}  passivations={}  stale_kills={}  reminders={}",
             g.registered_types,
             g.active_grains,
             g.forwarder_stubs,
@@ -268,7 +267,6 @@ fn render_human_table(report: &TopReport) -> String {
             g.total_passivations,
             g.stale_epoch_kills,
             g.active_reminders,
-            g.activations_queued,
         );
         if !g.hot_grains.is_empty() {
             let _ = writeln!(
@@ -563,7 +561,6 @@ fn decode_top_owned_term(source: &str, term: &OwnedTerm) -> Result<TopReport, St
                 stale_epoch_kills: gu("stale_epoch_kills"),
                 active_reminders: gu("active_reminders"),
                 activations_in_flight: gu("activations_in_flight"),
-                activations_queued: gu("activations_queued"),
                 fast_lane_restores: gu("fast_lane_restores"),
                 etf_fallback_restores: gu("etf_fallback_restores"),
                 hot_grains,
@@ -861,7 +858,6 @@ fn decode_grains_term(term: &Term) -> Option<TopGrains> {
         stale_epoch_kills: gu("stale_epoch_kills"),
         active_reminders: gu("active_reminders"),
         activations_in_flight: gu("activations_in_flight"),
-        activations_queued: gu("activations_queued"),
         fast_lane_restores: gu("fast_lane_restores"),
         etf_fallback_restores: gu("etf_fallback_restores"),
         hot_grains,

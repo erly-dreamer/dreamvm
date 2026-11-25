@@ -1,11 +1,9 @@
-//! Arbiter-owned durable reminders (`ReminderId`) scheduled on [`crate::LocalTimerWheel`].
+//! Arbiter-owned durable reminders and pending storage acknowledgements.
 
-use core::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use super::storage::{GrainStorageAdapter, ReminderRecord, ReminderSchedule};
 use super::types::{GrainEpoch, GrainError, GrainKey, ReminderId};
-use crate::{LocalTimerWheel, RawWord, TimerToken};
 
 /// Due reminder event produced by [`ReminderScheduler::poll_due`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,28 +27,21 @@ struct ScheduledEntry {
     key: GrainKey,
     epoch: GrainEpoch,
     record: ReminderRecord,
-    wheel_token: TimerToken,
     delivery: DeliveryState,
 }
 
-/// Manages durable `ReminderId`-keyed timers backed by [`crate::LocalTimerWheel`] and storage fencing.
+/// Orders durable reminders by deadline and matches acknowledgements to local deliveries.
+#[derive(Default)]
 pub struct ReminderScheduler {
-    wheel: LocalTimerWheel,
-    heap: BinaryHeap<Reverse<(u64, ReminderId)>>,
+    deadlines: BTreeSet<(u64, ReminderId)>,
     entries: HashMap<ReminderId, ScheduledEntry>,
-    next_slot_id: u64,
 }
 
 impl ReminderScheduler {
-    /// Construct a scheduler anchored at `now_ms`.
+    /// Construct an empty scheduler. Each poll supplies the current time.
     #[must_use]
-    pub fn new(now_ms: u64) -> Self {
-        Self {
-            wheel: LocalTimerWheel::new(now_ms),
-            heap: BinaryHeap::new(),
-            entries: HashMap::new(),
-            next_slot_id: 1,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Number of tracked active reminders (including in-flight deliveries awaiting ack).
@@ -59,25 +50,13 @@ impl ReminderScheduler {
         self.entries.len()
     }
 
-    /// Next scheduled due timestamp across all non-in-flight reminders.
+    /// Next dispatch or storage retry deadline.
     #[must_use]
     pub fn peek_next_due_ms(&self) -> Option<u64> {
-        self.heap
-            .iter()
-            .filter(|Reverse((due, id))| {
-                self.entries.get(id).is_some_and(|entry| {
-                    entry.record.schedule.next_due_epoch_ms() == *due
-                        && matches!(
-                            entry.delivery,
-                            DeliveryState::Scheduled | DeliveryState::AckPending
-                        )
-                })
-            })
-            .map(|Reverse((due, _))| *due)
-            .min()
+        self.deadlines.first().map(|&(due, _)| due)
     }
 
-    /// Persist `reminder` under `epoch` fencing and arm it on [`LocalTimerWheel`].
+    /// Persist `reminder` under `epoch` fencing and schedule it locally.
     pub fn register_and_persist(
         &mut self,
         store: &dyn GrainStorageAdapter,
@@ -104,19 +83,16 @@ impl ReminderScheduler {
             }
         }
         if let Some(old) = self.entries.remove(&id) {
-            self.wheel.cancel(old.wheel_token);
+            self.deadlines
+                .remove(&(old.record.schedule.next_due_epoch_ms(), id));
         }
-        let slot_id = self.next_slot_id;
-        self.next_slot_id = self.next_slot_id.saturating_add(1);
-        let wheel_token = self.wheel.schedule_at(due_ms, slot_id);
-        self.heap.push(Reverse((due_ms, id)));
+        self.deadlines.insert((due_ms, id));
         self.entries.insert(
             id,
             ScheduledEntry {
                 key,
                 epoch,
                 record: reminder,
-                wheel_token,
                 delivery: DeliveryState::Scheduled,
             },
         );
@@ -129,7 +105,7 @@ impl ReminderScheduler {
             && entry.record.schedule.next_due_epoch_ms() == due_ms
         {
             entry.delivery = DeliveryState::Scheduled;
-            self.heap.push(Reverse((due_ms, id)));
+            self.deadlines.insert((due_ms, id));
         }
     }
 
@@ -153,29 +129,20 @@ impl ReminderScheduler {
         Ok(count)
     }
 
-    /// Advance the timer wheel to `now_ms`. Return due reminders for dispatch
-    /// and committed deliveries whose storage acknowledgement needs a retry.
+    /// Return reminders due for dispatch and committed deliveries whose storage
+    /// acknowledgement needs a retry.
     pub fn poll_due(&mut self, now_ms: u64) -> (Vec<DueReminder>, Vec<DueReminder>) {
-        let mut wheel_expired: Vec<RawWord> = Vec::new();
-        self.wheel.advance_to(now_ms, &mut wheel_expired);
-
         let mut due_list = Vec::new();
         let mut ack_list = Vec::new();
-        while let Some(Reverse((due_ms, id))) = self.heap.peek().copied() {
+        while let Some(&(due_ms, id)) = self.deadlines.first() {
             if due_ms > now_ms {
                 break;
             }
-            self.heap.pop();
-            let Some(entry) = self.entries.get_mut(&id) else {
-                continue;
-            };
-            let current_due = entry.record.schedule.next_due_epoch_ms();
-            if current_due != due_ms {
-                continue;
-            }
+            self.deadlines.pop_first();
+            let entry = self.entries.get_mut(&id).expect("scheduled reminder");
+            debug_assert_eq!(entry.record.schedule.next_due_epoch_ms(), due_ms);
             let list = match entry.delivery {
                 DeliveryState::Scheduled => {
-                    self.wheel.cancel(entry.wheel_token);
                     entry.delivery = DeliveryState::Dispatching;
                     &mut due_list
                 }
@@ -183,7 +150,9 @@ impl ReminderScheduler {
                     entry.delivery = DeliveryState::Acknowledging;
                     &mut ack_list
                 }
-                DeliveryState::Dispatching | DeliveryState::Acknowledging => continue,
+                DeliveryState::Dispatching | DeliveryState::Acknowledging => {
+                    unreachable!("in-flight reminder queued")
+                }
             };
             list.push(DueReminder {
                 key: entry.key.clone(),
@@ -196,7 +165,8 @@ impl ReminderScheduler {
     }
 
     /// Acknowledge a delivered reminder turn after commit: deletes `OneShot` reminders or
-    /// advances `Repeating` reminders to `next_due_epoch_ms + interval_ms` in storage and locally.
+    /// advances a repeating reminder in storage and locally. A repeating
+    /// reminder with no representable next deadline is deleted after delivery.
     pub fn ack_delivery(
         &mut self,
         store: &dyn GrainStorageAdapter,
@@ -204,18 +174,22 @@ impl ReminderScheduler {
         epoch: GrainEpoch,
         reminder_id: ReminderId,
     ) -> Result<(), GrainError> {
-        let Some(existing) = self
-            .entries
-            .get_mut(&reminder_id)
-            .filter(|entry| &entry.key == key)
-        else {
+        let Some(existing) = self.entries.get_mut(&reminder_id) else {
             return Err(GrainError::ReminderNotFound(reminder_id));
         };
+        if &existing.key != key
+            || !matches!(
+                existing.delivery,
+                DeliveryState::Dispatching | DeliveryState::Acknowledging
+            )
+        {
+            return Err(GrainError::ReminderNotFound(reminder_id));
+        }
         let due_ms = existing.record.schedule.next_due_epoch_ms();
         if epoch < existing.epoch {
             if existing.delivery == DeliveryState::Acknowledging {
                 existing.delivery = DeliveryState::AckPending;
-                self.heap.push(Reverse((due_ms, reminder_id)));
+                self.deadlines.insert((due_ms, reminder_id));
             }
             return Err(super::types::StaleEpoch {
                 attempted_epoch: epoch.as_u64(),
@@ -228,27 +202,27 @@ impl ReminderScheduler {
             ReminderSchedule::Repeating {
                 next_due_epoch_ms,
                 interval_ms,
-            } => Some(next_due_epoch_ms.saturating_add(interval_ms.max(1))),
+            } => next_due_epoch_ms.checked_add(interval_ms.max(1)),
         };
 
         match store.ack_or_advance_reminder(key, epoch.as_u64(), reminder_id, next_due) {
-            Ok(_) => {}
+            Ok(true) => {}
+            Ok(false) => {
+                self.entries.remove(&reminder_id);
+                return Err(GrainError::ReminderNotFound(reminder_id));
+            }
             Err(err) => {
                 if matches!(err, super::types::StorageError::StaleEpoch(_)) {
-                    self.wheel.cancel(existing.wheel_token);
                     self.entries.remove(&reminder_id);
                 } else {
                     existing.epoch = epoch;
-                    if existing.delivery != DeliveryState::AckPending {
-                        existing.delivery = DeliveryState::AckPending;
-                        self.heap.push(Reverse((due_ms, reminder_id)));
-                    }
+                    existing.delivery = DeliveryState::AckPending;
+                    self.deadlines.insert((due_ms, reminder_id));
                 }
                 return Err(err.into());
             }
         }
 
-        self.wheel.cancel(existing.wheel_token);
         if let Some(new_due) = next_due {
             if let ReminderSchedule::Repeating {
                 next_due_epoch_ms, ..
@@ -258,17 +232,14 @@ impl ReminderScheduler {
             }
             existing.epoch = epoch;
             existing.delivery = DeliveryState::Scheduled;
-            let slot_id = self.next_slot_id;
-            self.next_slot_id = self.next_slot_id.saturating_add(1);
-            existing.wheel_token = self.wheel.schedule_at(new_due, slot_id);
-            self.heap.push(Reverse((new_due, reminder_id)));
+            self.deadlines.insert((new_due, reminder_id));
         } else {
             self.entries.remove(&reminder_id);
         }
         Ok(())
     }
 
-    /// Cancel an existing reminder in storage and on the local wheel.
+    /// Cancel an existing reminder in storage and remove any matching local delivery.
     pub fn cancel(
         &mut self,
         store: &dyn GrainStorageAdapter,
@@ -278,8 +249,13 @@ impl ReminderScheduler {
     ) -> Result<bool, GrainError> {
         let existed_in_store =
             store.ack_or_advance_reminder(key, epoch.as_u64(), reminder_id, None)?;
-        if let Some(removed) = self.entries.remove(&reminder_id) {
-            self.wheel.cancel(removed.wheel_token);
+        if let Some(entry) = self.entries.get(&reminder_id)
+            && &entry.key == key
+            && entry.epoch <= epoch
+        {
+            self.deadlines
+                .remove(&(entry.record.schedule.next_due_epoch_ms(), reminder_id));
+            self.entries.remove(&reminder_id);
             return Ok(true);
         }
         Ok(existed_in_store)

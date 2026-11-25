@@ -3745,10 +3745,6 @@ pub(crate) fn alloc_grain_info_map_on_bif<'call>(
             env.alloc_i64(i64::from(info.activations_in_flight)),
         ),
         (
-            env.intern_atom("activations_queued")?,
-            env.alloc_i64(info.activations_queued as i64),
-        ),
-        (
             env.intern_atom("fast_lane_restores")?,
             env.alloc_i64(info.fast_lane_restores as i64),
         ),

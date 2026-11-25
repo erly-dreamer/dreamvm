@@ -1,8 +1,7 @@
 //! Single-activation arbiter shard, quorum lease fence, activation backpressure, and stateless worker pool.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use dreamvm_core_word::RawWord;
@@ -10,21 +9,15 @@ use dreamvm_core_word::RawWord;
 use super::directory::{GrainDirectory, GrainResidence};
 use super::storage::{GrainStorageAdapter, LoadedGrainRecord};
 use super::types::{
-    DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DurabilityMode, GrainEpoch, GrainError, GrainKey,
-    GrainOptions, PartitionPolicy,
+    ActivationMode, DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DurabilityMode, GrainEpoch, GrainError,
+    GrainKey, GrainOptions, PartitionPolicy,
 };
-
-#[derive(Debug)]
-struct SemaphoreState {
-    in_flight: u32,
-    queued_keys: VecDeque<GrainKey>,
-}
 
 /// Bounded per-node concurrent activation limiter preventing reactivation storms.
 #[derive(Debug)]
 pub struct ActivationSemaphore {
     limit: u32,
-    state: Mutex<SemaphoreState>,
+    in_flight: Mutex<u32>,
 }
 
 /// RAII permit releasing one slot in [`ActivationSemaphore`] when dropped.
@@ -35,8 +28,12 @@ pub struct ActivationPermit<'a> {
 
 impl Drop for ActivationPermit<'_> {
     fn drop(&mut self) {
-        let mut guard = self.sem.state.lock().expect("activation sem lock poisoned");
-        guard.in_flight = guard.in_flight.saturating_sub(1);
+        let mut in_flight = self
+            .sem
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *in_flight -= 1;
     }
 }
 
@@ -52,10 +49,7 @@ impl ActivationSemaphore {
     pub fn new(limit: u32) -> Self {
         Self {
             limit: limit.max(1),
-            state: Mutex::new(SemaphoreState {
-                in_flight: 0,
-                queued_keys: VecDeque::new(),
-            }),
+            in_flight: Mutex::new(0),
         }
     }
 
@@ -68,65 +62,47 @@ impl ActivationSemaphore {
     /// Current in-flight activation count.
     #[must_use]
     pub fn in_flight(&self) -> u32 {
-        self.state
-            .lock()
-            .expect("activation sem lock poisoned")
+        *self
             .in_flight
-    }
-
-    /// Current queued waiter count.
-    #[must_use]
-    pub fn queued_len(&self) -> usize {
-        self.state
             .lock()
-            .expect("activation sem lock poisoned")
-            .queued_keys
-            .len()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Attempt to acquire an activation slot immediately, returning `Err(ActivationQueueFull)` if full.
+    /// Attempt to acquire an activation slot immediately.
     pub fn try_acquire(&self) -> Result<ActivationPermit<'_>, GrainError> {
-        let mut guard = self.state.lock().expect("activation sem lock poisoned");
-        if guard.in_flight >= self.limit {
+        self.try_acquire_with_limit(self.limit)
+    }
+
+    fn try_acquire_with_limit(&self, limit: u32) -> Result<ActivationPermit<'_>, GrainError> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *in_flight >= self.limit.min(limit.max(1)) {
             return Err(GrainError::ActivationQueueFull);
         }
-        guard.in_flight += 1;
+        *in_flight += 1;
         Ok(ActivationPermit { sem: self })
     }
+}
 
-    /// Try to acquire a slot; if saturated, record `key` in the bounded wakeup backlog.
-    pub fn try_acquire_or_enqueue(
-        &self,
-        key: &GrainKey,
-        max_queue: usize,
-    ) -> Result<ActivationPermit<'_>, GrainError> {
-        let mut guard = self.state.lock().expect("activation sem lock poisoned");
-        if guard.in_flight < self.limit {
-            guard.in_flight += 1;
-            return Ok(ActivationPermit { sem: self });
-        }
-        if guard.queued_keys.len() < max_queue && !guard.queued_keys.contains(key) {
-            guard.queued_keys.push_back(key.clone());
-        }
-        Err(GrainError::ActivationQueueFull)
-    }
+#[derive(Debug)]
+struct LeaseState {
+    configured_voters: u32,
+    live_voters: u32,
+    last_renewed_ms: u64,
+}
 
-    /// Pop the next queued grain key once capacity frees up.
-    pub fn pop_queued(&self) -> Option<GrainKey> {
-        self.state
-            .lock()
-            .expect("activation sem lock poisoned")
-            .queued_keys
-            .pop_front()
+impl LeaseState {
+    fn has_quorum(&self) -> bool {
+        self.configured_voters <= 1 || self.live_voters > self.configured_voters / 2
     }
 }
 
 /// Majority-quorum membership and time-bounded lease guard for `PartitionPolicy::Consistency`.
 #[derive(Debug)]
 pub struct QuorumLease {
-    configured_voters: AtomicU32,
-    live_voters: AtomicU32,
-    last_renewed_ms: AtomicU64,
+    state: Mutex<LeaseState>,
 }
 
 impl QuorumLease {
@@ -134,9 +110,11 @@ impl QuorumLease {
     #[must_use]
     pub fn new(configured_voters: u32, live_voters: u32, now_ms: u64) -> Self {
         Self {
-            configured_voters: AtomicU32::new(configured_voters.max(1)),
-            live_voters: AtomicU32::new(live_voters),
-            last_renewed_ms: AtomicU64::new(now_ms),
+            state: Mutex::new(LeaseState {
+                configured_voters: configured_voters.max(1),
+                live_voters,
+                last_renewed_ms: now_ms,
+            }),
         }
     }
 
@@ -146,62 +124,53 @@ impl QuorumLease {
         Self::new(1, 1, now_ms)
     }
 
-    /// Update cluster voter counts (e.g., on membership change or partition).
+    /// Publish the voter counts together, retaining the last renewal timestamp.
     pub fn set_voters(&self, configured_voters: u32, live_voters: u32) {
-        self.configured_voters
-            .store(configured_voters.max(1), Ordering::Release);
-        self.live_voters.store(live_voters, Ordering::Release);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.configured_voters = configured_voters.max(1);
+        state.live_voters = live_voters;
     }
 
-    /// Renew lease timestamp after confirmed majority contact at `now_ms`.
+    /// Publish live voters and the renewal timestamp after confirmed majority contact.
     pub fn renew(&self, live_voters: u32, now_ms: u64) {
-        self.live_voters.store(live_voters, Ordering::Release);
-        self.last_renewed_ms.store(now_ms, Ordering::Release);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.live_voters = live_voters;
+        state.last_renewed_ms = now_ms;
     }
 
-    /// Returns `true` when `configured_voters <= 1` or `live_voters * 2 > configured_voters`.
+    /// Whether the lease's current voter counts have a majority.
     #[must_use]
     pub fn has_quorum(&self) -> bool {
-        let configured = self.configured_voters.load(Ordering::Acquire);
-        let live = self.live_voters.load(Ordering::Acquire);
-        configured <= 1 || live.saturating_mul(2) > configured
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .has_quorum()
     }
 
-    /// Returns `true` if quorum holds and `now_ms - last_renewed_ms <= lease_ttl`.
+    /// Whether the current majority and renewal timestamp admit a consistency turn.
     #[must_use]
     pub fn is_lease_valid(&self, lease_ttl: Duration, now_ms: u64) -> bool {
-        let configured = self.configured_voters.load(Ordering::Acquire);
-        if configured <= 1 {
-            return true;
-        }
-        if !self.has_quorum() {
-            return false;
-        }
-        let ttl_ms = u64::try_from(lease_ttl.as_millis()).unwrap_or(u64::MAX);
-        let last = self.last_renewed_ms.load(Ordering::Acquire);
-        now_ms.saturating_sub(last) <= ttl_ms
+        self.check_policy(PartitionPolicy::Consistency { lease_ttl }, now_ms)
+            .is_ok()
     }
 
     /// Enforce `PartitionPolicy` at `now_ms`, returning `MinorityPartition` or `LeaseExpired`.
     pub fn check_policy(&self, policy: PartitionPolicy, now_ms: u64) -> Result<(), GrainError> {
-        match policy {
-            PartitionPolicy::Availability => Ok(()),
-            PartitionPolicy::Consistency { lease_ttl } => {
-                let configured = self.configured_voters.load(Ordering::Acquire);
-                if configured <= 1 {
-                    return Ok(());
-                }
-                if !self.has_quorum() {
-                    return Err(GrainError::MinorityPartition);
-                }
-                let ttl_ms = u64::try_from(lease_ttl.as_millis()).unwrap_or(u64::MAX);
-                let last = self.last_renewed_ms.load(Ordering::Acquire);
-                if now_ms.saturating_sub(last) > ttl_ms {
-                    return Err(GrainError::LeaseExpired);
-                }
-                Ok(())
-            }
+        let PartitionPolicy::Consistency { lease_ttl } = policy else {
+            return Ok(());
+        };
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.configured_voters <= 1 {
+            return Ok(());
         }
+        if !state.has_quorum() {
+            return Err(GrainError::MinorityPartition);
+        }
+        let elapsed = now_ms.checked_sub(state.last_renewed_ms);
+        if elapsed.is_none_or(|ms| u128::from(ms) > lease_ttl.as_millis()) {
+            return Err(GrainError::LeaseExpired);
+        }
+        Ok(())
     }
 }
 
@@ -247,6 +216,8 @@ impl StatelessWorkerPool {
     }
 
     /// Ensure at least `desired.min(max_local_workers)` workers exist and select one round-robin.
+    ///
+    /// The factory runs with the pool locked and must complete without reentering it.
     pub fn select_or_spawn<F>(&self, desired: u32, mut spawn_worker: F) -> RawWord
     where
         F: FnMut(usize) -> RawWord,
@@ -284,7 +255,7 @@ pub struct ArbiterActivationResult {
 #[derive(Debug)]
 pub struct ArbiterShard {
     ring_view_epoch: AtomicU32,
-    arbiter_seq: AtomicU32,
+    epoch: AtomicU64,
     quorum: Arc<QuorumLease>,
     semaphore: Arc<ActivationSemaphore>,
     directory: Arc<GrainDirectory>,
@@ -301,7 +272,7 @@ impl ArbiterShard {
     ) -> Self {
         Self {
             ring_view_epoch: AtomicU32::new(ring_view_epoch),
-            arbiter_seq: AtomicU32::new(0),
+            epoch: AtomicU64::new(GrainEpoch::volatile(ring_view_epoch, 0).as_u64()),
             quorum,
             semaphore,
             directory,
@@ -316,7 +287,11 @@ impl ArbiterShard {
 
     /// Advance `ring_view_epoch` when membership view changes or a node rejoins under a new `creation`.
     pub fn set_ring_view_epoch(&self, view_epoch: u32) {
-        self.ring_view_epoch.store(view_epoch, Ordering::Release);
+        self.epoch.fetch_max(
+            GrainEpoch::volatile(view_epoch, 0).as_u64(),
+            Ordering::AcqRel,
+        );
+        self.ring_view_epoch.fetch_max(view_epoch, Ordering::AcqRel);
     }
 
     /// Shared quorum lease tracker.
@@ -367,15 +342,17 @@ impl ArbiterShard {
             });
         }
 
-        let _permit = self.semaphore.try_acquire_or_enqueue(key, 4096)?;
+        let _permit = match options.activation {
+            ActivationMode::Single {
+                max_concurrent_activations,
+            } => self
+                .semaphore
+                .try_acquire_with_limit(max_concurrent_activations)?,
+            ActivationMode::StatelessWorker { .. } => self.semaphore.try_acquire()?,
+        };
 
         let (residence, activation) = self.directory.locate_or_insert(key, || {
-            let view = self.ring_view_epoch.load(Ordering::Acquire);
-            let seq = self
-                .arbiter_seq
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
-            let min_epoch = GrainEpoch::volatile(view, seq);
+            let min_epoch = GrainEpoch(self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
 
             let (epoch, loaded) = match options.durability {
                 DurabilityMode::None => (min_epoch, None),
@@ -401,5 +378,61 @@ impl ArbiterShard {
             was_existing: activation.is_none(),
             loaded: activation.flatten(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grain::InMemoryGrainStore;
+
+    #[test]
+    fn activation_epoch_carries_without_changing_the_reported_view() {
+        let arbiter = ArbiterShard::new(
+            5,
+            Arc::new(GrainDirectory::new()),
+            Arc::new(QuorumLease::single_node(0)),
+            Arc::new(ActivationSemaphore::new(1)),
+        );
+        arbiter.epoch.store(
+            GrainEpoch::volatile(5, u32::MAX - 1).as_u64(),
+            Ordering::Relaxed,
+        );
+        let store = InMemoryGrainStore::new();
+        let key = GrainKey::from_static("epochs", b"volatile");
+        let activate = || {
+            arbiter.locate_or_activate(&key, GrainOptions::single(), &store, 0, |_| {
+                (RawWord::pid(1, 0), 0, 1)
+            })
+        };
+        assert_eq!(
+            activate().unwrap().residence.epoch,
+            GrainEpoch::volatile(5, u32::MAX)
+        );
+        arbiter.directory.invalidate(&key);
+        arbiter.set_ring_view_epoch(5);
+        assert_eq!(
+            activate().unwrap().residence.epoch,
+            GrainEpoch::volatile(6, 0)
+        );
+        assert_eq!(arbiter.ring_view_epoch(), 5);
+        arbiter.directory.invalidate(&key);
+        arbiter.set_ring_view_epoch(6);
+        assert_eq!(arbiter.ring_view_epoch(), 6);
+        assert_eq!(
+            activate().unwrap().residence.epoch,
+            GrainEpoch::volatile(6, 1)
+        );
+    }
+
+    #[test]
+    fn lease_can_renew_after_a_backwards_clock_step() {
+        let quorum = QuorumLease::new(3, 3, 100);
+        let ttl = Duration::from_millis(10);
+        assert!(!quorum.is_lease_valid(ttl, 99));
+        quorum.renew(2, 99);
+        assert!(quorum.is_lease_valid(ttl, 99));
+        assert!(quorum.is_lease_valid(ttl, 109));
+        assert!(!quorum.is_lease_valid(ttl, 110));
     }
 }

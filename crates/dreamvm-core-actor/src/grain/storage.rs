@@ -100,7 +100,8 @@ impl JournalRecord {
     }
 
     /// Monotonic within-turn ordering key: `0` for `TurnStart`, `effect_idx + 1` for
-    /// `EffectCompletion`, `u32::MAX` for `TurnCommit`.
+    /// `EffectCompletion`, `u32::MAX` for `TurnCommit`. Storage reserves the
+    /// two highest effect ordinals so they cannot overlap the commit position.
     #[must_use]
     pub const fn step_order(&self) -> u32 {
         match *self {
@@ -184,14 +185,17 @@ pub struct ListKeysPage {
 pub trait GrainStorageAdapter: Send + Sync + 'static {
     /// Atomically bump `max_epoch = max(max_epoch + 1, min_next_epoch)` and load the
     /// latest snapshot, trailing journal entries, and active reminders.
+    /// Returns an error when the fence cannot advance.
     fn fence_bump_and_load(
         &self,
         key: &GrainKey,
         min_next_epoch: u64,
     ) -> Result<LoadedGrainRecord, StorageError>;
 
-    /// Atomically store `snapshot` and prune journal records with `turn_seq <= prune_journal_through`
-    /// if and only if `epoch == fence.max_epoch`.
+    /// Atomically store a snapshot from the current fence, without moving its
+    /// turn sequence backward, and prune through `prune_journal_through`.
+    /// Callers that prune beyond the snapshot sequence own replacement of the
+    /// pruned history, as in offline schema rewrite.
     fn put_snapshot(
         &self,
         key: &GrainKey,
@@ -217,8 +221,11 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
         reminder: &ReminderRecord,
     ) -> Result<(), StorageError>;
 
-    /// Acknowledge delivery of `reminder_id`: delete when `next_due_ms` is `None`, or
-    /// advance `next_due_epoch_ms` when `Some(next_due_ms)` (`Repeating`).
+    /// Delete the reminder when `next_due_ms` is `None`, or move a repeating
+    /// reminder forward. Repeating the stored deadline succeeds so a caller
+    /// can retry after losing the acknowledgement. Returns `false` if the
+    /// reminder is absent or its stored deadline is later than the supplied
+    /// deadline. The caller owns matching the in-flight delivery.
     fn ack_or_advance_reminder(
         &self,
         key: &GrainKey,
@@ -235,6 +242,7 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
     ) -> Result<Vec<(GrainKey, ReminderRecord)>, StorageError>;
 
     /// Persist a minority-partition branch record (`PartitionPolicy::Availability`).
+    /// The branch ID and its provenance ID must match.
     fn put_branch(&self, key: &GrainKey, branch: &BranchRecord) -> Result<(), StorageError>;
 
     /// List unmerged minority branches for `key`.
@@ -243,7 +251,11 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
     /// Delete a reconciled branch for `key`.
     fn delete_branch(&self, key: &GrainKey, branch_id: BranchId) -> Result<bool, StorageError>;
 
-    /// Paginate stored grain keys of `grain_type` for background schema compaction (`rewrite/1`).
+    /// Paginate stored grain keys of `grain_type` for background schema compaction.
+    /// Start at cursor zero and feed each returned cursor back to the same adapter.
+    /// The built-in stores use offsets into the current sorted keys, including
+    /// fence-only and branch-only keys. Concurrent key insertion can shift
+    /// offsets between calls. Use a quiescent store for a complete traversal.
     fn list_keys_by_type(
         &self,
         grain_type: &Atom,
@@ -253,7 +265,7 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
 }
 
 /// Shared per-grain mutable state and epoch/monotonicity validation used by storage backends.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct GrainRecordState {
     pub max_epoch: u64,
     pub snapshot: Option<SnapshotRecord>,
@@ -263,7 +275,22 @@ pub(crate) struct GrainRecordState {
 }
 
 impl GrainRecordState {
-    pub fn check_epoch(&self, attempted_epoch: u64) -> Result<(), StorageError> {
+    pub(super) fn fenced_record<'a>(
+        records: &'a mut BTreeMap<GrainKey, Self>,
+        key: &GrainKey,
+        epoch: u64,
+    ) -> Result<&'a mut Self, StorageError> {
+        let record = records
+            .get_mut(key)
+            .ok_or(StorageError::StaleEpoch(StaleEpoch {
+                attempted_epoch: epoch,
+                current_epoch: 0,
+            }))?;
+        record.check_epoch(epoch)?;
+        Ok(record)
+    }
+
+    pub(super) fn check_epoch(&self, attempted_epoch: u64) -> Result<(), StorageError> {
         if attempted_epoch == 0 || attempted_epoch != self.max_epoch {
             return Err(StorageError::StaleEpoch(StaleEpoch {
                 attempted_epoch,
@@ -273,38 +300,65 @@ impl GrainRecordState {
         Ok(())
     }
 
-    pub fn fence_bump_and_load(&mut self, min_next_epoch: u64) -> LoadedGrainRecord {
-        let next = self.max_epoch.saturating_add(1).max(min_next_epoch).max(1);
-        self.max_epoch = next;
+    pub(super) fn next_epoch(current: u64, minimum: u64) -> Result<u64, StorageError> {
+        current
+            .checked_add(1)
+            .map(|epoch| epoch.max(minimum))
+            .ok_or_else(|| StorageError::CorruptData("grain storage fence exhausted".into()))
+    }
+
+    pub(super) fn publish_fence(&mut self, epoch: u64) -> LoadedGrainRecord {
+        self.max_epoch = epoch;
         LoadedGrainRecord {
-            epoch: next,
+            epoch,
             snapshot: self.snapshot.clone(),
             journal: self.journal.clone(),
             reminders: self.reminders.values().cloned().collect(),
         }
     }
 
-    pub fn apply_put_snapshot(
-        &mut self,
+    pub(super) fn check_snapshot_write(
+        &self,
         epoch: u64,
         snapshot: &SnapshotRecord,
-        prune_journal_through: u64,
     ) -> Result<(), StorageError> {
-        self.check_epoch(epoch)?;
+        if snapshot.epoch != epoch {
+            return Err(StorageError::CorruptData(
+                "snapshot epoch differs from its writer fence".into(),
+            ));
+        }
+        self.check_snapshot(snapshot)
+    }
+
+    pub(super) fn check_snapshot(&self, snapshot: &SnapshotRecord) -> Result<(), StorageError> {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|prev| prev.last_turn_seq > snapshot.last_turn_seq)
+        {
+            return Err(StorageError::CorruptData(
+                "snapshot turn sequence regresses".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_put_snapshot(
+        &mut self,
+        snapshot: &SnapshotRecord,
+        prune_journal_through: u64,
+    ) {
         self.snapshot = Some(snapshot.clone());
         let pruned = self
             .journal
             .partition_point(|entry| entry.turn_seq() <= prune_journal_through);
         self.journal.drain(..pruned);
-        Ok(())
     }
 
-    pub fn apply_append_journal(
-        &mut self,
-        epoch: u64,
+    pub(super) fn check_journal_append(
+        &self,
         records: &[JournalRecord],
     ) -> Result<(), StorageError> {
-        self.check_epoch(epoch)?;
         let mut cursor = self
             .journal
             .last()
@@ -312,6 +366,12 @@ impl GrainRecordState {
             .or_else(|| self.snapshot.as_ref().map(|s| (s.last_turn_seq, u32::MAX)));
 
         for rec in records {
+            if matches!(rec, JournalRecord::EffectCompletion { effect_idx, .. } if *effect_idx >= u32::MAX - 1)
+            {
+                return Err(StorageError::CorruptData(
+                    "journal effect ordinal exhausted".into(),
+                ));
+            }
             let next_pos = (rec.turn_seq(), rec.step_order());
             if let Some((last_seq, last_step)) = cursor
                 && next_pos <= (last_seq, last_step)
@@ -325,42 +385,47 @@ impl GrainRecordState {
             }
             cursor = Some(next_pos);
         }
-        self.journal.extend(records.iter().cloned());
         Ok(())
     }
 
-    pub fn apply_put_reminder(
-        &mut self,
-        epoch: u64,
-        reminder: &ReminderRecord,
-    ) -> Result<(), StorageError> {
-        self.check_epoch(epoch)?;
-        self.reminders
-            .insert(reminder.reminder_id, reminder.clone());
-        Ok(())
-    }
-
-    pub fn apply_ack_or_advance_reminder(
-        &mut self,
-        epoch: u64,
+    pub(super) fn check_reminder_ack(
+        &self,
         reminder_id: ReminderId,
         next_due_ms: Option<u64>,
     ) -> Result<bool, StorageError> {
-        self.check_epoch(epoch)?;
-        match next_due_ms {
-            None => Ok(self.reminders.remove(&reminder_id).is_some()),
-            Some(next_ms) => {
-                let Some(existing) = self.reminders.get_mut(&reminder_id) else {
-                    return Ok(false);
-                };
-                match &mut existing.schedule {
-                    ReminderSchedule::OneShot { due_epoch_ms } => *due_epoch_ms = next_ms,
-                    ReminderSchedule::Repeating {
-                        next_due_epoch_ms, ..
-                    } => *next_due_epoch_ms = next_ms,
-                }
-                Ok(true)
-            }
+        let Some(existing) = self.reminders.get(&reminder_id) else {
+            return Ok(false);
+        };
+        match (next_due_ms, existing.schedule) {
+            (None, _) => Ok(true),
+            (
+                Some(next_ms),
+                ReminderSchedule::Repeating {
+                    next_due_epoch_ms, ..
+                },
+            ) => Ok(next_ms >= next_due_epoch_ms),
+            (Some(_), ReminderSchedule::OneShot { .. }) => Err(StorageError::CorruptData(
+                "cannot advance a one-shot reminder".into(),
+            )),
+        }
+    }
+
+    pub(super) fn apply_reminder_ack(&mut self, reminder_id: ReminderId, next_due_ms: Option<u64>) {
+        if let Some(next_ms) = next_due_ms {
+            let schedule = &mut self
+                .reminders
+                .get_mut(&reminder_id)
+                .expect("validated reminder")
+                .schedule;
+            let ReminderSchedule::Repeating {
+                next_due_epoch_ms, ..
+            } = schedule
+            else {
+                unreachable!("validated repeating reminder");
+            };
+            *next_due_epoch_ms = next_ms;
+        } else {
+            self.reminders.remove(&reminder_id);
         }
     }
 }

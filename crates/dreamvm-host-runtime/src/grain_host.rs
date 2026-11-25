@@ -315,8 +315,6 @@ pub struct GrainHostInfo {
     pub active_reminders: usize,
     /// Current in-flight wake count inside `ActivationSemaphore`.
     pub activations_in_flight: u32,
-    /// Current queued wake count inside `ActivationSemaphore`.
-    pub activations_queued: usize,
     /// Total wakes restored via `DREAM_GRAIN_SNAP_V1` `[RawWord]` fast-lane slice.
     pub fast_lane_restores: u64,
     /// Total wakes restored via portable ETF v131 fallback.
@@ -5110,7 +5108,7 @@ impl GrainHost {
             quorum,
             semaphore,
             arbiter,
-            reminders: Mutex::new(ReminderScheduler::new(now_ms)),
+            reminders: Mutex::new(ReminderScheduler::new()),
             local_branches: Mutex::new(HashMap::new()),
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             cluster_state: Mutex::new(None),
@@ -5475,7 +5473,6 @@ impl GrainHost {
             stale_epoch_kills: self.stale_epoch_kills.load(Ordering::Acquire),
             active_reminders,
             activations_in_flight: self.semaphore.in_flight(),
-            activations_queued: self.semaphore.queued_len(),
             fast_lane_restores: self.fast_lane_restores.load(Ordering::Acquire),
             etf_fallback_restores: self.etf_fallback_restores.load(Ordering::Acquire),
         }

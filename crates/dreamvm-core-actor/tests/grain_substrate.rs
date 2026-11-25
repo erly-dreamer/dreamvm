@@ -526,7 +526,7 @@ fn durable_reminders_oneshot_repeating_failover_and_stale_epoch() {
 
     let r_once = ReminderId(10);
     let r_rep = ReminderId(20);
-    let mut sched = ReminderScheduler::new(100);
+    let mut sched = ReminderScheduler::new();
     sched
         .register_and_persist(
             &store,
@@ -561,7 +561,7 @@ fn durable_reminders_oneshot_repeating_failover_and_stale_epoch() {
     assert!(sched.poll_due(250).0.is_empty());
 
     // Simulate arbiter failover before r_rep fires: fresh scheduler rehydrates shard!
-    let mut sched2 = ReminderScheduler::new(250);
+    let mut sched2 = ReminderScheduler::new();
     let rehydrated = sched2
         .rehydrate_shard(&store, key.shard_index(64), 64, |_| epoch1)
         .expect("rehydrate");
@@ -1113,15 +1113,8 @@ fn replay_rejects_non_sequential_effect_idx() {
         .expect("append gapped effect");
 
     let loaded2 = store.fence_bump_and_load(&key, 0).expect("wake 2");
-    let epoch2 = GrainEpoch(loaded2.epoch);
-    let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded2, 16).expect("cursor");
-    cursor.begin_next_replay_turn().expect("turn 1");
-
-    let err = cursor
-        .run_or_replay_effect(&key, epoch2, DurabilityMode::Journal, &store, || {
-            unreachable!("must not run live while mismatched EffectCompletion sits in queue")
-        })
-        .expect_err("mismatched effect_idx must return CorruptData");
+    let err = JournalReplayCursor::from_loaded(&loaded2, 16)
+        .expect_err("mismatched effect_idx must fail replay admission");
     assert!(matches!(
         err,
         GrainError::Storage(StorageError::CorruptData(_))
@@ -1394,4 +1387,486 @@ fn fs_wal_compacts_repeated_snapshots_without_journal_records() {
     let loaded = reopened.fence_bump_and_load(&key, epoch + 1).expect("load");
     assert_eq!(loaded.snapshot, Some(snapshot));
     assert!(loaded.journal.is_empty());
+}
+
+#[test]
+fn arbiter_refuses_saturation_and_releases_permits() {
+    let semaphore = Arc::new(ActivationSemaphore::new(2));
+    let arbiter = ArbiterShard::new(
+        1,
+        Arc::new(GrainDirectory::new()),
+        Arc::new(QuorumLease::single_node(0)),
+        Arc::clone(&semaphore),
+    );
+    let store = InMemoryGrainStore::new();
+    let options = GrainOptions::single().max_concurrent_activations(1);
+    let key = GrainKey::from_static("limits", b"busy");
+    let held = semaphore.try_acquire().expect("first slot");
+    let refusal =
+        arbiter.locate_or_activate(&key, options, &store, 0, |_| (RawWord::pid(1, 0), 0, 1));
+    assert!(matches!(refusal, Err(GrainError::ActivationQueueFull)));
+
+    let second = semaphore.try_acquire().expect("node still has capacity");
+    let refusal = arbiter.locate_or_activate(&key, GrainOptions::single(), &store, 0, |_| {
+        (RawWord::pid(1, 0), 0, 1)
+    });
+    assert!(matches!(refusal, Err(GrainError::ActivationQueueFull)));
+    drop((held, second));
+    assert!(
+        arbiter
+            .locate_or_activate(&key, options, &store, 0, |_| { (RawWord::pid(1, 0), 0, 1) })
+            .is_ok()
+    );
+}
+
+#[test]
+fn storage_refuses_fence_exhaustion_and_unowned_writes() {
+    let dir = TempDirGuard::new("fence_exhaustion");
+    let wal = FsWalGrainStore::open(&dir.0).expect("open WAL");
+    let mem = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("fence", b"a");
+    let unknown = GrainKey::from_static("fence", b"b");
+    for store in [&mem as &dyn GrainStorageAdapter, &wal] {
+        let snap = build_snapshot_record(
+            GrainEpoch(1),
+            0,
+            1,
+            SnapshotPayloadKind::OpaqueBytes,
+            Vec::new(),
+            &RequestDedupRing::new(0),
+        );
+        assert!(matches!(
+            store.put_snapshot(&unknown, 1, &snap, 0),
+            Err(StorageError::StaleEpoch(_))
+        ));
+        assert!(matches!(
+            store.append_journal(&unknown, 1, &[]),
+            Err(StorageError::StaleEpoch(_))
+        ));
+        assert!(
+            store
+                .list_keys_by_type(&key.grain_type, 0, 10)
+                .unwrap()
+                .keys
+                .is_empty()
+        );
+
+        assert_eq!(
+            store.fence_bump_and_load(&key, u64::MAX).unwrap().epoch,
+            u64::MAX
+        );
+        assert!(
+            matches!(
+                store.fence_bump_and_load(&key, 0),
+                Err(StorageError::CorruptData(_))
+            ),
+            "must report fence exhaustion as invalid storage state"
+        );
+    }
+    let len = wal.wal_file_len(&key).unwrap();
+    drop(wal);
+    let wal = FsWalGrainStore::open(&dir.0).unwrap();
+    assert!(matches!(
+        wal.fence_bump_and_load(&key, 0),
+        Err(StorageError::CorruptData(_))
+    ));
+    assert_eq!(wal.wal_file_len(&key).unwrap(), len);
+}
+
+#[test]
+fn storage_rejects_inconsistent_snapshot_and_reserved_effect_position() {
+    let dir = TempDirGuard::new("record_validation");
+    let wal = FsWalGrainStore::open(&dir.0).unwrap();
+    let mem = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("validation", b"a");
+    let mut snap = build_snapshot_record(
+        GrainEpoch(1),
+        1,
+        1,
+        SnapshotPayloadKind::OpaqueBytes,
+        Vec::new(),
+        &RequestDedupRing::new(0),
+    );
+    for store in [&mem as &dyn GrainStorageAdapter, &wal] {
+        store.fence_bump_and_load(&key, 0).unwrap();
+        snap.epoch = 2;
+        snap.last_turn_seq = 1;
+        assert!(store.put_snapshot(&key, 1, &snap, 1).is_err());
+        snap.epoch = 1;
+        store.put_snapshot(&key, 1, &snap, 1).unwrap();
+        snap.last_turn_seq = 0;
+        assert!(store.put_snapshot(&key, 1, &snap, 0).is_err());
+        let start = JournalRecord::TurnStart {
+            turn_seq: 2,
+            schema: 1,
+            request_id: None,
+            kind: JournalTurnKind::Cast,
+            payload: Vec::new(),
+        };
+        store.append_journal(&key, 1, &[start]).unwrap();
+        let effect = JournalRecord::EffectCompletion {
+            turn_seq: 2,
+            effect_idx: u32::MAX - 1,
+            result_bytes: Vec::new(),
+        };
+        assert!(store.append_journal(&key, 1, &[effect]).is_err());
+        let commit = JournalRecord::TurnCommit {
+            turn_seq: 2,
+            reply_bytes: Vec::new(),
+        };
+        store.append_journal(&key, 1, &[commit]).unwrap();
+    }
+    drop(wal);
+    FsWalGrainStore::open(&dir.0).expect("reopen validated history");
+}
+
+#[test]
+fn dropped_fence_refuses_and_dropped_ack_reports_record_presence() {
+    let store = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("fault", b"a");
+    let id = ReminderId(1);
+    store.faults().inject(
+        Some(FaultOp::FenceBumpAndLoad),
+        Some(key.clone()),
+        1,
+        FaultAction::DropWrite,
+    );
+    assert!(matches!(
+        store.fence_bump_and_load(&key, 0),
+        Err(StorageError::InjectedFault(_))
+    ));
+    assert_eq!(store.current_epoch(&key), 0);
+    store.fence_bump_and_load(&key, 0).unwrap();
+    store.faults().inject(
+        Some(FaultOp::AckReminder),
+        Some(key.clone()),
+        2,
+        FaultAction::DropWrite,
+    );
+    assert!(matches!(
+        store.ack_or_advance_reminder(&key, 2, id, None),
+        Err(StorageError::StaleEpoch(_))
+    ));
+    assert_eq!(store.ack_or_advance_reminder(&key, 1, id, None), Ok(false));
+}
+
+#[test]
+fn reminder_ack_requires_dispatch_and_does_not_rearm_missing_storage() {
+    let store = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("reminder", b"a");
+    let other = GrainKey::from_static("reminder", b"b");
+    let id = ReminderId(1);
+    let epoch = GrainEpoch(store.fence_bump_and_load(&key, 0).unwrap().epoch);
+    store.fence_bump_and_load(&other, 0).unwrap();
+    let mut scheduler = ReminderScheduler::new();
+    let mut record = ReminderRecord {
+        reminder_id: id,
+        name: "repeat".into(),
+        payload: Vec::new(),
+        schedule: ReminderSchedule::OneShot { due_epoch_ms: 10 },
+    };
+    scheduler
+        .register_and_persist(&store, key.clone(), epoch, record.clone())
+        .unwrap();
+    assert!(
+        store
+            .ack_or_advance_reminder(&key, epoch.0, id, Some(20))
+            .is_err()
+    );
+    assert!(scheduler.ack_delivery(&store, &key, epoch, id).is_err());
+    assert!(!scheduler.cancel(&store, &other, epoch, id).unwrap());
+    assert_eq!(scheduler.peek_next_due_ms(), Some(10));
+
+    record.schedule = ReminderSchedule::Repeating {
+        next_due_epoch_ms: 20,
+        interval_ms: 10,
+    };
+    scheduler
+        .register_and_persist(&store, key.clone(), epoch, record)
+        .unwrap();
+    assert_eq!(scheduler.peek_next_due_ms(), Some(20));
+    assert_eq!(scheduler.poll_due(20).0.len(), 1);
+    assert!(
+        store
+            .ack_or_advance_reminder(&key, epoch.0, id, None)
+            .unwrap()
+    );
+    assert!(scheduler.ack_delivery(&store, &key, epoch, id).is_err());
+    assert_eq!(scheduler.active_count(), 0);
+    assert_eq!(scheduler.peek_next_due_ms(), None);
+}
+
+#[test]
+fn fs_wal_truncates_a_complete_final_frame_with_bad_checksum() {
+    let dir = TempDirGuard::new("final_crc");
+    let key = GrainKey::from_static("corrupt", b"last");
+    let (wal_path, intact) = {
+        let store = FsWalGrainStore::open(&dir.0).unwrap();
+        store.fence_bump_and_load(&key, 0).unwrap();
+        let path = store.wal_path_for_key(&key);
+        let intact = fs::read(&path).unwrap();
+        store.fence_bump_and_load(&key, 0).unwrap();
+        (path, intact)
+    };
+    let mut bytes = fs::read(&wal_path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&wal_path, &bytes).unwrap();
+    let store = FsWalGrainStore::open(&dir.0).expect("recover through the intact frame");
+    assert_eq!(fs::read(wal_path).unwrap(), intact);
+    assert_eq!(store.fence_bump_and_load(&key, 0).unwrap().epoch, 2);
+}
+
+#[test]
+fn replay_preserves_upcast_progress_and_effect_position_on_errors() {
+    let store = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("retry", b"a");
+    let epoch = GrainEpoch(store.fence_bump_and_load(&key, 0).unwrap().epoch);
+    let start = JournalRecord::TurnStart {
+        turn_seq: 1,
+        schema: 1,
+        request_id: None,
+        kind: JournalTurnKind::Cast,
+        payload: vec![1],
+    };
+    store.append_journal(&key, epoch.0, &[start]).unwrap();
+    let loaded = store.fence_bump_and_load(&key, 0).unwrap();
+    let epoch = GrainEpoch(loaded.epoch);
+    let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded, 0).unwrap();
+    assert!(
+        cursor
+            .upcast_pending_entries(3, |schema, bytes| {
+                assert_eq!(bytes, &[schema as u8]);
+                if schema == 2 {
+                    return Err(GrainError::InvalidKey("upcast".into()));
+                }
+                Ok(vec![2])
+            })
+            .is_err()
+    );
+    cursor
+        .upcast_pending_entries(3, |schema, bytes| {
+            assert_eq!(bytes, &[schema as u8]);
+            Ok(vec![schema as u8 + 1])
+        })
+        .unwrap();
+    assert_eq!(cursor.begin_next_replay_turn().unwrap().payload, vec![3]);
+
+    store.faults().inject(
+        Some(FaultOp::AppendJournal),
+        Some(key.clone()),
+        1,
+        FaultAction::FailIo("effect".into()),
+    );
+    assert!(
+        cursor
+            .run_or_replay_effect(&key, epoch, DurabilityMode::Journal, &store, || Ok(vec![7]))
+            .is_err()
+    );
+    assert!(
+        !cursor.is_replaying(),
+        "failed append cannot supply a replay reply"
+    );
+    assert_eq!(
+        cursor
+            .run_or_replay_effect(&key, epoch, DurabilityMode::Journal, &store, || Ok(vec![8]))
+            .unwrap(),
+        vec![8]
+    );
+
+    store.faults().inject(
+        Some(FaultOp::AppendJournal),
+        Some(key.clone()),
+        1,
+        FaultAction::FailIo("commit".into()),
+    );
+    assert!(
+        cursor
+            .finish_turn(&key, epoch, DurabilityMode::Journal, true, &store, &[])
+            .is_err()
+    );
+    assert_eq!(
+        cursor.finish_turn(&key, epoch, DurabilityMode::Journal, true, &store, &[]),
+        Ok(1)
+    );
+    let loaded = store.fence_bump_and_load(&key, 0).unwrap();
+    assert!(matches!(
+        &loaded.journal[1],
+        JournalRecord::EffectCompletion { effect_idx: 0, result_bytes, .. }
+            if result_bytes == &[8]
+    ));
+}
+
+#[test]
+fn completion_without_a_primary_cannot_replace_a_dedup_reply() {
+    let mut ring = RequestDedupRing::new(1);
+    let mut inflight = InFlightDedup::new();
+    let id = RequestId(1);
+    assert_eq!(
+        inflight.admit_or_coalesce(&mut ring, id, ()),
+        DedupAdmission::ExecutePrimary
+    );
+    assert_eq!(
+        inflight.complete(&mut ring, id, &Ok(Arc::from(&b"first"[..]))),
+        vec![()]
+    );
+    assert!(
+        inflight
+            .complete(&mut ring, id, &Ok(Arc::from(&b"late"[..])))
+            .is_empty()
+    );
+    assert_eq!(ring.peek(id).unwrap().as_ref(), b"first");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_wal_rollback_refuses_writes_until_reopen() {
+    let dir = TempDirGuard::new("uncertain_append");
+    let key = GrainKey::from_static("wal", b"rollback");
+    let store = FsWalGrainStore::open(&dir.0).unwrap();
+    assert_eq!(store.fence_bump_and_load(&key, 0).unwrap().epoch, 1);
+    let wal = store.wal_path_for_key(&key);
+    let saved = wal.with_extension("saved");
+    fs::rename(&wal, &saved).unwrap();
+    std::os::unix::fs::symlink("/dev/full", &wal).unwrap();
+    assert!(
+        store
+            .fence_bump_and_load(&key, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("WAL rollback failed")
+    );
+    fs::rename(saved, wal).unwrap();
+    assert!(
+        store
+            .fence_bump_and_load(&key, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("reopen grain store")
+    );
+    drop(store);
+    let store = FsWalGrainStore::open(&dir.0).unwrap();
+    assert_eq!(store.fence_bump_and_load(&key, 0).unwrap().epoch, 2);
+}
+
+#[test]
+fn fs_wal_rejects_a_frame_in_the_wrong_shard() {
+    let dir = TempDirGuard::new("wrong_shard");
+    let key = GrainKey::from_static("wal", b"placement");
+    let wal = {
+        let store = FsWalGrainStore::open(&dir.0).unwrap();
+        store.fence_bump_and_load(&key, 0).unwrap();
+        store.wal_path_for_key(&key)
+    };
+    let wrong = (key.shard_index(64) + 1) % 64;
+    fs::rename(wal, dir.0.join(format!("shard_{wrong:02}")).join("wal.log")).unwrap();
+    assert!(matches!(
+        FsWalGrainStore::open(&dir.0),
+        Err(StorageError::CorruptData(_))
+    ));
+}
+
+#[test]
+fn replay_rejects_bad_turn_relationships_above_snapshot_frontier() {
+    let start = JournalRecord::TurnStart {
+        turn_seq: 2,
+        schema: 1,
+        request_id: None,
+        kind: JournalTurnKind::Call,
+        payload: Vec::new(),
+    };
+    let commit = JournalRecord::TurnCommit {
+        turn_seq: 2,
+        reply_bytes: Vec::new(),
+    };
+    let effect = JournalRecord::EffectCompletion {
+        turn_seq: 2,
+        effect_idx: 0,
+        result_bytes: Vec::new(),
+    };
+    let next = JournalRecord::TurnStart {
+        turn_seq: 3,
+        schema: 1,
+        request_id: None,
+        kind: JournalTurnKind::Call,
+        payload: Vec::new(),
+    };
+    let mut loaded = dreamvm_core_actor::grain::LoadedGrainRecord {
+        epoch: 1,
+        snapshot: Some(build_snapshot_record(
+            GrainEpoch(1),
+            1,
+            1,
+            SnapshotPayloadKind::OpaqueBytes,
+            Vec::new(),
+            &RequestDedupRing::new(0),
+        )),
+        journal: Vec::new(),
+        reminders: Vec::new(),
+    };
+    for journal in [
+        vec![commit.clone()],
+        vec![start.clone(), start.clone()],
+        vec![start.clone(), next],
+        vec![start.clone(), commit.clone(), commit.clone()],
+        vec![start, commit, effect],
+    ] {
+        loaded.journal = journal;
+        assert!(matches!(
+            JournalReplayCursor::from_loaded(&loaded, 0),
+            Err(GrainError::Storage(StorageError::CorruptData(_)))
+        ));
+    }
+}
+
+#[test]
+fn repeating_reminder_ack_retry_accepts_an_already_applied_advance() {
+    let store = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("reminder", b"retry");
+    let other = GrainKey::from_static("reminder", b"other");
+    let id = ReminderId(1);
+    let epoch = GrainEpoch(store.fence_bump_and_load(&key, 0).unwrap().epoch);
+    store.fence_bump_and_load(&other, 0).unwrap();
+    let reminder = ReminderRecord {
+        reminder_id: id,
+        name: "repeat".into(),
+        schedule: ReminderSchedule::Repeating {
+            next_due_epoch_ms: 10,
+            interval_ms: 10,
+        },
+        payload: Vec::new(),
+    };
+    store.put_reminder(&other, epoch.0, &reminder).unwrap();
+    let mut scheduler = ReminderScheduler::new();
+    scheduler
+        .register_and_persist(&store, key.clone(), epoch, reminder)
+        .unwrap();
+    assert_eq!(scheduler.poll_due(10).0.len(), 1);
+    assert_eq!(
+        scheduler.ack_delivery(&store, &other, epoch, id),
+        Err(GrainError::ReminderNotFound(id))
+    );
+    assert_eq!(
+        store.ack_or_advance_reminder(&other, epoch.0, id, Some(15)),
+        Ok(true),
+        "acknowledging the wrong owner must not advance its record"
+    );
+
+    store.faults().inject(
+        Some(FaultOp::AckReminder),
+        Some(key.clone()),
+        1,
+        FaultAction::FailIo("ack reply lost".into()),
+    );
+    assert!(scheduler.ack_delivery(&store, &key, epoch, id).is_err());
+    assert_eq!(
+        store.ack_or_advance_reminder(&key, epoch.0, id, Some(20)),
+        Ok(true)
+    );
+
+    let (dispatches, retries) = scheduler.poll_due(10);
+    assert!(dispatches.is_empty());
+    assert_eq!(retries.len(), 1);
+    scheduler.ack_delivery(&store, &key, epoch, id).unwrap();
+    assert_eq!(scheduler.peek_next_due_ms(), Some(20));
+    assert_eq!(scheduler.poll_due(20).0.len(), 1);
 }

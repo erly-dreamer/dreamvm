@@ -85,8 +85,9 @@ impl GrainKey {
 
 /// Monotonic incarnation epoch fencing a grain activation.
 ///
-/// For volatile (`DurabilityMode::None`) grains, packs `(ring_view_epoch, arbiter_seq)`
-/// so even rapid node restarts under the same `NodeName` remain strictly monotonic.
+/// For volatile (`DurabilityMode::None`) grains, the arbiter increments a
+/// counter seeded by the membership view. The counter may advance beyond
+/// the view that seeded it.
 /// For durable grains, minted atomically by `GrainStorageAdapter::fence_bump_and_load`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GrainEpoch(pub u64);
@@ -101,13 +102,13 @@ impl GrainEpoch {
         Self(((ring_view_epoch as u64) << 32) | (arbiter_seq as u64))
     }
 
-    /// Extract the upper 32-bit `ring_view_epoch` component.
+    /// Extract the upper 32 bits. The arbiter reports its membership view separately.
     #[must_use]
     pub const fn ring_view_epoch(self) -> u32 {
         (self.0 >> 32) as u32
     }
 
-    /// Extract the lower 32-bit `arbiter_seq` component.
+    /// Extract the lower 32 bits of the epoch.
     #[must_use]
     pub const fn arbiter_seq(self) -> u32 {
         self.0 as u32
@@ -197,10 +198,11 @@ impl From<u128> for BranchId {
 /// Activation topology for a registered grain type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationMode {
-    /// Cluster-wide single activation per [`GrainKey`], bounded per node by
+    /// Cluster-wide single activation per [`GrainKey`]. Arbiter admission on a node
+    /// compares the node's total in-flight wakes against
     /// `max_concurrent_activations`.
     Single {
-        /// Maximum simultaneous activation wakes allowed on one node.
+        /// Node-wide in-flight threshold for admitting a wake for this grain type.
         max_concurrent_activations: u32,
     },
     /// Node-local stateless worker pool bypassing the arbiter ring, epochs, and directory.
@@ -379,6 +381,8 @@ impl GrainOptions {
         self
     }
 
+    /// Set the arbiter's node-wide admission threshold for wakes of this grain type.
+    /// A value of zero is treated as one. Applies to single activation only.
     #[must_use]
     pub const fn max_concurrent_activations(mut self, max_concurrent: u32) -> Self {
         if let ActivationMode::Single {
@@ -523,7 +527,7 @@ impl fmt::Display for GrainError {
                 f.write_str("availability partition policy requires a merge handler")
             }
             Self::CorruptSnapshot(msg) => write!(f, "corrupt grain snapshot: {msg}"),
-            Self::ActivationQueueFull => f.write_str("activation concurrency queue is full"),
+            Self::ActivationQueueFull => f.write_str("activation concurrency limit reached"),
             Self::GrainNotFound => f.write_str("grain not found"),
             Self::ReminderNotFound(id) => write!(f, "reminder {:?} not found", id),
             Self::HandoffFailed(msg) => write!(f, "grain handoff failed: {msg}"),

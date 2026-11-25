@@ -244,8 +244,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `ctx.deactivate_on_idle()`: requests clean passivation once the current turn
   commits and no further messages are queued.
 - `upcast(from_schema, raw_bytes)` and `upcast_entry(from_schema, entry_bytes)`:
-  migrate stored snapshots and trailing journal entries step-by-step from
-  `from_schema` to `from_schema + 1` before replay.
+  migrate stored snapshot and pending turn payloads step by step from
+  `from_schema` to `from_schema + 1` before replay. Keep older recorded effect
+  results and cached replies readable by the new code.
 - `const MERGE: Option<MergeFn<Self::State>>`: required when
   `PartitionPolicy::Availability` is selected (`register_grain` rejects missing
   handlers at startup with `GrainError::MissingMergeHandler`).
@@ -474,10 +475,17 @@ async fn call_beam_from_grain<G: GrainSpec>(ctx: &GrainCtx<G>) -> Result<i64, Gr
   Share the open adapter with `Arc`. Opening the same directory again returns a
   storage I/O error until the first adapter is dropped. BEAM grain types within
   the same VM share an adapter when their `storage_dir` resolves to the same
-  directory.
+  directory. Recovery truncates torn tails, including a final frame with a
+  bad checksum. With `fsync_on_write` enabled, the filesystem must support
+  syncing directory entries. If a failed append cannot be rolled back, drop
+  the adapter and reopen it before writing to that shard.
 - Custom `GrainStorageAdapter`: implement `fence_bump_and_load`, `put_snapshot`,
   `append_journal`, reminder persistence, and branch persistence against SQLite,
   PostgreSQL, or FoundationDB while preserving DREAM's epoch-fencing contract.
+
+Run a storage-wide schema rewrite while other writers are stopped. Built-in
+store pages use numeric offsets, so inserting keys during a rewrite can shift
+positions between pages.
 
 ### Multi-node clusters and live migration
 
@@ -544,5 +552,10 @@ or operate grains.
   `HandoffFlushed` FIFO barrier in bounded `<= 64 KiB` frames (compact binary
   fast-lane snapshot frames for eligible pure-data BEAM heaps, falling back to
   portable ETF), carrying `RequestDedupRing` entries with the grain.
-  `dreamvm top --grains` also exposes fast-lane vs. ETF restore counters and
-  `ActivationSemaphore` in-flight and queued wake depth.
+  The deduplication capacity limits cached reply entries. Each entry retains
+  its full serialized reply, and coalesced retries stay enrolled until their
+  primary turn completes or shuts down. `dreamvm top --grains --json` also
+  exposes fast-lane vs. ETF restore counters and the in-flight activation count.
+- **Activation admission** checks the node's total in-flight arbiter wakes
+  against the grain type's configured threshold and the shared node limit.
+  Saturated arbiter wakes fail immediately.

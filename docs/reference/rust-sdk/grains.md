@@ -235,7 +235,7 @@ Available on all `grains` builds with zero `tokio` dependency:
   `forwarder_stubs` (active passivation or handoff forwarding stubs within
   `drain_window`), `total_activations`, `total_passivations`,
   `stale_epoch_kills`, `active_reminders`, `activations_in_flight`,
-  `activations_queued`, `fast_lane_restores` (wakes restored via
+  `fast_lane_restores` (wakes restored via
   `DREAM_GRAIN_SNAP_V1` fast-lane binary snapshots), and
   `etf_fallback_restores` (wakes restored via portable ETF v131).
 - `top_hot_grains(&self, limit: usize) -> Vec<HotGrainSnapshot>`: returns up to
@@ -347,7 +347,7 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `MissingJournalUpcast { from_schema, target_schema }` | `upcast_entry` did not handle step `from_schema -> from_schema + 1` while migrating trailing journal records |
 | `MissingMergeHandler` | `PartitionPolicy::Availability` was registered without providing `MERGE` (`merge/3`) |
 | `CorruptSnapshot(String)` | Malformed ETF bytes, `CRC32C` mismatch, or invalid `DREAM_GRAIN_SNAP_V1` fast-lane bounds |
-| `ActivationQueueFull` | Node activation backpressure queue exceeded capacity during a wake storm |
+| `ActivationQueueFull` | The node's in-flight activation limit, or the grain type's threshold, was reached during a wake storm |
 | `GrainNotFound` | Grain type is unregistered or target resident exited before accepting the envelope |
 | `ReminderNotFound(ReminderId)` | Requested `ReminderId` does not exist |
 | `HandoffFailed(String)` | Blocking call timeout, unsupported sync grain handoff, or cluster transport error during `migrate_to` |

@@ -34,7 +34,9 @@ pub enum FaultOp {
 pub enum FaultAction {
     FailIo(String),
     Delay(Duration),
-    /// Drop the write silently while returning `Ok(())` (simulates lost un-fsynced write).
+    /// Simulate a lost write. Fence bumps return `InjectedFault` because the
+    /// store cannot issue an unpersisted fence. Acknowledgements still check
+    /// ownership and reminder state to determine their result.
     DropWrite,
 }
 
@@ -174,14 +176,19 @@ impl GrainStorageAdapter for InMemoryGrainStore {
         key: &GrainKey,
         min_next_epoch: u64,
     ) -> Result<LoadedGrainRecord, StorageError> {
-        let _ = self.apply_fault(FaultOp::FenceBumpAndLoad, key)?;
+        if self.apply_fault(FaultOp::FenceBumpAndLoad, key)? {
+            return Err(StorageError::InjectedFault(
+                "dropped grain fence bump".into(),
+            ));
+        }
         let idx = key.shard_index(self.shards.len());
         let mut shard = self.shards[idx]
             .0
             .lock()
             .expect("in-memory grain shard poisoned");
         let rec = shard.records.entry(key.clone()).or_default();
-        Ok(rec.fence_bump_and_load(min_next_epoch))
+        let epoch = GrainRecordState::next_epoch(rec.max_epoch, min_next_epoch)?;
+        Ok(rec.publish_fence(epoch))
     }
 
     fn put_snapshot(
@@ -199,8 +206,9 @@ impl GrainStorageAdapter for InMemoryGrainStore {
             .0
             .lock()
             .expect("in-memory grain shard poisoned");
-        let rec = shard.records.entry(key.clone()).or_default();
-        rec.apply_put_snapshot(epoch, snapshot, prune_journal_through)?;
+        let rec = GrainRecordState::fenced_record(&mut shard.records, key, epoch)?;
+        rec.check_snapshot_write(epoch, snapshot)?;
+        rec.apply_put_snapshot(snapshot, prune_journal_through);
         Ok(())
     }
 
@@ -218,8 +226,10 @@ impl GrainStorageAdapter for InMemoryGrainStore {
             .0
             .lock()
             .expect("in-memory grain shard poisoned");
-        let rec = shard.records.entry(key.clone()).or_default();
-        rec.apply_append_journal(epoch, records)
+        let rec = GrainRecordState::fenced_record(&mut shard.records, key, epoch)?;
+        rec.check_journal_append(records)?;
+        rec.journal.extend_from_slice(records);
+        Ok(())
     }
 
     fn put_reminder(
@@ -236,8 +246,9 @@ impl GrainStorageAdapter for InMemoryGrainStore {
             .0
             .lock()
             .expect("in-memory grain shard poisoned");
-        let rec = shard.records.entry(key.clone()).or_default();
-        rec.apply_put_reminder(epoch, reminder)
+        let rec = GrainRecordState::fenced_record(&mut shard.records, key, epoch)?;
+        rec.reminders.insert(reminder.reminder_id, reminder.clone());
+        Ok(())
     }
 
     fn ack_or_advance_reminder(
@@ -247,16 +258,18 @@ impl GrainStorageAdapter for InMemoryGrainStore {
         reminder_id: ReminderId,
         next_due_ms: Option<u64>,
     ) -> Result<bool, StorageError> {
-        if self.apply_fault(FaultOp::AckReminder, key)? {
-            return Ok(true);
-        }
+        let drop_write = self.apply_fault(FaultOp::AckReminder, key)?;
         let idx = key.shard_index(self.shards.len());
         let mut shard = self.shards[idx]
             .0
             .lock()
             .expect("in-memory grain shard poisoned");
-        let rec = shard.records.entry(key.clone()).or_default();
-        rec.apply_ack_or_advance_reminder(epoch, reminder_id, next_due_ms)
+        let rec = GrainRecordState::fenced_record(&mut shard.records, key, epoch)?;
+        let exists = rec.check_reminder_ack(reminder_id, next_due_ms)?;
+        if exists && !drop_write {
+            rec.apply_reminder_ack(reminder_id, next_due_ms);
+        }
+        Ok(exists)
     }
 
     fn list_shard_reminders(

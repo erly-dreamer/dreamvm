@@ -83,10 +83,14 @@ impl JournalReplayCursor {
             }
             None => RequestDedupRing::new(dedup_capacity),
         };
-        let mut last_turn_seq = loaded.snapshot.as_ref().map_or(0, |s| s.last_turn_seq);
+        let snapshot_frontier = loaded.snapshot.as_ref().map_or(0, |s| s.last_turn_seq);
+        let mut last_turn_seq = snapshot_frontier;
         let mut turns: VecDeque<ReplayTurn> = VecDeque::new();
 
         for rec in &loaded.journal {
+            if rec.turn_seq() <= snapshot_frontier {
+                continue;
+            }
             match rec {
                 JournalRecord::TurnStart {
                     turn_seq,
@@ -95,8 +99,15 @@ impl JournalReplayCursor {
                     kind,
                     payload,
                 } => {
-                    if *turn_seq <= last_turn_seq {
-                        continue;
+                    if *turn_seq <= last_turn_seq
+                        || turns
+                            .back()
+                            .is_some_and(|prior| prior.committed_reply.is_none())
+                    {
+                        return Err(StorageError::CorruptData(format!(
+                            "unexpected TurnStart for turn {turn_seq}"
+                        ))
+                        .into());
                     }
                     last_turn_seq = *turn_seq;
                     turns.push_back(ReplayTurn {
@@ -114,34 +125,40 @@ impl JournalReplayCursor {
                     effect_idx,
                     result_bytes,
                 } => {
-                    if let Some(current) = turns.back_mut()
-                        && current.turn_seq == *turn_seq
-                    {
-                        current.effects.push(RecordedEffect {
-                            effect_idx: *effect_idx,
-                            result_bytes: result_bytes.clone(),
-                        });
-                    } else if *turn_seq > last_turn_seq {
-                        return Err(GrainError::Storage(StorageError::CorruptData(format!(
-                            "orphan EffectCompletion for turn {turn_seq}"
-                        ))));
+                    let current = turns
+                        .back_mut()
+                        .filter(|turn| turn.turn_seq == *turn_seq && turn.committed_reply.is_none())
+                        .ok_or_else(|| {
+                            StorageError::CorruptData(format!(
+                                "unexpected EffectCompletion for turn {turn_seq}"
+                            ))
+                        })?;
+                    if *effect_idx as usize != current.effects.len() {
+                        return Err(StorageError::CorruptData(format!(
+                            "non-sequential EffectCompletion replay: expected effect_idx {}, found {effect_idx}",
+                            current.effects.len()
+                        )).into());
                     }
+                    current.effects.push(RecordedEffect {
+                        effect_idx: *effect_idx,
+                        result_bytes: result_bytes.clone(),
+                    });
                 }
                 JournalRecord::TurnCommit {
                     turn_seq,
                     reply_bytes,
                 } => {
-                    if let Some(current) = turns.back_mut()
-                        && current.turn_seq == *turn_seq
-                    {
-                        current.committed_reply = Some(reply_bytes.clone());
-                        if let Some(req_id) = current.request_id {
-                            dedup_ring.record(req_id, Arc::from(reply_bytes.as_slice()));
-                        }
-                    } else if *turn_seq > last_turn_seq {
-                        return Err(GrainError::Storage(StorageError::CorruptData(format!(
-                            "orphan TurnCommit for turn {turn_seq}"
-                        ))));
+                    let current = turns
+                        .back_mut()
+                        .filter(|turn| turn.turn_seq == *turn_seq && turn.committed_reply.is_none())
+                        .ok_or_else(|| {
+                            StorageError::CorruptData(format!(
+                                "unexpected TurnCommit for turn {turn_seq}"
+                            ))
+                        })?;
+                    current.committed_reply = Some(reply_bytes.clone());
+                    if let Some(req_id) = current.request_id {
+                        dedup_ring.record(req_id, Arc::from(reply_bytes.as_slice()));
                     }
                 }
             }
@@ -173,12 +190,10 @@ impl JournalReplayCursor {
                     code: code_schema,
                 });
             }
-            let mut s = turn.schema;
-            while s < code_schema {
-                turn.payload = upcast_entry(s, &turn.payload)?;
-                s += 1;
+            while turn.schema < code_schema {
+                turn.payload = upcast_entry(turn.schema, &turn.payload)?;
+                turn.schema += 1;
             }
-            turn.schema = code_schema;
         }
         Ok(())
     }
@@ -195,8 +210,8 @@ impl JournalReplayCursor {
         self.last_turn_seq
     }
 
-    /// Returns `true` while replaying committed turns or the recorded `EffectCompletion`
-    /// prefix of an interrupted tail turn.
+    /// Returns `true` during committed replay or while an interrupted turn has
+    /// recorded effects to consume.
     #[must_use]
     pub fn is_replaying(&self) -> bool {
         if let Some(active) = &self.active {
@@ -219,7 +234,8 @@ impl JournalReplayCursor {
         Some(turn)
     }
 
-    /// Allocate the next `turn_seq` for a brand-new live turn after replay completes.
+    /// Allocate the next `turn_seq` for a live turn, discarding any prior active
+    /// turn. Retry any recoverable effects or commit before starting another turn.
     pub fn begin_live_turn(&mut self) -> u64 {
         self.last_turn_seq = self.last_turn_seq.saturating_add(1);
         self.active = Some(ActiveReplayTurn {
@@ -231,7 +247,7 @@ impl JournalReplayCursor {
         self.last_turn_seq
     }
 
-    /// Current active `(turn_seq, next_effect_idx)`.
+    /// Sequence of the active turn, if any.
     #[must_use]
     pub fn active_turn_seq(&self) -> Option<u64> {
         self.active.as_ref().map(|a| a.turn_seq)
@@ -242,6 +258,8 @@ impl JournalReplayCursor {
     /// During replay, returns the recorded `result_bytes` without running `run_live`.
     /// When an incomplete tail turn exhausts recorded effects (`0..=k`), step `k + 1` flips
     /// `is_replaying()` to `false`, runs `run_live()`, and persists `EffectCompletion` to `store`.
+    /// Callback and append errors leave the ordinal unchanged. Retrying runs
+    /// the callback again, so the caller owns any external side effects of retries.
     pub fn run_or_replay_effect<F>(
         &mut self,
         key: &GrainKey,
@@ -260,15 +278,9 @@ impl JournalReplayCursor {
         })?;
         let effect_idx = active.next_effect_idx;
 
-        if let Some(front) = active.remaining_effects.front() {
-            if front.effect_idx != effect_idx {
-                return Err(GrainError::Storage(StorageError::CorruptData(format!(
-                    "non-sequential EffectCompletion replay: expected effect_idx {effect_idx}, found {}",
-                    front.effect_idx
-                ))));
-            }
-            let recorded = active.remaining_effects.pop_front().expect("checked front");
-            active.next_effect_idx = active.next_effect_idx.saturating_add(1);
+        if let Some(recorded) = active.remaining_effects.pop_front() {
+            debug_assert_eq!(recorded.effect_idx, effect_idx);
+            active.next_effect_idx += 1;
             return Ok(recorded.result_bytes);
         }
 
@@ -278,9 +290,7 @@ impl JournalReplayCursor {
                 active.turn_seq
             ))));
         }
-        active.next_effect_idx = active.next_effect_idx.saturating_add(1);
         let result_bytes = run_live()?;
-
         if durability == DurabilityMode::Journal {
             store.append_journal(
                 key,
@@ -292,6 +302,7 @@ impl JournalReplayCursor {
                 }],
             )?;
         }
+        active.next_effect_idx += 1;
         Ok(result_bytes)
     }
 
@@ -305,7 +316,7 @@ impl JournalReplayCursor {
         store: &dyn GrainStorageAdapter,
         reply_bytes: &[u8],
     ) -> Result<u64, GrainError> {
-        let active = self.active.take().ok_or_else(|| {
+        let active = self.active.as_ref().ok_or_else(|| {
             GrainError::Storage(StorageError::CorruptData(
                 "finish_turn called with no active turn".into(),
             ))
@@ -326,7 +337,9 @@ impl JournalReplayCursor {
                 }],
             )?;
         }
-        Ok(active.turn_seq)
+        let turn_seq = active.turn_seq;
+        self.active = None;
+        Ok(turn_seq)
     }
 }
 
@@ -339,11 +352,10 @@ pub struct RehydratedGrain<S> {
     pub dedup_ring: RequestDedupRing,
 }
 
-/// Execute the exact §4.6 wake + schema-upcast sequence for a grain activation:
-/// 1. Check `snap.schema > code_schema => Err(NewerSchema)` and chain `upcast_state` to `code_schema`.
-/// 2. Call `activate(Some((bytes, payload_kind)))` or `activate(None)`.
-/// 3. Chain `upcast_entry` across trailing journal records `K+1..=N`.
-/// 4. Return the hydrated state, [`JournalReplayCursor`], and [`RequestDedupRing`].
+/// Upcast snapshot bytes and validate and upcast pending turn payloads before
+/// invoking `activate` with the optional snapshot. Recorded effect results and
+/// cached replies retain their original bytes. The application owns compatibility
+/// for those values across schema changes.
 pub fn wake_with_schema_upcast<S, FUpcast, FActivate, FUpcastEntry>(
     loaded: &LoadedGrainRecord,
     code_schema: u32,
@@ -376,9 +388,9 @@ where
         None => None,
     };
 
-    let state = activate(snapshot_input)?;
     let (mut cursor, dedup_ring) = JournalReplayCursor::from_loaded(loaded, dedup_capacity)?;
     cursor.upcast_pending_entries(code_schema, upcast_entry)?;
+    let state = activate(snapshot_input)?;
 
     Ok(RehydratedGrain {
         state,

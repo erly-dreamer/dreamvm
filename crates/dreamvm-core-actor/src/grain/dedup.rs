@@ -12,7 +12,8 @@ pub struct DedupEntry {
     pub reply_bytes: Arc<[u8]>,
 }
 
-/// Bounded LRU/FIFO ring mapping committed [`RequestId`]s to their reply bytes.
+/// Entry-count-bounded LRU cache mapping committed [`RequestId`]s to replies.
+/// It retains the full reply bytes for each entry.
 ///
 /// Embedded inside `SnapshotRecord` so journal pruning never drops recent
 /// idempotency receipts across passivation or crash recovery.
@@ -135,6 +136,8 @@ pub enum DedupAdmission {
 }
 
 /// Coalesces concurrent retries carrying the same in-flight [`RequestId`] onto one turn.
+/// Each enrolled waiter is retained until completion or drain, even if its
+/// caller stops waiting. The driver owns admission limits and shutdown drain.
 #[derive(Debug)]
 pub struct InFlightDedup<W> {
     active: HashMap<RequestId, Vec<W>>,
@@ -179,17 +182,21 @@ impl<W> InFlightDedup<W> {
         DedupAdmission::ExecutePrimary
     }
 
-    /// Complete `request_id`: caches `Ok(reply_bytes)` in `ring` and returns all waiters.
+    /// Complete an admitted primary and return its waiters. Cache a successful
+    /// outcome only while the primary is still enrolled.
     pub fn complete(
         &mut self,
         ring: &mut RequestDedupRing,
         request_id: RequestId,
         outcome: &Result<Arc<[u8]>, GrainError>,
     ) -> Vec<W> {
+        let Some(waiters) = self.active.remove(&request_id) else {
+            return Vec::new();
+        };
         if let Ok(reply_bytes) = outcome {
             ring.record(request_id, Arc::clone(reply_bytes));
         }
-        self.active.remove(&request_id).unwrap_or_default()
+        waiters
     }
 
     /// Drain all active requests on zombie kill or shutdown abort without caching outcomes.
@@ -221,15 +228,17 @@ impl SyncDedupWaiter {
         }
     }
 
-    /// Resolve this waiter with the turn outcome.
+    /// Resolve this waiter once with the turn outcome.
     pub fn resolve(&self, outcome: Result<Arc<[u8]>, GrainError>) {
         let (lock, cvar) = &*self.inner;
         let mut slot = lock.lock().expect("dedup waiter mutex poisoned");
-        *slot = Some(outcome);
-        cvar.notify_all();
+        if slot.is_none() {
+            *slot = Some(outcome);
+            cvar.notify_all();
+        }
     }
 
-    /// Block until the primary turn completes and delivers its outcome.
+    /// Block until resolved. The owner must resolve the waiter on completion or shutdown.
     pub fn wait(&self) -> Result<Arc<[u8]>, GrainError> {
         let (lock, cvar) = &*self.inner;
         let mut slot = lock.lock().expect("dedup waiter mutex poisoned");
