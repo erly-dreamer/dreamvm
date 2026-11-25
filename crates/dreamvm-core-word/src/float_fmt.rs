@@ -1,13 +1,11 @@
-//! Float-to-string formatting matching OTP's `io_lib:format("~w"/"~p", [F])`
-//! and `erlang:float_to_list/1,2` byte for byte.
+//! Short and scientific float formatting for BEAM.
 //!
-//! Matches OTP 29 observable `erts/emulator/ryu/to_chars.h` (`to_chars`)
-//! scientific-vs-fixed formatting and `erts/emulator/ryu/d2s.c`
-//! round-half-to-even midpoint tie behavior using Rust `std`'s `{:e}` digits
-//! and an allocation-free 2-adic / 5-adic midpoint check.
+//! [`format_float`] implements OTP's shortest round-tripping format. The
+//! scientific helper [`format_float_scientific`] takes an explicit precision.
+//! The default `float_to_list/1` uses scientific formatting with precision 20.
 
-/// Formats an `f64` identically to OTP's `io_lib:format("~w", [F])` /
-/// `float_to_list(F, [short])` (verified against pinned OTP 29.0.5).
+/// Formats an `f64` in the short form used by OTP's `io_lib:format("~w", [F])`
+/// and `float_to_list(F, [short])`. Golden cases use OTP 29.1.2.
 ///
 /// Non-finite IEEE-754 values (`NaN`, `inf`, `-inf`) cannot arise from BEAM
 /// float operations, and render deterministically without panicking.
@@ -35,7 +33,7 @@ pub fn format_float(f: f64) -> String {
     let output: u64 = digits.parse().expect("digits are decimal");
 
     let (digits, output) = round_tie_to_even(digits, output, ryu_exponent, f);
-    to_chars(&digits, olength, ryu_exponent, output, sign)
+    to_chars(&digits, olength, ryu_exponent, output, sign, exp_str)
 }
 
 /// At an exact halfway tie between `(output - 1) * 10^ryu_exponent` and
@@ -96,7 +94,14 @@ fn is_exact_midpoint(f: f64, output: u64, exp: i32) -> bool {
     }
 }
 
-fn to_chars(digits: &str, olength: i32, ryu_exponent: i32, output: u64, sign: bool) -> String {
+fn to_chars(
+    digits: &str,
+    olength: i32,
+    ryu_exponent: i32,
+    output: u64,
+    sign: bool,
+    exp_str: &str,
+) -> String {
     let scientific_exponent = ryu_exponent + olength - 1;
 
     let (lower, upper): (i32, i32) = if olength == 1 {
@@ -124,7 +129,7 @@ fn to_chars(digits: &str, olength: i32, ryu_exponent: i32, output: u64, sign: bo
     if use_fixed {
         format_fixed(&mut out, digits, olength, ryu_exponent);
     } else {
-        format_scientific(&mut out, digits, olength, scientific_exponent);
+        format_scientific(&mut out, digits, olength, exp_str);
     }
     out
 }
@@ -154,7 +159,7 @@ fn format_fixed(out: &mut String, digits: &str, olength: i32, ryu_exponent: i32)
     }
 }
 
-fn format_scientific(out: &mut String, digits: &str, olength: i32, scientific_exponent: i32) {
+fn format_scientific(out: &mut String, digits: &str, olength: i32, exp_str: &str) {
     let mut chars = digits.chars();
     let first = chars.next().expect("at least one digit");
     out.push(first);
@@ -166,40 +171,36 @@ fn format_scientific(out: &mut String, digits: &str, olength: i32, scientific_ex
     }
 
     out.push('e');
-    if scientific_exponent < 0 {
-        out.push('-');
-        out.push_str(&(-scientific_exponent).to_string());
-    } else {
-        out.push_str(&scientific_exponent.to_string());
-    }
+    out.push_str(exp_str);
 }
 
-/// Render a finite `f64` identically to OTP's `sys_double_to_chars_ext`
-/// (`printf("%.*e", decimals, f)`), padding positive/negative exponents to at
-/// least two digits (`e+00`, `e-05`, `e+100`).
+/// Render a finite `f64` with the given number of decimal places, as in OTP's
+/// `{scientific, Decimals}` mode. Exponents have a sign and at least two
+/// digits (`e+00`, `e-05`, `e+100`).
 ///
 /// # Panics
 ///
-/// Panics if `f` is `NaN` or infinite.
+/// Panics if `f` is `NaN` or infinite, or if `decimals` exceeds `u16::MAX`.
 #[must_use]
 pub fn format_float_scientific(f: f64, decimals: usize) -> String {
     assert!(
         f.is_finite(),
         "format_float_scientific: NaN/inf is not a valid BEAM float"
     );
-    let rust = format!("{f:.decimals$e}", decimals = decimals);
-    let (mantissa, exp_str) = rust
-        .split_once('e')
-        .expect("Rust {:e} formatter always emits an 'e'");
-    let exp: i32 = exp_str
-        .parse()
-        .expect("Rust emits a signed integer exponent");
-    let (sign_char, abs_exp) = if exp < 0 {
-        ('-', (-exp) as u32)
-    } else {
-        ('+', exp as u32)
-    };
-    format!("{mantissa}e{sign_char}{abs_exp:02}")
+    let mut out = format!("{f:.decimals$e}", decimals = decimals);
+    let exponent = out
+        .rfind('e')
+        .expect("Rust {:e} formatter emits an exponent")
+        + 1;
+    let negative = out.as_bytes()[exponent] == b'-';
+    let digits = exponent + usize::from(negative);
+    if out.len() - digits == 1 {
+        out.insert(digits, '0');
+    }
+    if !negative {
+        out.insert(exponent, '+');
+    }
+    out
 }
 
 #[cfg(test)]
