@@ -7,7 +7,8 @@
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw};
 use dreamvm_core_heap::hamt::{
-    HamtBulk, HamtMerge, HamtWalk, MergeSlice, alloc_hamt_from_pairs, map_put_raw_with_atoms,
+    HamtBulk, HamtMerge, HamtWalk, MergeSlice, alloc_hamt_from_pairs_with_atoms,
+    map_put_raw_with_atoms,
 };
 use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
@@ -390,24 +391,39 @@ pub fn merge_builds_in_slices(heap: &HeapMut<'_>, m1: RawWord, m2: RawWord) -> b
     n1.saturating_add(n2) >= INLINE_MAP_PAIRS
 }
 
-fn as_trie(heap: &mut HeapMut<'_>, map: RawWord) -> Result<(RawWord, usize), BifErr> {
+/// Converts `map` to a trie with the lookup identity context, so a closure key
+/// routes by the same hash a contextual lookup uses, not by its generation's
+/// packed coordinates.
+fn as_trie(
+    heap: &mut HeapMut<'_>,
+    map: RawWord,
+    atoms: &AtomTable,
+) -> Result<(RawWord, usize), BifErr> {
     if is_hamt(heap, map) {
         let tail = heap.object_tail(map, TAG_BOXED).ok_or(BifErr::BadMap)?;
         let size = dreamvm_core_heap::hamt::hamt_head_size(tail).ok_or(BifErr::BadMap)?;
         return Ok((map, size));
     }
     let pairs = crate::stdlib_ext::collect_map_pairs_in_heap(heap, map)?;
-    Ok((alloc_hamt_from_pairs(heap, &pairs), pairs.len()))
+    Ok((
+        alloc_hamt_from_pairs_with_atoms(heap, Some(atoms), &pairs),
+        pairs.len(),
+    ))
 }
 
 impl Merge {
     /// Continues `maps:merge(m1, m2)` in slices; both are non-empty maps.
-    pub fn start<'call>(ctx: &mut BifCtx<'call>, m1: RawWord, m2: RawWord) -> BifRet<'call> {
-        let (a, size_a) = match as_trie(&mut ctx.heap, m1) {
+    pub fn start<'call>(
+        ctx: &mut BifCtx<'call>,
+        atoms: &AtomTable,
+        m1: RawWord,
+        m2: RawWord,
+    ) -> BifRet<'call> {
+        let (a, size_a) = match as_trie(&mut ctx.heap, m1, atoms) {
             Ok(t) => t,
             Err(err) => return BifRet::err(err),
         };
-        let (b, size_b) = match as_trie(&mut ctx.heap, m2) {
+        let (b, size_b) = match as_trie(&mut ctx.heap, m2, atoms) {
             Ok(t) => t,
             Err(err) => return BifRet::err(err),
         };

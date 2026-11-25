@@ -221,7 +221,8 @@ pub struct CoreYieldingHooks {
     pub lists_reverse: for<'call> fn(&mut BifCtx<'call>, RawWord, RawWord) -> BifRet<'call>,
     pub maps_merge_builds_in_slices:
         fn(&dreamvm_core_heap::region::HeapMut<'_>, RawWord, RawWord) -> bool,
-    pub maps_merge_start: for<'call> fn(&mut BifCtx<'call>, RawWord, RawWord) -> BifRet<'call>,
+    pub maps_merge_start:
+        for<'call> fn(&mut BifCtx<'call>, &AtomTable, RawWord, RawWord) -> BifRet<'call>,
 }
 
 static CORE_YIELDING_HOOKS: OnceLock<CoreYieldingHooks> = OnceLock::new();
@@ -2703,7 +2704,7 @@ fn cbif_maps_merge<'call>(
     if let Some(hooks) = CORE_YIELDING_HOOKS.get()
         && (hooks.maps_merge_builds_in_slices)(&env.ctx.heap, m1, m2)
     {
-        return (hooks.maps_merge_start)(env.ctx, m1, m2);
+        return (hooks.maps_merge_start)(env.ctx, env.atoms, m1, m2);
     }
     let merged = {
         let read = env.turn_read();
