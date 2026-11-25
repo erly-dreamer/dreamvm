@@ -77,25 +77,36 @@
 //!
 //! Tokio. The listener and every connection run on tokio tasks; the
 //! daemon state is shared across them behind a `::tokio::sync::Mutex`.
-//! Dropping the [`EpmdHost::serve`] future stops accepting and leaves the
-//! daemon state consistent.
+//! The [`EpmdHost::serve`] future owns the listener and every accepted
+//! connection task through a task set: completing it (an honoured
+//! `KILL_REQ`) shuts the workers down, and dropping it aborts them,
+//! which closes their sockets. Either way the accepted sockets close
+//! and the daemon state dies with the serving future. A transient
+//! accept failure (a connection aborted before `accept`, an
+//! interrupted call, or the process briefly out of file descriptors)
+//! is skipped and retried, as OTP's epmd does, instead of ending the
+//! service.
 //!
 //! A connection the daemon has not asked to keep is dropped once it goes
 //! `PACKET_TIMEOUT` (60 seconds, OTP's `CLOSE_TIMEOUT`) without sending a
 //! byte, so a peer that opens a socket and stalls -- before or midway
 //! through a frame -- cannot hold a task and its read buffer
 //! indefinitely. A registered node's connection is exempt, since staying
-//! idle is exactly what its registration means.
+//! idle is exactly what its registration means; input on it, its close,
+//! or an error end the registration instead, as OTP's kept-socket
+//! handling does.
 //!
 //! This crate is purely the I/O driver: it adds no protocol of its own.
-//! It inherits `erly-epmd-host-core`'s out-of-scope set, so it does not
-//! serve `DUMP_REQ`, does not support TLS, and does not implement OTP's
-//! brutal-kill relaxed mode.
+//! It inherits the sans-io daemon's out-of-scope set ([`crate::host`]), so
+//! it does not serve `DUMP_REQ`, does not support TLS, and does not
+//! implement OTP's brutal-kill relaxed mode.
 
 use std::collections::HashMap;
 use std::io;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ::tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -108,6 +119,45 @@ use crate::host::{
 };
 
 pub use super::host_error::EpmdHostError;
+
+/// How long the accept loop waits before retrying after the process ran
+/// out of file descriptors. Held connections free descriptors over time;
+/// the backoff keeps the loop from spinning while they do.
+const FD_EXHAUSTION_BACKOFF: Duration = Duration::from_millis(10);
+
+/// What the accept loop should do with an accept error, mirroring OTP's
+/// tolerant set (`epmd_srv.c:745-756`: `EAGAIN`, `ECONNABORTED`, `EINTR`,
+/// `EMFILE`, `ENFILE` are logged and skipped; anything else ends the
+/// daemon).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptErrorClass {
+    /// Retry immediately (a connection aborted or reset before `accept`
+    /// could complete, an interrupted call, a spurious would-block).
+    Transient,
+    /// Retry after a brief backoff: the process is out of file
+    /// descriptors (`EMFILE` / `ENFILE`), and held connections free
+    /// them over time.
+    Exhausted,
+    /// End the service; something is wrong with the listener itself.
+    Fatal,
+}
+
+/// Classify one accept error. A pure function so the classification is
+/// testable without coaxing an OS error out of a real listener.
+fn classify_accept_error(error: &io::Error) -> AcceptErrorClass {
+    match error.kind() {
+        ErrorKind::ConnectionAborted | ErrorKind::Interrupted | ErrorKind::WouldBlock => {
+            AcceptErrorClass::Transient
+        }
+        _ => match error.raw_os_error() {
+            // EMFILE (24) and ENFILE (23) on the Unix targets. Windows
+            // socket failures surface their own WSA codes, which do not
+            // collide with these two.
+            Some(23) | Some(24) => AcceptErrorClass::Exhausted,
+            _ => AcceptErrorClass::Fatal,
+        },
+    }
+}
 
 /// Wall-clock creation seed for a new node's creation counter, matching
 /// OTP's use of the current time. Unix seconds, truncated to `u32` (the
@@ -125,14 +175,39 @@ impl CreationClock for WallClock {
 }
 
 /// Shared daemon state plus the per-connection close registry and the
-/// shutdown notifier.
+/// committed shutdown intent.
 struct Shared {
     daemon: Mutex<EpmdDaemon<WallClock>>,
     /// Close-signal senders keyed by connection id, so a `STOP_REQ` can
     /// force-close another node's connection.
     closers: Mutex<HashMap<ConnId, mpsc::Sender<()>>>,
-    /// Signalled when an honoured `KILL_REQ` should stop the server.
+    /// Committed shutdown intent. Set *before* the notify: a bare
+    /// `Notify` has no memory (`notify_waiters` wakes only its current
+    /// waiters), so the flag makes an already-committed stop visible to
+    /// observers that register after the broadcast.
+    stopping: AtomicBool,
+    /// Wakes the waiters parked on a not-yet-committed stop.
     shutdown: Notify,
+}
+
+impl Shared {
+    /// Publish the committed shutdown (idempotent).
+    fn begin_shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.shutdown.notify_waiters();
+    }
+
+    /// Resolve once shutdown is committed, including a commit that
+    /// happened before this observer registered: the future registers
+    /// with the notify first, then checks the flag, so there is no
+    /// lost-wakeup window.
+    async fn shutdown_wait(&self) {
+        let notified = self.shutdown.notified();
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
 }
 
 /// A running EPMD host.
@@ -160,6 +235,7 @@ impl EpmdHost {
         let shared = Arc::new(Shared {
             daemon: Mutex::new(EpmdDaemon::new(listen_port, WallClock)),
             closers: Mutex::new(HashMap::new()),
+            stopping: AtomicBool::new(false),
             shutdown: Notify::new(),
         });
         Ok(Self {
@@ -196,35 +272,70 @@ impl EpmdHost {
 
     /// Run the accept loop until an honoured `KILL_REQ` stops the server.
     ///
-    /// Each accepted connection is handled on its own task. The loop ends
-    /// when the daemon signals a stop (an honoured kill request); dropping
-    /// the returned future also stops accepting.
+    /// Each accepted connection is handled on its own task, tracked by a
+    /// local [`::tokio::task::JoinSet`]. On completion the workers are
+    /// shut down, so completion is bounded; dropping the future drops
+    /// the set, which aborts the workers, which closes their sockets --
+    /// so a caller that races `serve` against its own shutdown signal
+    /// and cancels the loser still retires everything accepted. The
+    /// registration table dies with the shared state: `serve` consumes
+    /// the host, so nothing outlives it to observe a stale table.
     pub async fn serve(mut self) -> Result<(), EpmdHostError> {
-        loop {
+        let mut workers = ::tokio::task::JoinSet::new();
+        let outcome = loop {
             ::tokio::select! {
-                () = self.shared.shutdown.notified() => return Ok(()),
+                _ = self.shared.shutdown_wait() => break Ok(()),
                 accepted = self.listener.accept() => {
-                    let (stream, peer) = accepted
-                        .map_err(|source| EpmdHostError::Accept { source })?;
+                    let (stream, peer) = match accepted {
+                        Ok(accepted) => accepted,
+                        // A transient accept failure is not a reason to
+                        // take the whole embedded daemon down: OTP's epmd
+                        // logs these and keeps serving
+                        // (`epmd_srv.c:745-756`).
+                        Err(source) => match classify_accept_error(&source) {
+                            AcceptErrorClass::Transient => continue,
+                            AcceptErrorClass::Exhausted => {
+                                ::tokio::time::sleep(FD_EXHAUSTION_BACKOFF).await;
+                                continue;
+                            }
+                            AcceptErrorClass::Fatal => {
+                                break Err(EpmdHostError::Accept { source })
+                            }
+                        },
+                    };
                     let conn = ConnId(self.next_conn);
                     self.next_conn += 1;
                     let shared = Arc::clone(&self.shared);
                     let local_peer = peer.ip().is_loopback();
-                    ::tokio::spawn(handle_connection(
+                    let packet_timeout = self.packet_timeout;
+                    workers.spawn(handle_connection(
                         stream,
                         conn,
                         local_peer,
                         shared,
-                        self.packet_timeout,
+                        packet_timeout,
                     ));
+                    // Prune finished workers so the set does not grow
+                    // without bound over a long service life.
+                    while workers.try_join_next().is_some() {}
                 }
             }
-        }
+        };
+        // Every exit retires what was accepted: aborting the workers
+        // closes their sockets, and the daemon state dies with the
+        // shared state `serve` owns.
+        workers.shutdown().await;
+        outcome
     }
 }
 
 /// Drive one connection: read length-framed requests, run the daemon,
 /// write replies, honour directives, and unregister on close.
+///
+/// The connection has two phases, mirroring OTP's `s->keep` flag:
+/// unregistered (framed requests under the idle timeout), then -- once
+/// the daemon accepts a registration -- kept, where the socket is a
+/// pure liveness channel.
 async fn handle_connection(
     mut stream: TcpStream,
     conn: ConnId,
@@ -236,43 +347,35 @@ async fn handle_connection(
     let (close_tx, mut close_rx) = mpsc::channel::<()>(1);
     shared.closers.lock().await.insert(conn, close_tx);
 
-    // OTP's `s->keep`: false until the daemon asks us to hold the connection
-    // open. While it is false the idle timeout applies, because a connection
-    // that has not registered anything has no reason to be silent.
-    let mut keep = false;
-
-    loop {
+    // Phase 1: no registration on this connection. Serve one request:
+    // every directive ends the connection except `Keep`, which hands the
+    // socket to the kept phase.
+    let kept = 'request: {
         ::tokio::select! {
             // A STOP_REQ targeting our node closes this connection.
-            _ = close_rx.recv() => break,
-            frame = read_frame(&mut stream, (!keep).then_some(packet_timeout)) => {
+            _ = close_rx.recv() => false,
+            frame = read_frame(&mut stream, packet_timeout) => {
                 let body = match frame {
                     Ok(Some(body)) => body,
-                    Ok(None) => break, // Clean EOF: connection closed.
-                    Err(_source) => break, // Read error: close this connection.
+                    // Clean EOF or read error: close this connection.
+                    _ => break 'request false,
                 };
-                // A request frame arriving on a kept (registered) connection
-                // is, in OTP, treated as a reason to drop the registration
-                // (epmd_srv.c:627-635 "got more than expected on ALIVE
-                // socket"). We decode-and-serve instead, which is the more
-                // useful superset: a registered node simply never sends more
-                // after ALIVE2_REQ, so this path only fires for one-shot
-                // clients reusing a fresh connection -- the common case.
                 let request = match decode_request(&body) {
-                    Ok(req) => req,
-                    // Malformed frame: OTP's do_request returns without
-                    // replying. Mirror that -- drop the connection silently.
-                    Err(_) => break,
+                    Ok(request) => request,
+                    // Malformed frame: OTP's `do_request` returns without
+                    // replying and the caller closes the socket. Mirror
+                    // that: drop the connection silently.
+                    Err(_) => break 'request false,
                 };
 
                 // Local-peer gate: OTP serves ALIVE2 / STOP / KILL only to
                 // local addresses (epmd_srv.c:762,1019,1041), dropping a
-                // non-local request without a reply. PORT_PLEASE2 / NAMES are
-                // served to any peer.
+                // non-local request without a reply. PORT_PLEASE2 / NAMES
+                // are served to any peer.
                 if !local_peer
                     && matches!(request, Request::Alive2(_) | Request::Stop { .. } | Request::Kill)
                 {
-                    break;
+                    break 'request false;
                 }
 
                 let outcome = {
@@ -280,35 +383,64 @@ async fn handle_connection(
                     daemon.handle(conn, request)
                 };
 
-                if let Some(reply) = outcome.reply
-                    && stream.write_all(&reply).await.is_err()
-                {
-                    // Write failed: OTP unregisters the node it just
-                    // registered (epmd_srv.c:832-834 node_unreg on send
-                    // failure). The close path below handles eviction.
-                    break;
-                }
-
                 match outcome.directive {
                     ConnDirective::Keep => {
-                        // Hold the connection open; loop to detect its close.
-                        // OTP's `s->keep = EPMD_TRUE` after a successful
-                        // ALIVE2 reply -- the idle sweep skips it from here on.
-                        keep = true;
+                        if deliver_reply(&mut stream, outcome.reply).await {
+                            // OTP's `s->keep = EPMD_TRUE` after a successful
+                            // ALIVE2 reply: the idle sweep skips it from
+                            // here on.
+                            true
+                        } else {
+                            // OTP unregisters the node it just registered
+                            // when the reply fails (epmd_srv.c:832-834,
+                            // node_unreg on send failure); the cleanup
+                            // below is that eviction.
+                            break 'request false;
+                        }
                     }
-                    ConnDirective::Close => break,
+                    ConnDirective::Close => {
+                        deliver_reply(&mut stream, outcome.reply).await;
+                        break 'request false;
+                    }
                     ConnDirective::CloseAlso(other) => {
-                        // Close the stopped node's connection, then ours.
+                        // OTP closes the stopped node's connection before
+                        // writing the STOPPED reply (`conn_close_fd`,
+                        // epmd_srv.c:1068-1077). The removal committed
+                        // under the daemon lock, so retirement happens
+                        // before -- and independently of -- whether our
+                        // reply lands.
                         if let Some(tx) = shared.closers.lock().await.get(&other) {
                             let _ = tx.try_send(());
                         }
-                        break;
+                        deliver_reply(&mut stream, outcome.reply).await;
+                        break 'request false;
                     }
                     ConnDirective::StopDaemon => {
-                        shared.shutdown.notify_waiters();
-                        break;
+                        // OTP writes "OK" and then exits whether or not
+                        // the reply lands (epmd_srv.c:1031-1036): the
+                        // committed stop must survive a failed reply.
+                        deliver_reply(&mut stream, outcome.reply).await;
+                        shared.begin_shutdown();
+                        break 'request false;
                     }
                 }
+            }
+        }
+    };
+
+    // Phase 2: a kept (registered) connection. Staying silent *is* the
+    // registration; OTP sweeps a kept socket only on input, close, or
+    // error, and any of the three unregisters the node (`do_read`'s
+    // `s->keep == EPMD_TRUE` arm, epmd_srv.c:627-635, node_unreg_sock +
+    // epmd_conn_close). A registration socket is a liveness channel,
+    // not a request channel, so no request is decoded here.
+    if kept {
+        let mut probe = [0u8; 1];
+        ::tokio::select! {
+            _ = close_rx.recv() => {}
+            // Input, EOF, or error: the registration is over.
+            read = stream.read(&mut probe) => {
+                let _ = read;
             }
         }
     }
@@ -319,12 +451,22 @@ async fn handle_connection(
     shared.daemon.lock().await.connection_closed(conn);
 }
 
+/// Best-effort reply delivery. A failed reply retires this connection
+/// (the `Keep` arm observes the return) but never skips a directive:
+/// STOP's target retirement and the kill's shutdown are committed by
+/// their removal under the daemon lock, not by the write. `None`
+/// replies count as delivered (OTP's no-reply path).
+async fn deliver_reply(stream: &mut TcpStream, reply: Option<Vec<u8>>) -> bool {
+    match reply {
+        Some(reply) => stream.write_all(&reply).await.is_ok(),
+        None => true,
+    }
+}
+
 /// Read one length-prefixed EPMD request frame: a 2-byte big-endian
 /// length, then that many body bytes (tag + payload).
 ///
-/// `idle_timeout` bounds how long the peer may go silent mid-frame;
-/// `None` waits indefinitely, which is what a kept (registered)
-/// connection wants.
+/// `idle_timeout` bounds how long the peer may go silent mid-frame.
 ///
 /// Returns `Ok(None)` in the three cases that all mean "close this
 /// connection", which is what OTP's `epmd_conn_close` does:
@@ -339,12 +481,9 @@ async fn handle_connection(
 /// - the peer falling silent past `idle_timeout`, so a client that sends a
 ///   length prefix and then nothing cannot hold this task and its buffer
 ///   forever.
-async fn read_frame(
-    stream: &mut TcpStream,
-    idle_timeout: Option<Duration>,
-) -> io::Result<Option<Vec<u8>>> {
+async fn read_frame(stream: &mut TcpStream, idle_timeout: Duration) -> io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 2];
-    if !read_exact_or_close(stream, &mut len_buf, idle_timeout).await? {
+    if !read_exact_or_close(stream, &mut len_buf, Some(idle_timeout)).await? {
         return Ok(None);
     }
     let len = u16::from_be_bytes(len_buf) as usize;
@@ -352,7 +491,7 @@ async fn read_frame(
         return Ok(None);
     }
     let mut body = vec![0u8; len];
-    if !read_exact_or_close(stream, &mut body, idle_timeout).await? {
+    if !read_exact_or_close(stream, &mut body, Some(idle_timeout)).await? {
         return Ok(None);
     }
     Ok(Some(body))
@@ -389,4 +528,56 @@ async fn read_exact_or_close(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod accept_tests {
+    use super::*;
+
+    /// The accept loop mirrors OTP's tolerant error set
+    /// (`epmd_srv.c:745-756`): EAGAIN / ECONNABORTED / EINTR are
+    /// retried immediately, EMFILE / ENFILE are retried after a
+    /// backoff, and anything else ends the service.
+    #[test]
+    fn accept_errors_are_classified_like_otp() {
+        let transient = [
+            io::Error::from(ErrorKind::ConnectionAborted),
+            io::Error::from(ErrorKind::Interrupted),
+            io::Error::from(ErrorKind::WouldBlock),
+            // ECONNABORTED (Linux) surfaces with its raw code attached.
+            io::Error::from_raw_os_error(103),
+        ];
+        for error in &transient {
+            assert_eq!(
+                classify_accept_error(error),
+                AcceptErrorClass::Transient,
+                "{error} should be transient"
+            );
+        }
+
+        // EMFILE (24) / ENFILE (23): out of descriptors, retry with a
+        // backoff rather than taking the daemon down.
+        assert_eq!(
+            classify_accept_error(&io::Error::from_raw_os_error(24)),
+            AcceptErrorClass::Exhausted
+        );
+        assert_eq!(
+            classify_accept_error(&io::Error::from_raw_os_error(23)),
+            AcceptErrorClass::Exhausted
+        );
+
+        // Anything else is fatal to the service.
+        let fatal = [
+            io::Error::from(ErrorKind::PermissionDenied),
+            io::Error::from(ErrorKind::ConnectionReset),
+            io::Error::from_raw_os_error(9), // EBADF
+        ];
+        for error in &fatal {
+            assert_eq!(
+                classify_accept_error(error),
+                AcceptErrorClass::Fatal,
+                "{error} should be fatal"
+            );
+        }
+    }
 }

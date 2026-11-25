@@ -14,7 +14,10 @@
 //!   one-shot transaction; OTP closes after replying.
 //! - `KILL_REQ` -> `StopDaemon` when no nodes are registered (OTP only
 //!   honours kill with an empty table unless `brutal_kill`, `:1018-1037`);
-//!   otherwise refuse with `b"NO"` and `Close`.
+//!   otherwise refuse with `b"NO"` and `Close`. OTP exits the process
+//!   there, so nothing can register afterwards; the daemon commits
+//!   `stopping` under the same lock that observed the empty table, and
+//!   registrations that raced past the kill are refused.
 //! - `STOP_REQ` -> reply, plus drop the named node and close its
 //!   connection (`:1060-1073`).
 
@@ -64,6 +67,12 @@ pub struct EpmdDaemon<C: CreationClock> {
     /// The TCP port the daemon itself listens on, echoed in `NAMES_RESP`
     /// (`epmd_srv.c:917`). Conventionally 4369.
     listen_port: u16,
+    /// Set when an honoured `KILL_REQ` commits the daemon to shutdown.
+    /// OTP exits its process at that point (`epmd_srv.c:1036`), so the
+    /// observable contract is "no registration is ever admitted past an
+    /// accepted kill"; this flag enforces it under the same lock that
+    /// observed the empty table.
+    stopping: bool,
 }
 
 impl<C: CreationClock> EpmdDaemon<C> {
@@ -73,6 +82,7 @@ impl<C: CreationClock> EpmdDaemon<C> {
         Self {
             registry: Registry::new(clock),
             listen_port,
+            stopping: false,
         }
     }
 
@@ -109,6 +119,17 @@ impl<C: CreationClock> EpmdDaemon<C> {
             lowest_version,
             extra,
         } = req;
+
+        // Past an accepted kill the daemon is committed to shutdown, so
+        // the registration is dropped without a reply: OTP's daemon is
+        // already gone by then (`epmd_srv.c:1036`), and its clients see
+        // a closed connection, not a wire refusal.
+        if self.stopping {
+            return RequestOutcome {
+                reply: None,
+                directive: ConnDirective::Close,
+            };
+        }
 
         match self.registry.register(
             &name,
@@ -160,11 +181,13 @@ impl<C: CreationClock> EpmdDaemon<C> {
     /// `KILL_REQ`: OTP honours it only when no nodes are registered (and
     /// always under `brutal_kill`, which we do not model; a relaxed
     /// command-check mode is out of scope). With nodes present it replies
-    /// `b"NO"`; with an empty table it replies `b"OK"` and exits.
+    /// `b"NO"`; with an empty table it replies `b"OK"`, commits `stopping`
+    /// under this lock, and directs the driver to stop.
     ///
     /// Reference: `epmd_srv.c:1018-1037`.
     fn handle_kill(&mut self) -> RequestOutcome {
         if self.registry.is_empty() {
+            self.stopping = true;
             RequestOutcome {
                 reply: Some(b"OK".to_vec()),
                 directive: ConnDirective::StopDaemon,

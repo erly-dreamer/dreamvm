@@ -6,6 +6,8 @@ mod blocking_unit;
 mod cookie_oracle;
 #[cfg(feature = "cookie")]
 mod cookie_unit;
+#[cfg(feature = "host")]
+mod daemon_unit;
 mod epmd_oracle;
 mod epmd_unit;
 #[cfg(all(feature = "host", feature = "tokio"))]

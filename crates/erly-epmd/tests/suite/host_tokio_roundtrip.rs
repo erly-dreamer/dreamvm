@@ -255,3 +255,132 @@ async fn a_registered_connection_is_exempt_from_the_packet_timeout() {
         }
     }
 }
+
+/// OTP treats input on a kept registration socket as the end of the
+/// registration: `do_read`'s kept arm unregisters and closes on any read
+/// outcome (`epmd_srv.c:627-635`). A registration socket is a liveness
+/// channel, not a request channel.
+#[tokio::test]
+async fn input_on_a_kept_socket_ends_the_registration() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = spawn_host().await;
+    let client = EpmdClient::new(addr);
+    let registration = client
+        .register(&RegisterRequest::new("chatty".to_owned(), 5002))
+        .await
+        .expect("registration accepted");
+
+    // Take the raw registration socket and send one stray byte.
+    let mut sock = registration.into_inner();
+    sock.write_all(b"x").await.expect("write one byte");
+
+    // The daemon must close the registration socket.
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf))
+        .await
+        .expect("daemon must close a kept socket after input, not park forever");
+    assert_eq!(
+        read.expect("read outcome"),
+        0,
+        "daemon closes a kept socket with no reply"
+    );
+
+    // And the node must be gone.
+    match client.port_please("chatty").await.expect("port_please") {
+        PortResponse::NotFound { .. } => {}
+        PortResponse::Found(_) => {
+            panic!("input on a kept socket must end the registration")
+        }
+    }
+}
+
+/// Dropping the `serve` future must retire what the host accepted. An
+/// embedder that races `serve` against its own shutdown signal drops the
+/// loser; the listener going away alone is not enough, because the
+/// accepted workers own the sockets and, with them, the registrations.
+#[tokio::test]
+async fn dropping_the_serve_future_retires_registrations() {
+    use tokio::io::AsyncReadExt as _;
+
+    let host = EpmdHost::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("bind ephemeral EPMD host");
+    let addr = host.local_addr().expect("host local addr");
+    // Boxed and held in an Option so the cancellation below genuinely
+    // drops the future (a bare `pin!` borrow would defer it).
+    let mut serve = Some(Box::pin(host.serve()));
+
+    let client = EpmdClient::new(addr);
+    // The registration needs a live accept loop, so drive `serve` in a
+    // select until the client call completes.
+    let request = RegisterRequest::new("dropper".to_owned(), 5001);
+    let registration = tokio::select! {
+        done = serve.as_mut().unwrap() => panic!("serve finished early: {done:?}"),
+        registered = client.register(&request) => {
+            registered.expect("registration accepted")
+        }
+    };
+    // Hold the raw registration socket: it is the evidence of worker
+    // retirement.
+    let mut sock = registration.into_inner();
+
+    // Cancel the accept loop the way a racing shutdown does.
+    drop(serve.take());
+
+    // The worker must wake, close its socket, and evict the node.
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf))
+        .await
+        .expect("a worker must not outlive the dropped serve future");
+    assert_eq!(
+        read.expect("read outcome"),
+        0,
+        "the registration socket must be closed when serve is dropped"
+    );
+}
+
+/// A `STOP_REQ` that committed the removal retires the stopped node's
+/// connection: OTP closes the target before writing the STOPPED reply
+/// (`conn_close_fd` precedes the reply, `epmd_srv.c:1068-1077`).
+#[tokio::test]
+async fn stop_retires_the_stopped_nodes_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = spawn_host().await;
+    let client = EpmdClient::new(addr);
+    let registration = client
+        .register(&RegisterRequest::new("doomed".to_owned(), 5003))
+        .await
+        .expect("registration accepted");
+    let mut target = registration.into_inner();
+
+    // A fresh connection sends STOP for "doomed".
+    let mut stopper = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect for STOP");
+    let mut body = vec![erly_epmd::tags::STOP_REQ];
+    body.extend_from_slice(b"doomed");
+    stopper
+        .write_all(&(body.len() as u16).to_be_bytes())
+        .await
+        .expect("write length");
+    stopper.write_all(&body).await.expect("write STOP frame");
+
+    // The target socket must be closed by the daemon.
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), target.read(&mut buf))
+        .await
+        .expect("target must be retired when the removal commits");
+    assert_eq!(
+        read.expect("read outcome"),
+        0,
+        "target is closed without a reply"
+    );
+
+    // And the table entry is gone.
+    match client.port_please("doomed").await.expect("port_please") {
+        PortResponse::NotFound { .. } => {}
+        PortResponse::Found(_) => panic!("a STOP'd node must leave the table"),
+    }
+}
