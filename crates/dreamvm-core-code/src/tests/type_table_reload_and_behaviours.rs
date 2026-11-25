@@ -658,7 +658,7 @@ encode(_) -> 42.
     let m_custom_beh = load_beam_module(&custom_beh, &atoms).unwrap();
     let m_custom_bad = load_beam_module(&custom_bad_impl, &atoms).unwrap();
 
-    // Warm check & assert `< 50 µs` budget per `type-directed-jit-and-languages.md §4.1`!
+    // Warm check: assert the `< 50 us` per-module validation budget.
     let _ = validate_module_behaviours(
         &m_valid_gs,
         |b| server.get_active(b).map(std::sync::Arc::as_ref),

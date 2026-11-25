@@ -37,6 +37,11 @@ const AUDITED_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/dreamvm-core-code/src/bundle/code_path.rs", 1),
     // Off-simulation host Linux `perf` `jitdump` record timestamp anchor:
     ("crates/dreamvm-core-jit/src/perf_jit.rs", 1),
+    // Test-only warm-path wall-clock budget check on host validation (never runs in a simulation turn):
+    (
+        "crates/dreamvm-core-code/src/tests/type_table_reload_and_behaviours.rs",
+        1,
+    ),
 ];
 
 /// Entry point for `cargo xtask check-determinism-hygiene`.
