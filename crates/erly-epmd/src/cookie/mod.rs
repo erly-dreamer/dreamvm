@@ -29,13 +29,16 @@
 //!
 //! ## Background
 //!
-//! When two Erlang nodes connect they prove identity by exchanging a
-//! shared secret over the wire: the *cookie*. Every node reads its
-//! cookie from a file at startup, conventionally
-//! `$HOME/.erlang.cookie`. OTP enforces two invariants on that file:
-//! it must be a regular file with owner-only permissions (Unix mode
-//! bits clear of group and other), and its content must be a
-//! non-empty run of printable ASCII characters (`0x20..=0x7E`)
+//! When two Erlang nodes connect they prove shared knowledge of a
+//! secret: the *cookie*, a short ASCII string stored in a file named
+//! `.erlang.cookie`. The cookie itself is never transmitted; the
+//! distribution handshake sends a challenge and a digest derived from
+//! the cookie, so a peer that computes the expected reply knows the
+//! secret. Every node reads its cookie from a file at startup,
+//! conventionally `$HOME/.erlang.cookie`. OTP enforces two invariants
+//! on that file: it must be a regular file with owner-only permissions
+//! (Unix mode bits clear of group and other), and its content must be
+//! a non-empty run of printable ASCII characters (`0x20..=0x7E`)
 //! optionally followed by trailing whitespace. A node that finds a
 //! malformed cookie refuses to start the distribution protocol. This
 //! crate applies OTP's `auth.erl` checks so Rust tooling arrives at
@@ -96,10 +99,10 @@
 //! themselves and use [`read_from_path`].
 //!
 //! The cookie value cannot be constructed from an in-memory string:
-//! every constructor goes through a file so the OTP permission and
-//! content checks cannot be bypassed. Callers with a cookie from a
-//! flag or environment variable should pass it directly to the
-//! distribution layer as an [`erly_symbols::Atom`].
+//! every constructor goes through a file so the OTP content checks
+//! cannot be bypassed. Callers with a cookie from a flag or
+//! environment variable should pass it directly to the distribution
+//! layer as an [`erly_symbols::Atom`].
 
 #[allow(clippy::module_inception)]
 mod cookie;

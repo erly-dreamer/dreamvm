@@ -1,4 +1,4 @@
-//! Unit tests for erly-cookie.
+//! Unit tests for `erly_epmd::cookie`.
 //!
 //! Permission tests are Unix-only; they are gated with `#[cfg(unix)]`.
 //! All file I/O uses temp files created at runtime so that git mode

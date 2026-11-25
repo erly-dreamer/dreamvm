@@ -13,14 +13,18 @@ use crate::cookie::error::{CookieError, FileKind};
 /// Newtype wrapping an [`Atom`] so callers cannot accidentally
 /// compare a cookie against an unrelated atom. The underlying
 /// `Atom` is recoverable via [`Cookie::as_atom`] / [`Cookie::into_atom`]
-/// for the dist-protocol crate that needs to send it on the wire.
+/// for the distribution handshake, which never transmits the cookie
+/// itself: each side proves knowledge of it through a challenge-
+/// response digest.
 ///
-/// Cookies are only constructed by reading them through
-/// [`read_default`] or [`read_from_path`]: there is no public
-/// `from_str`-shaped constructor. Every constructor goes through a
-/// file so the OTP permission and content checks cannot be bypassed.
-/// Callers with a cookie from a flag or environment variable should
-/// pass it directly to the distribution layer as an [`Atom`].
+/// Cookies are only constructed by reading them through a `read_*`
+/// function: there is no public `from_str`-shaped constructor, so the
+/// OTP content checks cannot be bypassed. The strict readers also
+/// enforce OTP's owner-only permission rule; the `_ignore_perms`
+/// variants skip exactly that rule (for warn-and-continue policies)
+/// and still enforce every content check. Callers with a cookie from
+/// a flag or environment variable should pass it directly to the
+/// distribution layer as an [`Atom`].
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Cookie(Atom);
 
@@ -66,6 +70,9 @@ impl std::fmt::Display for Cookie {
 /// 3. If `$HOME` is unset and `$XDG_CONFIG_HOME` is also unset, no
 ///    path can be derived; returns [`CookieError::NoHomeAndNoXdg`].
 ///
+/// Empty `$HOME` or `$XDG_CONFIG_HOME` values count as unset: no
+/// candidate ever falls back to the process working directory.
+///
 /// Validates owner-only permissions (Unix) and OTP-equivalent
 /// content rules. See [`CookieError`] for the typed reject paths.
 pub fn read_default() -> Result<Cookie, CookieError> {
@@ -78,27 +85,7 @@ fn read_default_with(
     home: Option<&OsStr>,
     xdg_config_home: Option<&OsStr>,
 ) -> Result<Cookie, CookieError> {
-    // Step 1: try $HOME/.erlang.cookie when HOME is set.
-    if let Some(home_val) = home {
-        let home_path = std::path::PathBuf::from(home_val).join(".erlang.cookie");
-        match read_from_path(&home_path) {
-            Ok(cookie) => return Ok(cookie),
-            Err(CookieError::NotFound) => {
-                // enoent only: fall through to XDG path per OTP auth.erl:444.
-            }
-            Err(e) => return Err(e),
-        }
-    }
-
-    // Step 2: try the XDG config path.
-    let xdg_base = match (xdg_config_home, home) {
-        (Some(xdg), _) if !xdg.is_empty() => std::path::PathBuf::from(xdg),
-        (_, Some(h)) => std::path::PathBuf::from(h).join(".config"),
-        (None, None) | (Some(_), None) => return Err(CookieError::NoHomeAndNoXdg),
-    };
-    let xdg_path = xdg_base.join("erlang").join(".erlang.cookie");
-
-    read_from_path(&xdg_path)
+    read_default_via(home, xdg_config_home, read_from_path)
 }
 
 /// Read the Erlang cookie using the same two-tier path search as
@@ -121,23 +108,59 @@ fn read_default_ignore_perms_with(
     home: Option<&OsStr>,
     xdg_config_home: Option<&OsStr>,
 ) -> Result<Cookie, CookieError> {
-    if let Some(home_val) = home {
-        let home_path = std::path::PathBuf::from(home_val).join(".erlang.cookie");
-        match read_from_path_ignore_perms(&home_path) {
+    read_default_via(home, xdg_config_home, read_from_path_ignore_perms)
+}
+
+/// The OTP two-tier default candidates in search order:
+/// `$HOME/.erlang.cookie`, then the XDG config path
+/// (`$XDG_CONFIG_HOME/erlang/`, falling back to `$HOME/.config/erlang/`).
+///
+/// Empty `HOME` or `XDG_CONFIG_HOME` values count as unset: an empty
+/// root joined with a relative component would silently move the
+/// candidate into the process working directory. Either component is
+/// `None` when no usable root exists for it.
+fn default_cookie_candidates(
+    home: Option<&OsStr>,
+    xdg_config_home: Option<&OsStr>,
+) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let home_root = home.filter(|h| !h.is_empty()).map(std::path::PathBuf::from);
+    let xdg_root = match (xdg_config_home, home_root.as_ref()) {
+        (Some(xdg), _) if !xdg.is_empty() => Some(std::path::PathBuf::from(xdg)),
+        (_, Some(home)) => Some(home.join(".config")),
+        _ => None,
+    };
+    (
+        home_root.map(|root| root.join(".erlang.cookie")),
+        xdg_root.map(|root| root.join("erlang").join(".erlang.cookie")),
+    )
+}
+
+/// Walk the default candidates in order with `read`, continuing only on
+/// absence (per OTP `auth.erl:435-469`).
+///
+/// A derived-but-missing cookie file is [`CookieError::NotFound`];
+/// [`CookieError::NoHomeAndNoXdg`] is reserved for the case where no
+/// candidate path could be derived at all.
+fn read_default_via(
+    home: Option<&OsStr>,
+    xdg_config_home: Option<&OsStr>,
+    read: fn(&Path) -> Result<Cookie, CookieError>,
+) -> Result<Cookie, CookieError> {
+    let (home_path, xdg_path) = default_cookie_candidates(home, xdg_config_home);
+    let mut derived = false;
+    for path in [home_path, xdg_path].into_iter().flatten() {
+        derived = true;
+        match read(&path) {
             Ok(cookie) => return Ok(cookie),
             Err(CookieError::NotFound) => {}
             Err(e) => return Err(e),
         }
     }
-
-    let xdg_base = match (xdg_config_home, home) {
-        (Some(xdg), _) if !xdg.is_empty() => std::path::PathBuf::from(xdg),
-        (_, Some(h)) => std::path::PathBuf::from(h).join(".config"),
-        (None, None) | (Some(_), None) => return Err(CookieError::NoHomeAndNoXdg),
-    };
-    let xdg_path = xdg_base.join("erlang").join(".erlang.cookie");
-
-    read_from_path_ignore_perms(&xdg_path)
+    if derived {
+        Err(CookieError::NotFound)
+    } else {
+        Err(CookieError::NoHomeAndNoXdg)
+    }
 }
 
 /// Read the cookie from an explicit filesystem path, skipping Unix
@@ -257,16 +280,17 @@ fn classify_open_error(e: std::io::Error) -> CookieError {
 ///    - at `$HOME/.erlang.cookie` when `$HOME` is set (OTP `auth.erl:447`);
 ///    - at the XDG path when `$HOME` is unset but `$XDG_CONFIG_HOME` is set
 ///      (OTP `auth.erl:466`).
-/// 5. If `$HOME` is unset and `$XDG_CONFIG_HOME` is also unset, returns
+/// 5. If no candidate path can be derived, returns
 ///    [`CookieError::NoHomeAndNoXdg`].
 ///
 /// The generated cookie is 20 uppercase ASCII letters (`A-Z`), produced by
-/// the thread-local CSPRNG. File mode is `0o400` on Unix.
+/// the thread-local CSPRNG. File mode is `0o400` on Unix, established at
+/// creation.
 ///
-/// `create_at_path` uses `std::fs::write`, which truncates and overwrites
-/// any existing file. If another process created the file in the TOCTOU
-/// window, our write wins. OTP's `auth:read_cookie/0` has the same window;
-/// the mitigation is the same: the file belongs to the owner.
+/// Publication is by exclusive creation: the lookups and the create are
+/// separate filesystem operations, and a file that appears in between wins
+/// the race and is adopted (read and validated through the strict reader)
+/// instead of being replaced.
 pub fn ensure_default() -> Result<Cookie, CookieError> {
     let home = std::env::var_os("HOME");
     let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
@@ -277,45 +301,36 @@ fn ensure_default_with(
     home: Option<&OsStr>,
     xdg_config_home: Option<&OsStr>,
 ) -> Result<Cookie, CookieError> {
-    // Determine the two candidate paths upfront so we know where to create
-    // if both are absent.
-    let home_path = home.map(|h| std::path::PathBuf::from(h).join(".erlang.cookie"));
-
-    let xdg_base = match (xdg_config_home, home) {
-        (Some(xdg), _) if !xdg.is_empty() => Some(std::path::PathBuf::from(xdg)),
-        (_, Some(h)) => Some(std::path::PathBuf::from(h).join(".config")),
-        _ => None,
-    };
-    let xdg_path = xdg_base.map(|b| b.join("erlang").join(".erlang.cookie"));
-
-    // Try HOME path first.
-    if let Some(ref hp) = home_path {
-        match read_from_path(hp) {
-            Ok(cookie) => return Ok(cookie),
-            Err(CookieError::NotFound) => {}
-            Err(e) => return Err(e),
-        }
-    }
-
-    // Try XDG path.
-    if let Some(ref xp) = xdg_path {
-        match read_from_path(xp) {
-            Ok(cookie) => return Ok(cookie),
-            Err(CookieError::NotFound) => {}
-            Err(e) => return Err(e),
-        }
+    // Share the ordered two-tier search with the readers; create only
+    // when the search comes up absent everywhere.
+    match read_default_via(home, xdg_config_home, read_from_path) {
+        Ok(cookie) => return Ok(cookie),
+        Err(CookieError::NotFound) => {}
+        Err(e) => return Err(e),
     }
 
     // Both absent (or inapplicable): create at the preferred location.
     // Preference: HOME path if $HOME is set (OTP auth.erl:447), else XDG
     // path if resolvable (OTP auth.erl:466), else no-path error.
+    let (home_path, xdg_path) = default_cookie_candidates(home, xdg_config_home);
     let create_path = home_path.or(xdg_path).ok_or(CookieError::NoHomeAndNoXdg)?;
 
-    // `create_at_path` already reads the freshly written file back through
-    // `read_from_path` (the normal validation path, which also double-checks
-    // our own generated output), so return its result directly rather than
-    // re-reading the file a second time.
-    create_at_path(&create_path)
+    // Publish by exclusive creation, so a concurrent creator wins the
+    // race and is adopted rather than replaced.
+    let cookie_str = gen_cookie_string();
+    match write_cookie_file(&create_path, cookie_str.as_bytes(), false) {
+        Ok(()) => {}
+        Err(CookieError::Io { source }) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            return read_from_path(&create_path);
+        }
+        Err(e) => return Err(e),
+    }
+
+    // The freshly minted bytes are known: construct the cookie from them
+    // rather than re-reading the file just written.
+    let atom = Atom::from_utf8(cookie_str.as_bytes())
+        .map_err(|source| CookieError::AtomConstruction { source })?;
+    Ok(Cookie(atom))
 }
 
 /// Write a fresh cookie to `path`, set mode `0o400`, and return the cookie.
@@ -326,15 +341,17 @@ fn ensure_default_with(
 ///
 /// Unlike OTP's direct `file:open/2` call, creates missing parent
 /// directories before writing the cookie so clean XDG paths work.
-/// Errors on any filesystem failure. Does not check whether `path`
-/// already exists; callers that want read-or-create semantics should
-/// use [`ensure_default`].
+/// Existing files are replaced. Errors on any filesystem failure.
+/// Callers that want read-or-create semantics should use
+/// [`ensure_default`].
 pub fn create_at_path(path: &Path) -> Result<Cookie, CookieError> {
     let cookie_str = gen_cookie_string();
     write_cookie_file(path, cookie_str.as_bytes(), true)?;
-    // Parse through the normal reader to get the Cookie value and to
-    // double-check our own output.
-    read_from_path(path)
+    // The freshly minted bytes are known: construct the cookie from them
+    // rather than re-reading the file just written.
+    let atom = Atom::from_utf8(cookie_str.as_bytes())
+        .map_err(|source| CookieError::AtomConstruction { source })?;
+    Ok(Cookie(atom))
 }
 
 /// Generate a 20-character cookie string from `A-Z` using the thread-local
@@ -351,7 +368,10 @@ fn gen_cookie_string() -> String {
 /// permission decision bound to the one open file.
 ///
 /// With `replace` an existing file is truncated and rewritten; without
-/// it the create is exclusive and an existing path is left untouched.
+/// it the create is exclusive and an existing path is left untouched --
+/// its `ErrorKind::AlreadyExists` failure is how [`ensure_default`]
+/// adopts the winner of a create race instead of replacing it.
+///
 /// The file is created owner-only (`OpenOptions::mode` applies at
 /// creation), and the mode is then always tightened through the open
 /// handle before any byte is written: `mode()` is subject to the
@@ -488,6 +508,65 @@ mod env_tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
                 .expect("set mode");
         }
+    }
+
+    #[test]
+    fn empty_env_values_are_treated_as_unset() {
+        // An empty HOME must not derive a working-directory-relative
+        // candidate ("" joined with ".erlang.cookie" is relative), and
+        // an empty XDG_CONFIG_HOME must not either. With no usable
+        // root the typed result is NoHomeAndNoXdg, never a relative
+        // lookup.
+        use std::ffi::OsStr;
+        let empty = OsStr::new("");
+        for (home, xdg) in [
+            (Some(empty), None),
+            (Some(empty), Some(empty)),
+            (None, Some(empty)),
+        ] {
+            let err = read_default_with(home, xdg)
+                .expect_err("empty roots must fail with NoHomeAndNoXdg");
+            assert!(
+                matches!(err, CookieError::NoHomeAndNoXdg),
+                "read_default_with({home:?}, {xdg:?}): expected NoHomeAndNoXdg, got {err:?}"
+            );
+            let err = read_default_ignore_perms_with(home, xdg)
+                .expect_err("empty roots must fail with NoHomeAndNoXdg");
+            assert!(
+                matches!(err, CookieError::NoHomeAndNoXdg),
+                "read_default_ignore_perms_with({home:?}, {xdg:?}): expected NoHomeAndNoXdg, got {err:?}"
+            );
+            let err = ensure_default_with(home, xdg)
+                .expect_err("empty roots must fail with NoHomeAndNoXdg");
+            assert!(
+                matches!(err, CookieError::NoHomeAndNoXdg),
+                "ensure_default_with({home:?}, {xdg:?}): expected NoHomeAndNoXdg, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exclusive_create_never_replaces_an_incumbent() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join(".erlang.cookie");
+        {
+            let mut incumbent = std::fs::File::create(&path).expect("create incumbent");
+            incumbent.write_all(b"INCUMBENT").expect("write incumbent");
+        }
+        let err = write_cookie_file(&path, b"FRESH", false)
+            .expect_err("exclusive create must refuse an existing file");
+        let source = match err {
+            CookieError::Io { source } => source,
+            other => panic!("expected Io, got {other:?}"),
+        };
+        assert_eq!(
+            source.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "must surface AlreadyExists, got {source}"
+        );
+        let bytes = std::fs::read(&path).expect("read incumbent back");
+        assert_eq!(bytes, b"INCUMBENT", "incumbent must be untouched");
     }
 
     #[test]
