@@ -14,7 +14,7 @@ use dreamvm_core_word::erly_bridge::{
 };
 use dreamvm_core_word::{
     ATOM_ERLANG, ATOM_OK, AtomTable, HDR_EXTERNAL_ID, HDR_LOCAL_REF, HeaderSubtag, HeaderWord,
-    NodeIdentityTable, NodeSlot, RawWord,
+    IsolateAtomDeltaPolicy, NodeIdentityTable, NodeSlot, RawWord,
 };
 use erly_symbols::{Atom, Mfa, NodeName, Pid, Port, Ref};
 
@@ -72,6 +72,27 @@ fn atom_bridge_roundtrips_bootstrap_unicode_and_enforces_otp_cap() {
     let w = atom_index_to_raw_word(0xABCD_1234);
     assert_eq!(raw_word_to_atom_index(w), Some(0xABCD_1234));
     assert_eq!(raw_word_to_atom_index(RawWord::NIL), None);
+}
+
+#[test]
+fn atom_bridge_respects_the_isolate_delta_cap() {
+    let atoms = AtomTable::with_split_isolate(
+        AtomTable::with_bootstrap().frozen_base().clone(),
+        IsolateAtomDeltaPolicy {
+            max_delta_atoms: 0,
+            charge_bytes: None,
+            on_exhausted: None,
+        },
+    );
+    assert_eq!(
+        intern_atom_checked(&atoms, "ok"),
+        Ok(RawWord::atom(ATOM_OK))
+    );
+    assert_eq!(
+        intern_atom_checked(&atoms, "new_bridge_atom"),
+        Err(BridgeError::AtomTableOverflow)
+    );
+    assert_eq!(atoms.delta_len(), 0);
 }
 
 #[test]
@@ -221,7 +242,7 @@ fn port_local_and_remote_roundtrips_losslessly() {
 }
 
 #[test]
-fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
+fn reference_bridge_canonicalizes_local_ids_and_preserves_remote_ids() {
     let nodes = NodeIdentityTable::new();
     let local_node = Atom::known("dream@localhost");
     let local_creation = 9;
@@ -239,6 +260,7 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     assert_eq!(enc_local96.as_words().len(), 2);
     let local_hdr = HeaderWord(enc_local96.as_words()[0].0);
     assert_eq!(local_hdr.subtag_raw(), HDR_LOCAL_REF);
+    assert_eq!(local_hdr.flags(), 0);
     assert_eq!(
         (local_hdr.payload() as u64, enc_local96.as_words()[1].0),
         dreamvm_core_word::local_ref_from_numbers([0x2_2222, 0x3333_4444, 0x5555_6666]).unwrap()
@@ -261,19 +283,25 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
         Err(dreamvm_core_word::erly_bridge::BridgeError::LocalRefOutOfRange)
     ));
 
-    // Trailing-zero 3-word local ref `[42, 0, 0]` preserves exact 3-word length in 2 RawWords.
-    let local_trailing_zero = Ref::new(local_node.clone(), local_creation, &[42, 0, 0]).unwrap();
-    let enc_local_tz = erly_ref_to_identity(
-        &nodes,
-        local_node.as_str(),
-        local_creation,
-        &local_trailing_zero,
-    )
-    .unwrap();
-    assert_eq!(enc_local_tz.as_words().len(), 2);
-    let dec_local_tz =
-        identity_to_erly_ref(&nodes, &local_node, local_creation, enc_local_tz.as_words()).unwrap();
-    assert_eq!(dec_local_tz.ids(), &[42, 0, 0]);
+    // Missing IDs are zero-filled and IDs after the third are ignored.
+    for ids in [
+        &[42][..],
+        &[42, 0],
+        &[42, 0, 0],
+        &[42, 0, 0, 68],
+        &[42, 0, 0, 68, 1],
+    ] {
+        let reference = Ref::new(local_node.clone(), local_creation, ids).unwrap();
+        let encoded =
+            erly_ref_to_identity(&nodes, local_node.as_str(), local_creation, &reference).unwrap();
+        assert_eq!(
+            encoded.as_words(),
+            &[RawWord::local_ref_header(), RawWord(42)]
+        );
+        let decoded =
+            identity_to_erly_ref(&nodes, &local_node, local_creation, encoded.as_words()).unwrap();
+        assert_eq!(decoded.ids(), &[42, 0, 0]);
+    }
 
     // 2. Full 96-bit remote OTP reference [id0, id1, id2] + creation + NodeName in 2 RawWords!
     let remote_node = NodeName::parse("beam@node-2.example").unwrap();
@@ -297,30 +325,7 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     assert_eq!(dec_remote96.creation(), 0xCAFE_1234);
     assert_eq!(dec_remote96.ids(), &[0xAAAA_BBBB, 0xCCCC_DDDD, 0xEEEE_FFFF]);
 
-    // 3. OTP 26+ DFLAG_V4_NC 5-word local & remote alias-pid-ref (preserving trailing zero word!).
-    let local_alias_ref = Ref::new(
-        local_node.clone(),
-        local_creation,
-        &[0x11, 0x22, 0x33, 0x44, 0],
-    )
-    .unwrap();
-    let enc_local_alias = erly_ref_to_identity(
-        &nodes,
-        local_node.as_str(),
-        local_creation,
-        &local_alias_ref,
-    )
-    .unwrap();
-    assert_eq!(enc_local_alias.as_words().len(), 3);
-    let dec_local_alias = identity_to_erly_ref(
-        &nodes,
-        &local_node,
-        local_creation,
-        enc_local_alias.as_words(),
-    )
-    .unwrap();
-    assert_eq!(dec_local_alias.ids(), &[0x11, 0x22, 0x33, 0x44, 0]);
-
+    // 3. A remote five-number alias-pid reference preserves its trailing zero.
     let remote_alias_ref = Ref::new(
         remote_node.as_atom().clone(),
         42,
@@ -370,7 +375,7 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     let legacy_words = [RawWord::local_ref_header(), RawWord((2 << 18) | 1)];
     let dec_legacy =
         identity_to_erly_ref(&nodes, &local_node, local_creation, &legacy_words).unwrap();
-    assert_eq!(dec_legacy.ids(), &[1, 2]);
+    assert_eq!(dec_legacy.ids(), &[1, 2, 0]);
     assert_eq!(dec_legacy.node(), &local_node);
     assert_eq!(dec_legacy.creation(), local_creation);
 }

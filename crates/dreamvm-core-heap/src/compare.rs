@@ -755,18 +755,13 @@ fn beam_eq_exact_generic<
                             return false;
                         }
                     }
-                    (HDR_LOCAL_REF, HDR_LOCAL_REF) => {
-                        if ta.get(1) != tb.get(1) {
+                    (HDR_LOCAL_REF, HDR_LOCAL_REF) | (HDR_COLD_HANDLE, HDR_COLD_HANDLE) => {
+                        if ha != hb || ta.get(1) != tb.get(1) {
                             return false;
                         }
                     }
                     (HDR_EXTERNAL_ID, HDR_EXTERNAL_ID) => {
                         if !crate::etf_wire::external_ids_equal(ta, tb) {
-                            return false;
-                        }
-                    }
-                    (HDR_COLD_HANDLE, HDR_COLD_HANDLE) => {
-                        if ha.0 != hb.0 || ta.get(1) != tb.get(1) {
                             return false;
                         }
                     }

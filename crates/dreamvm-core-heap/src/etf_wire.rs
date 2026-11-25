@@ -4225,6 +4225,9 @@ fn decode_body_slice(
                     return Err(EtfDecodeErr::BadArg);
                 }
                 let creation = u32::from(r.read_u8()?);
+                if creation > 3 {
+                    return Err(EtfDecodeErr::BadArg);
+                }
                 if let Some(slot) = intern_or_lookup_node(
                     node_atom_id,
                     &node_name,
@@ -4233,10 +4236,9 @@ fn decode_body_slice(
                     local_id,
                     opts.safe,
                 )? {
-                    if u64::from(slot.0) > EXT_REF_NODE_SLOT_MASK {
-                        return Err(EtfDecodeErr::SystemLimit);
-                    }
-                    Some(arena.alloc_external_id(EXT_KIND_REF, u64::from(slot.0), u64::from(id0)))
+                    let encoded = dreamvm_core_word::erly_bridge::external_ref_words(slot, &[id0])
+                        .map_err(|_| EtfDecodeErr::BadArg)?;
+                    Some(arena.alloc_boxed_words(encoded.as_words()))
                 } else {
                     let ref_w = arena.alloc_local_ref([id0, 0, 0]);
                     Some(ref_w.ok_or(EtfDecodeErr::BadArg)?)
@@ -5451,6 +5453,149 @@ impl FragmentReassembler {
 #[cfg(test)]
 mod wire_decode_tests {
     use super::*;
+
+    #[test]
+    fn local_ref_equality_uses_all_three_wire_numbers() {
+        let atoms = AtomTable::new();
+        let nodes = NodeIdentityTable::new();
+        let local = VmIdentity::new(&atoms, "nonode@nohost", 0);
+        let mut owner = crate::RegionOwner::with_capacity(64, 0);
+        owner
+            .with_heap_mut(|heap| {
+                let mut decode = |third: u32| {
+                    let mut wire = b"\x83\x5a\x00\x03\x77\x0dnonode@nohost".to_vec();
+                    for number in [0, 17, 23, third] {
+                        wire.extend_from_slice(&number.to_be_bytes());
+                    }
+                    decode_etf_v131_to_heap(
+                        &wire,
+                        heap,
+                        &atoms,
+                        &nodes,
+                        &local,
+                        None,
+                        EtfDecodeOpts::default(),
+                    )
+                    .unwrap()
+                    .root
+                };
+                let low = decode(0);
+                let high = decode(1 << 14);
+                let high_again = decode(1 << 14);
+                assert!(crate::compare::beam_eq_exact_in_heap(
+                    heap, high, high_again
+                ));
+                assert!(!crate::compare::beam_eq_exact_in_heap(heap, low, high));
+                assert!(!etf_term_eq_exact(heap, low, high));
+                assert_eq!(
+                    crate::compare::beam_cmp_in_heap(heap, low, high, true),
+                    Ordering::Less
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn legacy_remote_ref_keeps_its_single_wire_number() {
+        let atoms = AtomTable::new();
+        let nodes = NodeIdentityTable::new();
+        let local = VmIdentity::new(&atoms, "nonode@nohost", 0);
+        let mut owner = crate::RegionOwner::with_capacity(64, 0);
+        owner
+            .with_heap_mut(|heap| {
+                let root = decode_etf_v131_to_heap(
+                    b"\x83\x65\x77\x08remote@x\x00\x00\x00\x11\x01",
+                    heap,
+                    &atoms,
+                    &nodes,
+                    &local,
+                    None,
+                    EtfDecodeOpts::default(),
+                )
+                .unwrap()
+                .root;
+                let encoded =
+                    encode_etf_v131(heap, root, &atoms, &nodes, &local, EtfEncodeOpts::default())
+                        .unwrap();
+                assert_eq!(
+                    encoded,
+                    b"\x83\x5a\x00\x01\x77\x08remote@x\x00\x00\x00\x01\x00\x00\x00\x11",
+                );
+                assert!(matches!(
+                    decode_etf_v131_to_heap(
+                        b"\x83\x65\x77\x08remote@x\x00\x00\x00\x11\x04",
+                        heap,
+                        &atoms,
+                        &nodes,
+                        &local,
+                        None,
+                        EtfDecodeOpts::default(),
+                    ),
+                    Err(EtfDecodeErr::BadArg)
+                ));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn typed_local_ref_matches_the_heap_and_wire_encoding_after_collection() {
+        use dreamvm_core_word::erly_bridge::erly_ref_to_identity;
+        use erly_symbols::{Atom, Ref};
+
+        let atoms = AtomTable::new();
+        let nodes = NodeIdentityTable::new();
+        let node = Atom::known("nonode@nohost");
+        let local = VmIdentity::new(&atoms, node.as_str(), 0);
+        let reference = Ref::new(node.clone(), 0, &[17, 23, 0, 68, 1]).unwrap();
+        let encoded = erly_ref_to_identity(&nodes, node.as_str(), 0, &reference).unwrap();
+        let wire = b"\x83\x5a\x00\x03\x77\x0dnonode@nohost\0\0\0\0\0\0\0\x11\0\0\0\x17\0\0\0\0";
+        let mut owner = crate::RegionOwner::with_capacity(64, 0);
+        let (mut roots, overflow) = owner
+            .with_heap_mut(|heap| {
+                let mut arena = HeapMutArena {
+                    heap,
+                    local_funs: None,
+                    cold_table: None,
+                    exports: None,
+                };
+                let bridge = arena.alloc_boxed_words(encoded.as_words());
+                let allocated = arena.alloc_local_ref([17, 23, 0]).unwrap();
+                let allocated_words = arena.read_tail(allocated, TAG_BOXED).unwrap();
+                assert_eq!(encoded.as_words(), &allocated_words[..2]);
+                let decoded = decode_etf_v131_to_heap(
+                    wire,
+                    heap,
+                    &atoms,
+                    &nodes,
+                    &local,
+                    None,
+                    EtfDecodeOpts::default(),
+                )
+                .unwrap()
+                .root;
+                [bridge, decoded]
+            })
+            .unwrap();
+        owner.collect_full(&mut roots, overflow.as_ref(), false);
+        owner
+            .with_heap_mut(|heap| {
+                assert!(crate::compare::beam_eq_exact_in_heap(
+                    heap, roots[0], roots[1]
+                ));
+                assert!(etf_term_eq_exact(heap, roots[0], roots[1]));
+                let encoded = encode_etf_v131(
+                    heap,
+                    roots[0],
+                    &atoms,
+                    &nodes,
+                    &local,
+                    EtfEncodeOpts::default(),
+                )
+                .unwrap();
+                assert_eq!(encoded, wire);
+            })
+            .unwrap();
+    }
 
     #[test]
     fn float_ext_strings_follow_otp_grammar() {
