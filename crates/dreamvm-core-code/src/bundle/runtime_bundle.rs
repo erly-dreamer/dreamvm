@@ -1,7 +1,7 @@
 //! Immutable runtime content selected for one DREAM VM.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Seek};
 use std::str::FromStr;
@@ -114,10 +114,10 @@ pub enum RuntimeBundleError {
 /// A malformed or incorrectly laid-out runtime archive.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RuntimeArchiveError {
-    /// The bytes are not a readable ZIP container.
+    /// The ZIP container is unreadable or exceeds the index budget.
     #[error("invalid ZIP container: {0}")]
     InvalidZip(String),
-    /// An entry is not a normalized relative file path.
+    /// A path is malformed or a file conflicts with a directory at that path.
     #[error("invalid runtime archive path {0:?}")]
     InvalidPath(String),
     /// A runtime payload entry is a link or another entry that is not a regular file.
@@ -208,7 +208,8 @@ impl RuntimeBundle {
     /// This applies the same ZIP and layout checks as [`Self::otp`] and
     /// [`Self::elixir`], so compiled-in archives cannot bypass validation.
     /// Clones of an archive handle share validation and application-directory
-    /// caches. OTP and Elixir are validated concurrently; OTP errors take priority.
+    /// caches. Cold OTP and Elixir archives may validate concurrently. OTP
+    /// errors take priority.
     ///
     /// # Errors
     ///
@@ -249,14 +250,26 @@ impl RuntimeBundle {
             return Err(RuntimeBundleError::MissingElixir);
         }
         if let (Some(otp), Some(elixir)) = (&otp, &elixir) {
-            let (otp_result, elixir_result) = std::thread::scope(|scope| {
-                let otp_validation = scope.spawn(|| otp.validate_runtime());
-                let elixir_result = elixir.validate_runtime();
-                let otp_result = otp_validation
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                (otp_result, elixir_result)
-            });
+            let sequential = || (otp.validate_runtime(), elixir.validate_runtime());
+            let (otp_result, elixir_result) = if otp.runtime_validation_cached()
+                || elixir.runtime_validation_cached()
+            {
+                sequential()
+            } else {
+                std::thread::scope(|scope| {
+                    match std::thread::Builder::new().spawn_scoped(scope, || otp.validate_runtime())
+                    {
+                        Ok(worker) => {
+                            let elixir_result = elixir.validate_runtime();
+                            let otp_result = worker
+                                .join()
+                                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                            (otp_result, elixir_result)
+                        }
+                        Err(_) => sequential(),
+                    }
+                })
+            };
             otp_result.map_err(RuntimeBundleError::InvalidOtpArchive)?;
             elixir_result.map_err(RuntimeBundleError::InvalidElixirArchive)?;
         } else if let Some(otp) = &otp {
@@ -347,16 +360,9 @@ impl RuntimeBundle {
 pub(crate) fn validate_runtime_archive(
     archive: &EmbeddedArchive,
 ) -> Result<(), RuntimeArchiveError> {
-    let validate = |zip: &mut crate::embedded::CachedArchive| {
-        validate_parsed_runtime_archive(zip)?;
-        archive.cache_lib_ebin_apps(zip);
-        Ok(())
-    };
-    match archive.with_parsed_archive(validate) {
+    match archive.with_parsed_archive(validate_runtime_layout) {
         Ok(result) => result,
-        Err(ParsedEmbeddedArchiveError::Unreadable(detail)) => {
-            Err(RuntimeArchiveError::InvalidZip(detail))
-        }
+        Err(ParsedEmbeddedArchiveError::Unreadable(error)) => Err(error),
         Err(ParsedEmbeddedArchiveError::Poisoned) => {
             // Validation remains independent of lookup availability. Cache the
             // result of reparsing immutable source bytes even if the pool is
@@ -364,64 +370,35 @@ pub(crate) fn validate_runtime_archive(
             let mut zip = archive
                 .reparse_source_archive()
                 .map_err(RuntimeArchiveError::InvalidZip)?;
-            validate(&mut zip)
+            validate_runtime_layout(&mut zip)
         }
     }
 }
 
-fn validate_parsed_runtime_archive<R: Read + Seek>(
+// The common embedded index has already admitted the immutable ZIP tree.
+fn validate_runtime_layout<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
 ) -> Result<(), RuntimeArchiveError> {
-    // zip 0.6 keeps every entry in its index but overwrites duplicate keys in
-    // its name map. Only malformed archives need an owned path set, preserving
-    // entry-order diagnostics without allocating paths for valid archives.
-    let mut paths = (zip.file_names().count() != zip.len())
-        .then(|| HashSet::<Box<str>>::with_capacity(zip.len()));
     let mut has_ebin = false;
-
     for position in 0..zip.len() {
         let entry = zip
             .by_index_raw(position)
             .map_err(|error| RuntimeArchiveError::InvalidZip(error.to_string()))?;
         let path = entry.name();
-        if !valid_runtime_path(path) {
+        if entry.is_dir() {
             return Err(RuntimeArchiveError::InvalidPath(path.to_owned()));
         }
-        let unix_mode = entry.unix_mode().unwrap_or(0);
-        if entry.is_dir() || (unix_mode & 0o170000 != 0 && unix_mode & 0o170000 != 0o100000) {
-            return Err(RuntimeArchiveError::NonRegularFile(path.to_owned()));
-        }
-        // `lib/<app>/ebin/<file>`, walked rather than collected: a full OTP or
-        // Elixir archive carries tens of thousands of entries and each one was
-        // building a vector to read four slots out of.
         let mut parts = path.split('/');
         has_ebin |= parts.next() == Some("lib")
-            && parts.next().is_some_and(|app| !app.is_empty())
+            && parts.next().is_some()
             && parts.next() == Some("ebin")
-            && parts.next().is_some_and(|file| !file.is_empty())
+            && parts.next().is_some()
             && parts.next().is_none();
-
-        if let Some(paths) = &mut paths
-            && !paths.insert(path.into())
-        {
-            return Err(RuntimeArchiveError::DuplicatePath(path.to_owned()));
-        }
     }
-
     if !has_ebin {
         return Err(RuntimeArchiveError::MissingEbin);
     }
     Ok(())
-}
-
-fn valid_runtime_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains('\\')
-        && !path.starts_with('/')
-        && !path.ends_with('/')
-        && !path
-            .split('/')
-            .any(|component| component.is_empty() || component == "." || component == "..")
 }
 
 #[cfg(test)]
@@ -577,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_detection_uses_the_name_map_without_changing_entry_order_errors() {
+    fn duplicate_detection_reports_the_first_bad_entry() {
         let first = "lib/test/ebin/first.beam";
         let second = "lib/test/ebin/second.beam";
         let bytes = zip_entries(&[(first, b"1"), (second, b"2"), (second, b"3"), (first, b"4")]);
@@ -610,6 +587,36 @@ mod tests {
                 RuntimeArchiveError::InvalidZip(_)
             ))
         ));
+    }
+
+    #[test]
+    fn a_file_cannot_be_an_ancestor_in_either_archive_view() {
+        let file = "lib/test/ebin";
+        let child = "lib/test/ebin/test.beam";
+        for entries in [
+            [(file, &b"file"[..]), (child, &b"BEAM"[..])],
+            [(child, &b"BEAM"[..]), (file, &b"file"[..])],
+        ] {
+            let archive = EmbeddedArchive::from_zip_bytes(zip_entries(&entries), EMBEDDED_OTP_ROOT);
+            assert_eq!(
+                archive.validate_runtime(),
+                Err(RuntimeArchiveError::InvalidPath(file.to_owned()))
+            );
+            let root = Path::new(EMBEDDED_OTP_ROOT);
+            assert!(archive.metadata(&root.join(file)).is_none());
+            assert!(archive.list_dir(&root.join(file)).is_none());
+            assert!(archive.read_file(&root.join(child)).is_none());
+        }
+    }
+
+    #[test]
+    fn archive_index_rejects_excessive_path_depth() {
+        let deep_path = format!("{}data", "dir/".repeat(100));
+        let bytes = zip_entries(&[("lib/test/ebin/test.beam", b"BEAM"), (&deep_path, b"data")]);
+        let archive = EmbeddedArchive::from_zip_bytes(bytes, EMBEDDED_OTP_ROOT);
+        assert!(
+            matches!(archive.validate_runtime(), Err(RuntimeArchiveError::InvalidPath(path)) if path == deep_path)
+        );
     }
 
     #[test]

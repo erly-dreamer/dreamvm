@@ -9,16 +9,17 @@
 //!
 //! Files are keyed by normalized paths relative to the virtual root, with `/`
 //! separators. A lookup strips the root and reads the remaining ZIP entry. The
-//! central directory is parsed once and cached; each entry is inflated on
-//! demand. Independent readers allow concurrent entry inflation without holding
+//! central directory is parsed once and cached. Compressed entries are inflated
+//! on demand. Independent readers allow concurrent inflation without holding
 //! the reader-pool lock.
 //!
 //! # Compression
 //!
-//! The loader consumes raw `.beam` bytes. Runtime archives normally use
-//! Deflate and decode an entry only when it is first loaded; maintainer
-//! experiments may use standard Stored entries without changing the loader.
-//! There is no serialized-IR cache.
+//! The bundled OTP archive stores its boot BEAM closure uncompressed by
+//! default and deflates most other entries. Reads can borrow Stored bytes
+//! after the archive verifies their CRC, and the archive caches that result.
+//! Deflate reads inflate into a fresh buffer on each read. Higher-level
+//! module caches can reuse loaded code without reading the archive again.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,13 +27,10 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
-
-static MATERIALIZED_CACHE: RwLock<Option<HashMap<String, PathBuf>>> = RwLock::new(None);
-static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use crate::archive_entry::{MAX_ARCHIVE_ENTRY_BYTES, read_archive_entry};
 use crate::code_path::{ModuleReadError, ModuleReadErrorKind, ModuleSourceKind};
@@ -153,6 +151,11 @@ pub struct EmbeddedFileMetadata {
     pub mode: u32,
 }
 
+// Bound the derived tree before allocating maps and duplicating path prefixes.
+const MAX_INDEX_ENTRIES: usize = 100_000;
+const MAX_INDEX_PATH_COMPONENTS: usize = 64;
+const MAX_INDEX_PATH_BYTES: usize = 64 * 1024 * 1024;
+
 const STORED_CRC_UNCHECKED: u8 = 0;
 const STORED_CRC_VERIFIED: u8 = 1;
 const STORED_CRC_BAD: u8 = 2;
@@ -194,7 +197,15 @@ struct EmbeddedArchiveIndex {
 impl EmbeddedArchiveIndex {
     fn from_zip(zip: &mut CachedArchive, blob: &[u8]) -> Result<Self, CachedEmbeddedArchiveError> {
         let len = zip.len();
-        let mut entries = HashMap::with_capacity(len);
+        if len > MAX_INDEX_ENTRIES {
+            return Err(CachedEmbeddedArchiveError::layout(
+                RuntimeArchiveError::InvalidZip(format!(
+                    "archive exceeds the {MAX_INDEX_ENTRIES} entry limit"
+                )),
+            ));
+        }
+        let mut path_budget = MAX_INDEX_PATH_BYTES;
+        let mut entries: HashMap<Box<str>, IndexedZipEntry> = HashMap::with_capacity(len);
         let mut dir_modules: HashMap<Box<str>, HashMap<Box<str>, IndexedZipEntry>> = HashMap::new();
         let mut dir_children_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut dir_stems_map: HashMap<String, Vec<Box<str>>> = HashMap::new();
@@ -203,8 +214,39 @@ impl EmbeddedArchiveIndex {
 
         for i in 0..len {
             let file = zip.by_index_raw(i).map_err(cached_archive_error)?;
-            let name = file.name().to_owned();
+            let name = file.name();
             let is_dir = file.is_dir();
+            let path = name.strip_suffix('/').unwrap_or(name);
+            let mut depth = 0;
+            if path.contains(['\\', '\0'])
+                || path.split('/').any(|part| {
+                    depth += 1;
+                    depth > MAX_INDEX_PATH_COMPONENTS || matches!(part, "" | "." | "..")
+                })
+            {
+                return Err(CachedEmbeddedArchiveError::layout(
+                    RuntimeArchiveError::InvalidPath(name.to_owned()),
+                ));
+            }
+            // Each component can add an owned parent prefix to the tree.
+            path_budget = path_budget.checked_sub(path.len() * depth).ok_or_else(|| {
+                CachedEmbeddedArchiveError::layout(RuntimeArchiveError::InvalidZip(
+                    "archive exceeds the 64 MiB index path budget".to_owned(),
+                ))
+            })?;
+            if let Some(previous) = entries.get(path) {
+                let error = if previous.is_dir == is_dir {
+                    RuntimeArchiveError::DuplicatePath(name.to_owned())
+                } else {
+                    RuntimeArchiveError::InvalidPath(path.to_owned())
+                };
+                return Err(CachedEmbeddedArchiveError::layout(error));
+            }
+            if !is_dir && dir_children_sets.contains_key(path) {
+                return Err(CachedEmbeddedArchiveError::layout(
+                    RuntimeArchiveError::InvalidPath(path.to_owned()),
+                ));
+            }
             let size = if is_dir { 0 } else { file.size() };
             let compressed_size = file.compressed_size();
             let expected_crc32 = file.crc32();
@@ -213,7 +255,14 @@ impl EmbeddedArchiveIndex {
             } else {
                 (0o100000, 0o644)
             };
-            let mode = type_bits | (file.unix_mode().unwrap_or(default_permissions) & 0o777);
+            let unix_mode = file.unix_mode().unwrap_or(default_permissions);
+            let unix_type = unix_mode & 0o170000;
+            if unix_type != 0 && unix_type != type_bits {
+                return Err(CachedEmbeddedArchiveError::layout(
+                    RuntimeArchiveError::NonRegularFile(name.to_owned()),
+                ));
+            }
+            let mode = type_bits | (unix_mode & 0o777);
             let stored_range = if !is_dir
                 && file.compression() == zip::CompressionMethod::Stored
                 && size <= MAX_ARCHIVE_ENTRY_BYTES
@@ -242,32 +291,34 @@ impl EmbeddedArchiveIndex {
                 is_dir,
                 stored_range,
             };
-            entries.insert(name.clone().into_boxed_str(), info);
-
             if is_dir {
-                let dir_key = name.trim_end_matches('/').to_owned();
-                dir_children_sets.entry(dir_key).or_default();
+                dir_children_sets.entry(path.to_owned()).or_default();
             }
-
-            let trimmed = name.trim_end_matches('/');
-            if !trimmed.is_empty() {
-                let mut parent = String::new();
-                for part in trimmed.split('/') {
-                    dir_children_sets
-                        .entry(parent.clone())
-                        .or_default()
-                        .insert(part.to_owned());
-                    if !parent.is_empty() {
-                        parent.push('/');
-                    }
-                    parent.push_str(part);
+            let mut parent = String::new();
+            for part in path.split('/') {
+                if entries
+                    .get(parent.as_str())
+                    .is_some_and(|entry| !entry.is_dir)
+                {
+                    return Err(CachedEmbeddedArchiveError::layout(
+                        RuntimeArchiveError::InvalidPath(parent),
+                    ));
                 }
+                dir_children_sets
+                    .entry(parent.clone())
+                    .or_default()
+                    .insert(part.to_owned());
+                if !parent.is_empty() {
+                    parent.push('/');
+                }
+                parent.push_str(part);
             }
+            entries.insert(path.into(), info);
 
             if !is_dir {
                 let (parent_dir, file_name) = match name.rsplit_once('/') {
                     Some((d, f)) => (d, f),
-                    None => ("", name.as_str()),
+                    None => ("", name),
                 };
                 if let Some(stem) = file_name.strip_suffix(".beam")
                     && !stem.is_empty()
@@ -402,8 +453,6 @@ pub struct EmbeddedArchive {
     index: Arc<OnceLock<Result<EmbeddedArchiveIndex, CachedEmbeddedArchiveError>>>,
     /// Runtime layout validation is shared by every clone of this handle.
     runtime_validation: Arc<OnceLock<Result<(), RuntimeArchiveError>>>,
-    /// Sorted relative application stems, reused when installing code paths.
-    lib_ebin_apps: Arc<OnceLock<Vec<Box<str>>>>,
     /// Per-archive source parse count for regression tests.
     /// Clones share this counter exactly as they share [`Self::archive`].
     #[cfg(test)]
@@ -415,7 +464,23 @@ pub struct EmbeddedArchive {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedEmbeddedArchiveError {
     kind: ModuleReadErrorKind,
-    detail: String,
+    layout: RuntimeArchiveError,
+}
+
+impl CachedEmbeddedArchiveError {
+    fn layout(layout: RuntimeArchiveError) -> Self {
+        Self {
+            kind: ModuleReadErrorKind::InvalidArchive,
+            layout,
+        }
+    }
+
+    fn into_detail(self) -> String {
+        match self.layout {
+            RuntimeArchiveError::InvalidZip(detail) => detail,
+            error => error.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,8 +492,8 @@ enum CachedEmbeddedArchiveAccessError {
 /// Failure to access the shared parsed archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParsedEmbeddedArchiveError {
-    /// The cached central-directory parse failed.
-    Unreadable(String),
+    /// The ZIP parse or common file-tree admission failed.
+    Unreadable(RuntimeArchiveError),
     /// The cached reader mutex was poisoned.
     Poisoned,
 }
@@ -436,7 +501,7 @@ pub(crate) enum ParsedEmbeddedArchiveError {
 fn parsed_archive_error(error: CachedEmbeddedArchiveAccessError) -> ParsedEmbeddedArchiveError {
     match error {
         CachedEmbeddedArchiveAccessError::Archive(error) => {
-            ParsedEmbeddedArchiveError::Unreadable(error.detail)
+            ParsedEmbeddedArchiveError::Unreadable(error.layout)
         }
         CachedEmbeddedArchiveAccessError::Poisoned => ParsedEmbeddedArchiveError::Poisoned,
     }
@@ -451,7 +516,7 @@ fn cached_archive_error(error: zip::result::ZipError) -> CachedEmbeddedArchiveEr
     };
     CachedEmbeddedArchiveError {
         kind,
-        detail: error.to_string(),
+        layout: RuntimeArchiveError::InvalidZip(error.to_string()),
     }
 }
 
@@ -479,11 +544,16 @@ impl PartialEq for EmbeddedArchive {
 impl Eq for EmbeddedArchive {}
 
 impl EmbeddedArchive {
-    /// Build an archive handle from a deflate ZIP blob and virtual root.
+    /// Build an archive handle from ZIP bytes and a virtual root.
     ///
-    /// `bytes` is typically an `include_bytes!` build output, but an owned
-    /// `Vec<u8>` works for generated and test payloads. The central directory
-    /// is parsed lazily on first lookup.
+    /// The first lookup admits up to 100,000 ZIP entries with normalized
+    /// relative paths of up to 64 components and a 64 MiB path-index budget.
+    /// It rejects duplicate paths, file and directory conflicts, and entries
+    /// whose kind is neither a regular file nor a directory. Typed module
+    /// resolution reports admission errors. Optional file and directory
+    /// lookups return no result for a rejected archive.
+    ///
+    /// Both embedded byte slices and owned byte vectors are supported.
     pub fn from_zip_bytes(
         bytes: impl Into<std::borrow::Cow<'static, [u8]>>,
         root: impl Into<Arc<str>>,
@@ -495,7 +565,6 @@ impl EmbeddedArchive {
             archive: Arc::new(OnceLock::new()),
             index: Arc::new(OnceLock::new()),
             runtime_validation: Arc::new(OnceLock::new()),
-            lib_ebin_apps: Arc::new(OnceLock::new()),
             #[cfg(test)]
             parse_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
@@ -536,7 +605,8 @@ impl EmbeddedArchive {
     /// Runtime validation uses this only to preserve its prior independence if
     /// the shared parsed reader has been poisoned.
     pub(crate) fn reparse_source_archive(&self) -> Result<CachedArchive, String> {
-        self.parse_source_archive().map_err(|error| error.detail)
+        self.parse_source_archive()
+            .map_err(|error| error.into_detail())
     }
 
     fn archive_cell(&self) -> &Result<Mutex<CachedArchivePool>, CachedEmbeddedArchiveError> {
@@ -546,7 +616,6 @@ impl EmbeddedArchive {
                     match EmbeddedArchiveIndex::from_zip(&mut primary, self.blob.as_ref().as_ref())
                     {
                         Ok(idx) => {
-                            let _ = self.lib_ebin_apps.set(idx.lib_ebin_apps.clone());
                             let _ = self.index.set(Ok(idx));
                             Ok(Mutex::new(CachedArchivePool {
                                 primary,
@@ -616,32 +685,14 @@ impl EmbeddedArchive {
         Ok(f(&mut guard.primary))
     }
 
-    /// Clone the parsed-once ZIP reader for an independent traversal.
-    pub(crate) fn parsed_archive(&self) -> Result<CachedArchive, ParsedEmbeddedArchiveError> {
-        self.with_parsed_archive(|archive| archive.clone())
+    pub(super) fn runtime_validation_cached(&self) -> bool {
+        self.runtime_validation.get().is_some()
     }
 
     pub(crate) fn validate_runtime(&self) -> Result<(), RuntimeArchiveError> {
         self.runtime_validation
             .get_or_init(|| crate::runtime_bundle::validate_runtime_archive(self))
             .clone()
-    }
-
-    pub(crate) fn cache_lib_ebin_apps(&self, zip: &CachedArchive) -> &[Box<str>] {
-        self.lib_ebin_apps.get_or_init(|| {
-            let mut apps = std::collections::BTreeSet::new();
-            for name in zip.file_names() {
-                let mut parts = name.split('/');
-                if parts.next() != Some("lib") {
-                    continue;
-                }
-                let Some(app) = parts.next() else { continue };
-                if parts.next() == Some("ebin") && parts.next().is_some() {
-                    apps.insert(app);
-                }
-            }
-            apps.into_iter().map(Box::from).collect()
-        })
     }
 
     #[cfg(test)]
@@ -714,84 +765,59 @@ impl EmbeddedArchive {
         let Some(rel) = self.strip_root_cow(dir) else {
             return Ok(None);
         };
-        #[cfg(test)]
-        if self.poisoned.load(Ordering::Acquire) {
-            let entry = if rel.is_empty() {
+        let rel = rel.trim_end_matches('/');
+        let entry_name = || {
+            if rel.is_empty() {
                 format!("{module}.beam")
             } else {
-                format!("{}/{module}.beam", rel.trim_end_matches('/'))
-            };
+                format!("{rel}/{module}.beam")
+            }
+        };
+        #[cfg(test)]
+        if self.poisoned.load(Ordering::Acquire) {
             return Err(ModuleReadError::unavailable(
                 ModuleSourceKind::EmbeddedArchive,
-                PathBuf::from(self.root.as_ref()),
-                Some(entry),
+                Path::new(self.root.as_ref()),
+                Some(entry_name()),
                 "shared archive reader lock is poisoned",
             ));
         }
 
-        let idx = match self.ensure_index() {
-            Ok(idx) => idx,
-            Err(error) => {
-                let entry = if rel.is_empty() {
-                    format!("{module}.beam")
-                } else {
-                    format!("{}/{module}.beam", rel.trim_end_matches('/'))
-                };
-                return Err(ModuleReadError {
-                    source_kind: ModuleSourceKind::EmbeddedArchive,
-                    path: PathBuf::from(self.root.as_ref()),
-                    entry: Some(entry),
-                    kind: error.kind,
-                    detail: error.detail.clone(),
-                });
-            }
-        };
-
-        let rel_trimmed = rel.trim_end_matches('/');
-        let Some(info) = idx.lookup_module(rel_trimmed, module) else {
+        let idx = self
+            .ensure_index()
+            .as_ref()
+            .map_err(|error| ModuleReadError {
+                source_kind: ModuleSourceKind::EmbeddedArchive,
+                path: PathBuf::from(self.root.as_ref()),
+                entry: Some(entry_name()),
+                kind: error.kind,
+                detail: error.clone().into_detail(),
+            })?;
+        let Some(info) = idx.lookup_module(rel, module) else {
             return Ok(None);
         };
         if let Some(verified) = idx.verify_stored_slice(self.blob.as_ref().as_ref(), info) {
-            let entry = if rel_trimmed.is_empty() {
-                format!("{module}.beam")
-            } else {
-                format!("{rel_trimmed}/{module}.beam")
-            };
-            match verified {
-                Ok(slice) => {
-                    if tracing::enabled!(target: "dreamvm_code_server::load", tracing::Level::TRACE)
-                    {
-                        tracing::trace!(
-                            target: "dreamvm_code_server::load",
-                            module,
-                            entry,
-                            compression = "stored",
-                            compressed_bytes = info.size,
-                            uncompressed_bytes = info.size,
-                            entry_read_us = 0u128,
-                            "embedded module read (zero-copy slice)"
-                        );
-                    }
-                    return Ok(Some(Cow::Borrowed(slice)));
-                }
-                Err(detail) => {
-                    return Err(ModuleReadError {
-                        source_kind: ModuleSourceKind::EmbeddedArchive,
-                        path: PathBuf::from(self.root.as_ref()),
-                        entry: Some(entry),
-                        kind: ModuleReadErrorKind::InvalidArchive,
-                        detail: detail.to_owned(),
-                    });
-                }
-            }
+            let slice = verified.map_err(|detail| ModuleReadError {
+                source_kind: ModuleSourceKind::EmbeddedArchive,
+                path: PathBuf::from(self.root.as_ref()),
+                entry: Some(entry_name()),
+                kind: ModuleReadErrorKind::InvalidArchive,
+                detail: detail.to_owned(),
+            })?;
+            tracing::trace!(
+                target: "dreamvm_code_server::load",
+                module,
+                entry = entry_name(),
+                compression = "stored",
+                compressed_bytes = info.size,
+                uncompressed_bytes = info.size,
+                entry_read_us = 0u128,
+                "embedded module read (zero-copy slice)"
+            );
+            return Ok(Some(Cow::Borrowed(slice)));
         }
 
-        let entry = if rel_trimmed.is_empty() {
-            format!("{module}.beam")
-        } else {
-            format!("{rel_trimmed}/{module}.beam")
-        };
-        self.inflate_module_entry(module, entry)
+        self.inflate_module_entry(module, entry_name())
             .map(|opt| opt.map(Cow::Owned))
     }
 
@@ -800,18 +826,18 @@ impl EmbeddedArchive {
         module: &str,
         entry: String,
     ) -> Result<Option<Vec<u8>>, ModuleReadError> {
-        let source = PathBuf::from(self.root.as_ref());
+        let source = Path::new(self.root.as_ref());
         let mut archive = self.checkout_archive().map_err(|error| match error {
             CachedEmbeddedArchiveAccessError::Archive(error) => ModuleReadError {
                 source_kind: ModuleSourceKind::EmbeddedArchive,
-                path: source.clone(),
+                path: source.to_path_buf(),
                 entry: Some(entry.clone()),
                 kind: error.kind,
-                detail: error.detail,
+                detail: error.into_detail(),
             },
             CachedEmbeddedArchiveAccessError::Poisoned => ModuleReadError::unavailable(
                 ModuleSourceKind::EmbeddedArchive,
-                source.clone(),
+                source,
                 Some(entry.clone()),
                 "shared archive reader lock is poisoned",
             ),
@@ -940,10 +966,6 @@ impl EmbeddedArchive {
         if let Some(info) = idx.entries.get(entry) {
             return Some(info.to_metadata());
         }
-        let dir_slash = format!("{entry}/");
-        if let Some(info) = idx.entries.get(dir_slash.as_str()) {
-            return Some(info.to_metadata());
-        }
         idx.dir_children
             .contains_key(entry)
             .then_some(EmbeddedFileMetadata {
@@ -969,9 +991,6 @@ impl EmbeddedArchive {
                 .map(|app| Path::new(self.root.as_ref()).join(format!("lib/{app}/ebin")))
                 .collect()
         };
-        if let Some(apps) = self.lib_ebin_apps.get() {
-            return to_paths(apps);
-        }
         if let Ok(idx) = self.ensure_index() {
             return to_paths(&idx.lib_ebin_apps);
         }
@@ -1050,142 +1069,6 @@ impl EmbeddedArchive {
             let size = file.size();
             read_archive_entry(&mut file, size).ok()
         })
-    }
-
-    /// Materialize the embedded archive to an on-disk directory in a
-    /// deterministic, process-cached path under [`std::env::temp_dir`].
-    ///
-    /// The target directory is named `dreamvm-otp-<prefix>`, where `<prefix>`
-    /// is the first 16 characters of the archive's SHA-256 digest. Once
-    /// extraction completes, a `.complete` marker file is placed in the
-    /// directory.
-    ///
-    /// Subsequent calls within the same process return the cached [`PathBuf`]
-    /// immediately. Concurrent calls or multiple VM instances extract into
-    /// a unique staging directory and atomically rename it into place.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`std::io::Error`] if creating the staging directory,
-    /// writing archive entries to disk, or renaming the materialized tree
-    /// into place fails.
-    pub fn materialize_to_disk(&self) -> std::io::Result<PathBuf> {
-        let hash = self.sha256();
-        if let Ok(guard) = MATERIALIZED_CACHE.read()
-            && let Some(cached) = guard
-                .as_ref()
-                .and_then(|map| map.get(&hash))
-                .filter(|cached| cached.join(".complete").is_file())
-        {
-            return Ok(cached.clone());
-        }
-
-        let prefix = &hash[..16.min(hash.len())];
-        let target_dir = std::env::temp_dir().join(format!("dreamvm-otp-{prefix}"));
-        let marker = target_dir.join(".complete");
-
-        if marker.is_file() {
-            if let Ok(mut guard) = MATERIALIZED_CACHE.write() {
-                let map = guard.get_or_insert_with(HashMap::new);
-                map.insert(hash, target_dir.clone());
-            }
-            return Ok(target_dir);
-        }
-
-        let count = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let staging_dir =
-            std::env::temp_dir().join(format!("dreamvm-otp-stage-{prefix}-{pid}-{nanos}-{count}"));
-        std::fs::create_dir_all(&staging_dir)?;
-
-        let extract_result = (|| -> std::io::Result<()> {
-            let mut archive = self.parsed_archive().map_err(|err| {
-                std::io::Error::other(match err {
-                    ParsedEmbeddedArchiveError::Unreadable(msg) => msg,
-                    ParsedEmbeddedArchiveError::Poisoned => "archive lock poisoned".to_string(),
-                })
-            })?;
-
-            for i in 0..archive.len() {
-                let mut file = archive
-                    .by_index(i)
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                let raw_name = file.name();
-                let name = raw_name.trim_start_matches('/');
-                if name.is_empty() {
-                    continue;
-                }
-                let rel_path = Path::new(name);
-                if rel_path.components().any(|c| {
-                    matches!(
-                        c,
-                        std::path::Component::RootDir
-                            | std::path::Component::ParentDir
-                            | std::path::Component::Prefix(_)
-                    )
-                }) {
-                    continue;
-                }
-                let dest = staging_dir.join(rel_path);
-                if file.is_dir() {
-                    std::fs::create_dir_all(&dest)?;
-                } else {
-                    if let Some(parent) = dest.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let mut outfile = std::fs::File::create(&dest)?;
-                    std::io::copy(&mut file, &mut outfile)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if let Some(mode) = file.unix_mode() {
-                            let _ = std::fs::set_permissions(
-                                &dest,
-                                std::fs::Permissions::from_mode(mode),
-                            );
-                        }
-                    }
-                }
-            }
-
-            std::fs::write(staging_dir.join(".complete"), b"")?;
-            Ok(())
-        })();
-
-        if let Err(err) = extract_result {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            return Err(err);
-        }
-
-        if target_dir.exists() {
-            if marker.is_file() {
-                let _ = std::fs::remove_dir_all(&staging_dir);
-                if let Ok(mut guard) = MATERIALIZED_CACHE.write() {
-                    let map = guard.get_or_insert_with(HashMap::new);
-                    map.insert(hash, target_dir.clone());
-                }
-                return Ok(target_dir);
-            }
-            let _ = std::fs::remove_dir_all(&target_dir);
-        }
-
-        if let Err(err) = std::fs::rename(&staging_dir, &target_dir) {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            if !marker.is_file() {
-                return Err(err);
-            }
-        }
-
-        if let Ok(mut guard) = MATERIALIZED_CACHE.write() {
-            let map = guard.get_or_insert_with(HashMap::new);
-            map.insert(hash, target_dir.clone());
-        }
-
-        Ok(target_dir)
     }
 }
 
@@ -1571,28 +1454,6 @@ mod tests {
         assert_eq!(a, b, "clone shares the Arc -> equal");
         let c = EmbeddedArchive::from_zip_bytes(make_zip(&[]), EMBEDDED_OTP_ROOT);
         assert_ne!(a, c, "distinct allocations compare unequal");
-    }
-
-    #[test]
-    fn materializes_embedded_archive_to_disk() {
-        let blob = make_zip(&[
-            ("lib/kernel-11.0.1/ebin/kernel.beam", b"BEAMkernel"),
-            ("releases/29/start.boot", b"BOOT"),
-        ]);
-        let otp = EmbeddedArchive::from_zip_bytes(blob, EMBEDDED_OTP_ROOT);
-        let dir = otp.materialize_to_disk().expect("materialize archive");
-        assert!(dir.is_dir());
-        assert!(dir.join(".complete").is_file());
-        assert_eq!(
-            std::fs::read(dir.join("lib/kernel-11.0.1/ebin/kernel.beam")).unwrap(),
-            b"BEAMkernel"
-        );
-        assert_eq!(
-            std::fs::read(dir.join("releases/29/start.boot")).unwrap(),
-            b"BOOT"
-        );
-        let dir2 = otp.materialize_to_disk().expect("materialize reuse");
-        assert_eq!(dir, dir2);
     }
 
     #[test]
