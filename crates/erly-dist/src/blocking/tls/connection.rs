@@ -142,7 +142,7 @@ impl BlockingTransport for TlsStream {
 
     /// The underlying TCP socket fd.
     ///
-    /// `select(2)` watches this alongside the wakeup pipe to detect when
+    /// The readiness wait watches this alongside the wakeup pipe to detect when
     /// TLS data is available at the TCP layer. Once the TCP socket is readable,
     /// `TlsStream::read` drives the rustls decrypt path internally.
     fn socket_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {
@@ -162,6 +162,15 @@ impl BlockingTransport for TlsStream {
     /// `shutdown(Write)` signals EOF on the plaintext side after the TLS
     /// record is flushed.
     ///
+    /// Record completion runs a single `complete_io` pass before the TCP
+    /// half-close: rustls loops its writes internally until the record layer
+    /// has nothing pending or the non-blocking socket refuses more, so the
+    /// socket refusing further writes is the best-effort terminal path (the
+    /// TCP FIN below still follows). Transport errors are propagated as this
+    /// method's `Err`, not discarded: `close` reports exactly the error this
+    /// path returns, so a close_notify that never made it out is visible to
+    /// the caller instead of silently lost.
+    ///
     /// After the write half-close, the peer's `close_notify` is drained from
     /// the read side against a bounded 500 ms deadline. Close should not block,
     /// and a live peer sends `close_notify` within microseconds; OTP's own
@@ -178,7 +187,24 @@ impl BlockingTransport for TlsStream {
         macro_rules! do_shutdown {
             ($s:expr) => {{
                 $s.conn.send_close_notify();
-                let _ = $s.conn.complete_io(&mut $s.sock);
+                // Drive the queued close_notify onto the wire with one
+                // `complete_io` pass: rustls loops its writes internally
+                // until the record layer has nothing pending or the
+                // non-blocking socket refuses more, so no retry bound is
+                // needed. `WouldBlock` leaves the best-effort path to the
+                // TCP half-close below; `Interrupted` retries the pass; a
+                // real transport error is propagated -- `close` reports
+                // exactly the error this path returns, so a close_notify
+                // that never made it out is visible to the caller instead
+                // of silently lost.
+                loop {
+                    match $s.conn.complete_io(&mut $s.sock) {
+                        Ok(_) => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
                 $s.sock.shutdown(Shutdown::Write)?;
 
                 // Bounded drain of the peer's close_notify. 500 ms is erly's
@@ -190,6 +216,13 @@ impl BlockingTransport for TlsStream {
                 let deadline = Instant::now() + CLOSE_NOTIFY_DRAIN_TIMEOUT;
                 let mut drain_buf = [0u8; 256];
                 loop {
+                    // Elapsed-time check on every iteration, not only when a
+                    // read would block: a peer that keeps sending (or a
+                    // repeated `Interrupted`) must not extend the drain past
+                    // the stated bound.
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                     match $s.read(&mut drain_buf) {
                         Ok(0) => break, // EOF: the peer is done
                         Ok(_) => {}     // discard peer bytes until EOF or error
@@ -247,7 +280,7 @@ pub struct TlsDistConnection {
     // handshake completes so these are always populated.
     tls_version: rustls::ProtocolVersion,
     cipher_suite: rustls::SupportedCipherSuite,
-    /// Read end of the wakeup descriptor. Watched by `select(2)` inside
+    /// Read end of the wakeup descriptor. Watched by the readiness wait inside
     /// `Adapter::poll` so `wake()` calls interrupt a blocked poll promptly.
     wakeup_rx: std::os::unix::io::OwnedFd,
     /// Write end of the wakeup descriptor, shared with [`PipeWaker`] clones.
@@ -551,7 +584,7 @@ impl Adapter for TlsDistConnection {
     /// Poll for inbound events, blocking until `timeout` elapses, TLS data
     /// arrives, or `waker().wake()` is called.
     ///
-    /// Uses `select(2)` over the underlying TCP socket fd and the wakeup pipe.
+    /// Waits over the underlying TCP socket fd and the wakeup pipe.
     /// A `wake()` call interrupts the blocked select promptly, allowing the
     /// dist pool worker to drain its command queue without waiting the full
     /// timeout. Mirrors the same wake-up contract as `DistConnection::poll`.

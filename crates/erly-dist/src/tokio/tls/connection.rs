@@ -41,14 +41,14 @@ use crate::tokio::tls::error::TlsDistTokioError;
 const LIFECYCLE_QUEUE_CAPACITY: usize = 4096;
 
 // ---------------------------------------------------------------------------
-// TlsDistState -- post-handshake state (mirrors erly-erldist-tokio's AsyncDistState)
+// TlsDistState -- post-handshake state (mirrors the plaintext tokio AsyncDistState)
 // ---------------------------------------------------------------------------
 
 /// Post-handshake state for the tokio TLS distribution adapter.
 ///
 /// Mirrors `crate::tokio::transport::AsyncDistState` in content and
 /// semantics; duplicated here because `AsyncDistState` is `pub(crate)` in
-/// `erly-erldist-tokio`. The TLS adapter drives the same codec and lifecycle
+/// [`crate::tokio`]. The TLS adapter drives the same codec and lifecycle
 /// logic over `TlsStream<TcpStream>` instead of raw `TcpStream`.
 pub(crate) struct TlsDistState {
     connection: Option<Connection>,
@@ -648,7 +648,7 @@ impl From<&TlsDistConnectionStats> for DistConnectionStats {
 /// machinery.
 ///
 /// Owns a `tokio-rustls` TLS stream and drives the sans-io `Connection`
-/// state machine from `erly-erldist`. Implements
+/// state machine from [`crate`]. Implements
 /// `crate::AsyncAdapter`.
 ///
 /// `TlsDistConnection<S>` is `Send` whenever `S: Send` (which the bound
@@ -1178,7 +1178,7 @@ where
         self.state.enqueue_message(msg)?;
 
         let stream = self.tls_stream.as_mut().ok_or(TlsDistTokioError::Closed)?;
-        // F-0003: on flush failure, signal the connection closed so that
+        // 3: on flush failure, signal the connection closed so that
         // lifecycle_events() surfaces PeerClosed+Closed and subsequent calls
         // see TlsDistTokioError::Closed. OTP's dist_util.erl:con_loop tears
         // down on any write error (?shutdown2, lines 660-661).
@@ -1194,6 +1194,17 @@ where
     }
 
     fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<TlsDistTokioError>> {
+        // Terminal state resolves before any retryable classification: a
+        // known-closed connection must answer `Fatal(Closed)`, never the
+        // backpressure-shaped `BufferFull`, whose contract promises a healthy
+        // connection and a later retry. The closed flag does not clear the
+        // retained `prepared_write` / watermark owners, so a post-close
+        // enqueue could otherwise trip the check below and be misread as
+        // backpressure. QUIC's dispatch checks `closed_signaled` first for
+        // the same reason.
+        if self.state.closed_signaled {
+            return Err(EnqueueError::Fatal(TlsDistTokioError::Closed));
+        }
         // The watermark is checked here, before the message is handed over,
         // so a refusal can hand it back. `TlsDistConnection::enqueue` applies the
         // identical predicate, so its own `WriteBufferFull` is unreachable
@@ -1317,7 +1328,24 @@ where
 
             let n = match time::timeout(window, stream.read_buf(&mut self.state.read_buf)).await {
                 Ok(Ok(n)) => n,
-                Ok(Err(e)) => return Err(TlsDistTokioError::Read(e)),
+                Ok(Err(e)) => {
+                    // A read error here is terminal, never retryable: rustls
+                    // reports a clean TLS close (peer close_notify) as
+                    // `Ok(0)` -- the arm below -- and an EOF without
+                    // close_notify, or an OS transport failure, as a read
+                    // error. Retire the connection through the shared
+                    // `signal_closed` owner (publishing the exactly-once
+                    // `Closed` event and setting the flag every later
+                    // operation checks) before surfacing the typed source,
+                    // mirroring the send path's flush-failure treatment.
+                    // Leaving the flag clear would let a direct adapter
+                    // caller keep driving a dead connection through its
+                    // live path.
+                    let _ = self
+                        .state
+                        .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
+                    return Err(TlsDistTokioError::Read(e));
+                }
                 Err(_elapsed) => {
                     return Ok(vec![]);
                 }
@@ -1346,7 +1374,7 @@ where
             let mut out = Vec::with_capacity(raw_events.len());
             for event in raw_events {
                 match event {
-                    // F-0006: BadFrame must surface DistEvent::Closed (via
+                    // 6: BadFrame must surface DistEvent::Closed (via
                     // signal_closed) in the Ok return, mirroring the EOF and
                     // NetTickTimeout paths. OTP's dist_util.erl:con_loop surfaces
                     // all disconnection reasons as nodedown signals regardless of
@@ -1772,7 +1800,7 @@ mod tests {
             .expect("exact owner admits returned frame");
     }
 
-    /// F-0003: a `DistEvent::Tick` in `event_queue` is counted in
+    /// 3: a `DistEvent::Tick` in `event_queue` is counted in
     /// `ticks_received` and emits a `TickReceived` lifecycle event when
     /// drained via `drain_event_queue_counted`.
     ///
@@ -2088,7 +2116,7 @@ mod tests {
             .expect("the periodic tick must never be refused by the watermark");
     }
 
-    /// F-0003: non-tick events in `event_queue` are surfaced to the caller
+    /// 3: non-tick events in `event_queue` are surfaced to the caller
     /// and counted as `messages_received`.
     #[test]
     fn message_in_event_queue_is_surfaced_on_drain() {
