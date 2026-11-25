@@ -3517,9 +3517,14 @@ impl Actor {
         beam.ic_table.extend_from_slice(&ckpt.ic_table);
         beam.saved_words.clear();
         beam.saved_words.extend_from_slice(&ckpt.saved_words);
-        beam.young_stack_watermark = ckpt.young_stack_watermark.min(beam.saved_words.len());
         beam.call_frames.clear();
         beam.call_frames.extend_from_slice(&ckpt.call_frames);
+        let frame_base = beam
+            .call_frames
+            .last()
+            .map_or(0, |f| f.saved_base as usize)
+            .min(beam.saved_words.len());
+        beam.young_stack_watermark = ckpt.young_stack_watermark.min(frame_base);
         beam.catch_frames.clear();
         beam.catch_frames.extend_from_slice(&ckpt.catch_frames);
         self.hot.y_top = beam.saved_words.len() as u32;

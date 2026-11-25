@@ -13492,7 +13492,12 @@ impl SimCluster {
                 }) {
                     return Err(SnapshotActorError::LiveMatchContextOnHeap { pid, word_idx });
                 }
-                beam.young_stack_watermark = beam.saved_words.len();
+                let frame_base = beam
+                    .call_frames
+                    .last()
+                    .map_or(0, |f| f.saved_base as usize)
+                    .min(beam.saved_words.len());
+                beam.young_stack_watermark = frame_base;
                 beam.ic_table.fill(0);
                 actor.hot.young_top = 0;
                 actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
@@ -13652,7 +13657,10 @@ impl SimCluster {
             catch_frames.extend_from_slice(&item.catch_frames);
             let mut saved_words = Vec::with_capacity_in(item.saved_words.len(), OriginAlloc::new());
             saved_words.extend_from_slice(&item.saved_words);
-            let watermark = saved_words.len();
+            let watermark = call_frames
+                .last()
+                .map_or(0, |f| f.saved_base as usize)
+                .min(saved_words.len());
 
             let active_timer = match item.timer_remaining_ms {
                 Some(ms) if item.status == ActorStatus::WaitingTimer => {

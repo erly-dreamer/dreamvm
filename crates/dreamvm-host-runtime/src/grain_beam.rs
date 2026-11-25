@@ -215,6 +215,7 @@ struct BeamActorCell {
     in_branch_replay: bool,
     boot_claimed: bool,
     ready: bool,
+    boot_abort_err: Option<GrainError>,
     boot_loaded: Option<LoadedGrainRecord>,
     boot_branches: Vec<BranchRecord>,
     envelopes: HashMap<u64, BeamInboundKind>,
@@ -1192,6 +1193,7 @@ fn spawn_beam_grain_actor_process(
             in_branch_replay: false,
             boot_claimed: false,
             ready: false,
+            boot_abort_err: None,
             boot_loaded: loaded,
             boot_branches: branches,
             envelopes: HashMap::new(),
@@ -1311,16 +1313,12 @@ impl GrainHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = residents.get(key) {
-            if dir.is_alive(existing.pid)
-                && !existing.zombie_killed.load(Ordering::Acquire)
-                && existing
-                    .cell
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .forwarding
-                    .is_active()
-            {
-                return Ok(Arc::clone(existing));
+            if dir.is_alive(existing.pid) && !existing.zombie_killed.load(Ordering::Acquire) {
+                let cell = existing.cell.lock().unwrap_or_else(PoisonError::into_inner);
+                if cell.boot_abort_err.is_none() && cell.forwarding.is_active() {
+                    drop(cell);
+                    return Ok(Arc::clone(existing));
+                }
             }
             residents.remove(key);
             self.directory().invalidate(key);
@@ -1450,6 +1448,11 @@ impl GrainHost {
                 reply,
             } => {
                 let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(abort_err) = cell.boot_abort_err.clone() {
+                    drop(cell);
+                    reply.resolve(Err(abort_err));
+                    return;
+                }
                 if cell.forwarding.stub_reply().is_some() {
                     drop(cell);
                     if let Ok(next_actor) = self.resolve_or_activate_beam(&actor.key)
@@ -1513,6 +1516,9 @@ impl GrainHost {
                     ))
                 });
                 let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+                if cell.boot_abort_err.is_some() {
+                    return;
+                }
                 if cell.forwarding.stub_reply().is_some() {
                     drop(cell);
                     if let Ok(next_actor) = self.resolve_or_activate_beam(&actor.key)
@@ -1561,6 +1567,13 @@ impl GrainHost {
                     self.next_seq(),
                 ));
                 let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(abort_err) = cell.boot_abort_err.clone() {
+                    drop(cell);
+                    if let Some(ack) = ack_tx {
+                        ack.resolve(Err(abort_err));
+                    }
+                    return;
+                }
                 if cell.forwarding.stub_reply().is_some() {
                     drop(cell);
                     if let Ok(next_actor) = self.resolve_or_activate_beam(&actor.key)
@@ -1743,6 +1756,9 @@ fn abort_beam_actor_as_zombie(
     let (drained_frames, drained_envs, drained_forwarding) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.state = None;
+        if cell.boot_abort_err.is_none() {
+            cell.boot_abort_err = Some(err.clone());
+        }
         let frames = core::mem::take(&mut cell.turn_stack);
         let envs: Vec<BeamInboundKind> = cell.envelopes.drain().map(|(_, v)| v).collect();
         cell.forwarding.begin_freeze();
@@ -2388,7 +2404,10 @@ fn impl_bif_dispatch_call<'call>(
             .cell
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if cell.forwarding.is_active() {
+        if let Some(abort_err) = cell.boot_abort_err.clone() {
+            drop(cell);
+            caller_entry.resolve_bytes(&host, &atoms, &dir, &nodes, Err(abort_err));
+        } else if cell.forwarding.is_active() {
             let env_id = host.next_seq();
             cell.envelopes.insert(
                 env_id,
@@ -2509,7 +2528,9 @@ fn impl_bif_dispatch_cast<'call>(
         .store(current_monotonic_ms(), Ordering::Release);
     {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        if cell.forwarding.is_active() {
+        if cell.boot_abort_err.is_some() {
+            // Actor failed activation; drop fire-and-forget cast.
+        } else if cell.forwarding.is_active() {
             let env_id = host.next_seq();
             cell.envelopes.insert(
                 env_id,
@@ -4128,14 +4149,11 @@ fn abort_beam_actor_on_boot_error(
 ) {
     host.directory().invalidate(&actor.key);
     host.beam.unregister_actor(actor);
-    let drained_envs: Vec<BeamInboundKind> = actor
-        .cell
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .envelopes
-        .drain()
-        .map(|(_, v)| v)
-        .collect();
+    let drained_envs: Vec<BeamInboundKind> = {
+        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        cell.boot_abort_err = Some(err.clone());
+        cell.envelopes.drain().map(|(_, v)| v).collect()
+    };
     for env in drained_envs {
         if let BeamInboundKind::Call {
             caller: Some(c), ..
