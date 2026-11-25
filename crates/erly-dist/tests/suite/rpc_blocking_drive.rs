@@ -479,3 +479,184 @@ fn surfaces_adapter_send_error() {
         other => panic!("expected DriveError::Adapter, got {other:?}"),
     }
 }
+
+#[test]
+fn unrepresentable_timeout_does_not_panic() {
+    // A caller-supplied timeout beyond `Instant`'s representable range must
+    // surface through the typed result, not an `Instant + Duration` overflow
+    // panic: the deadline is computed after the request has crossed the
+    // adapter, so the panic would fire mid-call on a valid request. The
+    // saturating deadline caps at the acceptors' ten-year horizon; the
+    // closing adapter resolves the call as NodeDown long before that.
+    //
+    // Fail-when-reverted: the naive add panics and the drive call never
+    // returns a result at all.
+    let (mut adapter, _sent) = MockAdapter::closing();
+    let mut rpc = mock_rpc();
+    let pending_id = start_call(&mut adapter, &mut rpc);
+
+    let err = drive(&mut adapter, &mut rpc, pending_id, Duration::MAX)
+        .expect_err("drive should resolve via the close, not panic");
+    assert!(matches!(err, DriveError::NodeDown), "got {err:?}");
+}
+
+#[test]
+fn adapter_poll_error_cancels_pending_entry() {
+    // The ordinary adapter-error exit must retire the selected correlation,
+    // same as the timeout exit does: the client maps the error and keeps its
+    // private `Rpc`, so a retained entry would let a late reply resolve a
+    // call the caller already saw fail. Verified the same way
+    // `timeout_cancels_pending_entry` verifies its cleanup -- a second
+    // `cancel` on an already-retired entry returns `Status::Unknown`, on a
+    // retained one `Status::Pending`.
+    //
+    // Fail-when-reverted: with the pre-fix error arms the entry survives the
+    // Adapter error, so the second cancel returns `Status::Pending`.
+    #[derive(Debug, thiserror::Error)]
+    #[error("poll boom")]
+    struct Boom;
+
+    struct PollFailsAfterFirst {
+        failed: std::sync::atomic::AtomicBool,
+    }
+    impl Adapter for PollFailsAfterFirst {
+        type Error = Boom;
+        type Waker = MockWaker;
+        fn waker(&self) -> MockWaker {
+            MockWaker
+        }
+        fn negotiated_flags(&self) -> erly_dist::DFlags {
+            erly_dist::DFlags::default()
+        }
+        fn send(&mut self, _: DistMessage) -> Result<(), Boom> {
+            Ok(())
+        }
+        fn poll(&mut self, _: Duration) -> Result<Vec<DistEvent>, Boom> {
+            // First poll quiet, then fail: the failure lands after admission.
+            if self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Err(Boom)
+            } else {
+                Ok(vec![])
+            }
+        }
+    }
+    impl PollFailsAfterFirst {
+        fn new() -> Self {
+            Self {
+                failed: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    let mut adapter = PollFailsAfterFirst::new();
+    let mut rpc = mock_rpc();
+    let pending_id = start_call(&mut adapter, &mut rpc);
+
+    let err = drive(&mut adapter, &mut rpc, pending_id, Duration::from_secs(5))
+        .expect_err("adapter poll error should surface");
+    assert!(matches!(err, DriveError::Adapter(_)), "got {err:?}");
+
+    use erly_dist::rpc::Status;
+    let second_cancel = rpc.cancel(pending_id);
+    assert!(
+        matches!(second_cancel, Status::Unknown),
+        "expected Status::Unknown (entry retired by drive's error path), got {second_cancel:?}"
+    );
+}
+
+#[test]
+fn final_batch_auto_reply_is_sent_before_drive_returns() {
+    // An event batch that both resolves the call and queues an automatic
+    // response (the reply wins, but the peer's MONITOR_P against our
+    // synthesised self_pid is processed in the same batch) must have that
+    // response on the wire before the success return: the one-shot client
+    // keeps the adapter and `Rpc` private and never drains after `drive`
+    // returns, so a response left queued is never sent and the peer's
+    // io_reply round trip hangs (`io.erl:1667`).
+    //
+    // Fail-when-reverted: the pre-fix loop returns on `Status::Ready` before
+    // the outbound drain, so the adapter never receives the MONITOR_P_EXIT.
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("recording adapter error")]
+    struct NoError;
+
+    struct ReplyThenMonitor {
+        batch: Option<Vec<DistEvent>>,
+        sent: Arc<Mutex<Vec<DistMessage>>>,
+    }
+    impl Adapter for ReplyThenMonitor {
+        type Error = NoError;
+        type Waker = MockWaker;
+        fn waker(&self) -> MockWaker {
+            MockWaker
+        }
+        fn negotiated_flags(&self) -> erly_dist::DFlags {
+            erly_dist::DFlags::default()
+        }
+        fn send(&mut self, msg: DistMessage) -> Result<(), NoError> {
+            self.sent.lock().unwrap().push(msg);
+            Ok(())
+        }
+        fn poll(&mut self, _: Duration) -> Result<Vec<DistEvent>, NoError> {
+            Ok(self.batch.take().unwrap_or_default())
+        }
+    }
+
+    use erly_dist::{DistMessage, MonitorTarget};
+    use erly_symbols::{Pid, Ref};
+
+    let mut rpc = mock_rpc();
+    let peer_atom = atom("peer@127.0.0.1");
+
+    // The reply carries the alias `rpc.call` stamped onto the request; the
+    // mock's extract_alias pulls it back out of the outgoing RegSend so the
+    // AliasSend correlates.
+    let (pending_id, request) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+    let (alias, from) = dreamvm_test_support::otp_harness::mock::extract_alias(&request)
+        .expect("request carries the alias tag");
+    let tag = Term::List {
+        elements: vec![Term::Atom(atom("alias"))],
+        tail: Box::new(Term::Reference(alias.clone())),
+    };
+    let reply_msg = DistMessage::AliasSend {
+        from,
+        alias,
+        message: Term::Tuple(vec![tag, Term::Atom(atom("pong"))]),
+        trace_token: None,
+    };
+    let monitor_msg = DistMessage::MonitorP {
+        from: Pid::new(peer_atom.clone(), 1, 0, 1),
+        to: MonitorTarget::Pid(rpc.self_pid().clone()),
+        ref_: Ref::new(peer_atom, 1, &[1, 2, 3]).expect("valid ref"),
+    };
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut adapter = ReplyThenMonitor {
+        batch: Some(vec![
+            DistEvent::Message(Box::new(reply_msg)),
+            DistEvent::Message(Box::new(monitor_msg)),
+        ]),
+        sent: Arc::clone(&sent),
+    };
+    // The initial request send goes through the same recording adapter.
+    adapter.send(request).expect("initial send");
+
+    let got = drive(&mut adapter, &mut rpc, pending_id, Duration::from_secs(5))
+        .expect("drive should resolve to the reply");
+    assert_eq!(got, Term::Atom(atom("pong")));
+
+    let sent = sent.lock().unwrap();
+    assert!(
+        sent.iter()
+            .any(|m| matches!(m, DistMessage::MonitorPExit { .. })),
+        "the auto-reply queued by the resolving batch must be sent before \
+         drive returns; recorded sends: {sent:?}"
+    );
+    // And the state machine itself holds nothing back.
+    assert!(
+        rpc.take_outbound().is_none(),
+        "the outbound queue must be drained by the terminal exit"
+    );
+}

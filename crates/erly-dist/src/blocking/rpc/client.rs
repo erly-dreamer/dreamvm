@@ -15,9 +15,9 @@ use crate::blocking::rpc::drive::{DriveError, drive};
 /// Error returned by the opt-in `run_rpc_*_observing_send` methods.
 ///
 /// The wrapped error is the same per-crate error value that [`run_rpc`]
-/// would return. `request_sent` tells the caller whether the initial
-/// RPC message reached the adapter before the failure surfaced, which is
-/// the decision point for any best-effort remote cleanup.
+/// would return. `request_sent` tells the caller whether the initial RPC
+/// request must be assumed to have reached the adapter before the failure
+/// surfaced, which is the decision point for any best-effort remote cleanup.
 ///
 /// [`run_rpc`]: BlockingClient::run_rpc
 #[derive(Debug)]
@@ -41,8 +41,17 @@ impl<E> RunRpcError<E> {
         }
     }
 
-    /// Whether the initial RPC message was accepted by the adapter before
-    /// this error occurred.
+    /// Whether the initial RPC request must be assumed to have been accepted
+    /// by the adapter before this error occurred.
+    ///
+    /// Only a failure produced before the client offered the message to the
+    /// adapter (the once-closed short-circuit) guarantees rejection. An error
+    /// returned by `adapter.send` itself does not: the shared blocking driver
+    /// commits the encoded request to its output buffer before a best-effort
+    /// flush, so a write error can surface while the adapter still holds the
+    /// request. Custody is therefore reported as sent on any adapter send
+    /// failure, letting cleanup consumers attempt their best-effort stop
+    /// whenever the remote may have seen the request.
     pub fn request_sent(&self) -> bool {
         self.request_sent
     }
@@ -115,7 +124,7 @@ impl<E: BlockingError> BlockingClient<DistConnection, E> {
         // this, every `erpc_call*` / `erpc_cast` through the convenience
         // `connect` path would return `Err(SpawnNotNegotiated)` even when the
         // peer announced support during the handshake. Mirrors the pattern in
-        // `erly-dist-pool-tokio::pool` for consistency.
+        // the tokio pool's constructor for consistency.
         let spawn_negotiated = conn.negotiated_flags().contains(crate::DFlag::Spawn);
         Ok(Self::with_adapter(
             conn,
@@ -332,8 +341,14 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
             // the broken-pipe / reset cause) alongside `NodeDown`. Distinct
             // from the once-closed short-circuit above, which has already
             // observed `NodeDown` and has no fresh transport error to report.
+            //
+            // Custody is reported as sent (`after_send`): the shared blocking
+            // driver commits the encoded request to its output buffer before
+            // a best-effort flush, so a send error does not prove the request
+            // was rejected before admission. Cleanup consumers must be able
+            // to assume the remote may have seen the message.
             self.rpc.cancel(pending_id);
-            return Err(RunRpcError::before_send(E::from_adapter(Box::new(e))));
+            return Err(RunRpcError::after_send(E::from_adapter(Box::new(e))));
         }
         drive(&mut self.adapter, &mut self.rpc, pending_id, timeout).map_err(|e| match e {
             DriveError::Timeout => RunRpcError::after_send(E::from_rpc_timeout(label)),

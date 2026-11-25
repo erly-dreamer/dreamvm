@@ -1,9 +1,9 @@
-//! Unit tests for `erly-erldist-blocking`.
+//! Unit tests for the plaintext blocking adapter.
 //!
 //! Uses an in-process scripted-dist harness: a `TcpListener` that replays
 //! canonical handshake byte sequences and optionally continues as a
 //! post-handshake peer. The handshake helpers below are copied from
-//! `erly-erldist`'s `tests/handshake_unit.rs` (crate-private there; copy
+//! the sans-io codec's handshake unit tests (crate-private there; copy
 //! is acceptable per project convention -- tests can repeat themselves).
 //!
 //! The `connect_at` helper is used by most tests to bypass the EPMD lookup
@@ -26,8 +26,8 @@ use erly_dist::{DFlag, DFlags, DistEvent, HandshakeIdentity, HandshakeRole, Node
 use erly_symbols::NodeName;
 
 // ---------------------------------------------------------------------------
-// Handshake wire helpers (copied from erly-erldist tests/handshake_unit.rs)
-// These are pub(crate) in erly-erldist; copy is the conventional approach.
+// Handshake wire helpers (copied from the sans-io codec's handshake unit tests)
+// These are pub(crate) in the codec; copy is the conventional approach.
 // ---------------------------------------------------------------------------
 
 fn frame(body: &[u8]) -> Vec<u8> {
@@ -1401,7 +1401,76 @@ fn acceptor_handshake_refuse() {
     );
 }
 
-/// F-0009: `AcceptDecision::AlreadyPending` drops the connection silently --
+/// A caught unwind from the caller-supplied accept predicate must leave the
+/// listener reusable: the listener holds no per-accept state (both accept
+/// methods take `&mut self`, so at most one accept is ever in flight), so a
+/// caller that retains the listener after `catch_unwind` keeps accepting,
+/// and the configuration gate alone decides admission.
+#[test]
+fn accept_predicate_unwind_leaves_the_listener_reusable() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| {
+        panic!("predicate panic under test");
+    }));
+
+    let connect_opts = |addr: SocketAddr| ConnectOptions {
+        address: Some(addr.ip()),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    // Connector 1: completes the send_name read so the predicate runs.
+    let addr = listen_addr;
+    let connector1 = thread::spawn(move || {
+        let peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+        let _ = connect_at(addr, &local_identity(), &peer, COOKIE, &connect_opts(addr));
+    });
+
+    // First accept: the predicate unwinds through the accept scope.
+    let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        listener.accept_with_timeout(Duration::from_secs(5))
+    }));
+    assert!(
+        first.is_err(),
+        "the panicking predicate must unwind through accept_with_timeout"
+    );
+
+    // Second accept: no per-accept state survived the unwind, so the
+    // (still panicking) predicate runs again and the listener stays
+    // reusable.
+    let addr2 = listen_addr;
+    let connector2 = thread::spawn(move || {
+        let peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+        let _ = connect_at(addr2, &local_identity(), &peer, COOKIE, &connect_opts(addr2));
+    });
+    let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        listener.accept_with_timeout(Duration::from_secs(5))
+    }));
+    let _ = connector1.join();
+    let _ = connector2.join();
+    match second {
+        Err(_) => {}
+        other => panic!(
+            "expected the second accept to run the predicate again (unwind), got {other:?}"
+        ),
+    }
+}
+
+/// `AcceptDecision::AlreadyPending` drops the connection silently --
 /// no status frame on the wire -- and surfaces `AcceptRefused(AlreadyPending)`
 /// with `status_write_error: None`.
 ///
@@ -2427,7 +2496,7 @@ fn alive_resolution_replace_sends_true_and_completes_handshake() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003: challenge_reply length check must require >= 21 bytes
+// challenge_reply length check must require >= 21 bytes
 // ---------------------------------------------------------------------------
 
 /// An AllowSimultaneous acceptor receiving an 18-byte challenge_reply body
@@ -2544,7 +2613,7 @@ fn allow_simultaneous_short_challenge_reply_returns_auth_failed_not_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: AllowSimultaneous send_challenge must carry full local flags
+// AllowSimultaneous send_challenge must carry full local flags
 // ---------------------------------------------------------------------------
 
 /// The AllowSimultaneous acceptor sends the FULL local flag set in
@@ -2703,7 +2772,7 @@ fn allow_simultaneous_send_challenge_carries_full_local_flags() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: compute_digest must use Latin-1 (one byte per codepoint)
+// compute_digest must use Latin-1 (one byte per codepoint)
 // ---------------------------------------------------------------------------
 
 /// The MD5 digest for a cookie containing codepoints in 0x80..=0xFF must match
@@ -2909,7 +2978,7 @@ fn allow_simultaneous_latin1_cookie_handshake_succeeds() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0004: AllowSimultaneous must reject peers missing mandatory flags
+// AllowSimultaneous must reject peers missing mandatory flags
 // ---------------------------------------------------------------------------
 
 /// A peer that omits mandatory flags (Handshake23) on the AllowSimultaneous
@@ -2986,7 +3055,7 @@ fn allow_simultaneous_rejects_peer_missing_mandatory_flags() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0005: BadFrame from post-handshake remainder bypasses signal_closed_or_err
+// BadFrame from post-handshake remainder bypasses signal_closed_or_err
 // ---------------------------------------------------------------------------
 
 /// When the acceptor (harness) sends a malformed dist frame immediately after
@@ -3126,7 +3195,7 @@ fn pipelined_malformed_frame_surfaces_decode_error_not_silent_stall() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0006: PeerClosed lifecycle event appears on clean peer EOF
+// PeerClosed lifecycle event appears on clean peer EOF
 // ---------------------------------------------------------------------------
 
 /// A clean peer EOF (peer sends TCP FIN) surfaces `PeerClosed` in the lifecycle
@@ -3804,7 +3873,7 @@ fn allow_simultaneous_expands_peer_digest_before_intersection() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002B: Missing unnamed mandatory flag surfaces typed bitmask, not fallthrough
+// 2B: Missing unnamed mandatory flag surfaces typed bitmask, not fallthrough
 // ---------------------------------------------------------------------------
 
 /// When the peer is missing a mandatory flag that is NOT in the named 5-flag
@@ -3913,7 +3982,7 @@ fn allow_simultaneous_unnamed_mandatory_flag_surfaces_bitmask_error() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003: status_write_error field is well-formed on AcceptRefused
+// status_write_error field is well-formed on AcceptRefused
 // ---------------------------------------------------------------------------
 
 /// `AcceptRefused` carries an optional `status_write_error: Option<std::io::Error>`
@@ -4089,7 +4158,7 @@ fn up_pending_with_resolver_err_aborts_handshake() {
 /// the listener (loopback to loopback), the accept succeeds.
 ///
 /// The subnet-membership logic is tested exhaustively in the unit tests inside
-/// `erly-erldist-blocking/src/check_ip.rs`. This integration test confirms
+/// `crate::check_ip`. This integration test confirms
 /// the option wires through the accept path correctly.
 #[test]
 fn check_ip_true_allows_same_subnet_loopback_peer() {
@@ -4244,7 +4313,7 @@ fn error_display_peer_outside_local_subnet() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0004: send() rejects messages after DistEvent::Closed
+// send() rejects messages after DistEvent::Closed
 // ---------------------------------------------------------------------------
 
 /// After `poll()` emits `DistEvent::Closed`, `send()` must return
@@ -4310,7 +4379,7 @@ fn send_after_closed_returns_closed_error() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0006 error-variant coverage tests
+// 6 error-variant coverage tests
 // ---------------------------------------------------------------------------
 
 // --- EpmdRegister ---
@@ -4491,7 +4560,7 @@ fn error_handshake_frame_too_large() {
         // In short: HandshakeFrameTooLarge is not reachable from the Packet2
         // (u16-prefixed) handshake framing because u16::MAX < MAX_HANDSHAKE_FRAME_LEN.
         // It IS reachable from Packet4 framing, which is not currently used
-        // by either the initiator or the acceptor in erly-erldist-blocking.
+        // by either the initiator or the acceptor in the blocking adapter.
         //
         // This test is therefore documented as deferred: the variant exists
         // in the error enum for future-proofing and the Display path is
@@ -4743,7 +4812,7 @@ fn initiator_accumulates_all_missing_mandatory_flags() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003 (blocking): health_check preserves application messages received
+// 3 (blocking): health_check preserves application messages received
 // during the probe window
 // ---------------------------------------------------------------------------
 
@@ -4863,7 +4932,7 @@ fn health_check_preserves_application_messages_during_probe_window() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0010: cookie validation surfaces CookieNotLatin1, distinct from AuthFailed
+// cookie validation surfaces CookieNotLatin1, distinct from AuthFailed
 // ---------------------------------------------------------------------------
 
 /// A cookie containing a codepoint above U+00FF cannot be encoded as Latin-1.
@@ -4926,7 +4995,7 @@ fn connect_at_accepts_latin1_cookie() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: malformed send_name surfaces HandshakeFrameMalformed, not fabrication
+// malformed send_name surfaces HandshakeFrameMalformed, not fabrication
 // ---------------------------------------------------------------------------
 
 /// A malformed send_name on the AllowSimultaneous path must NOT continue under
@@ -5002,7 +5071,7 @@ fn malformed_send_name_does_not_produce_synthetic_peer() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: NodeName roundtrips through Atom by construction
+// NodeName roundtrips through Atom by construction
 // ---------------------------------------------------------------------------
 
 /// `NodeName::parse` caps total length at 255 codepoints (matching OTP's atom

@@ -96,7 +96,15 @@ fn adapter_send_failure_maps_to_from_adapter() {
 }
 
 #[test]
-fn observing_send_marks_send_failure_as_not_sent() {
+fn observing_send_reports_custody_on_send_failure() {
+    // An initial adapter send failure must NOT promise definite rejection:
+    // the shared blocking driver commits the encoded request to its output
+    // buffer before a best-effort flush, so a write error can surface while
+    // the adapter still holds the request. The flag therefore reports
+    // custody the adapter cannot rule out (`true`), so a cleanup consumer
+    // (e.g. cprof's best-effort `stop`) never skips a remote that may have
+    // seen the message. A harmless extra stop is preferable to a skipped
+    // one for a retained request.
     let (adapter, _sent) = MockAdapter::failing();
     let mut client: BlockingClient<MockAdapter, TestError> =
         BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
@@ -106,8 +114,8 @@ fn observing_send_marks_send_failure_as_not_sent() {
         .unwrap_err();
 
     assert!(
-        !err.request_sent(),
-        "failed initial send must be marked not sent"
+        err.request_sent(),
+        "send failure must report custody the adapter cannot rule out"
     );
     assert!(matches!(err.into_error(), TestError::Adapter(_)));
 }

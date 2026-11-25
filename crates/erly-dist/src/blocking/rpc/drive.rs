@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crate::Adapter;
+use crate::blocking::internal::deadline_after;
 use crate::rpc::{PendingId, Rpc, Status};
 use erly_etf::Term;
 
@@ -48,13 +49,47 @@ where
 /// envelope was enqueued on the `Rpc` (e.g. by `Rpc::call`). Callers wrap
 /// this to attach a call label and map [`DriveError`] into their own error
 /// type.
+///
+/// On any return the loop retires the state the call owned: automatic
+/// responses queued by the final event batch are sent best-effort, and an
+/// error return cancels the pending slot so the client cannot retain a
+/// correlation for a call it will never poll again.
 pub fn drive<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
     pending_id: PendingId,
     timeout: Duration,
 ) -> Result<Term, DriveError<A::Error>> {
-    let deadline = Instant::now() + timeout;
+    // Saturating deadline: `Instant::now() + timeout` panics on overflow for
+    // caller-supplied durations beyond `Instant`'s representable range, and
+    // the panic would fire after the request already crossed the adapter.
+    // `deadline_after` caps at the same ten-year horizon the acceptors use.
+    let deadline = deadline_after(timeout);
+    let result = drive_inner(adapter, rpc, pending_id, deadline);
+    // Terminal exit: automatic responses the final batch queued (a `noproc`
+    // monitor answer, typically) still belong on the wire. Best-effort: the
+    // outcome being returned is already determined, and a drain failure means
+    // the connection is dying anyway.
+    while let Some(out) = rpc.take_outbound() {
+        let _ = adapter.send(out);
+    }
+    if result.is_err() {
+        // Retire the selected correlation on every terminal client return:
+        // the caller treats the call as finished, so no late reply may
+        // resolve it afterwards. Cancel removes the pending entry and its
+        // index entries, so the late reply finds nothing to match and is
+        // dropped.
+        rpc.cancel(pending_id);
+    }
+    result
+}
+
+fn drive_inner<A: Adapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    pending_id: PendingId,
+    deadline: Instant,
+) -> Result<Term, DriveError<A::Error>> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -106,21 +141,21 @@ pub fn drive<A: Adapter>(
     }
 }
 
-/// Final non-blocking drain of the adapter before declaring [`DriveError::Timeout`].
+/// Final non-blocking receive before declaring [`DriveError::Timeout`].
 ///
-/// A reply the peer already sent may be sitting unread in the adapter's
-/// inbound buffer when the deadline fires: between the previous `poll`
-/// and the deadline check, the peer's reply can land while the loop is
-/// inside `take_outbound` / `adapter.send`. OTP's `gen:call` (gen.erl
-/// `do_call/4`) avoids this race by selecting the reply arm in the same
-/// `receive` that observes the timeout, so a reply the remote already
-/// computed is never lost to a coincident deadline.
+/// A reply the peer already sent may be sitting in the OS receive buffer when
+/// the deadline fires: between the previous `poll` and the deadline check, the
+/// peer's reply can land while the loop is inside `take_outbound` /
+/// `adapter.send`. OTP's `gen:call` (gen.erl `do_call/4`) avoids this race by
+/// selecting the reply arm in the same `receive` that observes the timeout, so
+/// a reply the remote already computed is never lost to a coincident deadline.
 ///
-/// One non-blocking `poll(ZERO)` drains whatever is buffered, feeds it
-/// to the `Rpc`, then re-checks the pending slot. The `Ready` and
-/// `Unknown` arms take precedence over `Timeout` for exactly the same
-/// reason as the in-loop match: a reply we already received is observable
-/// data, not the race the deadline check is for.
+/// One non-blocking `poll(ZERO)` performs a single non-blocking transport
+/// read, feeds whatever it and the adapter's decoded-event queue held to the
+/// `Rpc`, then re-checks the pending slot. The `Ready` and `Unknown` arms take
+/// precedence over `Timeout` for exactly the same reason as the in-loop
+/// match: a reply we already received is observable data, not the race the
+/// deadline check is for.
 fn finalize_on_deadline<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,

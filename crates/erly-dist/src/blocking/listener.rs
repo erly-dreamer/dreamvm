@@ -34,7 +34,6 @@ pub struct DistListener {
     pub(crate) epmd_reg: erly_epmd::blocking::EpmdRegistration,
     pub(crate) epmd_port: u16,
     pub(crate) accept_predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
-    pub(crate) pending_handshakes: u32,
 }
 
 impl fmt::Debug for DistListener {
@@ -42,7 +41,6 @@ impl fmt::Debug for DistListener {
         f.debug_struct("DistListener")
             .field("local", &self.local)
             .field("epmd_port", &self.epmd_port)
-            .field("pending_handshakes", &self.pending_handshakes)
             .finish_non_exhaustive()
     }
 }
@@ -103,16 +101,14 @@ impl DistListener {
         &mut self,
         timeout: Duration,
     ) -> Result<DistConnection, DistBlockingError> {
-        if self.pending_handshakes >= self.options.max_simultaneous_handshakes {
-            return Err(DistBlockingError::TooManyPendingHandshakes {
-                limit: self.options.max_simultaneous_handshakes,
-            });
+        // Both accept methods take `&mut self`, so at most one accept is
+        // ever in flight per listener; the configuration can still disable
+        // acceptance outright.
+        if self.options.max_simultaneous_handshakes == 0 {
+            return Err(DistBlockingError::TooManyPendingHandshakes { limit: 0 });
         }
 
-        self.pending_handshakes += 1;
-        let result = self.run_accept(timeout);
-        self.pending_handshakes = self.pending_handshakes.saturating_sub(1);
-        result
+        self.run_accept(timeout)
     }
 
     fn run_accept(&self, timeout: Duration) -> Result<DistConnection, DistBlockingError> {
@@ -535,7 +531,6 @@ pub fn bind(
         options,
         epmd_reg,
         accept_predicate: Box::new(|_| AcceptDecision::Accept),
-        pending_handshakes: 0,
     })
 }
 
@@ -568,7 +563,6 @@ pub fn bind_without_epmd(
         options,
         epmd_port,
         accept_predicate: Box::new(|_| AcceptDecision::Accept),
-        pending_handshakes: 0,
     })
 }
 
@@ -584,7 +578,6 @@ pub struct DistListenerNoEpmd {
     options: AcceptOptions,
     epmd_port: u16,
     accept_predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
-    pending_handshakes: u32,
 }
 
 impl fmt::Debug for DistListenerNoEpmd {
@@ -592,7 +585,6 @@ impl fmt::Debug for DistListenerNoEpmd {
         f.debug_struct("DistListenerNoEpmd")
             .field("local", &self.local)
             .field("epmd_port", &self.epmd_port)
-            .field("pending_handshakes", &self.pending_handshakes)
             .finish_non_exhaustive()
     }
 }
@@ -628,16 +620,11 @@ impl DistListenerNoEpmd {
         &mut self,
         timeout: Duration,
     ) -> Result<DistConnection, DistBlockingError> {
-        if self.pending_handshakes >= self.options.max_simultaneous_handshakes {
-            return Err(DistBlockingError::TooManyPendingHandshakes {
-                limit: self.options.max_simultaneous_handshakes,
-            });
+        if self.options.max_simultaneous_handshakes == 0 {
+            return Err(DistBlockingError::TooManyPendingHandshakes { limit: 0 });
         }
 
-        self.pending_handshakes += 1;
-        let result = self.run_accept(timeout);
-        self.pending_handshakes = self.pending_handshakes.saturating_sub(1);
-        result
+        self.run_accept(timeout)
     }
 
     fn run_accept(&self, timeout: Duration) -> Result<DistConnection, DistBlockingError> {

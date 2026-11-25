@@ -143,6 +143,11 @@ pub struct AcceptOptions {
     pub tick: TickConfig,
     /// Maximum number of simultaneous in-progress acceptor handshakes.
     ///
+    /// Both accept methods take `&mut self`, so a listener runs at most one
+    /// accept at a time; the value therefore acts as an on/off gate, and
+    /// `0` rejects every accept with
+    /// [`DistBlockingError::TooManyPendingHandshakes`].
+    ///
     /// Default: 16.
     pub max_simultaneous_handshakes: u32,
     /// Hook called between challenge_reply validation and challenge_ack
