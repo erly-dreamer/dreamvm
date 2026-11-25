@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
+use dreamvm_test::toolchain::output_bounded;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::RwLock;
+use std::time::Duration;
 
 static ORIGIN_TEST_GATE: RwLock<()> = RwLock::new(());
 
@@ -32,6 +34,135 @@ fn erl_executable() -> Option<std::path::PathBuf> {
     otp.executable("erl").ok()
 }
 
+#[test]
+fn otp29_nested_map_key_order_uses_the_first_decisive_field() {
+    let expected = eval_erl_hex(
+        "term_to_binary(#{#{{0,9}=>1,{a,0}=>0}=>1, #{{0,9}=>0,{a,0}=>1}=>2}, [deterministic])",
+    );
+    let atoms = AtomTable::with_bootstrap();
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+    let mut owner = RegionOwner::with_capacity(256, 16);
+    owner
+        .with_heap_mut(|heap| {
+            let term = decode_etf_v131_to_heap(
+                &expected,
+                heap,
+                &atoms,
+                &nodes,
+                &local_id,
+                None,
+                EtfDecodeOpts::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                encode_etf_v131(
+                    heap,
+                    term.root,
+                    &atoms,
+                    &nodes,
+                    &local_id,
+                    EtfEncodeOpts {
+                        deterministic: true,
+                        ..EtfEncodeOpts::default()
+                    },
+                )
+                .unwrap(),
+                expected
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn otp29_record_keys_sort_structurally_and_reject_duplicates() {
+    let expected = eval_erl_hex(
+        "begin R1 = binary_to_term(<<131,67,0,0,0,1,0,119,1,109,119,1,114,119,1,120,97,1>>), \
+         R2 = binary_to_term(<<131,67,0,0,0,1,0,119,1,109,119,1,114,119,1,120,97,2>>), \
+         term_to_binary(#{R1=>1,R2=>2}, [deterministic]) end",
+    );
+    let ([first, second], []) = expected[6..].as_chunks::<19>() else {
+        panic!("expected two one-field records");
+    };
+    let mut reversed = expected[..6].to_vec();
+    reversed.extend(second);
+    reversed.extend(first);
+    let mut duplicate = expected[..6].to_vec();
+    duplicate.extend(first);
+    duplicate.extend(first);
+    let atoms = AtomTable::with_bootstrap();
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+    let opts = EtfDecodeOpts::default();
+    let (slab, _) =
+        decode_etf_v131_to_detached(&reversed, &atoms, &nodes, &local_id, None, opts).unwrap();
+    assert_eq!(
+        encode_etf_v131(
+            &slab.as_turn_read(),
+            slab.root,
+            &atoms,
+            &nodes,
+            &local_id,
+            EtfEncodeOpts {
+                deterministic: true,
+                ..EtfEncodeOpts::default()
+            },
+        )
+        .unwrap(),
+        expected
+    );
+    assert_eq!(
+        decode_etf_v131_to_detached(&duplicate, &atoms, &nodes, &local_id, None, opts).err(),
+        Some(EtfDecodeErr::BadArg)
+    );
+}
+
+#[test]
+fn detached_mixed_map_keeps_semantic_key_order_after_copy() {
+    // Wire arrival puts {2} before {1}, so allocation order and term order differ.
+    let bytes = [
+        ETF_VERSION_MAGIC,
+        TAG_MAP_EXT,
+        0,
+        0,
+        0,
+        2,
+        TAG_SMALL_TUPLE_EXT,
+        1,
+        TAG_SMALL_INTEGER_EXT,
+        2,
+        TAG_SMALL_INTEGER_EXT,
+        20,
+        TAG_SMALL_TUPLE_EXT,
+        1,
+        TAG_SMALL_INTEGER_EXT,
+        1,
+        TAG_SMALL_INTEGER_EXT,
+        10,
+    ];
+    let atoms = AtomTable::with_bootstrap();
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+    let opts = EtfDecodeOpts::default();
+    let (slab, _) =
+        decode_etf_v131_to_detached(&bytes, &atoms, &nodes, &local_id, None, opts).unwrap();
+    let mut owner = RegionOwner::with_capacity(256, 16);
+    owner
+        .with_heap_mut(|heap| {
+            let direct =
+                decode_etf_v131_to_heap(&bytes, heap, &atoms, &nodes, &local_id, None, opts)
+                    .unwrap()
+                    .root;
+            let transferred = slab.copy_root_to_heap(heap);
+            assert!(dreamvm_core_heap::compare::beam_eq_exact_in_heap(
+                heap,
+                direct,
+                transferred
+            ));
+        })
+        .unwrap();
+}
+
 fn erl_available() -> bool {
     let Some(erl) = erl_executable() else {
         return false;
@@ -57,21 +188,23 @@ fn eval_erl_hex(expr: &str) -> Vec<u8> {
     let script = format!(
         "Bin = ({expr}), io:format(\"~s~n\", [[io_lib:format(\"~2.16.0B\", [B]) || <<B:8>> <= Bin]])."
     );
-    let out = Command::new(erl)
-        .args([
-            "-noshell",
-            "-eval",
-            &script,
-            "-s",
-            "init",
-            "stop",
-            "-env",
-            "ERL_CRASH_DUMP",
-            "/dev/null",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .expect("erl execution failed");
+    let mut cmd = Command::new(erl);
+    cmd.args([
+        "+S",
+        "2:2",
+        "-noshell",
+        "-eval",
+        &script,
+        "-s",
+        "init",
+        "stop",
+        "-env",
+        "ERL_CRASH_DUMP",
+        "/dev/null",
+    ])
+    .stdin(Stdio::null())
+    .current_dir(std::env::temp_dir());
+    let out = output_bounded(&mut cmd, Duration::from_secs(5));
     assert!(
         out.status.success(),
         "erl failed: {}",
