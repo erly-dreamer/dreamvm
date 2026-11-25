@@ -3890,6 +3890,7 @@ impl Actor {
         let cold_start = roots.len();
         let mut seq_label_slot: Option<usize> = None;
         let mut parked_slot: Option<usize> = None;
+        let mut step_slot: Option<(usize, usize)> = None;
         if let Some(cold) = self.exec.cold_suspended.as_ref() {
             if let Some(tok) = cold.seq_token.as_ref() {
                 seq_label_slot = Some(roots.len());
@@ -3908,6 +3909,15 @@ impl Actor {
             if let Some(parked) = cold.parked_bif.as_ref() {
                 parked_slot = Some(roots.len());
                 roots.extend(parked.gc_roots());
+            }
+            // A deferred service apply's arguments are actor-heap words the next
+            // service turn runs the apply with.
+            if let Some(crate::homes::ServiceTurnStep::ApplyBeam { args, .. }) =
+                cold.pending_service_step.as_ref()
+            {
+                let start = roots.len();
+                roots.extend_from_slice(args);
+                step_slot = Some((start, args.len()));
             }
         }
 
@@ -3942,6 +3952,14 @@ impl Actor {
             }
             if let (Some(at), Some(parked)) = (parked_slot, cold.parked_bif.as_mut()) {
                 parked.write_back_roots(&roots[at..]);
+            }
+            if let (
+                Some((start, len)),
+                Some(crate::homes::ServiceTurnStep::ApplyBeam { args, .. }),
+            ) = (step_slot, cold.pending_service_step.as_mut())
+            {
+                debug_assert_eq!(args.len(), len);
+                args.copy_from_slice(&roots[start..start + len]);
             }
         }
         self.hot.young_top = self.exec.heap.young_used() as u32;
@@ -5075,6 +5093,68 @@ mod tests {
         assert_eq!(
             space[at + 1..at + 3],
             [RawWord::small(7), RawWord::small(8)]
+        );
+    }
+
+    #[test]
+    fn a_collection_keeps_a_deferred_service_apply_arguments_reachable_and_rewritten() {
+        let code = Arc::new(CodeModule::new(
+            1,
+            &[Insn::ret(0)],
+            Arc::from([RawWord::nil()]),
+            &[],
+            0,
+        ));
+        let pid = ActorTable::new().alloc_pid();
+        let mut actor = Actor::new_beam(pid, code, 64, 64);
+        // Dead heap ahead of the argument, so a collection moves it.
+        let _garbage = actor
+            .exec
+            .heap
+            .try_alloc_tuple2(RawWord::small(1), RawWord::small(2));
+        let arg = actor
+            .exec
+            .heap
+            .try_alloc_tuple2(RawWord::small(7), RawWord::small(8))
+            .unwrap();
+        actor.cold_mut().pending_service_step = Some(crate::homes::ServiceTurnStep::ApplyBeam {
+            mod_name: "m".to_owned(),
+            fun_name: "f".to_owned(),
+            args: vec![arg],
+            catch_exceptions: false,
+        });
+
+        // A requested collection (a `GarbageCollect` signal, or copy-literals)
+        // runs between the turn that stored the step and the turn that consumes
+        // it, and must keep its argument words alive and current.
+        actor.collect_minor_all(None);
+
+        let cold = actor.exec.cold_suspended.as_ref().unwrap();
+        let Some(crate::homes::ServiceTurnStep::ApplyBeam { args, .. }) =
+            cold.pending_service_step.as_ref()
+        else {
+            panic!("the step is still stored");
+        };
+        assert_ne!(
+            args[0], arg,
+            "the dead tuple ahead of it moved the argument"
+        );
+        let heap = &actor.exec.heap;
+        let read = dreamvm_core_heap::TurnRead::new(
+            [
+                &heap.young[..heap.young_top],
+                &heap.old[..heap.old_top],
+                &heap.lit,
+                &[],
+            ],
+            &heap.bins,
+        );
+        let space = read.space_slice(args[0].0);
+        let at = args[0].ptr_index();
+        assert_eq!(
+            space[at + 1..at + 3],
+            [RawWord::small(7), RawWord::small(8)],
+            "the argument still names its live tuple"
         );
     }
 

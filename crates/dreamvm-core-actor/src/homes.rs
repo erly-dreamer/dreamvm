@@ -643,8 +643,18 @@ struct AsyncSharedMailbox {
     waiting_for_msg: bool,
     sleeps: SleepRequests,
     apply: ApplyState,
-    /// The previous value from the last [`AsyncDriverCommand::Pdict`].
-    pdict_result: Option<Option<DetachedTerm>>,
+    /// The sequence of the next [`AsyncHandle::pdict`], which pairs its result
+    /// with its command.
+    pdict_next: u64,
+    /// One sequence per [`AsyncDriverCommand::Pdict`] still queued, in queue
+    /// order.
+    pdict_pending: VecDeque<u64>,
+    /// One sequence per [`AsyncDriverCommand::Pdict`] the driver drained,
+    /// oldest first. Each [`AsyncHandle::pdict`] completion answers the oldest.
+    pdict_in_flight: VecDeque<u64>,
+    /// Completed [`AsyncHandle::pdict`] results by sequence; an abandoned
+    /// future's entry stays until the actor ends.
+    pdict_results: Vec<(u64, Option<DetachedTerm>)>,
     /// Set when the body runs on a caller's executor rather than the scheduler.
     external: Option<ExternalSide>,
 }
@@ -806,20 +816,36 @@ impl AsyncHandle {
 
     /// Reads `key` in this process's dictionary, first replacing its value
     /// when `value` is given, and resolves to the previous value.
+    ///
+    /// Overlapping pdict futures each resolve to their own operation's result.
     pub fn pdict(
         &self,
         key: RawWord,
         value: Option<DetachedTerm>,
     ) -> impl Future<Output = Option<DetachedTerm>> + '_ {
         let mut command = Some(AsyncDriverCommand::Pdict { key, value });
+        let mut seq = None;
         core::future::poll_fn(move |_cx| {
-            if let Some(command) = command.take() {
-                self.inner.lock().unwrap().pdict_result = None;
-                self.push_command(command);
+            let Some(seq) = seq else {
+                // The sequence pairs with the command under the same lock, so
+                // overlapping futures keep their own pairing.
+                self.update_and_poke(|g| {
+                    let taken = g.pdict_next;
+                    g.pdict_next += 1;
+                    g.pdict_pending.push_back(taken);
+                    g.commands
+                        .push_back(command.take().expect("queued on the first poll only"));
+                    seq = Some(taken);
+                });
                 return Poll::Pending;
-            }
-            match self.inner.lock().unwrap().pdict_result.take() {
-                Some(previous) => Poll::Ready(previous),
+            };
+            let mut g = self.inner.lock().unwrap();
+            let at = g.pdict_results.iter().position(|(s, _)| *s == seq);
+            match at {
+                Some(at) => {
+                    let (_, previous) = g.pdict_results.swap_remove(at);
+                    Poll::Ready(previous)
+                }
                 None => Poll::Pending,
             }
         })
@@ -1081,7 +1107,10 @@ impl AsyncFutureHome {
             waiting_for_msg: false,
             sleeps: SleepRequests::default(),
             apply: ApplyState::Idle,
-            pdict_result: None,
+            pdict_next: 0,
+            pdict_pending: VecDeque::new(),
+            pdict_in_flight: VecDeque::new(),
+            pdict_results: Vec::new(),
             external: external.then(|| ExternalSide {
                 waker: None,
                 poke: Waker::from(Arc::clone(&waker_state)),
@@ -1137,9 +1166,13 @@ impl AsyncFutureHome {
         self.shared.lock().unwrap().apply = ApplyState::Done(res);
     }
 
-    /// Completes the body's pending [`AsyncHandle::pdict`] with the previous value.
+    /// Completes the oldest in-flight [`AsyncHandle::pdict`] with the previous
+    /// value, pairing it with its request sequence.
     pub fn deliver_pdict_value(&mut self, previous: Option<DetachedTerm>) {
-        self.shared.lock().unwrap().pdict_result = Some(previous);
+        let mut g = self.shared.lock().unwrap();
+        if let Some(seq) = g.pdict_in_flight.pop_front() {
+            g.pdict_results.push((seq, previous));
+        }
     }
 
     /// The actor's wheel timer fired; the next turn fires the sleeps now due.
@@ -1211,6 +1244,15 @@ impl AsyncFutureHome {
             .any(|c| matches!(c, AsyncDriverCommand::ApplyBeam { .. }))
         {
             g.apply = ApplyState::Running;
+        }
+        // The driver executes commands in this order and completes one pdict per
+        // `Pdict`, so pairing by drain order pairs each result with its request.
+        for cmd in &commands {
+            if matches!(cmd, AsyncDriverCommand::Pdict { .. })
+                && let Some(seq) = g.pdict_pending.pop_front()
+            {
+                g.pdict_in_flight.push_back(seq);
+            }
         }
         commands
     }
@@ -1992,8 +2034,15 @@ impl ThreadBridge {
         self.from_thread.lock().unwrap().push_back(eff);
     }
 
+    /// Publishes the actor's end to a thread waiting on this bridge. The flag
+    /// is written under the inbox mutex, whose predicates the waiters check
+    /// before entering their condition-variable wait, so a waiter that checked
+    /// the old predicate cannot miss the notification between its check and
+    /// its wait.
     pub fn notify_actor_terminated(&self) {
+        let inbox = self.to_thread.lock().unwrap();
         self.actor_killed.store(true, Ordering::Release);
+        drop(inbox);
         self.to_thread_cvar.notify_all();
     }
 
@@ -2142,6 +2191,99 @@ impl ThreadCtx {
 
 pub struct ThreadHomeHandle {
     pub bridge: Arc<ThreadBridge>,
+}
+
+#[cfg(test)]
+mod async_handle_tests {
+    use super::*;
+    use crate::PidSlotDirectory;
+    use std::task::Poll;
+
+    fn poll_future<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
+        let mut cx = core::task::Context::from_waker(std::task::Waker::noop());
+        Future::poll(fut, &mut cx)
+    }
+
+    fn poll_pdict_word(
+        fut: Pin<&mut impl Future<Output = Option<DetachedTerm>>>,
+    ) -> Poll<Option<RawWord>> {
+        poll_future(fut).map(|previous| {
+            previous.and_then(|term| match term {
+                DetachedTerm::Immediate(word) => Some(word),
+                _ => None,
+            })
+        })
+    }
+
+    /// The previous value a `put` resolves to, as the immediate word it holds.
+    fn poll_pdict(
+        fut: Pin<&mut impl Future<Output = Option<DetachedTerm>>>,
+    ) -> Poll<Option<DetachedTerm>> {
+        poll_future(fut)
+    }
+
+    #[test]
+    fn overlapping_pdict_futures_resolve_to_their_own_results() {
+        let dir = PidSlotDirectory::new(1, 10, 11, 12);
+        let (mut home, handle) = AsyncFutureHome::external(RawWord::pid(0, 0), dir);
+        let key = RawWord::small(1);
+        let previous = DetachedTerm::immediate(RawWord::small(42));
+
+        // Two overlapping operations: a read, then a replace.
+        let mut get = handle.pdict(key, None);
+        let mut put = handle.pdict(key, Some(DetachedTerm::immediate(RawWord::small(7))));
+        assert!(matches!(poll_pdict(Pin::new(&mut get)), Poll::Pending));
+        assert!(matches!(poll_pdict(Pin::new(&mut put)), Poll::Pending));
+
+        // The driver drains both commands and completes them in order.
+        assert_eq!(home.drain_commands().len(), 2);
+        home.deliver_pdict_value(None);
+        home.deliver_pdict_value(Some(previous));
+
+        // Each future resolves to its own operation's result, not to whichever
+        // completion a shared slot holds.
+        assert_eq!(poll_pdict_word(Pin::new(&mut get)), Poll::Ready(None));
+        assert_eq!(
+            poll_pdict_word(Pin::new(&mut put)),
+            Poll::Ready(Some(RawWord::small(42))),
+            "the put resolves to the previous value"
+        );
+    }
+
+    /// A waiter checks the inbox predicates while holding `to_thread` before it
+    /// enters its condition-variable wait. The termination publication joins
+    /// that mutex, so a publication cannot complete while a waiter holds it:
+    /// one that checked the old predicate then cannot miss the notification.
+    #[test]
+    fn termination_publishes_under_the_inbox_wait_mutex() {
+        let bridge = Arc::new(ThreadBridge::new());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        // Hold the inbox mutex the way a parked waiter does.
+        let hold = bridge.to_thread.lock().unwrap();
+        let notifier = {
+            let bridge = Arc::clone(&bridge);
+            std::thread::spawn(move || {
+                bridge.notify_actor_terminated();
+                done_tx.send(()).expect("report publication");
+            })
+        };
+        // The publication cannot finish while the mutex is held.
+        for _ in 0..200_000 {
+            if done_rx.try_recv().is_ok() {
+                panic!("termination published without the inbox mutex");
+            }
+            if bridge.actor_killed.load(Ordering::Acquire) {
+                panic!("termination flag stored without the inbox mutex");
+            }
+            core::hint::spin_loop();
+        }
+        drop(hold);
+        notifier.join().expect("notifier finished");
+        done_rx
+            .recv_timeout(core::time::Duration::from_secs(10))
+            .expect("publication completes once the mutex is free");
+        assert!(bridge.actor_killed.load(Ordering::Acquire));
+    }
 }
 
 #[cfg(test)]
