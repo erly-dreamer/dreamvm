@@ -9,9 +9,10 @@
 # hangs so a stuck child cannot hold the preflight indefinitely.
 #
 # slow-timeout: nextest reports a slow test every 60 seconds and terminates
-# it after the third period, for a 180-second hard cap. The warning period is
-# deliberately separate from the kill boundary: a warning near 60 seconds is
-# not evidence that the test was cancelled.
+# it after the third period: SIGTERM to the test's process group at the
+# threshold, then SIGKILL after a short grace if it persists. The warning
+# period is deliberately separate from the termination boundary: a warning
+# near 60 seconds is not evidence that the test was cancelled.
 #
 # retries: deliberately unset (default 0). The project bar is
 # failure = bug: a flaky test is a defect to root-cause and fix, not
@@ -44,7 +45,7 @@ fail-fast = false
 # several DREAM, OTP, Mix, or rebar3 subprocesses apiece. Unbounded package
 # parallelism oversubscribes the host before reaching its PID cgroup limit
 # and makes healthy child processes miss their own deadlines. Eight concurrent
-# binaries bound this shared workload while other packages remain parallel.
+# tests bound this shared workload while other packages remain parallel.
 [test-groups.cli-subprocesses]
 max-threads = 8
 
@@ -52,9 +53,11 @@ max-threads = 8
 filter = 'binary(realotp)'
 test-group = 'cli-subprocesses'
 
-# Generated static-catalog tests compile and link standalone Cargo probes into
-# one shared target and output identity. Give that build state one owner while
-# leaving ordinary CLI subprocess tests concurrent.
+# Some CLI tests drive standalone Cargo builds as external consumers (the
+# copied-away generated-project check ejects a project, removes the source
+# that generated it, and runs `cargo check` on the copy), so their build
+# state needs one owner at a time. Ordinary CLI subprocess tests stay
+# concurrent.
 [test-groups.generated-cargo-builds]
 max-threads = 1
 
@@ -74,44 +77,36 @@ filter = 'package(dreamvm-cli) & (test(=dream_gen_sctp_matches_otp) | test(=drea
 success-output = "immediate"
 
 [[profile.default.overrides]]
-filter = 'package(dreamvm-cli) & (test(/generated_.*static_catalog/) | test(copied_away_generated_project_checks_with_bundled_sources))'
+filter = 'package(dreamvm-cli) & test(copied_away_generated_project_checks_with_bundled_sources)'
 test-group = 'generated-cargo-builds'
 
 # Latency differentials measure a WAIT, so anything else running on the host is
-# part of what they measure. `dream_cross_scheduler_signals_arrive_at_event_latency`
-# bounds the 90th-percentile wait for a cross-scheduler `'DOWN'`, and its
-# ceiling separates a healthy engine (measured p90 540us) from the park-interval
-# plateau the defect produced (11 000us). That gap is wide, but it is not wide
-# enough to survive whole-workspace saturation: the test passes in isolation and
-# under package-level parallelism, and fails only in a 13 881-test sweep, where
-# what it reports is the host rather than the VM.
+# part of what they measure. The default suite carries one:
+# `dream_code_queries_answer_at_event_latency`, which times thousands of
+# serial code-query round trips against a per-query ceiling two orders of
+# magnitude above what a healthy engine measures (~5us per query) and two
+# orders below the 10,000us plateau a defect once produced. The gap is wide,
+# but it is not wide enough to survive whole-workspace saturation: the test
+# passes in isolation and under package-level parallelism, and fails only in
+# a full sweep, where what it reports is the host rather than the VM.
 #
 # Serialising it is the semantically correct answer rather than a workaround,
-# and it is why the ceiling is NOT simply raised: a looser bound would erode the
-# margin to the plateau, which is the one thing this test exists to detect.
+# and it is why the ceiling is NOT simply raised: a looser bound would erode
+# the margin to the plateau, which is the one thing this test exists to
+# detect.
 [test-groups.latency-differentials]
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = 'test(dream_cross_scheduler_signals_arrive_at_event_latency) or test(dream_sibling_process_info_latency) or test(dream_code_queries_answer_at_event_latency)'
+filter = 'test(dream_code_queries_answer_at_event_latency)'
 test-group = 'latency-differentials'
 
 # The code-query differential launches thousands of serial worker round trips.
-# Generated Cargo probes can otherwise consume the host while this test holds
-# the latency-differentials group alone. Reserve the complete nextest pool for
-# this exact latency measurement while preserving its defect-separating bound.
+# Other groups can otherwise consume the host while this measurement holds the
+# machine. Reserve the complete nextest pool for this exact latency
+# measurement while preserving its defect-separating bound.
 [[profile.default.overrides]]
 filter = 'test(dream_code_queries_answer_at_event_latency)'
-threads-required = "num-test-threads"
-
-# This differential boots a fresh application controller for each restart-mode
-# row, then observes whether the application top's exit terminates the node.
-# Under crate or workspace concurrency the probe's timer can win the scheduler
-# slot before the controller folds the linked EXIT, producing a false
-# survivable verdict. Reserve the complete nextest pool so the fixed OTP
-# observation window measures the VM rather than unrelated test load.
-[[profile.default.overrides]]
-filter = 'test(application_crash_matrix_matches_otp)'
 threads-required = "num-test-threads"
 
 # The Mnesia contention probe observes its original ten-second window: a
@@ -134,10 +129,6 @@ package(dreamvm-cli) & binary(dream_trace_event_pattern_diff) & (
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
-filter = 'package(dreamvm-cli) | package(dreamvm-host-runtime) | package(dreamvm) | package(dreamvm-acceptance)'
-test-group = 'cli-subprocesses'
-
-[[profile.default.overrides]]
 filter = '''
 binary(macro_tests)
 | binary(process_spec_ui)
@@ -153,15 +144,6 @@ binary(macro_tests)
 | binary(selected_derive)
 '''
 test-group = 'trybuild'
-
-# These focused debug JIT regressions should stay compact enough for ordinary
-# developer feedback. Their former benchmark-sized inputs took 137-144 seconds
-# in isolation. The right-sized tests now finish in under 20 seconds; a
-# two-minute cap leaves ample room for workspace contention while catching that
-# workload inflation if it returns.
-[[profile.default.overrides]]
-filter = 'test(recursion_mode_sieve_call_out_compiles_and_matches_interpreter) | test(shape1_recursion_matches_interpreter_under_the_live_hook)'
-slow-timeout = { period = "60s", terminate-after = 2 }
 
 # Per-test slow-timeout overrides for known-heavy tests that legitimately
 # exceed the default 180s cap. The global 180s cap above is unchanged; each
@@ -194,9 +176,10 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 # whole-workspace sweep. Their own deadlines are scaled for that spread and land
 # at 150s in a debug build, plus a 30s stock-OTP leg in the compile test. The
 # default 180s cap left no room above those, which inverts the ordering that
-# makes a timeout diagnosable: nextest SIGKILLs and reports "test timed out",
-# where the test's own deadline panics with the child's stdout and stderr.
-# 60s x 4 keeps the internal deadline the one that fires first.
+# makes a timeout diagnosable: nextest terminates the test and reports
+# "test timed out", where the test's own deadline panics with the child's
+# stdout and stderr. 60s x 4 keeps the internal deadline the one that fires
+# first.
 [[profile.default.overrides]]
 filter = 'test(dream_mix_symlink_cold_test_requires_test_helper_bytes_intact) | test(dream_mix_compile_fresh_project_succeeds)'
 slow-timeout = { period = "60s", terminate-after = 4 }
@@ -206,11 +189,11 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 # measured 97s in a debug build while ten other heavy differentials ran beside
 # it. That is only 1.9x under the default 180s cap, so this one is not merely
 # undiagnosable on a wedge -- it is close enough to the cap that host load alone
-# can end it, and a SIGKILL reports "test timed out" rather than which engine
-# diverged. Its own deadlines are 60s for the stock-OTP leg and 120s for the
-# DREAM leg, summing to exactly the cap, so the internal deadline could never
-# fire first either. 60s x 5 clears that 180s sum and leaves 3x over the
-# measured time without hiding a genuine wedge.
+# can end it, and nextest's termination reports "test timed out" rather than
+# which engine diverged. Its own deadlines are 60s for the stock-OTP leg and
+# 120s for the DREAM leg, summing to exactly the cap, so the internal deadline
+# could never fire first either. 60s x 5 clears that 180s sum and leaves 3x
+# over the measured time without hiding a genuine wedge.
 [[profile.default.overrides]]
 filter = 'test(dream_protocol_consolidation_matches_otp)'
 slow-timeout = { period = "60s", terminate-after = 5 }
@@ -220,7 +203,7 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # real work apiece. Run side by side they are each other's load, and that is not
 # hypothetical: with all of them running concurrently,
 # elixir_profile_boot_is_isolated_per_vm (which boots TWO Elixir VMs by itself)
-# failed on its own compile while the shutdown test ran beside it, and the same
+# failed on its own compile while another boot test ran beside it, and the same
 # two passed when they did not overlap. Serialising the binary is the
 # semantically correct answer -- none of these tests measures concurrency -- and
 # the two trivial ones in it cost 0.02s each, so the group is nearly free.
@@ -231,16 +214,23 @@ max-threads = 1
 filter = 'binary(embedded_application_boot)'
 test-group = 'embedded-vm-boots'
 
-# Those same boots put two tests near the default cap on an IDLE host: measured
-# elixir_profile_boot_is_isolated_per_vm 111s and
-# otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bounded
-# 107s, of which 45.4s and 47.6s are its two `compile:forms/2` calls. Under 2x
-# the 180s cap with nothing else happening is not a margin, and the shutdown
-# test's own compile deadlines now sum past that cap on purpose so they stay the
-# thing that fires and report which stage timed out. 60s x 6 covers both without
-# hiding a genuine wedge.
+# The broad subprocess filter sits AFTER the narrower test-group overrides on
+# purpose: nextest applies the first matching override for each property, so
+# the one-slot trybuild and embedded-vm-boots selections above win for their
+# binaries even though this package filter matches the same tests. Moving it
+# earlier would hand process_spec_ui, supervisor_spec_ui, facade_boundary_ui
+# and embedded_application_boot the eight-slot group and let those heavy
+# suites contend with each other.
 [[profile.default.overrides]]
-filter = 'test(elixir_profile_boot_is_isolated_per_vm) | test(otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bounded)'
+filter = 'package(dreamvm-cli) | package(dreamvm-host-runtime) | package(dreamvm) | package(dreamvm-acceptance)'
+test-group = 'cli-subprocesses'
+
+# That same boot work puts elixir_profile_boot_is_isolated_per_vm near the
+# default cap on an IDLE host: measured 111s, dominated by its two
+# embedded-Elixir VM boots. Under 2x the 180s cap with nothing else happening
+# is not a margin. 60s x 6 covers it without hiding a genuine wedge.
+[[profile.default.overrides]]
+filter = 'test(elixir_profile_boot_is_isolated_per_vm)'
 slow-timeout = { period = "60s", terminate-after = 6 }
 
 # closing_a_tls_socket_ends_its_receives_like_otp runs eight close/recv shapes,
@@ -290,10 +280,11 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 filter = 'test(r6_distributed_app_failover_and_takeover_matching_c_beam)'
 slow-timeout = { period = "60s", terminate-after = 6 }
 
-# Three Elixir batteries carry a deliberately generous DREAM-leg ceiling and are
-# the reason the default cap has to move rather than the ceiling. Each one runs a
-# battery on the pinned Elixir and then the same battery on DREAM's interpreter,
-# and each DREAM ceiling was sized to measurement by whoever last blew it:
+# Three Elixir batteries carry a deliberately generous DREAM-leg ceiling whose
+# own deadlines already sit past the default cap, so they need a scoped
+# override here; the default cap itself is unchanged. Each one runs a battery
+# on the pinned Elixir and then the same battery on DREAM's interpreter, and
+# each DREAM ceiling was sized to measurement by whoever last blew it:
 #
 #   elixir_concurrency_battery_matches_otp       71-95s, 123s loaded, 300s ceiling
 #   elixir_metaprogramming_battery_matches_otp   68-96s, 121-126s loaded, 300s
@@ -302,74 +293,65 @@ slow-timeout = { period = "60s", terminate-after = 6 }
 # Those ceilings exist to fail a HUNG `dreamvm elixir`, not to police how busy the
 # host is, which is why they sit at five minutes against an ~80s baseline. But
 # each test also has a 20-60s reference leg on the pinned toolchain, so the sums
-# are 330s, 320s and 360s against a 180s cap: the cap fires first every time, and
-# it reports "test timed out" where the ceiling would name which engine hung.
+# are 330s, 320s and 360s against the unchanged 180s default: the default cap
+# fires first every time, and it reports "test timed out" where the ceiling
+# would name which engine hung.
 #
 # Tightening the ceilings would undo three separate measured decisions and put
 # the bound back inside the observed spread, which is what the comments on those
-# constants exist to prevent. Moving the cap is the honest lever. 60s x 7 = 420s
-# clears the largest sum and is still 3.3x the slowest loaded run any of them has
-# recorded.
+# constants exist to prevent. The scoped override is the honest lever. 60s x 7
+# = 420s clears the largest sum and is still 3.3x the slowest loaded run any of
+# them has recorded, while every other test keeps the default.
 [[profile.default.overrides]]
 filter = '''test(elixir_concurrency_battery_matches_otp)
 | test(elixir_metaprogramming_battery_matches_otp)
 | test(dream_mix_test_otp_zoo_matches_oracle)'''
 slow-timeout = { period = "60s", terminate-after = 7 }
 
-# Six PTY and remsh differentials bound their legs with coreutils `timeout(1)`
-# rather than with a `Duration`, and those bounds sum past the default cap.
+# Six PTY and remsh differentials drive a Python PTY driver whose legs are
+# bounded by `support::output_bounded` `Duration` backstops (`run_driver` in
+# `dream_erl_jobcontrol_diff.rs` takes the backstop as an argument). The
+# ordering that makes a wedge diagnosable has three layers, not two: the
+# driver prints what it had reached when its own cap fired, the backstop
+# SIGKILLs the driver's process group at the `Duration` and surfaces that
+# transcript in the panic, and nextest's termination is the outer bound for a
+# driver that never got as far as its loop. The budgets below are the source
+# `Duration` values plus small setup and teardown costs:
 #
-# Each of these tests drives a Python PTY driver that self-caps on its own
-# `HARD_CAP` and PRINTS what it had reached when it did; the `timeout` around it
-# is a backstop for a driver that never got as far as its own loop, and
-# `dream_erl_jobcontrol_diff.rs` says so on the constant. So the ordering here
-# has three layers, not two: the driver's diagnostic, then the `timeout`
-# `SIGTERM`, then nextest's `SIGKILL`. With the sums below over 180s the SIGKILL
-# is what a wedge produces, and "test timed out" is what gets reported instead
-# of the driver's transcript.
+#   sigwinch_resize_rewrap_matches_otp        2 legs x  70s  ~140s
+#   ctrl_g_job_control_matches_otp            2 legs x  70s  ~140s
+#   sigstop_sigcont_resume_matches_otp        2 legs x 150s  ~300s
+#   exit_paths_restore_cooked_tty             3 legs x 130s  ~390s
+#   dream_iex_remsh_matches_reference_iex...  2 legs x  75s + a 20s
+#                                             registration deadline and a
+#                                             300ms startup wait
+#   dream_remsh_client_matches_otp_against... 2 legs x  75s + a 15s
+#                                             registration deadline and a
+#                                             300ms startup wait
 #
-#   sigwinch_resize_rewrap_matches_otp        2 legs x 150s backstop = 300s
-#   ctrl_g_job_control_matches_otp            2 legs x 150s          = 300s
-#   sigstop_sigcont_resume_matches_otp        2 legs x 150s          = 300s
-#   exit_paths_restore_cooked_tty             3 legs x 130s          = 390s
-#   dream_iex_remsh_matches_reference_iex...  2 legs x  90s + 20.4s  = 200.4s
-#   dream_remsh_client_matches_otp_against... 2 legs x  90s + 15.4s  = 195.4s
+# Everything except sigstop and exit_paths stays under the unchanged default
+# 180s cap, so no override is needed for it: a wedge ends at the cap with the
+# transcript attached. The two scoped overrides below keep their internal
+# backstops ahead of nextest's termination so a wedge reports the leg that
+# hung rather than "test timed out".
 #
-# Moving the cap rather than the backstops is deliberate. These tests cannot
-# hang unboundedly whatever the cap says -- the backstop guarantees termination,
-# which is not true of the `Duration`-bounded tests above -- so a larger cap
-# costs a wedged run nothing it was not already going to spend. Tightening an
-# external `timeout` is the move with the real risk: it is a `SIGTERM`, so a leg
-# that crosses it dies with NO output, and a bound sized at 1.4x measured debug
-# work is exactly how `dream_socket_sendfile_nowait_matches_otp` came to fail
-# with an empty left side that read as a broken engine.
-#
-# The reduction that is available and not taken here: `run_driver` in
-# `dream_erl_jobcontrol_diff.rs` is one constant shared by three tests whose
-# drivers self-cap at 50s, 50s and 120s, so two of them carry a backstop sized
-# for the third. A per-driver backstop would put both of those under the default
-# cap. That wants a measurement of the legs rather than an arithmetic argument,
-# and it is recorded in the project backlog.
+# Two limits of the backstop, recorded rather than overstated. It kills the
+# driver's process group, not the PTY child's own session: losing the
+# terminal usually ends that child, but a descendant outside the group can
+# outlive the call, a case the support crate tests and handles explicitly.
+# And the remsh tests poll daemon registration through a synchronous
+# `epmd -names` probe, so a stalled poll can run past the nominal
+# registration deadline and leave the outer bounds above to end the test.
+# Tightening an external bound is still the move with the real risk: a leg
+# that crosses it dies with no transcript, and a bound sized at 1.4x measured
+# debug work is exactly how `dream_socket_sendfile_nowait_matches_otp` came
+# to fail with an empty left side that read as a broken engine.
 [[profile.default.overrides]]
 filter = 'test(sigstop_sigcont_resume_matches_otp)'
 slow-timeout = { period = "60s", terminate-after = 6 }
 
 [[profile.default.overrides]]
 filter = 'test(exit_paths_restore_cooked_tty)'
-slow-timeout = { period = "60s", terminate-after = 7 }
-
-# The unchanged map churn horizons measure about 13s and 130s in the debug
-# interpreter. Its own 20s and 200s completion diagnostics must fire before
-# nextest ends the test; leave room above their sum for setup and teardown.
-[[profile.default.overrides]]
-filter = 'test(sustained_map_churn_runs_in_bounded_heap)'
-slow-timeout = { period = "60s", terminate-after = 5 }
-
-# The full CA bundle now runs through OTP's ordinary decoder in this VM.
-# Measured debug load/get completion is about 277s/0.76s. Keep its internal
-# 360s load and 20s cached-get deadlines ahead of nextest's termination.
-[[profile.default.overrides]]
-filter = 'test(ca_load_runs_siblings_and_cached_get_returns_the_complete_graph)'
 slow-timeout = { period = "60s", terminate-after = 7 }
 
 # These paired close controls retain a 120s bound for each engine. Allow

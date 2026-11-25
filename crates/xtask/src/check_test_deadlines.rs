@@ -7,8 +7,9 @@
 //! deadline, and when that deadline fires it panics with the child's captured
 //! stdout and stderr: which leg timed out, what the engine printed, how far it
 //! got. `cargo nextest` also bounds the test, from outside, with the
-//! `slow-timeout` in `.config/nextest.toml` -- and its bound is a `SIGKILL`
-//! followed by "test timed out".
+//! `slow-timeout` in `.config/nextest.toml` -- at the threshold it terminates
+//! the test (SIGTERM, then SIGKILL after a grace period) and reports "test
+//! timed out".
 //!
 //! Whichever fires first decides what a wedge looks like. When the test's
 //! internal budgets sum PAST the cap that applies to it, the cap always wins,
@@ -173,8 +174,8 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
             let cap = caps.for_test(&budget.name);
             // `>=`, not `>`. A budget that EQUALS the cap is inverted just as
             // completely: the two deadlines expire at the same instant and the
-            // external `SIGKILL` is what the reporter sees. Three of the tests
-            // this check was written from sum to exactly 180s.
+            // external termination is what the reporter sees. Three of the
+            // tests this check was written from sum to exactly 180s.
             if budget.budget >= cap.limit {
                 inverted.insert(budget.name.clone(), (budget, cap));
             }
@@ -220,10 +221,10 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
     }
     Err(format!(
         "{} test(s) have an internal deadline their nextest cap can never let fire. The cap \
-         SIGKILLs first, so a wedge reports \"test timed out\" instead of which leg stopped and \
-         what the child printed.\n{}\nFix by sizing the budgets to measured work, or raise the \
-         cap with a scoped `[[profile.default.overrides]]` in .config/nextest.toml where \
-         measurement says the work needs it.",
+         terminates the test first, so a wedge reports \"test timed out\" instead of which leg \
+         stopped and what the child printed.\n{}\nFix by sizing the budgets to measured work, or \
+         raise the cap with a scoped `[[profile.default.overrides]]` in .config/nextest.toml \
+         where measurement says the work needs it.",
         problems.len(),
         problems.join("\n")
     ))
@@ -1317,7 +1318,8 @@ impl NextestCaps {
     }
 }
 
-/// `period` times `terminate-after` -- the point at which nextest SIGKILLs.
+/// `period` times `terminate-after` -- the point at which nextest terminates
+/// the test (SIGTERM, then SIGKILL after a grace period).
 fn slow_timeout(value: &str) -> Result<Duration, String> {
     let period = value
         .split_once("period")
