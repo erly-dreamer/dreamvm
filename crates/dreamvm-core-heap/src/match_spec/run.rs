@@ -18,7 +18,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
-    ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
+    ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, CLOSURE_FLAG_EXT_FUN,
+    CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
     HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
     HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, RawWord,
     SPACE_DETACHED, SPACE_LITERAL, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
@@ -885,14 +886,30 @@ impl State<'_, '_> {
             Bif::IsBoolean => Ok(boolean(as_bool(x).is_some())),
             Bif::IsFunction => Ok(boolean(self.is_fun(x))),
             Bif::IsFunctionArity => {
+                // The table guard is `erlang:is_function/2`: a non-integer or
+                // negative arity fails the call at any size, a positive bignum
+                // or out-of-range small arity is simply false, and a fun
+                // decides by its own arity.
                 if !self.int(y).is_some_and(|n| !n.neg) {
                     return Err(Bad::Error);
                 }
-                // A fun's arity is not readable here; only a test that cannot succeed is exact.
-                if self.is_fun(x) {
-                    Err(Bad::Unsupported("is_function/2 on a fun"))
-                } else {
-                    Ok(boolean(false))
+                let Some(expected) = y.as_small() else {
+                    // A bignum can never equal a fun's arity (0..=255).
+                    return Ok(boolean(false));
+                };
+                if !(0..=255).contains(&expected) {
+                    return Ok(boolean(false));
+                }
+                if !self.is_fun(x) {
+                    return Ok(boolean(false));
+                }
+                match self.fun_arity(x) {
+                    Some(arity) => Ok(boolean(arity == expected)),
+                    // The VM's fun table is reachable through `self.run.atoms`,
+                    // but it records only each lambda's `(index, old_uniq)`, not
+                    // the arity a generation-keyed local fun would need, so the
+                    // call stays unsupported until it does.
+                    None => Err(Bad::Unsupported("is_function/2 on a local fun")),
                 }
             }
             Bif::IsRecord => self.is_record(x, y, args[2]),
@@ -1115,6 +1132,27 @@ impl State<'_, '_> {
     fn is_fun(&self, w: RawWord) -> bool {
         self.header(w)
             .is_some_and(|h| h & HDR_SUBTAG_MASK == HDR_CLOSURE)
+    }
+
+    /// The arity a fun names in its own words: external, native, and wire funs
+    /// carry it directly, as `eval_is_function2` reads it. `None` for a local
+    /// fun whose arity lives in its module generation's lambda table.
+    fn fun_arity(&self, w: RawWord) -> Option<i64> {
+        let hdr = self.header(w)?;
+        if hdr & HDR_SUBTAG_MASK != HDR_CLOSURE {
+            return None;
+        }
+        let flags = ((hdr >> 7) & 0xFF) as u8;
+        let tail = self.src().object_tail(w, TAG_BOXED)?;
+        if flags & CLOSURE_FLAG_EXT_FUN != 0 {
+            tail.get(2)?.as_small()
+        } else if flags & CLOSURE_FLAG_NATIVE_FUN != 0 {
+            Some((tail.get(1)?.0 & 0xFF) as i64)
+        } else if flags & CLOSURE_FLAG_WIRE_FUN != 0 {
+            tail.get(2)?.as_small().map(|m0| (m0 >> 32) & 0xFF)
+        } else {
+            None
+        }
     }
 
     fn is_record(&self, x: RawWord, tag: RawWord, size: RawWord) -> Call {
