@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! # `dreamvm-core-word` (Layer 4)
+//! # `dreamvm-core-word`
 //!
 //! Canonical 64-bit tagged word (`RawWord`), 2-bit `SpaceId` (`Young`, `Old`, `Literal`,
 //! `Detached`), `HeaderWord` (`HeaderSubtag` `0x0..=0xF`, `ERR_SENTINEL_TAG = 0x7D`),
@@ -306,7 +306,12 @@ impl HeaderWord {
 
     #[inline(always)]
     pub const fn payload(self) -> usize {
-        (self.0 >> 15) as usize
+        self.payload_bits() as usize
+    }
+
+    #[inline(always)]
+    const fn payload_bits(self) -> u64 {
+        self.0 >> 15
     }
 }
 
@@ -948,18 +953,13 @@ pub struct AtomTableFull {
     pub limit: u32,
 }
 
-/// Append-only VM-global atom interner seeded in `O(1)` with an immutable [`FrozenAtomBase`]
-/// (`1..=BOOTSTRAP_ATOMS.len()` on minimal VMs, or `1..=N_frozen` when backed by an embedded
-/// OTP/Elixir or AOT frozen atom table).
-///
-/// [`Self::try_intern`] creates atoms named by BEAM code or external input and enforces
-/// the [`AtomLimit`]. [`Self::intern`] is for names the VM itself defines and admits them
-/// past the limit. Dynamic runtime atoms are assigned strictly at `>= base.len() + 1` in
-/// exact admission order.
 static NEXT_ATOM_TABLE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// Byte-quota gate invoked before admitting a private delta atom into a [`SplitAtomTable`].
 /// Returning `false` refuses interning with [`AtomTableFull`] (`BifErr::SystemLimit`).
+///
+/// Runs under the atom table's write lock. The callback and anything it invokes
+/// must return without panicking or calling back into the same atom table.
 pub type AtomQuotaChargeFn = std::sync::Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
 /// Optional audit hook invoked outside internal locks when a [`SplitAtomTable`] refuses a new
@@ -970,7 +970,8 @@ pub type AtomDeltaExhaustedFn = std::sync::Arc<dyn Fn(u32, &str) + Send + Sync>;
 /// `1..=N_frozen` ([`FrozenAtomBase`]) and private `N_frozen + 1 ..= N_cap` (`IsolateAtomDelta`).
 #[derive(Clone)]
 pub struct IsolateAtomDeltaPolicy {
-    /// Maximum number of private delta atoms this isolate may intern (`N_cap = N_frozen + max_delta_atoms`).
+    /// Requested maximum number of private delta atoms.
+    /// The effective ceiling is available from [`AtomTable::delta_cap`].
     pub max_delta_atoms: u32,
     /// Optional per-isolate byte quota gate charged on each newly admitted delta atom.
     pub charge_bytes: Option<AtomQuotaChargeFn>,
@@ -992,6 +993,11 @@ impl core::fmt::Debug for IsolateAtomDeltaPolicy {
 /// isolating runtime-created atoms in a bounded per-isolate delta (`N_frozen + 1 ..= N_cap`).
 pub type SplitAtomTable = AtomTable;
 
+/// Append-only VM-global atom interner seeded in `O(1)` from a shared [`FrozenAtomBase`].
+///
+/// [`Self::try_intern`] checks the [`AtomLimit`] when admitting a new name from
+/// BEAM code or external input. [`Self::intern`] admits VM-defined names past
+/// the limit. Dynamic IDs start at `base.len() + 1` in admission order.
 pub struct AtomTable {
     table_id: u64,
     base: std::sync::Arc<FrozenAtomBase>,
@@ -1054,6 +1060,10 @@ impl AtomTable {
     }
 
     /// [`Self::with_frozen_base`] with an explicit `+t` [`AtomLimit`].
+    ///
+    /// Every frozen ID remains available. The limit applies when
+    /// [`Self::try_intern`] admits a new name. Callers requiring the initial
+    /// atom count to fit the configured limit must check the base length.
     #[must_use]
     pub fn with_frozen_base_and_limit(
         base: std::sync::Arc<FrozenAtomBase>,
@@ -1073,14 +1083,15 @@ impl AtomTable {
 
     /// Creates a partitioned [`SplitAtomTable`] for a sandboxed isolate:
     /// - `1..=N_frozen` resolve immutably from `base` with `0` translation across host and isolates.
-    /// - `N_frozen + 1 ..= N_frozen + policy.max_delta_atoms` live privately in this isolate's
-    ///   delta table, bounded by both `max_delta_atoms` and `policy.charge_bytes`.
+    /// - `N_frozen + 1 ..= N_frozen + delta_cap()` live privately in this isolate's
+    ///   delta table, subject to `policy.charge_bytes`. The total count is capped
+    ///   at [`AtomLimit::MAX_REQUEST`].
     #[must_use]
     pub fn with_split_isolate(
         base: std::sync::Arc<FrozenAtomBase>,
         policy: IsolateAtomDeltaPolicy,
     ) -> Self {
-        let frozen_u32 = u32::try_from(base.len()).unwrap_or(u32::MAX);
+        let frozen_u32 = base.len() as u32;
         let cap = frozen_u32
             .saturating_add(policy.max_delta_atoms)
             .min(AtomLimit::MAX_REQUEST as u32);
@@ -1118,11 +1129,16 @@ impl AtomTable {
             .load(core::sync::atomic::Ordering::Acquire)
     }
 
-    /// Configured delta-atom ceiling when running as a [`SplitAtomTable`] isolate.
+    /// Effective private atom ceiling for a [`SplitAtomTable`] isolate.
+    ///
+    /// The remaining count is this ceiling minus [`Self::delta_len`], saturating
+    /// at zero. Byte quota may refuse admission sooner.
     #[inline(always)]
     #[must_use]
     pub fn delta_cap(&self) -> Option<u32> {
-        self.isolate_policy.as_ref().map(|p| p.max_delta_atoms)
+        self.isolate_policy
+            .as_ref()
+            .map(|_| self.limit.reported() - self.base.len() as u32)
     }
 
     /// Whether this table enforces a sandboxed [`IsolateAtomDeltaPolicy`].
@@ -1148,7 +1164,8 @@ impl AtomTable {
             .collect()
     }
 
-    /// Memory used exclusively by dynamic/delta atoms (excluding the shared `.rodata` [`FrozenAtomBase`]).
+    /// Memory owned by the dynamic table, including any private dense name view.
+    /// Shared [`FrozenAtomBase`] storage is excluded.
     #[must_use]
     pub fn delta_memory(&self) -> AtomMemory {
         let inner = self.inner.read().unwrap();
@@ -1293,35 +1310,23 @@ impl AtomTable {
         if let Some(&id) = guard.dynamic_by_str.get(name) {
             return Ok(id);
         }
-        if let Some(pol) = &self.isolate_policy {
-            if guard.dynamic_by_id.len() >= pol.max_delta_atoms as usize {
-                let delta_cap = pol.max_delta_atoms;
-                let cb = pol.on_exhausted.clone();
-                let limit = self.limit.reported();
-                drop(guard);
-                if let Some(on_exhausted) = cb {
-                    on_exhausted(delta_cap, name);
-                }
-                return Err(AtomTableFull { limit });
-            }
-            if let Some(charge) = &pol.charge_bytes {
-                let entry_bytes = core::mem::size_of::<String>()
-                    + core::mem::size_of::<(String, u32)>()
-                    + name.len().saturating_mul(2);
-                if !charge(entry_bytes) {
-                    let delta_cap = pol.max_delta_atoms;
-                    let cb = pol.on_exhausted.clone();
-                    let limit = self.limit.reported();
-                    drop(guard);
-                    if let Some(on_exhausted) = cb {
-                        on_exhausted(delta_cap, name);
-                    }
-                    return Err(AtomTableFull { limit });
-                }
-            }
-        }
+        let policy = self.isolate_policy.as_ref();
         let cur_total = self.base.len() + guard.dynamic_by_id.len();
-        if cur_total as u64 >= self.limit.capacity() {
+        let full = cur_total as u64 >= self.limit.capacity();
+        if full
+            || policy
+                .and_then(|p| p.charge_bytes.as_ref())
+                .is_some_and(|charge| {
+                    let entry_bytes = core::mem::size_of::<String>()
+                        + core::mem::size_of::<(String, u32)>()
+                        + name.len().saturating_mul(2);
+                    !charge(entry_bytes)
+                })
+        {
+            drop(guard);
+            if let Some(on_exhausted) = policy.and_then(|p| p.on_exhausted.as_ref()) {
+                on_exhausted(self.limit.reported() - self.base.len() as u32, name);
+            }
             return Err(AtomTableFull {
                 limit: self.limit.reported(),
             });
@@ -1395,12 +1400,15 @@ impl AtomTable {
         self.with_str(id, str::to_owned)
     }
 
-    /// Resolves `id` (`1..=self.count()`) and invokes `f` on its borrowed `&str`.
+    /// Alias for [`Self::with_str`].
     #[inline]
     pub fn get_str<R>(&self, id: u32, f: impl FnOnce(&str) -> R) -> Option<R> {
         self.with_str(id, f)
     }
 
+    /// Resolves `id` and passes its borrowed name to `f`.
+    /// For a dynamic name, `f` runs under the table's read lock and must avoid
+    /// calling back into the same table, including for reads.
     #[inline]
     pub fn with_str<R>(&self, id: u32, f: impl FnOnce(&str) -> R) -> Option<R> {
         if id == 0 {
@@ -1421,6 +1429,8 @@ impl AtomTable {
         guard.dynamic_by_id.get(dyn_idx).map(|s| f(s.as_str()))
     }
 
+    /// Passes two borrowed names to `f`. If either name is dynamic, the callback
+    /// runs under the same read lock and callback restriction as [`Self::with_str`].
     #[inline]
     pub fn with_pair_str<R>(
         &self,
@@ -1482,6 +1492,10 @@ impl AtomTable {
         out
     }
 
+    /// Passes a dense atom-name slice indexed by ID to `f` (index zero is empty).
+    /// The slice is materialized on demand. A table with dynamic names keeps its
+    /// own dense copy and runs `f` under a read lock. The callback must avoid
+    /// calling back into the same table in that case.
     #[inline]
     pub fn with_read_slice<R>(&self, f: impl FnOnce(&[String]) -> R) -> R {
         if self
@@ -1513,8 +1527,7 @@ impl AtomTable {
                 let extra: Vec<String> = guard.dynamic_by_id[synced_dyn..].to_vec();
                 guard.materialized_slice.extend(extra);
             }
-            // Drop write lock and re-acquire read lock so re-entrant `AtomTable` reads inside
-            // `f` cannot deadlock on the current thread.
+            // Call f with a read guard, leaving other readers free to proceed.
         }
     }
 }
@@ -1522,6 +1535,69 @@ impl AtomTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_atom_total_cap_is_applied_before_charging() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let base = Arc::clone(FrozenAtomBase::bootstrap());
+        let base_len = base.len() as u32;
+        let charges = Arc::new(AtomicUsize::new(0));
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let policy = IsolateAtomDeltaPolicy {
+            max_delta_atoms: u32::MAX,
+            charge_bytes: Some(Arc::new({
+                let charges = Arc::clone(&charges);
+                move |_| {
+                    charges.fetch_add(1, Ordering::Relaxed);
+                    true
+                }
+            })),
+            on_exhausted: Some(Arc::new({
+                let refusals = Arc::clone(&refusals);
+                move |_, _| {
+                    refusals.fetch_add(1, Ordering::Relaxed);
+                }
+            })),
+        };
+        let mut table = AtomTable::with_split_isolate(base, policy);
+        // Exercise the same total-cap boundary without allocating billions of atoms.
+        table.limit = AtomLimit::from_exact_cap(base_len + 1);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let intern = |name| {
+                start.wait();
+                table.try_intern(name)
+            };
+            let a = scope.spawn(move || intern("last_atom_a"));
+            let b = scope.spawn(move || intern("last_atom_b"));
+            let outcomes = [a.join().unwrap(), b.join().unwrap()];
+            assert!(outcomes.contains(&Ok(base_len + 1)));
+            assert!(outcomes.contains(&Err(AtomTableFull {
+                limit: base_len + 1
+            })));
+        });
+        assert_eq!(charges.load(Ordering::Relaxed), 1);
+        assert_eq!(refusals.load(Ordering::Relaxed), 1);
+        assert_eq!(table.delta_len(), 1);
+    }
+
+    #[test]
+    fn split_atom_delta_cap_reports_the_clamped_count() {
+        let base = std::sync::Arc::clone(FrozenAtomBase::bootstrap());
+        let expected = AtomLimit::MAX_REQUEST as u32 - base.len() as u32;
+        let table = AtomTable::with_split_isolate(
+            base,
+            IsolateAtomDeltaPolicy {
+                max_delta_atoms: u32::MAX,
+                charge_bytes: None,
+                on_exhausted: None,
+            },
+        );
+        assert_eq!(table.limit().capacity(), AtomLimit::MAX_REQUEST);
+        assert_eq!(table.delta_cap(), Some(expected));
+    }
 
     #[test]
     fn canonical_word_space_header_and_never_type_roundtrips() {

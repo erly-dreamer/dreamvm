@@ -1,6 +1,6 @@
 //! Contracts for `FrozenAtomBase` and `AtomTable::with_frozen_base`:
 //! - `1..=48` remain 100% invariant with `BOOTSTRAP_ATOMS` / `static_atom(...)`.
-//! - `49..=N_frozen` use DREAM's deterministic lexical UTF-8 order.
+//! - Lexical bases sort `49..=N_frozen`, and sealed bases preserve admission order.
 //! - Minimal `AtomTable::new()` / `with_bootstrap()` stay at 48 atoms (`0` inflation).
 //! - `AtomTable::with_frozen_base(...)` starts with all `N_frozen` atoms in `O(1)` and
 //!   assigns dynamic runtime atoms strictly at `>= N_frozen + 1` in admission order.
@@ -88,7 +88,7 @@ fn frozen_base_preserves_static_atoms_sorts_tail_and_interns_dynamic_after_n_fro
         "re-interning frozen atoms adds 0 dynamic entries"
     );
 
-    // Verify `with_read_slice` with 0 dynamic atoms (zero-copy over FrozenAtomBase).
+    // Frozen-only reads use the shared dense view.
     table.with_read_slice(|slice| {
         assert_eq!(slice.len(), 55);
         assert_eq!(slice[0], "");
@@ -96,7 +96,7 @@ fn frozen_base_preserves_static_atoms_sorts_tail_and_interns_dynamic_after_n_fro
         assert_eq!(slice[49], "");
         assert_eq!(slice[50], "alpha");
         assert_eq!(slice[54], "λ_utf8");
-        // Re-entrant lookup inside `with_read_slice` must never deadlock.
+        // A frozen-only view holds no dynamic lock.
         assert_eq!(table.lookup("zeta"), Some(53));
     });
 
@@ -117,15 +117,15 @@ fn frozen_base_preserves_static_atoms_sorts_tail_and_interns_dynamic_after_n_fro
         Some("alpha:aaa_second_dyn".to_owned())
     );
 
-    // Verify `with_read_slice` and `snapshot_names` after dynamic additions (including re-entrant read).
+    // Verify both dense views after dynamic additions.
     table.with_read_slice(|slice| {
         assert_eq!(slice.len(), 58);
         assert_eq!(slice[50], "alpha");
         assert_eq!(slice[55], "zzz_first_dyn");
         assert_eq!(slice[56], "aaa_second_dyn");
         assert_eq!(slice[57], "mmm_third_dyn");
-        assert!(table.eq_str(56, "aaa_second_dyn"));
     });
+    assert!(table.eq_str(56, "aaa_second_dyn"));
     let snap = table.snapshot_names();
     assert_eq!(snap.len(), 58);
     assert_eq!(snap[55], "zzz_first_dyn");
@@ -199,18 +199,131 @@ fn scan_beam_iff_atoms_handles_otp28_long_form_and_classic_atu8() {
     atu8.push(20);
     atu8.extend_from_slice(long_name.as_bytes());
 
-    let pad = (4 - (atu8.len() % 4)) % 4;
-    let form_size = (4 + 8 + atu8.len() + pad) as u32;
+    let beam = beam_with_atom_chunk(b"AtU8", &atu8);
+    let mut scanned = Vec::new();
+    scan_beam_iff_atoms(&beam, &mut scanned).expect("valid OTP 28+ AtU8 chunk");
+    assert_eq!(scanned, vec!["my_mod", "", long_name]);
+}
+
+fn beam_with_atom_chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let pad = (4 - (data.len() % 4)) % 4;
+    let form_size = (4 + 8 + data.len() + pad) as u32;
     let mut beam = Vec::new();
     beam.extend_from_slice(b"FOR1");
     beam.extend_from_slice(&form_size.to_be_bytes());
     beam.extend_from_slice(b"BEAM");
-    beam.extend_from_slice(b"AtU8");
-    beam.extend_from_slice(&(atu8.len() as u32).to_be_bytes());
-    beam.extend_from_slice(&atu8);
+    beam.extend_from_slice(tag);
+    beam.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    beam.extend_from_slice(data);
     beam.resize(beam.len() + pad, 0);
+    beam
+}
 
-    let mut scanned = Vec::new();
-    scan_beam_iff_atoms(&beam, &mut scanned).expect("valid OTP 28+ AtU8 chunk");
-    assert_eq!(scanned, vec!["my_mod", "", long_name]);
+#[test]
+fn frozen_constructors_enforce_the_canonical_atom_character_limit() {
+    let limit = "é".repeat(255);
+    let too_long = "é".repeat(256);
+    assert!(erly_symbols::Atom::from_utf8(too_long.as_bytes()).is_err());
+    assert!(FrozenAtomBase::from_atoms([&limit]).is_ok());
+    assert!(FrozenAtomBase::from_atoms([&too_long]).is_err());
+    let ordered = |tail| BOOTSTRAP_ATOMS.into_iter().chain([tail]);
+    assert!(FrozenAtomBase::from_ordered_atoms(ordered(&limit)).is_ok());
+    assert!(FrozenAtomBase::from_ordered_atoms(ordered(&too_long)).is_err());
+}
+
+#[test]
+fn sealed_frozen_bases_keep_order_and_reject_duplicate_names() {
+    let names = BOOTSTRAP_ATOMS.into_iter().chain(["z_first", "a_second"]);
+    let base = FrozenAtomBase::from_ordered_atoms(names).unwrap();
+    assert_eq!(base.lookup("z_first"), Some(49));
+    assert_eq!(base.lookup("a_second"), Some(50));
+    assert_eq!(FrozenAtomBase::from_bytes(base.as_bytes()).unwrap(), base);
+
+    for pair in [["ok", "unique"], ["same", "same"]] {
+        let result = FrozenAtomBase::from_ordered_atoms(BOOTSTRAP_ATOMS.into_iter().chain(pair));
+        assert!(matches!(result, Err(FrozenAtomError::InvalidTail { .. })));
+    }
+}
+
+#[test]
+fn frozen_decoder_rejects_an_oversize_name_in_an_intact_index() {
+    let base = FrozenAtomBase::from_atoms(["é".repeat(128)]).unwrap();
+    let mut bytes = base.to_bytes();
+    let index_start = 24 + (base.len() + 1) * 4;
+    let names_start = bytes.len() - base.utf8_byte_len();
+    let id = (base.len() as u32).to_le_bytes();
+    let (index, _) = bytes[index_start..names_start].as_chunks_mut::<8>();
+    let old = index.iter_mut().find(|bucket| bucket[4..] == id).unwrap();
+    // The tail name was inserted last, so removing it preserves every other probe chain.
+    old.fill(0);
+    let name = [b'z'; 256];
+    let hash = dreamvm_core_word::hash_atom_bytes(&name);
+    let mask = index.len() - 1;
+    let mut slot = hash as usize & mask;
+    while index[slot][4..] != [0; 4] {
+        slot = (slot + 1) & mask;
+    }
+    index[slot][..4].copy_from_slice(&hash.to_le_bytes());
+    index[slot][4..].copy_from_slice(&id);
+    let tail = bytes.len() - name.len();
+    bytes[tail..].copy_from_slice(&name);
+    assert!(FrozenAtomBase::from_bytes(&bytes).is_err());
+}
+
+#[test]
+fn frozen_decoder_distinguishes_corrupt_buckets_from_index_wide_errors() {
+    let base = FrozenAtomBase::bootstrap();
+    let mut bytes = base.to_bytes();
+    let index_start = 24 + (base.len() + 1) * 4;
+    let names_start = bytes.len() - base.utf8_byte_len();
+    let slot = bytes[index_start..names_start]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .position(|bucket| bucket[4..] != [0; 4])
+        .unwrap();
+    let start = index_start + slot * 8;
+    bytes[start + 4..start + 8].fill(0xff);
+    let corrupt_bucket = FrozenAtomBase::from_bytes(&bytes).unwrap_err();
+    assert_eq!(
+        corrupt_bucket.to_string(),
+        format!("frozen atom hash bucket {slot} is corrupt")
+    );
+    bytes[start..start + 8].fill(0);
+    let inconsistent_index = FrozenAtomBase::from_bytes(&bytes).unwrap_err();
+    assert_eq!(
+        inconsistent_index.to_string(),
+        "frozen atom hash index is inconsistent"
+    );
+}
+
+#[test]
+fn atom_scanning_rejects_an_oversize_utf8_name() {
+    for count in [255, 256] {
+        let name = "é".repeat(count);
+        let len = name.len();
+        let mut atu8 = (-1i32).to_be_bytes().to_vec();
+        atu8.extend_from_slice(&[0x08 | ((len >> 8) as u8) << 5, len as u8]);
+        atu8.extend_from_slice(name.as_bytes());
+        let mut scanned = Vec::new();
+        let result = scan_beam_iff_atoms(&beam_with_atom_chunk(b"AtU8", &atu8), &mut scanned);
+        if count == 255 {
+            result.unwrap();
+            assert_eq!(scanned, [name]);
+        } else {
+            assert!(result.is_err());
+            assert!(scanned.is_empty());
+        }
+    }
+}
+
+#[test]
+fn malformed_atom_chunks_leave_existing_scan_results_intact() {
+    for tag in [b"AtU8", b"Atom"] {
+        let mut data = 2u32.to_be_bytes().to_vec();
+        data.extend_from_slice(&[1, b'a', 2, b'b']);
+        let mut scanned = vec!["existing".to_owned()];
+        assert!(scan_beam_iff_atoms(&beam_with_atom_chunk(tag, &data), &mut scanned).is_err());
+        assert_eq!(scanned, ["existing"]);
+    }
 }

@@ -96,6 +96,64 @@ fn atom_bridge_respects_the_isolate_delta_cap() {
 }
 
 #[test]
+fn atom_bridge_resolves_one_name_without_materializing_the_table() {
+    let atoms = AtomTable::with_bootstrap();
+    let id = atoms.intern("dynamic_atom");
+    let before = atoms.delta_memory();
+    assert_eq!(
+        resolve_erly_atom(&atoms, RawWord::atom(id))
+            .unwrap()
+            .as_str(),
+        "dynamic_atom"
+    );
+    assert_eq!(atoms.delta_memory(), before);
+}
+
+#[test]
+fn external_identity_decoders_reject_reserved_header_bits() {
+    use dreamvm_core_word::erly_bridge::external_ref_parts;
+    use dreamvm_core_word::{HeaderSubtag, HeaderWord};
+
+    let nodes = NodeIdentityTable::new();
+    let local = Atom::from_utf8(b"local@host").unwrap();
+    let slot = u64::from(nodes.intern("remote@host", 1).0);
+    let record = |flags, payload| {
+        [
+            RawWord(HeaderWord::new(HeaderSubtag::ExternalId, flags, payload).0),
+            RawWord(7),
+            RawWord(0),
+        ]
+    };
+
+    for words in [record(0x40, slot), record(0, slot | (1 << 32))] {
+        assert_eq!(
+            identity_to_erly_pid(&nodes, &local, 1, &words),
+            Err(BridgeError::ExpectedPid)
+        );
+    }
+    for words in [record(0x41, slot), record(1, slot | (1 << 32))] {
+        assert_eq!(
+            identity_to_erly_port(&nodes, &local, 1, &words),
+            Err(BridgeError::ExpectedPort)
+        );
+    }
+    for words in [record(0x42, slot), record(0x2e, slot | (1 << 32))] {
+        assert!(external_ref_parts(&words).is_none());
+        assert_eq!(
+            identity_to_erly_ref(&nodes, &local, 1, &words),
+            Err(BridgeError::ExpectedRef)
+        );
+    }
+    for words in [record(0x12, slot), record(0x22, slot)] {
+        assert!(external_ref_parts(&words).is_none());
+        assert_eq!(
+            identity_to_erly_ref(&nodes, &local, 1, &words),
+            Err(BridgeError::InvalidRefLen)
+        );
+    }
+}
+
+#[test]
 fn node_name_bridge_roundtrips_and_validates() {
     let nodes = NodeIdentityTable::new();
     let n1 = NodeName::parse("alpha@127.0.0.1").unwrap();
@@ -370,8 +428,8 @@ fn reference_bridge_canonicalizes_local_ids_and_preserves_remote_ids() {
     assert_eq!(dec_etf_remote.creation(), 77);
     assert_eq!(dec_etf_remote.ids(), &[3, 4, 0xDEAD_BEEF]);
 
-    // 5. Legacy 2-word `RawWord::local_ref_header()` (`flags == 0`, `payload == 0`) interoperability:
-    // a `make_ref` id whose low 18 bits are its first number and next 32 its second.
+    // 5. A flag-zero two-word local reference (`RawWord::local_ref_header()`, payload 0)
+    // decodes to three numbers: its first 18 bits, the next 32, and a zero third.
     let legacy_words = [RawWord::local_ref_header(), RawWord((2 << 18) | 1)];
     let dec_legacy =
         identity_to_erly_ref(&nodes, &local_node, local_creation, &legacy_words).unwrap();

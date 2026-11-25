@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Canonical `erly-symbols` identity bridge for `dreamvm-core-word` (`ADR 0004`).
+//! Canonical `erly-symbols` identity bridge for `dreamvm-core-word`.
 //!
 //! Identity types (`Atom`, `Pid`, `Port`, `Ref`, `NodeName`, `Mfa`) live once in
 //! `erly-symbols`; `dreamvm-core-word` wraps them in compact 64-bit `RawWord`
@@ -25,9 +25,8 @@ pub const EXT_ID_KIND_PID: u8 = 0;
 pub const EXT_ID_KIND_PORT: u8 = 1;
 /// `HeaderWord` flag bits `0..2` discriminant for external (remote) references.
 pub const EXT_ID_KIND_REF: u8 = 2;
-/// 17-bit `NodeSlot` mask inside `HeaderWord::payload` (`bits 15..32`) when a 96-bit
-/// external reference packs `id2` into the upper 32 bits of `payload` (`bits 32..64`),
-/// matching `dreamvm-core-heap::etf_wire` and 2-word `RegionOwner` GC layout.
+/// Compact external reference payload mask for the node slot (payload bits
+/// `0..17`). The third reference ID occupies payload bits `17..49`.
 pub const EXT_REF_NODE_SLOT_MASK: u64 = (1 << 17) - 1;
 
 const EXT_ID_KIND_MASK: u8 = 0b11;
@@ -38,11 +37,10 @@ const EXT_REF_FLAG_WIDE: u8 = 1 << 5;
 const MAX_PACKED_LOCAL_PID_SERIAL: u32 = 0x00FF_FFFF;
 const MAX_PACKED_LOCAL_PORT_ID: u64 = (1_u64 << 46) - 1;
 
-/// Total words (header included) of a boxed `HDR_EXTERNAL_ID` object with header `hdr`.
+/// Total words, including the header, of a boxed external identity.
 ///
-/// Pids, ports and references of up to three ids take two words. A reference with
-/// four or five ids (an OTP pid reference, such as an alias) uses the wide layout:
-/// the header, then the ids two per word.
+/// Expects a validated `HDR_EXTERNAL_ID` header. PIDs, ports and compact
+/// references take two words. Wide references store their IDs two per body word.
 #[inline]
 #[must_use]
 pub const fn external_id_words(hdr: u64) -> usize {
@@ -55,57 +53,68 @@ pub const fn external_id_words(hdr: u64) -> usize {
     }
 }
 
-/// The id count of an external reference with header `hdr`, in either layout.
-/// An implicit compact count of zero means three.
 #[inline]
-#[must_use]
-pub const fn external_ref_id_count(hdr: u64) -> usize {
-    let flags = HeaderWord(hdr).flags();
-    let len = ((flags >> EXT_REF_LEN_SHIFT) & EXT_REF_LEN_MASK) as usize;
-    if flags & EXT_REF_FLAG_WIDE != 0 {
-        len
-    } else if len == 0 || len > 3 {
-        3
-    } else {
-        len
-    }
+fn external_node_slot(hdr: HeaderWord) -> Option<NodeSlot> {
+    u32::try_from(hdr.payload_bits()).ok().map(NodeSlot)
 }
 
-/// The node slot and ids (zero-padded to five) of an external reference in either
-/// layout, with its id count. `None` for anything that is not one.
+/// The node slot, stored IDs and ID count of an external reference in either
+/// layout. Returns `None` for malformed or truncated records.
 #[must_use]
 pub fn external_ref_parts(words: &[RawWord]) -> Option<(NodeSlot, [u32; REF_MAX_IDS], usize)> {
-    let hdr = HeaderWord(words.first()?.0);
-    if hdr.subtag_raw() != HDR_EXTERNAL_ID || hdr.flags() & EXT_ID_KIND_MASK != EXT_ID_KIND_REF {
-        return None;
-    }
+    decode_external_ref(words).ok()
+}
+
+fn decode_external_ref(
+    words: &[RawWord],
+) -> Result<(NodeSlot, [u32; REF_MAX_IDS], usize), BridgeError> {
+    let hdr = HeaderWord(words.first().ok_or(BridgeError::TruncatedIdentity)?.0);
     let flags = hdr.flags();
+    const REF_FLAGS_MASK: u8 =
+        EXT_ID_KIND_MASK | (EXT_REF_LEN_MASK << EXT_REF_LEN_SHIFT) | EXT_REF_FLAG_WIDE;
+    if hdr.subtag_raw() != HDR_EXTERNAL_ID
+        || flags & EXT_ID_KIND_MASK != EXT_ID_KIND_REF
+        || flags & !REF_FLAGS_MASK != 0
+    {
+        return Err(BridgeError::ExpectedRef);
+    }
     let len_field = usize::from((flags >> EXT_REF_LEN_SHIFT) & EXT_REF_LEN_MASK);
+    let wide = flags & EXT_REF_FLAG_WIDE != 0;
+    let payload = hdr.payload_bits();
+    let (slot, len) = if wide {
+        if !(1..=REF_MAX_IDS).contains(&len_field) {
+            return Err(BridgeError::InvalidRefLen);
+        }
+        (
+            external_node_slot(hdr).ok_or(BridgeError::ExpectedRef)?,
+            len_field,
+        )
+    } else {
+        let len = match len_field {
+            0 => 3,
+            1..=3 => len_field,
+            _ => return Err(BridgeError::InvalidRefLen),
+        };
+        (NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32), len)
+    };
+
     let mut ids = [0u32; REF_MAX_IDS];
-    let w1 = words.get(1)?.0;
+    let w1 = words.get(1).ok_or(BridgeError::TruncatedIdentity)?.0;
     ids[0] = w1 as u32;
     ids[1] = (w1 >> 32) as u32;
-    if flags & EXT_REF_FLAG_WIDE != 0 {
-        if len_field == 0 || len_field > REF_MAX_IDS {
-            return None;
-        }
-        if len_field > 2 {
-            let w2 = words.get(2)?.0;
+    if wide {
+        if len > 2 {
+            let w2 = words.get(2).ok_or(BridgeError::TruncatedIdentity)?.0;
             ids[2] = w2 as u32;
             ids[3] = (w2 >> 32) as u32;
         }
-        if len_field > 4 {
-            ids[4] = words.get(3)?.0 as u32;
+        if len > 4 {
+            ids[4] = words.get(3).ok_or(BridgeError::TruncatedIdentity)?.0 as u32;
         }
-        return Some((NodeSlot(hdr.payload() as u32), ids, len_field));
+    } else {
+        ids[2] = (payload >> 17) as u32;
     }
-    let payload = hdr.payload() as u64;
-    ids[2] = (payload >> 17) as u32;
-    Some((
-        NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32),
-        ids,
-        external_ref_id_count(hdr.0),
-    ))
+    Ok((slot, ids, len))
 }
 
 /// The words of an external reference to `slot` with `ids`: the compact two-word
@@ -119,17 +128,22 @@ pub fn external_ref_words(slot: NodeSlot, ids: &[u32]) -> Result<EncodedIdentity
     if len == 0 || len > REF_MAX_IDS {
         return Err(BridgeError::InvalidRefLen);
     }
+    let id = |i| u64::from(ids.get(i).copied().unwrap_or(0));
+    let first = RawWord(id(0) | (id(1) << 32));
+    let flags = EXT_ID_KIND_REF | ((len as u8) << EXT_REF_LEN_SHIFT);
     if len <= 3 && u64::from(slot.0) <= EXT_REF_NODE_SLOT_MASK {
-        let id = |i: usize| ids.get(i).copied().unwrap_or(0);
-        let flags = EXT_ID_KIND_REF | ((len as u8) << EXT_REF_LEN_SHIFT);
-        let payload = (u64::from(id(2)) << 17) | u64::from(slot.0);
+        let payload = (id(2) << 17) | u64::from(slot.0);
         let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, flags, payload).0);
-        let w1 = RawWord((u64::from(id(1)) << 32) | u64::from(id(0)));
-        return Ok(EncodedIdentity::boxed2(hdr, w1));
+        return Ok(EncodedIdentity::boxed2(hdr, first));
     }
-    let flags = EXT_ID_KIND_REF | EXT_REF_FLAG_WIDE | ((len as u8) << EXT_REF_LEN_SHIFT);
+    let flags = flags | EXT_REF_FLAG_WIDE;
     let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, flags, u64::from(slot.0)).0);
-    pack_wide_ref_ids(hdr, ids)
+    let second = RawWord(id(2) | (id(3) << 32));
+    Ok(match len {
+        1 | 2 => EncodedIdentity::boxed2(hdr, first),
+        3 | 4 => EncodedIdentity::boxed3(hdr, first, second),
+        _ => EncodedIdentity::boxed4(hdr, first, second, RawWord(id(4))),
+    })
 }
 
 /// Errors returned by lossless `RawWord` / table conversions against `erly-symbols`.
@@ -138,8 +152,6 @@ pub fn external_ref_words(slot: NodeSlot, ids: &[u32]) -> Result<EncodedIdentity
 pub enum BridgeError {
     /// Atom or node name exceeds OTP's 255-character limit.
     AtomTooLong = 1,
-    /// Stored or supplied bytes are not valid UTF-8.
-    InvalidUtf8 = 2,
     /// `RawWord` does not carry an immediate atom tag.
     ExpectedAtom = 3,
     /// Atom index is absent from [`AtomTable`] (including reserved index `0`).
@@ -171,7 +183,6 @@ impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AtomTooLong => f.write_str("atom exceeds OTP's 255-character cap"),
-            Self::InvalidUtf8 => f.write_str("atom bytes are not valid UTF-8"),
             Self::ExpectedAtom => f.write_str("expected immediate atom RawWord"),
             Self::UnknownAtomId => f.write_str("atom index is not present in AtomTable"),
             Self::AtomTableOverflow => f.write_str("atom table cannot admit a new atom"),
@@ -202,6 +213,7 @@ pub struct LocalPidParts(u64);
 
 impl LocalPidParts {
     /// Constructs a [`LocalPidParts`] from `(sched_home, generation, local_id)`.
+    /// Keeps the low 10 bits of `sched_home` and the low 14 bits of `generation`.
     #[inline(always)]
     pub const fn new(sched_home: u16, generation: u16, local_id: u32) -> Self {
         Self(
@@ -255,6 +267,7 @@ pub struct LocalPortParts(u64);
 
 impl LocalPortParts {
     /// Constructs a [`LocalPortParts`] from `(local_id, generation)`.
+    /// Keeps the low 14 bits of `generation`.
     #[inline(always)]
     pub const fn new(local_id: u32, generation: u16) -> Self {
         Self((((generation as u64) & 0x3FFF) << 32) | (local_id as u64))
@@ -415,13 +428,10 @@ pub const fn raw_word_to_local_port(word: RawWord) -> Option<LocalPortParts> {
 // AtomTable <-> erly_symbols::Atom
 // ============================================================================
 
-/// Validates that `name` fits OTP's `MAX_ATOM_CHARACTERS = 255` codepoint cap.
+/// Returns whether `name` fits OTP's `MAX_ATOM_CHARACTERS = 255` codepoint cap.
 #[inline]
-fn validate_atom_char_limit(name: &str) -> Result<(), BridgeError> {
-    if name.len() > MAX_ATOM_CHARACTERS && name.chars().nth(MAX_ATOM_CHARACTERS).is_some() {
-        return Err(BridgeError::AtomTooLong);
-    }
-    Ok(())
+pub(crate) fn atom_name_fits(name: &str) -> bool {
+    name.len() <= MAX_ATOM_CHARACTERS || name.chars().nth(MAX_ATOM_CHARACTERS).is_none()
 }
 
 /// Interns a raw atom name subject to OTP's 255-character limit and the table's admission policy.
@@ -432,7 +442,9 @@ fn validate_atom_char_limit(name: &str) -> Result<(), BridgeError> {
 /// scalar values, or [`BridgeError::AtomTableOverflow`] if the table refuses a new atom.
 #[inline]
 pub fn intern_atom_checked(atoms: &AtomTable, name: &str) -> Result<RawWord, BridgeError> {
-    validate_atom_char_limit(name)?;
+    if !atom_name_fits(name) {
+        return Err(BridgeError::AtomTooLong);
+    }
     atoms
         .try_intern(name)
         .map(RawWord::atom)
@@ -462,14 +474,10 @@ pub fn intern_erly_atom(atoms: &AtomTable, atom: &Atom) -> Result<RawWord, Bridg
 #[inline]
 pub fn resolve_erly_atom(atoms: &AtomTable, word: RawWord) -> Result<Atom, BridgeError> {
     let idx = word.as_atom().ok_or(BridgeError::ExpectedAtom)?;
-    if idx == 0 {
-        return Err(BridgeError::UnknownAtomId);
-    }
-    // Single-lock O(1) lookup via `with_read_slice` avoids cloning a transient `String`.
-    atoms.with_read_slice(|slice| {
-        let name = slice.get(idx as usize).ok_or(BridgeError::UnknownAtomId)?;
-        Atom::from_utf8(name.as_bytes()).map_err(|_| BridgeError::AtomTooLong)
-    })
+    atoms
+        .with_str(idx, |name| Atom::from_utf8(name.as_bytes()))
+        .ok_or(BridgeError::UnknownAtomId)?
+        .map_err(|_| BridgeError::AtomTooLong)
 }
 
 // ============================================================================
@@ -563,9 +571,7 @@ pub fn erly_pid_to_identity(
     if let Some(imm) = erly_pid_to_local_raw_word(pid, local_node, local_creation) {
         return EncodedIdentity::immediate(imm);
     }
-    let slot = nodes.intern(pid.node().as_str(), pid.creation());
-    let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, EXT_ID_KIND_PID, slot.0 as u64).0);
-    let payload = RawWord(((pid.serial() as u64) << 32) | (pid.id() as u64));
+    let [hdr, payload] = erly_pid_to_external_words(nodes, pid);
     EncodedIdentity::boxed2(hdr, payload)
 }
 
@@ -601,11 +607,11 @@ pub fn identity_to_erly_pid(
         ));
     }
     let hdr = HeaderWord(first.0);
-    if hdr.subtag_raw() != HDR_EXTERNAL_ID || (hdr.flags() & EXT_ID_KIND_MASK) != EXT_ID_KIND_PID {
+    if hdr.subtag_raw() != HDR_EXTERNAL_ID || hdr.flags() != EXT_ID_KIND_PID {
         return Err(BridgeError::ExpectedPid);
     }
     let w1 = *words.get(1).ok_or(BridgeError::TruncatedIdentity)?;
-    let slot = NodeSlot(hdr.payload() as u32);
+    let slot = external_node_slot(hdr).ok_or(BridgeError::ExpectedPid)?;
     let (node, creation) = resolve_node_atom(nodes, slot)?;
     let id = w1.0 as u32;
     let serial = (w1.0 >> 32) as u32;
@@ -696,11 +702,11 @@ pub fn identity_to_erly_port(
         ));
     }
     let hdr = HeaderWord(first.0);
-    if hdr.subtag_raw() != HDR_EXTERNAL_ID || (hdr.flags() & EXT_ID_KIND_MASK) != EXT_ID_KIND_PORT {
+    if hdr.subtag_raw() != HDR_EXTERNAL_ID || hdr.flags() != EXT_ID_KIND_PORT {
         return Err(BridgeError::ExpectedPort);
     }
     let w1 = *words.get(1).ok_or(BridgeError::TruncatedIdentity)?;
-    let slot = NodeSlot(hdr.payload() as u32);
+    let slot = external_node_slot(hdr).ok_or(BridgeError::ExpectedPort)?;
     let (node, creation) = resolve_node_atom(nodes, slot)?;
     Ok(Port::new(node, w1.0, creation))
 }
@@ -708,55 +714,6 @@ pub fn identity_to_erly_port(
 // ============================================================================
 // Ref: Local (`HDR_LOCAL_REF`) & External (`HDR_EXTERNAL_ID`) 96-bit / V4-NC
 // ============================================================================
-
-#[inline]
-fn pack_wide_ref_ids(hdr: RawWord, ids: &[u32]) -> Result<EncodedIdentity, BridgeError> {
-    let len = ids.len();
-    if len == 0 || len > REF_MAX_IDS {
-        return Err(BridgeError::InvalidRefLen);
-    }
-    let mut padded = [0u32; REF_MAX_IDS];
-    if let Some(dst) = padded.get_mut(..len) {
-        dst.copy_from_slice(ids);
-    }
-    let w1 = RawWord((u64::from(padded[1]) << 32) | u64::from(padded[0]));
-    if len <= 2 {
-        return Ok(EncodedIdentity::boxed2(hdr, w1));
-    }
-    let w2 = RawWord((u64::from(padded[3]) << 32) | u64::from(padded[2]));
-    if len <= 4 {
-        return Ok(EncodedIdentity::boxed3(hdr, w1, w2));
-    }
-    let w3 = RawWord(u64::from(padded[4]));
-    Ok(EncodedIdentity::boxed4(hdr, w1, w2, w3))
-}
-
-#[inline]
-fn unpack_wide_ref_ids(
-    id_len: usize,
-    words: &[RawWord],
-    node: Atom,
-    creation: u32,
-) -> Result<Ref, BridgeError> {
-    if id_len == 0 || id_len > REF_MAX_IDS {
-        return Err(BridgeError::InvalidRefLen);
-    }
-    let w1 = words.get(1).ok_or(BridgeError::TruncatedIdentity)?.0;
-    let mut ids = [0u32; REF_MAX_IDS];
-    ids[0] = w1 as u32;
-    ids[1] = (w1 >> 32) as u32;
-    if id_len > 2 {
-        let w2 = words.get(2).ok_or(BridgeError::TruncatedIdentity)?.0;
-        ids[2] = w2 as u32;
-        ids[3] = (w2 >> 32) as u32;
-    }
-    if id_len > 4 {
-        let w3 = words.get(3).ok_or(BridgeError::TruncatedIdentity)?.0;
-        ids[4] = w3 as u32;
-    }
-    let slice = ids.get(..id_len).ok_or(BridgeError::InvalidRefLen)?;
-    Ref::new(node, creation, slice).map_err(|_| BridgeError::InvalidRefLen)
-}
 
 /// Encodes a [`Ref`] into boxed `RawWord`s. Local references use the first
 /// three IDs, zero-filled when shorter, as in OTP's ordinary local ETF decoder.
@@ -800,10 +757,6 @@ pub fn erly_ref_to_external_identity(
     reference: &Ref,
 ) -> Result<EncodedIdentity, BridgeError> {
     let ids = reference.ids();
-    let id_len = ids.len();
-    if id_len == 0 || id_len > REF_MAX_IDS {
-        return Err(BridgeError::InvalidRefLen);
-    }
     external_ref_words(
         nodes.intern(reference.node().as_str(), reference.creation()),
         ids,
@@ -829,34 +782,14 @@ pub fn identity_to_erly_ref(
     match hdr.subtag_raw() {
         HDR_LOCAL_REF => {
             let w1 = words.get(1).ok_or(BridgeError::TruncatedIdentity)?.0;
-            let ids = crate::local_ref_numbers(hdr.payload() as u64, w1);
+            let ids = crate::local_ref_numbers(hdr.payload_bits(), w1);
             Ref::new(local_node.clone(), local_creation, &ids)
                 .map_err(|_| BridgeError::InvalidRefLen)
         }
         HDR_EXTERNAL_ID => {
-            let flags = hdr.flags();
-            if (flags & EXT_ID_KIND_MASK) != EXT_ID_KIND_REF {
-                return Err(BridgeError::ExpectedRef);
-            }
-            if (flags & EXT_REF_FLAG_WIDE) == 0 {
-                let payload = hdr.payload() as u64;
-                let slot = NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32);
-                let (node, creation) = resolve_node_atom(nodes, slot)?;
-                let w1 = words.get(1).ok_or(BridgeError::TruncatedIdentity)?.0;
-                let id0 = w1 as u32;
-                let id1 = (w1 >> 32) as u32;
-                let id2 = (payload >> 17) as u32;
-                let raw_len = ((flags >> EXT_REF_LEN_SHIFT) & EXT_REF_LEN_MASK) as usize;
-                let all = [id0, id1, id2];
-                let effective_len = if raw_len == 0 { 3 } else { raw_len };
-                let slice = all.get(..effective_len).ok_or(BridgeError::InvalidRefLen)?;
-                Ref::new(node, creation, slice).map_err(|_| BridgeError::InvalidRefLen)
-            } else {
-                let id_len = ((flags >> EXT_REF_LEN_SHIFT) & EXT_REF_LEN_MASK) as usize;
-                let slot = NodeSlot(hdr.payload() as u32);
-                let (node, creation) = resolve_node_atom(nodes, slot)?;
-                unpack_wide_ref_ids(id_len, words, node, creation)
-            }
+            let (slot, ids, len) = decode_external_ref(words)?;
+            let (node, creation) = resolve_node_atom(nodes, slot)?;
+            Ref::new(node, creation, &ids[..len]).map_err(|_| BridgeError::InvalidRefLen)
         }
         _ => Err(BridgeError::ExpectedRef),
     }
@@ -902,47 +835,54 @@ pub fn raw_to_erly_mfa(atoms: &AtomTable, raw: RawMfa) -> Result<Mfa, BridgeErro
     Ok(Mfa::new(module, function, arity))
 }
 
-// ============================================================================
-// `--emit=asm` Codegen Verification Seams (0 `panic_bounds_check`, 0 `sret`)
-// ============================================================================
+// To inspect the immediate conversion ABI on x86-64, emit assembly with
+// `mise exec -- cargo rustc -p dreamvm-core-word --release --lib -- --emit=asm`
+// and inspect the asm_probe_* bodies for indirect returns and panic calls.
 
 /// Non-generic `--emit=asm` verification probe for immediate local atom encoding (`0` `sret`).
+#[doc(hidden)]
 #[inline(never)]
 pub fn asm_probe_atom_index_to_raw(index: u32) -> RawWord {
     atom_index_to_raw_word(index)
 }
 
 /// Non-generic `--emit=asm` verification probe for immediate local atom decoding (`0` `sret`).
+#[doc(hidden)]
 #[inline(never)]
 pub fn asm_probe_raw_to_atom_index(word: RawWord) -> Option<u32> {
     raw_word_to_atom_index(word)
 }
 
 /// Non-generic `--emit=asm` verification probe for immediate local PID encoding (`0` `sret`).
+#[doc(hidden)]
 #[inline(never)]
 pub fn asm_probe_local_pid_to_raw(sched_home: u16, generation: u16, local_id: u32) -> RawWord {
     local_pid_to_raw_word(sched_home, generation, local_id)
 }
 
 /// Non-generic `--emit=asm` verification probe for immediate local PID decoding (`0` `sret`).
+#[doc(hidden)]
 #[inline(never)]
 pub fn asm_probe_raw_to_local_pid(word: RawWord) -> Option<LocalPidParts> {
     raw_word_to_local_pid(word)
 }
 
 /// Non-generic `--emit=asm` verification probe for immediate local port encoding (`0` `sret`).
+#[doc(hidden)]
 #[inline(never)]
 pub fn asm_probe_local_port_to_raw(local_id: u32, generation: u16) -> RawWord {
     local_port_to_raw_word(local_id, generation)
 }
 
 /// Non-generic `--emit=asm` verification probe for immediate local port decoding (`0` `sret`).
+#[doc(hidden)]
 #[inline(never)]
 pub fn asm_probe_raw_to_local_port(word: RawWord) -> Option<LocalPortParts> {
     raw_word_to_local_port(word)
 }
 
 /// Non-generic `--emit=asm` verification probe for `erly_symbols::Pid` -> local `RawWord` (`0` `sret`).
+#[doc(hidden)]
 #[inline(never)]
 pub fn asm_probe_erly_pid_to_local_raw(
     pid: &Pid,
@@ -953,6 +893,7 @@ pub fn asm_probe_erly_pid_to_local_raw(
 }
 
 /// Non-generic `--emit=asm` verification probe for `erly_symbols::Port` -> local `RawWord` (`0` `sret`).
+#[doc(hidden)]
 #[inline(never)]
 pub fn asm_probe_erly_port_to_local_raw(
     port: &Port,

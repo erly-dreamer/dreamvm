@@ -6,8 +6,8 @@
 //! - `1..=48`: DREAM's canonical [`BOOTSTRAP_ATOMS`] in exact index order so every
 //!   `const fn static_atom(...)` constant remains invariant across minimal, embedded,
 //!   and AOT builds.
-//! - `49..=N_frozen`: remaining unique UTF-8 atom names in DREAM's own deterministic
-//!   lexical (`Ord` on `str`) order.
+//! - `49..=N_frozen`: remaining unique names in lexical order for a newly built
+//!   base, or in their original ID order for a sealed snapshot base.
 //!
 //! Dynamic runtime atoms interned into an [`crate::AtomTable`] seeded with a
 //! `FrozenAtomBase` are assigned strictly at `>= N_frozen + 1` in admission order.
@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
+use crate::erly_bridge::atom_name_fits;
 use crate::{AtomLimit, BOOTSTRAP_ATOMS};
 
 /// 8-byte binary header magic for serialized `FrozenAtomBase` blobs (`frozen_atoms.bin`).
@@ -33,7 +34,7 @@ pub enum FrozenAtomError {
     Truncated,
     /// Magic header bytes did not match [`FROZEN_ATOMS_MAGIC`].
     BadMagic,
-    /// Reserved header field was non-zero.
+    /// Header flags contain bits outside the defined flags.
     UnsupportedHeaderFlags,
     /// Atom count is below `BOOTSTRAP_ATOMS.len()` or exceeds `AtomLimit::MAX_REQUEST`.
     InvalidCount(u32),
@@ -41,14 +42,15 @@ pub enum FrozenAtomError {
     InvalidTableMask(u32),
     /// Byte offsets array is not monotonic or ends outside `utf8_len`.
     InvalidOffsets,
-    /// Contiguous string section is not valid UTF-8 or splits a codepoint.
-    InvalidUtf8,
+    /// String data is invalid UTF-8 or contains a name longer than 255 Unicode scalar values.
+    InvalidName,
     /// IDs `1..=48` do not match [`BOOTSTRAP_ATOMS`].
     BootstrapMismatch { id: u32 },
-    /// IDs `49..=N_frozen` are not strictly sorted in lexical UTF-8 order.
-    UnsortedTail { id: u32 },
-    /// Open-addressed bucket references an out-of-range atom ID or mismatched hash.
-    CorruptBucket { slot: usize },
+    /// A tail name is duplicated or out of order in a lexical table.
+    InvalidTail { id: u32 },
+    /// The hash index contains a malformed bucket or cannot resolve every atom.
+    /// The slot is present when one bucket can be identified.
+    CorruptBucket { slot: Option<usize> },
     /// Scanning a `.beam` container failed while building a frozen table.
     BeamScan(FrozenAtomScanError),
 }
@@ -64,15 +66,20 @@ impl core::fmt::Display for FrozenAtomError {
             Self::InvalidCount(n) => write!(f, "frozen atom count {n} is out of valid range"),
             Self::InvalidTableMask(m) => write!(f, "frozen atom hash mask {m:#x} is invalid"),
             Self::InvalidOffsets => f.write_str("frozen atom byte offsets are non-monotonic"),
-            Self::InvalidUtf8 => f.write_str("frozen atom string payload is not valid UTF-8"),
+            Self::InvalidName => {
+                f.write_str("frozen atom data has invalid UTF-8 or a name exceeds 255 characters")
+            }
             Self::BootstrapMismatch { id } => {
                 write!(f, "frozen atom id {id} does not match BOOTSTRAP_ATOMS")
             }
-            Self::UnsortedTail { id } => {
-                write!(f, "frozen atom id {id} violates strict lexical order")
+            Self::InvalidTail { id } => {
+                write!(f, "frozen atom id {id} is duplicated or out of order")
             }
-            Self::CorruptBucket { slot } => {
+            Self::CorruptBucket { slot: Some(slot) } => {
                 write!(f, "frozen atom hash bucket {slot} is corrupt")
+            }
+            Self::CorruptBucket { slot: None } => {
+                f.write_str("frozen atom hash index is inconsistent")
             }
             Self::BeamScan(err) => write!(f, "failed to scan .beam atom chunk: {err}"),
         }
@@ -92,8 +99,8 @@ pub enum FrozenAtomScanError {
     MissingAtomChunk,
     /// The `AtU8` or `Atom` payload is structurally truncated or uses an invalid length prefix.
     MalformedAtomChunk,
-    /// An `AtU8` atom entry is not valid UTF-8.
-    InvalidUtf8Atom,
+    /// An `AtU8` entry is invalid UTF-8 or exceeds 255 Unicode scalar values.
+    InvalidAtomName,
 }
 
 impl core::fmt::Display for FrozenAtomScanError {
@@ -103,7 +110,9 @@ impl core::fmt::Display for FrozenAtomScanError {
             Self::TruncatedChunk => f.write_str("truncated IFF chunk in BEAM container"),
             Self::MissingAtomChunk => f.write_str("BEAM container has no AtU8 or Atom chunk"),
             Self::MalformedAtomChunk => f.write_str("malformed AtU8/Atom chunk payload"),
-            Self::InvalidUtf8Atom => f.write_str("invalid UTF-8 in AtU8 chunk"),
+            Self::InvalidAtomName => {
+                f.write_str("AtU8 atom has invalid UTF-8 or exceeds 255 characters")
+            }
         }
     }
 }
@@ -134,8 +143,8 @@ impl FrozenBacking {
 /// Immutable, pre-indexed base atom table (`1..=N_frozen`) backed by a flat validated
 /// byte buffer (`&'static [u8]` from `include_bytes!` or owned `Box<[u8]>`).
 ///
-/// Lookups (`lookup`) and ID resolutions (`get_str`) execute in `O(1)` without locks
-/// or startup heap allocations.
+/// Lookups and ID resolution borrow from the backing without locking or
+/// allocating. [`Self::as_string_slice`] lazily builds a separate owned view.
 pub struct FrozenAtomBase {
     backing: FrozenBacking,
     count: u32,
@@ -213,23 +222,24 @@ impl FrozenAtomBase {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut tail = BTreeSet::<String>::new();
-        for item in atoms {
-            let s = item.as_ref();
-            if !BOOTSTRAP_ATOMS.contains(&s) {
-                tail.insert(s.to_owned());
-            }
-        }
-        let ordered: Vec<String> = BOOTSTRAP_ATOMS
-            .iter()
-            .map(|&s| s.to_owned())
-            .chain(tail)
+        let mut tail: Vec<S> = atoms.into_iter().collect();
+        tail.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+        tail.dedup_by(|a, b| a.as_ref() == b.as_ref());
+        Self::encode_lexical_tail(tail.iter().map(AsRef::as_ref))
+    }
+
+    fn encode_lexical_tail<'a>(
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<Self, FrozenAtomError> {
+        let ordered: Vec<&str> = BOOTSTRAP_ATOMS
+            .into_iter()
+            .chain(names.filter(|name| !BOOTSTRAP_ATOMS.contains(name)))
             .collect();
         Self::encode_sequence(&ordered, 0)
     }
 
     /// Seals an exact 1-based sequence of unique atoms (`1..=N_frozen`, starting with
-    /// `BOOTSTRAP_ATOMS` at `1..=48`) into an `O(1)` `FrozenAtomBase` without reordering
+    /// `BOOTSTRAP_ATOMS` at `1..=48`) into a `FrozenAtomBase` without reordering
     /// IDs `49..=N_frozen`. Used by build-time heap snapshots so every atom ID already
     /// embedded in heap words, literals, ETS tables, and bytecode remains invariant.
     pub fn from_ordered_atoms<I, S>(atoms_1based: I) -> Result<Self, FrozenAtomError>
@@ -237,26 +247,24 @@ impl FrozenAtomBase {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let ordered: Vec<String> = atoms_1based
-            .into_iter()
-            .map(|s| s.as_ref().to_owned())
-            .collect();
+        let ordered: Vec<S> = atoms_1based.into_iter().collect();
         if ordered.len() < BOOTSTRAP_ATOMS.len() {
             return Err(FrozenAtomError::InvalidCount(ordered.len() as u32));
         }
         for (idx0, &expected) in BOOTSTRAP_ATOMS.iter().enumerate() {
-            if ordered[idx0] != expected {
+            if ordered[idx0].as_ref() != expected {
                 return Err(FrozenAtomError::BootstrapMismatch {
                     id: (idx0 + 1) as u32,
                 });
             }
         }
-        let encoded = Self::encode_sequence(&ordered, FROZEN_ATOM_FLAG_ORDERED_SEALED)?;
-        // Validate uniqueness across the open-addressed table.
-        Self::parse_and_validate(encoded.backing)
+        Self::encode_sequence(&ordered, FROZEN_ATOM_FLAG_ORDERED_SEALED)
     }
 
-    fn encode_sequence(ordered: &[String], header_flags: u32) -> Result<Self, FrozenAtomError> {
+    fn encode_sequence(
+        ordered: &[impl AsRef<str>],
+        header_flags: u32,
+    ) -> Result<Self, FrozenAtomError> {
         let total_count = ordered.len();
         if total_count < BOOTSTRAP_ATOMS.len() || total_count as u64 > AtomLimit::MAX_REQUEST {
             return Err(FrozenAtomError::InvalidCount(
@@ -275,11 +283,15 @@ impl FrozenAtomBase {
             u32::try_from(min_cap - 1).map_err(|_| FrozenAtomError::InvalidTableMask(u32::MAX))?;
         let table_mask = min_cap - 1;
 
-        let utf8_len: usize = ordered
-            .iter()
-            .map(String::len)
-            .try_fold(0usize, usize::checked_add)
-            .ok_or(FrozenAtomError::InvalidOffsets)?;
+        let utf8_len = ordered.iter().try_fold(0usize, |bytes, name| {
+            let name = name.as_ref();
+            if !atom_name_fits(name) {
+                return Err(FrozenAtomError::InvalidName);
+            }
+            bytes
+                .checked_add(name.len())
+                .ok_or(FrozenAtomError::InvalidOffsets)
+        })?;
         let utf8_len_u32 = u32::try_from(utf8_len).map_err(|_| FrozenAtomError::InvalidOffsets)?;
 
         let offsets_bytes = (total_count + 1)
@@ -310,6 +322,7 @@ impl FrozenAtomBase {
 
         for (idx0, name) in ordered.iter().enumerate() {
             let id = (idx0 + 1) as u32;
+            let name = name.as_ref();
             let bytes = name.as_bytes();
             let dst_start = utf8_start + cur_utf8;
             let dst_end = dst_start + bytes.len();
@@ -328,6 +341,11 @@ impl FrozenAtomBase {
                     buf[b_pos..b_pos + 4].copy_from_slice(&h.to_le_bytes());
                     buf[b_pos + 4..b_pos + 8].copy_from_slice(&id.to_le_bytes());
                     break;
+                }
+                if read_u32_le(&buf, b_pos) == h
+                    && ordered[(existing_id - 1) as usize].as_ref() == name
+                {
+                    return Err(FrozenAtomError::InvalidTail { id });
                 }
                 slot = (slot + 1) & table_mask;
             }
@@ -356,7 +374,7 @@ impl FrozenAtomBase {
         for beam in beams {
             scan_beam_iff_atoms(beam, &mut names)?;
         }
-        Self::from_atoms(names)
+        Self::encode_lexical_tail(names.iter().map(String::as_str))
     }
 
     /// Builds a new `FrozenAtomBase` containing every atom in `self` plus `extra_atoms`,
@@ -367,18 +385,16 @@ impl FrozenAtomBase {
         S: AsRef<str>,
     {
         let mut combined = BTreeSet::<String>::new();
-        for (_, existing) in self.iter() {
-            if !BOOTSTRAP_ATOMS.contains(&existing) {
-                combined.insert(existing.to_owned());
-            }
-        }
+        combined.extend(
+            self.iter()
+                .skip(BOOTSTRAP_ATOMS.len())
+                .map(|(_, name)| name.to_owned()),
+        );
         for s in extra_atoms {
             let s = s.as_ref();
-            if !BOOTSTRAP_ATOMS.contains(&s) {
-                combined.insert(s.to_owned());
-            }
+            combined.insert(s.to_owned());
         }
-        Self::from_atoms(combined)
+        Self::encode_lexical_tail(combined.iter().map(String::as_str))
     }
 
     /// Validates and wraps a `'static` serialized `frozen_atoms.bin` buffer with zero copying.
@@ -436,7 +452,7 @@ impl FrozenAtomBase {
         }
 
         let utf8_str = core::str::from_utf8(&bytes[utf8_start..utf8_end])
-            .map_err(|_| FrozenAtomError::InvalidUtf8)?;
+            .map_err(|_| FrozenAtomError::InvalidName)?;
 
         if read_u32_le(bytes, offsets_start) != 0 {
             return Err(FrozenAtomError::InvalidOffsets);
@@ -449,23 +465,21 @@ impl FrozenAtomBase {
                 return Err(FrozenAtomError::InvalidOffsets);
             }
             let s = &utf8_str[prev_off..end_off];
+            if !atom_name_fits(s) {
+                return Err(FrozenAtomError::InvalidName);
+            }
             let id = (idx0 + 1) as u32;
             if let Some(&expected_boot) = BOOTSTRAP_ATOMS.get(idx0) {
                 if s != expected_boot {
                     return Err(FrozenAtomError::BootstrapMismatch { id });
                 }
-            } else {
-                if BOOTSTRAP_ATOMS.contains(&s) {
-                    return Err(FrozenAtomError::UnsortedTail { id });
+            } else if !ordered_sealed {
+                if let Some(prev) = prev_tail_str
+                    && prev >= s
+                {
+                    return Err(FrozenAtomError::InvalidTail { id });
                 }
-                if !ordered_sealed {
-                    if let Some(prev) = prev_tail_str
-                        && prev >= s
-                    {
-                        return Err(FrozenAtomError::UnsortedTail { id });
-                    }
-                    prev_tail_str = Some(s);
-                }
+                prev_tail_str = Some(s);
             }
             prev_off = end_off;
         }
@@ -480,24 +494,24 @@ impl FrozenAtomBase {
             let b_id = read_u32_le(bytes, b_pos + 4);
             if b_id == 0 {
                 if b_hash != 0 {
-                    return Err(FrozenAtomError::CorruptBucket { slot });
+                    return Err(FrozenAtomError::CorruptBucket { slot: Some(slot) });
                 }
                 continue;
             }
             if b_id > count {
-                return Err(FrozenAtomError::CorruptBucket { slot });
+                return Err(FrozenAtomError::CorruptBucket { slot: Some(slot) });
             }
             let idx0 = (b_id - 1) as usize;
             let s_start = read_u32_le(bytes, offsets_start + idx0 * 4) as usize;
             let s_end = read_u32_le(bytes, offsets_start + (idx0 + 1) * 4) as usize;
             let expected_hash = hash_atom_bytes(&bytes[utf8_start + s_start..utf8_start + s_end]);
             if b_hash != expected_hash {
-                return Err(FrozenAtomError::CorruptBucket { slot });
+                return Err(FrozenAtomError::CorruptBucket { slot: Some(slot) });
             }
             non_empty_buckets += 1;
         }
         if non_empty_buckets != count as usize {
-            return Err(FrozenAtomError::CorruptBucket { slot: 0 });
+            return Err(FrozenAtomError::CorruptBucket { slot: None });
         }
 
         let base = Self {
@@ -512,8 +526,10 @@ impl FrozenAtomBase {
         };
         // Verify every entry is reachable via open-addressed probe (catches displaced probe chains).
         for (id, s) in base.iter() {
-            if base.lookup(s) != Some(id) {
-                return Err(FrozenAtomError::CorruptBucket { slot: id as usize });
+            match base.lookup(s) {
+                Some(found) if found == id => {}
+                Some(_) => return Err(FrozenAtomError::InvalidTail { id }),
+                None => return Err(FrozenAtomError::CorruptBucket { slot: None }),
             }
         }
         Ok(base)
@@ -569,7 +585,7 @@ impl FrozenAtomBase {
         &bytes[self.utf8_start + start..self.utf8_start + end]
     }
 
-    /// Resolves a 1-based frozen atom `id` (`1..=self.len()`) in `O(1)` with zero allocation.
+    /// Resolves a frozen atom ID by its offsets, checking UTF-8 in the selected name.
     #[inline]
     #[must_use]
     pub fn get_str(&self, id: u32) -> Option<&str> {
@@ -583,7 +599,8 @@ impl FrozenAtomBase {
         core::str::from_utf8(s_bytes).ok()
     }
 
-    /// Looks up `name` in `O(1)` using the open-addressed static index.
+    /// Hashes the name bytes and probes the open-addressed index until it finds a
+    /// match or an empty bucket.
     #[inline]
     #[must_use]
     pub fn lookup(&self, name: &str) -> Option<u32> {
@@ -635,6 +652,7 @@ impl FrozenAtomBase {
 
 /// Scans the `AtU8` (or fallback Latin-1 `Atom`) chunk of an uncompressed `.beam` IFF
 /// container (`FOR1....BEAM`), appending decoded UTF-8 atom strings into `out`.
+/// A failed scan leaves `out` untouched.
 ///
 /// Mirrors `ParsedBeam::parse_executable` chunk precedence: final chunk occurrence wins,
 /// and modern `AtU8` (both classic `u8`-length and OTP 28+ negative-count varint-length)
@@ -682,16 +700,19 @@ pub fn scan_beam_iff_atoms(
         pos = data_end.saturating_add(pad);
     }
 
+    let mut names = Vec::new();
     if let Some(atu8) = last_atu8 {
-        decode_atu8_into(atu8, out)
+        decode_atu8_into(atu8, &mut names)?;
     } else if let Some(atom_latin1) = last_atom {
-        decode_atom_latin1_into(atom_latin1, out)
+        decode_atom_latin1_into(atom_latin1, &mut names)?;
     } else {
-        Err(FrozenAtomScanError::MissingAtomChunk)
+        return Err(FrozenAtomScanError::MissingAtomChunk);
     }
+    out.extend(names);
+    Ok(())
 }
 
-fn decode_atu8_into(data: &[u8], out: &mut impl Extend<String>) -> Result<(), FrozenAtomScanError> {
+fn decode_atu8_into(data: &[u8], out: &mut Vec<String>) -> Result<(), FrozenAtomScanError> {
     if data.len() < 4 {
         return Err(FrozenAtomScanError::MalformedAtomChunk);
     }
@@ -718,8 +739,11 @@ fn decode_atu8_into(data: &[u8], out: &mut impl Extend<String>) -> Result<(), Fr
             .filter(|&e| e <= data.len())
             .ok_or(FrozenAtomScanError::MalformedAtomChunk)?;
         let s = core::str::from_utf8(&data[pos..end])
-            .map_err(|_| FrozenAtomScanError::InvalidUtf8Atom)?;
-        out.extend(core::iter::once(s.to_owned()));
+            .map_err(|_| FrozenAtomScanError::InvalidAtomName)?;
+        if !atom_name_fits(s) {
+            return Err(FrozenAtomScanError::InvalidAtomName);
+        }
+        out.push(s.to_owned());
         pos = end;
     }
     Ok(())
@@ -737,10 +761,7 @@ fn decode_beam_varint_len(data: &[u8], pos: usize) -> Option<(usize, usize)> {
     }
 }
 
-fn decode_atom_latin1_into(
-    data: &[u8],
-    out: &mut impl Extend<String>,
-) -> Result<(), FrozenAtomScanError> {
+fn decode_atom_latin1_into(data: &[u8], out: &mut Vec<String>) -> Result<(), FrozenAtomScanError> {
     if data.len() < 4 {
         return Err(FrozenAtomScanError::MalformedAtomChunk);
     }
@@ -756,7 +777,7 @@ fn decode_atom_latin1_into(
             .filter(|&e| e <= data.len())
             .ok_or(FrozenAtomScanError::MalformedAtomChunk)?;
         let s: String = data[pos..end].iter().map(|&b| b as char).collect();
-        out.extend(core::iter::once(s));
+        out.push(s);
         pos = end;
     }
     Ok(())
