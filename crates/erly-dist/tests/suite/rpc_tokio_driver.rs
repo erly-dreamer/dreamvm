@@ -216,7 +216,7 @@ async fn closed_event_carries_real_reason() {
 
 // ---------------------------------------------------------------------------
 // Reply-wins: a reply that resolved is delivered even when the connection
-// closes in the same poll batch (mirrors erly-rpc-blocking's drive loop).
+// closes in the same poll batch (mirrors the blocking drive loop).
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -248,7 +248,7 @@ async fn reply_wins_over_simultaneous_close() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0007: a freshly-issued call's request is on the wire before issue_call
+// a freshly-issued call's request is on the wire before issue_call
 // returns, so a caller starting its timeout immediately does not false-time-
 // out while the request is still locally queued.
 // ---------------------------------------------------------------------------
@@ -583,7 +583,7 @@ mod stalled_peer {
     //! message is held rather than dropped.
 
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use dreamvm_test_support::otp_harness::mock::atom;
     use dreamvm_test_support::otp_harness::mock_async::{MockAsyncError, mock_rpc};
@@ -696,15 +696,19 @@ mod stalled_peer {
 
     /// A refused message is held, not dropped: it goes to the deferred queue
     /// and reaches the adapter once the watermark lifts. Dropping it would
-    /// silently lose a request the caller is waiting on.
+    /// silently lose a request the caller is waiting on. The receivers stay
+    /// alive for the whole test: a dropped caller retires its deferred
+    /// request instead (pinned separately below).
     #[tokio::test]
     async fn a_refused_message_is_deferred_and_later_delivered() {
         let (adapter, _polls, watermark) = StalledPeerAdapter::new(1);
         let mut driver = AsyncRpcDriver::new(adapter, mock_rpc());
 
         // First call fits under the watermark; the second and third do not.
+        let mut receivers = Vec::new();
         for _ in 0..3 {
-            let (tx, _rx) = oneshot::channel();
+            let (tx, rx) = oneshot::channel();
+            receivers.push(rx);
             let (_id, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx).await;
             send.expect("backpressure is not a fatal adapter error");
         }
@@ -730,6 +734,53 @@ mod stalled_peer {
             driver.pending_outbound(),
             (3, 0),
             "both deferred requests reached the adapter"
+        );
+    }
+
+    /// A deferred request whose caller dropped its future is retired when
+    /// the step offers it: the waker is gone, so no reply future remains,
+    /// and shipping the request would only produce a reply nobody waits on.
+    ///
+    /// Fail-when-reverted: the pop offers the zombie request to the adapter
+    /// once the watermark lifts (admitted 1, deferred 0), instead of
+    /// retiring it (admitted 0, deferred 0).
+    #[tokio::test]
+    async fn a_deferred_request_whose_caller_dropped_is_retired_at_the_pop() {
+        let (adapter, _polls, watermark) = CountingStalledAdapter::new(1);
+        let mut driver = AsyncRpcDriver::new(adapter, mock_rpc());
+
+        // Call 1 is admitted; call 2 is deferred and its caller drops.
+        let (tx1, _rx1) = oneshot::channel();
+        let (_id1, send) = driver
+            .issue_call(atom("m"), atom("f"), Term::Nil, tx1)
+            .await;
+        send.expect("first call admitted");
+        let (tx2, rx2) = oneshot::channel();
+        let (_id2, send2) = driver
+            .issue_call(atom("m"), atom("f"), Term::Nil, tx2)
+            .await;
+        send2.expect("second call deferred");
+        assert_eq!(driver.pending_outbound().1, 1, "call 2 is deferred");
+        drop(rx2);
+
+        // The step that offers the deferred request retires it: nothing is
+        // admitted and the queue empties.
+        let step = driver.step().await;
+        assert!(matches!(step, StepResult::Continue), "{step:?}");
+        assert_eq!(
+            driver.pending_outbound(),
+            (1, 0),
+            "the dropped caller's deferred request must be retired, not offered"
+        );
+
+        // The peer starts reading: only the live call's request ships.
+        watermark.store(usize::MAX, Ordering::SeqCst);
+        let step = driver.step().await;
+        assert!(matches!(step, StepResult::Continue), "{step:?}");
+        assert_eq!(
+            driver.pending_outbound(),
+            (1, 0),
+            "only the live call's request ever reached the adapter"
         );
     }
 
@@ -786,6 +837,227 @@ mod stalled_peer {
             .expect("step must not park");
         assert!(matches!(step, StepResult::Closed { .. }), "{step:?}");
         assert!(rx.await.is_ok(), "the waker is drained on close");
+    }
+
+    /// Cancelling a call whose request the adapter refused must retire the
+    /// still-deferred request: retired work must not outlive its caller and
+    /// surface later as a wire message nobody asked to keep (a remote
+    /// execution plus a reply that finds no pending entry).
+    ///
+    /// Fail-when-reverted: with an untagged deferred queue, `cancel` cannot
+    /// find the cancelled call's entry, the deferred count stays at 1, and
+    /// the later step ships the zombie request (adapter queue ends at 2).
+    #[tokio::test]
+    async fn cancel_retires_the_cancelled_calls_deferred_request() {
+        let (adapter, _polls, watermark) = StalledPeerAdapter::new(1);
+        let mut driver = AsyncRpcDriver::new(adapter, mock_rpc());
+
+        // Call 1 is admitted (fits the watermark); call 2 is deferred.
+        let (tx1, rx1) = oneshot::channel();
+        let (id1, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx1).await;
+        send.expect("first call admitted");
+        let (tx2, rx2) = oneshot::channel();
+        let (id2, send2) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx2).await;
+        send2.expect("second call deferred");
+        assert_eq!(driver.pending_outbound().1, 1, "call 2's request is deferred");
+
+        // The deferred caller gives up (its timeout fired).
+        drop(rx2);
+        driver.cancel(id2);
+        assert_eq!(
+            driver.pending_outbound(),
+            (1, 0),
+            "the cancelled call's still-deferred request must leave the queue"
+        );
+
+        // The peer starts reading: only the live call's request ships.
+        watermark.store(usize::MAX, Ordering::SeqCst);
+        let step = driver.step().await;
+        assert!(matches!(step, StepResult::Continue), "{step:?}");
+        assert_eq!(
+            driver.pending_outbound(),
+            (1, 0),
+            "only the admitted call's request ever reached the adapter"
+        );
+        let _ = (id1, rx1);
+    }
+
+    /// Deferred retries and auto-replies share one `max_outbound_per_step`
+    /// budget per step. The config documents a maximum number of outbound
+    /// messages drained per step because the drain is synchronous -- command
+    /// intake cannot run while it does -- so letting deferred admissions
+    /// bypass the cap would stall intake for the whole backlog.
+    ///
+    /// Fail-when-reverted: with a separate unbounded `flush_deferred` pass,
+    /// one step drains the whole deferred backlog (0 left) regardless of the
+    /// configured cap of 1.
+    #[tokio::test]
+    async fn deferred_retries_share_the_per_step_budget() {
+        use erly_dist::tokio::rpc::DriverConfig;
+
+        let (adapter, _polls, watermark) = StalledPeerAdapter::new(1);
+        let mut driver = AsyncRpcDriver::with_config(
+            adapter,
+            mock_rpc(),
+            DriverConfig {
+                max_outbound_per_step: 1,
+                ..DriverConfig::default()
+            },
+        );
+
+        // Call 1 is admitted; calls 2-4 are deferred. The receivers stay
+        // alive so the callers count as live for the whole drain.
+        let mut receivers = Vec::new();
+        for _ in 0..4 {
+            let (tx, rx) = oneshot::channel();
+            receivers.push(rx);
+            let (_id, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx).await;
+            send.expect("backpressure is not a fatal adapter error");
+        }
+        assert_eq!(driver.pending_outbound(), (1, 3));
+
+        // The peer starts reading: each step admits exactly one deferred
+        // message, per the configured per-step budget.
+        watermark.store(usize::MAX, Ordering::SeqCst);
+        for remaining in (0..3).rev() {
+            let step = driver.step().await;
+            assert!(matches!(step, StepResult::Continue), "{step:?}");
+            assert_eq!(
+                driver.pending_outbound().1,
+                remaining,
+                "one step must admit at most max_outbound_per_step deferred messages"
+            );
+        }
+        assert_eq!(driver.pending_outbound(), (4, 0));
+    }
+
+    /// The stalled adapter reporting each admitted message on a shared
+    /// counter, so a drive_loop-owned driver (whose queue is private) is
+    /// observable through the adapter.
+    struct CountingStalledAdapter {
+        inner: StalledPeerAdapter,
+        admitted: Arc<AtomicU64>,
+    }
+
+    impl CountingStalledAdapter {
+        fn new(watermark: usize) -> (Self, Arc<AtomicU64>, Arc<AtomicUsize>) {
+            let (inner, _polls, watermark) = StalledPeerAdapter::new(watermark);
+            let admitted = Arc::new(AtomicU64::new(0));
+            (
+                Self {
+                    inner,
+                    admitted: Arc::clone(&admitted),
+                },
+                admitted,
+                watermark,
+            )
+        }
+    }
+
+    impl AsyncAdapter for CountingStalledAdapter {
+        type Error = MockAsyncError;
+        async fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+            std::future::pending().await
+        }
+        fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+            let before = self.inner.queued.len();
+            let result = self.inner.enqueue(msg);
+            if result.is_ok() && self.inner.queued.len() > before {
+                self.admitted.fetch_add(1, Ordering::SeqCst);
+            }
+            result
+        }
+        fn try_flush(&mut self) -> Result<usize, Self::Error> {
+            self.inner.try_flush()
+        }
+        fn pending_write_bytes(&self) -> usize {
+            self.inner.pending_write_bytes()
+        }
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+            self.inner.poll().await
+        }
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
+    /// A command from a caller that dropped its future before the id
+    /// handoff must be skipped before anything is issued: with room in the
+    /// adapter the pre-fix loop encoded the request and handed it to the
+    /// adapter, and the post-acknowledgement cancel only cleaned local
+    /// tables -- the zombie still went on the wire.
+    ///
+    /// Fail-when-reverted: the dropped caller's request reaches the adapter
+    /// (admitted count 1) before the live call's does.
+    #[tokio::test]
+    async fn dropped_caller_command_is_skipped_before_issue() {
+        use std::time::Duration;
+
+        use erly_dist::tokio::rpc::{DriverCmd, drive_loop};
+        use tokio::sync::mpsc;
+
+        let (adapter, admitted, _watermark) = CountingStalledAdapter::new(usize::MAX);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<DriverCmd>(8);
+        tokio::spawn(drive_loop(
+            AsyncRpcDriver::new(adapter, mock_rpc()),
+            cmd_rx,
+            None,
+        ));
+
+        // A call from a caller that dropped everything before the command
+        // is consumed: no id receiver, no reply receiver.
+        let (id_tx, id_rx) = oneshot::channel::<erly_dist::rpc::PendingId>();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        drop(id_rx);
+        drop(reply_rx);
+        cmd_tx
+            .send(DriverCmd::IssueCall {
+                module: atom("m"),
+                function: atom("f"),
+                args: Term::Nil,
+                reply_tx,
+                id_tx,
+            })
+            .await
+            .expect("loop alive");
+
+        // The adapter has room, so pre-fix the request is admitted
+        // immediately. Give the loop time to (not) act on it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            0,
+            "a dropped caller's command must be skipped before any request \
+             is offered to the adapter"
+        );
+
+        // The loop stays healthy: a live call goes through normally.
+        let (id_tx_live, _id_rx_live) = oneshot::channel();
+        let (reply_tx_live, _reply_rx_live) = oneshot::channel();
+        cmd_tx
+            .send(DriverCmd::IssueCall {
+                module: atom("m"),
+                function: atom("f"),
+                args: Term::Nil,
+                reply_tx: reply_tx_live,
+                id_tx: id_tx_live,
+            })
+            .await
+            .expect("loop alive");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while admitted.load(Ordering::SeqCst) < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the live call's request never reached the adapter"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            1,
+            "only the live call's request may reach the adapter"
+        );
     }
 }
 
