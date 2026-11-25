@@ -2214,6 +2214,43 @@ impl BagShard {
         }
     }
 
+    fn retain_rows_at(
+        &mut self,
+        idx: usize,
+        keypos: usize,
+        mut keep: impl FnMut(&DetachedRow) -> bool,
+    ) -> (usize, usize) {
+        let BagSlot::Occupied(entry) = &mut self.slots[idx] else {
+            return (0, 0);
+        };
+        let before = entry.rows.len();
+        let mut removed_words = 0;
+        entry.rows.retain(|row| {
+            let keep = keep(row);
+            if !keep {
+                removed_words += row.words.len();
+            }
+            keep
+        });
+        let removed = before - entry.rows.len();
+        if removed == 0 {
+            return (0, 0);
+        }
+        if let Some(first) = entry.rows.first() {
+            // The representative coordinate is relative to the first row's slab.
+            entry.key_word = first
+                .root_tuple_element_1based(keypos)
+                .expect("validated bag key");
+        } else {
+            self.slots[idx] = BagSlot::Tombstone;
+            self.key_count -= 1;
+            self.tombstones += 1;
+        }
+        self.row_count -= removed;
+        self.word_count -= removed_words;
+        (removed, removed_words)
+    }
+
     fn remove_bucket_at(
         &mut self,
         idx: usize,
@@ -4931,7 +4968,7 @@ impl EtsTable {
         guard.update_counter_small_in_place(key, hash, pos_1based, incr)
     }
 
-    fn validate_tuple_root(&self, heap: &HeapMut<'_>, tuple_root: RawWord) -> Result<(), HeapErr> {
+    fn tuple_key(&self, heap: &HeapMut<'_>, tuple_root: RawWord) -> Result<RawWord, HeapErr> {
         let Some(tail) = heap.object_tail(tuple_root, TAG_TUPLE) else {
             return Err(HeapErr::BadArg);
         };
@@ -4942,10 +4979,10 @@ impl EtsTable {
             return Err(HeapErr::BadArg);
         }
         let arity = RawWord::header_payload(hdr.0);
-        if self.keypos_1based > arity || tail.get(self.keypos_1based).is_none() {
+        if self.keypos_1based > arity {
             return Err(HeapErr::BadArg);
         }
-        Ok(())
+        tail.get(self.keypos_1based).copied().ok_or(HeapErr::BadArg)
     }
 
     pub fn insert(&self, owner: &mut RegionOwner, tuple_root: RawWord) -> Result<(), HeapErr> {
@@ -4978,8 +5015,9 @@ impl EtsTable {
         let Some(obj) = tail.get(..1 + arity) else {
             return Err(HeapErr::BadArg);
         };
+        let heap_key = obj[self.keypos_1based];
         if obj[1..].iter().all(|&w| is_immediate_word(w)) {
-            let key_word = obj[self.keypos_1based];
+            let key_word = heap_key;
             match &self.storage {
                 EtsStorage::Set(shards) => {
                     let hash = key_word.phash2_mix32() as u64;
@@ -5058,7 +5096,7 @@ impl EtsTable {
                 self.record_deltas(i64::from(ins), dw);
             }
             EtsStorage::OrderedCatree(tree) => {
-                tree.with_write_base(&*heap, key_word, atoms, |st| {
+                tree.with_write_base(&*heap, heap_key, atoms, |st| {
                     let (ins, dw) = st.insert_delta(OrderedEntry { key_word, row }, true, atoms);
                     self.record_deltas(i64::from(ins), dw);
                 });
@@ -5080,7 +5118,7 @@ impl EtsTable {
         heap: &mut HeapMut<'_>,
         tuple_root: RawWord,
     ) -> Result<bool, HeapErr> {
-        self.validate_tuple_root(heap, tuple_root)?;
+        let heap_key = self.tuple_key(heap, tuple_root)?;
         let row = DetachedRow::from_heap_mut(heap, tuple_root)?;
         let key_word = row
             .root_tuple_element_1based(self.keypos_1based)
@@ -5108,7 +5146,7 @@ impl EtsTable {
                 Ok(ins)
             }
             EtsStorage::OrderedCatree(tree) => {
-                let ins = tree.with_write_base(&*heap, key_word, atoms, |st| {
+                let ins = tree.with_write_base(&*heap, heap_key, atoms, |st| {
                     let (ins, dw) = st.insert_delta(OrderedEntry { key_word, row }, false, atoms);
                     if ins {
                         self.record_deltas(1, dw);
@@ -5145,7 +5183,7 @@ impl EtsTable {
             return self.insert_in_heap(heap, tuple_roots[0]);
         }
         for &r in tuple_roots {
-            self.validate_tuple_root(heap, r)?;
+            self.tuple_key(heap, r)?;
         }
         let mut prepared = Vec::with_capacity(tuple_roots.len());
         for &r in tuple_roots {
@@ -5269,7 +5307,7 @@ impl EtsTable {
             return self.insert_new_in_heap(heap, tuple_roots[0]);
         }
         for &r in tuple_roots {
-            self.validate_tuple_root(heap, r)?;
+            self.tuple_key(heap, r)?;
         }
         let mut prepared = Vec::with_capacity(tuple_roots.len());
         for &r in tuple_roots {
@@ -5736,11 +5774,7 @@ impl EtsTable {
         heap: &HeapMut<'_>,
         tuple_root: RawWord,
     ) -> Result<usize, HeapErr> {
-        self.validate_tuple_root(heap, tuple_root)?;
-        let tail = heap
-            .object_tail(tuple_root, TAG_TUPLE)
-            .ok_or(HeapErr::BadArg)?;
-        let key = *tail.get(self.keypos_1based).ok_or(HeapErr::BadArg)?;
+        let key = self.tuple_key(heap, tuple_root)?;
         let atoms = self.atoms.as_deref();
         let funs = atoms.and_then(AtomTable::fun_table);
         match &self.storage {
@@ -5813,26 +5847,9 @@ impl EtsTable {
                 let Some(idx) = guard.find_slot_index(heap, key, hash, atoms) else {
                     return Ok(0);
                 };
-                let (removed, removed_words, become_empty) =
-                    if let BagSlot::Occupied(entry) = &mut guard.slots[idx] {
-                        let before = entry.rows.len();
-                        let words_before: usize = entry.rows.iter().map(|r| r.words.len()).sum();
-                        entry.rows.retain(|r| {
-                            !term_eq_exact_cross_with_atoms(r, r.root, heap, tuple_root, atoms)
-                        });
-                        let words_after: usize = entry.rows.iter().map(|r| r.words.len()).sum();
-                        let rem = before - entry.rows.len();
-                        (rem, words_before - words_after, entry.rows.is_empty())
-                    } else {
-                        (0, 0, false)
-                    };
-                guard.row_count -= removed;
-                guard.word_count -= removed_words;
-                if become_empty {
-                    let _ = core::mem::replace(&mut guard.slots[idx], BagSlot::Tombstone);
-                    guard.key_count -= 1;
-                    guard.tombstones += 1;
-                }
+                let (removed, removed_words) = guard.retain_rows_at(idx, self.keypos_1based, |r| {
+                    !term_eq_exact_cross_with_atoms(r, r.root, heap, tuple_root, atoms)
+                });
                 if removed > 0 {
                     self.record_deltas(-(removed as i64), -(removed_words as i64));
                     if self.is_fixed() {
@@ -6578,31 +6595,12 @@ impl EtsTable {
                     let mut shard_d = 0usize;
                     let mut shard_dw = 0usize;
                     for idx in 0..guard.slots.len() {
-                        let (d, dw, empty_now) = if let BagSlot::Occupied(entry) =
-                            &mut guard.slots[idx]
-                        {
-                            let before = entry.rows.len();
-                            let words_before: usize =
-                                entry.rows.iter().map(|r| r.words.len()).sum();
-                            entry
-                                .rows
-                                .retain(|r| !ms.matches_true(r, &mut scan, atoms, host));
-                            let words_after: usize = entry.rows.iter().map(|r| r.words.len()).sum();
-                            let d = before - entry.rows.len();
-                            (d, words_before - words_after, entry.rows.is_empty())
-                        } else {
-                            (0, 0, false)
-                        };
+                        let (d, dw) = guard.retain_rows_at(idx, self.keypos_1based, |r| {
+                            !ms.matches_true(r, &mut scan, atoms, host)
+                        });
                         deleted += d;
                         shard_d += d;
                         shard_dw += dw;
-                        guard.row_count -= d;
-                        guard.word_count -= dw;
-                        if empty_now {
-                            let _ = core::mem::replace(&mut guard.slots[idx], BagSlot::Tombstone);
-                            guard.key_count -= 1;
-                            guard.tombstones += 1;
-                        }
                     }
                     if shard_d > 0 || shard_dw > 0 {
                         self.record_deltas(-(shard_d as i64), -(shard_dw as i64));
@@ -7661,7 +7659,113 @@ fn apply_counter_ops_on_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::match_spec::LocalProcess;
     use crate::origin_alloc::AllocCategory;
+
+    #[test]
+    fn catree_single_writes_route_compound_keys_after_a_split() {
+        let table = EtsTable::with_options(
+            EtsTableType::OrderedSet,
+            1,
+            None,
+            EtsTableOptions {
+                write_concurrency: EtsWriteConcurrency::On,
+                ..EtsTableOptions::default()
+            },
+        )
+        .unwrap();
+        let mut owner = RegionOwner::with_capacity(128, 0);
+        owner
+            .with_heap_mut(|heap| {
+                let keys = [10, 20, 30, 40].map(|n| heap.alloc_tuple(&[RawWord::small(n)]));
+                let rows = keys.map(|key| heap.alloc_tuple2(key, RawWord::small(0)));
+                table.insert_many_in_heap(heap, &rows).unwrap();
+
+                let EtsStorage::OrderedCatree(tree) = &table.storage else {
+                    panic!("expected concurrent ordered_set storage");
+                };
+                let topo = Arc::clone(&tree.read_topo());
+                {
+                    let (step, base) = topo.route_to_base(&*heap, keys[0], None);
+                    topo.try_split_locked(&step, &mut base.lock.0.write().unwrap(), None);
+                    let (left, _) = topo.route_to_base(&*heap, keys[0], None);
+                    let (right, _) = topo.route_to_base(&*heap, keys[2], None);
+                    assert_ne!(left.base_id, right.base_id);
+                }
+                // Keep the pivot in place while running the three single-row writes.
+                let _adapt = topo.adapt_lock.lock().unwrap();
+
+                let replacement = heap.alloc_tuple2(keys[0], RawWord::small(1));
+                table.insert_in_heap(heap, replacement).unwrap();
+                let inserted_existing = table.insert_new_in_heap(heap, rows[1]).unwrap();
+                let new_key = heap.alloc_tuple(&[RawWord::small(15)]);
+                let new_row = heap.alloc_tuple2(new_key, RawWord::small(2));
+                assert!(table.insert_new_in_heap(heap, new_row).unwrap());
+                assert_eq!(
+                    (
+                        table.lookup_element_in_heap(heap, keys[0], 2),
+                        inserted_existing,
+                        table.lookup_element_in_heap(heap, new_key, 2),
+                    ),
+                    (Ok(RawWord::small(1)), false, Ok(RawWord::small(2))),
+                );
+            })
+            .unwrap();
+    }
+
+    fn assert_bag_keeps_surviving_key(select: bool) {
+        let atoms = AtomTable::new();
+        let wildcard = RawWord::atom(atoms.intern("_"));
+        let mut owner = RegionOwner::with_capacity(128, 0);
+        owner
+            .with_heap_mut(|heap| {
+                let key = heap.alloc_tuple(&[RawWord::small(123)]);
+                let first = heap.alloc_tuple2(key, RawWord::small(10));
+                let survivor = heap.alloc_tuple(&[key, RawWord::small(20), RawWord::small(30)]);
+                for kind in [EtsTableType::Bag, EtsTableType::DuplicateBag] {
+                    let table = EtsTable::new(kind, 1).unwrap();
+                    table.insert_many_in_heap(heap, &[first, survivor]).unwrap();
+                    if select {
+                        let head = heap.alloc_tuple2(wildcard, RawWord::small(10));
+                        let body = heap.alloc_cons(
+                            RawWord::atom(dreamvm_core_word::ATOM_TRUE),
+                            RawWord::nil(),
+                        );
+                        let clause = heap.alloc_tuple(&[head, RawWord::nil(), body]);
+                        let spec = heap.alloc_cons(clause, RawWord::nil());
+                        let spec =
+                            CompiledMatchSpec::compile_from_heap(heap, &atoms, spec).unwrap();
+                        let host = LocalProcess {
+                            self_pid: RawWord::nil(),
+                            node: 0,
+                        };
+                        assert_eq!(table.select_delete(&spec, &host), 1);
+                    } else {
+                        assert_eq!(table.delete_object_in_heap(heap, first), Ok(1));
+                    }
+
+                    let remaining = table.lookup_in_heap(heap, key);
+                    let expected = heap.alloc_cons(survivor, RawWord::nil());
+                    assert!(
+                        term_eq_exact_cross(&*heap, remaining, &*heap, expected),
+                        "{kind:?} lost the surviving row"
+                    );
+                    let first_key = table.first_in_heap(heap).unwrap();
+                    assert!(term_eq_exact_cross(&*heap, first_key, &*heap, key));
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn bag_delete_object_keeps_surviving_key() {
+        assert_bag_keeps_surviving_key(false);
+    }
+
+    #[test]
+    fn bag_select_delete_keeps_surviving_key() {
+        assert_bag_keeps_surviving_key(true);
+    }
 
     fn assert_btree_invariants(node: &BTreeNode, is_root: bool) -> (usize, usize) {
         if !is_root {
