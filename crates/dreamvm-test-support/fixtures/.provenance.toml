@@ -7,8 +7,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-25T05:54:26Z"
-git_commit       = "731502d2a731fa98ff537f9404bb9e774a91da5f"
+generated_at     = "2026-11-25T17:13:50Z"
+git_commit       = "aeade1cabd8da0ca0a0f8725479287ea47370b35"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -256,7 +256,7 @@ timeout_never_early = "76118dd8feb35cf9a8bb0c40f4cb10b86fc69153094cfe14e3690404c
 trace_events = "b07b2c896989c85f5d131693e4b50928cd8a200db284850d6d88fd5b6b6d555a"
 trace_matchspec = "098fabdc15cf13fb2b134ca20c7919868fe061a32e91cfe86eb679b159d5d98c"
 trace_o2_events = "65b02866a18b75041196678b76c09976ae6da234d0e38f0818d48001a3db955a"
-trace_port_lifecycle = "f70a26a9c0cac45219a4dab15971fc98dacf53b05cd772f35179678fa67ab7bd"
+trace_port_lifecycle = "f77d4ce4422277a84a05e51854cc28de801568d35a781a39f107e2e5178f4efc"
 trace_self_gc = "499a15b08ef219daa5bf5a794bd6cd2ec3694e259ef0896bf2024b10b84ce543"
 trim_test = "299b18911d74a6176a94361d2a635ff6ed33b1fd7e4b174805a5fddd24992ee0"
 trivial_SUITE = "b2275937436fa98545f1792079244aaaadf9691dba06b18cd430735cf646888b"

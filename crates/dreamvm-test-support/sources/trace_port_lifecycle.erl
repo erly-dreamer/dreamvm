@@ -27,6 +27,23 @@ run() ->
     after 1000 -> missing_control_send
     end,
     1 = erlang:trace(Port, false, [send]),
+    %% An open-but-unconnected socket answers a tagged command with a traced
+    %% `inet_reply`: inet_drv.c's not-connected branch (`tcp_inet_commandv`)
+    %% replies `{error, enotconn}` to the command's caller and traces the send.
+    %% The tag is a real local reference, as `prim_inet:send/2` builds it.
+    1 = erlang:trace(Port, true, [send]),
+    Mref = erlang:make_ref(),
+    MrefBin = term_to_binary(Mref, [local]),
+    true = erlang:port_command(Port, [<<(byte_size(MrefBin)):16>>, MrefBin, <<"x">>]),
+    CommandReplyTrace = receive
+        {trace, Port, send, {inet_reply, Port, {error, enotconn}, Mref}, Me} -> true
+    after 1000 -> missing_reply_trace
+    end,
+    CommandReply = receive
+        {inet_reply, Port, {error, enotconn}, Mref} -> true
+    after 1000 -> missing_reply
+    end,
+    1 = erlang:trace(Port, false, [send]),
     true = erlang:port_close(Port),
     Closed = receive
         {trace, Port, closed, normal} -> true
@@ -36,7 +53,7 @@ run() ->
     Cleared = erlang:trace_info(new_ports, flags),
     {Default =:= {flags, [ports]}, Flags =:= {flags, [ports]},
      Tracer =:= {tracer, Me}, Open, Closed, Cleared =:= {flags, []},
-     ControlSend}.
+     ControlSend, CommandReplyTrace, CommandReply}.
 
 %% Each receipt covers one real pipe command and echoed output with exact bytes.
 %% Mode 0 has no trace session; mode 1 adds one SEND session and validates each
