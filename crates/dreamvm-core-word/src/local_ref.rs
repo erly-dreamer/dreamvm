@@ -82,7 +82,8 @@ pub fn current_ref_id_watermark() -> u64 {
 ///
 /// # Panics
 ///
-/// Panics if rounding `min_next` up to a block leaves no unclaimed ID space.
+/// Panics if `min_next` exceeds `REF_ID_LIMIT - 4096`, the start of the last
+/// allocatable block.
 pub fn advance_ref_id_past(min_next: u64) {
     if min_next == 0 {
         return;
@@ -151,6 +152,38 @@ mod tests {
         let (second, _) = claim_block(&cursor, floor);
         assert_eq!(first, floor);
         assert_eq!(end, second, "clipped block overlaps its neighbor");
+    }
+
+    #[test]
+    fn advancing_the_floor_discards_cached_ids_on_other_threads() {
+        let ready = std::sync::Barrier::new(3);
+        let advanced = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let mint = || {
+                let cached = alloc_ref_id();
+                ready.wait();
+                advanced.wait();
+                let fresh = alloc_ref_id();
+                let next = alloc_ref_id();
+                (cached, fresh, next)
+            };
+            let first = scope.spawn(mint);
+            let second = scope.spawn(mint);
+            ready.wait();
+            let floor = current_ref_id_watermark() + 1;
+            advance_ref_id_past(floor);
+            advanced.wait();
+            let (cached_a, fresh_a, next_a) = first.join().unwrap();
+            let (cached_b, fresh_b, next_b) = second.join().unwrap();
+            assert!(cached_a < floor && cached_b < floor);
+            let aligned = (floor + BLOCK - 1) & !(BLOCK - 1);
+            assert!(fresh_a >= aligned && fresh_b >= aligned);
+            assert_eq!(fresh_a % BLOCK, 0);
+            assert_eq!(fresh_b % BLOCK, 0);
+            assert_ne!(fresh_a, fresh_b);
+            assert_eq!(next_a, fresh_a + 1);
+            assert_eq!(next_b, fresh_b + 1);
+        });
     }
 
     #[test]
