@@ -649,10 +649,17 @@ pub struct Handshake {
 
 impl fmt::Debug for Handshake {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The machine's own role is the single role shown here. The local
+        // identity also carries a caller-supplied `HandshakeRole` that can
+        // disagree with it, so its name, creation and flags are printed
+        // individually without the role field.
         f.debug_struct("Handshake")
             .field("role", &self.role)
             .field("state", &self.state)
-            .field("local", &self.local)
+            .field("buffer_len", &self.buffer.len())
+            .field("local_name", &self.local.node_name)
+            .field("local_creation", &self.local.creation())
+            .field("local_dflags", &self.local.dflags)
             .field("peer_name", &self.peer_name)
             .field("peer_creation", &self.peer_creation)
             .field("peer_flags", &self.peer_flags)
@@ -783,7 +790,24 @@ impl Handshake {
     /// Bytes are consumed from `bytes` as complete handshake packets are
     /// parsed; any trailing bytes beyond the last complete packet are
     /// retained in the internal buffer.
+    ///
+    /// # Input custody
+    ///
+    /// A failed machine accepts no further input: [`Handshake::feed_bytes`]
+    /// returns immediately without buffering, mirroring
+    /// [`Connection::feed_bytes`](crate::Connection::feed_bytes), so nothing
+    /// accumulates against a dead exchange. A completed machine keeps
+    /// buffering, because bytes fed after
+    /// [`HandshakeEvent::HandshakeComplete`] may already belong to the
+    /// post-handshake stream and are handed to the connection by
+    /// [`Handshake::into_connection_with_remainder`]. A paused machine keeps
+    /// buffering so the frames that arrive while the adapter resolves the
+    /// pause are not lost.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<HandshakeEvent> {
+        if matches!(self.state, HandshakeState::Failed(_)) {
+            return Vec::new();
+        }
+
         // Keep the accumulator local so handlers can mutate the handshake
         // while frame bodies borrow directly from it. Advance a cursor across
         // complete frames and compact any unread suffix once before returning.
@@ -869,6 +893,11 @@ impl Handshake {
             let remaining = buffer.len() - consumed;
             buffer.copy_within(consumed.., 0);
             buffer.truncate(remaining);
+        }
+        if matches!(self.state, HandshakeState::Failed(_)) {
+            // A frame in this batch failed: drop the unread remainder
+            // instead of restoring it, matching the failed-input gate.
+            buffer.clear();
         }
         self.buffer = buffer;
         events
@@ -1723,7 +1752,13 @@ impl Handshake {
         dynamic_peer: bool,
     ) -> Vec<HandshakeEvent> {
         let mut events = Vec::new();
-        if self.up_pending && !dynamic_peer {
+        // A dynamic peer routes through name assignment, not the alive
+        // exchange: retire the inapplicable marker here so completion
+        // cannot request retirement of an old connection without this
+        // handshake having passed the matching simultaneous-connect
+        // transition.
+        self.up_pending &= !dynamic_peer;
+        if self.up_pending {
             // Simultaneous-connect / up_pending path (dist_util.erl do_alive/1
             // ~line 385-388): send "alive" to ask the initiator whether to
             // proceed, then wait for its reply in AwaitingAliveReply.

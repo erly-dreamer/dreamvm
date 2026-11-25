@@ -3134,6 +3134,94 @@ fn mark_up_pending_after_feed_bytes_is_no_op() {
     );
 }
 
+/// A dynamic peer never passes through the alive exchange, so its
+/// handshake must complete normally: the inapplicable up_pending marker
+/// must not turn a valid challenge_reply into a WaitPending retirement
+/// request.
+#[test]
+fn dynamic_peer_up_pending_completes_without_wait_pending() {
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let cookie = "cookie";
+    let acc_challenge: u32 = 77;
+    let mut hs = Handshake::with_accept_challenge(local, cookie, acc_challenge);
+    hs.mark_up_pending();
+
+    // A dynamic initiator announces NAME_ME with a host-only name.
+    let flags_with_name_me = DFlags::default().set(DFlag::NameMe).bits();
+    let send_name = build_send_name(flags_with_name_me, 0, "myhost");
+    let events = hs.feed_bytes(&send_name);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::DynamicPeerName { .. })),
+        "expected DynamicPeerName; got {events:?}"
+    );
+
+    // Assign the concrete identity: named: status + challenge, no alive frame.
+    let assigned = NodeName::parse("dyn@myhost").unwrap();
+    let events = hs.assign_dynamic_peer(assigned, 44);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::WriteBytes(b) if b[2] == b's' && &b[3..] == b"alive")),
+        "dynamic peer must skip the alive exchange; got {events:?}"
+    );
+
+    // A valid challenge_reply completes the handshake without WaitPending.
+    let reply = build_challenge_reply(5, &test_digest(cookie, acc_challenge));
+    let events = hs.feed_bytes(&reply);
+    assert!(
+        matches!(hs.state(), HandshakeState::Complete),
+        "dynamic-peer handshake must complete normally; got {:?} / {events:?}",
+        hs.state()
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, HandshakeEvent::WaitPending { .. })),
+        "retirement must not be requested without the alive transition; got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::HandshakeComplete { .. })),
+        "expected HandshakeComplete; got {events:?}"
+    );
+}
+
+/// A failed handshake accepts no further input: feeding bytes into a dead
+/// exchange must not accumulate retained storage.
+#[test]
+fn failed_handshake_retains_no_new_input() {
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", 1);
+
+    // An unexpected tag fails the machine (Packet2 frame: len=1, body='X'),
+    // fed together with 1000 trailing bytes that belong to no complete
+    // frame yet. Neither the failure nor the unread tail of the batch may
+    // be retained.
+    let mut batch = vec![0u8, 1, b'X'];
+    batch.extend(vec![b'z'; 1000]);
+    let events = hs.feed_bytes(&batch);
+    assert!(
+        matches!(hs.state(), HandshakeState::Failed(_)),
+        "unexpected tag must fail the handshake; got {:?} / {events:?}",
+        hs.state()
+    );
+    let debug = format!("{hs:?}");
+    assert!(
+        debug.contains("buffer_len: 0"),
+        "the unread tail of a failed batch must not be retained, got: {debug}"
+    );
+
+    // Further input must not accumulate in the retained buffer either.
+    let more = vec![b'w'; 1000];
+    assert!(hs.feed_bytes(&more).is_empty());
+    let debug = format!("{hs:?}");
+    assert!(
+        debug.contains("buffer_len: 0"),
+        "a failed handshake must retain no new input, got: {debug}"
+    );
+}
+
 /// `mark_up_pending` has no effect on an initiator handshake.
 #[test]
 fn mark_up_pending_on_initiator_is_no_op() {
