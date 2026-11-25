@@ -17,8 +17,9 @@
 //!
 //! Each binding is one pool block. Replacing or erasing it retires the block, as
 //! `delete_tuple` queues its literal area: the literal-area collector has every process
-//! copy what it holds out of the block before the pool frees it, and the block's cold
-//! handles with it. A binding whose value is immediate needs no collector, since no
+//! copy what it holds out of the block before the pool frees it. A copy of a cold
+//! handle keeps its own custody, including when a write copies another binding.
+//! A binding whose value is immediate needs no collector, since no
 //! process can hold a pointer into it (keys are only ever handed out as copies): its
 //! block is freed once the last table snapshot holding it drops, so no lookup still
 //! comparing its key can read a reused range.
@@ -28,8 +29,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use dreamvm_core_word::{
-    ATOM_OK, AtomTable, HDR_COLD_HANDLE, HDR_SUBTAG_MASK, RawWord, SPACE_DETACHED, SPACE_LITERAL,
-    TAG_CONS, TAG_HEADER, TAG_MASK,
+    ATOM_OK, AtomTable, RawWord, SPACE_DETACHED, SPACE_LITERAL, TAG_CONS, TAG_HEADER, TAG_MASK,
 };
 
 use crate::cold_resources::{ColdHandleId, ColdRef, cold_handle_key};
@@ -292,7 +292,25 @@ impl CorePersistentTermTable {
                 &[key, value],
                 &mut words,
                 SPACE_LITERAL,
-                &mut |cold| push_unique(&mut cold_refs, cold),
+                &mut |word, slot, generation| {
+                    if word.is_direct_ptr() && word.ptr_space() == SPACE_LITERAL {
+                        if let Some(carriers) = self
+                            .literals
+                            .cold_carriers(heap.lit_version, word.ptr_index())
+                        {
+                            for cold in carriers.iter().filter(|cold| {
+                                let id = cold.id();
+                                id.slot_idx == slot && id.generation == generation
+                            }) {
+                                push_unique(&mut cold_refs, cold);
+                            }
+                        }
+                    } else {
+                        for cold in heap.cold.carriers(slot, generation) {
+                            push_unique(&mut cold_refs, cold);
+                        }
+                    }
+                },
             )?;
             let cold_refs: Arc<[ColdRef]> = Arc::from(cold_refs);
             let words_len = words.len();
@@ -446,7 +464,13 @@ fn copy_literal_to_heap(
         return Ok(literal);
     }
     let mut words: EtsWordVec = Vec::new_in(OriginAlloc::new());
-    let root = copy_terms_into(heap, &[literal], &mut words, SPACE_DETACHED, &mut |_| {})?[0];
+    let root = copy_terms_into(
+        heap,
+        &[literal],
+        &mut words,
+        SPACE_DETACHED,
+        &mut |_, _, _| {},
+    )?[0];
     let mut row_cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
     row_cold.extend(cold_refs.iter().cloned());
     let row = DetachedRow::from_parts(words, Vec::new_in(OriginAlloc::new()), row_cold, root);
@@ -469,14 +493,14 @@ fn object_tag(w: RawWord) -> Option<u64> {
 /// This is `copy_shared_perform` with `copy_literals` set: a runtime object reached
 /// twice is copied once, while every occurrence of a `SPACE_LITERAL` object is copied
 /// flat. Off-heap binaries become heap binaries, the layout module literals already
-/// use, and `on_cold` sees each cold handle's custody so the copy can keep it alive.
+/// use, and `on_cold` receives each cold handle's source word and custody key.
 /// The copy is a breadth-first scan of `out`, so deep terms use no recursion.
 fn copy_terms_into<A: Allocator>(
     heap: &HeapMut<'_>,
     roots: &[RawWord],
     out: &mut Vec<RawWord, A>,
     space: usize,
-    on_cold: &mut dyn FnMut(&ColdRef),
+    on_cold: &mut dyn FnMut(RawWord, u32, u32),
 ) -> Result<Vec<RawWord>, HeapErr> {
     let mut memo: HashMap<u64, RawWord> = HashMap::new();
     let mut scan = out.len();
@@ -509,7 +533,7 @@ fn place_object<A: Allocator>(
     out: &mut Vec<RawWord, A>,
     space: usize,
     memo: &mut HashMap<u64, RawWord>,
-    on_cold: &mut dyn FnMut(&ColdRef),
+    on_cold: &mut dyn FnMut(RawWord, u32, u32),
 ) -> Result<RawWord, HeapErr> {
     let Some(tag) = object_tag(w) else {
         return Ok(w);
@@ -542,10 +566,8 @@ fn place_object<A: Allocator>(
             pack_bytes_le_into_slice(&mut out[data..], bytes);
         } else {
             let obj = tail.get(..layout.total_words).ok_or(HeapErr::BadArg)?;
-            if (hdr.0 & HDR_SUBTAG_MASK) == HDR_COLD_HANDLE
-                && let Some((slot, generation)) = cold_handle_key(obj)
-            {
-                heap.cold.carriers(slot, generation).for_each(&mut *on_cold);
+            if let Some((slot, generation)) = cold_handle_key(obj) {
+                on_cold(w, slot, generation);
             }
             out.extend_from_slice(obj);
         }
@@ -560,6 +582,7 @@ fn place_object<A: Allocator>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cold_resources::{SharedColdResourceTable, alloc_cold_handle_in_heap};
     use crate::region::RegionOwner;
     use dreamvm_core_word::SPACE_YOUNG;
 
@@ -567,6 +590,60 @@ mod tests {
         let table = CorePersistentTermTable::new();
         let owner = RegionOwner::with_literals(64, 64, table.literals().snapshot());
         (table, owner)
+    }
+
+    #[test]
+    fn copied_literal_keys_and_values_keep_their_cold_handles() {
+        let (table, mut writer) = table_and_heap();
+        let resources = SharedColdResourceTable::new();
+        let key_source = RawWord::atom(7);
+        let value_source = RawWord::atom(8);
+        writer
+            .with_heap_mut(|heap| {
+                for source in [key_source, value_source] {
+                    let cold = resources.alloc_resource(source);
+                    let handle = alloc_cold_handle_in_heap(heap, &cold);
+                    let value = heap.alloc_tuple(&[handle]);
+                    table.put(heap, source, value).unwrap();
+                }
+            })
+            .unwrap();
+        drop(writer);
+
+        let mut reader = RegionOwner::with_literals(64, 0, table.literals().snapshot());
+        let ((key, value), _) = reader
+            .with_heap_mut(|heap| {
+                (
+                    table.get(heap, key_source).unwrap(),
+                    table.get(heap, value_source).unwrap(),
+                )
+            })
+            .unwrap();
+        reader
+            .with_heap_mut(|heap| {
+                assert!(heap.cold.is_empty());
+                table.put(heap, key, value).unwrap();
+                assert!(table.erase(heap, key_source));
+                assert!(table.erase(heap, value_source));
+            })
+            .unwrap();
+        drop(reader);
+
+        assert!(table.literals().switch_area());
+        assert!(table.literals().switch_area());
+        assert!(!table.literals().switch_area());
+        assert_eq!(
+            resources.live_count(),
+            2,
+            "the new binding owns both handles"
+        );
+        let snap = table.snapshot();
+        assert_eq!(snap.entries[0].cold_refs.len(), 2);
+        drop(snap);
+        assert_eq!(table.erase_all(), 1);
+        assert!(table.literals().switch_area());
+        assert!(!table.literals().switch_area());
+        assert_eq!(resources.live_count(), 0);
     }
 
     #[test]

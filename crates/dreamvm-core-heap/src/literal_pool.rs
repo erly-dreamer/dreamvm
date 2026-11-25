@@ -49,7 +49,8 @@
 //! snapshot predates the last reclaim, [`LiteralSnapshot::release_hazards`] finds each
 //! of its literal pointers that falls in the active area, in a freed range, or in a
 //! block born after the message's snapshot, and the receiver copies those words out of
-//! the message's own snapshot ([`crate::literal_release`]).
+//! the message's own snapshot ([`crate::literal_release`]). The snapshot also
+//! keeps the cold carriers for its block generations alive through that copy.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -154,6 +155,13 @@ struct PoolState {
     stats: LiteralPoolStats,
 }
 
+impl PoolState {
+    fn block_at(&self, idx: usize) -> Option<&Block> {
+        let (&start, block) = self.blocks.range(..=idx).next_back()?;
+        (idx < start + block.len).then_some(block)
+    }
+}
+
 /// Counters a measurement reads from [`LiteralPool::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LiteralPoolStats {
@@ -228,6 +236,28 @@ struct SnapshotInner {
     words: LiteralWords,
     version: u64,
     pool: Option<Arc<PoolShared>>,
+    cold_blocks: Box<[SnapshotColdBlock]>,
+}
+
+#[derive(Clone)]
+struct SnapshotColdBlock {
+    start: usize,
+    end: usize,
+    cold: Arc<[ColdRef]>,
+}
+
+impl SnapshotColdBlock {
+    fn capture(blocks: &BTreeMap<usize, Block>) -> Box<[Self]> {
+        blocks
+            .iter()
+            .filter(|(_, block)| !block.cold.is_empty())
+            .map(|(&start, block)| Self {
+                start,
+                end: start + block.len,
+                cold: Arc::clone(&block.cold),
+            })
+            .collect()
+    }
 }
 
 /// An immutable published view of a literal pool, the words a heap's
@@ -289,6 +319,7 @@ impl LiteralSnapshot {
             words: LiteralWords::Static(slice),
             version: 0,
             pool: None,
+            cold_blocks: Box::default(),
         }))
     }
 
@@ -302,6 +333,7 @@ impl LiteralSnapshot {
             words: LiteralWords::Shared(words),
             version: 0,
             pool: None,
+            cold_blocks: Box::default(),
         }))
     }
 
@@ -318,6 +350,7 @@ impl LiteralSnapshot {
             words: LiteralWords::Boxed(words),
             version: 0,
             pool: None,
+            cold_blocks: Box::default(),
         }))
     }
 
@@ -329,6 +362,7 @@ impl LiteralSnapshot {
             words: LiteralWords::Boxed(words.into_boxed_slice()),
             version: self.0.version,
             pool: None,
+            cold_blocks: self.0.cold_blocks.clone(),
         }))
     }
 
@@ -371,7 +405,7 @@ impl LiteralSnapshot {
         let pool = self.0.pool.as_ref()?;
         Some(ReleaseHazards {
             state: pool.lock(),
-            version: self.0.version,
+            snapshot: &self.0,
         })
     }
 }
@@ -379,34 +413,36 @@ impl LiteralSnapshot {
 /// The pool's release state as seen by one snapshot's holder.
 pub struct ReleaseHazards<'a> {
     state: MutexGuard<'a, PoolState>,
-    version: u64,
+    snapshot: &'a SnapshotInner,
 }
 
 impl ReleaseHazards<'_> {
-    fn block_at(&self, idx: usize) -> Option<(usize, &Block)> {
-        let (&start, block) = self.state.blocks.range(..=idx).next_back()?;
-        (idx < start + block.len).then_some((start, block))
-    }
-
     /// Whether the holder must copy the literal at `idx` instead of sharing it: it lies
     /// in the active area, in a freed range, or in a block born after the snapshot.
     #[must_use]
     pub fn must_copy(&self, idx: usize) -> bool {
-        match self.block_at(idx) {
+        match self.state.block_at(idx) {
             None => idx != 0,
-            Some((_, block)) => block.born > self.version || block.state == BlockState::Active,
+            Some(block) => block.born > self.snapshot.version || block.state == BlockState::Active,
         }
     }
 
-    /// The cold-handle carriers and binary payloads of the block still holding `idx`.
+    /// The carriers for this snapshot's block at `idx`, with its binary cache when
+    /// that generation is still present in the pool.
     #[must_use]
     pub fn block_sources(&self, idx: usize) -> (Arc<[ColdRef]>, Arc<LiteralBinCache>) {
-        match self.block_at(idx) {
-            Some((_, block)) if block.born <= self.version => {
-                (Arc::clone(&block.cold), Arc::clone(&block.bins))
-            }
-            _ => (Arc::from([]), Arc::default()),
+        if let Some(block) = self.state.block_at(idx)
+            && block.born <= self.snapshot.version
+        {
+            return (Arc::clone(&block.cold), Arc::clone(&block.bins));
         }
+        let blocks = &self.snapshot.cold_blocks;
+        let after = blocks.partition_point(|block| block.start <= idx);
+        let cold = blocks[..after]
+            .last()
+            .filter(|block| idx < block.end)
+            .map_or_else(|| Arc::from([]), |block| Arc::clone(&block.cold));
+        (cold, Arc::default())
     }
 }
 
@@ -508,6 +544,7 @@ impl LiteralPool {
             words: LiteralWords::Boxed(words.into_boxed_slice()),
             version: 1,
             pool: Some(Arc::clone(&shared)),
+            cold_blocks: Box::default(),
         }));
         Self {
             shared,
@@ -600,6 +637,7 @@ impl LiteralPool {
             free.insert(cursor, gap);
             free_by_len.insert((gap, cursor));
         }
+        let cold_blocks = SnapshotColdBlock::capture(&blocks);
         let shared = Arc::new(PoolShared {
             hazard_floor: AtomicU64::new(0),
             notifications: AtomicUsize::new(0),
@@ -620,6 +658,7 @@ impl LiteralPool {
             words: pub_words,
             version: 1,
             pool: Some(Arc::clone(&shared)),
+            cold_blocks,
         }));
         Self {
             shared,
@@ -669,6 +708,7 @@ impl LiteralPool {
                 words: LiteralWords::Boxed(state.words.as_slice().into()),
                 version: state.version,
                 pool: Some(Arc::clone(&self.shared)),
+                cold_blocks: SnapshotColdBlock::capture(&state.blocks),
             }));
             self.published_version
                 .store(state.version, Ordering::Release);
@@ -693,6 +733,14 @@ impl LiteralPool {
     pub fn version(&self) -> u64 {
         let state = self.shared.lock();
         state.version + u64::from(state.dirty)
+    }
+
+    /// Custody for a literal read from a running heap. The collector keeps the
+    /// block in the pool until the process has copied its references out.
+    pub(crate) fn cold_carriers(&self, version: u64, idx: usize) -> Option<Arc<[ColdRef]>> {
+        let state = self.shared.lock();
+        let block = state.block_at(idx)?;
+        (block.born <= version).then(|| Arc::clone(&block.cold))
     }
 
     /// Inserts a self-contained block of `len` words. `place(base, words)` writes the
@@ -767,13 +815,16 @@ impl LiteralPool {
     /// lookup can reach it).
     pub fn release_now(&self, base: usize) {
         let mut state = self.shared.lock();
-        if state
-            .blocks
-            .get(&base)
-            .is_some_and(|b| b.state == BlockState::Live)
+        if let Some(block) = state.blocks.get(&base)
+            && block.state == BlockState::Live
         {
             // No pointer into the block ever left the pool, so no holder needs a check.
+            let published_cold = block.born <= state.version && !block.cold.is_empty();
             reclaim(&mut state, base, false);
+            if published_cold {
+                state.dirty = true;
+                let _ = self.publish_locked(&mut state);
+            }
         }
     }
 
@@ -866,9 +917,9 @@ fn remove_free(state: &mut PoolState, start: usize) -> Option<usize> {
 }
 
 /// Frees the block at `base`, merging its range with free neighbours and shrinking the
-/// arena when the range ends it. Dropping the block releases its cold handles. With
-/// `shared`, the block's literals may have left the pool, so a holder of a snapshot
-/// published before now checks its pointers from here on.
+/// arena when the range ends it. Published views retain their share of cold custody.
+/// With `shared`, the block's literals may have left the pool, so a holder of a
+/// snapshot published before now checks its pointers from here on.
 fn reclaim(state: &mut PoolState, base: usize, shared: bool) {
     let Some(block) = state.blocks.remove(&base) else {
         return;
@@ -977,6 +1028,35 @@ mod tests {
         pool.release_now(a.base);
         assert_eq!(pool.stats().arena_words, 1);
         assert_eq!(pool.stats().block_words, 0);
+    }
+
+    #[test]
+    fn immediate_release_replaces_the_published_custody() {
+        use crate::cold_resources::{SharedColdResourceTable, cold_handle_header};
+
+        let resources = SharedColdResourceTable::new();
+        let cold = resources.alloc_resource(17u64);
+        let id = cold.id();
+        let pool = LiteralPool::new();
+        let block = pool.insert(2, Arc::from([cold]), |_, words| {
+            words.copy_from_slice(&[
+                cold_handle_header(id.kind, id.generation),
+                RawWord(id.slot_idx as u64),
+            ]);
+        });
+        let held = pool.covering(block.version);
+        pool.release_now(block.base);
+        assert_eq!(
+            resources.live_count(),
+            1,
+            "the held snapshot still owns the handle"
+        );
+        drop(held);
+        assert_eq!(
+            resources.live_count(),
+            0,
+            "the published snapshot released the handle"
+        );
     }
 
     #[test]

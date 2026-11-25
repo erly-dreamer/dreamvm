@@ -442,6 +442,7 @@ impl RegionOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cold_resources::{SharedColdResourceTable, cold_handle_header};
     use crate::literal_pool::LiteralPool;
     use dreamvm_core_word::TAG_BOXED;
     use std::sync::Arc;
@@ -454,6 +455,61 @@ mod tests {
         pool.retire(block.base);
         assert!(pool.switch_area());
         pool.active_area().unwrap()
+    }
+
+    #[test]
+    fn delayed_literal_rescue_keeps_custody_after_range_reuse() {
+        let pool = LiteralPool::new();
+        let resources = SharedColdResourceTable::new();
+        let insert = |value| {
+            let cold = resources.alloc_resource(value);
+            let id = cold.id();
+            let block = pool.insert(2, Arc::from([cold]), |_, words| {
+                words.copy_from_slice(&[
+                    cold_handle_header(id.kind, id.generation),
+                    RawWord(id.slot_idx as u64),
+                ]);
+            });
+            (block, id)
+        };
+        let (old, id) = insert(17u64);
+        let in_flight = pool.covering(old.version);
+        let root = RawWord::direct(TAG_BOXED, SPACE_LITERAL, old.base);
+        pool.retire(old.base);
+        assert!(pool.switch_area());
+        assert!(!pool.switch_area());
+
+        let (replacement, _) = insert(29u64);
+        assert_eq!(replacement.base, old.base);
+        let mut receiver = RegionOwner::with_literals(64, 0, pool.covering(replacement.version));
+        let (cold, bins) = {
+            let hazards = in_flight.release_hazards().unwrap();
+            assert!(hazards.must_copy(root.ptr_index()));
+            hazards.block_sources(root.ptr_index())
+        };
+        copy_literal_term(
+            &mut receiver,
+            CopyTarget::Young { charge: true },
+            LiteralSource {
+                words: &in_flight,
+                cold: &cold,
+                bins: &bins,
+            },
+            root,
+            None,
+        );
+        drop((in_flight, cold));
+        assert!(
+            resources
+                .get_resource_arc::<u64>(id.slot_idx, id.generation)
+                .is_some()
+        );
+        drop(receiver);
+        assert!(
+            resources
+                .get_resource_arc::<u64>(id.slot_idx, id.generation)
+                .is_none()
+        );
     }
 
     #[test]
