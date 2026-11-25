@@ -116,21 +116,19 @@ fn drive<G: GenServer>(
     stub: &mut StubSubstrate,
     timer: &mut TimeoutTimer,
     pid: &Pid,
-    event: SubstrateEvent,
+    mut event: SubstrateEvent,
     state: G::State,
 ) -> Option<G::State> {
-    let event = match timer.intercept(stub, pid, event) {
-        // A stale timer fire is dropped -- state is untouched.
-        TimerVerdict::Stale => return Some(state),
-        TimerVerdict::Deliver(event) => *event,
-    };
+    if matches!(timer.intercept(stub, pid, &mut event), TimerVerdict::Stale) {
+        return Some(state);
+    }
     match apply_outcome(stub, dispatch_event::<G>(event, state)) {
         ApplyResult::Continue(next) => Some(next),
         ApplyResult::ContinueTimeout {
             state: next,
             after_ms,
         } => {
-            timer.arm(stub, pid, after_ms);
+            timer.arm(stub, pid, after_ms).expect("arm test timer");
             Some(next)
         }
         ApplyResult::Hibernate(next) => Some(next),
@@ -301,7 +299,7 @@ fn timeout_zero_fires_immediately_when_mailbox_empty() {
     let mut timer = TimeoutTimer::new();
 
     // Arm a 0 ms timeout directly (the leg a `{noreply, State, 0}` return takes).
-    timer.arm(&mut stub, &pid, 0);
+    timer.arm(&mut stub, &pid, 0).expect("arm test timer");
     assert!(timer.is_armed());
 
     // The mailbox is empty; the 0 ms deadline is already reached.
@@ -323,7 +321,7 @@ fn timeout_zero_yields_to_a_queued_message() {
     let (pid, state) = spawn_probed(&mut stub, "probe");
     let mut timer = TimeoutTimer::new();
 
-    timer.arm(&mut stub, &pid, 0);
+    timer.arm(&mut stub, &pid, 0).expect("arm test timer");
 
     // A queued message is processed first -- it cancels the 0 ms timeout.
     let state = drive::<Probed>(&mut stub, &mut timer, &pid, cast("poke"), state).unwrap();
@@ -354,7 +352,9 @@ fn stale_timer_fire_is_dropped() {
     // Arm timeout #1, then let it fire (capture its {timeout, Ref1, _}) -- but
     // do NOT yet deliver the fire. Re-arm a fresh timeout #2 by delivering a
     // cast(arm); the pending ref is now Ref2.
-    timer.arm(&mut stub, &pid, TIMEOUT_MS);
+    timer
+        .arm(&mut stub, &pid, TIMEOUT_MS)
+        .expect("arm test timer");
     let stale = take_timer_fires(&mut stub, TIMEOUT_MS);
     assert_eq!(stale.len(), 1, "timeout #1 fired");
 
@@ -395,6 +395,27 @@ fn sys_message_leaves_the_timeout_armed() {
 
     // A sys get_state arrives. The default handle_sys ignores it; crucially the
     // timeout survives.
+    use dreamvm_core_actor::substrate::{SpawnMfa, SpawnOpts, SpawnRequest};
+    let spawn = SubstrateEvent::SpawnRequest {
+        request: Box::new(SpawnRequest {
+            from: pid.clone(),
+            ref_: stub.local_ref(),
+            group_leader: pid.clone(),
+            mfa: SpawnMfa {
+                module: Atom::known("mod"),
+                function: Atom::known("fun"),
+                arity: 0,
+            },
+            args: Term::Nil,
+            opts: SpawnOpts::default(),
+            trace_token: None,
+        }),
+    };
+    let state = drive::<Probed>(&mut stub, &mut timer, &pid, spawn, state).unwrap();
+    assert!(
+        timer.is_armed(),
+        "an ignored transport event preserves the timeout"
+    );
     let sys = SubstrateEvent::SysCall {
         from_pid: Pid::new(Atom::known("caller@stub"), 9, 0, 1),
         tag: GenCallTag::Mref(Ref::new(Atom::known("caller@stub"), 1, &[3, 0, 0]).unwrap()),
@@ -463,7 +484,9 @@ fn init_timeout_arms_before_the_first_message() {
 
     // Arm it, exactly as a drive loop does on entry.
     let mut timer = TimeoutTimer::new();
-    timer.arm(&mut stub, &pid, TIMEOUT_MS);
+    timer
+        .arm(&mut stub, &pid, TIMEOUT_MS)
+        .expect("arm test timer");
 
     let fires = take_timer_fires(&mut stub, TIMEOUT_MS);
     assert_eq!(fires.len(), 1);
@@ -483,8 +506,7 @@ fn init_timeout_arms_before_the_first_message() {
 /// (the timer-contract's `TimerError::Unsupported` case). This is the shape the
 /// shipped erly node runtimes take -- they host no wheel.
 #[test]
-#[should_panic(expected = "no timer engine")]
-fn arm_on_timerless_substrate_panics() {
+fn arm_on_timerless_substrate_returns_error() {
     // A substrate that hosts no wheel: it inherits the trait's start_timer /
     // cancel_timer `Unsupported` defaults. Only the owner pid is needed, minted
     // from a stub; every other op is unreachable on the arm path.
@@ -496,7 +518,7 @@ fn arm_on_timerless_substrate_panics() {
             unimplemented!()
         }
         fn local_ref(&mut self) -> Ref {
-            unimplemented!()
+            Ref::new(Atom::known("host@stub"), 1, &[1, 0, 0]).unwrap()
         }
         fn spawn_local(&mut self, _o: SpawnOptions) -> Result<(Pid, ()), Self::Error> {
             unimplemented!()
@@ -580,7 +602,46 @@ fn arm_on_timerless_substrate_panics() {
 
     let owner = Pid::new(Atom::known("host@stub"), 1, 0, 1);
     let mut timer = TimeoutTimer::new();
-    // Panics: the substrate has no timer engine, and a requested timeout must
-    // never be silently dropped.
-    timer.arm(&mut NoWheel, &owner, TIMEOUT_MS);
+    assert!(matches!(
+        timer.arm(&mut NoWheel, &owner, TIMEOUT_MS),
+        Err(dreamvm_core_actor::substrate::TimerError::Unsupported)
+    ));
+    assert!(!timer.is_armed());
+
+    let mut stub = StubSubstrate::new("host@stub");
+    timer
+        .arm(&mut stub, &owner, TIMEOUT_MS)
+        .expect("initial arm");
+    assert!(matches!(
+        timer.arm(&mut NoWheel, &owner, TIMEOUT_MS),
+        Err(dreamvm_core_actor::substrate::TimerError::Unsupported)
+    ));
+    assert!(
+        timer.is_armed(),
+        "failed replacement preserves the prior timeout"
+    );
+}
+
+#[test]
+fn foreign_timer_message_reaches_handle_info() {
+    let mut stub = StubSubstrate::new("host@stub");
+    let (pid, state) = spawn_probed(&mut stub, "probe");
+    let mut timer = TimeoutTimer::new();
+    let state = drive::<Probed>(&mut stub, &mut timer, &pid, cast("arm"), state).unwrap();
+    let other_ref = stub.local_ref();
+    let foreign = Term::Tuple(vec![
+        Term::Atom(Atom::known("timeout")),
+        Term::Reference(other_ref),
+        Term::Atom(Atom::known("$gen_timeout")),
+    ]);
+    let state = drive::<Probed>(
+        &mut stub,
+        &mut timer,
+        &pid,
+        SubstrateEvent::Message(foreign),
+        state,
+    )
+    .unwrap();
+    assert_eq!(state.other_infos, 1);
+    assert!(!timer.is_armed());
 }

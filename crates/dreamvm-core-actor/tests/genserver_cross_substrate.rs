@@ -528,3 +528,43 @@ fn add(n: u8) -> Term {
 fn cast(msg: Term) -> SubstrateEvent {
     SubstrateEvent::Message(Term::Tuple(vec![Term::Atom(Atom::known("$gen_cast")), msg]))
 }
+
+#[test]
+fn startup_callback_unwind_frees_registration_and_slot() {
+    struct PanicAtStartup;
+    impl GenServer for PanicAtStartup {
+        type State = ();
+        fn init(args: Term) -> Result<Self::State, Term> {
+            assert_ne!(args, Term::Nil, "init unwind");
+            Ok(())
+        }
+        fn init_timeout(_state: &Self::State) -> dreamvm_core_actor::genserver::Timeout {
+            panic!("init_timeout unwind");
+        }
+        fn handle_call(state: Self::State, _e: GenCallEnvelope) -> CallReply<Self::State> {
+            CallReply::Reply {
+                reply_term: Term::Nil,
+                state,
+            }
+        }
+        fn handle_cast(state: Self::State, _m: Term) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+        fn handle_info(state: Self::State, _m: Term) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+    }
+    let mut stub = StubSubstrate::new("host@stub");
+    let name = Atom::known("doomed");
+    let baseline = stub.live_count();
+    for args in [Term::Nil, Term::SmallInteger(1)] {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            spawn_genserver::<PanicAtStartup, _>(&mut stub, name.clone(), args, |_, _, _, _| {
+                panic!("unexpected driver")
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(stub.live_count(), baseline);
+        assert_eq!(stub.whereis(&name), None);
+    }
+}

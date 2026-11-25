@@ -17,11 +17,9 @@
 //! (gen_server.erl:2373-2388): the same real-timer-plus-real-message shape a
 //! custom substrate is forced into.
 //!
-//! The engine lives substrate-side: only a substrate that honours
-//! [`NodeSubstrate::start_timer`] can support receive-timeouts. The shipped
-//! erly node runtimes inherit the trait's [`TimerError::Unsupported`] default,
-//! so a Rust gen_server that returns a timeout on them fails loud at
-//! [`TimeoutTimer::arm`] rather than silently dropping the requested timeout.
+//! A custom substrate supplies the timer engine through
+//! [`NodeSubstrate::start_timer`]. The drive loop receives any arm error so it
+//! can handle it under its own shutdown policy.
 
 use crate::substrate::{NodeSubstrate, SubstrateEvent, TimerError};
 use erly_etf::Term;
@@ -51,41 +49,21 @@ pub enum Timeout {
     },
 }
 
-/// The private third element of a gen_server receive-timeout timer message.
-///
-/// A self-armed timeout is delivered wrapped as `{timeout, Ref, $gen_timeout}`
-/// (the [`NodeSubstrate::start_timer`] `wrapped = true` shape). The sentinel
-/// lets a drive loop tell its own receive-timeout fire from an arbitrary user
-/// message or another party's `erlang:start_timer` delivery, the role OTP's
-/// per-server `Tag` plays in `{timeout, TRef, Tag}` (gen_server.erl:2380-2384).
-///
-/// OTP's `Tag` is a per-process unique ref; a fixed private atom is weaker in
-/// theory but equivalent in practice: receive-timeouts are armed **to self** by
-/// the drive loop alone, so only this server's own fires ever carry it, and the
-/// live-vs-stale decision turns on the ref, not the sentinel.
-fn timeout_sentinel() -> Atom {
-    Atom::known("$gen_timeout")
-}
-
 fn timeout_atom() -> Atom {
     Atom::known("timeout")
 }
 
-/// If `term` is a self-armed receive-timeout fire (`{timeout, Ref,
-/// $gen_timeout}`), return its ref. A user's own `{timeout, Ref, Msg}` (from
-/// `erlang:start_timer`) carries the user's `Msg`, not the sentinel, so it is
-/// **not** recognised here and flows to `handle_info` unchanged.
-fn decode_timeout_fire(term: &Term) -> Option<Ref> {
-    let els = match term {
-        Term::Tuple(e) if e.len() == 3 => e,
-        _ => return None,
+/// Read a wrapped timer fire carrying this server's private tag.
+fn decode_timeout_fire<'a>(term: &'a Term, tag: &Ref) -> Option<&'a Ref> {
+    let Term::Tuple(elements) = term else {
+        return None;
     };
-    match (&els[0], &els[1], &els[2]) {
-        (Term::Atom(head), Term::Reference(r), Term::Atom(sentinel))
-            if head == &timeout_atom() && sentinel == &timeout_sentinel() =>
-        {
-            Some(r.clone())
-        }
+    match elements.as_slice() {
+        [
+            Term::Atom(head),
+            Term::Reference(timer),
+            Term::Reference(owner_tag),
+        ] if head == &timeout_atom() && owner_tag == tag => Some(timer),
         _ => None,
     }
 }
@@ -95,17 +73,9 @@ fn decode_timeout_fire(term: &Term) -> Option<Ref> {
 pub enum TimerVerdict {
     /// Dispatch this event through the callbacks as usual.
     ///
-    /// For a live receive-timeout fire this carries the synthesised
-    /// `SubstrateEvent::Message(timeout)`; OTP delivers the bare atom
-    /// `timeout` to `handle_info`, indistinguishable from a real message, so the
-    /// drive loop dispatches it exactly like one.
-    ///
-    /// The event is boxed to keep this variant's stack footprint near the
-    /// dataless `Stale` arm (`SubstrateEvent` is large), the same reason
-    /// [`ApplyResult::StopWithReply`](crate::genserver::ApplyResult) boxes its envelope;
-    /// `TimerVerdict` is consumed immediately in the drive loop, so the
-    /// indirection is negligible.
-    Deliver(Box<SubstrateEvent>),
+    /// A live receive-timeout fire has been replaced in place with
+    /// `SubstrateEvent::Message(timeout)`.
+    Deliver,
     /// A stale timer fire raced in after its timeout was superseded or
     /// cancelled: drop it (OTP's `{timeout, _Stale, Tag}` no-op,
     /// gen_server.erl:2382-2384).
@@ -122,12 +92,13 @@ pub enum TimerVerdict {
 #[derive(Debug, Default)]
 pub struct TimeoutTimer {
     pending: Option<Ref>,
+    tag: Option<Ref>,
 }
 
 impl TimeoutTimer {
     /// A fresh tracker with no pending timeout.
     pub fn new() -> Self {
-        Self { pending: None }
+        Self::default()
     }
 
     /// Whether a receive-timeout is currently armed (test / introspection aid).
@@ -138,33 +109,35 @@ impl TimeoutTimer {
     /// Arbitrate an inbound event against the pending receive-timeout, applying
     /// OTP's `decode_msg` timer rules (gen_server.erl:2373-2388):
     ///
-    /// - this server's **live** fire (`{timeout, Ref, sentinel}`, `Ref` matches
-    ///   the pending timer) -> [`TimerVerdict::Deliver`] of the synthesised
+    /// - this server's **live** fire (`{timeout, Ref, Tag}`, `Ref` matches
+    ///   the pending timer) -> [`TimerVerdict::Deliver`] with the synthesised
     ///   `timeout` info message; the pending timer is spent, so it is cleared.
-    /// - a **stale** fire (sentinel matches, ref does not) ->
+    /// - a **stale** fire (the server tag matches, ref does not) ->
     ///   [`TimerVerdict::Stale`]; drop it, matching OTP's `{timeout, _Stale,
     ///   Tag} -> loop(...)` no-op.
     /// - a `SysCall` -> [`TimerVerdict::Deliver`] **without** cancelling: OTP
     ///   threads the `Timer` through system-message handling unchanged
     ///   (`system_continue` resumes `loop/5` with the same `Timer`), so a `sys`
     ///   message never disarms a pending receive-timeout.
+    /// - a `SpawnRequest` is transport work ignored by the GenServer, so it
+    ///   also preserves the timer.
     /// - any other message -> cancel the pending timer (OTP `decode_msg`'s `_ ->
     ///   cancel_timer(Timer)`) and [`TimerVerdict::Deliver`].
     pub fn intercept<S: NodeSubstrate>(
         &mut self,
         substrate: &mut S,
         owner: &Pid,
-        event: SubstrateEvent,
+        event: &mut SubstrateEvent,
     ) -> TimerVerdict {
-        if let SubstrateEvent::Message(term) = &event
-            && let Some(fire_ref) = decode_timeout_fire(term)
+        if let SubstrateEvent::Message(term) = &*event
+            && let Some(tag) = &self.tag
+            && let Some(fire_ref) = decode_timeout_fire(term, tag)
         {
             return match &self.pending {
-                Some(pending) if pending == &fire_ref => {
+                Some(pending) if pending == fire_ref => {
                     self.pending = None;
-                    TimerVerdict::Deliver(Box::new(SubstrateEvent::Message(Term::Atom(
-                        timeout_atom(),
-                    ))))
+                    *event = SubstrateEvent::Message(Term::Atom(timeout_atom()));
+                    TimerVerdict::Deliver
                 }
                 _ => TimerVerdict::Stale,
             };
@@ -172,49 +145,42 @@ impl TimeoutTimer {
 
         // A sys message is handled without touching the receive-timeout: OTP
         // resumes the loop with the same Timer after `sys:handle_system_msg`.
-        if matches!(event, SubstrateEvent::SysCall { .. }) {
-            return TimerVerdict::Deliver(Box::new(event));
+        if matches!(
+            event,
+            SubstrateEvent::SysCall { .. } | SubstrateEvent::SpawnRequest { .. }
+        ) {
+            return TimerVerdict::Deliver;
         }
 
         // Any other delivered message supersedes a pending timeout.
         self.cancel(substrate, owner);
-        TimerVerdict::Deliver(Box::new(event))
+        TimerVerdict::Deliver
     }
 
-    /// Arm a fresh receive-timeout `after_ms` out, delivering the atom `timeout`
-    /// to `owner`. Any still-pending timer is cancelled first (one timeout in
-    /// flight, matching OTP's single `after`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the substrate has no timer engine
-    /// ([`TimerError::Unsupported`]): a gen_server that returns a timeout on a
-    /// timer-less substrate is a **misconfiguration**, and failing loud beats
-    /// silently dropping a requested timeout. The drive loop has no error
-    /// channel to a callback that has already returned, so the panic surfaces
-    /// the misconfiguration at the arm site rather than losing the timeout.
-    /// Also panics on a substrate-side arm failure ([`TimerError::Substrate`]),
-    /// surfacing it rather than losing the timeout; on the shipped erly runtimes
-    /// this arm never runs (they report `Unsupported` first).
-    pub fn arm<S: NodeSubstrate>(&mut self, substrate: &mut S, owner: &Pid, after_ms: u64) {
-        self.cancel(substrate, owner);
-        match substrate.start_timer(
+    /// Arm a fresh receive timeout. If arming fails, the previous timeout
+    /// remains tracked. After success, cancellation of the prior timer is
+    /// best effort because its fire may already be queued.
+    pub fn arm<S: NodeSubstrate>(
+        &mut self,
+        substrate: &mut S,
+        owner: &Pid,
+        after_ms: u64,
+    ) -> Result<(), TimerError<S::Error>> {
+        let tag = self
+            .tag
+            .get_or_insert_with(|| substrate.local_ref())
+            .clone();
+        let timer = substrate.start_timer(
             owner.clone(),
             owner.clone(),
             after_ms,
-            Term::Atom(timeout_sentinel()),
+            Term::Reference(tag),
             true,
-        ) {
-            Ok(timer) => self.pending = Some(timer),
-            Err(TimerError::Unsupported) => panic!(
-                "gen_server returned a receive-timeout on a substrate with no timer engine \
-                 (NodeSubstrate::start_timer reported Unsupported); a receive-timeout requires \
-                 a timer-hosting substrate, not the shipped erly node runtimes"
-            ),
-            Err(TimerError::Substrate(e)) => {
-                panic!("gen_server receive-timeout arm failed at the substrate: {e}")
-            }
+        )?;
+        if let Some(prior) = self.pending.replace(timer) {
+            let _ = substrate.cancel_timer(owner.clone(), &prior);
         }
+        Ok(())
     }
 
     /// Cancel the pending timeout, if any. Best-effort: a `None` read-back means

@@ -409,7 +409,8 @@ pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueA
 /// 2. Call `G::init(init_args)` on the caller's thread. On failure, tear the
 ///    process down via [`NodeSubstrate::terminate_local`], which unregisters
 ///    the name AND frees the mailbox slot (exactly as OTP's `init_it/6` does),
-///    and return [`GenServerError::InitFailed`]. A bare `unregister` would leak
+///    and return [`GenServerError::InitFailed`]. Unwind from either startup
+///    callback also frees the slot before unwinding continues. A bare `unregister` would leak
 ///    one process slot per failed init under a supervisor restart loop.
 ///    **Simplification:** `init` runs on the caller's thread before step 3's
 ///    `thread_fn` call; OTP runs `init` inside the spawned `proc_lib` process.
@@ -453,19 +454,27 @@ pub fn spawn_genserver<G: GenServer, S: NodeSubstrate>(
         .spawn_local_named(name, options)
         .map_err(GenServerError::Substrate)?;
 
-    let state = match G::init(init_args) {
-        Ok(s) => s,
-        Err(reason) => {
-            // OTP's gen_server:init_it/6 unregisters the name AND exits the
-            // process on init failure (gen_server.erl:2249-2272), freeing the
-            // mailbox. `terminate_local` does both: a bare `unregister` would
-            // leave the subscribed mailbox slot leaked in the substrate.
-            substrate.terminate_local(&pid);
-            return Err(GenServerError::InitFailed { reason });
+    // Own the publication until both callbacks return successfully. Dropping
+    // the mailbox alone is not a teardown operation on every substrate.
+    struct Startup<'a, S: NodeSubstrate> {
+        substrate: &'a mut S,
+        pid: Option<&'a Pid>,
+    }
+    impl<S: NodeSubstrate> Drop for Startup<'_, S> {
+        fn drop(&mut self) {
+            if let Some(pid) = self.pid {
+                self.substrate.terminate_local(pid);
+            }
         }
+    }
+    let mut startup = Startup {
+        substrate,
+        pid: Some(&pid),
     };
-
+    let state = G::init(init_args).map_err(|reason| GenServerError::InitFailed { reason })?;
     let init_timeout = G::init_timeout(&state);
+    startup.pid = None;
+    drop(startup);
     thread_fn(mailbox, state, pid.clone(), init_timeout);
     Ok(pid)
 }

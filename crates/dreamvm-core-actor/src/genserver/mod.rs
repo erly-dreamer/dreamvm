@@ -119,9 +119,8 @@
 //! the reply application, and your drive loop owns the wait.
 //!
 //! The receive-timeout surface ([`Timeout`] / [`TimeoutTimer`]) requires a
-//! substrate that honours [`NodeSubstrate::start_timer`]; a substrate that
-//! reports timers as unsupported causes a callback returning a timeout to
-//! fail loud rather than silently dropping it.
+//! substrate that honours [`NodeSubstrate::start_timer`]. The drive loop
+//! handles the typed error from [`TimeoutTimer::arm`] if a timer cannot be started.
 
 mod callback;
 mod dispatch;
