@@ -4554,21 +4554,24 @@ impl PidSlotDirectory {
     }
 
     /// `erlang:system_info(process_count)`, clamped like `erts_ptab_count`.
+    ///
+    /// OTP's count includes the invalid entry a maximum-size table reserves on
+    /// creation and subtracts it again here; DREAM has no placeholder occupant,
+    /// so the live count is the admitted set, clamped to the reported capacity
+    /// the checked reservation admits.
     #[must_use]
     pub fn process_count(&self) -> usize {
         let limit = self.process_limit();
-        let mut live = self.live_actors.load(Ordering::Acquire);
-        let mut max = limit.table_size() as usize;
-        if limit.reported() != limit.table_size() {
-            max -= 1;
-            live = live.saturating_sub(1);
-        }
-        live.min(max)
+        self.live_actors
+            .load(Ordering::Acquire)
+            .min(limit.reported() as usize)
     }
 
     /// Reserves a pid for a new BEAM-visible or native process, or returns `None` when the
-    /// process table is full. OTP's `erts_ptab_new_element` admits the same way: increment
-    /// the count, then undo the increment when it exceeds the table size.
+    /// process table is full. As in OTP's `erts_ptab_new_element`, the count that
+    /// admission compares includes the entry a maximum-size table reserves, so the
+    /// checked capacity is [`ProcessLimit::reported`]: the same number
+    /// `process_count` and `process_limit` report.
     #[inline]
     pub fn try_reserve_pid_round_robin(&self) -> Option<(u16, RawWord, u32)> {
         self.try_reserve_pid(None)
@@ -4615,7 +4618,7 @@ impl PidSlotDirectory {
         {
             return None;
         }
-        let limit = self.process_limit.load(Ordering::Relaxed) as usize;
+        let limit = self.process_limit().reported() as usize;
         if self.live_actors.fetch_add(1, Ordering::AcqRel) >= limit {
             self.live_actors.fetch_sub(1, Ordering::AcqRel);
             if let Some(acct) = quota {
@@ -5463,6 +5466,10 @@ pub fn enqueue_exit_tuple(
 
 /// [`enqueue_exit_tuple`] that inserts the `{'EXIT', From, Reason}` message into the
 /// priority section of the mailbox when `priority` is set (`insert_prepared_prio_msg`).
+///
+/// An exit is a system notice and does not consult the isolate mailbox-depth quota
+/// (`check_mailbox_enqueue`), like OTP's exit signals: dropping it would leave a
+/// trapping receiver unaware that its link died. Ordinary sends admit there.
 pub fn enqueue_exit_tuple_ext(
     actor: &mut Actor,
     from_pid: RawWord,
@@ -5537,6 +5544,10 @@ pub fn enqueue_down_object_tuple_ext(
 
 /// [`enqueue_down_object_tuple_ext`] with the monitored object's type atom (`process` or
 /// `port`) as the third element.
+///
+/// A `'DOWN'` is a system notice and does not consult the isolate mailbox-depth
+/// quota (`check_mailbox_enqueue`): a monitor the observer still holds must
+/// deliver exactly one `'DOWN'`. Ordinary sends admit there.
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue_down_typed_tuple(
     observer: &mut Actor,

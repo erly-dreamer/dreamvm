@@ -58,3 +58,33 @@ fn process_count_is_clamped_like_erts_ptab_count() {
     assert_eq!(dir.process_count(), 1_024);
     assert_eq!(dir.try_reserve_pid_round_robin(), None);
 }
+
+/// OTP's `erts_ptab_init_table` counts the invalid entry a maximum-size table
+/// reserves, and `erts_ptab_count` subtracts it again; DREAM has no placeholder
+/// occupant, so a stable set of live actors reports its true size even under the
+/// maximum configured limit, whose reported capacity is one below the table.
+#[test]
+fn live_actors_report_their_true_count_under_the_maximum_limit() {
+    let dir = PidSlotDirectory::new(2, 10, 11, 12);
+    let limit = ProcessLimit::from_request(ProcessLimit::MAX_REQUEST).unwrap();
+    assert_ne!(
+        limit.reported(),
+        limit.table_size(),
+        "the maximum table hides one entry"
+    );
+    dir.set_process_limit(limit);
+    let mut pids = Vec::new();
+    for _ in 0..3 {
+        let (_, pid, _) = dir
+            .try_reserve_pid_round_robin()
+            .expect("a fresh table admits checked reservations");
+        pids.push(pid);
+    }
+    assert_eq!(
+        dir.process_count(),
+        3,
+        "the count is the live set, not one less"
+    );
+    dir.release_pid(pids.pop().unwrap());
+    assert_eq!(dir.process_count(), 2);
+}
