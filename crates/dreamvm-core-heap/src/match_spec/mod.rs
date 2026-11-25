@@ -4,8 +4,8 @@
 //! [`lint`] ports the compiler's checks and messages from OTP's
 //! `erl_db_util.c` and reads the spec where it sits in the process heap.
 //! [`CompiledMatchSpec`] and [`CompiledTraceMatchSpec`] compile a spec that
-//! passed them and run it against an ETS object or a trace event's arguments
-//! without copying the subject. [`test()`] is `erlang:match_spec_test/3`.
+//! passed them. Table specs borrow detached ETS rows. Trace evaluation first
+//! detaches the event's arguments. [`test()`] is `erlang:match_spec_test/3`.
 
 mod bif;
 mod compile;
@@ -27,9 +27,9 @@ use crate::region::{HeapErr, HeapMut};
 use compile::{Bif, Clause, Expr, Pat, Program};
 use run::{Matched, Mode, Run, Scratch, Stop};
 
-/// Maximum number of `$1..$N` binding slots supported by [`CompiledMatchSpecAccel`].
+/// Maximum number of distinct variable slots across all clauses of a native spec.
 pub const MS_JIT_MAX_SLOTS: usize = 32;
-/// Native `MatchSpec` return status: row did not match any clause (`0` allocations).
+/// Native `MatchSpec` return status: row did not match any clause.
 pub const MS_JIT_NO_MATCH: u64 = 0;
 /// Native `MatchSpec` return status: row matched and body evaluated to `true`.
 pub const MS_JIT_MATCH_TRUE: u64 = 1;
@@ -41,18 +41,22 @@ pub const MS_JIT_MATCH_WORD: u64 = 3;
 pub const MS_JIT_MATCH_ALL_BINDINGS: u64 = 4;
 /// Native `MatchSpec` return status low byte: flat tuple `{{E1..Ek}}`, `(arity << 8) | 5`.
 pub const MS_JIT_MATCH_TUPLE: u64 = 5;
-/// Native `MatchSpec` return status: row requires the full `match_spec` interpreter for exact semantics.
+/// Native `MatchSpec` return status: continue with the Rust evaluators.
 pub const MS_JIT_FALLBACK_INTERP: u64 = u64::MAX;
 /// Row-evaluation threshold at which ad-hoc `ets:select` / `ets:select_count` specs lazily JIT-compile.
 pub const MATCH_SPEC_JIT_HOT_THRESHOLD: u64 = 64;
+const MS_JIT_MAX_DEPTH: usize = 64;
 
 /// Layer-clean native accelerator for a [`CompiledMatchSpec`], implemented in `dreamvm-core-jit`
 /// behind `SafeArtifactLoader` (`SAFE_SIG_MATCH_SPEC`).
 pub trait CompiledMatchSpecAccel: Send + Sync {
     /// Evaluates `(root, row_words)` and returns an `MS_JIT_*` status code, populating `out_slots`
-    /// for projected word/binding/tuple bodies or returning [`MS_JIT_FALLBACK_INTERP`] to delegate
-    /// that row to the full `match_spec` interpreter. A body projection failure needs
-    /// fallback so the interpreter can produce `'EXIT'` inside the matching clause.
+    /// for projected word, binding or tuple bodies. Each projected term must be
+    /// an immediate or a term borrowed from the detached row. Only an all-bindings
+    /// projection may leave an unbound slot. Return [`MS_JIT_FALLBACK_INTERP`] to
+    /// try the structured evaluator and then the general interpreter. A failed
+    /// body projection must fall back so the interpreter can produce `'EXIT'`
+    /// inside the matching clause.
     fn eval_row(
         &self,
         root: RawWord,
@@ -66,7 +70,7 @@ pub type MatchSpecJitCompilerFn = fn(&CompiledMatchSpec) -> Option<Arc<dyn Compi
 
 static MATCH_SPEC_JIT_COMPILER: OnceLock<MatchSpecJitCompilerFn> = OnceLock::new();
 
-/// Registers the VM-wide `MatchSpec` native compiler hook (`dreamvm-core-jit`). Idempotent.
+/// Registers the first VM-wide `MatchSpec` native compiler hook.
 pub fn register_match_spec_jit_compiler(f: MatchSpecJitCompilerFn) {
     let _ = MATCH_SPEC_JIT_COMPILER.set(f);
 }
@@ -175,22 +179,27 @@ pub enum MsIrBody {
     FallbackInterp,
 }
 
-/// What a match spec reads from the process it runs in.
+/// Process context and trace actions for a match spec.
 pub trait Host {
     /// `self()`.
     fn self_pid(&self) -> RawWord;
     /// Atom of this node's name, as `node()` answers.
     fn node(&self) -> u32;
     /// Atom of the name of the node in `slot` of the node table, for `node/1`
-    /// of an identifier that is not local.
+    /// of an identifier that is not local. When omitted, evaluation uses the
+    /// node table attached to its atom table, if available.
     fn remote_node(&self, _slot: u32) -> Option<u32> {
         None
     }
-    /// The calling process's sequential trace token, if it has one.
+    /// Sequential trace token projection. The default exposes no active token.
+    /// Test evaluation can query the projection without changing trace state.
     fn seq_token(&self) -> Option<SeqToken> {
         None
     }
-    /// Writes `text` as `erlang:display/1` does.
+    /// Receives a display line. Hosts may suppress
+    /// output, as the default does. If rendering is refused, the evaluator
+    /// supplies a blank line. Without atom names it skips rendering and output.
+    /// All three paths return `true`.
     fn display(&self, _text: &[u8]) {}
     /// `{caller}`: module, function and arity of the traced call's caller.
     fn caller(&self) -> Option<(u32, u32, u32)> {
@@ -319,8 +328,8 @@ impl CompiledMatchSpec {
     /// Compiles an OTP match spec `[{Head, [Guard...], [Body...]}]` from `heap`.
     ///
     /// # Errors
-    /// `BadArg` when OTP's checks reject the spec, `SystemLimit` when it nests too
-    /// deep.
+    /// `BadArg` for rejected syntax or duplicate normalized map keys.
+    /// `SystemLimit` when the input term nests too deep or atom admission fails.
     pub fn compile_from_heap(
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
@@ -339,7 +348,8 @@ impl CompiledMatchSpec {
     /// Compiles `ets:match_object(Tab, Pattern)` as `[{Pattern, [], ['$_']}]`.
     ///
     /// # Errors
-    /// `BadArg` when the pattern cannot be compiled.
+    /// `BadArg` when the pattern cannot be compiled, and `SystemLimit` when it
+    /// nests deeper than 4,096 levels (the bound table specs have too).
     pub fn compile_match_object_from_heap(
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
@@ -350,8 +360,7 @@ impl CompiledMatchSpec {
         )?))
     }
 
-    /// Fast `#![forbid(unsafe_code)]` `[RawWord]::as_chunks::<4>()` tuple-header/arity/key-tag
-    /// rejection check: returns `false` when `row` is guaranteed not to match any clause.
+    /// Returns `false` if the common tuple tests rule out every clause.
     #[inline(always)]
     #[must_use]
     pub fn might_match_row(&self, row: &DetachedRow) -> bool {
@@ -361,12 +370,14 @@ impl CompiledMatchSpec {
         }
     }
 
-    /// Explicitly attaches a pre-built [`CompiledMatchSpecAccel`] onto this specification.
+    /// Attaches a pre-built accelerator if no compilation outcome is installed.
     pub fn set_accel(&self, accel: Arc<dyn CompiledMatchSpecAccel>) {
         let _ = self.accel.set(Some(accel));
     }
 
-    /// Eagerly compiles this specification via the registered `MatchSpec` JIT hook if available.
+    /// Tries the registered native compiler and returns whether an accelerator
+    /// is installed. First publication wins, including a declined compilation.
+    /// Concurrent first attempts may run the hook more than once.
     pub fn ensure_jit_compiled(&self) -> bool {
         if let Some(opt) = self.accel.get() {
             return opt.is_some();
@@ -374,10 +385,8 @@ impl CompiledMatchSpec {
         let Some(&compile_fn) = MATCH_SPEC_JIT_COMPILER.get() else {
             return false;
         };
-        let compiled = compile_fn(self);
-        let ok = compiled.is_some();
-        let _ = self.accel.set(compiled);
-        ok
+        let _ = self.accel.set(compile_fn(self));
+        self.has_jit_accel()
     }
 
     /// Returns `true` when a native [`CompiledMatchSpecAccel`] is attached to this specification.
@@ -402,9 +411,12 @@ impl CompiledMatchSpec {
         None
     }
 
-    /// Exports a read-only [`MsIrSpec`] for Cranelift lowering in `dreamvm-core-jit`.
+    /// Exports supported table clauses for native lowering. Eligibility is
+    /// bounded by dense slot count, clause count, node width and IR depth.
+    /// Unsupported guards and projections can delegate to Rust evaluation.
     #[must_use]
     pub fn export_jit_ir(&self) -> Option<MsIrSpec> {
+        const { assert!(MS_JIT_MAX_SLOTS <= u32::BITS as usize) };
         if self.program.slots > MS_JIT_MAX_SLOTS
             || self.program.clauses.is_empty()
             || self.program.clauses.len() > 32
@@ -415,10 +427,10 @@ impl CompiledMatchSpec {
         let mut clauses = Vec::with_capacity(self.program.clauses.len());
         for cl in &self.program.clauses {
             let mut head_vars = 0u32;
-            let head = lower_ir_pat(&cl.head, consts, &mut head_vars)?;
+            let head = lower_ir_pat(&cl.head, consts, &mut head_vars, MS_JIT_MAX_DEPTH)?;
             let mut guards = Vec::with_capacity(cl.guards.len());
             for g in &cl.guards {
-                guards.push(lower_ir_guard(g, consts, head_vars));
+                guards.push(lower_ir_guard(g, consts, head_vars, MS_JIT_MAX_DEPTH));
             }
             let body = match &cl.body[..] {
                 [single] => lower_ir_body(single, consts, head_vars),
@@ -573,7 +585,7 @@ impl CompiledMatchSpec {
         Some(self.value_to_heap(row, state, &m, heap))
     }
 
-    /// Evaluates `row` and materializes a matched body directly onto `heap` (`0` `Scratch` staging on structured specs).
+    /// Evaluates `row` and materializes a matched body onto `heap`.
     #[inline]
     pub(crate) fn eval_to_heap(
         &self,
@@ -588,8 +600,7 @@ impl CompiledMatchSpec {
         }
         if let Some(accel) = self.active_or_tierup_accel() {
             let mut out_slots = [RawWord::NON_VALUE; MS_JIT_MAX_SLOTS];
-            let code = accel.eval_row(row.root, &row.words, &mut out_slots);
-            match code {
+            match accel.eval_row(row.root, &row.words, &mut out_slots) {
                 MS_JIT_NO_MATCH => return None,
                 MS_JIT_MATCH_TRUE => return Some(RawWord::atom(ATOM_TRUE)),
                 MS_JIT_MATCH_WHOLE_ROW => {
@@ -615,44 +626,16 @@ impl CompiledMatchSpec {
                     return Some(copy_term_source_to_heap(row, row.root, heap));
                 }
                 MS_JIT_MATCH_WORD => {
-                    let w = out_slots[0];
-                    let out = if !w.is_direct_ptr() {
-                        w
-                    } else {
-                        copy_term_source_to_heap(row, w, heap)
-                    };
-                    return Some(out);
+                    return Some(copy_term_source_to_heap(row, out_slots[0], heap));
                 }
-                _ if (code & 0xFF) == MS_JIT_MATCH_ALL_BINDINGS => {
+                code if matches!(code & 0xFF, MS_JIT_MATCH_ALL_BINDINGS | MS_JIT_MATCH_TUPLE) => {
                     let count = ((code >> 8) as usize).min(MS_JIT_MAX_SLOTS);
-                    let mut acc = RawWord::nil();
-                    for &w in out_slots[..count].iter().rev() {
-                        if w.is_non_value() {
-                            continue;
-                        }
-                        let copied = if !w.is_direct_ptr() {
-                            w
-                        } else {
-                            copy_term_source_to_heap(row, w, heap)
-                        };
-                        acc = heap.alloc_cons(copied, acc);
-                    }
-                    return Some(acc);
-                }
-                _ if (code & 0xFF) == MS_JIT_MATCH_TUPLE => {
-                    let arity = ((code >> 8) as usize).min(MS_JIT_MAX_SLOTS);
-                    if arity == 0 {
-                        return Some(RawWord::EMPTY_TUPLE);
-                    }
-                    let mut elems = [RawWord::nil(); MS_JIT_MAX_SLOTS];
-                    for (dst, &w) in elems[..arity].iter_mut().zip(out_slots[..arity].iter()) {
-                        *dst = if !w.is_direct_ptr() {
-                            w
-                        } else {
-                            copy_term_source_to_heap(row, w, heap)
-                        };
-                    }
-                    return Some(heap.alloc_tuple(&elems[..arity]));
+                    return Some(run::materialize_projection(
+                        row,
+                        &mut out_slots[..count],
+                        (code & 0xFF) == MS_JIT_MATCH_TUPLE,
+                        heap,
+                    ));
                 }
                 _ => {}
             }
@@ -689,7 +672,13 @@ fn extract_const_float(consts: &DetachedRow, w: RawWord) -> Option<f64> {
     }
 }
 
-fn lower_ir_pat(pat: &Pat, consts: &DetachedRow, bound_mask: &mut u32) -> Option<MsIrPat> {
+fn lower_ir_pat(
+    pat: &Pat,
+    consts: &DetachedRow,
+    bound_mask: &mut u32,
+    depth: usize,
+) -> Option<MsIrPat> {
+    let depth = depth.checked_sub(1)?;
     match pat {
         Pat::Wildcard => Some(MsIrPat::Wildcard),
         Pat::Nil => Some(MsIrPat::Nil),
@@ -716,7 +705,7 @@ fn lower_ir_pat(pat: &Pat, consts: &DetachedRow, bound_mask: &mut u32) -> Option
             }
             let mut out = Vec::with_capacity(elems.len());
             for e in elems {
-                out.push(lower_ir_pat(e, consts, bound_mask)?);
+                out.push(lower_ir_pat(e, consts, bound_mask, depth)?);
             }
             Some(MsIrPat::Tuple(out))
         }
@@ -724,9 +713,11 @@ fn lower_ir_pat(pat: &Pat, consts: &DetachedRow, bound_mask: &mut u32) -> Option
             if items.len() > 32 {
                 return None;
             }
-            let mut cur = lower_ir_pat(tail, consts, bound_mask)?;
-            for item in items.iter().rev() {
-                let hd = lower_ir_pat(item, consts, bound_mask)?;
+            // The native form expands each list item into a nested cons node.
+            let tail_depth = depth.checked_sub(items.len().saturating_sub(1))?;
+            let mut cur = lower_ir_pat(tail, consts, bound_mask, tail_depth)?;
+            for (index, item) in items.iter().enumerate().rev() {
+                let hd = lower_ir_pat(item, consts, bound_mask, depth - index)?;
                 cur = MsIrPat::Cons(Box::new(hd), Box::new(cur));
             }
             Some(cur)
@@ -735,7 +726,13 @@ fn lower_ir_pat(pat: &Pat, consts: &DetachedRow, bound_mask: &mut u32) -> Option
     }
 }
 
-fn lower_ir_operand(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> Option<MsIrOperand> {
+fn lower_ir_operand(
+    expr: &Expr,
+    consts: &DetachedRow,
+    bound_mask: u32,
+    depth: usize,
+) -> Option<MsIrOperand> {
+    let depth = depth.checked_sub(1)?;
     match expr {
         Expr::Var(s) => {
             let slot = u16::try_from(*s).ok()?;
@@ -760,7 +757,7 @@ fn lower_ir_operand(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> Optio
             if !(1..=64).contains(&idx) {
                 return None;
             }
-            let tup = lower_ir_operand(&args[1], consts, bound_mask)?;
+            let tup = lower_ir_operand(&args[1], consts, bound_mask, depth)?;
             Some(MsIrOperand::TupleElem1Based {
                 tuple: Box::new(tup),
                 index_1based: idx as usize,
@@ -770,14 +767,17 @@ fn lower_ir_operand(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> Optio
     }
 }
 
-fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrGuard {
+fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32, depth: usize) -> MsIrGuard {
+    let Some(depth) = depth.checked_sub(1) else {
+        return MsIrGuard::FallbackInterp;
+    };
     match expr {
         Expr::Const(w) if *w == RawWord::atom(ATOM_TRUE) => MsIrGuard::BoolConst(true),
         Expr::Const(w) if *w == RawWord::atom(ATOM_FALSE) => MsIrGuard::BoolConst(false),
         Expr::Const(_) => MsIrGuard::BoolConst(false),
-        Expr::Var(_) => match lower_ir_operand(expr, consts, bound_mask) {
+        Expr::Var(_) => match lower_ir_operand(expr, consts, bound_mask, depth) {
             Some(op) => MsIrGuard::OperandBool(op),
-            None => MsIrGuard::BoolConst(false),
+            None => MsIrGuard::FallbackInterp,
         },
         Expr::Call(bif, args) if args.len() == 2 => {
             let cmp_op = match bif {
@@ -792,12 +792,12 @@ fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrGua
                 _ => None,
             };
             if let Some(op) = cmp_op
-                && let Some(lhs) = lower_ir_operand(&args[0], consts, bound_mask)
-                && let Some(rhs) = lower_ir_operand(&args[1], consts, bound_mask)
+                && let Some(lhs) = lower_ir_operand(&args[0], consts, bound_mask, depth)
+                && let Some(rhs) = lower_ir_operand(&args[1], consts, bound_mask, depth)
             {
                 MsIrGuard::Cmp { op, lhs, rhs }
             } else if *bif == Bif::Element
-                && let Some(op) = lower_ir_operand(expr, consts, bound_mask)
+                && let Some(op) = lower_ir_operand(expr, consts, bound_mask, depth)
             {
                 MsIrGuard::OperandBool(op)
             } else {
@@ -806,7 +806,7 @@ fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrGua
         }
         Expr::Call(bif, args) if args.len() == 1 => {
             if *bif == Bif::Not {
-                let inner = lower_ir_guard_strict(&args[0], consts, bound_mask);
+                let inner = lower_ir_guard_strict(&args[0], consts, bound_mask, depth);
                 return match inner {
                     Some(g) => MsIrGuard::Not(Box::new(g)),
                     None => MsIrGuard::FallbackInterp,
@@ -828,7 +828,7 @@ fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrGua
                 _ => None,
             };
             if let Some(op) = ty_op
-                && let Some(arg) = lower_ir_operand(&args[0], consts, bound_mask)
+                && let Some(arg) = lower_ir_operand(&args[0], consts, bound_mask, depth)
             {
                 MsIrGuard::IsType { op, arg }
             } else {
@@ -838,7 +838,7 @@ fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrGua
         Expr::AndAlso(items) if !items.is_empty() => {
             match items
                 .iter()
-                .map(|e| lower_ir_guard_strict(e, consts, bound_mask))
+                .map(|e| lower_ir_guard_strict(e, consts, bound_mask, depth))
                 .collect::<Option<Vec<_>>>()
             {
                 Some(gs) => MsIrGuard::AndAlso(gs),
@@ -848,7 +848,7 @@ fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrGua
         Expr::OrElse(items) if !items.is_empty() => {
             match items
                 .iter()
-                .map(|e| lower_ir_guard_strict(e, consts, bound_mask))
+                .map(|e| lower_ir_guard_strict(e, consts, bound_mask, depth))
                 .collect::<Option<Vec<_>>>()
             {
                 Some(gs) => MsIrGuard::OrElse(gs),
@@ -858,7 +858,7 @@ fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrGua
         Expr::And(items) if !items.is_empty() => {
             match items
                 .iter()
-                .map(|e| lower_ir_guard_strict(e, consts, bound_mask))
+                .map(|e| lower_ir_guard_strict(e, consts, bound_mask, depth))
                 .collect::<Option<Vec<_>>>()
             {
                 Some(gs) => MsIrGuard::And(gs),
@@ -868,7 +868,7 @@ fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrGua
         Expr::Or(items) if !items.is_empty() => {
             match items
                 .iter()
-                .map(|e| lower_ir_guard_strict(e, consts, bound_mask))
+                .map(|e| lower_ir_guard_strict(e, consts, bound_mask, depth))
                 .collect::<Option<Vec<_>>>()
             {
                 Some(gs) => MsIrGuard::Or(gs),
@@ -879,7 +879,15 @@ fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrGua
     }
 }
 
-fn lower_ir_guard_strict(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> Option<MsIrGuard> {
+fn lower_ir_guard_strict(
+    expr: &Expr,
+    consts: &DetachedRow,
+    bound_mask: u32,
+    depth: usize,
+) -> Option<MsIrGuard> {
+    if depth == 0 {
+        return None;
+    }
     if let Expr::Const(w) = expr
         && *w != RawWord::atom(ATOM_TRUE)
         && *w != RawWord::atom(ATOM_FALSE)
@@ -889,7 +897,7 @@ fn lower_ir_guard_strict(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> 
             RawWord::EMPTY_TUPLE,
         )));
     }
-    let g = lower_ir_guard(expr, consts, bound_mask);
+    let g = lower_ir_guard(expr, consts, bound_mask, depth);
     (!matches!(g, MsIrGuard::FallbackInterp)).then_some(g)
 }
 
@@ -901,7 +909,7 @@ fn lower_ir_body(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrBody
         Expr::Tuple(elems) if elems.len() <= 16 => {
             let mut ops = Vec::with_capacity(elems.len());
             for e in elems {
-                let Some(op) = lower_ir_operand(e, consts, bound_mask) else {
+                let Some(op) = lower_ir_operand(e, consts, bound_mask, MS_JIT_MAX_DEPTH - 1) else {
                     return MsIrBody::FallbackInterp;
                 };
                 if matches!(op, MsIrOperand::ConstFloat(_)) {
@@ -911,7 +919,7 @@ fn lower_ir_body(expr: &Expr, consts: &DetachedRow, bound_mask: u32) -> MsIrBody
             }
             MsIrBody::FlatTuple(ops)
         }
-        _ => match lower_ir_operand(expr, consts, bound_mask) {
+        _ => match lower_ir_operand(expr, consts, bound_mask, MS_JIT_MAX_DEPTH) {
             Some(MsIrOperand::ConstFloat(_)) | None => MsIrBody::FallbackInterp,
             Some(op) => MsIrBody::Operand(op),
         },
@@ -956,8 +964,8 @@ impl CompiledTraceMatchSpec {
     /// Compiles a trace match spec for an event that allows `permissions`.
     ///
     /// # Errors
-    /// `BadArg` when OTP's checks reject the spec, `SystemLimit` when it nests too
-    /// deep.
+    /// `BadArg` for rejected syntax or duplicate normalized map keys.
+    /// `SystemLimit` when the input term nests too deep or atom admission fails.
     pub fn compile_from_heap(
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
@@ -971,9 +979,13 @@ impl CompiledTraceMatchSpec {
         })
     }
 
-    /// Evaluates the spec against a traced event's argument list `args` in `heap`.
-    /// A spec that does something DREAM cannot do in a trace event lets the event
-    /// through as plain `true` would.
+    /// Detaches the event's argument list and stages any token label supplied
+    /// by the host before scanning clauses. Failure to detach arguments yields
+    /// no match. An error propagated by evaluation lets the event through as
+    /// a plain match.
+    ///
+    /// Top-level `process_dump` and `current_stacktrace` actions discard their
+    /// diagnostic values. Using those values in another expression is unsupported.
     pub fn evaluate(
         &self,
         args: RawWord,
@@ -1204,3 +1216,6 @@ pub(crate) fn list_items<'a, S: TermSource<'a>>(src: S, w: RawWord) -> (Vec<RawW
     }
     (items, cur)
 }
+
+#[cfg(test)]
+mod tests;

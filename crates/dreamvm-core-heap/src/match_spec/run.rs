@@ -2,7 +2,7 @@
 //! `erl_db_util.c`.
 //!
 //! A clause runs in three steps. The head is matched against the subject (an
-//! ETS object, or a trace event's argument list) without copying it. Guards run
+//! detached ETS object or detached trace argument list). Guards run
 //! next: a guard that is not `true`, or whose function call fails, makes the
 //! clause fail. The body runs last, where a failing function call yields the
 //! atom `'EXIT'` for that call and evaluation goes on.
@@ -21,14 +21,14 @@ use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, CLOSURE_FLAG_EXT_FUN,
     CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
     HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
-    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, RawWord,
-    SPACE_DETACHED, SPACE_LITERAL, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
+    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, NodeSlot,
+    RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
 };
 use num_bigint::BigInt;
 use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 
 use super::compile::{
-    Bif, Clause, Expr, FastBody, FastClausePlan, FastGuard, FastOperand, FastTupleHead, Form, Pat,
+    Bif, Clause, Expr, FastBody, FastClausePlan, FastGuard, FastOperand, FastVarBinding, Form, Pat,
     Program, ProgramSimdReject, SimdHeadPrefix,
 };
 use super::lint::Dialect;
@@ -36,10 +36,10 @@ use super::list_items;
 use super::{Host, SeqToken, TraceAnswer, TraceChange, TraceFlagItem};
 use crate::bigint::OwnedBigInt;
 use crate::cold_resources::ColdRef;
-use crate::compare::extract_bitstring;
+use crate::compare::{collect_map_pairs, extract_bitstring};
 use crate::ets_full::{
     CmpSrc, DetachedRow, EtsBinVec, EtsColdVec, EtsWordVec, TermSource, copy_heap_to_slab_iter,
-    copy_term_source_to_heap, map_lookup_exact, term_cmp_cross, term_eq_exact_cross,
+    copy_term_source_to_heap, term_cmp_cross, term_eq_exact_cross_with_atoms,
 };
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{HeapErr, HeapMut, RegionOwner, TrackedBinBox, alloc_tracked_bin_box};
@@ -258,6 +258,7 @@ impl Run<'_> {
                 self.row,
                 &self.program.consts,
                 bindings,
+                self.atoms,
             ) {
                 continue;
             }
@@ -377,10 +378,13 @@ impl State<'_, '_> {
             Expr::WholeRow => Ok(self.run.row.root),
             Expr::AllBindings => {
                 let mut list = RawWord::nil();
-                for &w in self.bindings.iter().rev() {
-                    if !w.is_non_value() {
-                        list = self.scratch.cons(w, list);
-                    }
+                for &word in self
+                    .bindings
+                    .iter()
+                    .rev()
+                    .filter(|word| !word.is_non_value())
+                {
+                    list = self.scratch.cons(word, list);
                 }
                 Ok(list)
             }
@@ -471,10 +475,11 @@ impl State<'_, '_> {
         }
         let operands: Vec<RawWord> = keys.into_iter().chain(values).collect();
         let n = pairs.len();
+        let atoms = self.run.atoms;
         self.build(&operands, |heap, ops| {
             let mut map = crate::flatmap::alloc_flatmap_pairs_raw(heap, &[])?;
             for i in 0..n {
-                map = crate::hamt::map_put_raw(heap, map, ops[i], ops[n + i])?;
+                map = crate::hamt::map_put_raw_with_atoms(heap, atoms, map, ops[i], ops[n + i])?;
             }
             Ok(map)
         })
@@ -540,7 +545,7 @@ impl State<'_, '_> {
 
     fn exact_eq(&self, a: RawWord, b: RawWord) -> bool {
         let src = self.src();
-        term_eq_exact_cross(src, a, src, b)
+        term_eq_exact_cross_with_atoms(src, a, src, b, self.run.atoms)
     }
 
     // --- Special forms -------------------------------------------------------
@@ -803,20 +808,31 @@ impl State<'_, '_> {
 
     /// `node/1`: this node, or the node of an identifier that is not local.
     fn node_of(&self, w: RawWord) -> Call {
-        self.id_kind(w).ok_or(Bad::Error)?;
+        let kind = self.id_kind(w).ok_or(Bad::Error)?;
+        let src = self.src();
+        let Some(tail) = src.object_tail(w, TAG_BOXED).filter(|tail| {
+            tail.first()
+                .is_some_and(|hdr| hdr.0 & HDR_SUBTAG_MASK == HDR_EXTERNAL_ID)
+        }) else {
+            return Ok(RawWord::atom(self.run.host.node()));
+        };
+        let slot = if kind == IdKind::Ref {
+            dreamvm_core_word::erly_bridge::external_ref_parts(tail)
+                .ok_or(Bad::Error)?
+                .0
+        } else {
+            NodeSlot(RawWord::header_payload(tail[0].0) as u32)
+        };
         let node = self
-            .header(w)
-            .filter(|hdr| hdr & HDR_SUBTAG_MASK == HDR_EXTERNAL_ID)
-            .and_then(|hdr| {
-                let payload = RawWord::header_payload(hdr) as u64;
-                let slot = if HeaderWord(hdr).flags() & 0b11 == crate::etf_wire::EXT_KIND_REF {
-                    payload & crate::etf_wire::EXT_REF_NODE_SLOT_MASK
-                } else {
-                    payload
-                };
-                self.run.host.remote_node(slot as u32)
+            .run
+            .host
+            .remote_node(slot.0)
+            .or_else(|| {
+                let atoms = self.run.atoms?;
+                let (name, _) = atoms.node_table()?.resolve(slot)?;
+                atoms.lookup(&name)
             })
-            .unwrap_or_else(|| self.run.host.node());
+            .ok_or(Bad::Error)?;
         Ok(RawWord::atom(node))
     }
 
@@ -1017,14 +1033,16 @@ impl State<'_, '_> {
                     return Err(Bad::Error);
                 }
                 let src = self.src();
-                map_lookup_exact(src, y, src, x).ok_or(Bad::Error)
+                map_lookup_exact(src, y, src, x, self.run.atoms).ok_or(Bad::Error)
             }
             Bif::IsMapKey => {
                 if !self.is_map(y) {
                     return Err(Bad::Error);
                 }
                 let src = self.src();
-                Ok(boolean(map_lookup_exact(src, y, src, x).is_some()))
+                Ok(boolean(
+                    map_lookup_exact(src, y, src, x, self.run.atoms).is_some(),
+                ))
             }
             Bif::BinaryPart => {
                 let (start, len) = if args.len() == 2 {
@@ -1156,18 +1174,14 @@ impl State<'_, '_> {
     }
 
     fn is_record(&self, x: RawWord, tag: RawWord, size: RawWord) -> Call {
-        if tag.as_atom().is_none() {
-            return Err(Bad::Error);
-        }
-        if size.as_atom().is_some() {
-            return if self
-                .header(x)
-                .is_some_and(|h| h & HDR_SUBTAG_MASK == HDR_NATIVE_REC)
-            {
-                Err(Bad::Unsupported("is_record/3 on a native record"))
-            } else {
-                Ok(boolean(false))
-            };
+        let tag_atom = tag.as_atom().ok_or(Bad::Error)?;
+        if let Some(name) = size.as_atom() {
+            let descriptor = (u64::from(tag_atom) << 32) | u64::from(name);
+            return Ok(boolean(matches!(
+                self.src().object_tail(x, TAG_BOXED),
+                Some([header, names, ..])
+                    if header.0 & HDR_SUBTAG_MASK == HDR_NATIVE_REC && names.0 == descriptor
+            )));
         }
         let size = size.as_small().ok_or(Bad::Error)?;
         Ok(boolean(self.tuple_elems(x).is_some_and(|elems| {
@@ -1178,7 +1192,9 @@ impl State<'_, '_> {
     /// `erts_binary_part`: `Start` is a non-negative position, `Len` may be negative
     /// to count backwards from `Start`.
     fn binary_part(&mut self, bin: RawWord, start: RawWord, len: RawWord) -> Call {
-        let bits = self.bit_len(bin).filter(|b| b % 8 == 0).ok_or(Bad::Error)?;
+        let slice = extract_bitstring(CmpSrc(self.src()), bin)
+            .filter(|slice| slice.bit_len % 8 == 0)
+            .ok_or(Bad::Error)?;
         let start = self
             .int(start)
             .and_then(|n| n.to_num().to_u64())
@@ -1194,11 +1210,15 @@ impl State<'_, '_> {
             (start, len.unsigned_abs())
         };
         let end = from.checked_add(count).ok_or(Bad::Error)?;
-        if end > (bits / 8) as u64 {
+        if end > (slice.bit_len / 8) as u64 {
             return Err(Bad::Error);
         }
-        let bytes: Vec<u8> = {
-            let slice = extract_bitstring(CmpSrc(self.src()), bin).ok_or(Bad::Error)?;
+        let bytes: Vec<u8> = if slice.bit_offset % 8 == 0 {
+            let base = slice.bit_offset / 8;
+            (base + from as usize..base + end as usize)
+                .map(|i| slice.byte_at(i))
+                .collect()
+        } else {
             (from as usize..end as usize)
                 .map(|i| (slice.read_bits_msb(i * 8, 8) >> 56) as u8)
                 .collect()
@@ -1283,12 +1303,13 @@ fn shift_int(left: bool, a: &BigInt, shift: &BigInt) -> Result<BigInt, Bad> {
 }
 
 /// Matches `pat` against `val` in `row`, binding variables into `bindings`.
-pub(crate) fn match_pattern(
+fn match_pattern(
     pat: &Pat,
     val: RawWord,
     row: &DetachedRow,
     consts: &DetachedRow,
     bindings: &mut [RawWord],
+    atoms: Option<&AtomTable>,
 ) -> bool {
     let mut stack: Vec<(&Pat, RawWord)> = Vec::new();
     let mut cur_pat = pat;
@@ -1303,10 +1324,10 @@ pub(crate) fn match_pattern(
                     *slot = cur_val;
                     true
                 } else {
-                    term_eq_exact_cross(row, *slot, row, cur_val)
+                    term_eq_exact_cross_with_atoms(row, *slot, row, cur_val, atoms)
                 }
             }
-            Pat::Literal(lit) => term_eq_exact_cross(consts, *lit, row, cur_val),
+            Pat::Literal(lit) => term_eq_exact_cross_with_atoms(consts, *lit, row, cur_val, atoms),
             Pat::Tuple(pats) => {
                 if pats.is_empty() {
                     cur_val.0 == RawWord::EMPTY_TUPLE.0
@@ -1360,7 +1381,7 @@ pub(crate) fn match_pattern(
                     .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE));
                 is_map
                     && pairs.iter().rev().all(|(key, p)| {
-                        match map_lookup_exact(row, cur_val, consts, *key) {
+                        match map_lookup_exact(row, cur_val, consts, *key, atoms) {
                             Some(v) => {
                                 stack.push((p, v));
                                 true
@@ -1383,6 +1404,23 @@ pub(crate) fn match_pattern(
     }
 }
 
+fn map_lookup_exact<'a, 'b, SM: TermSource<'a>, SK: TermSource<'b>>(
+    map_src: SM,
+    map: RawWord,
+    key_src: SK,
+    key: RawWord,
+    atoms: Option<&AtomTable>,
+) -> Option<RawWord> {
+    if atoms.is_none() || key_src.ptr_tag(key).is_none() {
+        return crate::ets_full::map_lookup_exact(map_src, map, key_src, key);
+    }
+    collect_map_pairs(CmpSrc(map_src), map)
+        .into_iter()
+        .find_map(|(k, v)| {
+            term_eq_exact_cross_with_atoms(map_src, k, key_src, key, atoms).then_some(v)
+        })
+}
+
 /// Copies `value` out of a run into `heap`.
 pub(crate) fn copy_out(
     row: &DetachedRow,
@@ -1397,6 +1435,31 @@ pub(crate) fn copy_out(
         scratch,
     };
     copy_term_source_to_heap(src, value, heap)
+}
+
+/// Copies a tuple or binding list from the source that owns its projected terms.
+pub(super) fn materialize_projection<'a>(
+    src: impl TermSource<'a>,
+    values: &mut [RawWord],
+    tuple: bool,
+    heap: &mut HeapMut<'_>,
+) -> RawWord {
+    if tuple {
+        if values.is_empty() {
+            return RawWord::EMPTY_TUPLE;
+        }
+        for value in values.iter_mut() {
+            *value = copy_term_source_to_heap(src, *value, heap);
+        }
+        heap.alloc_tuple(values)
+    } else {
+        let mut list = RawWord::nil();
+        for &value in values.iter().rev().filter(|word| !word.is_non_value()) {
+            let copied = copy_term_source_to_heap(src, value, heap);
+            list = heap.alloc_cons(copied, list);
+        }
+        list
+    }
 }
 
 /// Copies a heap word into the scratch area, for a value the host hands a run.
@@ -1425,10 +1488,11 @@ pub(crate) fn copy_in(
 
 const FAST_MAX_SLOTS: usize = 16;
 
-/// Branchless 4-lane (`256`-bit / dual-`128`-bit SSE2 autovectorized) tuple head matcher
-/// (`100%` `#![forbid(unsafe_code)]`, `0` bounds-check panics).
+/// Tests masked tuple words in groups of four, then checks the remainder.
 #[inline(always)]
 fn tuple_head_matches_fast(words: &[RawWord], expected: &[u64], mask: &[u64]) -> bool {
+    debug_assert_eq!(words.len(), expected.len());
+    debug_assert_eq!(words.len(), mask.len());
     let (w_quads, w_rem4) = words.as_chunks::<4>();
     let (e_quads, e_rem4) = expected.as_chunks::<4>();
     let (m_quads, m_rem4) = mask.as_chunks::<4>();
@@ -1513,22 +1577,24 @@ pub(crate) fn row_matches_simd_prefix(row: &DetachedRow, prefix: &SimdHeadPrefix
 
 #[inline(always)]
 fn match_fast_tuple_head(
-    head: &FastTupleHead,
+    prefix: &SimdHeadPrefix,
+    vars: &[FastVarBinding],
     row: &DetachedRow,
     bindings: &mut [RawWord; FAST_MAX_SLOTS],
+    atoms: Option<&AtomTable>,
 ) -> bool {
-    if (row.root.0 & TAG_MASK) != TAG_TUPLE {
+    if (row.root.0 & TAG_MASK) != TAG_TUPLE || row.root.ptr_space() != SPACE_DETACHED {
         return false;
     }
     let idx = row.root.ptr_index();
-    let need = head.expected.len();
+    let need = prefix.expected.len();
     let Some(words) = row.words.get(idx..idx + need) else {
         return false;
     };
-    if !tuple_head_matches_fast(words, &head.expected, &head.mask) {
+    if !tuple_head_matches_fast(words, &prefix.expected, &prefix.mask) {
         return false;
     }
-    for b in &head.bindings {
+    for b in vars {
         let Some(&val) = words.get(b.elem_offset as usize) else {
             return false;
         };
@@ -1538,7 +1604,7 @@ fn match_fast_tuple_head(
         if !b.repeat {
             *slot = val;
         } else if (*slot != val || val.is_direct_ptr())
-            && !term_eq_exact_cross(row, *slot, row, val)
+            && !term_eq_exact_cross_with_atoms(row, *slot, row, val, atoms)
         {
             return false;
         }
@@ -1660,7 +1726,7 @@ fn eval_fast_guard(
                     a.0 == b.0
                 } else {
                     let src = RowAndConsts { row, consts };
-                    term_eq_exact_cross(src, a, src, b)
+                    term_eq_exact_cross_with_atoms(src, a, src, b, atoms)
                 };
                 return if *op == Bif::ExactEq { eq } else { !eq };
             }
@@ -1777,7 +1843,13 @@ fn match_fast_clause<'a>(
     for clause in &program.clauses {
         let plan = clause.fast.as_ref()?;
         bindings[..program.slots].fill(RawWord::NON_VALUE);
-        if !match_fast_tuple_head(&plan.head, row, bindings) {
+        if !match_fast_tuple_head(
+            clause.simd_prefix.as_ref()?,
+            &plan.bindings,
+            row,
+            bindings,
+            atoms,
+        ) {
             continue;
         }
         if plan
@@ -1791,7 +1863,7 @@ fn match_fast_clause<'a>(
     Some(None)
 }
 
-/// Zero-heap-allocation fast predicate for `ets:select_count/2` and `ets:select_delete/2`.
+/// Structured predicate for `ets:select_count/2` and `ets:select_delete/2`.
 #[inline]
 pub(crate) fn try_fast_matches_true(
     program: &Program,
@@ -1811,7 +1883,7 @@ pub(crate) fn try_fast_matches_true(
     Some(is_true)
 }
 
-/// Zero-`Scratch` fast materializer for `ets:select/2` and `ets:match_object/2`.
+/// Structured result materializer for `ets:select/2` and `ets:match_object/2`.
 #[inline]
 pub(crate) fn try_fast_eval_to_heap(
     program: &Program,
@@ -1852,44 +1924,16 @@ pub(crate) fn try_fast_eval_to_heap(
             }
             copy_term_source_to_heap(row, row.root, heap)
         }
-        FastBody::Var(s) => {
-            let w = bindings[*s as usize];
-            if !w.is_direct_ptr() {
-                w
-            } else {
-                copy_term_source_to_heap(src, w, heap)
-            }
-        }
+        FastBody::Var(s) => copy_term_source_to_heap(src, bindings[*s as usize], heap),
         FastBody::AllBindings => {
-            let mut acc = RawWord::nil();
-            for &w in bindings[..program.slots].iter().rev() {
-                if w.is_non_value() {
-                    continue;
-                }
-                let copied = if !w.is_direct_ptr() {
-                    w
-                } else {
-                    copy_term_source_to_heap(src, w, heap)
-                };
-                acc = heap.alloc_cons(copied, acc);
-            }
-            acc
+            materialize_projection(src, &mut bindings[..program.slots], false, heap)
         }
         FastBody::FlatTuple(elems) => {
-            if elems.is_empty() {
-                RawWord::EMPTY_TUPLE
-            } else {
-                let mut copied = [RawWord::nil(); 16];
-                for (slot, op) in copied.iter_mut().zip(elems.iter()) {
-                    let w = resolve_fast_op(*op, &bindings);
-                    *slot = if !w.is_direct_ptr() {
-                        w
-                    } else {
-                        copy_term_source_to_heap(src, w, heap)
-                    };
-                }
-                heap.alloc_tuple(&copied[..elems.len()])
+            let mut values = [RawWord::nil(); 16];
+            for (slot, op) in values.iter_mut().zip(elems) {
+                *slot = resolve_fast_op(*op, &bindings);
             }
+            materialize_projection(src, &mut values[..elems.len()], true, heap)
         }
     };
     Some(Some(out))

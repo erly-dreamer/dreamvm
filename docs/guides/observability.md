@@ -116,12 +116,16 @@ Useful match-spec details when tracing on DREAM:
 - **`{caller}` tail-call collapse:** `{message, {caller}}` resolves to the
   nearest surviving return frame (collapsing tail calls just like OTP) and
   returns `undefined` when called directly from the process entry point.
-- **`{process_dump}` and `backtrace`:** produce a human-readable
-  `Module:Function/Arity` frame dump (not byte-identical to C ERTS's raw
-  allocator dump).
-- **Nesting bound:** guard and body expressions allow up to 4,096 nested
-  descents before raising `error:system_limit`; sibling expressions and
-  `{const, Value}` literals do not consume that nesting budget.
+- **`{process_dump}` and `backtrace`:** DREAM accepts `{process_dump}` as a
+  standalone action in call and send trace patterns and discards it.
+  Using it as a value, such as inside
+  `{message, {process_dump}}`, is unsupported: the event is still traced as a
+  plain match, with no message. Use `process_info(Pid, backtrace)`
+  for a human-readable stack summary.
+- **Nesting bound:** match specifications deeper than 4,096 levels raise
+  `error:system_limit`. The limit counts nested lists, tuples, and maps
+  throughout the specification, including inside `{const, Value}`. Elements
+  in the same list, tuple, or map share a level.
 - **Session tracer replacement:** default-session send patterns support
   changing the tracer with `{trace, [], {const, [{tracer, OtherPid}]}}`; named
   sessions reject in-action tracer replacement and receive patterns reject

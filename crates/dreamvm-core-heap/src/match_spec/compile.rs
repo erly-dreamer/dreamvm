@@ -17,11 +17,9 @@ use super::{list_items, tuple_elems};
 use crate::ets_full::{
     DetachedRow, EtsBinVec, EtsColdVec, EtsWordVec, TermSource, copy_heap_to_slab_iter,
 };
+use crate::flatmap::MAX_FLATMAP_ARITY;
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{HeapErr, HeapMut};
-
-/// Largest map OTP keeps as a flatmap (`MAP_SMALL_MAP_LIMIT`).
-const FLATMAP_LIMIT: usize = 32;
 
 /// A head pattern.
 #[derive(Clone, Debug)]
@@ -141,6 +139,8 @@ pub(crate) enum Bif {
 }
 
 impl Bif {
+    // Lint's guard table owns dialect and context diagnostics. This lookup
+    // selects evaluator operations after those checks, including the fake alias.
     fn lookup(name: &str, arity: usize) -> Option<Self> {
         Some(match (name, arity) {
             ("is_atom", 1) => Self::IsAtom,
@@ -266,16 +266,16 @@ pub(crate) struct FastVarBinding {
     pub repeat: bool,
 }
 
-/// Precompiled safe-SIMD (`[RawWord]::as_chunks::<4>()`) prefix filter for any `Pat::Tuple`
-/// clause head, rejecting mismatched arities, immediate literals, and element pointer tags before
-/// per-clause binding initialization or recursive pattern matching.
+/// Rejection filter for a supported tuple head. Checks arity, immediate literals
+/// and selected pointer tags before binding or structural matching.
 #[derive(Clone, Debug)]
 pub(crate) struct SimdHeadPrefix {
     pub expected: Vec<u64>,
     pub mask: Vec<u64>,
 }
 
-/// Whole-program safe-SIMD tuple rejection summary across all clauses of a [`Program`].
+/// Tuple rejection summary when every clause has a prefix. Retains only mask
+/// bits tested by all clauses with the same expected value.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProgramSimdReject {
     /// Bit `k` (`1..=63`) is `1` when at least one clause accepts a `k`-tuple.
@@ -288,16 +288,6 @@ pub(crate) struct ProgramSimdReject {
     pub common_mask4: [u64; 4],
 }
 
-/// Precompiled SIMD-friendly mask & expected words for a flat `Pat::Tuple` head.
-#[derive(Clone, Debug)]
-pub(crate) struct FastTupleHead {
-    /// `1 + arity` words: `[tuple_header(arity), expected_1, ..., expected_arity]`.
-    pub expected: Vec<u64>,
-    /// `u64::MAX` at index `0` and fixed immediate literals, `0` at wildcards/vars.
-    pub mask: Vec<u64>,
-    pub bindings: Vec<FastVarBinding>,
-}
-
 /// Scalar/constant operand in a fast guard or body.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FastOperand {
@@ -305,7 +295,7 @@ pub(crate) enum FastOperand {
     Const(RawWord),
 }
 
-/// Zero-allocation structured guard expression.
+/// Guard supported by the structured evaluator.
 #[derive(Clone, Debug)]
 pub(crate) enum FastGuard {
     Cmp {
@@ -322,7 +312,7 @@ pub(crate) enum FastGuard {
     OrElse(Vec<FastGuard>),
 }
 
-/// Zero-`Scratch` structured table body expression.
+/// Table body supported by the structured evaluator.
 #[derive(Clone, Debug)]
 pub(crate) enum FastBody {
     True,
@@ -336,7 +326,7 @@ pub(crate) enum FastBody {
 /// Pre-analyzed fast execution plan for common structured ETS clauses.
 #[derive(Clone, Debug)]
 pub(crate) struct FastClausePlan {
-    pub head: FastTupleHead,
+    pub bindings: Vec<FastVarBinding>,
     pub guards: Vec<FastGuard>,
     pub body: FastBody,
 }
@@ -358,11 +348,9 @@ impl Clause {
         } else {
             None
         };
-        let fast = if dialect == Dialect::Table {
-            build_fast_clause_plan(&head, &guards, &body)
-        } else {
-            None
-        };
+        let fast = simd_prefix
+            .as_ref()
+            .and_then(|_| build_fast_clause_plan(&head, &guards, &body));
         Self {
             head,
             guards,
@@ -515,29 +503,13 @@ fn build_fast_clause_plan(head: &Pat, guards: &[Expr], body: &[Expr]) -> Option<
     if pats.is_empty() || pats.len() > 32 {
         return None;
     }
-    let mut expected = Vec::with_capacity(1 + pats.len());
-    let mut mask = Vec::with_capacity(1 + pats.len());
     let mut bindings = Vec::new();
-    expected.push(RawWord::tuple_header(pats.len()).0);
-    mask.push(u64::MAX);
     let mut seen_vars = 0u64;
     for (idx, p) in pats.iter().enumerate() {
         match p {
-            Pat::Wildcard => {
-                expected.push(0);
-                mask.push(0);
-            }
-            Pat::Nil => {
-                expected.push(RawWord::nil().0);
-                mask.push(u64::MAX);
-            }
-            Pat::Literal(w) if !w.is_direct_ptr() && w.as_overflow_ref().is_none() => {
-                expected.push(w.0);
-                mask.push(u64::MAX);
-            }
+            Pat::Wildcard | Pat::Nil => {}
+            Pat::Literal(w) if !w.is_direct_ptr() && w.as_overflow_ref().is_none() => {}
             Pat::Var(s) if (*s as usize) < 64 => {
-                expected.push(0);
-                mask.push(0);
                 let bit = 1u64 << *s;
                 let repeat = (seen_vars & bit) != 0;
                 seen_vars |= bit;
@@ -582,11 +554,7 @@ fn build_fast_clause_plan(head: &Pat, guards: &[Expr], body: &[Expr]) -> Option<
     };
 
     Some(FastClausePlan {
-        head: FastTupleHead {
-            expected,
-            mask,
-            bindings,
-        },
+        bindings,
         guards: fast_guards,
         body: fast_body,
     })
@@ -621,7 +589,7 @@ impl Program {
     }
 }
 
-/// Compiles the linted spec at `spec`.
+/// Compiles a spec after lint has checked its syntax and logical nesting.
 pub(crate) fn compile(
     heap: &mut HeapMut<'_>,
     atoms: &AtomTable,
@@ -643,16 +611,7 @@ pub(crate) fn compile(
         .enumerate()
         .map(|(slot, n)| (n, slot as u32))
         .collect();
-    let mut compiler = Compiler {
-        atoms,
-        dialect,
-        slots: &slots,
-        words: Vec::with_capacity_in(16, OriginAlloc::new()),
-        bins: Vec::new_in(OriginAlloc::new()),
-        cold: Vec::new_in(OriginAlloc::new()),
-        memo: HashMap::new(),
-    };
-    compiler.words.push(RawWord::nil());
+    let mut compiler = Compiler::new(atoms, &slots);
     let mut clauses = Vec::with_capacity(parts.len());
     for (head, guards, body) in parts {
         let head = match tuple_elems(&*heap, head) {
@@ -666,34 +625,25 @@ pub(crate) fn compile(
             }
             _ => compiler.pattern(heap, head)?,
         };
-        let guards = compiler.expr_list(heap, guards)?;
-        let body = compiler.expr_list(heap, body)?;
+        let guards = compiler.expr_list(heap, guards, false)?;
+        let body = compiler.expr_list(heap, body, dialect == Dialect::Trace)?;
         clauses.push(Clause::new(head, guards, body, dialect));
     }
-    let Compiler {
-        mut words,
-        mut bins,
-        cold,
-        ..
-    } = compiler;
-    words.shrink_to_fit();
-    bins.shrink_to_fit();
-    let simd_reject = build_program_simd_reject(&clauses);
-    Ok(Program {
-        clauses,
-        slots: slots.len(),
-        consts: DetachedRow::from_parts(words, bins, cold, RawWord::nil()),
-        simd_reject,
-    })
+    Ok(compiler.finish(clauses))
 }
 
 /// Compiles `ets:match_object(Tab, Pattern)` as `[{Pattern, [], ['$_']}]`. The
-/// pattern is not linted, as OTP's `db_match_object` compiles it directly.
+/// pattern has its own syntax, as OTP's `db_match_object` compiles it directly.
 pub(crate) fn compile_match_object(
     heap: &mut HeapMut<'_>,
     atoms: &AtomTable,
     pattern: RawWord,
 ) -> Result<Program, HeapErr> {
+    // Table and trace specs are bounded by lint; this pattern has no lint pass, and
+    // compiling it recurses once per nesting level.
+    if super::lint::nests_deeper_than(heap, pattern, super::lint::MAX_DEPTH) {
+        return Err(HeapErr::SystemLimit);
+    }
     let mut numbers = BTreeSet::new();
     head_variables(heap, atoms, pattern, &mut numbers);
     let slots: HashMap<u32, u32> = numbers
@@ -701,33 +651,15 @@ pub(crate) fn compile_match_object(
         .enumerate()
         .map(|(slot, n)| (n, slot as u32))
         .collect();
-    let mut compiler = Compiler {
-        atoms,
-        dialect: Dialect::Table,
-        slots: &slots,
-        words: Vec::with_capacity_in(16, OriginAlloc::new()),
-        bins: Vec::new_in(OriginAlloc::new()),
-        cold: Vec::new_in(OriginAlloc::new()),
-        memo: HashMap::new(),
-    };
-    compiler.words.push(RawWord::nil());
+    let mut compiler = Compiler::new(atoms, &slots);
     let head = compiler.pattern(heap, pattern)?;
-    let Compiler {
-        words, bins, cold, ..
-    } = compiler;
     let clauses = vec![Clause::new(
         head,
         Vec::new(),
         vec![Expr::WholeRow],
         Dialect::Table,
     )];
-    let simd_reject = build_program_simd_reject(&clauses);
-    Ok(Program {
-        clauses,
-        slots: slots.len(),
-        consts: DetachedRow::from_parts(words, bins, cold, RawWord::nil()),
-        simd_reject,
-    })
+    Ok(compiler.finish(clauses))
 }
 
 /// The numbers of the variables `head` binds.
@@ -760,7 +692,6 @@ fn is_map(heap: &HeapMut<'_>, w: RawWord) -> bool {
 
 struct Compiler<'a> {
     atoms: &'a AtomTable,
-    dialect: Dialect,
     slots: &'a HashMap<u32, u32>,
     words: EtsWordVec,
     bins: EtsBinVec,
@@ -768,7 +699,31 @@ struct Compiler<'a> {
     memo: HashMap<u64, RawWord>,
 }
 
-impl Compiler<'_> {
+impl<'a> Compiler<'a> {
+    fn new(atoms: &'a AtomTable, slots: &'a HashMap<u32, u32>) -> Self {
+        let mut words = Vec::with_capacity_in(16, OriginAlloc::new());
+        words.push(RawWord::nil());
+        Self {
+            atoms,
+            slots,
+            words,
+            bins: Vec::new_in(OriginAlloc::new()),
+            cold: Vec::new_in(OriginAlloc::new()),
+            memo: HashMap::new(),
+        }
+    }
+
+    fn finish(mut self, clauses: Vec<Clause>) -> Program {
+        self.words.shrink_to_fit();
+        self.bins.shrink_to_fit();
+        Program {
+            simd_reject: build_program_simd_reject(&clauses),
+            clauses,
+            slots: self.slots.len(),
+            consts: DetachedRow::from_parts(self.words, self.bins, self.cold, RawWord::nil()),
+        }
+    }
+
     fn literal(&mut self, heap: &mut HeapMut<'_>, w: RawWord) -> Result<RawWord, HeapErr> {
         copy_heap_to_slab_iter(
             heap,
@@ -836,12 +791,18 @@ impl Compiler<'_> {
         }
     }
 
-    fn expr_list(&mut self, heap: &mut HeapMut<'_>, list: RawWord) -> Result<Vec<Expr>, HeapErr> {
+    fn expr_list(
+        &mut self,
+        heap: &mut HeapMut<'_>,
+        list: RawWord,
+        trace_body: bool,
+    ) -> Result<Vec<Expr>, HeapErr> {
         let (items, _) = list_items(&*heap, list);
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            // A trace body discards each action's value, and these two only build one.
-            if self.dialect == Dialect::Trace && self.is_discarded_action(heap, item) {
+            // A trace body discards each action's value. Lint permits these
+            // diagnostic forms only with no arguments or a literal depth.
+            if trace_body && self.is_discarded_action(heap, item) {
                 continue;
             }
             out.push(self.expr(heap, item)?);
@@ -887,7 +848,7 @@ impl Compiler<'_> {
             _ if is_map(heap, w) => {
                 let pairs =
                     crate::etf_wire::collect_map_pairs_iter(heap, w).ok_or(HeapErr::BadArg)?;
-                let flat = pairs.len() <= FLATMAP_LIMIT;
+                let flat = pairs.len() <= MAX_FLATMAP_ARITY;
                 let mut out = Vec::with_capacity(pairs.len());
                 for (k, v) in pairs {
                     let key = self.expr(heap, k)?;

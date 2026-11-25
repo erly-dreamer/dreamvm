@@ -2,7 +2,8 @@
 //! `db_match_compile` in OTP's `erl_db_util.c` run them with an error list.
 //!
 //! The checks read the spec where it sits in the process heap. The diagnostics
-//! are OTP's strings, in OTP's order. The order follows the C control flow: the
+//! follow OTP's strings and traversal order. Map diagnostics follow the map's
+//! own storage order. The order of checks follows the C control flow: the
 //! checks over the whole spec come first, then each clause is compiled in turn
 //! (head, guards, body) and the first clause with an error stops the
 //! compilation, so only that clause reports. OTP 29 has no call site that raises
@@ -16,9 +17,11 @@ use dreamvm_core_word::{
 
 use super::{list_items, tuple_elems};
 use crate::ets_full::TermSource;
-use crate::flatmap::alloc_flatmap_pairs_raw;
-use crate::hamt::map_put_raw;
-use crate::region::HeapMut;
+use crate::flatmap::{
+    MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, flatmap_or_hamt_get_in_heap_with_atoms,
+};
+use crate::hamt::map_put_raw_with_atoms;
+use crate::region::{HeapErr, HeapMut};
 
 /// `DMC_ERR_STR_LEN - 1`: the longest message the formatter keeps.
 const MAX_MESSAGE: usize = 99;
@@ -26,12 +29,9 @@ const MAX_MESSAGE: usize = 99;
 /// Initial size of the variable table (`DMC_DEFAULT_SIZE`).
 const DEFAULT_VARIABLES: u32 = 25;
 
-/// Deepest nesting the compiler accepts. OTP's limit is the C stack `dmc_expr`
-/// may use; past this one the spec is refused with `system_limit`.
-const MAX_DEPTH: usize = 4096;
-
-/// Largest map OTP keeps as a flatmap (`MAP_SMALL_MAP_LIMIT`).
-const FLATMAP_LIMIT: usize = 32;
+/// Logical nesting limit for the input term. Includes the head and literals
+/// under `{const, Value}`. Siblings and the length of a list spine add no depth.
+pub(super) const MAX_DEPTH: usize = 4096;
 
 /// Which match-spec dialect a spec is compiled for. `erlang:match_spec_test/3`
 /// compiles a trace spec as a call-trace spec with trace operations allowed.
@@ -74,9 +74,9 @@ impl Permissions {
 /// Why a spec does not compile.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LintError {
-    /// OTP's error messages, in OTP's order.
+    /// Compile diagnostics, including a refusal to build a map with duplicate keys.
     Diagnostics(Vec<Vec<u8>>),
-    /// The spec nests deeper than the compiler goes.
+    /// The spec exceeds the compiler's nesting or atom admission limits.
     SystemLimit,
 }
 
@@ -86,7 +86,7 @@ pub enum LintError {
 ///
 /// # Errors
 /// [`LintError::Diagnostics`] when a check fails, [`LintError::SystemLimit`] when
-/// the spec nests too deep.
+/// the spec nests too deep or atom admission fails during variable renumbering.
 pub fn lint(
     heap: &mut HeapMut<'_>,
     atoms: &AtomTable,
@@ -94,7 +94,7 @@ pub fn lint(
     dialect: Dialect,
     permissions: Permissions,
 ) -> Result<RawWord, LintError> {
-    if nests_deeper_than(&*heap, spec, MAX_DEPTH) {
+    if nests_deeper_than(heap, spec, MAX_DEPTH) {
         return Err(LintError::SystemLimit);
     }
     let mut spec = spec;
@@ -123,8 +123,7 @@ pub fn lint(
                 let mut used = BTreeSet::new();
                 collect_variables(&*heap, atoms, spec, &mut used);
                 let sorted: Vec<u32> = used.into_iter().collect();
-                spec = rename_variables(heap, atoms, spec, &sorted)
-                    .map_err(|()| LintError::SystemLimit)?;
+                spec = rename_variables(heap, atoms, spec, &sorted)?;
                 translation = Some(sorted);
             }
         }
@@ -165,7 +164,7 @@ pub(crate) fn variable_of(atoms: &AtomTable, w: RawWord) -> Option<u32> {
 enum Shape {
     Nil,
     Atom,
-    /// An integer; the value when OTP holds it as a small.
+    /// An integer with its value when represented as a small.
     Int(Option<i64>),
     Tuple(Vec<RawWord>),
     /// A non-empty list: its elements and whatever ends it.
@@ -209,7 +208,7 @@ fn is_map(heap: &HeapMut<'_>, w: RawWord) -> bool {
 
 /// Whether `w` nests deeper than `limit`: each element of a tuple, list or map
 /// sits one level below its container.
-fn nests_deeper_than(heap: &HeapMut<'_>, w: RawWord, limit: usize) -> bool {
+pub(super) fn nests_deeper_than(heap: &HeapMut<'_>, w: RawWord, limit: usize) -> bool {
     let mut pending = vec![(w, 0_usize)];
     while let Some((w, depth)) = pending.pop() {
         if depth > limit {
@@ -257,10 +256,14 @@ fn rename_variables(
     atoms: &AtomTable,
     w: RawWord,
     sorted: &[u32],
-) -> Result<RawWord, ()> {
+) -> Result<RawWord, LintError> {
     Ok(match shape(heap, w) {
         Shape::Atom => match variable_of(atoms, w).and_then(|n| sorted.binary_search(&n).ok()) {
-            Some(index) => RawWord::atom(atoms.intern(&format!("${index}"))),
+            Some(index) => RawWord::atom(
+                atoms
+                    .try_intern(&format!("${index}"))
+                    .map_err(|_| LintError::SystemLimit)?,
+            ),
             None => w,
         },
         Shape::Tuple(elems) if !elems.is_empty() => {
@@ -302,9 +305,19 @@ fn rename_variables(
             if renamed == pairs {
                 return Ok(w);
             }
-            let mut map = alloc_flatmap_pairs_raw(heap, &[]).map_err(|_| ())?;
+            let mut map = alloc_flatmap_pairs_raw(heap, &[]).map_err(|_| LintError::SystemLimit)?;
             for (k, v) in renamed {
-                map = map_put_raw(heap, map, k, v).map_err(|_| ())?;
+                match flatmap_or_hamt_get_in_heap_with_atoms(heap, Some(atoms), map, k) {
+                    Err(HeapErr::BadKey) => {}
+                    Ok(_) => {
+                        return Err(LintError::Diagnostics(vec![
+                            b"Variable renumbering produces duplicate map keys.".to_vec(),
+                        ]));
+                    }
+                    Err(_) => return Err(LintError::SystemLimit),
+                }
+                map = map_put_raw_with_atoms(heap, Some(atoms), map, k, v)
+                    .map_err(|_| LintError::SystemLimit)?;
             }
             map
         }
@@ -554,21 +567,15 @@ impl Linter<'_, '_, '_> {
 
     /// `dmc_one_term`.
     fn one_term(&mut self, term: RawWord, pending: &mut Vec<RawWord>) -> Option<HeadWalk> {
-        match self.shape(term) {
-            Shape::Atom => {
-                if let Some(n) = self.variable(term) {
-                    if n >= self.size {
-                        return Some(HeadWalk::Renumber);
-                    }
-                    let n = n as usize;
-                    if n >= self.bound.len() {
-                        self.bound.resize(n + 1, false);
-                    }
-                    self.bound[n] = true;
-                }
+        if let Some(n) = self.variable(term) {
+            if n >= self.size {
+                return Some(HeadWalk::Renumber);
             }
-            Shape::List(..) | Shape::Tuple(_) | Shape::Map(_) => pending.push(term),
-            _ => {}
+            self.bound[n as usize] = true;
+        } else if matches!(self.heap.ptr_tag(term), Some(TAG_CONS | TAG_TUPLE))
+            || is_map(self.heap, term)
+        {
+            pending.push(term);
         }
         None
     }
@@ -599,22 +606,24 @@ impl Linter<'_, '_, '_> {
                 self.expr(tail);
             }
             Shape::Map(pairs) => self.map(&pairs),
-            Shape::Tuple(elems) => match elems.as_slice() {
-                [inner] if matches!(self.shape(*inner), Shape::Tuple(_)) => {
-                    let Shape::Tuple(inner) = self.shape(*inner) else {
-                        unreachable!()
-                    };
+            Shape::Tuple(elems) => {
+                if let [inner] = elems.as_slice()
+                    && let Some(inner) = tuple_elems(self.heap, *inner)
+                {
                     self.array(&inner);
-                }
-                [first, ..] if first.as_atom().is_some() && self.variable(*first).is_none() => {
+                } else if let Some(first) = elems.first()
+                    && first.is_atom()
+                    && self.variable(*first).is_none()
+                {
                     self.function(t, &elems);
+                } else {
+                    self.term_error(
+                        "",
+                        t,
+                        " is neither a function call, nor a tuple (tuples are written {{ ... }}).",
+                    );
                 }
-                _ => self.term_error(
-                    "",
-                    t,
-                    " is neither a function call, nor a tuple (tuples are written {{ ... }}).",
-                ),
-            },
+            }
             Shape::Atom => {
                 if let Some(n) = self.variable(t) {
                     self.check_bound(n);
@@ -632,9 +641,10 @@ impl Linter<'_, '_, '_> {
     }
 
     /// `dmc_map`: a flatmap compiles its values and then its keys, each last to
-    /// first; a hash map compiles its pairs last to first, each key before its value.
+    /// first. A hash map compiles its pairs last to first, each key before its
+    /// value. Each traversal follows the map's storage order.
     fn map(&mut self, pairs: &[(RawWord, RawWord)]) {
-        if pairs.len() <= FLATMAP_LIMIT {
+        if pairs.len() <= MAX_FLATMAP_ARITY {
             for &(_, value) in pairs.iter().rev() {
                 self.expr(value);
             }
@@ -777,6 +787,8 @@ impl Linter<'_, '_, '_> {
                 }
             }
             "set_seq_token" => {
+                // OTP uses the older name for context errors and the form's
+                // actual name for arity errors.
                 if !self.trace_form("set_seq_trace", false, Need::TraceOps) {
                     return;
                 }
@@ -810,6 +822,7 @@ impl Linter<'_, '_, '_> {
                 if !self.trace_form("current_stacktrace", false, Need::CallTrace) {
                     return;
                 }
+                // The optional depth is a literal non-negative small integer.
                 match arity {
                     1 => {}
                     2 => match self.shape(elems[1]) {

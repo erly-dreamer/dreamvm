@@ -175,6 +175,10 @@ Every known live deviation follows, grouped by classification.
   descriptor holds the unit in one byte; widening it also widens the snapshot
   fields that carry it.
 
+- **`ets:match_object/2,3` pattern depth.** OTP accepts a pattern of any
+  nesting depth (it returned `[]` at one million levels); DREAM raises
+  `system_limit` above 4,096 levels, the same bound match specifications have.
+
 - **Unbound processes on an offline scheduler.** When
   `erlang:system_flag(schedulers_online, N)` takes a scheduler offline, its
   unbound processes keep running there, where OTP migrates them to an online
