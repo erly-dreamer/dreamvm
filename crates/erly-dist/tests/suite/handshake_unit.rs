@@ -2009,7 +2009,7 @@ fn acceptor_challenge_reply_mismatch() {
     // ChallengeReplyMismatch must come before AuthFailed.
     let mismatch_pos = events
         .iter()
-        .position(|e| matches!(e, HandshakeEvent::ChallengeReplyMismatch { .. }));
+        .position(|e| matches!(e, HandshakeEvent::ChallengeReplyMismatch));
     let auth_failed_pos = events.iter().position(|e| {
         matches!(
             e,
@@ -2041,6 +2041,43 @@ fn acceptor_challenge_reply_mismatch() {
         "ChallengeReplyMismatch must come before AuthFailed"
     );
     assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+/// Debug output of the mismatch event must not expose the compared digest
+/// values: the expected digest is derived from the cookie, so printing it
+/// would let the holder of a challenge verify cookie guesses offline.
+#[test]
+fn challenge_reply_mismatch_debug_omits_digests() {
+    let acceptor_challenge: u32 = 0xABCD_EF01;
+    let mut hs = Handshake::with_accept_challenge(
+        local_identity("acc@host", 2, HandshakeRole::Acceptor),
+        "goodcookie",
+        acceptor_challenge,
+    );
+
+    let send_name = build_send_name(DFlags::default().bits(), 1, "init@host");
+    let _ = hs.feed_bytes(&send_name);
+
+    let wrong_digest = [0x5Au8; 16];
+    let reply = build_challenge_reply(0x1234, &wrong_digest);
+    let events = hs.feed_bytes(&reply);
+
+    let mismatch = events
+        .iter()
+        .find(|e| matches!(e, HandshakeEvent::ChallengeReplyMismatch))
+        .expect("expected ChallengeReplyMismatch");
+
+    let debug = format!("{mismatch:?}");
+    let expected_debug = format!("{:?}", test_digest("goodcookie", acceptor_challenge));
+    let received_debug = format!("{wrong_digest:?}");
+    assert!(
+        !debug.contains(&expected_debug),
+        "Debug must not carry the expected digest, got: {debug}"
+    );
+    assert!(
+        !debug.contains(&received_debug),
+        "Debug must not carry the received digest, got: {debug}"
+    );
 }
 
 /// Feed a recv_challenge with a missing mandatory flag (initiator side);
@@ -3161,9 +3198,9 @@ fn dynamic_peer_up_pending_completes_without_wait_pending() {
     let assigned = NodeName::parse("dyn@myhost").unwrap();
     let events = hs.assign_dynamic_peer(assigned, 44);
     assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, HandshakeEvent::WriteBytes(b) if b[2] == b's' && &b[3..] == b"alive")),
+        !events.iter().any(
+            |e| matches!(e, HandshakeEvent::WriteBytes(b) if b[2] == b's' && &b[3..] == b"alive")
+        ),
         "dynamic peer must skip the alive exchange; got {events:?}"
     );
 
@@ -3176,7 +3213,9 @@ fn dynamic_peer_up_pending_completes_without_wait_pending() {
         hs.state()
     );
     assert!(
-        !events.iter().any(|e| matches!(e, HandshakeEvent::WaitPending { .. })),
+        !events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::WaitPending { .. })),
         "retirement must not be requested without the alive transition; got {events:?}"
     );
     assert!(

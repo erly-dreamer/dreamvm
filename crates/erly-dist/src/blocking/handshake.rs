@@ -320,7 +320,7 @@ fn run_handshake(
                 // handling the informational event here.
                 HandshakeEvent::EarlyStatus { .. } => {}
                 // ChallengeReplyMismatch: extra diagnostics; AuthFailed follows.
-                HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                HandshakeEvent::ChallengeReplyMismatch => {}
                 // CookieEncodingError: extra diagnostics; AuthFailed and
                 // Closed follow in the same batch.
                 HandshakeEvent::CookieEncodingError { .. } => {}
@@ -597,7 +597,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
             HandshakeEvent::EarlyStatus { .. } => {
                 unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
             }
-            HandshakeEvent::ChallengeReplyMismatch { .. } => unreachable!(
+            HandshakeEvent::ChallengeReplyMismatch => unreachable!(
                 "ChallengeReplyMismatch cannot fire from AwaitingName; \
                  only emitted during challenge_reply validation"
             ),
@@ -682,7 +682,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 HandshakeEvent::StatusAlive { .. } => {}
                 HandshakeEvent::DynamicNameProposed { .. } => {}
                 HandshakeEvent::EarlyStatus { .. } => {}
-                HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                HandshakeEvent::ChallengeReplyMismatch => {}
                 HandshakeEvent::CookieEncodingError { .. } => {}
                 HandshakeEvent::FlagNegotiationFailed { .. } => {
                     return Err(DistBlockingError::MissingMandatoryFlags {
@@ -863,7 +863,7 @@ fn run_up_pending_state_machine_inner(
             HandshakeEvent::EarlyStatus { .. } => {
                 unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
             }
-            HandshakeEvent::ChallengeReplyMismatch { .. } => unreachable!(
+            HandshakeEvent::ChallengeReplyMismatch => unreachable!(
                 "ChallengeReplyMismatch cannot fire from AwaitingName; \
                  only emitted during challenge_reply validation"
             ),
@@ -959,7 +959,7 @@ fn run_up_pending_state_machine_inner(
                 HandshakeEvent::StatusAlive { .. } => {}
                 HandshakeEvent::DynamicNameProposed { .. } => {}
                 HandshakeEvent::EarlyStatus { .. } => {}
-                HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                HandshakeEvent::ChallengeReplyMismatch => {}
                 HandshakeEvent::CookieEncodingError { .. } => {}
                 HandshakeEvent::FlagNegotiationFailed { .. } => {
                     return Err(DistBlockingError::MissingMandatoryFlags {

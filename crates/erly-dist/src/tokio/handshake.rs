@@ -383,7 +383,7 @@ where
                     events.extend(handshake.resolve_dynamic_name(true));
                 }
                 HandshakeEvent::EarlyStatus { .. } => {}
-                HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                HandshakeEvent::ChallengeReplyMismatch => {}
                 HandshakeEvent::CookieEncodingError { .. } => {}
                 HandshakeEvent::FlagNegotiationFailed { .. } => {
                     return Err(DistTokioError::MissingMandatoryFlags {
@@ -721,7 +721,7 @@ where
             | HandshakeEvent::StatusAlive { .. }
             | HandshakeEvent::DynamicNameProposed { .. }
             | HandshakeEvent::EarlyStatus { .. }
-            | HandshakeEvent::ChallengeReplyMismatch { .. }
+            | HandshakeEvent::ChallengeReplyMismatch
             | HandshakeEvent::CookieEncodingError { .. } => {}
         }
     }

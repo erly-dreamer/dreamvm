@@ -362,7 +362,7 @@ where
                     unreachable!("initiator does not request accept-cookie selection")
                 }
                 HandshakeEvent::EarlyStatus { .. }
-                | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::ChallengeReplyMismatch
                 | HandshakeEvent::CookieEncodingError { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. }
                 | HandshakeEvent::AcceptorUpPending { .. }
@@ -483,7 +483,7 @@ where
             HandshakeEvent::EarlyStatus { .. } => {
                 unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
             }
-            HandshakeEvent::ChallengeReplyMismatch { .. } => {
+            HandshakeEvent::ChallengeReplyMismatch => {
                 unreachable!("ChallengeReplyMismatch cannot fire from AwaitingName")
             }
             HandshakeEvent::CookieEncodingError { .. } => {
@@ -579,7 +579,7 @@ where
                 HandshakeEvent::StatusAlive { .. }
                 | HandshakeEvent::DynamicNameProposed { .. }
                 | HandshakeEvent::EarlyStatus { .. }
-                | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::ChallengeReplyMismatch
                 | HandshakeEvent::CookieEncodingError { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. } => {}
                 // AcceptorUpPending / WaitPending: unreachable on the TLS

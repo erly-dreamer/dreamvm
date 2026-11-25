@@ -350,7 +350,7 @@ impl DistListener {
                     HandshakeEvent::StatusAlive { .. } => {}
                     HandshakeEvent::DynamicNameProposed { .. } => {}
                     HandshakeEvent::EarlyStatus { .. } => {}
-                    HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                    HandshakeEvent::ChallengeReplyMismatch => {}
                     HandshakeEvent::CookieEncodingError { .. } => {}
                     HandshakeEvent::FlagNegotiationFailed { .. } => {}
                     HandshakeEvent::AcceptorUpPending { .. } => {}
@@ -467,7 +467,7 @@ impl DistListener {
                 HandshakeEvent::EarlyStatus { .. } => {
                     unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
                 }
-                HandshakeEvent::ChallengeReplyMismatch { .. } => unreachable!(
+                HandshakeEvent::ChallengeReplyMismatch => unreachable!(
                     "ChallengeReplyMismatch cannot fire from AwaitingName; \
                      only emitted during challenge_reply validation"
                 ),

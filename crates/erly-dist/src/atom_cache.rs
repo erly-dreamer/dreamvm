@@ -2358,11 +2358,7 @@ mod tests {
         let mut wire = Vec::new();
         encode_outbound_message_into(&ctrl, Some(&payload), &mut cache, &mut wire);
         cache.commit_pending_outbound();
-        let taught = cache
-            .out_arr
-            .iter()
-            .filter(|slot| slot.is_some())
-            .count();
+        let taught = cache.out_arr.iter().filter(|slot| slot.is_some()).count();
         assert_eq!(taught, 3, "commit must apply every staged teaching");
 
         // A committed atom is a hit on the next encode: the header shrinks.

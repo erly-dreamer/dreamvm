@@ -80,20 +80,14 @@ pub const NAMED_MANDATORY_FLAGS: &[DFlag] = &[
     DFlag::NewFunTags,
 ];
 
-/// OTP's full mandatory distribution-capability flag set.
+/// The flags that were individually mandatory in OTP 25
+/// (`MANDATORY_DFLAGS_25` in `dist.hrl`), sourced verbatim from
+/// `erts/emulator/beam/dist.h:DFLAG_DIST_MANDATORY_25`.
 ///
-/// `DFLAG_DIST_MANDATORY = DFLAG_DIST_MANDATORY_25 | DFLAG_DIST_MANDATORY_26`
-/// (`erts/emulator/beam/dist.h:80-98`). Values sourced verbatim from OTP.
-///
-/// Enforced against the peer's flags **after** `expand_mandatory_25_flag`:
-/// a peer may assert the OTP-25 set via `DFLAG_MANDATORY_25_DIGEST` shorthand
-/// rather than setting the individual bits; expansion normalises both before
-/// the check.
-///
-/// Exported so that adapter crates (`erly-erldist-blocking`, etc.) can import
-/// the canonical value rather than maintaining a local copy.
-pub const DFLAG_DIST_MANDATORY: u64 =
-    // DFLAG_DIST_MANDATORY_25
+/// One authoritative copy: the full mandatory set below and the
+/// `DFLAG_MANDATORY_25_DIGEST` shorthand expansion both derive from it, so
+/// the two can never drift apart.
+const DFLAG_DIST_MANDATORY_25: u64 =
     0x04          // DFLAG_EXTENDED_REFERENCES
     | 0x10        // DFLAG_FUN_TAGS
     | 0x100       // DFLAG_EXTENDED_PIDS_PORTS
@@ -104,7 +98,22 @@ pub const DFLAG_DIST_MANDATORY: u64 =
     | 0x2_0000    // DFLAG_MAP_TAG
     | 0x200       // DFLAG_EXPORT_PTR_TAG
     | 0x400       // DFLAG_BIT_BINARIES
-    | 0x0100_0000 // DFLAG_HANDSHAKE_23
+    | 0x0100_0000; // DFLAG_HANDSHAKE_23
+
+/// OTP's full mandatory distribution-capability flag set.
+///
+/// `DFLAG_DIST_MANDATORY = DFLAG_DIST_MANDATORY_25 | DFLAG_DIST_MANDATORY_26`
+/// (`erts/emulator/beam/dist.h:80-98`). Values sourced verbatim from OTP.
+///
+/// Enforced against the peer's flags **after** `expand_mandatory_25_flag`:
+/// a peer may assert the OTP-25 set via `DFLAG_MANDATORY_25_DIGEST` shorthand
+/// rather than setting the individual bits; expansion normalises both before
+/// the check.
+///
+/// Exported so that the adapter modules of this crate can import
+/// for per-bit display rather than maintaining local copies.
+pub const DFLAG_DIST_MANDATORY: u64 =
+    DFLAG_DIST_MANDATORY_25
     // DFLAG_DIST_MANDATORY_26
     | 0x4_0000_0000 // DFLAG_V4_NC
     | 0x0200_0000; // DFLAG_UNLINK_ID
@@ -170,15 +179,15 @@ impl Framing {
 
     /// Prepend the length prefix for `body`, producing a framed packet.
     ///
-    /// Panics in debug builds if `body.len()` would not fit in the
-    /// configured prefix width. Handshake frames are small in practice
-    /// (atom names, fixed-size digests, flags); this assert documents
-    /// the boundary rather than masking it with a silent `as` truncation.
+    /// Panics if `body.len()` would not fit in the configured prefix width.
+    /// Handshake frames are small in practice (atom names, fixed-size
+    /// digests, flags); this assert documents the boundary in every build
+    /// profile rather than masking it with a silent `as` truncation.
     pub fn frame(self, body: &[u8]) -> Vec<u8> {
         let body_len = body.len();
         match self {
             Framing::Packet2 => {
-                debug_assert!(
+                assert!(
                     body_len <= u16::MAX as usize,
                     "Packet2 handshake frame body of {body_len} bytes exceeds u16::MAX",
                 );
@@ -189,7 +198,7 @@ impl Framing {
                 buf
             }
             Framing::Packet4 => {
-                debug_assert!(
+                assert!(
                     body_len <= u32::MAX as usize,
                     "Packet4 handshake frame body of {body_len} bytes exceeds u32::MAX",
                 );
@@ -513,14 +522,13 @@ pub enum HandshakeEvent {
     /// sent in `recv_challenge_reply` (acceptor side).
     ///
     /// Emitted alongside `AuthFailed { stage: ChallengeReply }` for
-    /// finer-grained diagnostics.  The `expected` / `received` fields
-    /// carry the actual 16-byte digests for forensics.
-    ChallengeReplyMismatch {
-        /// The digest we expected (computed from our cookie + our challenge).
-        expected: [u8; 16],
-        /// The digest the peer actually sent.
-        received: [u8; 16],
-    },
+    /// finer-grained diagnostics. The compared digest values are
+    /// deliberately not carried: the expected digest is derived from the
+    /// cookie, so publishing it (in an event, a log, or `Debug` output)
+    /// would let the holder of a challenge verify cookie guesses offline.
+    /// [`AuthStage`](crate::AuthStage) and the typed
+    /// [`DistError::BadCookieDigest`] carry the failure kind.
+    ChallengeReplyMismatch,
 
     /// A required handshake flag was absent from the peer's announced flags.
     ///
@@ -1502,9 +1510,11 @@ impl Handshake {
             return events;
         }
 
-        // Validate peer name matches what we expected.
+        // Validate peer name matches what we expected. The text is borrowed
+        // for comparison; the owned allocation happens only when a mismatch
+        // needs it for the diagnostic.
         let peer_name_str = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s.to_owned(),
+            Ok(s) => s,
             Err(_) => {
                 events.extend(self.fail_closed(|| DistError::BadFraming {
                     reason: "peer name in recv_challenge is not valid UTF-8",
@@ -1514,14 +1524,16 @@ impl Handshake {
         };
 
         // Initiator knows who it connected to; verify name matches.
-        if let Some(ref expected) = self.peer_name
-            && expected.as_str() != peer_name_str
+        if let Some(expected) = self
+            .peer_name
+            .as_ref()
+            .filter(|expected| expected.as_str() != peer_name_str)
+            .cloned()
         {
-            let expected_clone = expected.clone();
-            let got_clone = peer_name_str.clone();
+            let got = peer_name_str.to_owned();
             events.extend(self.fail_closed(|| DistError::NameMismatch {
-                expected: expected_clone.clone(),
-                got: got_clone.clone(),
+                expected: expected.clone(),
+                got: got.clone(),
             }));
             return events;
         }
@@ -1864,13 +1876,7 @@ impl Handshake {
         };
 
         if received_digest != expected_digest {
-            return self.fail_auth(
-                AuthStage::ChallengeReply,
-                vec![HandshakeEvent::ChallengeReplyMismatch {
-                    expected: expected_digest,
-                    received: received_digest,
-                }],
-            );
+            return self.fail_auth(AuthStage::ChallengeReply, vec![HandshakeEvent::ChallengeReplyMismatch]);
         }
 
         // Valid. Send challenge_ack: MD5(Latin-1(cookie) ++ peer_challenge_as_decimal)
@@ -2161,30 +2167,8 @@ fn mandatory_failure_events(missing: DFlags, peer_offered: DFlags) -> Vec<Handsh
 pub fn expand_mandatory_25_flag(flags: u64) -> u64 {
     // DFLAG_MANDATORY_25_DIGEST = 0x4000000
     if flags & 0x0400_0000 != 0 {
-        // OR in the MANDATORY_DFLAGS_25 set:
-        //   DFLAG_EXTENDED_REFERENCES  0x04
-        //   DFLAG_FUN_TAGS             0x10
-        //   DFLAG_NEW_FUN_TAGS         0x80
-        //   DFLAG_EXTENDED_PIDS_PORTS  0x100
-        //   DFLAG_EXPORT_PTR_TAG       0x200
-        //   DFLAG_BIT_BINARIES         0x400
-        //   DFLAG_NEW_FLOATS           0x800
-        //   DFLAG_UTF8_ATOMS           0x10000
-        //   DFLAG_MAP_TAG              0x20000
-        //   DFLAG_BIG_CREATION         0x40000
-        //   DFLAG_HANDSHAKE_23         0x1000000
-        flags
-            | 0x04
-            | 0x10
-            | 0x80
-            | 0x100
-            | 0x200
-            | 0x400
-            | 0x800
-            | 0x10000
-            | 0x20000
-            | 0x40000
-            | 0x0100_0000
+        // OR in the OTP-25 mandatory set (see `DFLAG_DIST_MANDATORY_25`).
+        flags | DFLAG_DIST_MANDATORY_25
     } else {
         flags
     }

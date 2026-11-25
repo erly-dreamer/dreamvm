@@ -432,7 +432,7 @@ async fn connect_with_endpoint(
                         });
                     }
                     HandshakeEvent::EarlyStatus { .. }
-                    | HandshakeEvent::ChallengeReplyMismatch { .. }
+                    | HandshakeEvent::ChallengeReplyMismatch
                     | HandshakeEvent::CookieEncodingError { .. }
                     | HandshakeEvent::FlagNegotiationFailed { .. }
                     | HandshakeEvent::AcceptorUpPending { .. }
@@ -667,7 +667,7 @@ async fn process_acceptor_events(
                 });
             }
             HandshakeEvent::EarlyStatus { .. }
-            | HandshakeEvent::ChallengeReplyMismatch { .. }
+            | HandshakeEvent::ChallengeReplyMismatch
             | HandshakeEvent::CookieEncodingError { .. }
             | HandshakeEvent::FlagNegotiationFailed { .. } => {}
         }

@@ -972,7 +972,9 @@ impl Connection {
             encode_outbound_message_into(
                 &control_tuple,
                 payload.as_ref(),
-                self.atom_cache.as_mut().expect("atom-cache path checked above"),
+                self.atom_cache
+                    .as_mut()
+                    .expect("atom-cache path checked above"),
                 &mut out,
             );
 
@@ -983,19 +985,18 @@ impl Connection {
             // fragment size is large enough that this is always satisfied for
             // realistic control tuples (which are at most a few hundred bytes).
             let body_len = out.len() - 4;
-            let framed = if self.negotiated_flags.contains(DFlag::Fragments)
-                && body_len > FRAGMENT_SIZE
-            {
-                self.encode_fragmented(&out[4..])
-            } else {
-                match u32::try_from(body_len) {
-                    Ok(len) => {
-                        out[..4].copy_from_slice(&len.to_be_bytes());
-                        Ok(out)
+            let framed =
+                if self.negotiated_flags.contains(DFlag::Fragments) && body_len > FRAGMENT_SIZE {
+                    self.encode_fragmented(&out[4..])
+                } else {
+                    match u32::try_from(body_len) {
+                        Ok(len) => {
+                            out[..4].copy_from_slice(&len.to_be_bytes());
+                            Ok(out)
+                        }
+                        Err(_) => Err(DistError::FrameTooLarge { len: body_len }),
                     }
-                    Err(_) => Err(DistError::FrameTooLarge { len: body_len }),
-                }
-            };
+                };
             let cache = self
                 .atom_cache
                 .as_mut()

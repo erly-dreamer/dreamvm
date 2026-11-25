@@ -361,7 +361,7 @@ fn run_initiator_dist_handshake(
                     unreachable!("blocking adapter does not defer accept-cookie selection")
                 }
                 HandshakeEvent::EarlyStatus { .. }
-                | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::ChallengeReplyMismatch
                 | HandshakeEvent::CookieEncodingError { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. }
                 // AcceptorUpPending: only emitted on the acceptor path; not
@@ -649,7 +649,7 @@ fn run_acceptor_dist_handshake(
             HandshakeEvent::EarlyStatus { .. } => {
                 unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
             }
-            HandshakeEvent::ChallengeReplyMismatch { .. } => unreachable!(
+            HandshakeEvent::ChallengeReplyMismatch => unreachable!(
                 "ChallengeReplyMismatch cannot fire from AwaitingName; \
                  only emitted during challenge_reply validation"
             ),
@@ -730,7 +730,7 @@ fn run_acceptor_dist_handshake(
                 HandshakeEvent::StatusAlive { .. }
                 | HandshakeEvent::DynamicNameProposed { .. }
                 | HandshakeEvent::EarlyStatus { .. }
-                | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::ChallengeReplyMismatch
                 | HandshakeEvent::CookieEncodingError { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. } => {}
                 // AcceptorUpPending / WaitPending: unreachable on the TLS
