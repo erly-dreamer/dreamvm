@@ -25,39 +25,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (tag, net, fee, total): (Atom, i64, i64, i64) =
         sandbox.eval_call("pricing_rules", "quote", (120_i64, 20_i64), 50_000)?;
+    assert_eq!((tag.as_str(), net, fee, total), ("ok", 100, 10, 110));
     println!("quote: tag={tag} net={net} fee={fee} total={total}");
 
     let fib20: i64 = sandbox.eval_call("pricing_rules", "fib", (20_i64,), 50_000)?;
+    assert_eq!(fib20, 6_765);
     println!("fib(20): {fib20}");
 
-    let os_blocked =
-        sandbox.eval_call::<(), String>("pricing_rules", "try_forbidden_os", (), 50_000);
-    println!(
-        "os:cmd blocked: {}",
-        matches!(os_blocked, Err(ScriptEvalError::Exception { .. }))
-    );
-
-    let self_blocked =
-        sandbox.eval_call::<(), Atom>("pricing_rules", "try_forbidden_self", (), 50_000);
-    println!(
-        "self() blocked: {}",
-        matches!(self_blocked, Err(ScriptEvalError::Exception { .. }))
-    );
+    for (function, label) in [
+        ("try_forbidden_os", "os:cmd"),
+        ("try_forbidden_self", "self()"),
+    ] {
+        let result = sandbox.eval_call_raw("pricing_rules", function, &[], 50_000);
+        assert!(
+            matches!(&result, Err(ScriptEvalError::Exception { class, reason })
+                if class == "error" && reason.as_atom().is_some_and(|atom| atom.as_str() == "undef")),
+            "expected error:undef from {function}, got {result:?}"
+        );
+        println!("{label} blocked: true");
+    }
 
     let direct_self = sandbox.eval_call::<(), Atom>("erlang", "self", (), 50_000);
-    println!(
-        "direct erlang:self blocked: {}",
-        matches!(direct_self, Err(ScriptEvalError::Undef { .. }))
+    assert!(
+        matches!(&direct_self, Err(ScriptEvalError::Undef { module, function, arity: 0 })
+            if module == "erlang" && function == "self"),
+        "expected Undef for direct erlang:self/0, got {direct_self:?}"
     );
+    println!("direct erlang:self blocked: true");
 
     let fuel_hit = sandbox.eval_call::<(i64,), i64>("pricing_rules", "spin", (0_i64,), 2_000);
-    println!(
-        "infinite loop bounded: {}",
+    assert!(
         matches!(
             fuel_hit,
             Err(ScriptEvalError::FuelExhausted { budget_reds: 2_000 })
-        )
+        ),
+        "expected spin/1 to exhaust its reduction budget, got {fuel_hit:?}"
     );
+    println!("infinite loop bounded: true");
 
     let mem_hit = sandbox.eval_call::<(i64,), Bytes>(
         "pricing_rules",
@@ -65,10 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (1_048_576_i64,),
         50_000,
     );
-    println!(
-        "binary bomb bounded: {}",
-        matches!(mem_hit, Err(ScriptEvalError::MemoryQuotaExceeded))
+    assert!(
+        matches!(mem_hit, Err(ScriptEvalError::MemoryQuotaExceeded)),
+        "expected try_binary_bomb/1 to exceed its quota, got {mem_hit:?}"
     );
+    println!("binary bomb bounded: true");
 
     Ok(())
 }

@@ -39,7 +39,7 @@ evaluation to live-reloaded Elixir modules.
 
 | Example | Profile / Stack | What You Will See | Run / Test |
 | --- | --- | --- | --- |
-| [script-sandbox](script-sandbox/) | `beam-core` (Rust + Erlang) | Synchronous BEAM rule evaluation on the calling thread with capability, fuel, and memory caps | `cargo run --manifest-path examples/script-sandbox/Cargo.toml` |
+| [script-sandbox](script-sandbox/) | `beam-core` (Rust + Erlang) | In-process BEAM rule evaluation with call restrictions, a reduction budget, and a binary quota | `cargo run --locked --manifest-path examples/script-sandbox/Cargo.toml` |
 | [calling-beam](calling-beam/) | `full` (Rust + Erlang + Elixir) | Calling stdlib and compiled Elixir modules via typed imports, eval, deferred replies, and typed failures | `cargo test --manifest-path examples/calling-beam/Cargo.toml` |
 | [embedded-rules](embedded-rules/) | `full` + `dreamvm-build` (Rust + Erlang) | Cargo compiling and bundling an Erlang app into a standalone Rust binary with two-way calls | `cargo run --manifest-path examples/embedded-rules/Cargo.toml` |
 | [embedded-elixir](embedded-elixir/) | `full` + Tokio (Rust + Elixir) | Filesystem-backed Elixir calling a typed Rust service with live reload and OTP `:sys` inspection | `cargo test --frozen --manifest-path examples/embedded-elixir/Cargo.toml` |

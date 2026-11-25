@@ -100,6 +100,11 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
                 .join("dreamvm-liveview")
                 .join("fixtures"),
         },
+        FixtureLocation {
+            label: "script-sandbox",
+            sources_dir: workspace_root.join("examples/script-sandbox/fixtures"),
+            fixtures_dir: workspace_root.join("examples/script-sandbox/fixtures"),
+        },
     ]
 }
 

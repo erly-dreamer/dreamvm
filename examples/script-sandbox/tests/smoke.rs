@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const EXPECTED_STDOUT: &str = "\
 quote: tag=ok net=100 fee=10 total=110
@@ -13,41 +16,81 @@ infinite loop bounded: true
 binary bomb bounded: true
 ";
 
+struct ScratchDir(PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
-fn script_sandbox_runs_hermetically_with_zero_tokio_or_otp() {
-    let source = std::path::Path::new(env!("CARGO_BIN_EXE_dreamvm-script-sandbox-example"));
+fn copied_binary_runs_in_clean_directory_with_cleared_environment() -> io::Result<()> {
+    let source = Path::new(env!("CARGO_BIN_EXE_dreamvm-script-sandbox-example"));
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after the Unix epoch")
         .as_nanos();
-    let clean = std::env::temp_dir().join(format!(
+    let scratch = std::env::temp_dir().join(format!(
         "dreamvm-script-sandbox-{}-{unique}",
         std::process::id()
     ));
-    std::fs::create_dir(&clean).expect("create clean runtime directory");
+    fs::create_dir(&scratch)?;
+    let scratch = ScratchDir(scratch);
+    let clean = scratch.0.join("run");
+    fs::create_dir(&clean)?;
     let executable = clean.join(
         source
             .file_name()
             .expect("example executable has a file name"),
     );
-    std::fs::copy(source, &executable).expect("copy only the example executable");
+    fs::copy(source, &executable)?;
 
-    let output = Command::new(&executable)
+    // Capture output outside the working directory without pipes to drain.
+    let stdout = scratch.0.join("stdout");
+    let stderr = scratch.0.join("stderr");
+    let mut child = Command::new(&executable)
         .current_dir(&clean)
         .env_clear()
-        .output()
-        .expect("run script-sandbox example");
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout)?)
+        .stderr(fs::File::create(&stderr)?)
+        .spawn()?;
 
-    std::fs::remove_dir_all(&clean).expect("remove clean runtime directory");
+    let timeout = Duration::from_secs(10);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            status => break status,
+        }
+    };
+    if !matches!(status, Ok(Some(_))) {
+        child.kill()?;
+        child.wait()?;
+    }
+
+    let output = fs::read(stdout)?;
+    let diagnostics = fs::read(stderr)?;
+    let status = status?.unwrap_or_else(|| {
+        panic!(
+            "example timed out after {timeout:?}:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output),
+            String::from_utf8_lossy(&diagnostics)
+        )
+    });
 
     assert!(
-        output.status.success(),
-        "example failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        status.success(),
+        "example failed ({status}):\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output),
+        String::from_utf8_lossy(&diagnostics)
     );
     assert_eq!(
-        String::from_utf8(output.stdout).expect("example output is UTF-8"),
+        String::from_utf8(output).expect("example output is UTF-8"),
         EXPECTED_STDOUT
     );
+    Ok(())
 }
