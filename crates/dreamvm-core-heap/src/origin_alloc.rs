@@ -272,8 +272,49 @@ unsafe impl<C: AllocCategory> Allocator for OriginAlloc<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quota::{
+        IsolateMemoryQuota, IsolateQuotaAccount, IsolateQuotaAuditEvent, with_isolate_quota,
+    };
+    use std::sync::{Arc, Mutex};
 
     define_alloc_category!(struct IsolatedTestCat => "isolated_test");
+
+    #[test]
+    fn origin_alloc_delivers_the_watermark_after_growth_and_quota_scope_exit() {
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 140,
+            ..IsolateMemoryQuota::default()
+        });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        quota.set_audit_hook(Some(Arc::new({
+            let events = Arc::clone(&events);
+            move |event| {
+                events
+                    .lock()
+                    .unwrap()
+                    .push((crate::quota::has_active_isolate_quota(), event))
+            }
+        })));
+
+        with_isolate_quota(Some(&quota), || {
+            let mut bytes = Vec::with_capacity_in(16, OriginAlloc::<Binary>::new());
+            bytes.extend_from_slice(b"preserve");
+            bytes.reserve_exact(120);
+            assert_eq!(bytes, b"preserve");
+            assert!(events.lock().unwrap().is_empty());
+        });
+        assert_eq!(quota.total_live_bytes(), 0);
+        assert_eq!(
+            *events.lock().unwrap(),
+            [(
+                false,
+                IsolateQuotaAuditEvent::MemorySoftWatermark {
+                    used_bytes: 128,
+                    max_total_bytes: 140,
+                }
+            )]
+        );
+    }
 
     #[test]
     fn origin_alloc_tracks_exact_bytes_across_alloc_grow_shrink_and_drop() {

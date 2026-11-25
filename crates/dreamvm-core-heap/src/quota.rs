@@ -2,7 +2,7 @@
 //!
 //! Each sandboxed isolate may attach an [`IsolateQuotaAccount`] backed by an
 //! [`IsolateMemoryQuota`]. While an isolate executes (or tears down), entering
-//! [`with_isolate_quota`] binds a thread-local raw pointer/address lookup key so
+//! [`with_isolate_quota`] binds a thread-local quota account so
 //! `OriginAlloc<C>` (`Processes`, `Binary`, `Ets`, `Code`) updates per-isolate live
 //! and peak byte counters alongside the host-wide counters.
 //!
@@ -13,6 +13,7 @@
 //! or triggers [`ExhaustionPolicy::TerminateIsolate`] with **zero OS process aborts**.
 
 use core::cell::Cell;
+use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -78,8 +79,9 @@ pub enum IsolateQuotaAuditEvent {
     },
 }
 
-/// Callback invoked synchronously (outside internal locks) when a quota watermark or
-/// refusal occurs.
+/// Callback for quota watermarks and refusals. Watermarks crossed by `OriginAlloc`
+/// are delivered after the allocating quota scope returns and restores the previous
+/// scope. Direct quota checks and charges can deliver events synchronously.
 pub type IsolateQuotaAuditFn = Arc<dyn Fn(IsolateQuotaAuditEvent) + Send + Sync>;
 
 /// Per-isolate memory and cardinality bounds.
@@ -293,14 +295,21 @@ impl IsolateQuotaAccount {
 
     #[inline]
     pub fn record_cat_alloc(&self, cat: usize, bytes: usize) {
+        if let Some(used_bytes) = self.charge_cat_alloc(cat, bytes) {
+            self.emit_soft_watermark(used_bytes);
+        }
+    }
+
+    #[inline]
+    fn charge_cat_alloc(&self, cat: usize, bytes: usize) -> Option<NonZeroUsize> {
         if bytes == 0 || cat >= NUM_CATS {
-            return;
+            return None;
         }
         self.cats[cat].add(bytes);
         let prev_total = self.total_live.fetch_add(bytes, Ordering::Relaxed);
         let new_total = prev_total.saturating_add(bytes);
         self.total_peak.fetch_max(new_total, Ordering::Relaxed);
-        self.maybe_emit_soft_watermark(new_total);
+        self.crossed_soft_watermark(new_total)
     }
 
     #[inline]
@@ -317,9 +326,9 @@ impl IsolateQuotaAccount {
     }
 
     #[inline]
-    fn maybe_emit_soft_watermark(&self, new_total: usize) {
+    fn crossed_soft_watermark(&self, new_total: usize) -> Option<NonZeroUsize> {
         if self.quota.max_total_bytes == usize::MAX {
-            return;
+            return None;
         }
         let soft = self
             .quota
@@ -330,11 +339,17 @@ impl IsolateQuotaAccount {
             && new_total >= soft
             && !self.soft_watermark_emitted.swap(true, Ordering::AcqRel)
         {
-            self.emit_audit(IsolateQuotaAuditEvent::MemorySoftWatermark {
-                used_bytes: new_total,
-                max_total_bytes: self.quota.max_total_bytes,
-            });
+            NonZeroUsize::new(new_total)
+        } else {
+            None
         }
+    }
+
+    fn emit_soft_watermark(&self, used_bytes: NonZeroUsize) {
+        self.emit_audit(IsolateQuotaAuditEvent::MemorySoftWatermark {
+            used_bytes: used_bytes.get(),
+            max_total_bytes: self.quota.max_total_bytes,
+        });
     }
 
     #[cold]
@@ -615,6 +630,8 @@ thread_local! {
     static ACTIVE_ISOLATE_QUOTA_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static ACTIVE_ISOLATE_QUOTA: std::cell::RefCell<Option<Arc<IsolateQuotaAccount>>> =
         const { std::cell::RefCell::new(None) };
+    // At most one allocator-generated watermark can cross per isolate.
+    static PENDING_SOFT_WATERMARK: Cell<Option<NonZeroUsize>> = const { Cell::new(None) };
     static PROVISIONAL_QUOTA_MODE: Cell<bool> = const { Cell::new(false) };
     static PROVISIONAL_QUOTA_TRIPPED: Cell<bool> = const { Cell::new(false) };
     static PROVISIONAL_QUOTA_GC_HELPFUL: Cell<bool> = const { Cell::new(false) };
@@ -689,10 +706,13 @@ pub fn with_provisional_quota_check<R>(f: impl FnOnce() -> R) -> (R, bool, bool)
 }
 
 /// Runs `f` with `quota` bound as the current thread's active isolate quota account.
+/// Delivers any allocator-generated watermark after `f` returns and the previous
+/// quota scope has been restored.
 pub fn with_isolate_quota<R>(quota: Option<&Arc<IsolateQuotaAccount>>, f: impl FnOnce() -> R) -> R {
     struct RestoreGuard {
         prev_active: bool,
         prev_arc: Option<Arc<IsolateQuotaAccount>>,
+        prev_watermark: Option<NonZeroUsize>,
     }
     impl Drop for RestoreGuard {
         fn drop(&mut self) {
@@ -702,6 +722,7 @@ pub fn with_isolate_quota<R>(quota: Option<&Arc<IsolateQuotaAccount>>, f: impl F
                 *slot.borrow_mut() = arc;
             });
             ACTIVE_ISOLATE_QUOTA_ACTIVE.with(|flag| flag.set(active));
+            PENDING_SOFT_WATERMARK.with(|watermark| watermark.set(self.prev_watermark));
         }
     }
 
@@ -713,11 +734,18 @@ pub fn with_isolate_quota<R>(quota: Option<&Arc<IsolateQuotaAccount>>, f: impl F
         old
     });
     let prev_arc = ACTIVE_ISOLATE_QUOTA.with(|slot| slot.borrow_mut().replace_opt(next_arc));
-    let _guard = RestoreGuard {
+    let guard = RestoreGuard {
         prev_active,
         prev_arc,
+        prev_watermark: PENDING_SOFT_WATERMARK.with(Cell::take),
     };
-    f()
+    let result = f();
+    let watermark = PENDING_SOFT_WATERMARK.with(Cell::take);
+    drop(guard);
+    if let (Some(quota), Some(used_bytes)) = (quota, watermark) {
+        quota.emit_soft_watermark(used_bytes);
+    }
+    result
 }
 
 trait OptionReplaceExt<T> {
@@ -749,8 +777,11 @@ pub(crate) fn record_thread_isolate_alloc(cat: usize, bytes: usize) {
         return;
     }
     ACTIVE_ISOLATE_QUOTA.with(|slot| {
-        if let Some(q) = slot.borrow().as_ref() {
-            q.record_cat_alloc(cat, bytes);
+        if let Some(q) = slot.borrow().as_ref()
+            && let Some(used_bytes) = q.charge_cat_alloc(cat, bytes)
+        {
+            // The container still needs to take ownership of the allocation.
+            PENDING_SOFT_WATERMARK.with(|watermark| watermark.set(Some(used_bytes)));
         }
     });
 }

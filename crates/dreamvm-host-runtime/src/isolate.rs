@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 #[cfg(all(feature = "logging", feature = "ets"))]
@@ -377,6 +377,8 @@ pub struct AuditRecord {
 }
 
 /// Trait implemented by host audit sinks receiving structured [`AuditRecord`]s.
+/// A watermark crossed by an allocator is delivered after the allocating quota
+/// scope returns.
 pub trait AuditSink: Send + Sync {
     /// Records `record` into the audit log.
     fn record(&self, record: AuditRecord);
@@ -1102,6 +1104,12 @@ impl ActiveIsolateState {
         }
     }
 
+    fn emit_audit_if_active(state: &Weak<Self>, event: impl FnOnce() -> AuditEvent) {
+        if let Some(state) = state.upgrade() {
+            state.emit_audit(event());
+        }
+    }
+
     pub(crate) fn enter_scope<R>(&self, f: impl FnOnce() -> R) -> R {
         with_isolate_quota(Some(&self.quota_account), || {
             with_clock_entropy_realm(Some(&self.clock_realm), f)
@@ -1109,15 +1117,16 @@ impl ActiveIsolateState {
     }
 
     pub(crate) fn apply_realm_policies(self: &Arc<Self>, vm: &mut CoreVm) {
-        let this = Arc::clone(self);
+        // Registries and code views can outlive the isolate that installed them.
+        let this = Arc::downgrade(self);
 
         // 1. VFS policy
         #[cfg(feature = "fs")]
         {
             let vfs_audit = {
-                let st = Arc::clone(&this);
+                let st = this.clone();
                 Some(Arc::new(move |op: &str, path: &Path| {
-                    st.emit_audit(AuditEvent::VfsDenied {
+                    Self::emit_audit_if_active(&st, || AuditEvent::VfsDenied {
                         op: op.to_owned(),
                         path: path.to_string_lossy().into_owned(),
                     });
@@ -1152,9 +1161,9 @@ impl ActiveIsolateState {
         #[cfg(feature = "net")]
         {
             let net_audit = {
-                let st = Arc::clone(&this);
+                let st = this.clone();
                 Some(Arc::new(move |op: &str, target: &str| {
-                    st.emit_audit(AuditEvent::NetEgressDenied {
+                    Self::emit_audit_if_active(&st, || AuditEvent::NetEgressDenied {
                         op: op.to_owned(),
                         target: target.to_owned(),
                     });
@@ -1186,9 +1195,9 @@ impl ActiveIsolateState {
         #[cfg(feature = "ports")]
         {
             let port_audit = {
-                let st = Arc::clone(&this);
+                let st = this.clone();
                 Some(Arc::new(move |kind: &str, target: &str| {
-                    st.emit_audit(AuditEvent::PortDenied {
+                    Self::emit_audit_if_active(&st, || AuditEvent::PortDenied {
                         kind: kind.to_owned(),
                         target: target.to_owned(),
                     });
@@ -1214,24 +1223,24 @@ impl ActiveIsolateState {
         let cs = vm.code_server();
         let boot_atoms: std::collections::HashSet<u32> =
             cs.loaded_module_atoms().into_iter().collect();
-        let nif_st = Arc::clone(&this);
+        let nif_st = this.clone();
         cs.set_deny_dynamic_nifs(
             true,
             Some(Arc::new(move |_mod_name: &str, path: &str| {
-                nif_st.emit_audit(AuditEvent::NifLoadRejected {
+                Self::emit_audit_if_active(&nif_st, || AuditEvent::NifLoadRejected {
                     path: path.to_owned(),
                 });
             })),
         );
         let code_policy = self.config.io_realm.code_load.clone();
         let atoms_for_code = Arc::clone(vm.atoms());
-        let code_st = Arc::clone(&this);
+        let code_st = this;
         cs.set_code_load_policy(Some(Arc::new(
             move |mod_name: &str, bytes: &[u8], _already_loaded: bool| {
                 if let Some(ma) = atoms_for_code.lookup(mod_name)
                     && boot_atoms.contains(&ma)
                 {
-                    code_st.emit_audit(AuditEvent::CodeLoadRejected {
+                    Self::emit_audit_if_active(&code_st, || AuditEvent::CodeLoadRejected {
                         module: mod_name.to_owned(),
                         reason: "boot_module_shadow".to_owned(),
                     });
@@ -1239,7 +1248,7 @@ impl ActiveIsolateState {
                 }
                 match &code_policy {
                     CodeLoadPolicy::FrozenBootOnly => {
-                        code_st.emit_audit(AuditEvent::CodeLoadRejected {
+                        Self::emit_audit_if_active(&code_st, || AuditEvent::CodeLoadRejected {
                             module: mod_name.to_owned(),
                             reason: "frozen_boot_only".to_owned(),
                         });
@@ -1249,7 +1258,7 @@ impl ActiveIsolateState {
                         if verifier.verify(mod_name, bytes) {
                             Ok(())
                         } else {
-                            code_st.emit_audit(AuditEvent::CodeLoadRejected {
+                            Self::emit_audit_if_active(&code_st, || AuditEvent::CodeLoadRejected {
                                 module: mod_name.to_owned(),
                                 reason: "invalid_ed25519_signature".to_owned(),
                             });
@@ -1300,42 +1309,44 @@ pub(crate) fn build_isolate_atoms_and_state(
         pending_call_pid: Mutex::new(None),
     });
 
-    // Install quota audit hook forwarding to `ActiveIsolateState::emit_audit`.
-    {
-        let st = Arc::clone(&state);
-        quota_account.set_audit_hook(Some(Arc::new(move |ev| match ev {
-            IsolateQuotaAuditEvent::MemorySoftWatermark {
-                used_bytes,
-                max_total_bytes,
-            } => st.emit_audit(AuditEvent::MemorySoftWatermark {
-                used_bytes,
-                max_total_bytes,
-            }),
-            IsolateQuotaAuditEvent::MemoryHardRefusal {
-                kind,
-                requested,
-                current,
-                limit,
-            } => st.emit_audit(AuditEvent::MemoryHardRefusal {
-                category: kind.as_str().to_owned(),
-                requested,
-                current,
-                limit,
-            }),
-            IsolateQuotaAuditEvent::MailboxOverflow {
-                target_pid_raw,
-                unread_len,
-                limit,
-            } => st.emit_audit(AuditEvent::MailboxOverflow {
-                target_pid_raw,
-                unread_len,
-                limit,
-            }),
+    if config.audit_sink.is_some() {
+        let state = Arc::downgrade(&state);
+        quota_account.set_audit_hook(Some(Arc::new(move |ev| {
+            let Some(state) = state.upgrade() else { return };
+            state.emit_audit(match ev {
+                IsolateQuotaAuditEvent::MemorySoftWatermark {
+                    used_bytes,
+                    max_total_bytes,
+                } => AuditEvent::MemorySoftWatermark {
+                    used_bytes,
+                    max_total_bytes,
+                },
+                IsolateQuotaAuditEvent::MemoryHardRefusal {
+                    kind,
+                    requested,
+                    current,
+                    limit,
+                } => AuditEvent::MemoryHardRefusal {
+                    category: kind.as_str().to_owned(),
+                    requested,
+                    current,
+                    limit,
+                },
+                IsolateQuotaAuditEvent::MailboxOverflow {
+                    target_pid_raw,
+                    unread_len,
+                    limit,
+                } => AuditEvent::MailboxOverflow {
+                    target_pid_raw,
+                    unread_len,
+                    limit,
+                },
+            });
         })));
     }
 
     let charge_acct = Arc::clone(&quota_account);
-    let exhaust_st = Arc::clone(&state);
+    let exhaust_st = Arc::downgrade(&state);
     let max_delta = config.max_delta_atoms.min(u32::MAX as usize) as u32;
     let policy = IsolateAtomDeltaPolicy {
         max_delta_atoms: max_delta,
@@ -1343,14 +1354,41 @@ pub(crate) fn build_isolate_atoms_and_state(
             charge_acct.try_charge_atom_bytes(bytes)
         })),
         on_exhausted: Some(Arc::new(move |cap_u32, _rejected_name| {
-            exhaust_st.emit_audit(AuditEvent::AtomDeltaExhausted {
-                delta_len: cap_u32 as usize,
-                max_delta_atoms: cap_u32 as usize,
+            ActiveIsolateState::emit_audit_if_active(&exhaust_st, || {
+                AuditEvent::AtomDeltaExhausted {
+                    delta_len: cap_u32 as usize,
+                    max_delta_atoms: cap_u32 as usize,
+                }
             });
         })),
     };
     let atoms = Arc::new(AtomTable::with_split_isolate(frozen_base, policy));
     (atoms, state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolate_quota_hook_releases_its_state_and_sink() {
+        let sink = CborVecAuditSink::new();
+        let weak_sink = Arc::downgrade(&sink);
+        let config = IsolateConfig::default().with_audit_sink(sink.clone());
+        let vm = CoreVm::new_sandboxed_isolate(config).unwrap();
+        let state = vm.isolate_state().unwrap();
+        let weak_state = Arc::downgrade(state);
+        let quota = Arc::clone(&state.quota_account);
+
+        let records_before = sink.decode_records().unwrap().len();
+        assert!(!quota.try_charge_atom_bytes(usize::MAX));
+        assert_eq!(sink.decode_records().unwrap().len(), records_before + 1);
+        drop(sink);
+        drop(vm);
+        assert!(weak_state.upgrade().is_none());
+        assert!(weak_sink.upgrade().is_none());
+        assert!(!quota.try_charge_atom_bytes(usize::MAX));
+    }
 }
 
 // ============================================================================
