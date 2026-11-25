@@ -12,9 +12,9 @@ use std::time::Duration;
 use dreamvm_core_actor::grain::{
     ActivationSemaphore, ArbiterActivationResult, ArbiterShard, BranchId, BranchMeta, BranchRecord,
     DEFAULT_LEASE_TTL, DEFAULT_MAX_CONCURRENT_ACTIVATIONS, ForwarderReply, ForwardingBuffer,
-    GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainOptions, GrainStorageAdapter,
-    HandoffTargetBuffer, JournalRecord, PartitionPolicy, QuorumLease, SnapshotPayloadKind,
-    SnapshotRecord,
+    GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainOptions, GrainResidence,
+    GrainStorageAdapter, HandoffTargetBuffer, JournalRecord, PartitionPolicy, QuorumLease,
+    SnapshotPayloadKind, SnapshotRecord,
 };
 use dreamvm_core_word::RawWord;
 use erly_symbols::NodeName;
@@ -693,12 +693,12 @@ impl ClusterGrainCoordinator {
 
     /// Complete 1-RTT Arbiter failover resolution from peer [`GrainProbeResp`] replies:
     /// adopts any live residence on a current ring member without restarting the grain, or
-    /// falls back to fenced `locate_or_activate` when unhosted.
+    /// falls back to fenced `locate_or_activate` when unhosted and given a PID allocator.
     ///
     /// # Errors
     ///
     /// Returns [`GrainError`] if quorum/lease checks fail, activation backpressure saturates,
-    /// or fenced storage loading fails.
+    /// fenced storage loading fails, or no live residence or allocator is available.
     pub fn complete_failover_probe<F>(
         &self,
         key: &GrainKey,
@@ -706,7 +706,7 @@ impl ClusterGrainCoordinator {
         store: &dyn GrainStorageAdapter,
         now_ms: u64,
         probe_responses: &[GrainProbeResp],
-        allocate_local_pid: F,
+        allocate_local_pid: Option<F>,
     ) -> Result<FailoverResolveOutcome, GrainError>
     where
         F: FnOnce(GrainEpoch) -> RawWord,
@@ -716,6 +716,18 @@ impl ClusterGrainCoordinator {
         }
 
         let ring = self.current_ring();
+        let resolve_residence = |residence: GrainResidence| {
+            let member = ring
+                .members()
+                .iter()
+                .find(|member| {
+                    member.node_slot == residence.node_slot && member.creation == residence.creation
+                })
+                .ok_or(GrainError::GrainNotFound)?;
+            Ok(FailoverResolveOutcome::AdoptedExisting(
+                ClusterGrainResidence::from_local_residence(member.node.clone(), residence),
+            ))
+        };
         if let Some(best) = probe_responses
             .iter()
             .filter(|resp| ring.contains_incarnation(&resp.responder, resp.responder_creation))
@@ -723,14 +735,23 @@ impl ClusterGrainCoordinator {
             .filter(|res| ring.contains_incarnation(&res.node, res.creation))
             .max_by_key(|res| res.epoch)
         {
-            let adopted_local = self
-                .arbiter
-                .adopt_from_probe(key.clone(), best.to_local_residence());
-            let mut adopted = best.clone();
-            adopted.epoch = adopted_local.epoch;
-            return Ok(FailoverResolveOutcome::AdoptedExisting(adopted));
+            let proposed = best.to_local_residence();
+            let adopted_local = self.arbiter.adopt_from_probe(key.clone(), proposed);
+            return if adopted_local == proposed {
+                Ok(FailoverResolveOutcome::AdoptedExisting(best.clone()))
+            } else {
+                resolve_residence(adopted_local)
+            };
         }
 
+        // A probe-only caller can use a cached local residence but cannot publish a new one.
+        let Some(allocate_local_pid) = allocate_local_pid else {
+            return resolve_residence(
+                self.directory
+                    .lookup(key)
+                    .ok_or(GrainError::GrainNotFound)?,
+            );
+        };
         let slot = self.local_member.node_slot;
         let creation = self.local_member.creation;
         let activated = self
@@ -738,7 +759,11 @@ impl ClusterGrainCoordinator {
             .locate_or_activate(key, options, store, now_ms, |epoch| {
                 (allocate_local_pid(epoch), slot, creation)
             })?;
-        Ok(FailoverResolveOutcome::ActivatedNew(activated))
+        if activated.was_existing {
+            resolve_residence(activated.residence)
+        } else {
+            Ok(FailoverResolveOutcome::ActivatedNew(activated))
+        }
     }
 
     /// Apply an inbound [`GrainCacheHint`] (`{grain_passivated, ...}` or `{grain_moved, ...}`)

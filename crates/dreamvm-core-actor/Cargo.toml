@@ -23,6 +23,7 @@ dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test = { path = "../dreamvm-test", default-features = false }

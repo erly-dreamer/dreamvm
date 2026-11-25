@@ -209,11 +209,10 @@ impl JournalReplayCursor {
     /// Pop the next trailing journal turn to replay (or finish if uncommitted).
     pub fn begin_next_replay_turn(&mut self) -> Option<ReplayTurn> {
         let turn = self.pending_turns.pop_front()?;
-        let committed = turn.committed_reply.is_some();
         let remaining_effects: VecDeque<RecordedEffect> = turn.effects.iter().cloned().collect();
         self.active = Some(ActiveReplayTurn {
             turn_seq: turn.turn_seq,
-            committed,
+            committed: turn.committed_reply.is_some(),
             remaining_effects,
             next_effect_idx: 0,
         });
@@ -273,6 +272,12 @@ impl JournalReplayCursor {
             return Ok(recorded.result_bytes);
         }
 
+        if active.committed {
+            return Err(GrainError::Storage(StorageError::CorruptData(format!(
+                "unexpected effect {effect_idx} during replay of committed turn {}",
+                active.turn_seq
+            ))));
+        }
         active.next_effect_idx = active.next_effect_idx.saturating_add(1);
         let result_bytes = run_live()?;
 
@@ -305,6 +310,12 @@ impl JournalReplayCursor {
                 "finish_turn called with no active turn".into(),
             ))
         })?;
+        if !active.remaining_effects.is_empty() {
+            return Err(GrainError::Storage(StorageError::CorruptData(format!(
+                "unconsumed effects during replay of turn {}",
+                active.turn_seq
+            ))));
+        }
         if !active.committed && durability == DurabilityMode::Journal && should_journal {
             store.append_journal(
                 key,

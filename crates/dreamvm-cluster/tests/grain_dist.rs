@@ -168,10 +168,17 @@ fn arbiter_failover_1rtt_probe_adopts_live_residence_or_activates_fenced() {
         .schema(2);
     let mut spawned = false;
     let outcome = c1
-        .complete_failover_probe(&live_key, opts, &store, 2_010, &[decoded_resp], |_ep| {
-            spawned = true;
-            RawWord::pid(1001, 0)
-        })
+        .complete_failover_probe(
+            &live_key,
+            opts,
+            &store,
+            2_010,
+            &[decoded_resp],
+            Some(|_ep| {
+                spawned = true;
+                RawWord::pid(1001, 0)
+            }),
+        )
         .unwrap();
 
     assert!(
@@ -193,10 +200,25 @@ fn arbiter_failover_1rtt_probe_adopts_live_residence_or_activates_fenced() {
     let cold_key = GrainKey::from_static("session", "unhosted-key");
     let cold_probe = c1.build_residence_probe(cold_key.clone());
     let cold_resp = c3.handle_residence_probe(&cold_probe);
+    let probe_only = c1.complete_failover_probe::<fn(GrainEpoch) -> RawWord>(
+        &cold_key,
+        opts,
+        &store,
+        2_019,
+        std::slice::from_ref(&cold_resp),
+        None,
+    );
+    assert!(matches!(probe_only, Err(GrainError::GrainNotFound)));
+    assert_eq!(store.current_epoch(&cold_key), 0);
     let cold_outcome = c1
-        .complete_failover_probe(&cold_key, opts, &store, 2_020, &[cold_resp], |_ep| {
-            RawWord::pid(1999, 0)
-        })
+        .complete_failover_probe(
+            &cold_key,
+            opts,
+            &store,
+            2_020,
+            &[cold_resp],
+            Some(|_ep| RawWord::pid(1999, 0)),
+        )
         .unwrap();
 
     match cold_outcome {
@@ -208,6 +230,25 @@ fn arbiter_failover_1rtt_probe_adopts_live_residence_or_activates_fenced() {
         }
         other => panic!("expected ActivatedNew, got {other:?}"),
     }
+
+    let cached = c1
+        .complete_failover_probe(
+            &cold_key,
+            opts,
+            &store,
+            2_021,
+            &[],
+            Some(|_| panic!("cached residence must not allocate another PID")),
+        )
+        .expect("cached lookup");
+    let FailoverResolveOutcome::AdoptedExisting(adopted) = cached else {
+        panic!("cached residence was reported as a new activation: {cached:?}");
+    };
+    assert_eq!(adopted.node, n1.node);
+    assert_eq!(
+        adopted.to_local_residence(),
+        c1.directory().lookup(&cold_key).unwrap()
+    );
 }
 
 #[test]

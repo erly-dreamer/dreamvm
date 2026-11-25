@@ -58,6 +58,20 @@ impl GrainDirectory {
         guard.get(key).copied()
     }
 
+    pub(super) fn locate_or_insert<T, E>(
+        &self,
+        key: &GrainKey,
+        provision: impl FnOnce() -> Result<(GrainResidence, T), E>,
+    ) -> Result<(GrainResidence, Option<T>), E> {
+        let mut guard = self.shard_for(key).lock().expect("directory lock poisoned");
+        if let Some(residence) = guard.get(key).copied() {
+            return Ok((residence, None));
+        }
+        let (residence, loaded) = provision()?;
+        guard.insert(key.clone(), residence);
+        Ok((residence, Some(loaded)))
+    }
+
     /// Insert `residence` if empty or strictly newer in [`GrainEpoch`]; otherwise keeps and
     /// returns the newer existing residence.
     pub fn insert_or_adopt(&self, key: GrainKey, residence: GrainResidence) -> GrainResidence {

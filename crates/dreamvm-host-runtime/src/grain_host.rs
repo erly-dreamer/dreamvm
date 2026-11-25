@@ -46,7 +46,6 @@ pub use dreamvm_core_actor::grain::{
     wake_with_schema_upcast,
 };
 use dreamvm_core_word::{AtomTable, RawWord};
-#[cfg(all(feature = "cluster", feature = "tokio"))]
 use dreamvm_nif::Bytes;
 use dreamvm_nif::OwnedTerm;
 use dreamvm_nif::core_codec::{BeamDecode, BeamEncode};
@@ -225,6 +224,78 @@ pub struct ReminderDelivery {
     pub due_epoch_ms: u64,
 }
 
+const REMINDER_JOURNAL_MAGIC: &[u8] = b"GRM1";
+
+impl ReminderDelivery {
+    fn encode_journal_payload(&self) -> Result<Vec<u8>, GrainError> {
+        let interval = match self.schedule {
+            ReminderSchedule::OneShot { .. } => None,
+            ReminderSchedule::Repeating { interval_ms, .. } => Some(interval_ms),
+        };
+        let mut bytes = REMINDER_JOURNAL_MAGIC.to_vec();
+        bytes.extend(encode_grain_bytes(&(
+            &self.name,
+            self.due_epoch_ms,
+            self.schedule.next_due_epoch_ms(),
+            interval,
+            Bytes::from(self.payload.clone()),
+        ))?);
+        Ok(bytes)
+    }
+
+    fn decode_journal_payload(
+        request_id: Option<RequestId>,
+        bytes: &[u8],
+    ) -> Result<Self, GrainError> {
+        let reminder_id = request_id
+            .map(|id| ReminderId(id.as_u128()))
+            .ok_or_else(|| GrainError::CorruptSnapshot("journaled reminder has no ID".into()))?;
+        let envelope = bytes.strip_prefix(REMINDER_JOURNAL_MAGIC).ok_or_else(|| {
+            GrainError::CorruptSnapshot("journaled reminder is missing its delivery fields".into())
+        })?;
+        let (name, due_epoch_ms, schedule_due, interval, payload) =
+            decode_grain_bytes::<(String, u64, u64, Option<u64>, Bytes)>(envelope)?;
+        let schedule = match interval {
+            Some(interval_ms) => ReminderSchedule::Repeating {
+                next_due_epoch_ms: schedule_due,
+                interval_ms,
+            },
+            None => ReminderSchedule::OneShot {
+                due_epoch_ms: schedule_due,
+            },
+        };
+        Ok(Self {
+            reminder_id,
+            name,
+            schedule,
+            payload: payload.to_vec(),
+            due_epoch_ms,
+        })
+    }
+}
+
+fn upcast_rust_journal_entry(
+    upcast: impl Fn(u32, &[u8]) -> Result<Vec<u8>, GrainError>,
+    schema: u32,
+    bytes: &[u8],
+) -> Result<Vec<u8>, GrainError> {
+    let Some(envelope) = bytes.strip_prefix(REMINDER_JOURNAL_MAGIC) else {
+        return upcast(schema, bytes);
+    };
+    let (name, due, schedule_due, interval, payload) =
+        decode_grain_bytes::<(String, u64, u64, Option<u64>, Bytes)>(envelope)?;
+    let payload = Bytes::from(upcast(schema, &payload)?);
+    let mut upcasted = REMINDER_JOURNAL_MAGIC.to_vec();
+    upcasted.extend(encode_grain_bytes(&(
+        name,
+        due,
+        schedule_due,
+        interval,
+        payload,
+    ))?);
+    Ok(upcasted)
+}
+
 /// Live observability snapshot for a node's [`GrainHost`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GrainHostInfo {
@@ -380,7 +451,6 @@ impl ReplyResponder {
         Self::new_sync()
     }
 
-    #[cfg(feature = "beam-core")]
     pub(crate) fn from_callback(
         cb: impl FnOnce(Result<Vec<u8>, GrainError>) + Send + 'static,
     ) -> Self {
@@ -2314,8 +2384,12 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             JournalTurnKind::Reminder,
         );
 
+        let rem_payload = if should_journal {
+            delivery.encode_journal_payload()?
+        } else {
+            Vec::new()
+        };
         if let LocalTurnMode::MinorityBranch(branch_id) = turn_mode {
-            let rem_payload = delivery.payload.clone();
             G::on_reminder(delivery, &self.ctx)?;
             let state_bytes = {
                 let s = self
@@ -2364,7 +2438,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                     schema: self.ctx.options.schema,
                     request_id: Some(RequestId(reminder_id.as_u128())),
                     kind: JournalTurnKind::Reminder,
-                    payload: delivery.payload.clone(),
+                    payload: rem_payload,
                 }],
             )?;
         }
@@ -2381,14 +2455,14 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                 self.ctx.store.as_ref(),
                 &[],
             )?;
-        self.compact_primary_snapshot_if_requested()?;
-        self.ctx.host.ack_reminder(
+        let acknowledged = self.ctx.host.ack_reminder(
             self.ctx.store.as_ref(),
             &self.ctx.key,
             self.ctx.epoch,
             reminder_id,
-        )?;
-        Ok(())
+        );
+        self.compact_primary_snapshot_if_requested()?;
+        acknowledged
     }
 
     fn passivate_now(&self) -> Result<(), GrainError> {
@@ -2512,7 +2586,7 @@ fn hydrate_and_replay_isolated_sync<G: SyncGrainSpec>(
             Some((bytes, _)) => decode_grain_bytes::<G::State>(&bytes),
             None => Ok(G::initial_state(&typed_key)),
         },
-        G::upcast_entry,
+        |schema, bytes| upcast_rust_journal_entry(G::upcast_entry, schema, bytes),
     )?;
 
     let ctx = SyncGrainCtx::<G> {
@@ -2557,17 +2631,8 @@ fn hydrate_and_replay_isolated_sync<G: SyncGrainSpec>(
                 Vec::new()
             }
             JournalTurnKind::Reminder => {
-                let rem_id = turn
-                    .request_id
-                    .map_or(ReminderId(0), |r| ReminderId(r.as_u128()));
                 G::on_reminder(
-                    ReminderDelivery {
-                        reminder_id: rem_id,
-                        name: String::new(),
-                        schedule: ReminderSchedule::OneShot { due_epoch_ms: 0 },
-                        payload: turn.payload.clone(),
-                        due_epoch_ms: 0,
-                    },
+                    ReminderDelivery::decode_journal_payload(turn.request_id, &turn.payload)?,
                     &ctx,
                 )?;
                 Vec::new()
@@ -2698,7 +2763,7 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
                     .contains_key(k)
             },
             G::upcast,
-            G::upcast_entry,
+            |schema, bytes| upcast_rust_journal_entry(G::upcast_entry, schema, bytes),
         )
     }
 
@@ -2728,7 +2793,7 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
                 Some((bytes, _)) => decode_grain_bytes::<G::State>(&bytes),
                 None => Ok(G::initial_state(&typed_key)),
             },
-            G::upcast_entry,
+            |schema, bytes| upcast_rust_journal_entry(G::upcast_entry, schema, bytes),
         )?;
 
         for rem in &rec.reminders {
@@ -2778,17 +2843,8 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
                     Vec::new()
                 }
                 JournalTurnKind::Reminder => {
-                    let rem_id = turn
-                        .request_id
-                        .map_or(ReminderId(0), |r| ReminderId(r.as_u128()));
                     G::on_reminder(
-                        ReminderDelivery {
-                            reminder_id: rem_id,
-                            name: String::new(),
-                            schedule: ReminderSchedule::OneShot { due_epoch_ms: 0 },
-                            payload: turn.payload.clone(),
-                            due_epoch_ms: 0,
-                        },
+                        ReminderDelivery::decode_journal_payload(turn.request_id, &turn.payload)?,
                         &ctx,
                     )?;
                     Vec::new()
@@ -3077,7 +3133,7 @@ async fn hydrate_and_replay_isolated_async<G: GrainSpec>(
             Some((bytes, _)) => decode_grain_bytes::<G::State>(&bytes),
             None => Ok(G::initial_state(&typed_key)),
         },
-        G::upcast_entry,
+        |schema, bytes| upcast_rust_journal_entry(G::upcast_entry, schema, bytes),
     )?;
 
     let state = Arc::new(Mutex::new(rehydrated.state));
@@ -3129,17 +3185,8 @@ async fn hydrate_and_replay_isolated_async<G: GrainSpec>(
                 Vec::new()
             }
             JournalTurnKind::Reminder => {
-                let rem_id = turn
-                    .request_id
-                    .map_or(ReminderId(0), |r| ReminderId(r.as_u128()));
                 G::on_reminder(
-                    ReminderDelivery {
-                        reminder_id: rem_id,
-                        name: String::new(),
-                        schedule: ReminderSchedule::OneShot { due_epoch_ms: 0 },
-                        payload: turn.payload.clone(),
-                        due_epoch_ms: 0,
-                    },
+                    ReminderDelivery::decode_journal_payload(turn.request_id, &turn.payload)?,
                     &ctx,
                 )
                 .await?;
@@ -3277,7 +3324,7 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
                     .contains_key(k)
             },
             G::upcast,
-            G::upcast_entry,
+            |schema, bytes| upcast_rust_journal_entry(G::upcast_entry, schema, bytes),
         )
     }
 
@@ -3429,7 +3476,7 @@ async fn wake_and_replay_async<G: GrainSpec>(
             Some((bytes, _)) => decode_grain_bytes::<G::State>(&bytes),
             None => Ok(G::initial_state(&typed_key)),
         },
-        G::upcast_entry,
+        |schema, bytes| upcast_rust_journal_entry(G::upcast_entry, schema, bytes),
     )?;
 
     for rem in &rec.reminders {
@@ -3486,17 +3533,8 @@ async fn wake_and_replay_async<G: GrainSpec>(
                 Vec::new()
             }
             JournalTurnKind::Reminder => {
-                let rem_id = turn
-                    .request_id
-                    .map_or(ReminderId(0), |r| ReminderId(r.as_u128()));
                 G::on_reminder(
-                    ReminderDelivery {
-                        reminder_id: rem_id,
-                        name: String::new(),
-                        schedule: ReminderSchedule::OneShot { due_epoch_ms: 0 },
-                        payload: turn.payload.clone(),
-                        due_epoch_ms: 0,
-                    },
+                    ReminderDelivery::decode_journal_payload(turn.request_id, &turn.payload)?,
                     &boot_ctx,
                 )
                 .await?;
@@ -3752,6 +3790,12 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                               turn_payload: Vec<u8>,
                                               reply_bytes: &[u8]|
              -> Result<(), GrainError> {
+                let acknowledge = || match (kind, journal_req_id) {
+                    (JournalTurnKind::Reminder, Some(id)) => {
+                        host.ack_reminder(store.as_ref(), &key, epoch, ReminderId(id.as_u128()))
+                    }
+                    _ => Ok(()),
+                };
                 match journal_mode {
                     TurnJournalMode::Cursor(c) => {
                         let _commit_guard =
@@ -3773,6 +3817,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .record(req_id, Arc::from(reply_bytes));
                         }
+                        let acknowledged = acknowledge();
                         let remaining_live = live_guard.release();
                         if should_journal
                             && remaining_live == 0
@@ -3794,7 +3839,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             drop(dedup);
                             store.put_snapshot(&key, epoch.as_u64(), &snap, committed_seq)?;
                         }
-                        Ok(())
+                        acknowledged
                     }
                     TurnJournalMode::ConcurrentLive { effects, .. } => {
                         let _commit_guard =
@@ -3849,6 +3894,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .record(req_id, Arc::from(reply_bytes));
                         }
+                        let acknowledged = acknowledge();
                         let remaining_live = live_guard.release();
                         if prev_seq != start_seq {
                             snapshot_on_commit.store(true, Ordering::Release);
@@ -3873,7 +3919,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             drop(dedup);
                             store.put_snapshot(&key, epoch.as_u64(), &snap, turn_seq)?;
                         }
-                        Ok(())
+                        acknowledged
                     }
                     TurnJournalMode::MinorityBranch { branch_id, effects } => {
                         let state_bytes = {
@@ -4138,7 +4184,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             options.journal_filter,
                             JournalTurnKind::Reminder,
                         );
-                        let rem_payload = delivery.payload.clone();
+                        let rem_payload = if should_journal {
+                            delivery.encode_journal_payload()?
+                        } else {
+                            Vec::new()
+                        };
                         if let TurnJournalMode::Cursor(c) = &ctx.journal {
                             let turn_seq = c
                                 .lock()
@@ -4170,9 +4220,6 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             rem_payload,
                             &[],
                         )?;
-                        if matches!(turn_mode, LocalTurnMode::Primary) {
-                            host.ack_reminder(store.as_ref(), &key, epoch, reminder_id)?;
-                        }
                         Ok(Vec::new())
                     }
                     .await;
@@ -6184,6 +6231,7 @@ impl GrainHost {
 
         let creation = self.local_creation();
         let seq = self.bump_seq() as u32;
+        self.directory.invalidate(key);
         let act = self.arbiter.locate_or_activate(
             key,
             options,
@@ -6191,6 +6239,9 @@ impl GrainHost {
             now_ms,
             |_ep| (RawWord::pid(seq, 0), 0, creation),
         )?;
+        if act.was_existing {
+            return Err(GrainError::GrainNotFound);
+        }
         let epoch = act.residence.epoch;
         let driver =
             match factory.spawn_sync_instance(Arc::clone(self), key.clone(), epoch, act.loaded) {
@@ -6291,7 +6342,6 @@ impl GrainHost {
             return Ok(existing.clone());
         }
         residents.remove(key);
-        self.directory.invalidate(key);
 
         let now_ms = current_epoch_ms();
         if options.partition == PartitionPolicy::Availability
@@ -6343,6 +6393,7 @@ impl GrainHost {
             }
         };
         let seq = self.bump_seq() as u32;
+        self.directory.invalidate(key);
         let act = self.arbiter.locate_or_activate(
             key,
             options,
@@ -6350,6 +6401,9 @@ impl GrainHost {
             now_ms,
             |_ep| (RawWord::pid(seq, 0), local_slot, creation),
         )?;
+        if act.was_existing {
+            return Err(GrainError::GrainNotFound);
+        }
         let handle = factory.spawn_async_actor(
             Arc::clone(self),
             key.clone(),
@@ -6815,58 +6869,77 @@ impl GrainHost {
     /// Advance the durable reminder wheel to `now_epoch_ms` and dispatch any due reminders
     /// (transparently waking passivated target grains!).
     pub fn tick_due_reminders(self: &Arc<Self>, now_epoch_ms: u64) -> usize {
-        let due_list = self
+        let (due_list, acknowledgements) = self
             .reminders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .poll_due(now_epoch_ms);
+        for due in acknowledgements {
+            if let Some((_, store)) = self.lookup_type_and_store(&due.key.grain_type) {
+                let _ = self.ack_reminder(
+                    store.as_ref(),
+                    &due.key,
+                    due.epoch,
+                    due.reminder.reminder_id,
+                );
+            }
+        }
+
         let count = due_list.len();
-        for due in due_list {
+        for DueReminder {
+            key,
+            reminder,
+            due_epoch_ms,
+            ..
+        } in due_list
+        {
+            let reminder_id = reminder.reminder_id;
             let delivery = ReminderDelivery {
-                reminder_id: due.reminder.reminder_id,
-                name: due.reminder.name,
-                schedule: due.reminder.schedule,
-                payload: due.reminder.payload,
-                due_epoch_ms: due.due_epoch_ms,
+                reminder_id,
+                name: reminder.name,
+                schedule: reminder.schedule,
+                payload: reminder.payload,
+                due_epoch_ms,
+            };
+            let host = Arc::downgrade(self);
+            let ack = ReplyResponder::from_callback(move |result| {
+                if result.is_err()
+                    && let Some(host) = host.upgrade()
+                {
+                    host.reminders
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .retry_dispatch(reminder_id, due_epoch_ms);
+                }
+            });
+            let envelope = GrainEnvelope::Reminder {
+                delivery,
+                ack_tx: Some(ack),
             };
 
             #[cfg(feature = "tokio")]
+            if self
+                .async_types
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&key.grain_type)
             {
-                let is_async = self
-                    .async_types
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .contains_key(&due.key.grain_type);
-                if is_async {
-                    if let Ok(handle) = self.resolve_or_activate_async(&due.key) {
-                        let _ = handle.tx.send(GrainEnvelope::Reminder {
-                            delivery,
-                            ack_tx: None,
-                        });
-                    }
-                    continue;
-                }
-            }
-
-            #[cfg(feature = "beam-core")]
-            if self.beam.get_type(&due.key.grain_type).is_some() {
-                if let Ok(actor) = self.resolve_or_activate_beam(&due.key) {
-                    self.enqueue_envelope_to_beam_actor(
-                        &actor,
-                        GrainEnvelope::Reminder {
-                            delivery,
-                            ack_tx: None,
-                        },
-                    );
+                if let Ok(handle) = self.resolve_or_activate_async(&key) {
+                    let _ = handle.tx.send(envelope);
                 }
                 continue;
             }
 
-            if let Ok(driver) = self.resolve_or_activate_sync(&due.key) {
-                driver.handle_envelope(GrainEnvelope::Reminder {
-                    delivery,
-                    ack_tx: None,
-                });
+            #[cfg(feature = "beam-core")]
+            if self.beam.get_type(&key.grain_type).is_some() {
+                if let Ok(actor) = self.resolve_or_activate_beam(&key) {
+                    self.enqueue_envelope_to_beam_actor(&actor, envelope);
+                }
+                continue;
+            }
+
+            if let Ok(driver) = self.resolve_or_activate_sync(&key) {
+                driver.handle_envelope(envelope);
             }
         }
         count
@@ -8183,11 +8256,11 @@ impl GrainHost {
         )))
     }
 
-    #[cfg(all(feature = "cluster", feature = "tokio"))]
-    fn lookup_cluster_type_and_store(
+    fn lookup_type_and_store(
         &self,
         grain_type: &Atom,
     ) -> Option<(GrainOptions, Arc<dyn GrainStorageAdapter>)> {
+        #[cfg(feature = "tokio")]
         if let Some(f) = self
             .async_types
             .lock()
@@ -8222,7 +8295,7 @@ impl GrainHost {
         request_id: Option<RequestId>,
         payload: Vec<u8>,
     ) -> Result<(Vec<u8>, ClusterGrainResidence), GrainError> {
-        let local_type_opt = self.lookup_cluster_type_and_store(&key.grain_type);
+        let local_type_opt = self.lookup_type_and_store(&key.grain_type);
         let options = local_type_opt
             .as_ref()
             .map_or_else(GrainOptions::single, |(o, _)| *o);
@@ -8268,8 +8341,7 @@ impl GrainHost {
                 .members()
                 .iter()
                 .find(|m| m.node_slot == cached.node_slot && m.creation == cached.creation)
-        {
-            match self
+            && let Some(ok_out) = self
                 .forward_direct_call_to_peer(
                     cs,
                     &peer.node,
@@ -8279,12 +8351,9 @@ impl GrainHost {
                     request_id,
                     &payload,
                 )
-                .await
-            {
-                Ok(Some(ok_out)) => return Ok(ok_out),
-                Ok(None) => {}
-                Err(e) => return Err(e),
-            }
+                .await?
+        {
+            return Ok(ok_out);
         }
 
         // 3. 1-RTT cluster residence probe across surviving peers before minting a new activation.
@@ -8317,27 +8386,32 @@ impl GrainHost {
             }
         }
 
-        if let Some(best) = probe_responses
+        if probe_responses
             .iter()
             .filter(|r| ring.contains_incarnation(&r.responder, r.responder_creation))
             .filter_map(|r| r.residence.as_ref())
-            .filter(|res| ring.contains_incarnation(&res.node, res.creation))
-            .max_by_key(|res| res.epoch)
-            .cloned()
+            .any(|res| ring.contains_incarnation(&res.node, res.creation))
         {
             let fallback_store: Arc<dyn GrainStorageAdapter> = self.default_store();
             let store_ref = local_type_opt
                 .as_ref()
                 .map_or(fallback_store.as_ref(), |(_, s)| s.as_ref());
-            let outcome = cs.coord.complete_failover_probe(
-                key,
-                options,
-                store_ref,
-                current_epoch_ms(),
-                &probe_responses,
-                |_| RawWord::pid(1, 0),
-            )?;
-            if let FailoverResolveOutcome::AdoptedExisting(adopted) = outcome
+            let outcome = cs
+                .coord
+                .complete_failover_probe::<fn(GrainEpoch) -> RawWord>(
+                    key,
+                    options,
+                    store_ref,
+                    current_epoch_ms(),
+                    &probe_responses,
+                    None,
+                );
+            let outcome = match outcome {
+                Err(GrainError::GrainNotFound) => None,
+                outcome => Some(outcome?),
+            };
+            if let Some(FailoverResolveOutcome::AdoptedExisting(adopted)) = outcome
+                && adopted.node != cs.coord.local_member().node
                 && let Some(ok_out) = self
                     .forward_direct_call_to_peer(
                         cs,
@@ -8352,7 +8426,6 @@ impl GrainHost {
             {
                 return Ok(ok_out);
             }
-            let _ = best;
         }
 
         if local_type_opt.is_none() {

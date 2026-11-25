@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -19,20 +19,20 @@ use super::types::{BranchId, GrainKey, ReminderId, RequestId, StorageError};
 
 pub const FS_WAL_SHARDS: usize = 64;
 const WAL_MAGIC: [u8; 4] = *b"GWAL";
-const SNAP_MAGIC: [u8; 4] = *b"GSNP";
 const WAL_HEADER_LEN: usize = 12; // 4B magic + 4B payload len + 4B crc32
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+const MIN_JOURNAL_RECORD_LEN: usize = 1 + 8 + 4; // Commit tag, sequence, reply length
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum WalTag {
     FenceBump = 1,
     JournalAppend = 2,
-    JournalPrune = 3,
     ReminderPut = 4,
     ReminderAck = 5,
     BranchPut = 6,
     BranchDelete = 7,
+    SnapshotPut = 8,
 }
 
 impl WalTag {
@@ -40,11 +40,11 @@ impl WalTag {
         match tag {
             1 => Ok(Self::FenceBump),
             2 => Ok(Self::JournalAppend),
-            3 => Ok(Self::JournalPrune),
             4 => Ok(Self::ReminderPut),
             5 => Ok(Self::ReminderAck),
             6 => Ok(Self::BranchPut),
             7 => Ok(Self::BranchDelete),
+            8 => Ok(Self::SnapshotPut),
             other => Err(StorageError::CorruptData(format!(
                 "unknown WAL record tag {other}"
             ))),
@@ -57,22 +57,20 @@ struct FsShardState {
     shard_dir: PathBuf,
     wal_path: PathBuf,
     records: BTreeMap<GrainKey, GrainRecordState>,
+    // Snapshot and journal bytes a compaction can reclaim.
+    superseded_bytes: u64,
 }
 
 /// Configuration for [`FsWalGrainStore`].
 #[derive(Clone, Debug)]
 pub struct FsWalConfig {
-    /// Number of pruned journal records before automatic WAL compaction runs.
-    /// Defaults to `1` so every snapshot prune keeps WAL segments compact.
-    pub compact_pruned_threshold: usize,
-    /// Whether each WAL append and snapshot calls `sync_all`.
+    /// Whether each WAL append and compaction calls `sync_all`.
     pub fsync_on_write: bool,
 }
 
 impl Default for FsWalConfig {
     fn default() -> Self {
         Self {
-            compact_pruned_threshold: 1,
             fsync_on_write: true,
         }
     }
@@ -80,14 +78,18 @@ impl Default for FsWalConfig {
 
 /// Pure-Rust persistent sharded WAL + atomic snapshot [`GrainStorageAdapter`].
 ///
-/// Uses `64` lock-striped shards, CRC32-framed append-only WAL segments (`GWAL`),
-/// torn-tail truncation/recovery on startup, and atomic `.tmp` + `sync_all` + `rename`
-/// snapshot persistence (`GSNP`) with WAL compaction on journal prune.
+/// Share one open store per directory. A second open returns a storage I/O error
+/// until the first store drops, including when the directory is reached by a different path.
+///
+/// Each CRC32-framed WAL segment (`GWAL`) recovers up to its last complete frame.
+/// A snapshot and its journal prune commit in the same frame. After commit,
+/// compaction rewrites the segment once superseded bytes exceed the live bytes.
 #[derive(Debug)]
 pub struct FsWalGrainStore {
     root: PathBuf,
     config: FsWalConfig,
     shards: Box<[CachePadded<Mutex<FsShardState>>]>,
+    _root_lock: File,
 }
 
 impl FsWalGrainStore {
@@ -103,6 +105,20 @@ impl FsWalGrainStore {
     ) -> Result<Self, StorageError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root).map_err(io_err)?;
+        // Keep the lock file at a stable inode across WAL compaction and store opens.
+        let root_lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join("store.lock"))
+            .map_err(io_err)?;
+        root_lock.try_lock().map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => {
+                StorageError::Io("grain store is already open".into())
+            }
+            std::fs::TryLockError::Error(err) => io_err(err),
+        })?;
 
         let mut shards = Vec::with_capacity(FS_WAL_SHARDS);
         for shard_idx in 0..FS_WAL_SHARDS {
@@ -110,12 +126,12 @@ impl FsWalGrainStore {
             fs::create_dir_all(&shard_dir).map_err(io_err)?;
             let wal_path = shard_dir.join("wal.log");
             let mut records = BTreeMap::new();
-            load_shard_snapshots(&shard_dir, &mut records)?;
-            recover_shard_wal(&wal_path, &mut records)?;
+            let superseded_bytes = recover_shard_wal(&wal_path, &mut records)?;
             shards.push(CachePadded(Mutex::new(FsShardState {
                 shard_dir,
                 wal_path,
                 records,
+                superseded_bytes,
             })));
         }
 
@@ -123,6 +139,7 @@ impl FsWalGrainStore {
             root,
             config,
             shards: shards.into_boxed_slice(),
+            _root_lock: root_lock,
         })
     }
 
@@ -151,18 +168,27 @@ impl FsWalGrainStore {
         shard.wal_path.clone()
     }
 
-    fn append_wal_frame(&self, shard: &FsShardState, payload: &[u8]) -> Result<(), StorageError> {
+    fn append_wal_frame(&self, shard: &FsShardState, payload: &[u8]) -> Result<u64, StorageError> {
         let frame = encode_framed(&WAL_MAGIC, payload)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&shard.wal_path)
             .map_err(io_err)?;
-        file.write_all(&frame).map_err(io_err)?;
-        if self.config.fsync_on_write {
-            file.sync_all().map_err(io_err)?;
+        let original_len = file.metadata().map_err(io_err)?.len();
+        let sync = |file: &File| {
+            if self.config.fsync_on_write {
+                file.sync_all()?;
+            }
+            Ok(())
+        };
+        if let Err(err) = file.write_all(&frame).and_then(|()| sync(&file)) {
+            file.set_len(original_len)
+                .and_then(|()| sync(&file))
+                .map_err(io_err)?;
+            return Err(io_err(err));
         }
-        Ok(())
+        Ok(original_len + frame.len() as u64)
     }
 
     fn compact_shard_wal(&self, shard: &FsShardState) -> Result<(), StorageError> {
@@ -186,6 +212,12 @@ impl FsWalGrainStore {
                     file.write_all(&encode_framed(&WAL_MAGIC, &payload)?)
                         .map_err(io_err)?;
                 }
+                if let Some(snapshot) = &state.snapshot {
+                    // The rewritten journal is already pruned.
+                    let payload = encode_wal_snapshot(key, state.max_epoch, snapshot, 0);
+                    file.write_all(&encode_framed(&WAL_MAGIC, &payload)?)
+                        .map_err(io_err)?;
+                }
                 for rem in state.reminders.values() {
                     let payload = encode_wal_reminder_put(key, state.max_epoch, rem);
                     file.write_all(&encode_framed(&WAL_MAGIC, &payload)?)
@@ -203,36 +235,6 @@ impl FsWalGrainStore {
             }
         }
         fs::rename(&tmp_path, &shard.wal_path).map_err(io_err)?;
-        if self.config.fsync_on_write {
-            sync_dir(&shard.shard_dir)?;
-        }
-        Ok(())
-    }
-
-    fn write_snapshot_atomic(
-        &self,
-        shard: &FsShardState,
-        key: &GrainKey,
-        snapshot: &SnapshotRecord,
-    ) -> Result<(), StorageError> {
-        let stem = snapshot_file_stem(key);
-        let tmp_path = shard.shard_dir.join(format!("{stem}.snap.tmp"));
-        let final_path = shard.shard_dir.join(format!("{stem}.snap"));
-        let payload = encode_snapshot_file_payload(key, snapshot);
-        let framed = encode_framed(&SNAP_MAGIC, &payload)?;
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .map_err(io_err)?;
-            file.write_all(&framed).map_err(io_err)?;
-            if self.config.fsync_on_write {
-                file.sync_all().map_err(io_err)?;
-            }
-        }
-        fs::rename(&tmp_path, &final_path).map_err(io_err)?;
         if self.config.fsync_on_write {
             sync_dir(&shard.shard_dir)?;
         }
@@ -271,16 +273,23 @@ impl GrainStorageAdapter for FsWalGrainStore {
             let rec = shard.records.entry(key.clone()).or_default();
             rec.check_epoch(epoch)?;
         }
-        self.write_snapshot_atomic(&shard, key, snapshot)?;
-        let prune_payload = encode_wal_journal_prune(key, epoch, prune_journal_through);
-        self.append_wal_frame(&shard, &prune_payload)?;
+        let payload = encode_wal_snapshot(key, epoch, snapshot, prune_journal_through);
+        let wal_len = self.append_wal_frame(&shard, &payload)?;
 
-        let pruned = {
-            let rec = shard.records.entry(key.clone()).or_default();
-            rec.apply_put_snapshot(epoch, snapshot, prune_journal_through)?
-        };
-        if pruned >= self.config.compact_pruned_threshold {
-            self.compact_shard_wal(&shard)?;
+        let key_len = key.grain_type.as_str().len() + key.grain_id.len();
+        let rec = shard.records.entry(key.clone()).or_default();
+        shard.superseded_bytes +=
+            replace_snapshot(rec, key_len, epoch, snapshot, prune_journal_through)?;
+        if shard.superseded_bytes > wal_len.saturating_sub(shard.superseded_bytes) {
+            // The snapshot and prune already committed in the WAL.
+            match self.compact_shard_wal(&shard) {
+                Ok(()) => shard.superseded_bytes = 0,
+                Err(err) => tracing::warn!(
+                    shard = idx,
+                    error = %err,
+                    "grain WAL compaction failed; a later snapshot retries it"
+                ),
+            }
         }
         Ok(())
     }
@@ -293,15 +302,19 @@ impl GrainStorageAdapter for FsWalGrainStore {
     ) -> Result<(), StorageError> {
         let idx = key.shard_index(self.shards.len());
         let mut shard = self.shards[idx].0.lock().expect("fs wal shard poisoned");
-        let rec_clone = {
+        let (rec_clone, had_journal) = {
             let rec = shard.records.entry(key.clone()).or_default();
             let mut candidate = rec.clone();
             candidate.apply_append_journal(epoch, records)?;
-            candidate
+            (candidate, !rec.journal.is_empty())
         };
         if !records.is_empty() {
             let payload = encode_wal_journal_append(key, epoch, records);
             self.append_wal_frame(&shard, &payload)?;
+            if had_journal {
+                let key_len = key.grain_type.as_str().len() + key.grain_id.len();
+                shard.superseded_bytes += journal_frame_header_len(key_len);
+            }
         }
         shard.records.insert(key.clone(), rec_clone);
         Ok(())
@@ -454,14 +467,6 @@ fn sync_dir(dir: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn snapshot_file_stem(key: &GrainKey) -> String {
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(key.grain_type.as_str().as_bytes());
-    hasher.update(&[0xff]);
-    hasher.update(&key.grain_id);
-    format!("g_{:016x}_{:08x}", key.stable_hash(), hasher.finalize())
-}
-
 fn encode_framed(magic: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>, StorageError> {
     if payload.len() > MAX_FRAME_LEN {
         return Err(StorageError::CorruptData(format!(
@@ -479,83 +484,25 @@ fn encode_framed(magic: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>, StorageErro
     Ok(out)
 }
 
-fn load_shard_snapshots(
-    shard_dir: &Path,
-    records: &mut BTreeMap<GrainKey, GrainRecordState>,
-) -> Result<(), StorageError> {
-    for entry in fs::read_dir(shard_dir).map_err(io_err)? {
-        let entry = entry.map_err(io_err)?;
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("tmp") {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        if path.extension().and_then(|s| s.to_str()) != Some("snap") {
-            continue;
-        }
-        let bytes = fs::read(&path).map_err(io_err)?;
-        if bytes.len() < WAL_HEADER_LEN {
-            return Err(StorageError::CorruptData(format!(
-                "truncated snapshot header in {}",
-                path.display()
-            )));
-        }
-        if bytes[..4] != SNAP_MAGIC {
-            return Err(StorageError::CorruptData(format!(
-                "bad snapshot magic in {}",
-                path.display()
-            )));
-        }
-        let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        let expected_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if len > MAX_FRAME_LEN || bytes.len() != WAL_HEADER_LEN + len {
-            return Err(StorageError::CorruptData(format!(
-                "invalid snapshot frame length in {}",
-                path.display()
-            )));
-        }
-        let payload = &bytes[WAL_HEADER_LEN..WAL_HEADER_LEN + len];
-        if crc32fast::hash(payload) != expected_crc {
-            return Err(StorageError::CorruptData(format!(
-                "snapshot CRC32 mismatch in {}",
-                path.display()
-            )));
-        }
-        let mut dec = Decoder::new(payload);
-        let key = dec.read_key()?;
-        let snap = dec.read_snapshot()?;
-        let rec = records.entry(key).or_default();
-        rec.max_epoch = rec.max_epoch.max(snap.epoch);
-        rec.snapshot = Some(snap);
-    }
-    Ok(())
-}
-
 fn recover_shard_wal(
     wal_path: &Path,
     records: &mut BTreeMap<GrainKey, GrainRecordState>,
-) -> Result<(), StorageError> {
+) -> Result<u64, StorageError> {
     let mut file = match OpenOptions::new().read(true).write(true).open(wal_path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(io_err(e)),
     };
 
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw).map_err(io_err)?;
-    let mut offset = 0usize;
-    let mut truncate_to: Option<u64> = None;
+    let file_len = file.metadata().map_err(io_err)?.len();
+    let mut offset = 0;
+    let mut superseded_bytes = 0;
+    let mut payload = Vec::new();
 
-    while offset < raw.len() {
-        let remaining = raw.len() - offset;
-        if remaining < WAL_HEADER_LEN {
-            // Torn header at tail of WAL after crash: truncate cleanly back to last valid frame.
-            truncate_to = Some(offset as u64);
-            break;
-        }
-        if raw[offset..offset + 4] != WAL_MAGIC {
-            if raw[offset..].iter().all(|&b| b == 0) {
-                truncate_to = Some(offset as u64);
+    while file_len - offset >= WAL_HEADER_LEN as u64 {
+        let (magic, len, expected_crc) = read_frame_header(&mut file)?;
+        if magic != WAL_MAGIC {
+            if magic == [0; 4] && len == 0 && expected_crc == 0 && remaining_is_zero(&mut file)? {
                 break;
             }
             return Err(StorageError::CorruptData(format!(
@@ -563,25 +510,20 @@ fn recover_shard_wal(
                 wal_path.display()
             )));
         }
-        let len = u32::from_le_bytes(raw[offset + 4..offset + 8].try_into().unwrap()) as usize;
-        let expected_crc = u32::from_le_bytes(raw[offset + 8..offset + 12].try_into().unwrap());
         if len > MAX_FRAME_LEN {
             return Err(StorageError::CorruptData(format!(
                 "WAL frame length {len} exceeds MAX_FRAME_LEN at offset {offset} in {}",
                 wal_path.display()
             )));
         }
-        if remaining < WAL_HEADER_LEN + len {
-            // Torn payload at tail of WAL: truncate back to `offset`.
-            truncate_to = Some(offset as u64);
+        let frame_len = WAL_HEADER_LEN as u64 + len as u64;
+        if frame_len > file_len - offset {
             break;
         }
-        let payload_end = offset + WAL_HEADER_LEN + len;
-        let payload = &raw[offset + WAL_HEADER_LEN..payload_end];
-        if crc32fast::hash(payload) != expected_crc {
-            if payload_end == raw.len() || raw[payload_end..].iter().all(|&b| b == 0) {
-                // Torn/partial final frame write causing CRC mismatch: truncate back to `offset`.
-                truncate_to = Some(offset as u64);
+        payload.resize(len, 0);
+        file.read_exact(&mut payload).map_err(io_err)?;
+        if crc32fast::hash(&payload) != expected_crc {
+            if remaining_is_zero(&mut file)? {
                 break;
             }
             return Err(StorageError::CorruptData(format!(
@@ -589,27 +531,50 @@ fn recover_shard_wal(
                 wal_path.display()
             )));
         }
-        apply_wal_payload(payload, records)?;
-        offset = payload_end;
+        superseded_bytes += apply_wal_payload(&payload, records)?;
+        offset += frame_len;
     }
 
-    if let Some(valid_len) = truncate_to {
-        file.set_len(valid_len).map_err(io_err)?;
-        file.seek(SeekFrom::End(0)).map_err(io_err)?;
+    if offset < file_len {
+        // Incomplete header, truncated payload, or CRC mismatch at the very end.
+        file.set_len(offset).map_err(io_err)?;
         file.sync_all().map_err(io_err)?;
     }
+    Ok(superseded_bytes)
+}
 
-    Ok(())
+fn read_frame_header(file: &mut File) -> Result<([u8; 4], usize, u32), StorageError> {
+    let mut header = [0; WAL_HEADER_LEN];
+    file.read_exact(&mut header).map_err(io_err)?;
+    let magic = header[..4].try_into().unwrap();
+    let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    let crc = u32::from_le_bytes(header[8..].try_into().unwrap());
+    Ok((magic, len, crc))
+}
+
+fn remaining_is_zero(file: &mut File) -> Result<bool, StorageError> {
+    let mut buf = [0; 8192];
+    loop {
+        let read = file.read(&mut buf).map_err(io_err)?;
+        if read == 0 {
+            return Ok(true);
+        }
+        if buf[..read].iter().any(|&byte| byte != 0) {
+            return Ok(false);
+        }
+    }
 }
 
 fn apply_wal_payload(
     payload: &[u8],
     records: &mut BTreeMap<GrainKey, GrainRecordState>,
-) -> Result<(), StorageError> {
+) -> Result<u64, StorageError> {
     let mut dec = Decoder::new(payload);
     let tag = WalTag::from_u8(dec.read_u8()?)?;
     let key = dec.read_key()?;
+    let key_len = key.grain_type.as_str().len() + key.grain_id.len();
     let rec = records.entry(key).or_default();
+    let mut superseded_bytes = 0;
     match tag {
         WalTag::FenceBump => {
             let epoch = dec.read_u64()?;
@@ -617,11 +582,7 @@ fn apply_wal_payload(
         }
         WalTag::JournalAppend => {
             let epoch = dec.read_u64()?;
-            let count = dec.read_u32()? as usize;
-            let mut entries = Vec::with_capacity(count);
-            for _ in 0..count {
-                entries.push(dec.read_journal_record()?);
-            }
+            let entries = dec.read_journal_records()?;
             if epoch == 0 {
                 return Err(StorageError::CorruptData(
                     "WAL JournalAppend with epoch 0".into(),
@@ -643,17 +604,23 @@ fn apply_wal_payload(
                         .unwrap_or(entries.len()),
                     None => 0,
                 };
+                if first_newer == entries.len() || !rec.journal.is_empty() {
+                    superseded_bytes += journal_frame_header_len(key_len);
+                }
                 if first_newer < entries.len() {
                     rec.apply_append_journal(rec.max_epoch, &entries[first_newer..])?;
                 }
+                superseded_bytes += entries[..first_newer]
+                    .iter()
+                    .map(journal_record_len)
+                    .sum::<u64>();
             }
         }
-        WalTag::JournalPrune => {
+        WalTag::SnapshotPut => {
             let epoch = dec.read_u64()?;
             let prune_through = dec.read_u64()?;
-            if epoch <= rec.max_epoch {
-                rec.journal.retain(|entry| entry.turn_seq() > prune_through);
-            }
+            let snapshot = dec.read_snapshot()?;
+            superseded_bytes = replace_snapshot(rec, key_len, epoch, &snapshot, prune_through)?;
         }
         WalTag::ReminderPut => {
             let epoch = dec.read_u64()?;
@@ -680,7 +647,8 @@ fn apply_wal_payload(
             rec.branches.remove(&branch_id);
         }
     }
-    Ok(())
+    dec.finish()?;
+    Ok(superseded_bytes)
 }
 
 // ============================================================================
@@ -819,6 +787,24 @@ impl<'a> Decoder<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
+    fn finish(self) -> Result<(), StorageError> {
+        if self.pos == self.buf.len() {
+            Ok(())
+        } else {
+            Err(StorageError::CorruptData(
+                "trailing bytes in grain record".into(),
+            ))
+        }
+    }
+    fn read_count(&mut self, min_size: usize, kind: &str) -> Result<usize, StorageError> {
+        let count = self.read_u32()? as usize;
+        if count > (self.buf.len() - self.pos) / min_size {
+            return Err(StorageError::CorruptData(format!(
+                "{kind} count exceeds remaining frame bytes"
+            )));
+        }
+        Ok(count)
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], StorageError> {
         let end = self
             .pos
@@ -873,7 +859,7 @@ impl<'a> Decoder<'a> {
         let schema = self.read_u32()?;
         let payload_kind = SnapshotPayloadKind::from_u8(self.read_u8()?)?;
         let bytes = self.read_bytes()?;
-        let dedup_len = self.read_u32()? as usize;
+        let dedup_len = self.read_count(16 + 4, "snapshot dedup entry")?;
         let mut dedup_entries = Vec::with_capacity(dedup_len.min(4096));
         for _ in 0..dedup_len {
             let request_id = RequestId(self.read_u128()?);
@@ -891,6 +877,14 @@ impl<'a> Decoder<'a> {
             bytes,
             dedup_entries,
         })
+    }
+    fn read_journal_records(&mut self) -> Result<Vec<JournalRecord>, StorageError> {
+        let count = self.read_count(MIN_JOURNAL_RECORD_LEN, "journal record")?;
+        let mut entries = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            entries.push(self.read_journal_record()?);
+        }
+        Ok(entries)
     }
     fn read_journal_record(&mut self) -> Result<JournalRecord, StorageError> {
         match self.read_u8()? {
@@ -976,11 +970,7 @@ impl<'a> Decoder<'a> {
                 )));
             }
         };
-        let jlen = self.read_u32()? as usize;
-        let mut journal_entries = Vec::with_capacity(jlen.min(4096));
-        for _ in 0..jlen {
-            journal_entries.push(self.read_journal_record()?);
-        }
+        let journal_entries = self.read_journal_records()?;
         let meta = BranchMeta {
             branch_id: BranchId(self.read_u128()?),
             created_epoch_ms: self.read_u64()?,
@@ -995,13 +985,6 @@ impl<'a> Decoder<'a> {
             meta,
         })
     }
-}
-
-fn encode_snapshot_file_payload(key: &GrainKey, snapshot: &SnapshotRecord) -> Vec<u8> {
-    let mut enc = Encoder::new();
-    enc.push_key(key);
-    enc.push_snapshot(snapshot);
-    enc.0
 }
 
 fn encode_wal_fence_bump(key: &GrainKey, epoch: u64) -> Vec<u8> {
@@ -1024,12 +1007,71 @@ fn encode_wal_journal_append(key: &GrainKey, epoch: u64, records: &[JournalRecor
     enc.0
 }
 
-fn encode_wal_journal_prune(key: &GrainKey, epoch: u64, prune_through: u64) -> Vec<u8> {
+fn replace_snapshot(
+    rec: &mut GrainRecordState,
+    key_len: usize,
+    epoch: u64,
+    snapshot: &SnapshotRecord,
+    prune_through: u64,
+) -> Result<u64, StorageError> {
+    let pruned = rec
+        .journal
+        .partition_point(|entry| entry.turn_seq() <= prune_through);
+    let mut superseded = snapshot_frame_len(key_len, rec.snapshot.as_ref())
+        + rec.journal[..pruned]
+            .iter()
+            .map(journal_record_len)
+            .sum::<u64>();
+    if pruned != 0 && pruned == rec.journal.len() {
+        superseded += journal_frame_header_len(key_len);
+    }
+    rec.apply_put_snapshot(epoch, snapshot, prune_through)?;
+    Ok(superseded)
+}
+
+// Compaction packs the remaining records of a grain into one journal frame.
+fn journal_frame_header_len(key_len: usize) -> u64 {
+    (WAL_HEADER_LEN + 1 + 2 * 4 + key_len + 8 + 4) as u64
+}
+
+fn journal_record_len(record: &JournalRecord) -> u64 {
+    (MIN_JOURNAL_RECORD_LEN
+        + match record {
+            JournalRecord::TurnStart {
+                request_id,
+                payload,
+                ..
+            } => 4 + 1 + usize::from(request_id.is_some()) * 16 + 1 + payload.len(),
+            JournalRecord::EffectCompletion { result_bytes, .. } => 4 + result_bytes.len(),
+            JournalRecord::TurnCommit { reply_bytes, .. } => reply_bytes.len(),
+        }) as u64
+}
+
+fn snapshot_frame_len(key_len: usize, snapshot: Option<&SnapshotRecord>) -> u64 {
+    snapshot.map_or(0, |s| {
+        // Frame header, tag, key lengths, fence and prune, then snapshot fields.
+        let fixed_len = WAL_HEADER_LEN + 1 + 2 * 4 + 2 * 8 + 2 * 8 + 4 + 1 + 2 * 4;
+        let dedup_len: usize = s
+            .dedup_entries
+            .iter()
+            .map(|entry| 16 + 4 + entry.reply_bytes.len())
+            .sum();
+        (fixed_len + key_len + s.bytes.len() + dedup_len) as u64
+    })
+}
+
+fn encode_wal_snapshot(
+    key: &GrainKey,
+    epoch: u64,
+    snapshot: &SnapshotRecord,
+    prune_through: u64,
+) -> Vec<u8> {
     let mut enc = Encoder::new();
-    enc.push_u8(WalTag::JournalPrune as u8);
+    enc.push_u8(WalTag::SnapshotPut as u8);
     enc.push_key(key);
     enc.push_u64(epoch);
     enc.push_u64(prune_through);
+    enc.push_snapshot(snapshot);
     enc.0
 }
 

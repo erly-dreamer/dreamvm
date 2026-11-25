@@ -343,6 +343,9 @@ impl ArbiterShard {
     }
 
     /// Locate an already-resident grain or atomically fence-bump/mint an epoch and activate it.
+    ///
+    /// The store and PID allocator run under the key's directory stripe. Keep
+    /// their operations independent of this directory.
     pub fn locate_or_activate<F>(
         &self,
         key: &GrainKey,
@@ -366,45 +369,37 @@ impl ArbiterShard {
 
         let _permit = self.semaphore.try_acquire_or_enqueue(key, 4096)?;
 
-        if let Some(existing) = self.directory.lookup(key) {
-            return Ok(ArbiterActivationResult {
-                residence: existing,
-                loaded: None,
-                was_existing: true,
-            });
-        }
+        let (residence, activation) = self.directory.locate_or_insert(key, || {
+            let view = self.ring_view_epoch.load(Ordering::Acquire);
+            let seq = self
+                .arbiter_seq
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1);
+            let min_epoch = GrainEpoch::volatile(view, seq);
 
-        let view = self.ring_view_epoch.load(Ordering::Acquire);
-        let seq = self
-            .arbiter_seq
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
-        let min_epoch = GrainEpoch::volatile(view, seq);
+            let (epoch, loaded) = match options.durability {
+                DurabilityMode::None => (min_epoch, None),
+                DurabilityMode::Snapshot | DurabilityMode::Journal => {
+                    let rec = store.fence_bump_and_load(key, min_epoch.as_u64())?;
+                    (GrainEpoch(rec.epoch), Some(rec))
+                }
+            };
 
-        let (epoch, loaded) = match options.durability {
-            DurabilityMode::None => (min_epoch, None),
-            DurabilityMode::Snapshot | DurabilityMode::Journal => {
-                let rec = store.fence_bump_and_load(key, min_epoch.as_u64())?;
-                (GrainEpoch(rec.epoch), Some(rec))
-            }
-        };
-
-        let (pid, node_slot, creation) = allocate_pid(epoch);
-        let residence = self.directory.insert_or_adopt(
-            key.clone(),
-            GrainResidence {
+            let (pid, node_slot, creation) = allocate_pid(epoch);
+            let residence = GrainResidence {
                 pid,
                 node_slot,
                 creation,
                 epoch,
                 schema: options.schema,
-            },
-        );
+            };
+            Ok::<_, GrainError>((residence, loaded))
+        })?;
 
         Ok(ArbiterActivationResult {
             residence,
-            loaded,
-            was_existing: false,
+            was_existing: activation.is_none(),
+            loaded: activation.flatten(),
         })
     }
 }

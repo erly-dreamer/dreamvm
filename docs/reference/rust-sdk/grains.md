@@ -329,7 +329,9 @@ Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'sta
 Built-in `#![forbid(unsafe_code)]` implementations:
 
 - `InMemoryGrainStore`: lock-striped in-memory adapter with `MemFaultInjector`.
-- `FsWalGrainStore`: `64`-shard persistent filesystem store (`FsWalConfig { compact_pruned_threshold: 1, fsync_on_write: true }` by default).
+- `FsWalGrainStore`: 64-shard persistent filesystem store with `fsync_on_write`
+  enabled by default. A snapshot triggers compaction when superseded data
+  exceeds half the shard's log.
 
 ## `GrainError`
 

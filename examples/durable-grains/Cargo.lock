@@ -142,6 +142,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

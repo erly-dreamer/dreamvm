@@ -157,7 +157,6 @@ fn fs_wal_torn_tail_recovery_and_compaction_on_prune() {
         let store = FsWalGrainStore::open_with_config(
             &dir.0,
             FsWalConfig {
-                compact_pruned_threshold: 1,
                 fsync_on_write: false,
             },
         )
@@ -175,7 +174,7 @@ fn fs_wal_torn_tail_recovery_and_compaction_on_prune() {
                         schema: 1,
                         request_id: Some(RequestId(1001)),
                         kind: JournalTurnKind::Call,
-                        payload: b"step-1".to_vec(),
+                        payload: vec![1; 2048],
                     },
                     JournalRecord::TurnCommit {
                         turn_seq: 1,
@@ -245,9 +244,11 @@ fn fs_wal_torn_tail_recovery_and_compaction_on_prune() {
         b"state-at-2".to_vec(),
         &ring,
     );
+    let before = reopened.wal_file_len(&key).expect("WAL length");
     reopened
         .put_snapshot(&key, 2, &snap, 2)
-        .expect("put_snapshot compacts wal");
+        .expect("put_snapshot");
+    assert!(reopened.wal_file_len(&key).expect("WAL length") < before);
 
     drop(reopened);
     let after_compact = FsWalGrainStore::open(&dir.0).expect("reopen compacted");
@@ -557,7 +558,7 @@ fn durable_reminders_oneshot_repeating_failover_and_stale_epoch() {
         .expect("register repeating");
 
     // Advance before due -> none.
-    assert!(sched.poll_due(250).is_empty());
+    assert!(sched.poll_due(250).0.is_empty());
 
     // Simulate arbiter failover before r_rep fires: fresh scheduler rehydrates shard!
     let mut sched2 = ReminderScheduler::new(250);
@@ -567,7 +568,8 @@ fn durable_reminders_oneshot_repeating_failover_and_stale_epoch() {
     assert_eq!(rehydrated, 2);
     assert_eq!(sched2.peek_next_due_ms(), Some(300));
 
-    let due1 = sched2.poll_due(300);
+    let (due1, retries) = sched2.poll_due(300);
+    assert!(retries.is_empty());
     assert_eq!(due1.len(), 1);
     assert_eq!(due1[0].reminder.reminder_id, r_rep);
 
@@ -575,7 +577,8 @@ fn durable_reminders_oneshot_repeating_failover_and_stale_epoch() {
     sched2
         .ack_delivery(&store, &key, epoch1, r_rep)
         .expect("ack repeating");
-    let due2 = sched2.poll_due(550);
+    let (due2, retries) = sched2.poll_due(550);
+    assert!(retries.is_empty());
     assert_eq!(due2.len(), 2); // r_once (500) and r_rep (550)
 
     // Ack oneshot -> deleted from storage.
@@ -849,12 +852,11 @@ fn fs_wal_batched_journal_recovery_preserves_post_snapshot_turns() {
     let key = GrainKey::from_static("batched", b"b-1");
 
     {
-        // High compact_pruned_threshold skips WAL compaction on put_snapshot, simulating
-        // either deferred compaction or a crash between write_snapshot_atomic and compact_shard_wal.
+        // Keep the snapshot and prune in the original WAL to exercise recovery
+        // before compaction.
         let store = FsWalGrainStore::open_with_config(
             &dir.0,
             FsWalConfig {
-                compact_pruned_threshold: 100,
                 fsync_on_write: false,
             },
         )
@@ -935,7 +937,6 @@ fn fs_wal_compaction_preserves_neighbor_grain_fence_epochs() {
         let store = FsWalGrainStore::open_with_config(
             &dir.0,
             FsWalConfig {
-                compact_pruned_threshold: 1,
                 fsync_on_write: false,
             },
         )
@@ -947,7 +948,19 @@ fn fs_wal_compaction_preserves_neighbor_grain_fence_epochs() {
             assert_eq!(loaded.epoch, expected);
         }
 
-        // Grain B in the same shard snapshots and triggers WAL compaction.
+        let neighbor_snapshot = build_snapshot_record(
+            GrainEpoch(5),
+            0,
+            1,
+            SnapshotPayloadKind::OpaqueBytes,
+            vec![0; 4096],
+            &RequestDedupRing::new(0),
+        );
+        store
+            .put_snapshot(&key_a, 5, &neighbor_snapshot, 0)
+            .expect("snapshot a");
+
+        // A short journal prune should leave the live snapshot on disk in place.
         let loaded_b = store.fence_bump_and_load(&key_b, 0).expect("bump b");
         store
             .append_journal(
@@ -962,7 +975,7 @@ fn fs_wal_compaction_preserves_neighbor_grain_fence_epochs() {
                 }],
             )
             .expect("append b");
-        let snap_b = SnapshotRecord {
+        let mut snap_b = SnapshotRecord {
             epoch: loaded_b.epoch,
             last_turn_seq: 1,
             schema: 1,
@@ -970,9 +983,34 @@ fn fs_wal_compaction_preserves_neighbor_grain_fence_epochs() {
             bytes: b"b-snap".to_vec(),
             dedup_entries: Vec::new(),
         };
+        let before = store.wal_file_len(&key_b).expect("WAL length");
         store
             .put_snapshot(&key_b, loaded_b.epoch, &snap_b, 1)
-            .expect("compact shard wal");
+            .expect("snapshot b");
+        let first_len = store.wal_file_len(&key_b).expect("WAL length");
+        assert!(first_len > before, "small prune rewrote the shard");
+
+        // Repeated journal prunes must eventually pay for a rewrite.
+        for turn_seq in 2..=24 {
+            store
+                .append_journal(
+                    &key_b,
+                    loaded_b.epoch,
+                    &[JournalRecord::TurnStart {
+                        turn_seq,
+                        schema: 1,
+                        request_id: None,
+                        kind: JournalTurnKind::Cast,
+                        payload: vec![2; 2048],
+                    }],
+                )
+                .expect("append b");
+            snap_b.last_turn_seq = turn_seq;
+            store
+                .put_snapshot(&key_b, loaded_b.epoch, &snap_b, turn_seq)
+                .expect("snapshot b");
+            assert!(store.wal_file_len(&key_b).expect("WAL length") <= 2 * first_len);
+        }
     }
 
     // Reopen must preserve grain A's max_epoch = 5 across shard WAL compaction.
@@ -995,10 +1033,17 @@ fn fs_wal_compaction_preserves_neighbor_grain_fence_epochs() {
         .fence_bump_and_load(&key_a, 0)
         .expect("bump a after reopen");
     assert_eq!(loaded_a.epoch, 6);
+    assert_eq!(
+        loaded_a.snapshot.expect("neighbor snapshot").bytes,
+        vec![0; 4096]
+    );
+    let loaded_b = reopened.fence_bump_and_load(&key_b, 0).expect("load b");
+    assert_eq!(loaded_b.snapshot.expect("snapshot b").last_turn_seq, 24);
+    assert!(loaded_b.journal.is_empty());
 }
 
 #[test]
-fn fs_wal_rejects_mid_file_corruption_and_trailing_snapshot_bytes() {
+fn fs_wal_rejects_mid_file_corruption() {
     // 1. Mid-file WAL CRC flip followed by another frame must error with CorruptData.
     {
         let dir = TempDirGuard::new("mid_wal_crc");
@@ -1036,43 +1081,6 @@ fn fs_wal_rejects_mid_file_corruption_and_trailing_snapshot_bytes() {
             .expect("append bad magic");
 
         let err = FsWalGrainStore::open(&dir.0).expect_err("bad WAL magic must fail");
-        assert!(matches!(err, StorageError::CorruptData(_)));
-    }
-
-    // 3. Snapshot file with trailing unframed bytes must error with CorruptData.
-    {
-        let dir = TempDirGuard::new("snap_trailing");
-        let key = GrainKey::from_static("corrupt", b"snap-trail");
-        let shard_dir = dir.0.join(format!("shard_{:02}", key.shard_index(64)));
-        {
-            let store = FsWalGrainStore::open(&dir.0).expect("open");
-            let loaded = store.fence_bump_and_load(&key, 0).expect("bump");
-            let snap = SnapshotRecord {
-                epoch: loaded.epoch,
-                last_turn_seq: 0,
-                schema: 1,
-                payload_kind: SnapshotPayloadKind::OpaqueBytes,
-                bytes: b"ok".to_vec(),
-                dedup_entries: Vec::new(),
-            };
-            store
-                .put_snapshot(&key, loaded.epoch, &snap, 0)
-                .expect("snap");
-        }
-        let snap_file = fs::read_dir(&shard_dir)
-            .expect("read shard dir")
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("snap"))
-            .expect("snap file exists");
-        let mut f = OpenOptions::new()
-            .append(true)
-            .open(&snap_file)
-            .expect("open snap");
-        f.write_all(b"trailing_junk")
-            .expect("append trailing bytes");
-
-        let err = FsWalGrainStore::open(&dir.0).expect_err("trailing snapshot bytes must fail");
         assert!(matches!(err, StorageError::CorruptData(_)));
     }
 }
@@ -1118,4 +1126,272 @@ fn replay_rejects_non_sequential_effect_idx() {
         err,
         GrainError::Storage(StorageError::CorruptData(_))
     ));
+}
+
+#[test]
+fn concurrent_activation_publishes_only_the_winning_epoch() {
+    let key = GrainKey::from_static("activation", b"shared");
+    let arbiter = ArbiterShard::new(
+        1,
+        Arc::new(GrainDirectory::new()),
+        Arc::new(QuorumLease::single_node(0)),
+        Arc::new(ActivationSemaphore::new(2)),
+    );
+    let store = InMemoryGrainStore::new();
+    let opts = GrainOptions::single().durability(DurabilityMode::Journal);
+    let (start, started) = std::sync::mpsc::channel();
+    let (finish, finished) = std::sync::mpsc::channel();
+    let (first, second) = std::thread::scope(|scope| {
+        let (arbiter_ref, key_ref, store_ref) = (&arbiter, &key, &store);
+        let second = scope.spawn(move || {
+            started
+                .recv_timeout(Duration::from_secs(1))
+                .expect("first activation reached allocation");
+            let result = arbiter_ref
+                .locate_or_activate(key_ref, opts, store_ref, 0, |_| (RawWord::pid(2, 0), 0, 1))
+                .expect("second activation");
+            finish.send(()).expect("first activation waiting");
+            result
+        });
+        let first = arbiter
+            .locate_or_activate(&key, opts, &store, 0, |_| {
+                start.send(()).expect("start concurrent activation");
+                let _ = finished.recv_timeout(Duration::from_millis(100));
+                (RawWord::pid(1, 0), 0, 1)
+            })
+            .expect("first activation");
+        (first, second.join().expect("second activation completed"))
+    });
+    assert_eq!(
+        first.loaded.as_ref().map(|record| GrainEpoch(record.epoch)),
+        Some(first.residence.epoch),
+        "a newly published residence must own the loaded record"
+    );
+    assert!(!first.was_existing);
+    assert!(second.was_existing);
+    assert!(second.loaded.is_none());
+    assert_eq!(first.residence, second.residence);
+    assert_eq!(store.current_epoch(&key), first.residence.epoch.as_u64());
+}
+
+#[test]
+fn committed_replay_rejects_extra_and_missing_effects() {
+    let store = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("replay", b"committed");
+    let record = store.fence_bump_and_load(&key, 0).expect("initial fence");
+    store
+        .append_journal(
+            &key,
+            record.epoch,
+            &[
+                JournalRecord::TurnStart {
+                    turn_seq: 1,
+                    schema: 1,
+                    request_id: None,
+                    kind: JournalTurnKind::Call,
+                    payload: Vec::new(),
+                },
+                JournalRecord::EffectCompletion {
+                    turn_seq: 1,
+                    effect_idx: 0,
+                    result_bytes: b"effect".to_vec(),
+                },
+                JournalRecord::TurnCommit {
+                    turn_seq: 1,
+                    reply_bytes: b"reply".to_vec(),
+                },
+            ],
+        )
+        .expect("write committed turn");
+    let loaded = store.fence_bump_and_load(&key, 0).expect("reload");
+    let epoch = GrainEpoch(loaded.epoch);
+    let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded, 0).expect("restore");
+    cursor.begin_next_replay_turn().expect("committed turn");
+    let finish = |cursor: &mut JournalReplayCursor, reply: &[u8]| {
+        cursor.finish_turn(&key, epoch, DurabilityMode::Journal, true, &store, reply)
+    };
+
+    let mut unused_effect = cursor.clone();
+    let missing = finish(&mut unused_effect, b"reply");
+
+    let result = cursor
+        .run_or_replay_effect(&key, epoch, DurabilityMode::Journal, &store, || {
+            panic!("recorded effect ran live")
+        })
+        .expect("consume recorded effect");
+    assert_eq!(result, b"effect");
+    let ran = AtomicUsize::new(0);
+    let extra =
+        cursor
+            .clone()
+            .run_or_replay_effect(&key, epoch, DurabilityMode::Journal, &store, || {
+                ran.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            });
+    assert_eq!(ran.load(Ordering::Relaxed), 0, "extra effect ran live");
+    for result in [missing, extra.map(|_| 0)] {
+        assert!(matches!(
+            result,
+            Err(GrainError::Storage(StorageError::CorruptData(_)))
+        ));
+    }
+    assert_eq!(finish(&mut cursor, b"reply"), Ok(1));
+}
+
+#[test]
+fn fs_wal_refuses_second_open_until_owner_drops() {
+    let dir = TempDirGuard::new("exclusive_open");
+    let first = FsWalGrainStore::open(&dir.0).expect("initial open");
+    assert!(matches!(
+        FsWalGrainStore::open(dir.0.join(".")),
+        Err(StorageError::Io(_))
+    ));
+    drop(first);
+    FsWalGrainStore::open(&dir.0).expect("reopen after owner drops");
+}
+
+#[test]
+fn fs_wal_failed_snapshot_append_does_not_publish_snapshot() {
+    let dir = TempDirGuard::new("snapshot_append_failure");
+    let key = GrainKey::from_static("snapshot", b"failed-append");
+    let store = FsWalGrainStore::open(&dir.0).expect("open");
+    let loaded = store.fence_bump_and_load(&key, 0).expect("fence");
+    let wal = store.wal_path_for_key(&key);
+    let backup = wal.with_extension("backup");
+    fs::rename(&wal, &backup).expect("move WAL aside");
+    fs::create_dir(&wal).expect("prevent WAL append");
+
+    let snap = build_snapshot_record(
+        GrainEpoch(loaded.epoch),
+        0,
+        1,
+        SnapshotPayloadKind::OpaqueBytes,
+        b"uncommitted".to_vec(),
+        &RequestDedupRing::new(0),
+    );
+    assert!(store.put_snapshot(&key, loaded.epoch, &snap, 0).is_err());
+    fs::remove_dir(&wal).expect("unblock WAL");
+    fs::rename(backup, wal).expect("restore WAL");
+    drop(store);
+    let recovered = FsWalGrainStore::open(&dir.0).expect("reopen");
+    let loaded = recovered.fence_bump_and_load(&key, 0).expect("load");
+    assert!(loaded.snapshot.is_none(), "failed snapshot survived reopen");
+}
+
+#[test]
+fn fs_wal_compaction_failure_preserves_successful_snapshot_commit() {
+    let dir = TempDirGuard::new("snapshot_compaction_failure");
+    let key = GrainKey::from_static("snapshot", b"failed-compaction");
+    let store = FsWalGrainStore::open(&dir.0).expect("open");
+    let loaded = store.fence_bump_and_load(&key, 0).expect("fence");
+    store
+        .append_journal(
+            &key,
+            loaded.epoch,
+            &[JournalRecord::TurnCommit {
+                turn_seq: 1,
+                reply_bytes: vec![7; 4096],
+            }],
+        )
+        .expect("append journal");
+    let wal = store.wal_path_for_key(&key);
+    let temp = wal.with_extension("log.tmp");
+    fs::create_dir(&temp).expect("prevent compaction");
+    let mut snap = build_snapshot_record(
+        GrainEpoch(loaded.epoch),
+        0,
+        1,
+        SnapshotPayloadKind::OpaqueBytes,
+        b"committed".to_vec(),
+        &RequestDedupRing::new(0),
+    );
+    store
+        .put_snapshot(&key, loaded.epoch, &snap, 1)
+        .expect("snapshot commit");
+    drop(store);
+    fs::remove_dir(&temp).expect("unblock compaction");
+    // Simulate a crash while writing the replacement, before the rename.
+    fs::write(&temp, b"GWAL\x10").expect("leave partial compaction file");
+    let reopened = FsWalGrainStore::open(&dir.0).expect("recover without compaction");
+    let loaded = reopened.fence_bump_and_load(&key, 0).expect("load");
+    assert_eq!(loaded.snapshot.as_ref(), Some(&snap));
+    assert!(
+        loaded.journal.is_empty(),
+        "explicit prune frontier must survive"
+    );
+    let before = reopened.wal_file_len(&key).expect("WAL length");
+    snap.epoch = loaded.epoch;
+    reopened
+        .put_snapshot(&key, loaded.epoch, &snap, 1)
+        .expect("retry compaction");
+    assert!(
+        !temp.exists(),
+        "successful compaction must replace the temp file"
+    );
+    assert!(reopened.wal_file_len(&key).expect("WAL length") < before);
+}
+
+#[test]
+fn fs_wal_rejects_journal_count_beyond_frame_before_reserving() {
+    let dir = TempDirGuard::new("journal_count_bound");
+    let key = GrainKey::from_static("bounds", b"id");
+    let wal = {
+        let store = FsWalGrainStore::open(&dir.0).expect("open");
+        store.wal_path_for_key(&key)
+    };
+    let mut payload = vec![2]; // JournalAppend
+    payload.extend_from_slice(&6_u32.to_le_bytes());
+    payload.extend_from_slice(b"bounds");
+    payload.extend_from_slice(&2_u32.to_le_bytes());
+    payload.extend_from_slice(b"id");
+    payload.extend_from_slice(&1_u64.to_le_bytes());
+    payload.extend_from_slice(&4096_u32.to_le_bytes()); // No records follow.
+    let mut frame = b"GWAL".to_vec();
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
+    frame.extend_from_slice(&payload);
+    fs::write(wal, frame).expect("write CRC-valid frame");
+    assert_eq!(
+        FsWalGrainStore::open(&dir.0).expect_err("invalid count"),
+        StorageError::CorruptData("journal record count exceeds remaining frame bytes".into())
+    );
+}
+
+#[test]
+fn fs_wal_compacts_repeated_snapshots_without_journal_records() {
+    let dir = TempDirGuard::new("repeated_snapshots");
+    let key = GrainKey::from_static("snapshot", b"repeated");
+    let config = FsWalConfig {
+        fsync_on_write: false,
+    };
+    let mut store = FsWalGrainStore::open_with_config(&dir.0, config.clone()).expect("open store");
+    let epoch = store.fence_bump_and_load(&key, 0).expect("fence").epoch;
+    let mut snapshot = build_snapshot_record(
+        GrainEpoch(epoch),
+        0,
+        1,
+        SnapshotPayloadKind::OpaqueBytes,
+        vec![0; 4096],
+        &RequestDedupRing::new(0),
+    );
+    store
+        .put_snapshot(&key, epoch, &snapshot, 0)
+        .expect("first snapshot");
+    let first_len = store.wal_file_len(&key).expect("WAL length");
+    for version in 1..=32 {
+        snapshot.bytes[0] = version;
+        store
+            .put_snapshot(&key, epoch, &snapshot, 0)
+            .expect("replace snapshot");
+        assert!(store.wal_file_len(&key).expect("WAL length") <= first_len * 2);
+        if version == 1 {
+            drop(store);
+            store = FsWalGrainStore::open_with_config(&dir.0, config.clone()).expect("reopen WAL");
+        }
+    }
+    drop(store);
+    let reopened = FsWalGrainStore::open(&dir.0).expect("reopen compacted store");
+    let loaded = reopened.fence_bump_and_load(&key, epoch + 1).expect("load");
+    assert_eq!(loaded.snapshot, Some(snapshot));
+    assert!(loaded.journal.is_empty());
 }

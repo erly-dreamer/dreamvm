@@ -13,7 +13,8 @@
 //! - polyglot `Rust <-> Erlang/Elixir` grain calls locally and across multi-node clusters.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
@@ -27,7 +28,8 @@ use dreamvm_core_actor::grain::{
     GrainStorageAdapter, InFlightDedup, JournalFilter, JournalRecord, JournalReplayCursor,
     JournalTurnKind, LoadedGrainRecord, PartitionPolicy, PassivationOutcome, ReentrancyPolicy,
     ReminderId, ReminderRecord, ReminderSchedule, RequestDedupRing, RequestId, SnapshotPayloadKind,
-    SnapshotRecord, StaleEpoch, StatelessWorkerPool, build_snapshot_record, filter_should_journal,
+    SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError, build_snapshot_record,
+    filter_should_journal,
 };
 use dreamvm_core_actor::{
     DetachedTerm, PendingSpawn, PidSlotDirectory, SignalEnvelope, SpawnMemOpts, SpawnTarget,
@@ -263,6 +265,7 @@ type BeamWorkerPoolEntry = (StatelessWorkerPool, Vec<Arc<BeamGrainActor>>);
 pub(crate) struct BeamGrainState {
     atoms_weak: Mutex<Option<Weak<AtomTable>>>,
     pub(crate) types: Mutex<HashMap<Atom, BeamGrainType>>,
+    filesystem_stores: Mutex<HashMap<PathBuf, Weak<FsWalGrainStore>>>,
     pub(crate) residents: Mutex<HashMap<GrainKey, Arc<BeamGrainActor>>>,
     worker_pools: Mutex<HashMap<GrainKey, BeamWorkerPoolEntry>>,
     actors_by_pid: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
@@ -276,6 +279,7 @@ impl BeamGrainState {
         Self {
             atoms_weak: Mutex::new(None),
             types: Mutex::new(HashMap::new()),
+            filesystem_stores: Mutex::new(HashMap::new()),
             residents: Mutex::new(HashMap::new()),
             worker_pools: Mutex::new(HashMap::new()),
             actors_by_pid: Mutex::new(HashMap::new()),
@@ -383,6 +387,22 @@ impl BeamGrainState {
             .unwrap_or_else(PoisonError::into_inner)
             .get(grain_type)
             .cloned()
+    }
+
+    fn open_filesystem_store(&self, dir: &Path) -> Result<Arc<FsWalGrainStore>, StorageError> {
+        fs::create_dir_all(dir).map_err(|err| StorageError::Io(err.to_string()))?;
+        let dir = fs::canonicalize(dir).map_err(|err| StorageError::Io(err.to_string()))?;
+        let mut stores = self
+            .filesystem_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(store) = stores.get(&dir).and_then(Weak::upgrade) {
+            return Ok(store);
+        }
+        stores.retain(|_, store| store.strong_count() > 0);
+        let store = Arc::new(FsWalGrainStore::open(&dir)?);
+        stores.insert(dir, Arc::downgrade(&store));
+        Ok(store)
     }
 
     pub(crate) fn types_len(&self) -> usize {
@@ -1379,6 +1399,7 @@ impl GrainHost {
             .ok_or(GrainError::ActivationQueueFull)?;
         let pid = reserved.1;
         let (local_slot, creation) = self.local_slot_and_creation();
+        self.directory().invalidate(key);
         let act = match self.arbiter_ref().locate_or_activate(
             key,
             beam_type.options,
@@ -1386,7 +1407,11 @@ impl GrainHost {
             now_ms,
             |_ep| (pid, local_slot, creation),
         ) {
-            Ok(a) => a,
+            Ok(a) if !a.was_existing => a,
+            Ok(_) => {
+                dir.release_pid(pid);
+                return Err(GrainError::GrainNotFound);
+            }
             Err(e) => {
                 dir.release_pid(pid);
                 return Err(e);
@@ -2085,8 +2110,8 @@ fn impl_bif_register_type<'call>(
     };
 
     let store: Arc<dyn GrainStorageAdapter> = if let Some(dir_path) = storage_dir {
-        match FsWalGrainStore::open(Path::new(&dir_path)) {
-            Ok(fs_store) => Arc::new(fs_store),
+        match host.beam.open_filesystem_store(Path::new(&dir_path)) {
+            Ok(fs_store) => fs_store,
             Err(se) => {
                 let ge = GrainError::Storage(se);
                 return match alloc_grain_error_term(env, &ge) {

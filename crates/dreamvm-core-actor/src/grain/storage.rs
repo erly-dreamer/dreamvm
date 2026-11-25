@@ -289,13 +289,14 @@ impl GrainRecordState {
         epoch: u64,
         snapshot: &SnapshotRecord,
         prune_journal_through: u64,
-    ) -> Result<usize, StorageError> {
+    ) -> Result<(), StorageError> {
         self.check_epoch(epoch)?;
-        let before = self.journal.len();
         self.snapshot = Some(snapshot.clone());
-        self.journal
-            .retain(|entry| entry.turn_seq() > prune_journal_through);
-        Ok(before.saturating_sub(self.journal.len()))
+        let pruned = self
+            .journal
+            .partition_point(|entry| entry.turn_seq() <= prune_journal_through);
+        self.journal.drain(..pruned);
+        Ok(())
     }
 
     pub fn apply_append_journal(

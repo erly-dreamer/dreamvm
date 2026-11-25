@@ -1860,3 +1860,31 @@ end
         drop(epmd_lease);
     }
 }
+
+#[test]
+fn beam_register_type_reuses_filesystem_store() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let source = r#"
+-module(shared_wal_probe).
+-export([check/2]).
+
+check(Dir, Alias) ->
+    Opts = #{module => ?MODULE, durability => snapshot, storage_dir => Dir},
+    ok = dreamvm_grain:register_type(first_wal_type, Opts),
+    ok = dreamvm_grain:register_type(first_wal_type, Opts),
+    ok = dreamvm_grain:register_type(second_wal_type, Opts#{storage_dir := Alias}).
+"#;
+    let ebin = compile_erl_batch(tmp.path(), &[("shared_wal_probe", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let dir = tmp.path().join("wal");
+    let alias = dir.join(".");
+    let args = [dir, alias]
+        .map(|path| Term::Binary(path.to_str().expect("UTF-8 path").as_bytes().to_vec()));
+    let outcome = vm
+        .run_scheduled_etf("shared_wal_probe", "check", &args)
+        .expect("register shared WAL");
+    assert!(
+        matches!(outcome, CoreExecOutcome::Value(Term::Atom(ref atom)) if atom.as_str() == "ok"),
+        "{outcome:?}"
+    );
+}

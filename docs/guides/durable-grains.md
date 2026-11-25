@@ -227,6 +227,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `ctx.effect(|| -> Result<T, GrainError> { ... })` and `ctx.now_ms()`: execute
   a synchronous external side effect or read epoch milliseconds once during live
   execution and return the logged value verbatim during crash replay.
+  If a Rust turn leaves a recorded effect unused, or a committed turn requests
+  an unrecorded effect during replay, activation fails with
+  `GrainError::Storage(StorageError::CorruptData(..))`.
 - `ctx.persist()`: writes an immediate fenced snapshot (`DurabilityMode::Snapshot`),
   or compacts the journal into a fresh snapshot when the current turn commits
   (`DurabilityMode::Journal`).
@@ -234,6 +237,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   `ctx.cancel_reminder(reminder_id)`: manage durable timers
   (`ReminderSchedule::OneShot { due_epoch_ms }` or
   `ReminderSchedule::Repeating { next_due_epoch_ms, interval_ms }`).
+  Rust journal replay passes the original reminder ID, name, schedule, payload,
+  and firing time to the callback. The host retries failed dispatch. After a
+  committed delivery, it retries failed storage acknowledgements without
+  calling the handler again.
 - `ctx.deactivate_on_idle()`: requests clean passivation once the current turn
   commits and no further messages are queued.
 - `upcast(from_schema, raw_bytes)` and `upcast_entry(from_schema, entry_bytes)`:
@@ -464,6 +471,10 @@ async fn call_beam_from_grain<G: GrainSpec>(ctx: &GrainCtx<G>) -> Result<i64, Gr
 - `FsWalGrainStore::open(root)` / `FsWalGrainStore::open_with_config(root, FsWalConfig)`:
   built-in persistent filesystem store with checksummed write-ahead logs,
   torn-tail crash recovery, atomic snapshots, and automatic log compaction.
+  Share the open adapter with `Arc`. Opening the same directory again returns a
+  storage I/O error until the first adapter is dropped. BEAM grain types within
+  the same VM share an adapter when their `storage_dir` resolves to the same
+  directory.
 - Custom `GrainStorageAdapter`: implement `fence_bump_and_load`, `put_snapshot`,
   `append_journal`, reminder persistence, and branch persistence against SQLite,
   PostgreSQL, or FoundationDB while preserving DREAM's epoch-fencing contract.
@@ -518,9 +529,10 @@ or operate grains.
 
 - **Filesystem storage format (`FsWalGrainStore`):** Uses 64 lock-striped
   shards, `CRC32`-framed append-only WAL segments (`GWAL`), torn-tail startup
-  truncation, and atomic temp-write + `sync_all` + `rename` snapshot files
-  (`GSNP`) with automatic WAL compaction on snapshot prune. `InMemoryGrainStore`
-  exposes `MemFaultInjector` hooks for unit tests and deterministic simulations.
+  truncation, and a single frame for each snapshot and its journal prune.
+  After a snapshot commits, the store compacts the shard when superseded data,
+  including pruned journal entries and replaced snapshots, exceeds half the log.
+  `InMemoryGrainStore` exposes `MemFaultInjector` hooks for unit tests and deterministic simulations.
 - **Reentrancy and fencing primitives:** Reentrant async `GrainCtx::update` and
   BEAM grain state updates (`:dreamvm_grain.put_state/1`) increment an internal
   `state_rev` counter (`SyncGrainCtx::update` mutates guarded state
