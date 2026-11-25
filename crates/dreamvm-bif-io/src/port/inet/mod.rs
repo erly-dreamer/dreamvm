@@ -257,7 +257,7 @@ impl InetHost {
             .flatten()
             .filter_map(|key| self.reactor.port(key))
         {
-            port.with(RawWord::NIL, false, None, |desc, _| desc.process_exit(pid));
+            port.with(RawWord::NIL, None, |desc, _| desc.process_exit(pid));
         }
         self.reactor.wake();
     }
@@ -1204,10 +1204,12 @@ impl InetPort {
     fn with<R>(
         &self,
         caller: RawWord,
-        in_table: bool,
         tracers: Option<&[PortTracer]>,
         f: impl FnOnce(&mut Desc, &mut Ctx<'_>) -> R,
     ) -> R {
+        // A command the port table runs under its hold carries the sessions;
+        // everything else may re-enter the table to read them.
+        let in_table = tracers.is_some();
         let mut cx = Ctx {
             host: &self.host,
             port: self.port(),
@@ -1304,7 +1306,7 @@ impl InetPort {
         if scheduled {
             table.trace_scheduled(port, true, trap);
         }
-        let changed = self.with(RawWord::NIL, false, None, |desc, cx| {
+        let changed = self.with(RawWord::NIL, None, |desc, cx| {
             let before = (
                 desc.selections_rev,
                 desc.flushing,
@@ -1333,20 +1335,23 @@ impl PortDriver for InetDriver {
     }
 
     fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
-        self.command_from(RawWord::NIL, data)
+        self.command_from(RawWord::NIL, data, &[])
     }
 
-    fn command_from(&self, caller: RawWord, data: &[u8]) -> SyncWriteOutcome {
-        self.run_command(caller, data, None)
-    }
-
-    fn command_from_held(
+    fn command_from(
         &self,
         caller: RawWord,
         data: &[u8],
         tracers: &[PortTracer],
     ) -> SyncWriteOutcome {
-        self.run_command(caller, data, Some(tracers))
+        self.0
+            .with(caller, Some(tracers), |desc, cx| match desc.proto {
+                InetProto::Tcp => desc.tcp_command(cx, data),
+                InetProto::Udp => desc.udp_command(cx, data),
+            });
+        // Queued output or a send timeout changes what the reactor waits for.
+        self.0.host.reactor.wake();
+        SyncWriteOutcome::Completed
     }
 
     fn output_busy(&self) -> bool {
@@ -1382,12 +1387,10 @@ impl PortDriver for InetDriver {
 
     fn control_from(&self, caller: RawWord, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
         let cmd = command.wrapping_sub(CONTROL_MAGIC);
-        let reply = self
-            .0
-            .with(caller, false, None, |desc, cx| match desc.proto {
-                InetProto::Tcp => desc.tcp_ctl(cx, cmd, data),
-                InetProto::Udp => desc.udp_ctl(cx, cmd, data),
-            });
+        let reply = self.0.with(caller, None, |desc, cx| match desc.proto {
+            InetProto::Tcp => desc.tcp_ctl(cx, cmd, data),
+            InetProto::Udp => desc.udp_ctl(cx, cmd, data),
+        });
         self.0.host.reactor.wake();
         Ok(reply)
     }
@@ -1398,7 +1401,7 @@ impl PortDriver for InetDriver {
 
     fn close(&self) {
         let port = self.0.port();
-        self.0.with(RawWord::NIL, false, None, |desc, cx| {
+        self.0.with(RawWord::NIL, None, |desc, cx| {
             desc.stop(cx);
             // The port is gone: nothing deferred can apply to it any more.
             cx.exit = None;
@@ -1409,26 +1412,6 @@ impl PortDriver for InetDriver {
 
     fn soft_busy(&self) -> bool {
         true
-    }
-}
-
-impl InetDriver {
-    /// Runs a port command on the descriptor; `tracers` is the slot's session
-    /// snapshot when the port table holds the port.
-    fn run_command(
-        &self,
-        caller: RawWord,
-        data: &[u8],
-        tracers: Option<&[PortTracer]>,
-    ) -> SyncWriteOutcome {
-        self.0
-            .with(caller, true, tracers, |desc, cx| match desc.proto {
-                InetProto::Tcp => desc.tcp_command(cx, data),
-                InetProto::Udp => desc.udp_command(cx, data),
-            });
-        // Queued output or a send timeout changes what the reactor waits for.
-        self.0.host.reactor.wake();
-        SyncWriteOutcome::Completed
     }
 }
 

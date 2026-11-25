@@ -1389,14 +1389,7 @@ impl PortDriver for ReplyTraceDriver {
         SyncWriteOutcome::Completed
     }
 
-    fn command_from(&self, _caller: RawWord, _data: &[u8]) -> SyncWriteOutcome {
-        // The reentrant shape: reads the sessions back through the table.
-        let tracers = self.table.tracing(self.port()).unwrap_or_default();
-        self.trace_send(&tracers);
-        SyncWriteOutcome::Completed
-    }
-
-    fn command_from_held(
+    fn command_from(
         &self,
         _caller: RawWord,
         _data: &[u8],
@@ -1517,17 +1510,13 @@ impl PortDriver for ReplyTraceHandle {
         self.0.call(command, data)
     }
 
-    fn command_from(&self, caller: RawWord, data: &[u8]) -> SyncWriteOutcome {
-        self.0.command_from(caller, data)
-    }
-
-    fn command_from_held(
+    fn command_from(
         &self,
         caller: RawWord,
         data: &[u8],
         tracers: &[dreamvm_core_actor::port_trace::PortTracer],
     ) -> SyncWriteOutcome {
-        self.0.command_from_held(caller, data, tracers)
+        self.0.command_from(caller, data, tracers)
     }
 
     fn close(&self) {
@@ -1813,6 +1802,9 @@ fn an_owner_message_close_keeps_a_flushing_driver_until_its_queue_empties() {
 
     // The port stops taking work but stays listed while its driver writes out;
     // the driver itself is not stopped yet and the ack still reaches the owner.
+    // OTP sends the ack only at the flush's end (io.c `erts_port_terminate`);
+    // DREAM sends it when the close starts, which the parity-gaps register
+    // records. This pins DREAM's current timing, not OTP's.
     let info = table
         .port_info(port)
         .expect("a closing port answers port_info");
@@ -1830,7 +1822,7 @@ fn an_owner_message_close_keeps_a_flushing_driver_until_its_queue_empties() {
                 status_atom,
             } if *target_pid == owner_pid && *port_word == port && *status_atom == atoms.closed
         )),
-        "the owner receives the closed status: {events:?}"
+        "the owner receives the closed status while the flush is under way (see the parity-gaps register): {events:?}"
     );
 
     // The driver's queue empties: the port stops and the slot is freed.

@@ -307,26 +307,20 @@ pub trait PortDriver: Send + Sync {
         self.control(command, data)
     }
 
-    /// `port_command/2,3` from `caller`. Defaults to [`Self::try_write_now`].
-    fn command_from(&self, caller: RawWord, data: &[u8]) -> SyncWriteOutcome {
-        let _ = caller;
-        self.try_write_now(data)
-    }
-
-    /// [`Self::command_from`] for a call the table makes while it holds the port:
-    /// `tracers` is the port's trace-session snapshot captured under that hold, so
-    /// a driver that reports its sends during the command traces them from the
-    /// snapshot instead of re-entering the held port (`PortTable::tracing` would
+    /// `port_command/2,3` from `caller`. The table invokes this while it holds the
+    /// port, and `tracers` is the port's trace-session snapshot captured under that
+    /// hold, so a driver that reports its sends during the command traces them from
+    /// the snapshot instead of re-entering the held port (`PortTable::tracing` would
     /// deadlock). The snapshot is current for the whole call: `set_tracing` takes
-    /// the same hold. Drivers whose commands never trace a send keep the default.
-    fn command_from_held(
+    /// the same hold. Defaults to [`Self::try_write_now`].
+    fn command_from(
         &self,
         caller: RawWord,
         data: &[u8],
         tracers: &[PortTracer],
     ) -> SyncWriteOutcome {
-        let _ = tracers;
-        self.command_from(caller, data)
+        let _ = (caller, tracers);
+        self.try_write_now(data)
     }
 
     /// Whether a driver that queues output itself has crossed its high watermark
@@ -543,22 +537,14 @@ impl PortDriverKind {
     }
 
     #[inline]
-    pub fn command_from(&self, caller: RawWord, data: &[u8]) -> SyncWriteOutcome {
-        match self {
-            Self::Custom(d) => d.command_from(caller, data),
-            _ => self.try_write_now(data),
-        }
-    }
-
-    #[inline]
-    pub fn command_from_held(
+    pub fn command_from(
         &self,
         caller: RawWord,
         data: &[u8],
         tracers: &[PortTracer],
     ) -> SyncWriteOutcome {
         match self {
-            Self::Custom(d) => d.command_from_held(caller, data, tracers),
+            Self::Custom(d) => d.command_from(caller, data, tracers),
             _ => self.try_write_now(data),
         }
     }
@@ -2439,7 +2425,7 @@ impl PortTable {
     ) -> Result<PortCmdResult, PortError> {
         let (write_res, busy) = match inner.driver.as_ref() {
             Some(drv) => (
-                drv.command_from_held(caller_pid, data, &inner.tracers),
+                drv.command_from(caller_pid, data, &inner.tracers),
                 drv.output_busy(),
             ),
             None => return Err(PortError::BadArg),
@@ -2549,8 +2535,7 @@ impl PortTable {
             while let (Some(front), Some(drv)) =
                 (inner.pending_queue.front(), inner.driver.as_ref())
             {
-                let write_res =
-                    drv.command_from_held(RawWord::NIL, front.remaining(), &inner.tracers);
+                let write_res = drv.command_from(RawWord::NIL, front.remaining(), &inner.tracers);
                 match write_res {
                     SyncWriteOutcome::Completed => {
                         if let Some(chunk) = inner.pending_queue.pop_front() {
