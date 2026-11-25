@@ -57,6 +57,7 @@ impl Harness {
             binary_io: true,
             caller: CALLER,
             sends: Vec::new(),
+            tracers: None,
             exit: None,
             unbusy: false,
             finish_close: false,

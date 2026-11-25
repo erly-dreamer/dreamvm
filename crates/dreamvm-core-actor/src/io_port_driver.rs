@@ -313,6 +313,22 @@ pub trait PortDriver: Send + Sync {
         self.try_write_now(data)
     }
 
+    /// [`Self::command_from`] for a call the table makes while it holds the port:
+    /// `tracers` is the port's trace-session snapshot captured under that hold, so
+    /// a driver that reports its sends during the command traces them from the
+    /// snapshot instead of re-entering the held port (`PortTable::tracing` would
+    /// deadlock). The snapshot is current for the whole call: `set_tracing` takes
+    /// the same hold. Drivers whose commands never trace a send keep the default.
+    fn command_from_held(
+        &self,
+        caller: RawWord,
+        data: &[u8],
+        tracers: &[PortTracer],
+    ) -> SyncWriteOutcome {
+        let _ = tracers;
+        self.command_from(caller, data)
+    }
+
     /// Whether a driver that queues output itself has crossed its high watermark
     /// (`set_busy_port(Port, 1)`). The table asks after each accepted command; the driver
     /// clears the state with [`PortTable::set_port_busy`].
@@ -530,6 +546,19 @@ impl PortDriverKind {
     pub fn command_from(&self, caller: RawWord, data: &[u8]) -> SyncWriteOutcome {
         match self {
             Self::Custom(d) => d.command_from(caller, data),
+            _ => self.try_write_now(data),
+        }
+    }
+
+    #[inline]
+    pub fn command_from_held(
+        &self,
+        caller: RawWord,
+        data: &[u8],
+        tracers: &[PortTracer],
+    ) -> SyncWriteOutcome {
+        match self {
+            Self::Custom(d) => d.command_from_held(caller, data, tracers),
             _ => self.try_write_now(data),
         }
     }
@@ -2083,8 +2112,18 @@ impl PortTable {
                 return Err(PortError::NotOwner);
             }
             inner.alive = false;
+            // Like `terminate`, a driver with eligible queued output keeps writing
+            // it out before the port stops: it stays installed and the slot stays
+            // listed until its [`PortTable::finish_close`]. A driver without
+            // eligible output stops now and discards it.
+            let closing = inner.driver.as_ref().is_some_and(|d| d.flush());
+            inner.closing = closing;
             let tracers = core::mem::take(&mut inner.tracers);
-            let next_gen = bump_gen(inner.generation);
+            let next_gen = if closing {
+                inner.generation
+            } else {
+                bump_gen(inner.generation)
+            };
             inner.generation = next_gen;
             inner.busy = false;
             inner.pending_output_bytes = 0;
@@ -2094,7 +2133,7 @@ impl PortTable {
             let links = core::mem::take(&mut inner.links);
             let monitors = core::mem::take(&mut inner.monitors);
             let waiters: Vec<u64> = inner.busy_waiters.drain(..).collect();
-            let driver = inner.driver.take();
+            let driver = if closing { None } else { inner.driver.take() };
             let ticket = inner.active_write_ticket.take();
             let owner_pid = RawWord(inner.connected_owner);
             slot.sync_probe(&inner);
@@ -2103,7 +2142,9 @@ impl PortTable {
             )
         };
 
-        write_rw(&self.dir).free_slots.push((local_id, next_gen));
+        if driver.is_some() {
+            write_rw(&self.dir).free_slots.push((local_id, next_gen));
+        }
 
         // `Port ! {Owner, close}`: `call_deliver_port_exit` reports the request,
         // then the port reports its close and the `closed` reply (the bare atom).
@@ -2397,7 +2438,10 @@ impl PortTable {
         close_reason: &mut Option<u32>,
     ) -> Result<PortCmdResult, PortError> {
         let (write_res, busy) = match inner.driver.as_ref() {
-            Some(drv) => (drv.command_from(caller_pid, data), drv.output_busy()),
+            Some(drv) => (
+                drv.command_from_held(caller_pid, data, &inner.tracers),
+                drv.output_busy(),
+            ),
             None => return Err(PortError::BadArg),
         };
         match write_res {
@@ -2505,7 +2549,8 @@ impl PortTable {
             while let (Some(front), Some(drv)) =
                 (inner.pending_queue.front(), inner.driver.as_ref())
             {
-                let write_res = drv.try_write_now(front.remaining());
+                let write_res =
+                    drv.command_from_held(RawWord::NIL, front.remaining(), &inner.tracers);
                 match write_res {
                     SyncWriteOutcome::Completed => {
                         if let Some(chunk) = inner.pending_queue.pop_front() {
@@ -2560,6 +2605,19 @@ impl PortTable {
         }
 
         if let Some(reason) = close_reason {
+            // The port failed mid-drain: the completions this drain staged and the
+            // waiters the low-watermark transition took still get their release
+            // before the close, and the close resumes whatever waiters it still
+            // holds itself.
+            for (caller_pid, ok) in completed_replies {
+                host.deliver_inet_reply(caller_pid, port, ok, None);
+            }
+            for waiter_pid in resumed_waiters {
+                host.resume_busy_waiter(waiter_pid, port);
+            }
+            if let Some((tid, owner_pid, owner_home)) = completed_ticket {
+                host.complete_io_trap(tid, port, owner_pid, owner_home);
+            }
             let _ = self.close_port(port, reason, host);
             return Err(PortError::Closed);
         }
@@ -3152,6 +3210,21 @@ impl PortTable {
         if let Some(tracers) = self.tracing(port) {
             trace_send(host, port, &tracers, to, msg);
         }
+    }
+
+    /// [`PortTable::trace_send`] from a session snapshot a driver captured while this
+    /// table held the port, where `tracing()` would re-enter the held slot. The
+    /// snapshot is current for the hold: `set_tracing` takes the same hold, and an
+    /// untraced snapshot reports nothing.
+    pub fn trace_send_snapshot(
+        &self,
+        port: RawWord,
+        to: RawWord,
+        tracers: &[PortTracer],
+        host: &dyn IoTrapHost,
+        msg: impl FnOnce() -> DetachedTerm,
+    ) {
+        trace_send(host, port, tracers, to, msg);
     }
 
     /// `trace_sched_ports`: `{trace, Port, in | out, 0}` as the port starts

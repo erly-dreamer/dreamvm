@@ -37,6 +37,7 @@ use dreamvm_core_actor::io_port_driver::{
     SyncWriteOutcome,
 };
 use dreamvm_core_actor::kernel::{DetachedTerm, SignalEnvelope};
+use dreamvm_core_actor::port_trace::PortTracer;
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_word::{AtomTable, RawWord};
 
@@ -256,7 +257,7 @@ impl InetHost {
             .flatten()
             .filter_map(|key| self.reactor.port(key))
         {
-            port.with(RawWord::NIL, false, |desc, _| desc.process_exit(pid));
+            port.with(RawWord::NIL, false, None, |desc, _| desc.process_exit(pid));
         }
         self.reactor.wake();
     }
@@ -1066,6 +1067,10 @@ struct Ctx<'a> {
     /// The process running the current control call or command.
     caller: RawWord,
     sends: Vec<(Option<RawWord>, DetachedTerm)>,
+    /// The port's trace sessions when the port table holds the port (a command
+    /// runs under it), so sends trace from the snapshot instead of re-entering
+    /// the held slot; `None` looks the sessions up through the table.
+    tracers: Option<&'a [PortTracer]>,
     exit: Option<Exit>,
     unbusy: bool,
     /// The flushing port's queue is empty: end it.
@@ -1193,11 +1198,14 @@ impl InetPort {
 
     /// Runs `f` on the descriptor, then applies its deferred work. `in_table` is set
     /// while the port table holds this port's slot (`port_command`), where closing
-    /// the port or leaving the busy state must wait for the reactor.
+    /// the port or leaving the busy state must wait for the reactor. `tracers` is
+    /// the slot's session snapshot taken under that hold, so reply sends trace
+    /// without re-entering the held port.
     fn with<R>(
         &self,
         caller: RawWord,
         in_table: bool,
+        tracers: Option<&[PortTracer]>,
         f: impl FnOnce(&mut Desc, &mut Ctx<'_>) -> R,
     ) -> R {
         let mut cx = Ctx {
@@ -1206,6 +1214,7 @@ impl InetPort {
             binary_io: self.binary_io,
             caller,
             sends: Vec::new(),
+            tracers,
             exit: None,
             unbusy: false,
             finish_close: false,
@@ -1244,8 +1253,17 @@ impl InetPort {
         let owner = RawWord(host.table.lookup_probe(port).connected_owner);
         for (to, msg) in cx.sends {
             let to = to.unwrap_or(owner);
-            host.table
-                .trace_send(port, to, || msg.clone(), host.trap.as_ref());
+            match cx.tracers {
+                // The port table holds the port (a command ran under it): trace
+                // from the snapshot instead of re-entering the held slot.
+                Some(tracers) => {
+                    host.table
+                        .trace_send_snapshot(port, to, tracers, host.trap.as_ref(), || msg.clone())
+                }
+                None => host
+                    .table
+                    .trace_send(port, to, || msg.clone(), host.trap.as_ref()),
+            }
             let _ = host.trap.dir.send_signal(
                 to,
                 SignalEnvelope::Message {
@@ -1286,7 +1304,7 @@ impl InetPort {
         if scheduled {
             table.trace_scheduled(port, true, trap);
         }
-        let changed = self.with(RawWord::NIL, false, |desc, cx| {
+        let changed = self.with(RawWord::NIL, false, None, |desc, cx| {
             let before = (
                 desc.selections_rev,
                 desc.flushing,
@@ -1319,13 +1337,16 @@ impl PortDriver for InetDriver {
     }
 
     fn command_from(&self, caller: RawWord, data: &[u8]) -> SyncWriteOutcome {
-        self.0.with(caller, true, |desc, cx| match desc.proto {
-            InetProto::Tcp => desc.tcp_command(cx, data),
-            InetProto::Udp => desc.udp_command(cx, data),
-        });
-        // Queued output or a send timeout changes what the reactor waits for.
-        self.0.host.reactor.wake();
-        SyncWriteOutcome::Completed
+        self.run_command(caller, data, None)
+    }
+
+    fn command_from_held(
+        &self,
+        caller: RawWord,
+        data: &[u8],
+        tracers: &[PortTracer],
+    ) -> SyncWriteOutcome {
+        self.run_command(caller, data, Some(tracers))
     }
 
     fn output_busy(&self) -> bool {
@@ -1361,10 +1382,12 @@ impl PortDriver for InetDriver {
 
     fn control_from(&self, caller: RawWord, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
         let cmd = command.wrapping_sub(CONTROL_MAGIC);
-        let reply = self.0.with(caller, false, |desc, cx| match desc.proto {
-            InetProto::Tcp => desc.tcp_ctl(cx, cmd, data),
-            InetProto::Udp => desc.udp_ctl(cx, cmd, data),
-        });
+        let reply = self
+            .0
+            .with(caller, false, None, |desc, cx| match desc.proto {
+                InetProto::Tcp => desc.tcp_ctl(cx, cmd, data),
+                InetProto::Udp => desc.udp_ctl(cx, cmd, data),
+            });
         self.0.host.reactor.wake();
         Ok(reply)
     }
@@ -1375,7 +1398,7 @@ impl PortDriver for InetDriver {
 
     fn close(&self) {
         let port = self.0.port();
-        self.0.with(RawWord::NIL, false, |desc, cx| {
+        self.0.with(RawWord::NIL, false, None, |desc, cx| {
             desc.stop(cx);
             // The port is gone: nothing deferred can apply to it any more.
             cx.exit = None;
@@ -1386,6 +1409,26 @@ impl PortDriver for InetDriver {
 
     fn soft_busy(&self) -> bool {
         true
+    }
+}
+
+impl InetDriver {
+    /// Runs a port command on the descriptor; `tracers` is the slot's session
+    /// snapshot when the port table holds the port.
+    fn run_command(
+        &self,
+        caller: RawWord,
+        data: &[u8],
+        tracers: Option<&[PortTracer]>,
+    ) -> SyncWriteOutcome {
+        self.0
+            .with(caller, true, tracers, |desc, cx| match desc.proto {
+                InetProto::Tcp => desc.tcp_command(cx, data),
+                InetProto::Udp => desc.udp_command(cx, data),
+            });
+        // Queued output or a send timeout changes what the reactor waits for.
+        self.0.host.reactor.wake();
+        SyncWriteOutcome::Completed
     }
 }
 

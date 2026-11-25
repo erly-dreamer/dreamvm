@@ -1352,3 +1352,491 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     dir.release_pid(peer_boom_pid);
     dir.release_pid(temp_owner_pid);
 }
+
+// ---------------------------------------------------------------------------
+// A driver the table calls while it holds the port traces its sends from the
+// captured session snapshot. Reading the sessions back through the table
+// (`PortTable::tracing`) re-enters the held slot mutex and deadlocks.
+// ---------------------------------------------------------------------------
+
+/// Models the inet adapter's inline reply: the send it reports during a command.
+struct ReplyTraceDriver {
+    table: Arc<PortTable>,
+    port_cell: std::sync::Mutex<Option<RawWord>>,
+    to: RawWord,
+    host: Arc<LocalIoTrapHost>,
+}
+
+impl ReplyTraceDriver {
+    fn port(&self) -> RawWord {
+        self.port_cell.lock().unwrap().expect("port word known")
+    }
+
+    fn trace_send(&self, tracers: &[dreamvm_core_actor::port_trace::PortTracer]) {
+        self.table
+            .trace_send_snapshot(self.port(), self.to, tracers, self.host.as_ref(), || {
+                dreamvm_core_actor::port_trace::word(RawWord::small(7))
+            });
+    }
+}
+
+impl PortDriver for ReplyTraceDriver {
+    fn driver_name(&self) -> &'static str {
+        "reply_trace_drv"
+    }
+
+    fn try_write_now(&self, _data: &[u8]) -> SyncWriteOutcome {
+        SyncWriteOutcome::Completed
+    }
+
+    fn command_from(&self, _caller: RawWord, _data: &[u8]) -> SyncWriteOutcome {
+        // The reentrant shape: reads the sessions back through the table.
+        let tracers = self.table.tracing(self.port()).unwrap_or_default();
+        self.trace_send(&tracers);
+        SyncWriteOutcome::Completed
+    }
+
+    fn command_from_held(
+        &self,
+        _caller: RawWord,
+        _data: &[u8],
+        tracers: &[dreamvm_core_actor::port_trace::PortTracer],
+    ) -> SyncWriteOutcome {
+        self.trace_send(tracers);
+        SyncWriteOutcome::Completed
+    }
+
+    fn control(&self, command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+        Ok(command.to_be_bytes().to_vec())
+    }
+
+    fn call(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.control(command, data)
+    }
+
+    fn close(&self) {}
+}
+
+#[test]
+fn a_traced_port_command_reports_its_reply_send_without_reentering_the_held_port() {
+    use std::sync::mpsc;
+
+    let atoms = make_port_atoms();
+    let dir = PidSlotDirectory::new(2, 10, 11, atoms.noproc);
+    let host = Arc::new(LocalIoTrapHost::new(2));
+    let table = Arc::new(PortTable::new(
+        MAX_PORTS,
+        MAX_PORT_BUFFER_BYTES,
+        atoms.noproc,
+        atoms.closed,
+    ));
+    let (_, owner_pid, _) = dir.reserve_pid_on(0);
+    let (_, to_pid, _) = dir.reserve_pid_on(1);
+    let drv = Arc::new(ReplyTraceDriver {
+        table: Arc::clone(&table),
+        port_cell: std::sync::Mutex::new(None),
+        to: to_pid,
+        host: Arc::clone(&host),
+    });
+    let port = table
+        .open_port(
+            0,
+            owner_pid,
+            PortDriverKind::Custom(Box::new(ReplyTraceHandle(Arc::clone(&drv)))),
+            PortConfig::default(),
+            host.as_ref(),
+        )
+        .unwrap();
+    *drv.port_cell.lock().unwrap() = Some(port);
+    table
+        .set_tracing(
+            port,
+            None,
+            true,
+            dreamvm_core_actor::port_trace::flags::SEND,
+            to_pid,
+            |_| true,
+        )
+        .expect("trace the port")
+        .expect("session free");
+
+    // A command on a traced port whose driver reports a send mid-command must
+    // finish; tracing through the held port instead would deadlock.
+    let (tx, rx) = mpsc::channel();
+    {
+        let table = Arc::clone(&table);
+        let host = Arc::clone(&host);
+        thread::spawn(move || {
+            let res = table.port_command(port, owner_pid, Some(b"x"), 0, 0, host.as_ref());
+            tx.send(res).expect("report command result");
+        });
+    }
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("port_command must not deadlock in the reply trace");
+    assert_eq!(outcome, Ok(PortCmdResult::SyncOk));
+
+    // The send reached the traced port's tracer.
+    let traces: Vec<_> = host
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            LocalPortEvent::PortTrace { port_word, what } => Some((port_word, what)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        traces,
+        vec![(port, dreamvm_core_actor::port_trace::ATOM_SEND)],
+        "the command's reply send is traced once"
+    );
+
+    table.close_port(port, ATOM_NORMAL, host.as_ref()).unwrap();
+    dir.release_pid(owner_pid);
+    dir.release_pid(to_pid);
+}
+
+/// Forwards to [`ReplyTraceDriver`]; a second `Arc` wrapper so the driver and the
+/// table's boxed driver can share it across the test threads.
+struct ReplyTraceHandle(Arc<ReplyTraceDriver>);
+
+impl PortDriver for ReplyTraceHandle {
+    fn driver_name(&self) -> &'static str {
+        self.0.driver_name()
+    }
+
+    fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
+        self.0.try_write_now(data)
+    }
+
+    fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.0.control(command, data)
+    }
+
+    fn call(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.0.call(command, data)
+    }
+
+    fn command_from(&self, caller: RawWord, data: &[u8]) -> SyncWriteOutcome {
+        self.0.command_from(caller, data)
+    }
+
+    fn command_from_held(
+        &self,
+        caller: RawWord,
+        data: &[u8],
+        tracers: &[dreamvm_core_actor::port_trace::PortTracer],
+    ) -> SyncWriteOutcome {
+        self.0.command_from_held(caller, data, tracers)
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A writable drain that ends in a driver close still delivers the completions
+// it staged and resumes the waiters its low-watermark transition took.
+// ---------------------------------------------------------------------------
+
+/// Completes each write until the drain's second one, which fails the port.
+struct DrainCloseSim {
+    block: AtomicBool,
+    completed: AtomicUsize,
+}
+
+impl PortDriver for DrainCloseSim {
+    fn driver_name(&self) -> &'static str {
+        "drain_close_sim"
+    }
+
+    fn try_write_now(&self, _data: &[u8]) -> SyncWriteOutcome {
+        if self.block.load(Ordering::Acquire) {
+            return SyncWriteOutcome::WouldBlock;
+        }
+        if self.completed.fetch_add(1, Ordering::AcqRel) >= 1 {
+            SyncWriteOutcome::Closed(0)
+        } else {
+            SyncWriteOutcome::Completed
+        }
+    }
+
+    fn control(&self, command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+        Ok(command.to_be_bytes().to_vec())
+    }
+
+    fn call(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.control(command, data)
+    }
+
+    fn close(&self) {}
+}
+
+#[test]
+fn a_writable_drain_that_fails_the_port_delivers_staged_replies_and_resumes_waiters() {
+    let atoms = make_port_atoms();
+    let dir = PidSlotDirectory::new(2, 10, 11, atoms.noproc);
+    let host = LocalIoTrapHost::new(2);
+    let table = Arc::new(PortTable::new(
+        MAX_PORTS,
+        MAX_PORT_BUFFER_BYTES,
+        atoms.noproc,
+        atoms.closed,
+    ));
+    let (_, owner_pid, _) = dir.reserve_pid_on(0);
+    let (_, watcher_pid, _) = dir.reserve_pid_on(1);
+    let sim = Arc::new(DrainCloseSim {
+        block: AtomicBool::new(true),
+        completed: AtomicUsize::new(0),
+    });
+    // A port whose first drain write completes and whose second fails the port.
+    // `low_watermark` clears the busy state once the first chunk completes, so
+    // the drain's own waiter transition runs before the close.
+    let port = table
+        .open_port(
+            0,
+            owner_pid,
+            PortDriverKind::Custom(Box::new(DrainCloseSimHandle(Arc::clone(&sim)))),
+            PortConfig {
+                high_watermark: 8,
+                low_watermark: 16,
+                emit_inet_reply: true,
+                ..PortConfig::default()
+            },
+            &host,
+        )
+        .unwrap();
+
+    // Two queued chunks (the first WouldBlocks) and a busy waiter.
+    assert_eq!(
+        table
+            .port_command(port, owner_pid, Some(&[b'a'; 16]), 0, 0, &host)
+            .unwrap(),
+        PortCmdResult::QueuedAsync {
+            ticket_id: 1,
+            pending_bytes: 16
+        }
+    );
+    assert_eq!(
+        table
+            .port_command(
+                port,
+                watcher_pid,
+                Some(&[b'b'; 4]),
+                0,
+                PORT_CMD_FLAG_FORCE,
+                &host
+            )
+            .unwrap(),
+        PortCmdResult::QueuedAsync {
+            ticket_id: 1,
+            pending_bytes: 20
+        }
+    );
+    assert_eq!(
+        table
+            .port_command(port, watcher_pid, Some(&[b'c'; 2]), 0, 0, &host)
+            .unwrap(),
+        PortCmdResult::BusySuspend,
+        "a plain command while busy suspends its caller"
+    );
+
+    // The drain completes the first chunk, fails on the second, and must still
+    // deliver the staged `{inet_reply, Port, ok}` and resume the waiter before
+    // the close.
+    sim.block.store(false, Ordering::Release);
+    assert!(matches!(
+        table.on_io_writable(port, &host),
+        Err(PortError::Closed)
+    ));
+
+    let events = host.take_events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LocalPortEvent::InetReply {
+                target_pid,
+                port_word,
+                ok: true,
+                ..
+            } if *target_pid == owner_pid && *port_word == port
+        )),
+        "the completed chunk's reply survives the drain's close: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LocalPortEvent::BusyResume {
+                waiter_pid,
+                port_word,
+            } if *waiter_pid == watcher_pid && *port_word == port
+        )),
+        "the low-watermark waiter release survives the drain's close: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LocalPortEvent::PortExit {
+                linked_pid,
+                port_word,
+                reason_atom,
+            } if *linked_pid == owner_pid && *port_word == port && *reason_atom == atoms.closed
+        )),
+        "the close still signals the linked owner: {events:?}"
+    );
+    assert!(!table.lookup_probe(port).is_alive());
+
+    dir.release_pid(owner_pid);
+    dir.release_pid(watcher_pid);
+}
+
+/// Forwards to [`DrainCloseSim`] so the test and the table's boxed driver share it.
+struct DrainCloseSimHandle(Arc<DrainCloseSim>);
+
+impl PortDriver for DrainCloseSimHandle {
+    fn driver_name(&self) -> &'static str {
+        self.0.driver_name()
+    }
+
+    fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
+        self.0.try_write_now(data)
+    }
+
+    fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.0.control(command, data)
+    }
+
+    fn call(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.0.call(command, data)
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `Port ! {Owner, close}` keeps a driver with eligible queued output installed
+// until its queue empties (`finish_close`), as the ordinary close does, instead
+// of stopping it at once and dropping the output.
+// ---------------------------------------------------------------------------
+
+/// Always flushing: its close reports when it was actually stopped.
+struct FlushingSim {
+    closed: AtomicBool,
+}
+
+impl PortDriver for FlushingSim {
+    fn driver_name(&self) -> &'static str {
+        "flushing_sim"
+    }
+
+    fn try_write_now(&self, _data: &[u8]) -> SyncWriteOutcome {
+        SyncWriteOutcome::Completed
+    }
+
+    fn flush(&self) -> bool {
+        true
+    }
+
+    fn control(&self, command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+        Ok(command.to_be_bytes().to_vec())
+    }
+
+    fn call(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.control(command, data)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+/// Forwards to [`FlushingSim`].
+struct FlushingSimHandle(Arc<FlushingSim>);
+
+impl PortDriver for FlushingSimHandle {
+    fn driver_name(&self) -> &'static str {
+        self.0.driver_name()
+    }
+
+    fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
+        self.0.try_write_now(data)
+    }
+
+    fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.0.control(command, data)
+    }
+
+    fn call(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.0.call(command, data)
+    }
+
+    fn flush(&self) -> bool {
+        self.0.flush()
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+}
+
+#[test]
+fn an_owner_message_close_keeps_a_flushing_driver_until_its_queue_empties() {
+    let atoms = make_port_atoms();
+    let dir = PidSlotDirectory::new(1, 10, 11, atoms.noproc);
+    let host = LocalIoTrapHost::new(1);
+    let table = Arc::new(PortTable::new(
+        MAX_PORTS,
+        MAX_PORT_BUFFER_BYTES,
+        atoms.noproc,
+        atoms.closed,
+    ));
+    let (_, owner_pid, _) = dir.reserve_pid_on(0);
+    let sim = Arc::new(FlushingSim {
+        closed: AtomicBool::new(false),
+    });
+    let port = table
+        .open_port(
+            0,
+            owner_pid,
+            PortDriverKind::Custom(Box::new(FlushingSimHandle(Arc::clone(&sim)))),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+
+    table
+        .port_close_msg(port, owner_pid, ATOM_NORMAL, atoms.closed, &host)
+        .expect("owner closes its port");
+
+    // The port stops taking work but stays listed while its driver writes out;
+    // the driver itself is not stopped yet and the ack still reaches the owner.
+    let info = table
+        .port_info(port)
+        .expect("a closing port answers port_info");
+    assert!(!table.lookup_probe(port).is_alive());
+    assert_eq!(info.connected_owner, owner_pid);
+    assert!(!sim.closed.load(Ordering::Acquire), "driver still flushing");
+
+    let events = host.take_events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LocalPortEvent::PortStatus {
+                target_pid,
+                port_word,
+                status_atom,
+            } if *target_pid == owner_pid && *port_word == port && *status_atom == atoms.closed
+        )),
+        "the owner receives the closed status: {events:?}"
+    );
+
+    // The driver's queue empties: the port stops and the slot is freed.
+    table.finish_close(port);
+    assert!(sim.closed.load(Ordering::Acquire), "driver stopped");
+    assert!(table.port_info(port).is_none());
+
+    dir.release_pid(owner_pid);
+}
