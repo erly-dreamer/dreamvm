@@ -141,8 +141,8 @@ violation could lead to undefined behaviour needs a release-mode check as well.
 Do not mock the loader, interpreter, or BIF to claim BEAM compatibility. Such a
 test only establishes the mock's behaviour.
 
-Test doubles are appropriate at a boundary that is not under test—for example,
-a controllable clock or an application-owned remote service—when they make a
+Test doubles are appropriate at a boundary that is not under test (for example,
+a controllable clock or an application-owned remote service) when they make a
 deterministic case possible. Prefer the real component whenever it is practical.
 
 ## BEAM driver stack

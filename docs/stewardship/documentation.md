@@ -196,13 +196,43 @@ side.
 - Show expected output when it helps a reader verify success.
 - Name prerequisites and supported platforms before the command that needs
   them.
-- Do not advertise unfinished or experimental work as available. AOT and
-  checkpoint/restore documentation, for example, belongs in internal design
-  material until a reader can invoke a supported path.
+- Do not advertise unfinished or experimental work as available. Future
+  capabilities such as Wasm component plugins or unikernel targets belong in
+  internal design material until a reader can invoke a supported path.
 - State compatibility and performance claims with their scope. Name the OTP
   version, workload, platform, or measurement record that bounds the claim.
 - Keep internal inventory counts, agent lanes, commit identifiers, gate status,
   and dated implementation progress out of public pages.
+
+## Examples architecture and storytelling
+
+Every directory under `examples/` is a runnable teaching project, not an
+unindexed scratch pad or a conformance suite. Structure each example so a first-
+time reader can separate what DREAM asks them to write from ordinary host and
+build scaffolding:
+
+- **Open with why this matters.** Lead `examples/<name>/README.md` with a 2 to 4
+  sentence plain-English explanation of the problem the example solves for its
+  primary reader before showing commands or code.
+- **Include a `## File Map` table.** List the project's files and label which
+  files hold **DREAM / domain code** versus **host, build, or test
+  scaffolding**. A reader evaluating DREAM should see at a glance which files
+  they would write themselves.
+- **Separate domain code from harness plumbing.** For non-trivial Rust examples,
+  keep application types and process logic distinct from `src/main.rs` entry
+  points, build scripts, and integration tests. Keep VM-internal types and
+  helper plumbing inside `crates/*` rather than leaking them into tutorials.
+- **Keep teaching scope concise.** Do not turn an `examples/` directory into a
+  multi-thousand-line conformance oracle or latency qualification harness.
+  Conformance corpora, compatibility sweeps, and benchmark qualification belong
+  under `acceptance/` or crate integration tests. Extracting
+  `examples/ported-nif`'s multi-thousand-line compatibility corpus into
+  `acceptance/` is tracked in [`docs/process/backlog.md`](../process/backlog.md);
+  until that move lands, its `README.md` points readers directly to the small
+  entry-point files.
+- **Register every example in `examples/README.md`.** Group examples in
+  progressive tracks with their Cargo profile or language stack, what the reader
+  will see, and the exact run or test command.
 
 ## Voice
 
@@ -281,14 +311,19 @@ cut with its meaning intact, it was decoration.
 
 ## Writing style
 
-Prefer the purity of ASCII. Avoid em-dashes (U+2014), emoji, and exotic UTF-8
-unless a specific reason calls for them.
+Use pure 7-bit ASCII on new and edited pages across the documentation ladder
+(`README.md`, `AGENTS.md`, `docs/**.md`, and `examples/**.md`). Avoid UTF-8
+em-dashes (U+2014), smart quotes, emoji, and exotic UTF-8 unless a specific
+reason calls for them, and never commit machine-local paths (personal home
+directories or local file URIs).
 
 Do not use `--` as a separator or em-dash substitute in the documentation
-ladder: `docs/`, `README.md`, and any user-facing guide prose. Use a single `-`
+ladder: `docs/`, `examples/`, root `*.md` (`README.md`, `AGENTS.md`, and other
+top-level markdown files), and any user-facing guide prose. Use a single `-`
 for list item separators, and reword sentences to avoid inline dashes (use
 commas, periods, colons, or parentheses instead). `--` appears only as part of
-CLI flag names (for example `--watch`, `--release`).
+CLI flag names (for example `--watch`, `--release`) or markdown table rules and
+no-data cells.
 
 The rule is scoped to that tier deliberately, and the scope was narrowed rather
 than the rule dropped. It had read "prose, docs, comments, or bullet lists",
@@ -305,16 +340,17 @@ mechanical sweep cannot satisfy it, and the value delivered is typographic
 rather than functional. Inside `crates/`, ` -- ` is the established em-dash
 substitute; leave it alone.
 
-Now that the scope is one the tier actually observes, the rule is checked.
-`cargo xtask check-doc-style` runs in `just gate` and reads every tracked
-markdown file under `docs/` plus the top-level `*.md` files. CLI flag names,
-fenced and indented code blocks, inline code spans (including ones that wrap
-across a line break), table separator rows, `--` table cells used as no-data
-markers, HTML comments, and link targets are all exempt, because a check that
-flags a command example teaches people to ignore it. Files still carrying
-violations are listed with a reason in `crates/xtask/doc-style-baseline.txt`, a
-ledger that only shrinks: clean a listed file and the check fails until its
-line is deleted.
+Now that the scope is one the tier actually observes, the `--` rule is checked
+automatically. `cargo xtask check-doc-style` runs in `just gate` and scans
+every tracked markdown file under `docs/`, `examples/`, and top-level `*.md`
+for prose `--` (pure 7-bit ASCII is enforced by review on new and edited
+pages). CLI flag names, fenced and indented code blocks, inline code spans
+(including ones that wrap across a line break), table separator rows, `--`
+table cells used as no-data markers, HTML comments, and link targets are all
+exempt, because a check that flags a command example teaches people to ignore
+it. Files still carrying violations are listed with a reason in
+`crates/xtask/doc-style-baseline.txt`, a ledger that only shrinks: clean a
+listed file and the check fails until its line is deleted.
 
 Do not name commit SHAs in durable docs (scope docs, ADRs, design, stewardship,
 and process, plan, or backlog material). Reference work by what it did rather
@@ -346,6 +382,9 @@ Before merging public documentation, ask:
 
 - Can a new reader tell what the project is and why it exists from the first
   few paragraphs of an entry-point document?
+- Does every entry point, concept page, and guide opening establish a plain-
+  English human foothold before naming internal VM structs, runtime record
+  formats, or compiler and linker flags?
 - Does the page give a reader who has never used Erlang enough context to
   understand why DREAM's approach is interesting?
 - Is there a smallest useful, checked example or a direct link to one?

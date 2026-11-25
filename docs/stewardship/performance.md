@@ -78,8 +78,8 @@ show whether that mechanism matters to users. A substantial optimization should
 have both: a focused benchmark that explains the change and an integrated
 workload that justifies its priority.
 
-Always name the workload with a claim. “Faster than OTP” is not useful; “fewer
-instructions for the pinned binary ETF round trip on this build” is reviewable.
+Always name the workload with a claim. "Faster than OTP" is not useful; "fewer
+instructions for the pinned binary ETF round trip on this build" is reviewable.
 Short handshake-heavy TLS runs, cold caches, and synthetic scheduler storms must
 not be presented as general throughput results.
 
@@ -125,28 +125,19 @@ Algorithmic unsafe optimizations follow ADR 0009:
 These rules remain unchanged for production and swappable algorithmic unsafe
 paths.
 
-ADR 0046's evidence kernel was one closed tournament and is superseded by
-[ADR 0049](../decisions/0049-coallocate-the-production-region-set.md). It
-grants no standing evidence feature or reusable exception. A future raw
-evidence tournament needs a fresh coordinated ADR, no facade forwarding or
-runtime consumer, one default-off direct-crate feature, one audited module,
-Miri, property, and injected-fault CI, plus mandatory deletion after
-rejection.
+Any future raw-representation evidence tournament requires a fresh coordinated
+ADR, a default-off direct-crate feature with no facade forwarding or runtime
+consumer, one audited module, Miri, property, and injected-fault CI, plus
+mandatory deletion after rejection. Earlier retired raw-kernel ADRs (0046 and
+0049, superseded by ADR 0063's safe `RegionSet` owner) retain historical record
+only and grant no reusable unsafe exception.
 
-The selected bounded integer JIT has an explicit default invocation exception
-in ADRs 0053 and 0065 for its audited entry and scalar callback seams. The
-callback retains the safe host projection as its measured peer. This is a
-complete-consumer performance decision with its own qualification and CI,
-not representation necessity or permission for other unsafe helpers.
-
-Necessary FFI and selected canonical foundation representations follow their
-own ADRs. ADR 0049 historically selected coallocated B5 under its then-mandatory
-physical contract. The safe RegionSet owner (2026-10-21; historical run log
-retained in Git history) superseded that physical selection under ADR 0063's
-revised contract; the retired raw kernel grants no reusable exception. Ordinary
-collectors and every
-other swappable algorithm retain ADR 0009's safe peer and evidence
-requirements. None of these exceptions creates general permission for
+The bounded integer JIT has an explicit default invocation exception in ADRs
+0053 and 0065 for its audited entry and scalar callback seams; the callback
+retains its safe host projection as a measured peer. Necessary FFI and
+canonical foundation representations follow their own ADRs. Ordinary collectors
+and every other swappable algorithm retain ADR 0009's safe peer and evidence
+requirements, and none of these narrow exceptions grants general permission for
 opportunistic unsafe code.
 
 ## Regression discipline

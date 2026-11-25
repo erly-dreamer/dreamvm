@@ -9,7 +9,7 @@
 ## Boundaries
 
 - **In scope:** Fault-tolerant source parsing for incomplete or untrusted `.erl`, `.hrl`, `.ex`, `.exs`, and `.gleam` files and documentation rendering.
-- **Out of scope:** `.beam`-backed metadata analysis (`erly-syntax`), keeping the DREAM runtime and `dreamvm check --specs` 100% free of C `tree-sitter` dependencies.
+- **Out of scope:** `.beam`-backed metadata analysis, Core Erlang IR, and structural `.beam` diffing (`erly-syntax`).
 
 ## Testing
 

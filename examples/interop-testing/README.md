@@ -5,13 +5,23 @@ process, without needing a separate Erlang installation or test runner. Write
 your Erlang test code inline or use precompiled fixtures, and verify
 cross-language behavior in ordinary Rust tests.
 
+## File Map
+
+| File | Role | What it contains |
+| --- | --- | --- |
+| [`src/lib.rs`](src/lib.rs) | **DREAM / Rust Domain Code** | Typed Rust `RiskEngine` service answering Erlang `gen_server:call/2` requests |
+| [`beam/checkout_guard.erl`](beam/checkout_guard.erl) | **BEAM Domain Code** | Small Erlang module compiled in memory during tests to exercise the Rust service |
+| [`fixtures/factorial-oracle.toml`](fixtures/factorial-oracle.toml) | **OTP Oracle Fixture** | Reference outputs captured from OTP 29.1.2 for committed `.beam` compatibility testing |
+| [`tests/interop.rs`](tests/interop.rs) | **Test Scaffolding** | Three `dreamvm-test` integration tests: live inline Erlang, committed fixture replay, and missing-OTP error checking |
+| [`Cargo.toml`](Cargo.toml) | **Build Scaffolding** | Manifest pairing `dreamvm` with `dreamvm-test` as a dev-dependency |
+
 This example tests an Erlang module and its Rust service in one running DREAM
 VM. `checkout_guard.erl` makes an ordinary `gen_server:call/2`; the registered
 process is a typed Rust service. The test compiles the small Erlang module in
 memory, loads it, and checks the decisions returned through the real protocol.
 
 The second test shows the durable-fixture path. It loads DREAM's committed
-`factorial.beam` fixture and replays results captured from OTP 29.0.1. Use that
+`factorial.beam` fixture and replays results captured from OTP 29.1.2. Use that
 shape for larger modules and compatibility tests where the reference bytes must
 not be produced by the VM under test.
 

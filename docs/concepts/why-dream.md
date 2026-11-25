@@ -1,77 +1,97 @@
 # Why DREAM
 
 DREAM (Daniel's Rusty Erlang Abstract Machine) is a BEAM virtual machine
-written in Rust. It runs Erlang and Elixir applications and exposes a Rust
-process model with pids, mailboxes, links, monitors, and supervision. A Rust
-application can also embed the VM and call BEAM code.
+written in Rust. It runs Erlang, Elixir, and Gleam applications and brings the
+BEAM process model (pids, mailboxes, links, monitors, and supervision) directly
+to Rust.
 
-## Why the process model matters
+## The problems DREAM solves
 
-BEAM work is split into lightweight processes with private state and
-mailboxes. A process failure has a defined exit reason. Links, monitors, and
-supervisors let other processes observe it and start a replacement. This
-structure makes failure recovery part of the application design.
+Four real-world scenarios motivate DREAM's design:
 
-DREAM implements that model in Rust as well as executing BEAM bytecode. The
-`native-processes` feature supports Rust-only async, thread, and fiber process
-homes without a BEAM engine. The default `beam` feature adds bytecode
-execution, code loading, and OTP runtime services on the selected process
-heap.
+1. **A Rust service needs structured fault recovery, not ad-hoc channel wiring.**
+   In ordinary async Rust, long-lived stateful workers are assembled manually
+   from Tokio tasks, channels, shutdown tokens, and retry loops. When one task
+   panics or leaks state, recovery has to be coded by hand. DREAM gives Rust
+   code lightweight isolated processes, typed request/reply protocols, links,
+   monitors, and OTP-style supervision trees while keeping Tokio for I/O.
+2. **An Elixir, Erlang, or Gleam team wants Rust speed without leaving the
+   process model.** Traditional NIFs share the VM's thread and crash the entire
+   node on a fault, while ports and sidecars add serialization hops and separate
+   deployment plumbing. DREAM lets Rust services run as real BEAM processes with
+   pids and mailboxes, and compiles Rust functions and supported Rustler NIFs
+   statically into the same binary.
+3. **An application manages millions of keyed stateful entities.** Financial
+   accounts, device twins, workflows, and user sessions need single-writer
+   isolation without manual lock tables or registry races. DREAM's virtual
+   actors (grains) wake lazily on first message, persist and replay side effects
+   deterministically after crashes, and passivate when idle.
+4. **A Rust host needs to run user-supplied business rules safely.** Embedding
+   an entire language runtime just to run small pricing formulas or transforms
+   is heavy and risky. DREAM's `ScriptSandbox` evaluates compiled Erlang or
+   Elixir modules synchronously on the calling thread under strict capability
+   allowlists plus hard CPU, memory, and atom caps.
 
-## Use Rust with BEAM code
+## Choose only the profile you need
 
-Rust can own a VM, load Erlang or Elixir modules, and call them through typed
-imports or eval. [Calling BEAM](../../examples/calling-beam/) and
-[Embedded Elixir](../../examples/embedded-elixir/) are runnable examples.
-DREAM can also package BEAM applications into an executable;
-[Phoenix acceptance](../guides/phoenix-liveview.md) exercises this with
-BEAM-only application processes.
+DREAM exposes four additive Cargo profiles on the `dreamvm` crate so your
+binary includes only the runtime layers it uses:
 
-The runtime exposes typed Rust callbacks, resource codecs, and statically linked
-`#[bif]` and Rustler `0.37.4` NIF modules alongside runtime-installed compiled
-Rust service factories; see [Use Erlang and Rust](../guides/erlang-with-rust.md).
-Loaded BEAM code executes on Tier-1 and Tier-2 Cranelift JIT compilation by
-default, and `dreamvm build` compiles modules ahead of time into static `.text`
-object files (`--codegen aot|aot-only|aot-closed`) with `.beam` dead-code
-elimination (`--shake=modules|deep`) and `.rodata` boot snapshots (`--snapshot`).
+- **`actors`** for local supervised Rust processes, typed services, links,
+  monitors, and Tokio async/thread homes (add `fiber` for coroutine fibers, or
+  `grains` for durable virtual actors).
+- **`actors, cluster`** to connect pure-Rust actor nodes over Erlang
+  distribution.
+- **`beam-core`** for synchronous, Tokio-free BEAM execution and script
+  sandboxing.
+- **`full` (default)** for the complete OTP 29 and Elixir runtime, JIT and AOT
+  compilation, clustering, grains, Rustler compatibility, and live reload.
 
-## What the current paths offer
+## What DREAM provides today
 
-| Need | Current DREAM path |
+| Need | DREAM path |
 | --- | --- |
-| Run Erlang or Elixir bytecode | Tiered Cranelift JIT, static `.text` AOT (`--codegen aot-only`, `aot-closed`), and `.rodata` boot snapshots |
-| Call BEAM functions from Rust | Embedded VM, eval, same-pid `apply`, and typed imports |
-| Give Rust work pids, mailboxes, and supervision | `native-processes` and `Async`, `Thread`, `Fiber`, and `TypedGenServer` homes |
-| Model keyed entities as durable virtual actors | Identity-addressed grains (`dreamvm::grain` and `:dreamvm_grain`) with lazy activation, idle passivation, monotonic epoch fencing, causal `CallChain` reentrancy, and deterministic journal replay |
-| Run Phoenix and LiveView | BEAM-only Phoenix and [Tokenboard](../../examples/tokenboard/) Rust LiveView |
-| Start linked Rust services and NIFs from BEAM | Compiled process factories, `#[bif]` functions, and the safe-Rust Rustler shim |
-| Sandbox untrusted or multi-tenant BEAM code | `ScriptSandbox` (synchronous, Tokio-free `beam-core` API) and `SandboxedIsolate` with `SandboxSurface`, `IsolateMemoryQuota`, `IsolateAtomDeltaPolicy`, `IsolateFuelBudget`, and `VirtualIoRealm` |
-| Reproduce concurrency bugs deterministically | `dreamvm test --sim` (`ddmin` shrinking), `dreamvm debug dap` time-travel, `dreamvm incident export`, and `dreamvm bisect` |
-| Reload BEAM and Rust code interactively | `dreamvm dev` with layout-checked native state survival and zero-drop listener handoff |
+| Give Rust services pids, mailboxes, and restart policies | `actors` profile with `TypedGenServer`, async, thread, and optional `fiber` homes |
+| Model keyed stateful entities that survive crashes | Durable virtual actors (`dreamvm::grain` and `:dreamvm_grain`) with lazy wake, idle passivation, and crash replay |
+| Evaluate untrusted BEAM rules synchronously | `ScriptSandbox` (`beam-core`) with strict capability allowlists and CPU, memory, atom, and I/O limits |
+| Call Erlang, Elixir, or Gleam from Rust | Embedded VM with typed imports, dynamic eval, and same-pid calls ([Calling BEAM](../../examples/calling-beam/)) |
+| Run existing Erlang or Elixir applications | Tiered Cranelift JIT by default, plus ahead-of-time native binaries with `dreamvm build` |
+| Start supervised Rust services and NIFs from BEAM | Compiled service factories, statically linked `#[bif]` functions, and the Rustler compatibility shim |
+| Run Phoenix and LiveView | BEAM-only Phoenix applications and typed Rust LiveViews ([Tokenboard](../../examples/tokenboard/)) |
+| Reproduce multi-node concurrency bugs | Single-threaded deterministic cluster simulation (`dreamvm test --sim`), time-travel debugging (`dreamvm debug dap`), and incident export |
+| Iterate quickly across Rust and BEAM together | `dreamvm dev` live reload with layout-checked native state survival |
 
-The Rust-only process model is useful when a service needs addressable state,
-monitors, or restart policy but does not need Erlang. The BEAM runtime is useful
-when existing `.beam` applications need a Rust host or an alternative VM. An
-application with both can iterate with [interactive hot reload](../guides/dev-workflow-and-hot-reload.md)
-while keeping protocol and coordination code in BEAM and preparing a Rust
-boundary against exact OTP behavior.
+## When another approach is simpler
 
-## Compatibility and deployment
+DREAM is not the right fit for every project. Consider a simpler tool first
+when:
 
-DREAM is pre-1.0. It compares behavior with the OTP release pinned in
-`mise.toml`; a difference on the same BEAM input is a bug unless it is a
-documented additive extension. See [What works today](../reference/what-works.md)
-and [Known limitations](../reference/known-limitations.md) before evaluating an
-application.
+- **Plain Tokio tasks and channels already fit your Rust app.** If your
+  application only needs async I/O, request-scoped tasks, and ordinary `Result`
+  error propagation without supervision trees, remote mailboxes, or BEAM
+  interop, standard Tokio has less surface area and fewer concepts to learn.
+- **You run a pure Erlang or Elixir app with no Rust interop and depend on
+  arbitrary third-party C NIF `.so` libraries.** Stock Erlang/OTP is mature,
+  widely packaged, and loads dynamic C shared libraries natively. DREAM does not
+  load arbitrary C NIF `.so` files.
+- **You need kernel-enforced isolation against hostile native code.** DREAM's
+  in-process `ScriptSandbox` and `SandboxedIsolate` bound accidental authority,
+  CPU fuel, memory, and I/O for BEAM bytecode, not hostile native machine code
+  or OS-level exploits. Run untrusted native workloads in separate OS processes,
+  containers, or microVMs.
 
-DREAM runs in one OS process and is not a hostile-tenant sandbox. Arbitrary C
-NIF binaries and dynamic NIF loading are not supported. Use a separate OS
-process when components need that isolation. Rust and BEAM applications may
-still share an allocator and process-global native code when hosted together.
+## Compatibility and status
+
+DREAM is pre-1.0. BEAM-observable behavior is tested continuously against the
+OTP release pinned in `mise.toml`; a divergence on the same bytecode and input
+is a bug unless documented as an additive extension. Read
+[What works today](../reference/what-works.md) and
+[Known limitations](../reference/known-limitations.md) before adopting DREAM in
+a real deployment.
 
 ## Try it
 
-A Rust-only process model:
+Supervised Rust processes across async, thread, and fiber homes:
 
 ```console
 cargo run --manifest-path examples/process-homes/Cargo.toml
@@ -83,13 +103,13 @@ Rust calling Erlang and Elixir:
 cargo test --manifest-path examples/calling-beam/Cargo.toml
 ```
 
-Synchronous Tokio-free script sandboxing:
+Synchronous script sandboxing:
 
 ```console
 cargo test --manifest-path examples/script-sandbox/Cargo.toml
 ```
 
-Durable virtual actors with journal replay and reminders:
+Durable virtual actors with crash replay and reminders:
 
 ```console
 cargo test --manifest-path examples/durable-grains/Cargo.toml

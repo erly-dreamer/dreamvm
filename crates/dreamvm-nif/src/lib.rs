@@ -6,7 +6,7 @@
 //! a `'turn`-branded [`TurnDecoder`] with `FlatMapFieldCache` 1-slot inline
 //! caching and zero-copy `&'turn str` / `&'turn [u8]` binary borrows.
 //!
-//! Application code normally accesses this codec through `dreamvm-native`.
+//! Application code normally accesses this codec through `dreamvm`.
 
 extern crate self as dreamvm_nif;
 

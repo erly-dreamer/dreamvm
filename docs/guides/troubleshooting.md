@@ -7,19 +7,12 @@ running and misbehaving in production, use the
 
 ## Building DREAM
 
-### The build cannot find erly
+### The build cannot find `erly-*` or `dreamvm` crates
 
-DREAM's workspace refers to the [erly](https://github.com/dreamvm/erly) crates
-by relative path, and expects that checkout as a sibling directory:
-
-```text
-parent/
-├── dreamvm/
-└── erly/
-```
-
-Clone erly next to DREAM rather than inside it. A checkout somewhere else does
-not work without editing the workspace manifest.
+`erly-*` and `dreamvm-*` crates live together in this single `dreamvm`
+source workspace under `crates/`. When depending on `dreamvm` from an external
+Cargo manifest, point your path dependency at `<dreamvm-checkout>/crates/dreamvm`
+(or `crates/erly-*` for standalone foundation crates).
 
 ### A toolchain is missing or the wrong version
 
@@ -35,7 +28,7 @@ a build fails in a way that suggests the wrong compiler.
 
 Two pins have to agree: `rust-toolchain.toml` is the value of record for the
 Rust compiler, and `mise.toml` carries a matching entry. If `mise` sets
-`RUSTUP_TOOLCHAIN`, it overrides `rust-toolchain.toml` silently — so when the
+`RUSTUP_TOOLCHAIN`, it overrides `rust-toolchain.toml` silently, so when the
 compiler is not the one you expect, check both.
 
 ### The default build wants Erlang and Elixir
@@ -45,7 +38,9 @@ libraries *into* the binary, so those toolchains are needed at build time. The
 resulting executable needs neither at run time.
 
 A Rust-only application avoids this entirely by disabling default features and
-enabling `native-processes`.
+enabling `actors` (or `actors` + `cluster` for TCP Erlang distribution). For a
+minimal embedded BEAM interpreter without Tokio or fibers, use `beam-core`;
+use the default `full` profile for OTP, Elixir, Cranelift JIT, and I/O.
 
 ### `just preflight` fails before running any tests
 
@@ -75,7 +70,7 @@ services takes a `CoreBifEnv` instead.
 
 Every type crossing the boundary needs `Encode`, `Decode`, or both, and so does
 every field inside it. If a field is a `Vec<u8>` that should be a binary, use
-`Bytes` — `Vec<u8>` encodes as a list of integers, which is valid but rarely
+`Bytes`: `Vec<u8>` encodes as a list of integers, which is valid but rarely
 what you meant.
 
 ### `FiberExit` is not found
@@ -136,7 +131,7 @@ feature set and skip this.
 ### `TestVmError::NoOtpRoot` in a test
 
 OTP discovery failed. The typed error exists so a test can tell a missing
-toolchain apart from a failure in the code under test — treat it as an
+toolchain apart from a failure in the code under test. Treat it as an
 environment problem, not a test failure.
 
 ### `SpawnError::ThreadPoolSaturated`
@@ -168,19 +163,20 @@ temporary.
 
 The target module or function does not exist in the running VM. Check that the
 module is loaded and the function exported, that an Elixir module carries its
-`Elixir.` prefix, and that the arity matches — a typed import's arity comes
-from its parameter count.
+`Elixir.` prefix, and that the arity matches (a typed import's arity comes
+from its parameter count).
 
 ### `ImportError::Unavailable`
 
-This VM has no BEAM engine, so there is nothing to call. The build selected
-`native-processes` without the default `beam` feature.
+This VM has no BEAM engine, so there is nothing to call. The build selected a
+Rust-only profile (`actors` or `actors` + `cluster`) without `beam-core` or
+the default `full` profile.
 
 ### Messages arrive as `Delivery::Foreign`
 
 The term matched neither an OTP envelope nor your protocol, so DREAM handed it
 back whole rather than dropping it. Usually the sender's shape and the
-receiver's type disagree — check whether the type is `#[term(tuple)]` on one
+receiver's type disagree: check whether the type is `#[term(tuple)]` on one
 side and a map on the other.
 
 This is a normal thing to receive, not necessarily a bug: any process may send
@@ -254,7 +250,7 @@ known.
 
 ## What to read next
 
-- [Diagnostic runbook](../reference/operations/diagnostics.md) — symptom-first triage for a
+- [Diagnostic runbook](../reference/operations/diagnostics.md): symptom-first triage for a
   running node.
-- [Known limitations](../reference/known-limitations.md) — what is not supported yet.
-- [Glossary](../reference/glossary.md) — unfamiliar terms.
+- [Known limitations](../reference/known-limitations.md): what is not supported yet.
+- [Glossary](../reference/glossary.md): unfamiliar terms.

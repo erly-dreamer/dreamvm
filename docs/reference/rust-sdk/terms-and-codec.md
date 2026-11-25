@@ -44,9 +44,15 @@ struct User {
 
 `#[term(rename = "...")]` changes the atom key. `#[term(default)]` uses
 `Default::default()` when the key is absent. An absent `Option<T>` field decodes
-as `None`; encoding `None` omits the key. Extra atom-keyed fields are ignored.
-A non-atom key is rejected because derived field names are atoms. A derive also rejects two fields that resolve to the
-same map key, so a rename cannot silently overwrite another field.
+as `None`; derived `#[derive(Encode)]` map structs always omit `None` keys
+(idiomatic for optional Erlang maps). Note for Elixir callers: dot access
+(`map.field`) raises `KeyError` when a key is omitted, so Elixir consumers
+should read optional fields via `Map.get(map, :field)` or `map[:field]`, or the
+Rust side must use a custom `Encode` implementation or an explicit enum/atom
+field to emit an explicit `:nil` entry. Extra atom-keyed fields are
+ignored. A non-atom key is rejected because derived field names are atoms. A
+derive also rejects two fields that resolve to the same map key, so a rename
+cannot silently overwrite another field.
 
 Use a tagged tuple when the protocol has a fixed, record-like layout:
 
@@ -125,15 +131,28 @@ remain supported.
 `i128`, `u128` and `BigInt` support encoding; the built-in integer decoders
 target the machine types listed above. `BTreeMap` has no built-in codec.
 
+When working directly with `erly_etf::Term`, note that `Term::SmallInteger(u8)`,
+`Term::Integer(i32)`, and `Term::BigInt(BigInt)` reflect the ETF wire tag
+(`SMALL_INTEGER_EXT`, `INTEGER_EXT`, and `SMALL_BIG_EXT`/`LARGE_BIG_EXT`),
+whose decoded numeric ranges can overlap when external encoders emit
+non-minimal tags (for example, `1` encoded as `SMALL_BIG_EXT` decodes as
+`Term::BigInt`). Prefer `erly_etf::term_to_i64` or `erly_etf::term_to_u64`
+instead of matching a single integer variant.
+
 BEAM floats are 64-bit. Decoding into `f32` uses Rust's ordinary lossy
 narrowing conversion, including infinity for values outside the `f32` range.
 Use `f64` when that is not acceptable.
 
 A bare `Option<T>` uses the `nil` atom. An optional field in a derived map is
-different: `None` means that the key is absent. `Some(atom("nil"))` and
-`None` have the same bare wire shape, so avoid that combination when the
-difference matters. The empty list is distinct from the atom: for example,
-`Some(Vec::<u64>::new())` decodes from and encodes to `[]`.
+different: `None` means that the key is absent on decode, and derived
+`#[derive(Encode)]` map structs always omit `None` keys on encode (so Elixir
+callers using `map.field` dot syntax will raise `KeyError` unless they read via
+`Map.get(map, :field)` / `map[:field]` or the Rust side uses a custom `Encode`
+impl or explicit enum/atom field to emit `:nil`). `Some(atom("nil"))` and `None`
+have the same bare wire shape,
+so avoid that combination when the difference matters. The empty list is
+distinct from the atom: for example, `Some(Vec::<u64>::new())` decodes from and
+encodes to `[]`.
 
 Rust's unit value `()` uses the empty tuple `{}`, matching Rustler. It is not
 the atom `nil` and does not stand for an application-level `:ok`; use a fixed

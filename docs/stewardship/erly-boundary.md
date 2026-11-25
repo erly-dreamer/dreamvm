@@ -33,20 +33,30 @@ cost accounting, traps, process dictionaries, VM-owned tables, and exception
 construction may be essential parts of a BIF's contract. Extract the reusable
 calculation only when it has a useful boundary of its own.
 
+## Self-standing crate identity for `erly-*`
+
+Every `erly-*` crate is documented, tested, and publishable as an independent
+Rust library. Its crate root, README, and rustdoc describe what the crate does
+on its own merits as an ordinary Rust crate for BEAM formats, symbols, or
+protocols, with zero DREAM VM coupling in its public API or documentation and
+without defensive "no DREAM VM" disclaimers.
+
 ## Working across the boundary
 
-For a generic primitive, change erly first and then consume it from DREAM. Keep
-the DREAM layer thin, but let it own conversions, scheduling cost, cancellation,
-and BEAM exception mapping. `dreamvm-etf` wrapping `erly-etf` is the intended
-shape.
+For a generic primitive, change `erly-*` first and then consume it from
+`dreamvm-*`. Keep the DREAM layer thin, but let it own conversions, scheduling
+cost, cancellation, and BEAM exception mapping. `dreamvm-etf` wrapping
+`erly-etf` is the intended shape.
 
 If DREAM already contains a generic primitive, move it when active work provides
 a real reason to touch the area. Do not create churn only to make the crate map
 look theoretically pure, and do not preserve a fork merely because it already
 exists.
 
-Coordinate cross-workspace changes as one design. A temporary adapter is fine
-while both sides move; a second long-lived identity or wire model is not.
+Although `erly-*` and `dreamvm-*` live together in one unified Cargo workspace,
+keep their ownership boundary strict and coordinate changes across both crate
+families as one design. A temporary adapter is fine while both sides move; a
+second long-lived identity or wire model is not.
 
 ## OTP services
 

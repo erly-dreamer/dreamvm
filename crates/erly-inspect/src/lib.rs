@@ -5,12 +5,13 @@
 //! with default features (`default = []`). Opt into runtime transports and
 //! session workflows via additive features:
 //!
-//! - `blocking` — synchronous clients and trace/profiler sessions over
-//!   `erly-erldist` / `erly-rpc`.
-//! - `tokio` — async Tokio clients and trace/profiler sessions.
-//! - `anchor` — peer-side cleanup-on-disconnect nanny leases.
-//! - `cluster` — multi-node cluster introspection and fleet fan-out.
-//! - `cover` — remote BEAM coverage sessions (implies `anchor`, `cluster`, `blocking`).
+//! - `blocking` - synchronous clients and trace/profiler sessions over
+//!   `erly-dist`.
+//! - `tokio` - async Tokio clients and trace/profiler sessions over
+//!   `erly-dist`.
+//! - `anchor` - peer-side cleanup-on-disconnect nanny leases.
+//! - `cluster` - multi-node cluster introspection and fleet fan-out.
+//! - `cover` - remote BEAM coverage sessions (implies `anchor`, `cluster`, `blocking`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -1,7 +1,19 @@
 # Call Erlang and Elixir functions from Rust
 
-This example is a Rust program that calls into BEAM code and gets values back.
-It walks through four things in order:
+**Why this matters.** When a Rust application embeds DREAM, it can reuse
+existing Erlang and Elixir libraries or call your own BEAM modules as ordinary
+typed Rust functions. Errors, timeouts, and bad module names come back as typed
+Rust `Result` values instead of crashing the host process.
+
+## File Map
+
+| File | Role | What it contains |
+| --- | --- | --- |
+| [`src/main.rs`](src/main.rs) | **DREAM / Domain Code & Entrypoint** | Four progressive walkthrough functions: stdlib eval, typed `#[beam_module]` imports, calls across all process homes (plus deferred replies and retained terms), and failure handling |
+| [`tests/output.rs`](tests/output.rs) | **Test Scaffolding** | Integration test asserting the exact CLI output of all four walkthrough sections |
+| [`Cargo.toml`](Cargo.toml) | **Build Scaffolding** | Manifest depending on `dreamvm` with its default `full` profile |
+
+This example walks through four things in order:
 
 1. calling library functions that already exist in the runtime;
 2. calling a module of your own through a typed import, so the call site has an
@@ -20,24 +32,6 @@ of different Rust types are each encoded to an `OwnedTerm` first, so one
 Rust function while Async and Thread callers keep their original pid, mailbox
 and dictionary. Most real applications do both; it and
 [embedded Elixir](../embedded-elixir/) show the round trip.
-
-The process-owned service call uses the caller's pid and mailbox with a
-monitor-alias request. The retained service forwards the same request without
-blocking its mailbox: it takes the caller's reply handle, returns
-`TypedCallReply::NoReply`, and answers through `Node::reply` once the counter
-has replied. This is OTP's `gen_server` idiom of returning `{noreply, State}`
-and answering later with `gen_server:reply/2`. Both operations use the same
-request contract. Their timeouts
-start after registry resolution and cover admission, send, and reply waiting.
-Timeout or dropping an admitted wait cleans up the request while keeping the
-caller alive; the target service continues accepted work. Thread bodies use
-the same context method without `.await`.
-
-The same example returns an open BEAM value beside a Rust `Resource` in a
-typed service reply. The value is a large map with binary payloads and an
-anonymous fun. The reply keeps it as `OwnedTerm`, sends that owner back to
-`maps:size/1`, extracts the fun, and invokes it through `erlang:apply/2`
-without projecting the map's children into Rust types.
 
 ## Run it
 
@@ -100,15 +94,13 @@ DREAM_EXAMPLE_TIMEOUT_SCALE=10 \
 mise exec -- cargo run --manifest-path examples/calling-beam/Cargo.toml
 ```
 
-The package has one dependency, `dreamvm`, with its default `beam`
-feature. Nothing else is needed to call BEAM code from Rust.
+The package has one dependency, `dreamvm`, with its default `full`
+profile. Nothing else is needed to call BEAM code from Rust.
 
 ## What to read
 
-Read [`src/main.rs`](src/main.rs) top to bottom; it is one file, and each
-section is a function named after what it teaches.
-
-Two details are worth pausing on:
+Read [`src/main.rs`](src/main.rs) top to bottom; each section is a function
+named after what it teaches.
 
 - `VmConfig::new()` starts with an **empty BEAM code path**. It can execute
   bytecode but has no modules to execute. `library_dir` is what makes `lists`,
@@ -118,8 +110,16 @@ Two details are worth pausing on:
 - Plain typed imports and eval run in a temporary BEAM process. Their raises
   arrive as Rust errors and their deadlines cancel that helper. The
   `AsyncCtx::call` service request uses its original Rust process and a
-  cancellable alias-backed request. Use explicit `ctx.apply` when ordinary
+  cancellable alias-backed request (returning `TypedCallReply::NoReply` and
+  answering later via `Node::reply` to mirror OTP's `gen_server:reply/2`).
+  Timeout or dropping an admitted wait cleans up the request while keeping the
+  caller alive; the target continues accepted work. Thread bodies use the same
+  context method without `.await`. Use explicit `ctx.apply` when ordinary
   `gen_server:call/3` exception behavior is required.
+- The nested retained reply demonstrates returning an opaque BEAM map and
+  anonymous fun beside a Rust `Resource` as `OwnedTerm`, then passing that
+  owner back to `maps:size/1` and `erlang:apply/2` without projecting every
+  child into Rust types.
 
 Section 2 compiles its Elixir module at runtime with `Code.compile_string/1`
 only so this example stays self-contained. A real application ships

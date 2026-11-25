@@ -8,7 +8,7 @@
 
 ## Boundaries
 
-- **In scope:** Pure-Rust parsing and validation of OTP release descriptors, boot scripts, `sys.config` overlays, `vm.args` flags, and `mix.lock` / `rebar.lock` / `manifest.toml` dependency graphs without pulling C grammars.
+- **In scope:** Pure-Rust parsing and validation of OTP release descriptors, boot scripts, `sys.config` overlays, `vm.args` flags, and `mix.lock` / `rebar.lock` / `manifest.toml` dependency graphs.
 - **Out of scope:** Executing Mix/rebar3/Gleam builds into embedded DREAM bundles (`dreamvm-build` and `dreamvm-cli`).
 
 ## Testing

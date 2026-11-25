@@ -4,7 +4,7 @@
 
 ## Purpose and ownership
 
-`erly-symbols` owns the canonical BEAM identity vocabulary shared across offline tools, wire codecs, and the DREAM runtime: `Atom`, `Pid`, `Port`, `Ref`, `NodeName`, `Mfa`, `Fun`, `TypeRef`, and `ModuleRef`, together with representation-neutral OTP `phash` and `phash2` hashing. Per [ADR 0004](../decisions/0004-identity-types-live-once.md), DREAM wraps these identities inside `dreamvm-core-word` for 64-bit word packing and never forks them.
+`erly-symbols` owns the canonical BEAM identity vocabulary shared across offline tools, wire codecs, and the DREAM runtime: `Atom`, `Pid`, `Port`, `Ref`, `NodeName`, `Mfa`, `FunctionRef`, `TypeRef`, and `ModuleRef`, together with representation-neutral OTP `phash` and `phash2` hashing. These identities live once here; DREAM wraps them inside `dreamvm-core-word` for 64-bit word packing rather than redefining them.
 
 ## Boundaries
 

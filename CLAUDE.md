@@ -85,12 +85,13 @@ and tests for their completed batch; broader validation belongs at integration
 milestones. Investigate failures without weakening assertions, and use
 fresh-eyes review for substantive changes.
 
-Integrate ready work promptly into one integration branch. Fetch both DREAM
-and erly upstreams after integrations and incorporate new work before the next
-batch grows. When publication is authorized, push reviewed, appropriately
-checked batches normally to origin/main while context is fresh; never force
-push main. Coordinate compatible cross-repository changes. Remove integrated
-or rejected task branches and worktrees, preserving another author's work.
+Integrate ready work promptly into one integration branch. Fetch upstream
+changes after integrations and incorporate new work before the next batch
+grows. When publication is authorized, push reviewed, appropriately checked
+batches normally to origin/main while context is fresh; never force push main.
+Coordinate compatible changes across `erly-*` and `dreamvm-*` crates within the
+monorepo as one design. Remove integrated or rejected task branches and
+worktrees, preserving another author's work.
 Retain unfinished branches only for concrete work to resume soon; reusable
 build caches do not require backup or evidence branches. Integration and
 measurement queues take precedence over opening more implementation work.
@@ -159,10 +160,11 @@ See ADR 0051 and `docs/stewardship/performance.md`.
 Per-crate-tier. Format crates trust user-supplied bytes from the user's own
 toolchain. Runtime crates (`dreamvm-core-word`, `dreamvm-core-heap`,
 `dreamvm-core-actor`, `dreamvm-core-exec`, `dreamvm-core-jit`) trust loaded
-bytecode that passed the loader's validation. The current in-process runtime is
-not a hostile-tenant security boundary. Capability restriction and separate-process
-sandboxing require explicit designs rather than being inferred from VM-owned
-state. See `docs/stewardship/trust-model.md`.
+bytecode that passed the loader's validation. `ScriptSandbox` and
+`SandboxedIsolate` restrict capabilities and cap resources for BEAM bytecode
+in-process; neither is an OS security boundary against hostile native code.
+Separate-process sandboxing requires an explicit OS boundary rather than being
+inferred from VM-owned state. See `docs/stewardship/trust-model.md`.
 
 ### Resilience
 
@@ -268,6 +270,13 @@ documentation effect, and a user-visible change is incomplete until the
 relevant guide, example, reference, or rustdoc is current. See
 `docs/stewardship/documentation.md`.
 
+**Newcomer / first-time developer lens:** Whenever changing public SDKs, CLI
+commands, error diagnostics, guides, or examples, evaluate them cold wearing
+two hats: (a) a Rust developer who has never used Erlang or Elixir, and (b) a
+BEAM developer who has never written Rust. Verify that each reader can
+discover, run, and debug the feature from public documentation and compiler or
+CLI messages alone without opening `docs/design/` or reading `crates/`.
+
 ### Ecosystem citizenship
 
 File OTP issues upstream when differential testing surfaces
@@ -311,6 +320,15 @@ No silent OTP-version drift: the supported OTP is named in
 - "Land a user-visible behavior or API change with only tests or internal plan
   notes as documentation" -> decline; update the public learning path in the
   same change.
+- "Turn a directory under `examples/` into a multi-thousand-line conformance
+  oracle or benchmark qualification harness" -> decline; conformance corpora
+  and latency gates belong in `acceptance/` or crate integration tests, while
+  `examples/` stays concise, progressive teaching projects with a `## File Map`.
+- "Leak low-level VM internals (`RawWord`, `CoreBifEnv`, `BifVal`, raw storage
+  wire records, or compiler/linker flag catalogs) into user-facing examples or
+  entry-point prose" -> decline; encapsulate VM machinery inside `dreamvm`'s
+  high-level facade and reserve internals for clearly labeled reference or
+  design sections.
 - Treat hostile bytecode as safely contained in-process -> decline. Resilience
   against accidental malformed input remains required; hostile workloads need
   a separately designed process and OS sandbox boundary.
@@ -375,8 +393,8 @@ For deeper orientation:
 
 After rereading this file, revisit the current task constraints,
 `docs/process/bootstrap.md`, `docs/process/plan.md`, and the active design and
-crate scopes. Inspect worktrees, diffs, recent commits and upstream state in
-both repositories when erly is involved. Check active agents and running
+crate scopes. Inspect worktrees, diffs, recent commits, and upstream state
+across the workspace (including `erly-*` crates when touched). Check active agents and running
 builds or measurements before starting competing work. Establish the highest
 unfinished priority, its blocker if any, and the next useful step from that
 actual state. A compaction summary points to the work; it does not replace

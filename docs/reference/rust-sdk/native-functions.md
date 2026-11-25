@@ -102,7 +102,10 @@ Declare `arity` explicitly. It counts BEAM arguments: the Rust callback takes
 the call context and an argument slice instead of one parameter per BEAM
 argument. `name` defaults to the Rust function name. `bif_module!` supplies the
 BEAM module name for the declarations in its crate; `#[bif(module = "...")]`
-names it per function instead.
+names it per function instead. `capability = "..."` records introspection
+metadata (for `dreamvm mcp` and surface catalogs) and does **not** block calls
+on an ordinary `Vm`; runtime BIF restriction uses `SandboxSurface` and
+`BifVisibilityMask` inside [`ScriptSandbox` and `SandboxedIsolate`](sandbox.md).
 
 Choose the first parameter by what the function needs:
 

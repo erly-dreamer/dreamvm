@@ -47,8 +47,12 @@ deployment target:
 - **Whole-program dead-code elimination (`--shake=modules|deep`):** Prunes
   unreachable `.beam` modules rooted at `[build] keep_modules` (`modules`) and
   strips debug chunks and unused literals (`deep`) before embedding.
-- **Rust-only actor services (`[project] runtime = "none"`):** Links only
-  `native-processes` (`~1.5 MiB` stripped) with zero BEAM bytecode footprint.
+- **Rust-only actor services (`[project] runtime = "none"`):** `dreamvm build`
+  currently generates the `native-processes` runner capability (`actors` +
+  `fiber`) without BEAM bytecode or Cranelift JIT. To omit `fiber` as well,
+  depend directly on `dreamvm` with
+  `default-features = false, features = ["actors"]` (adding `"cluster"` for
+  TCP Erlang distribution).
 
 ## Production daemon operation
 

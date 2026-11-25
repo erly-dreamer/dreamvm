@@ -105,8 +105,8 @@ assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 ```
 
 Most Rust code addresses the service through the returned handle. When BEAM
-code needs a registered name, add
-`.registered(atom("counter"))` to the `ServiceSpec`. If the service value is
+code needs a registered name, add `.registered(atom("counter"))` (an atom is an
+interned name, like a symbol) to the `ServiceSpec`. If the service value is
 already constructed and cannot be rebuilt, use `ServiceStart::typed(value)`
 with `spawn_service_once_blocking`. `atom` accepts a fixed `&'static str`; for a
 name supplied at runtime, use
@@ -120,8 +120,9 @@ When a short Rust operation should be callable directly from BEAM, follow
 `dreamvm` BIF surface, typed resources, reductions, and the alternative
 Rustler compatibility path.
 
-The [complete source](../../examples/native-counter/src/main.rs) adds a second
-request, a typed cast, and an automated test.
+The [complete native-counter example](../../examples/native-counter/) splits
+the counter protocol (`src/counter.rs`) from VM startup (`src/main.rs`), and
+adds a second request, a typed cast, and an automated test.
 
 After [installing `dreamvm`](install.md), create a standalone Rust project:
 
@@ -142,13 +143,11 @@ The host-facing API has four main pieces:
 - `Vm` owns one running VM, its runtime resources, and its shutdown.
 - `VmConfig` chooses Tokio ownership, scheduler count, thread-home admission,
   process and atom limits, and shutdown policy. BEAM-capable builds also
-  configure code paths, runtime contents, and the `erl`-style command line
-  there. A VM starts two scheduler threads; `schedulers(n)` or
-  `scheduler_topology(SchedulerTopology::new(n)?)` changes that.
-  `SchedulerTopology::with_online(total, online)` starts only `online` of them,
-  as `erl +S Total:Online` does, and `erlang:system_flag(schedulers_online, N)`
-  brings more online later. The count does not change the execution contract
-  of native async, thread, or fiber process homes.
+  configure code paths, runtime contents, and command-line flags there. By
+  default a VM starts two scheduler threads; `schedulers(n)` changes the total,
+  and `SchedulerTopology::with_online(total, online)` reserves `total` workers
+  while starting with `online` active (see
+  [VM tuning](../reference/operations/vm-tuning.md)).
 - `Node` is the cloneable handle host tasks and threads use to spawn, call,
   send, and evaluate within the VM.
 - `ProcessHandle` identifies a process together with the VM that created it.
@@ -165,40 +164,44 @@ host-side calls and sends because it keeps the VM association. Use
 routed through that node. It does not check liveness; a pid of another node or
 another incarnation of this one returns `PidScopeError::NotLocal`.
 
-Use `Atom::known("name")` for fixed names written in the program. For a name
+Use `atom("name")` for fixed names written in the program. For a name
 chosen at runtime, call `node.intern_atom(name)` so it is admitted through that
 VM's atom quota.
 
-## Choose the dependency feature
+## Choose a compilation profile
 
-Use the default dependency when the application may run BEAM modules:
+Start with the default `full` profile when the application runs Erlang, Elixir,
+or Gleam modules alongside Rust:
 
 ```toml
 [dependencies]
 dreamvm = { path = "../dreamvm/crates/dreamvm" }
 ```
 
-Use the Rust-only process runtime when the application does not load or execute
-BEAM code:
+When your application uses only Rust processes, select the `actors` profile
+(add `fiber` if you also use `ProcessSpec::fiber`, `cluster` for multi-node
+Erlang distribution, or `grains` for durable virtual actors):
 
 ```toml
 [dependencies]
-dreamvm = {
-  path = "../dreamvm/crates/dreamvm",
-  default-features = false,
-  features = ["native-processes"]
-}
+dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, features = ["actors"] }
 ```
 
-`native-processes` keeps local pids, mailboxes, links, monitors, registered
-names, supervision, embedding, introspection, and the async, thread, and fiber
-process homes. It omits bytecode execution, BIF implementations, ETS, ports,
-distribution, code loading, and runtime bundles.
+The four profiles on `dreamvm` are additive:
 
-The default `beam` feature includes `native-processes` and runs BEAM code on
-the selected process heap. If any
-dependency enables `beam`, normal Cargo feature unification produces a
-BEAM-capable build.
+- `actors`: local pids, mailboxes, links, monitors, registered names,
+  supervision, and Tokio async and OS-thread process homes (add `fiber` for
+  coroutine fibers). `actors` does not include bytecode execution, ETS, ports,
+  or code loading; choose `beam-core` or `full` for those.
+- `actors, cluster`: adds multi-node Erlang distribution over TCP (`tls` and
+  `quic` opt-in).
+- `beam-core`: synchronous, Tokio-free BEAM bytecode execution and
+  `ScriptSandbox`.
+- `full` (default): includes `actors`, `fiber`, `cluster`, `grains`, full OTP
+  29 and Elixir execution, Cranelift JIT/AOT, mTLS, and Rustler compatibility.
+
+If any dependency in your Cargo graph enables `full`, normal Cargo feature
+unification produces a full BEAM-capable build.
 
 This Cargo choice and the VM's runtime contents are separate:
 
@@ -256,7 +259,7 @@ use. There is no second transport format.
 
 `Vec<u8>` follows the generic list rule. Use `Bytes` when the protocol expects
 a binary. A derived field with an intentional byte list can declare
-`#[term(byte_list)]`. The selected codec accepts owned Rust values as sources
+`#[term(byte_list)]`. The codec accepts owned Rust values as sources
 and returns owned decoded values; an arbitrary BEAM result remains an
 `OwnedTerm` until the caller chooses how to inspect or decode it.
 
@@ -314,7 +317,7 @@ toolchain-managed installations without discovering them from `PATH`.
 
 Inline compilation is convenient for protocol tests, but code compiled inside
 DREAM is not an independent compatibility reference. When behavior must match
-C BEAM, use committed `.beam` fixtures built by the selected OTP toolchain and
+C BEAM, use committed `.beam` fixtures built by the pinned OTP toolchain and
 replay an oracle captured from that same toolchain.
 
 The [interop testing](../../examples/interop-testing/) example shows
@@ -322,7 +325,8 @@ both paths and the missing-toolchain diagnostic.
 
 ## Add BEAM code deliberately
 
-With the default `beam` feature, choose how the VM receives its modules:
+With the default `full` profile (or `beam-core`), choose how the VM receives
+its modules:
 
 - add filesystem library directories for development;
 - install an immutable `RuntimeBundle` for an embedded application; or
@@ -354,13 +358,18 @@ BEAM monitor wait rather than Rust join ownership: an already-gone process
 returns `noproc`, and dropping the wait future removes the monitor without
 stopping the target.
 
-Call `Vm::stop` for bounded graceful shutdown. Dropping `Vm` performs
-immediate teardown instead. Dropping a host-side `Node::call` future removes
-its reply wait without stopping the target. Dropping an admitted
-`AsyncCtx::call` retires its alias and monitor while keeping its caller and the
-target alive. Dropping a dispatched apply or generated process-import future
-keeps the existing process-terminal cancellation policy. Use caught BEAM
-calls when the caller should handle an exception and continue.
+Call `Vm::stop` for bounded graceful shutdown; dropping `Vm` performs immediate
+teardown instead. When an async future is dropped before completing, the
+effect depends on what owns the call:
+
+| Operation dropped | What happens to the caller | What happens to the target |
+| --- | --- | --- |
+| Host-side `Node::call` | Reply wait is removed cleanly | Target keeps running accepted work |
+| Process-side `AsyncCtx::call` | Request monitor and alias are cleaned up; caller stays alive | Target keeps running accepted work |
+| Dispatched `apply` or `#[import(process)]` | Cancels the calling process | In-flight BEAM work ends with the calling process |
+
+Use caught BEAM calls (`apply_caught`) when the caller should handle a BEAM
+exception and continue instead of exiting.
 
 DREAM catches unwinding panics at supported native boundaries and converts
 them into a BEAM exception or process exit. The final binary must use

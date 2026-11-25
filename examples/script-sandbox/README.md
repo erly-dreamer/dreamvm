@@ -1,13 +1,24 @@
 # Run untrusted BEAM scripts in `ScriptSandbox`
 
-**Why this matters.** You can evaluate compiled Erlang or Elixir rules inside a
-Rust application on the calling thread with zero Tokio runtime, zero background
-scheduler threads, and strict capability, fuel, atom, and memory bounds.
+**Why this matters.** When a Rust service evaluates user-supplied formulas,
+pricing rules, or data transforms, you want strict limits on what that code can
+touch and how much CPU or memory it can spend. `ScriptSandbox` runs compiled
+Erlang or Elixir modules synchronously on the calling Rust thread with
+explicit capability allowlists plus hard CPU fuel, atom, and memory bounds.
 
 This example embeds a small Erlang pricing module directly in a Rust binary
-using only `dreamvm` with `default-features = false` and `features = ["beam-core"]`.
-The dependency graph includes no `tokio`, `mio`, `corosensei`, `ring`, or C
-libraries.
+using DREAM's lightweight `beam-core` profile
+(`default-features = false, features = ["beam-core"]`).
+
+## File Map
+
+| File | Role | What it contains |
+| --- | --- | --- |
+| [`fixtures/pricing_rules.erl`](fixtures/pricing_rules.erl) | **BEAM Domain Code** | Erlang pricing rules plus test functions (`spin/1`, `try_binary_bomb/1`) that exercise sandbox limits |
+| [`src/main.rs`](src/main.rs) | **DREAM / Host Entrypoint** | Configures `ScriptSandbox` (`SandboxSurface::PureScript`) and invokes the Erlang rules from Rust |
+| [`fixtures/pricing_rules.beam`](fixtures/pricing_rules.beam) | **Compiled Fixture** | Precompiled BEAM bytecode embedded into the Rust binary |
+| [`tests/smoke.rs`](tests/smoke.rs) | **Test Scaffolding** | Copies the built binary into a clean directory and verifies exact sandbox output |
+| [`Cargo.toml`](Cargo.toml) | **Build Scaffolding** | Minimal manifest enabling only `dreamvm`'s `beam-core` profile |
 
 ## What it checks
 

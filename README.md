@@ -31,7 +31,7 @@ complete repair.
 Existing approaches to combining Rust and BEAM (NIFs, ports, and sidecars) all
 keep Rust outside the process model, so it cannot be supervised, linked, or
 addressed by pid. DREAM puts Rust code inside it, compiled as safe Rust on top
-of a `#![forbid(unsafe_code)]` micro-core VM.
+of DREAM's micro-core VM.
 
 |                      | NIF       | Port      | Sidecar   | DREAM    |
 |----------------------|-----------|-----------|-----------|----------|
@@ -43,35 +43,38 @@ of a `#![forbid(unsafe_code)]` micro-core VM.
 | Call overhead        | ~0        | Pipe      | Network   | Message  |
 | Distribution         | No        | No        | Manual    | Built-in |
 
-Key runtime and tooling capabilities built into DREAM:
+What you can build with DREAM:
 
-- **Tiered Cranelift JIT and static `.text` AOT.** Functions tier up dynamically
-  through Cranelift JIT compilation with mid-turn OSR, or compile ahead of time
-  into static `.text` object files via `dreamvm build --codegen aot|aot-only|aot-closed`
-  (omitting Cranelift and `memmap2` in `aot-only` for W^X-locked targets), paired
-  with `--shake=modules|deep` dead-code elimination and `.rodata` boot snapshots.
-- **Safe-Rust native boundary.** All seven `dreamvm-core-*` VM crates enforce
-  `#![forbid(unsafe_code)]`. Rust functions (`#[bif]`) and supported Rustler
-  `0.37.4` NIFs link statically into the binary with zero dynamic C `.so`
-  loading (`dlopen`).
-- **Durable virtual actors (`dreamvm::grain` and `:dreamvm_grain`).** Identity-addressed
-  virtual actors (`{GrainType, GrainId}`) activate lazily on first message
-  arrival, passivate when idle, separate consistent-hash arbitration from
-  directory residence to avoid topology migration storms, fence stale zombies
-  with monotonic `GrainEpoch`s and quorum leases, run cycle-safe `CallChain`
-  reentrancy, and replay `DurabilityMode::Journal` side effects deterministically.
-- **Capability-gated in-process isolates (`dreamvm::sandbox`).** Multi-tenant
-  BEAM workloads run inside `ScriptSandbox` and `SandboxedIsolate` instances
-  sharing an immutable `PrevalidatedBootImage` while enforcing
-  `IsolateMemoryQuota`, bounded atom deltas (`IsolateAtomDeltaPolicy`),
-  `IsolateFuelBudget`, and default-deny `VirtualIoRealm` policies.
-- **Deterministic simulation and time-travel debugging.** `dreamvm test --sim`
-  runs multi-node BEAM clusters deterministically on one thread with virtual-clock
-  timeout compression and `ddmin` schedule shrinking into `.sim.cbor` artifacts,
-  and `dreamvm debug dap` supports `ShadowRing` frames, `stepBack`,
-  `dreamvm incident export`, and `dreamvm bisect`.
-- **Interactive Rust + BEAM reload.** `dreamvm dev` reloads changed `.beam` modules
-  and Rust crates together with layout-checked native state survival.
+- **Fast BEAM execution and standalone native binaries.** Erlang and Elixir
+  modules compile dynamically with a tiered Cranelift JIT, or ahead of time
+  into standalone binaries with dead-code elimination and fast boot snapshots
+  for locked-down environments that disallow runtime JIT code generation
+  (`dreamvm build --codegen aot`; see the [assembly guide](docs/guides/assembly.md)).
+- **Safe-Rust native extensions without dynamic `.so` loading.** Five of
+  DREAM's seven `dreamvm-core-*` crates enforce `#![forbid(unsafe_code)]`
+  crate-wide, while `dreamvm-core-heap` and `dreamvm-core-jit` enforce
+  `#![deny(unsafe_code)]` outside their narrow audited allocator and
+  native-code entry modules. Native Rust functions and supported Rustler NIFs
+  compile and link statically right into your binary.
+- **Durable keyed virtual actors (grains).** Model accounts, workflows, device
+  twins, or sessions by logical ID in Rust, Elixir, or Erlang. Grains wake on
+  first message, passivate when idle, prevent deadlocks on reentrant call
+  chains, survive crashes with deterministic side-effect replay, and migrate
+  cleanly across cluster nodes. See the
+  [durable grains guide](docs/guides/durable-grains.md).
+- **Capability-gated script sandboxes.** Run untrusted or multi-tenant Erlang
+  and Elixir rules inside a Rust application with explicit capability allowlists
+  plus hard CPU, memory, atom, and virtual I/O limits. See the
+  [script sandbox guide](docs/guides/script-sandbox.md). The sandbox limits
+  what BEAM bytecode can call and consume inside your process; it is not an OS
+  security boundary, so run hostile native code in a separate OS process.
+- **Deterministic cluster simulation and time-travel debugging.** Reproduce
+  multi-node races on a single thread with virtual time and automatic failure
+  shrinking (`dreamvm test --sim`), step backward through failures in a
+  debugger (`dreamvm debug dap`), and export self-contained incident bundles.
+- **Live Rust and BEAM reload.** `dreamvm dev` reloads changed `.beam` modules
+  and Rust crates together while preserving native process state across safe
+  layout checks.
 
 ### Who is this for?
 
@@ -134,9 +137,8 @@ count: 50
 shutdown: Drained
 ```
 
-The example uses DREAM's native process model with no Erlang or Elixir runtime
-linked (`actors` profile: pids, mailboxes, supervision, and all three process
-homes). `just gate` checks both the program and its dependency graph.
+The example uses DREAM's `actors` profile (pids, mailboxes, links, monitors,
+supervision, and async/thread process homes; add `fiber` for coroutine fibers).
 
 After [building and installing `dreamvm`](docs/guides/install.md), create a new native
 project with the same capability:
@@ -164,29 +166,33 @@ These starters include the language project, a typed Rust service, and the
 
 ### Four compilation profiles (`dreamvm`)
 
-Start from the unified `dreamvm` crate and select only the capabilities your
-binary needs:
+Start from the unified `dreamvm` crate and enable only the capabilities your
+application uses. Until the crates are published to crates.io, external
+projects select **one** profile using
+`path = "<dreamvm-checkout>/crates/dreamvm"` (or scaffold a standalone project
+with `dreamvm new --native`):
 
 ```toml
-# 1. Pure-Rust local supervised actors (0 BEAM bytecode, 0 JIT, 0 C deps)
-dreamvm = { version = "0.1", default-features = false, features = ["actors"] }
+[dependencies]
+# 1. Local supervised Rust actors (add "fiber" for coroutine fibers, "grains" for virtual actors)
+dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, features = ["actors"] }
 
-# 2. Multi-node distributed pure-Rust actors (TCP Erlang dist + supervision, 0 C deps)
-dreamvm = { version = "0.1", default-features = false, features = ["actors", "cluster"] }
+# 2. Multi-node distributed Rust actors over Erlang distribution
+# dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, features = ["actors", "cluster"] }
 
-# 3. Minimal embedded / sandboxed BEAM interpreter (CoreVm isolates, AOT, unikernels)
-dreamvm = { version = "0.1", default-features = false, features = ["beam-core"] }
+# 3. Embedded synchronous BEAM interpreter and ScriptSandbox
+# dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, features = ["beam-core"] }
 
-# 4. Full OTP 29 + Elixir + Cranelift JIT + mTLS + Rustler SDK (default)
-dreamvm = "0.1"
+# 4. Full OTP 29, Elixir, Cranelift JIT/AOT, mTLS, grains, and Rustler SDK (default)
+# dreamvm = { path = "../dreamvm/crates/dreamvm" }
 ```
 
-| Profile | Native processes & supervision | Multi-node distribution | `.beam` execution | C toolchain (`cc`) |
+| Profile | Native processes and supervision | Multi-node distribution | `.beam` execution | Build toolchain |
 | --- | --- | --- | --- | --- |
-| `actors` | Yes (`tokio` by default) | No | No | None (100% pure Rust) |
-| `actors, cluster` | Yes (`tokio`) | Yes (pure-Rust TCP; `tls`/`quic` opt-in) | No | None over TCP |
-| `beam-core` | Sync `ScriptSandbox` (`tokio` opt-in) | Opt-in (`cluster`) | Yes (pure-Rust `zlib-rs`) | None (100% pure Rust) |
-| `full` (default) | Yes (`+ fiber`) | Yes (`+ mTLS` / optional `quic`) | Yes (`+ jit` / `aot`) | Yes (`ring`, `zstd`, `jemalloc`) |
+| `actors` | Yes (Tokio async and OS threads; add `fiber` for fibers) | No | No | Rust only |
+| `actors, cluster` | Yes (Tokio async and OS threads) | Yes (TCP; `tls` and `quic` opt-in) | No | Rust only (`tls` and `quic` add a C toolchain) |
+| `beam-core` | Sync `ScriptSandbox` (Tokio opt-in) | Opt-in (`cluster`) | Yes (interpreter) | Rust only |
+| `full` (default) | Yes (async, thread, and fiber) | Yes (TCP and mTLS; `quic` opt-in) | Yes (JIT and AOT) | Rust plus C toolchain |
 
 To see how Rust processes map onto the runtime, work through the
 [process homes guide](docs/guides/process-homes.md) or run the
@@ -194,23 +200,27 @@ To see how Rust processes map onto the runtime, work through the
 
 ## Choose an example
 
-Each example is a buildable project with an automated test for the behavior it
-teaches.
+Each example is a buildable project with an automated test and a `File Map`
+showing which files are application code versus host scaffolding. Browse the
+progressive tracks in [`examples/README.md`](examples/README.md), or jump
+directly to a scenario:
 
 | If you want to... | Start with | What it shows |
 | --- | --- | --- |
-| Add restart policy to a Rust service | [Native supervision](examples/native-supervision/) | A failed async worker is replaced behind the same registered name, in pure Rust with no Erlang required. |
-| Model keyed entities with durable virtual actors | [Durable grains](examples/durable-grains/) | Lazy identity activation, cycle-safe `CallChain` transfers, deterministic `FsWalGrainStore` effect replay, durable reminders, and schema upcasting in pure Rust. |
-| Evaluate untrusted BEAM rules synchronously | [Script sandbox](examples/script-sandbox/) | Tokio-free `beam-core` rule evaluation under `SandboxSurface::PureScript`, CPU fuel limits, and memory quotas. |
-| Use an existing Tokio runtime | [Tokio host](examples/tokio-host/) | Async startup, calls, and shutdown while DREAM borrows the host runtime. |
-| Choose between async, thread, and fiber processes | [Process homes](examples/process-homes/) | One typed protocol across the three native process styles. |
-| Call Erlang or Elixir functions from Rust | [Calling BEAM](examples/calling-beam/) | Typed imports and dynamic eval, the same call from three process homes, and what each failure looks like in Rust. |
-| Implement an OTP event handler in Rust | [Native event handler](examples/native-event-handler/) | Scoped Rust callbacks with state and lifecycle owned by the real OTP gen_event process. |
-| Call Erlang from Rust and Rust from Erlang | [Embedded rules](examples/embedded-rules/) | A small Erlang application compiled and embedded by Cargo with DREAM's minimal runtime. |
-| Develop and reload Elixir from a Rust host | [Embedded Elixir](examples/embedded-elixir/) | Filesystem-backed Elixir code calling a typed Rust service on owned and borrowed Tokio runtimes. |
-| Port a Rustler NIF | [Ported NIF](examples/ported-nif/) | One unchanged Elixir wrapper and a shared corpus on stock BEAM/Rustler and DREAM. |
-| Add Rust to a Gleam application | [Gleam service](examples/gleam-service/) | A Gleam application starts, calls, and stops an OTP-supervised Rust service. |
-| Test a mixed Rust and Erlang component | [Interop testing](examples/interop-testing/) | Live source compilation for small tests and committed `.beam` fixtures with OTP oracle results. |
+| Run your first typed Rust service | [Native counter](examples/native-counter/) | Define a typed request/reply protocol, start DREAM inside Rust, and verify a clean drain. |
+| Add restart policy to a Rust service | [Native supervision](examples/native-supervision/) | A failing async worker is automatically replaced behind the same registered name. |
+| Use an existing Tokio runtime | [Tokio host](examples/tokio-host/) | Async startup, calls, and shutdown while DREAM borrows your application's Tokio runtime. |
+| Choose between async, thread, and fiber processes | [Process homes](examples/process-homes/) | One typed protocol running across all three native process styles with a bounded thread ceiling. |
+| Model keyed entities with durable virtual actors | [Durable grains](examples/durable-grains/) | Keyed virtual actors that wake on demand, survive crashes with deterministic side-effect replay, run durable reminders, and migrate schemas. |
+| Evaluate untrusted BEAM rules synchronously | [Script sandbox](examples/script-sandbox/) | Synchronous BEAM rule evaluation on the calling thread with strict capability allowlists, CPU fuel limits, and memory quotas. |
+| Call Erlang or Elixir functions from Rust | [Calling BEAM](examples/calling-beam/) | Typed imports and dynamic eval across all process homes, deferred replies, and typed Rust failure handling. |
+| Call Erlang from Rust and Rust from Erlang | [Embedded rules](examples/embedded-rules/) | A small Erlang application compiled and embedded by Cargo into a standalone Rust binary. |
+| Develop and reload Elixir from a Rust host | [Embedded Elixir](examples/embedded-elixir/) | Filesystem-backed Elixir code hot-reloading live while calling a typed Rust service on owned or borrowed Tokio runtimes. |
+| Implement an OTP event handler in Rust | [Native event handler](examples/native-event-handler/) | Rust callback functions driving OTP's real `gen_event` manager with crash isolation. |
+| Add Rust to a Gleam application | [Gleam service](examples/gleam-service/) | A Gleam OTP application starting, calling, and cleanly stopping a supervised Rust service. |
+| Test a mixed Rust and Erlang component | [Interop testing](examples/interop-testing/) | Live inline Erlang compilation for fast tests alongside committed `.beam` fixtures checked against an OTP oracle. |
+| Build a Phoenix LiveView in Rust | [Tokenboard](examples/tokenboard/) | Typed Rust LiveView assigns, events, and escaped templates served over real Phoenix HTTP and WebSocket channels. |
+| Port a Rustler NIF | [Ported NIF](examples/ported-nif/) | One unchanged Elixir wrapper and Rustler source running on both stock OTP and DREAM. |
 
 Rust services linked into a DREAM executable can be started from ordinary
 Erlang, Elixir, or Gleam supervision trees. BEAM callers use the normal
@@ -312,11 +322,11 @@ just gate
 just preflight
 ```
 
-`just gate` is required before each commit. `just preflight` prepares and
-verifies its release prerequisites, then runs the full workspace build, nextest
-suite, doctests, Rust SDK consumer modes, launcher differential, and integrity
-checks. A fresh checkout needs one toolchain setup command before the first
-preflight:
+`just gate` checks integrated candidates before landing; `just preflight` runs
+the full local CI sweep (preparing and verifying release prerequisites, then
+running the workspace build, nextest suite, doctests, Rust SDK consumer modes,
+launcher differential, and integrity checks). A fresh checkout needs one
+toolchain setup command before the first preflight:
 
 ```console
 mise install

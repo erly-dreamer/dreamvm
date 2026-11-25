@@ -1,6 +1,6 @@
 # Messages and terms
 
-Rust and BEAM code exchange BEAM terms — atoms, integers, binaries, lists,
+Rust and BEAM code exchange BEAM terms: atoms, integers, binaries, lists,
 tuples, and maps. A Rust type that crosses a process boundary needs a mapping
 onto one of those shapes, and DREAM's codec derives generate it. This guide
 covers the mapping, the choices it leaves you, and what to do when the shape is
@@ -33,8 +33,8 @@ The default map representation is the forgiving one: extra keys are ignored on
 decode, and optional fields that are missing decode as `None`. That tolerance
 is what you want for configuration and for protocols that will grow.
 
-When the protocol is a fixed-shape record — the sort of thing Erlang code
-pattern-matches on positionally — use `#[term(tuple)]`:
+When the protocol is a fixed-shape record, the sort of thing Erlang code
+pattern-matches on positionally, use `#[term(tuple)]`:
 
 ```rust
 # use dreamvm::prelude::*;
@@ -63,7 +63,7 @@ project.
 
 | Rust | BEAM |
 | --- | --- |
-| `u64`, `i64`, `u32`, … | integer |
+| `u64`, `i64`, `u32`, ... | integer |
 | `String` | UTF-8 binary |
 | `Vec<T>` | proper list |
 | `Bytes` | binary |
@@ -72,12 +72,17 @@ project.
 | `bool` | `true` / `false` |
 
 `Bytes` matters more than it looks. `Vec<u8>` is a `Vec<T>` and encodes as a
-list of integers — correct, but far larger and slower than the binary you
+list of integers: correct, but far larger and slower than the binary you
 probably meant. Use `Bytes` for binary data and `Vec<u8>` for the list form.
 A derived field can mark an intentional byte list with `#[term(byte_list)]`.
 
-`Option<T>` is asymmetric inside a derived map: `None` omits the key entirely
-rather than writing `nil`. Decoding accepts both.
+`Option<T>` is asymmetric inside a derived map: `#[derive(Encode)]` always
+omits `None` keys rather than writing `nil` (idiomatic for optional Erlang
+maps). Decoding accepts both an absent key and `nil`. Note for Elixir callers:
+dot syntax (`map.field`) raises `KeyError` when the key is omitted, so Elixir
+consumers should use `Map.get(map, :field)` or `map[:field]`; emitting an
+explicit `:nil` value for a missing field requires a custom `Encode`
+implementation or an explicit enum/atom field.
 For a bare `Option<T>`, only the atom `nil` means `None`; an empty list is
 still a value, so `Some(Vec::new())` round-trips as `[]`.
 
@@ -94,8 +99,8 @@ let ok_reply = (atom("ok"), 42_u64);
 
 `atom` accepts only static strings, which is a deliberate limit. Atoms are
 never garbage collected on the BEAM, so a program that interns them from
-untrusted input can exhaust the atom table — the classic BEAM
-denial-of-service. Restricting the convenient constructor to string literals
+untrusted input can exhaust the atom table (the classic BEAM denial-of-service).
+Restricting the convenient constructor to string literals
 makes that mistake hard to reach by accident.
 
 When a name really is chosen at runtime, `node.intern_atom("...")` does the job
@@ -196,13 +201,13 @@ let value = svc.call_blocking(CounterCall::Increment(5), Duration::from_secs(2))
 ```
 
 The pairing is checked once, at the type definition, instead of at every call
-site — which is the difference between a protocol change breaking the build and
+site, which is the difference between a protocol change breaking the build and
 a protocol change breaking at runtime.
 
 ## What to read next
 
-- [Where the two type systems meet](../concepts/type-systems.md) — why a codec
+- [Where the two type systems meet](../concepts/type-systems.md): why a codec
   exists and where static typing stops.
-- [Messaging](messaging.md) — sending these types between processes.
-- [Typed imports](imports.md) — the same codec applied to BEAM function calls.
-- [Native functions](native-functions.md) — arguments and returns for `#[bif]`.
+- [Messaging](messaging.md): sending these types between processes.
+- [Typed imports](imports.md): the same codec applied to BEAM function calls.
+- [Native functions](native-functions.md): arguments and returns for `#[bif]`.

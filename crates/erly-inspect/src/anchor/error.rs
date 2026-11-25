@@ -89,7 +89,7 @@ pub enum AnchorError<E: std::error::Error + 'static> {
         reason: Box<Term>,
     },
 
-    /// `erly-rpc` did not complete cleanly (badrpc or node-not-connected).
+    /// `erly-dist` RPC did not complete cleanly (badrpc or node-not-connected).
     /// Carries the final [`erly_dist::rpc::Status`] at the point the RPC was
     /// abandoned. `Status::Unknown` means the dist channel closed before
     /// the reply arrived.

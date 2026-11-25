@@ -8,8 +8,8 @@ repository.workspace = true
 publish = true
 description = "OTP release artifacts (.app, .appup, .relup, .boot, sys.config, vm.args, RELEASES), optional tarball walker, and optional project/lockfile discovery."
 
-# Layer 2: OTP release artifacts and project discovery (see
-# crates/xtask/src/check_layers.rs). Zero C dependencies, zero tree-sitter.
+# Layer 2: pure-Rust OTP release artifacts and Mix/rebar3/Gleam project discovery
+# (see crates/xtask/src/check_layers.rs).
 # Surface declared in `docs/crates/erly-release.md`.
 
 [features]

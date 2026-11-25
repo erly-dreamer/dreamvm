@@ -1,9 +1,15 @@
 # Build durable virtual actors (grains)
 
-Define identity-addressed virtual actors ("grains") in Rust, Elixir, or Erlang
-that activate lazily on first message arrival, fence storage writes with
-monotonic epochs, replay side effects deterministically after crashes, and
-passivate cleanly when idle.
+Many backend services manage thousands or millions of keyed stateful entities:
+financial accounts, workflow sagas, IoT device twins, or user sessions. Managing
+process startup, lock tables, cluster routing, crash recovery, and idle cleanup
+for every entity by hand is error-prone.
+
+DREAM virtual actors ("grains") let you address an entity directly by its
+logical identity (such as `("wallet_grain", "acct-alice")`) in Rust, Elixir, or
+Erlang. DREAM wakes the grain on first message, serializes its state changes,
+protects storage against stale duplicates, replays recorded side effects after
+a crash, and passivates idle grains automatically.
 
 For the architectural model, failure-mode comparison against userland OTP
 registries, and eight workload archetypes, read
@@ -13,8 +19,8 @@ signature and error variant, see the
 
 ## Run the checked example
 
-Run the standalone payment ledger saga example on DREAM's pure-Rust `actors` +
-`grains` profile:
+Run the standalone payment ledger saga example on DREAM's `actors` + `grains`
+profile:
 
 ```console
 mise exec -- cargo run --manifest-path examples/durable-grains/Cargo.toml
@@ -35,25 +41,28 @@ complete project and tests.
 
 ## Choose a Cargo profile
 
-Enable `grains` alongside the runtime profile your binary needs:
+Enable `grains` alongside the runtime profile your binary needs. Until the
+crates are published to crates.io, select **one** profile using
+`path = "<dreamvm-checkout>/crates/dreamvm"`:
 
 ```toml
-# 1. Pure-Rust local grains (async GrainSpec + sync SyncGrainSpec; 0 .beam, 0 JIT, 0 C deps)
-dreamvm = { version = "0.1", default-features = false, features = ["actors", "grains"] }
+[dependencies]
+# 1. Local Rust grains (async GrainSpec and sync SyncGrainSpec)
+dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, features = ["actors", "grains"] }
 
-# 2. Pure-Rust distributed grains (adds 128-vnode cluster ring, quorum leases, live migrate_to)
-dreamvm = { version = "0.1", default-features = false, features = ["actors", "cluster", "grains"] }
+# 2. Multi-node clustered Rust grains (quorum leases and live migration)
+# dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, features = ["actors", "cluster", "grains"] }
 
-# 3. Tokio-free embedded BEAM + Rust grains (SyncGrainSpec + :dreamvm_grain; 0 tokio, 0 C deps)
-dreamvm = { version = "0.1", default-features = false, features = ["beam-core", "grains"] }
+# 3. Embedded synchronous BEAM and Rust grains (SyncGrainSpec and :dreamvm_grain)
+# dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, features = ["beam-core", "grains"] }
 
-# 4. Full polyglot OTP + Elixir + Cranelift JIT + clustered Rust & BEAM grains (default)
-dreamvm = "0.1"
+# 4. Full polyglot OTP, Elixir, Cranelift JIT, and clustered Rust + BEAM grains (default)
+# dreamvm = { path = "../dreamvm/crates/dreamvm" }
 ```
 
 When both Rust `GrainSpec` types and BEAM `dreamvm_grain` / `DreamVm.Grain`
-modules run in the `full` profile, they share the same `GrainDirectory`,
-consistent-hash arbiter ring, `ChainId` call trees, and fenced storage.
+modules run in the `full` profile, they share the same grain directory, cluster
+routing, call-chain tracking, and fenced storage.
 
 ## Write an async `GrainSpec` in Rust
 
@@ -210,18 +219,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Key `GrainCtx` operations
 
 - `ctx.state(|s| ...)` and `ctx.update(|s| ...)`: synchronous closures for
-  reading and mutating state. Every `update` increments `ctx.state_rev()`.
-- `ctx.call_grain::<Target, _>(&id, req).await`: calls another grain, forwarding
-  `ctx.chain_id()` for deadlock-free `CallChain` cycles, minting a deterministic
-  `RequestId`, and recording an `EffectCompletion` entry in `Journal` mode.
+  reading and mutating state safely without holding a borrow across `.await`.
+- `ctx.call_grain::<Target, _>(&id, req).await`: calls another grain while
+  forwarding the active call chain for deadlock-free `A -> B -> A` reentrancy,
+  minting a deterministic `RequestId`, and recording the reply in `Journal`
+  mode.
 - `ctx.effect(|| -> Result<T, GrainError> { ... })` and `ctx.now_ms()`: execute
   a synchronous external side effect or read epoch milliseconds once during live
   execution and return the logged value verbatim during crash replay.
 - `ctx.persist()`: writes an immediate fenced snapshot (`DurabilityMode::Snapshot`),
-  or logs a checkpoint marker and compacts the WAL into a fresh snapshot when
-  the current turn commits (`DurabilityMode::Journal`).
+  or compacts the journal into a fresh snapshot when the current turn commits
+  (`DurabilityMode::Journal`).
 - `ctx.schedule_reminder(name, schedule, payload)` and
-  `ctx.cancel_reminder(reminder_id)`: manage `ReminderId`-keyed durable timers
+  `ctx.cancel_reminder(reminder_id)`: manage durable timers
   (`ReminderSchedule::OneShot { due_epoch_ms }` or
   `ReminderSchedule::Repeating { next_due_epoch_ms, interval_ms }`).
 - `ctx.deactivate_on_idle()`: requests clean passivation once the current turn
@@ -375,7 +385,7 @@ handle_cast(passivate_now, Count) ->
     {noreply, Count}.
 ```
 
-### `:dreamvm_grain` runtime functions and `state_rev` reentrant safety
+### `:dreamvm_grain` runtime functions and reentrant state safety
 
 `:dreamvm_grain` (mirrored on `DreamVm.Grain`) provides:
 
@@ -388,40 +398,40 @@ handle_cast(passivate_now, Count) ->
 - `cast({GrainType, GrainId}, Message)`: send an asynchronous cast, waking the
   grain if cold.
 - `state()` and `put_state(NewState)`: read or update the actor-owned state cell
-  during a turn, incrementing `state_rev`.
+  during a turn.
 - `persist()` and `persist(NewState)`: write a fenced snapshot mid-turn.
 - `effect(Label, Fun)`: execute `Fun` once when live and replay its recorded
   return value during `journal` crash recovery.
 - `schedule_reminder(Name, Schedule, Payload)` and `cancel_reminder(ReminderId)`:
-  manage durable `ReminderId` timers from inside a grain turn.
+  manage durable timers from inside a grain turn.
 - `passivate()`: request cooperative passivation after the current turn commits.
 - `drain(TargetNode)`: migrate active local grains smoothly to `TargetNode`
-  behind the `HandoffFlushed` FIFO barrier.
+  without dropping queued calls or casts.
 - `rewrite(GrainType)`: compact stored old-schema snapshots and journals to the
   current code schema in bounded background batches.
 - `info()` and `info(GrainType)`: inspect active counts, activation rates,
-  `StaleEpoch` kills, reminder backlogs, and hot grains.
+  stale-epoch fencing counts, reminder backlogs, and hot grains.
 
-**Reentrant `state_rev` rule on BEAM:** under `reentrancy => none`, only one
-turn runs at a time, so returning `{reply, Reply, NewState}` works just like
-`gen_server`. Under `reentrancy => call_chain` or `interleave`, a reentrant turn
-may update the grain's state while an outer turn is awaiting an outbound
-`:dreamvm_grain.call/3`. Commit pre-call changes with `:dreamvm_grain.put_state/1`,
-reload post-call state with `:dreamvm_grain.state/0` (and return `{reply, Reply}`),
-or return `{call_and_continue, Target, Req, Timeout, Tag}` to resume inside
-`handle_continue({Tag, OutRes}, LatestState)`. If `state_rev` advanced during an
-outbound call and the outer handler returns a 3-tuple
-`{reply, Reply, StaleState}` without having reloaded `:dreamvm_grain.state/0`,
-the host rejects the lost update with
+**Avoiding lost updates during reentrant BEAM calls:** under
+`reentrancy => none`, only one turn runs at a time, so returning
+`{reply, Reply, NewState}` works just like `gen_server`. Under
+`reentrancy => call_chain` or `interleave`, a nested reentrant call may update
+the grain's state while an outer turn is awaiting an outbound
+`:dreamvm_grain.call/3`. Commit pre-call changes with
+`:dreamvm_grain.put_state/1`, reload the latest state with
+`:dreamvm_grain.state/0` (and return `{reply, Reply}`), or return
+`{call_and_continue, Target, Req, Timeout, Tag}` to resume inside
+`handle_continue({Tag, OutRes}, LatestState)`. If the state revision changed
+while the outer call was suspended and the handler tries to overwrite it with a
+stale 3-tuple `{reply, Reply, StaleState}`, DREAM rejects the lost update with
 `{error, {reentrant_state_conflict, StartRev, CurrentRev}}` (Elixir
 `{:error, {:reentrant_state_conflict, start_rev, current_rev}}`).
 
 ### Call BEAM grains from Rust (`call_dynamic_grain` and `cast_dynamic_grain`)
 
 Rust host code and `GrainSpec` handlers can call or cast BEAM-implemented
-(`dreamvm_grain` and `DreamVm.Grain`) or dynamically-named grains by
-`(grain_type, id)` while preserving causal `ChainId` propagation and
-`EffectCompletion` journal replay:
+(`dreamvm_grain` and `DreamVm.Grain`) or dynamically named grains by
+`(grain_type, id)` while preserving call-chain propagation and journal replay:
 
 ```rust,no_run
 use dreamvm::grain::{GrainCtx, GrainError, GrainSpec};
@@ -449,18 +459,16 @@ async fn call_beam_from_grain<G: GrainSpec>(ctx: &GrainCtx<G>) -> Result<i64, Gr
 
 ### Built-in and custom storage adapters
 
-- `InMemoryGrainStore::new()`: lock-striped in-memory store with fault-injection
-  hooks (`MemFaultInjector`) for unit tests and deterministic simulations.
+- `InMemoryGrainStore::new()`: in-memory store with fault-injection support for
+  unit tests and deterministic simulations.
 - `FsWalGrainStore::open(root)` / `FsWalGrainStore::open_with_config(root, FsWalConfig)`:
-  pure-Rust persistent store using `64` lock-striped shards, `CRC32`-framed
-  append-only WAL segments (`GWAL`), torn-tail startup recovery, and atomic
-  temp-write + `sync_all` + `rename` snapshots (`GSNP`) with automatic WAL
-  compaction on snapshot prune.
+  built-in persistent filesystem store with checksummed write-ahead logs,
+  torn-tail crash recovery, atomic snapshots, and automatic log compaction.
 - Custom `GrainStorageAdapter`: implement `fence_bump_and_load`, `put_snapshot`,
   `append_journal`, reminder persistence, and branch persistence against SQLite,
   PostgreSQL, or FoundationDB while preserving DREAM's epoch-fencing contract.
 
-### Multi-node clusters and live teleportation
+### Multi-node clusters and live migration
 
 In distributed builds (`features = ["actors", "cluster", "grains"]` or `full`),
 attach cluster grain routing to each `NamedVm` and pass the configured voter
@@ -482,10 +490,9 @@ async fn wire_cluster_member(
 
 To move a live resident grain to another node before maintenance without
 dropping concurrent calls or casts, call `grain_ref.migrate_to(&target_node).await?`
-from Rust or `:dreamvm_grain.drain(target_node)` from BEAM. State transfers in
-bounded `<= 64 KiB` frames (`[RawWord]` fast-lane slices for eligible pure-data
-BEAM heaps), and `RequestDedupRing` entries travel with the grain so post-move
-retries stay idempotent.
+from Rust or `:dreamvm_grain.drain(target_node)` from BEAM. Recent request
+deduplication history travels with the grain so post-move retries remain
+idempotent.
 
 ### Inspect live grains (`dreamvm top --grains`)
 
@@ -499,8 +506,31 @@ dreamvm top --grains
 dreamvm top --grains --json --node api@127.0.0.1 --cookie local-dev
 ```
 
-`--grains` surfaces registered grain types, active resident and forwarder-stub
-counts, total activations and passivations, fast-lane `[RawWord]` vs. portable
-ETF restore counts, `ActivationSemaphore` in-flight and queued wakes, active
-durable reminders, `StaleEpoch` and quorum-lease kills, and hot grains by turns,
-mailbox depth, reductions, and memory.
+`--grains` reports registered grain types, active resident and forwarder counts,
+total activations and passivations, active durable reminders, stale-epoch and
+quorum-lease fencing events, and hot grains ranked by turns, mailbox depth,
+reductions, and memory.
+
+## Optional internals: storage layout, fast-lane transfer, and metrics
+
+The details below are implementation mechanics; you do not need them to author
+or operate grains.
+
+- **Filesystem storage format (`FsWalGrainStore`):** Uses 64 lock-striped
+  shards, `CRC32`-framed append-only WAL segments (`GWAL`), torn-tail startup
+  truncation, and atomic temp-write + `sync_all` + `rename` snapshot files
+  (`GSNP`) with automatic WAL compaction on snapshot prune. `InMemoryGrainStore`
+  exposes `MemFaultInjector` hooks for unit tests and deterministic simulations.
+- **Reentrancy and fencing primitives:** Reentrant async `GrainCtx::update` and
+  BEAM grain state updates (`:dreamvm_grain.put_state/1`) increment an internal
+  `state_rev` counter (`SyncGrainCtx::update` mutates guarded state
+  synchronously without reentrancy interleaving); outbound `call_grain` calls
+  forward `ctx.chain_id()` (`ChainId`) and log `EffectCompletion` entries in
+  `Journal` mode; `StaleEpoch` and quorum-lease checks fence superseded
+  incarnations.
+- **Live migration and metrics:** Live migration streams state behind a
+  `HandoffFlushed` FIFO barrier in bounded `<= 64 KiB` frames (`[RawWord]`
+  fast-lane slices for eligible pure-data BEAM heaps, falling back to portable
+  ETF), carrying `RequestDedupRing` entries with the grain. `dreamvm top --grains`
+  also exposes fast-lane vs. ETF restore counters and `ActivationSemaphore`
+  in-flight and queued wake depth.

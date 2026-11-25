@@ -32,8 +32,9 @@ Continue with [typed imports](imports.md) and
 
 ## Start here
 
-- [Getting the source](getting-the-source.md): clone both repositories, install
-  the pinned toolchains, and run something. Start here on a fresh machine.
+- [Getting the source](getting-the-source.md): clone the repository, install
+  the pinned toolchains, and run your first command. Start here on a fresh
+  machine.
 - [Your first DREAM service](getting-started.md): define a typed protocol,
   implement a gen server in Rust, start the VM, and call it. Start here if you
   have not written DREAM code before.
@@ -55,12 +56,12 @@ share the same terms, pids, and processes.
 
 - [Call BEAM code from Rust](calling-beam-from-rust.md): run Erlang, Elixir, or
   Gleam functions from Rust and get typed values back.
-- [Call Rust from BEAM code](calling-rust-from-beam.md): link lexical application callbacks and
-  activate supported Rustler wrappers.
+- [Call Rust from BEAM code](calling-rust-from-beam.md): link Rust application
+  functions and activate supported Rustler wrappers.
 - [Typed imports](imports.md): declare stable, checked Rust signatures for the
   BEAM functions you call often.
-- [Native functions](native-functions.md): selected `#[bif]` codec and resource
-  evidence, scheduling rules, and deployment status.
+- [Native functions](native-functions.md): write `#[bif]` functions with typed
+  arguments, native resources, and scheduling rules.
 
 ## Build processes and protocols
 
@@ -76,12 +77,11 @@ share the same terms, pids, and processes.
   reasons, links, monitors, trapped exits, and graceful shutdown.
 - [Supervision](supervision.md): restart policies, child specs, registered
   names, and dynamic children for native Rust processes.
-- [Durable virtual actors (grains)](durable-grains.md): identity-addressed
-  Rust `GrainSpec`, Tokio-free `SyncGrainSpec`, and Elixir or Erlang
-  `dreamvm_grain` modules with fenced storage, causal `CallChain` reentrancy,
-  and deterministic journal replay.
+- [Durable virtual actors (grains)](durable-grains.md): build keyed stateful
+  entities in Rust, Elixir, or Erlang that wake on demand, survive crashes with
+  deterministic side-effect replay, and run durable reminders.
 - [Shared state](shared-state.md): where data lives when processes share no
-  memory — owner processes, ETS, `persistent_term`, and what Rust can reach.
+  memory (owner processes, ETS, `persistent_term`, and what Rust can reach).
 - [OTP applications](otp-applications.md): the runtime unit that `--start`,
   `[[applications]]`, and `#[app_env]` all refer to.
 
@@ -98,8 +98,8 @@ share the same terms, pids, and processes.
   answers.
 - [Phoenix and LiveView](phoenix-liveview.md): write a typed Rust counter
   view or run the Elixir Phoenix acceptance application.
-- [Migrating Rustler NIFs](migrating-nifs.md): preserve a stock OTP oracle and
-  plan a selected port.
+- [Migrating Rustler NIFs](migrating-nifs.md): keep a stock OTP oracle and port
+  existing Rustler modules to DREAM.
 - [Rustler or DREAM-native?](rustler-vs-native.md): the detailed comparison
   behind that choice. DREAM-native is the default; the shim is for source that
   must also build on standard Erlang/OTP.
@@ -121,9 +121,9 @@ share the same terms, pids, and processes.
   deterministic node failure and network faults.
 - [Test from Erlang, Elixir, or Gleam](testing-from-beam.md): ExUnit, EUnit,
   and Common Test on DREAM with pinned OTP comparisons.
-- [Deterministic simulation](deterministic-simulation.md): multi-node virtual-clock
-  simulation, `SimNetFabric` partitions, `ddmin` counterexample shrinking, and
-  `dreamvm test --sim`.
+- [Deterministic simulation](deterministic-simulation.md): run multi-node
+  clusters on one thread with virtual time, fault injection, automatic
+  counterexample shrinking, and `dreamvm test --sim`.
 - [Acceptance testing](acceptance-testing.md): full-stack tests that build a
   real executable and drive it from outside.
 
@@ -135,15 +135,15 @@ share the same terms, pids, and processes.
   and the clustered registries `pg` and `global`.
 - [Observability](observability.md): logging, flight rings, wait profiles,
   native state inspection, tiered CBOR snapshots, and health probes.
-- [Debugging across BEAM and Rust](debugging.md): `ShadowRing` tail-call
-  history, stitched four-language stacktraces, copy-on-write breakpoints, DAP,
-  and `dreamvm mcp`.
+- [Debugging across BEAM and Rust](debugging.md): tail-call history, stitched
+  multi-language stacktraces, copy-on-write breakpoints, DAP time-travel, and
+  `dreamvm mcp`.
 - [Performance and scheduling](performance.md): reductions, process-home
-  tradeoffs, message shape, and how to benchmark honestly.
+  tradeoffs, message shape, and how to benchmark accurately.
 - [Troubleshooting](troubleshooting.md): build, assembly, and first-run
   failures.
 
-Each of these hands off to a longer operator reference —
+Each of these hands off to a longer operator reference:
 [deployment](../reference/operations/deployment.md), [Mix releases](../reference/operations/mix-releases.md),
 [observability](../reference/operations/observability.md),
 [VM tuning](../reference/operations/vm-tuning.md), [profiling](../reference/operations/profiling.md), and the

@@ -53,8 +53,8 @@
 //! if I vanish" pattern: register cleanup actions on a BEAM peer that fire
 //! automatically when your connection goes away. The BEAM equivalent is a
 //! monitor-linked process that runs a cleanup function on
-//! `{nodedown, Node}`; this crate ships that companion process (bundled as
-//! `.beam` bytes via `erly-companion-beams`) and drives the install, update,
+//! `{nodedown, Node}`; this module ships that companion process (bundled as
+//! `.beam` bytes via `erly_beam::companion`) and drives the install, update,
 //! ping, and cleanup RPCs from Rust.
 //!
 //! If you are coming from the BEAM side: this is like calling `rpc:call/4`
@@ -81,11 +81,11 @@
 //! - [`crate::anchor::min_cleanup_timeout`] - shortest caller-side timeout
 //!   that still lets the companion report cleanup completion.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
-//! - `erly-anchor` - the blocking sibling with the same lifecycle; this
-//!   crate re-uses its wire encoding and reply decoding.
-//! - `erly-companion-beams` - the bundled `.beam` bytes loaded onto the
+//! - `erly_inspect::anchor` - the blocking sibling with the same lifecycle; this
+//!   module re-uses its wire encoding and reply decoding.
+//! - `erly_beam::companion` - the bundled `.beam` bytes loaded onto the
 //!   peer during install.
 //!
 //! ## Runtime stance and limitations

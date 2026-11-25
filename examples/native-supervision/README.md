@@ -1,14 +1,21 @@
-# Native supervision
+# Restart a failed Rust worker
 
 **Why this matters.** Supervision is the pattern that makes Erlang systems
 famous for reliability: instead of trying to handle every possible error inside
 your code, you let a failing process crash and have a supervisor automatically
-restart it. The supervisor enforces rules—how many restarts are allowed in a
-time window (restart intensity), how long a child gets to shut down gracefully,
-and whether to restart on normal exit or only on failure. This means your
-application recovers from transient bugs, resource exhaustion, and unexpected
-states without human intervention, while bounding the damage if something is
-truly broken. This example shows those guarantees working in pure Rust.
+restart it. The supervisor enforces rules (how many restarts are allowed in a
+time window, how long a child gets to shut down gracefully, and whether to
+restart on normal exit or only on failure). This means your application
+recovers from transient bugs, resource exhaustion, and unexpected states
+without human intervention, while bounding the damage if something is truly
+broken. This example shows those guarantees working in pure Rust.
+
+## File Map
+
+| File | Role | What it contains |
+| --- | --- | --- |
+| [`src/main.rs`](src/main.rs) | **DREAM / Domain Code & Entrypoint** | Typed worker protocol, `SupervisorSpec` configuration, restart walkthrough, and unit test |
+| [`Cargo.toml`](Cargo.toml) | **Build Scaffolding** | Dependency manifest enabling `dreamvm`'s `actors` profile |
 
 This example runs a supervised Rust worker in an embedded DREAM VM. The first
 worker is added to a running Rust-authored supervisor, handles one request, and

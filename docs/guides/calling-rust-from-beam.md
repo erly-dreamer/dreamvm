@@ -28,6 +28,11 @@ runs on a scheduler thread. See [Native functions](native-functions.md) for
 reading arguments, building results, exceptions, costs, and NIF wrapper
 registration.
 
+`#[bif(capability = "...")]` records introspection metadata (for `dreamvm mcp`
+and surface catalogs) and does **not** block calls on an ordinary `Vm`; runtime
+BIF restriction uses `SandboxSurface` and `BifVisibilityMask` inside
+[`ScriptSandbox`](script-sandbox.md) and `SandboxedIsolate`.
+
 ## Discoverable companion `.beam` stubs and static spec checks
 
 Pure-Rust `#[bif]` modules can expose synthesized companion `.beam` stubs so

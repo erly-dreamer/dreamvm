@@ -5,6 +5,14 @@ application, hot-reload modules without restarting anything, and have Elixir
 call into Rust services through standard `GenServer.call`. This is the
 development workflow for mixed Rust/Elixir applications.
 
+## File Map
+
+| File | Role | What it contains |
+| --- | --- | --- |
+| [`src/main.rs`](src/main.rs) | **DREAM / Domain Code & Entrypoint** | Typed `PriceEngine` Rust service, inline Elixir pricing module, live reload loop, and `owned` / `lent` Tokio host modes |
+| [`tests/runtime_modes.rs`](tests/runtime_modes.rs) | **Test Scaffolding** | Integration test running both `owned` and `lent` modes and verifying live reload |
+| [`Cargo.toml`](Cargo.toml) | **Build Scaffolding** | Manifest pairing `dreamvm` (`full` profile) with `tokio` for the `lent` runtime mode |
+
 This example starts Elixir inside an embedded DREAM VM, registers a typed Rust
 service, and defines an Elixir module with `Code.compile_string/1`. The Elixir
 module calls the Rust service through `GenServer.call/2`. Compiling the module
@@ -101,8 +109,8 @@ end
 
 The callback boundary completes before suspend replies. New pricing calls wait
 in the original mailbox until resume. This example does not implement
-`inspect_state`, so status honestly reports `'$opaque'` for the Rust fields.
-Add an inspector when the application needs a selected diagnostic value.
+`inspect_state`, so status reports `'$opaque'` for the Rust fields.
+Add an inspector when the application needs a custom diagnostic value.
 The descriptor identifies a native service, not an Erlang callback module.
 A system-request timeout does not revoke an already queued command, so always
 arrange to resume the same PID after inspection.

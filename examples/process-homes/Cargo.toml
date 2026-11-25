@@ -8,4 +8,4 @@ rust-version = "1.100"
 publish = false
 
 [dependencies]
-dreamvm = { path = "../../crates/dreamvm", default-features = false, features = ["native-processes"] }
+dreamvm = { path = "../../crates/dreamvm", default-features = false, features = ["actors", "fiber"] }

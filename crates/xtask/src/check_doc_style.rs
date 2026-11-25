@@ -22,9 +22,9 @@
 //!
 //! ## What this check does
 //!
-//! Scans every tracked markdown file on the ladder (anything under `docs/`,
-//! plus the top-level `*.md` files) and reports each `--` that is prose
-//! rather than one of the collision modes below.
+//! Scans every tracked markdown file on the ladder (anything under `docs/`
+//! or `examples/`, plus the top-level `*.md` files) and reports each `--`
+//! that is prose rather than one of the collision modes below.
 //!
 //! ## Collision modes, all exempt
 //!
@@ -128,7 +128,7 @@ pub fn cmd_check_doc_style() -> Result<(), String> {
     }
 
     let mut msg = String::from(
-        "check-doc-style: the documentation ladder (docs/, top-level *.md) does not use `--` \
+        "check-doc-style: the documentation ladder (docs/, examples/, top-level *.md) does not use `--` \
          as a separator or em-dash substitute.\n\
          Reword the sentence: a comma, a colon, a period, or parentheses. Do not substitute \
          a single `-` or an em-dash.\n\
@@ -142,8 +142,8 @@ pub fn cmd_check_doc_style() -> Result<(), String> {
     Err(msg)
 }
 
-/// Tracked markdown on the documentation ladder: everything under `docs/`,
-/// plus the top-level `*.md` files.
+/// Tracked markdown on the documentation ladder: everything under `docs/`
+/// or `examples/`, plus the top-level `*.md` files.
 fn ladder_files(root: &Path) -> Result<Vec<String>, String> {
     let out = Command::new("git")
         .arg("-C")
@@ -160,7 +160,7 @@ fn ladder_files(root: &Path) -> Result<Vec<String>, String> {
     let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .split('\0')
         .filter(|s| !s.is_empty())
-        .filter(|s| s.starts_with("docs/") || !s.contains('/'))
+        .filter(|s| s.starts_with("docs/") || s.starts_with("examples/") || !s.contains('/'))
         .map(str::to_string)
         .collect();
     files.sort();

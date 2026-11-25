@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   `DREAMVM_DEV_REGISTER_SOCK` is set, sends a duplicate file descriptor and
   bound `ip:port` label to the `dreamvm dev` supervisor so future outer-binary
   rebuilds keep the port open without `ECONNREFUSED`.
-- Available in both default `beam` and `native-processes` builds.
+- Available in both default `full` and Rust-only `actors` builds.
 
 ## Compile-time `LAYOUT_HASH` and `dylib_gen` rules
 

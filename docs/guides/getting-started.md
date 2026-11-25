@@ -13,9 +13,9 @@ runs on every build.
 
 A counter service that owns a number and accepts three messages:
 
-- `Increment` — a call that adds a number and replies with the new total.
-- `Get` — a call that replies with the current total.
-- `Add` — a cast, meaning fire-and-forget: it adds a number and never replies.
+- `Increment`: a call that adds a number and replies with the new total.
+- `Get`: a call that replies with the current total.
+- `Add`: a cast (fire-and-forget) that adds a number and never replies.
 
 The distinction between a call and a cast is the same one Erlang's `gen_server`
 makes. A call blocks the caller until a reply arrives; a cast returns as soon
@@ -36,21 +36,22 @@ dreamvm new --native my-counter
 cd my-counter
 ```
 
-To start from an ordinary `cargo new my-counter` instead, choose one of the
+To start from an ordinary `cargo new my-counter` instead, point at your DREAM
+checkout (until the crates are published to crates.io) and choose one of the
 `dreamvm` compilation profiles (`actors` for pure-Rust local services,
 `actors` + `cluster` for pure-Rust distributed actors, `beam-core` for minimal
 embedded BEAM, or default `full`):
 
 ```toml
 [dependencies]
-dreamvm = { version = "0.1", default-features = false, features = ["actors"] }
+dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, features = ["actors"] }
 ```
 
 Turning off default features and asking only for `actors` gives you the
 process model without the BEAM engine: pids, mailboxes, links, monitors,
-supervision, and all three process homes, in a pure Rust dependency. Use
-`beam-core` or default `full` when the application also needs to load Erlang or
-Elixir code.
+supervision, and async and thread process homes (add `fiber` for coroutine
+fibers). Use `beam-core` or default `full` when the application also needs to
+load Erlang or Elixir code.
 
 ## Define the protocol
 
@@ -94,14 +95,16 @@ struct Count {
 ```
 
 `#[reply(Count)]` is what makes
-`counter.call_blocking(Increment { by: 42 }, timeout)` return a `Count` and nothing else — the compiler knows the pairing, so there is
-no downcast and no runtime type check at the call site.
+`counter.call_blocking(Increment { by: 42 }, timeout)` return
+`Result<Count, CallError>`, whose success value is statically `Count`. The
+compiler knows the pairing, so there is no downcast and no runtime type check
+at the call site.
 
 `#[term(tuple)]` chooses the BEAM representation. A named struct encodes as a
 map by default; `tuple` makes it a tagged tuple such as `{increment, 42}`,
 which is the shape Erlang code usually pattern-matches on. Nothing here
-requires BEAM code to exist — the representation only matters once a message
-crosses into one — but choosing it up front costs nothing.
+requires BEAM code to exist (the representation only matters once a message
+crosses into one), and choosing it up front costs nothing.
 
 ## Implement the service
 
@@ -115,8 +118,8 @@ struct Counter {
 
 `TypedGenServer` declares which messages the service handles. `Calls` lists the
 request types, `Cast` names the single cast type, and `Info` covers plain
-messages with no OTP envelope — `NoMessage` says this service does not expect
-any.
+messages with no OTP envelope (`NoMessage` says this service does not expect
+any).
 
 ```rust
 # use dreamvm::prelude::*;
@@ -295,8 +298,6 @@ after increment: 42
 current count: 50
 ```
 
-Three details to carry forward:
-
 - **Every call carries a timeout.** The service could crash, be busy, or live
   on a node that has gone away, so `call_blocking` takes an explicit
   `Duration`.
@@ -321,18 +322,18 @@ another. Call `pid()` on it when a protocol needs the plain BEAM pid.
 
 ## What to read next
 
-- [Configuring DREAM with `dream.toml`](configuration.md) — unified project,
+- [Messages and terms](messages-and-terms.md): the full mapping between Rust
+  types and BEAM terms.
+- [Supervision](supervision.md): restart policies for the service you just
+  wrote.
+- [Process homes](process-homes.md): when async is the wrong home and a thread
+  or fiber is the right one.
+- [Elixir with Rust](elixir-with-rust.md): calling this service from a Mix
+  application.
+- [Configuring DREAM with `dream.toml`](configuration.md): unified project,
   profile, target, and runtime configuration (`dreamvm init` and
   `dreamvm config effective`).
-- [Building and deploying](building-and-deploying.md) — assembling lean
+- [Building and deploying](building-and-deploying.md): assembling lean
   `dreamvm-runner` executables and running `dreamvm daemon`.
-- [Unified `dream.toml` reference](../reference/configuration.md) — every
+- [Unified `dream.toml` reference](../reference/configuration.md): every
   schema field, precedence rung, feature preset, and environment variable.
-- [Messages and terms](messages-and-terms.md) — the full mapping between Rust
-  types and BEAM terms.
-- [Supervision](supervision.md) — restart policies for the service you just
-  wrote.
-- [Process homes](process-homes.md) — when async is the wrong home and a thread
-  or fiber is the right one.
-- [Elixir with Rust](elixir-with-rust.md) — calling this service from a Mix
-  application.

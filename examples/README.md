@@ -1,38 +1,75 @@
 # Examples
 
-Each directory under `examples/` is a buildable project with an automated test
-for the behavior it teaches. They are indexed in the project
-[README](../README.md) under "Choose an example".
+Each directory under `examples/` is a standalone, buildable project with an
+automated test for the behavior it teaches. Work through the tracks in order, or
+jump directly to the scenario that matches your application.
 
-## Phoenix and Rust
+> **Coming from Elixir, Erlang, or Gleam?** Start with
+> [ported-nif](ported-nif/) (a Mix project) or
+> [embedded-elixir](embedded-elixir/), then [gleam-service](gleam-service/).
 
-[Tokenboard](tokenboard/) is a small Rust LiveView counter with typed assigns,
-enum events, escaped templates, and server messages on the original Phoenix
-channel. Phoenix supplies the endpoint, transport, and diff engine through a
-generic shipped companion.
+## Reading Tip
 
-The independent [Phoenix acceptance application](../acceptance/phoenix_app/)
-retains Elixir views and broader Channels, PubSub, Presence, TLS, and dashboard
-coverage. Tokenboard's focused wire test compares its Rust route with a
-separate stock Phoenix counterpart.
+Every example README begins with a plain-English **Why this matters** summary
+and a **`## File Map`** table showing which files hold **DREAM / domain code**
+versus **host, build, or test scaffolding**. Check the File Map first to see
+which files you would write yourself.
 
-## In-tree examples
+Commands below assume the toolchains from `mise install` are active in your
+shell; if you do not activate `mise` globally, prefix any command with
+`mise exec --`.
 
-| Directory | What it shows |
-| --- | --- |
-| [tokenboard](tokenboard/) | A Rust LiveView counter over real Phoenix HTTP and WebSocket, with an independent stock counterpart. |
-| [native-counter](native-counter/) | Start dreamvm inside a Rust app and call a typed gen server over the public SDK. |
-| [calling-beam](calling-beam/) | Call Erlang and Elixir functions from Rust: typed imports, dynamic eval, every process home, and the failure contract. |
-| [native-supervision](native-supervision/) | Restart policy for a failed async worker behind the same registered name. |
-| [process-homes](process-homes/) | One typed protocol across the async, thread, and fiber process styles. |
-| [tokio-host](tokio-host/) | Async startup, calls, and shutdown while dreamvm borrows the host runtime. |
-| [native-event-handler](native-event-handler/) | Rust callback functions implementing an OTP gen_event handler in the original BEAM event manager. |
-| [embedded-rules](embedded-rules/) | A Cargo-embedded Erlang application with linked Rust functions and Async/Thread calls sharing pid, mailbox and dictionary. |
-| [embedded-elixir](embedded-elixir/) | Filesystem-backed Elixir calling a typed Rust service. |
-| [ported-nif](ported-nif/) | One unchanged Elixir wrapper on stock BEAM/Rustler and on dreamvm. |
-| [gleam-service](gleam-service/) | A Gleam application starts, calls and stops an OTP-supervised Rust service. |
-| [interop-testing](interop-testing/) | Live source compilation plus committed `.beam` fixtures with OTP oracle results. |
+## Track 1: Pure-Rust Actors, Supervision, and Durable Grains
 
-The Rust process cookbook ([`../docs/guides/cookbook.md`](../docs/guides/cookbook.md))
-and the assembly guide ([`../docs/reference/rust-sdk/assembly.md`](../docs/reference/rust-sdk/assembly.md))
-cover how these are built and checked.
+Start here if you want BEAM's process model, supervision trees, or virtual
+actors in Rust without linking the BEAM bytecode engine or installing Erlang.
+
+| Example | Profile / Stack | What You Will See | Run / Test |
+| --- | --- | --- | --- |
+| [native-counter](native-counter/) | `actors` (Rust) | A typed `TypedGenServer` service with request/reply calls, casts, and clean VM drain | `cargo run --manifest-path examples/native-counter/Cargo.toml` |
+| [native-supervision](native-supervision/) | `actors` (Rust) | Automatic worker restart behind a stable registered name when a child crashes | `cargo run --manifest-path examples/native-supervision/Cargo.toml` |
+| [tokio-host](tokio-host/) | `actors` + Tokio (Rust) | Lending an existing application Tokio runtime to DREAM with async startup and drain | `cargo run --manifest-path examples/tokio-host/Cargo.toml` |
+| [process-homes](process-homes/) | `actors, fiber` (Rust) | One typed protocol across Async, Thread (with admission ceiling), and Fiber homes | `cargo run --manifest-path examples/process-homes/Cargo.toml` |
+| [durable-grains](durable-grains/) | `actors, grains` (Rust) | Keyed virtual actors with lazy wake, cycle-safe sagas, WAL crash replay, reminders, and schema upcasting | `cargo run --manifest-path examples/durable-grains/Cargo.toml` |
+
+## Track 2: Embedding and Sandboxing BEAM
+
+Embed Erlang or Elixir inside a Rust host, from synchronous, Tokio-free rule
+evaluation to live-reloaded Elixir modules.
+
+| Example | Profile / Stack | What You Will See | Run / Test |
+| --- | --- | --- | --- |
+| [script-sandbox](script-sandbox/) | `beam-core` (Rust + Erlang) | Synchronous BEAM rule evaluation on the calling thread with capability, fuel, and memory caps | `cargo run --manifest-path examples/script-sandbox/Cargo.toml` |
+| [calling-beam](calling-beam/) | `full` (Rust + Erlang + Elixir) | Calling stdlib and compiled Elixir modules via typed imports, eval, deferred replies, and typed failures | `cargo test --manifest-path examples/calling-beam/Cargo.toml` |
+| [embedded-rules](embedded-rules/) | `full` + `dreamvm-build` (Rust + Erlang) | Cargo compiling and bundling an Erlang app into a standalone Rust binary with two-way calls | `cargo run --manifest-path examples/embedded-rules/Cargo.toml` |
+| [embedded-elixir](embedded-elixir/) | `full` + Tokio (Rust + Elixir) | Filesystem-backed Elixir calling a typed Rust service with live reload and OTP `:sys` inspection | `cargo test --frozen --manifest-path examples/embedded-elixir/Cargo.toml` |
+
+## Track 3: Polyglot Erlang, Elixir, and Gleam
+
+Attach Rust handlers and supervised services directly to OTP behaviors, Gleam
+applications, and cross-language test suites.
+
+| Example | Profile / Stack | What You Will See | Run / Test |
+| --- | --- | --- | --- |
+| [native-event-handler](native-event-handler/) | `full` (Rust + OTP `gen_event`) | Linked Rust `#[bif]` callbacks implementing an OTP `gen_event` handler inside the real event manager | `cargo test --manifest-path examples/native-event-handler/Cargo.toml` |
+| [gleam-service](gleam-service/) | `full` + `dreamvm-build` (Gleam + OTP + Rust) | A Gleam OTP application starting, calling, and cleanly stopping a supervised Rust service | `cargo test --manifest-path examples/gleam-service/Cargo.toml` |
+| [interop-testing](interop-testing/) | `full` + `dreamvm-test` (Rust + Erlang) | Inline Erlang compilation for fast tests alongside committed `.beam` fixtures verified against OTP | `cargo test --manifest-path examples/interop-testing/Cargo.toml` |
+
+## Track 4: LiveView and NIF Migration
+
+Full-framework Phoenix LiveView integration and migrating existing Rustler NIF
+projects onto DREAM.
+
+| Example | Profile / Stack | What You Will See | Run / Test |
+| --- | --- | --- | --- |
+| [tokenboard](tokenboard/) | `full` + `dreamvm-liveview` (Rust + Phoenix) | Typed Rust LiveView assigns, events, components, and escaped templates served over real Phoenix | See [tokenboard/README.md](tokenboard/README.md) |
+| [ported-nif](ported-nif/) | `full` + Mix + Rustler shim (Elixir + Rust) | One unchanged Elixir wrapper and Rustler source running on both stock OTP and DREAM | See [ported-nif/README.md](ported-nif/README.md) |
+
+## Additional references
+
+- The independent [Phoenix acceptance application](../acceptance/phoenix_app/)
+  exercises BEAM-only Phoenix LiveView, Channels, PubSub, Presence, TLS, and
+  LiveDashboard.
+- The [Rust process cookbook](../docs/guides/cookbook.md) and the
+  [assembly guide](../docs/reference/rust-sdk/assembly.md) cover additional
+  patterns and packaging workflows.

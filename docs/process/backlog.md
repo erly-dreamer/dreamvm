@@ -313,6 +313,12 @@ consumer without duplicating canonical identity types (`ADR 0004`).
   reject improper `Opts` lists in the caller (`badarg`), so the receiver's
   `badopt` defense against non-conforming peers stays unit-tested unless a
   malformed-frame wire harness is built.
+- **Extract `examples/ported-nif` compatibility corpus into `acceptance/`.**
+  Move the multi-thousand-line Rustler value, resource, and tracer probe corpus
+  out of `examples/ported-nif` into `acceptance/` (updating
+  `cargo xtask check-rustler-oracle` and `just rustler-oracle`) so
+  `examples/ported-nif` remains a concise, approachable Rustler porting
+  example.
 
 ## Pre-1.0 follow-on work
 

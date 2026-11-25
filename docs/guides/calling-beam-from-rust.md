@@ -57,18 +57,27 @@ into a Rust enum.
 
 The most common first surprise is an empty VM. `VmConfig::new()` can execute
 bytecode but starts with **no BEAM code path**, so `lists` is not there yet.
-During development, point it at installed OTP and Elixir libraries:
+During development, point it at your installed OTP and Elixir libraries (for
+example from `mise where erlang` / `mise where elixir`, or via
+`dreamvm_test::toolchain::OtpInstallation::discover()` in tests):
 
-```rust
-# use dreamvm::prelude::*;
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let otp_root = std::path::PathBuf::from("/usr/lib/erlang");
-# let elixir_root = std::path::PathBuf::from("/usr/lib/elixir");
-let config = VmConfig::new()
-    .library_dir(otp_root.join("lib"))
-    .library_dir(elixir_root.join("lib"));
-# let _ = config;
-# Ok(()) }
+```rust,no_run
+use dreamvm::prelude::*;
+use std::path::PathBuf;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let otp_root = PathBuf::from(
+        std::env::var_os("DREAM_OTP_ROOT").ok_or("missing DREAM_OTP_ROOT")?,
+    );
+    let elixir_root = PathBuf::from(
+        std::env::var_os("DREAM_ELIXIR_ROOT").ok_or("missing DREAM_ELIXIR_ROOT")?,
+    );
+    let config = VmConfig::new()
+        .library_dir(otp_root.join("lib"))
+        .library_dir(elixir_root.join("lib"));
+    let _ = config;
+    Ok(())
+}
 ```
 
 Drop the Elixir entry if you only need Erlang. For something you ship, use a
@@ -92,9 +101,13 @@ assert_eq!(module.as_str(), "greet");
 # Ok(()) }
 ```
 
-`compile_and_load` runs OTP's scanner, parser, compiler, and loader, so the
-`stdlib` and `compiler` applications must be on the code path. A failure
-reports the stage in a `CompileError`. See
+`compile_and_load` runs OTP's scanner, parser, compiler (`compile:forms/2`), and
+loader (`erlang:load_module/2`) inside DREAM without shelling out to `erlc`, so
+the `stdlib` and `compiler` applications must be on the code path. A failure
+reports the stage in a `CompileError`. Callers generating Core Erlang forms can
+similarly compile in-process via `Node::eval` (`compile:forms/2` with
+`[from_core, binary, return_errors]` followed by `erlang:load_module/2`)
+instead of spawning `erlc +from_core`. See
 [Embedding DREAM](../reference/rust-sdk/embedding.md) for the packaged forms.
 
 ## Call BEAM as your Rust process
@@ -268,9 +281,9 @@ Each plain `#[import]` generates three isolated-call functions, and `Node` and
 
 | Your code runs on | Import | Dynamic |
 | --- | --- | --- |
-| An ordinary OS thread, `main`, or `spawn_blocking` | `total_blocking(&node, …)` | `node.eval_blocking(…)` |
-| An async task or a DREAM async process | `total(&node, …).await` | `node.eval(…).await` |
-| A DREAM scheduler fiber | `total_fiber(fiber, …)` | `fiber.eval(…)` |
+| An ordinary OS thread, `main`, or `spawn_blocking` | `total_blocking(&node, ...)` | `node.eval_blocking(...)` |
+| An async task or a DREAM async process | `total(&node, ...).await` | `node.eval(...).await` |
+| A DREAM scheduler fiber | `total_fiber(fiber, ...)` | `fiber.eval(...)` |
 
 The forms differ only in how they wait: the blocking form parks an OS thread,
 the async form yields a future, and the fiber form parks just that fiber rather

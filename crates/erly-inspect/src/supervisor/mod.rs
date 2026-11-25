@@ -3,8 +3,8 @@
 //! Encodes supervisor BIF calls as Erlang terms and decodes the typed
 //! replies. Pure functions over [`erly_etf::Term`]; no I/O, no
 //! connection management. If you want to call a live supervisor from
-//! Rust, use `erly-supervisor-blocking` or
-//! `erly-supervisor-tokio` instead, which drive this codec over a
+//! Rust, use `erly_inspect::supervisor::blocking` or
+//! `erly_inspect::supervisor::tokio` instead, which drive this codec over a
 //! dist connection.
 //!
 //! ## Quick start
@@ -84,12 +84,12 @@
 //! for specific field mismatches. `BadRpc` retains the peer's reason term
 //! verbatim.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-supervisor-blocking` - blocking client that owns the dist
+//! - `erly_inspect::supervisor::blocking` - blocking client that owns the dist
 //!   connection and drives this codec. Start here if you want to call a
 //!   live supervisor.
-//! - `erly-supervisor-tokio` - async tokio sibling.
+//! - `erly_inspect::supervisor::tokio` - async tokio sibling.
 //!
 //! ## Runtime stance
 //!

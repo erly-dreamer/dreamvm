@@ -15,8 +15,8 @@ The rest of this page is exhaustive and ordered by subsystem. These five stop
 the most people, so check them against your plans first.
 
 1. **You build DREAM from source.** Nothing is published to crates.io and there
-   are no prebuilt archives, so you need the source workspace and a sibling
-   `erly` checkout. See [Availability](#availability).
+   are no prebuilt archives, so you need the source workspace (containing both
+   `crates/dreamvm-*` and `crates/erly-*`). See [Availability](#availability).
 2. **Existing C NIF binaries will not load.** DREAM implements no general C NIF
    ABI, so a dependency that ships a compiled `.so` needs a DREAM-native
    implementation or a curated Rust backend. Crypto, password hashing, JSON,
@@ -27,10 +27,12 @@ the most people, so check them against your plans first.
    from a process instead: `AsyncCtx::apply` and `Fiber::apply` under the
    process's own pid, or `Node::eval` in an isolated process. See
    [Native functions](../guides/native-functions.md).
-4. **`native-processes` builds drop most of the BEAM surface.** Turning off the
-   default features to get a Rust-only runtime also removes ETS, ports,
-   distribution, code loading, and bytecode execution. Budget for that before
-   choosing it. See [Rust interoperability](#rust-interoperability).
+4. **Pure-Rust `actors` profiles drop the BEAM engine.** Turning off default
+   features (`actors` or `actors` + `cluster`) to get a Rust-only runtime also
+   removes ETS, ports, code loading, and bytecode execution (use `beam-core`
+   for a minimal embedded/sandboxed BEAM interpreter, or default `full` for
+   complete OTP and Elixir). Budget for that before choosing a profile. See
+   [Rust interoperability](#rust-interoperability).
 5. **The Rust API will change before 1.0.** Pin a commit for anything you
    depend on, and expect to update. See
    [Upgrades and acceptance](#upgrades-and-acceptance).
@@ -77,7 +79,7 @@ ordinary build stays pure-Rust and single-binary. `c-openssl` needs OpenSSL 3.x
 and a C toolchain; `c-pcre2` compiles bundled PCRE2 source and needs a C
 compiler. `dreamvm doctor` reports which backends the running executable has.
 
-Enabling them does **not** make DREAM OTP-parity-complete — SLH-DSA, wx, and the
+Enabling them does **not** make DREAM OTP-parity-complete: SLH-DSA, wx, and the
 other deferred rows in [OTP parity gaps](otp-parity-gaps.md) stay open. See
 [ADR 0047](../decisions/0047-cli-c-backend-forwarding.md).
 
@@ -131,10 +133,13 @@ supported callback boundary.
 
 The Rust SDK is active pre-1.0 work. Important current limits include:
 
-- the default `dreamvm` feature set links the BEAM engine. Rust-only
-  applications may disable default features and enable `native-processes` to
-  omit bytecode execution, BIF implementations, ETS, ports, distribution, and
-  code loading. The [native-process compile boundary](../design/native/native-process-capability-boundary.md)
+- the default `full` profile links the BEAM engine. Pure-Rust applications
+  may disable default features and enable `actors` (local supervised actors) or
+  `actors` + `cluster` (TCP Erlang distribution) to omit bytecode execution,
+  BIF implementations, ETS, ports, code loading, and `corosensei` fibers (the
+  legacy `native-processes` alias pulls `actors` + `fiber`, while `beam-core`
+  enables a minimal Tokio-free BEAM interpreter). The
+  [native-process compile boundary](../design/native/native-process-capability-boundary.md)
   describes the exact dependency and runtime contract;
 - named embedded VMs can configure distribution and EPMD, and `LocalCluster`
   can establish an in-process full mesh. The facade does not provide sparse or

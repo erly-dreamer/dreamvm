@@ -1,5 +1,19 @@
 # Implement an OTP event handler in Rust
 
+**Why this matters.** Existing Erlang and Elixir applications already use OTP
+behaviors like `gen_event` to fan out telemetry, audit logs, and system events.
+DREAM lets you implement those callback modules directly in Rust so OTP's real
+`gen_event` process owns the event loop, crash isolation, and handler
+lifecycle, with no extra wrapper process or serialization hop.
+
+## File Map
+
+| File | Role | What it contains |
+| --- | --- | --- |
+| [`src/main.rs`](src/main.rs) | **DREAM / Domain Code & Entrypoint** | Linked `#[bif]` callbacks (`init/1`, `handle_event/2`, `handle_call/2`, `terminate/2`) for `gen_event` plus the host driver |
+| [`tests/otp_counterpart.rs`](tests/otp_counterpart.rs) | **Test Scaffolding** | Differential test comparing the Rust handler on DREAM against a committed Erlang fixture on stock OTP |
+| [`Cargo.toml`](Cargo.toml) | **Build Scaffolding** | Manifest depending on `dreamvm` (`full` profile) and `dreamvm-test` for the OTP differential |
+
 OTP's `gen_event` process owns the event loop and handler state. This example
 supplies its callback functions as linked Rust `#[bif]` declarations under
 `native_event_handler`. There is no Rust service process or BEAM wrapper for
@@ -25,10 +39,11 @@ returns `{ok, State}`, `handle_event/2` returns `{ok, NewState}`, and
 actual event-manager PID. Normal removal calls `terminate/2` and returns that
 same PID and final count.
 
-Each callback is a `CoreBifEnv` `#[bif]`. It reads the integer state and atom
-arguments directly from their `BifVal` words, takes the event-manager PID from
-`env.self_pid` (the calling process), and encodes its result tuple onto the
-caller's heap with `encode_to_bif_ctx`.
+Note: this example intentionally exercises the low-level `CoreBifEnv` `#[bif]`
+API (`BifVal`, `env.self_pid`, and `encode_to_bif_ctx`) to operate directly
+inside the `gen_event` manager process. For higher-level typed Rust services
+and native callbacks, start with [Native counter](../native-counter/) and the
+[native functions guide](../../docs/guides/native-functions.md).
 
 The second handler raises `error:badarg`. OTP removes only that handler,
 passes its caught exception and original state to `terminate/2`, and keeps

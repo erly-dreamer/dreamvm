@@ -2,7 +2,7 @@
 
 This page distinguishes a deliberate ownership boundary from unfinished work.
 That distinction keeps important compatibility gaps from disappearing behind
-an “out of scope” label.
+an "out of scope" label.
 
 ## Release completeness
 
@@ -38,7 +38,7 @@ Examples include:
   small `Node::compile_and_load` helper; they need an application compiler
   boundary.
 
-“Not in this crate” does not mean “never in DREAM.” Point to the real owner or
+"Not in this crate" does not mean "never in DREAM." Point to the real owner or
 state the project-level non-goal.
 
 ## Deferred work
@@ -71,7 +71,7 @@ a reason to research and choose a design while changes are still inexpensive.
 - Put a durable architectural decision in an ADR.
 - Remove completed entries; Git history records the implementation.
 
-An old “out of scope,” “declined,” or “unrepresentable” label is not authority
+An old "out of scope," "declined," or "unrepresentable" label is not authority
 by itself. Recheck it against the current owner, stewardship rules, and
 technical evidence.
 

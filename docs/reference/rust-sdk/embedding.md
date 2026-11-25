@@ -59,8 +59,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-With the `native-processes` feature, `VmConfig::new()` starts the Rust
-process kernel. With the default `beam` feature, it starts a local VM with an
+With the `actors` profile, `VmConfig::new()` starts the Rust process kernel.
+With the `beam-core` or default `full` profile, it starts a local VM with an
 empty code path and a minimal empty runtime bundle. A bare configuration does
 not discover a host OTP installation, start distribution or EPMD, install
 signal handlers, or start an OTP application controller.
@@ -795,10 +795,17 @@ Dropping `Vm` stops it without waiting for the drain. The final binary must use 
 
 ## Pre-warmed snapshots and capability-gated isolates
 
-This section requires the default `beam` feature.
+This section requires the `beam-core` (or default `full`) profile.
 
-When an application instantiates many short-lived or multi-tenant BEAM instances,
-`dreamvm::sandbox` provides `PrevalidatedBootImage` and `SnapshotVm`:
+For synchronous, stateless rule or script evaluation without Tokio or
+background scheduler threads, start with the 10-line
+[`ScriptSandbox`](sandbox.md) ([script sandbox guide](../../guides/script-sandbox.md))
+on `beam-core` before configuring lower-level `SnapshotVm` isolates.
+
+When an application instantiates many short-lived or multi-tenant BEAM instances
+that need multi-process isolates, custom `VirtualIoRealm` providers, or
+cross-isolate bridges, `dreamvm::sandbox` provides `PrevalidatedBootImage` and
+`SnapshotVm`:
 
 - **Snapshot capture and sub-millisecond restore:** `capture_snapshot_before_listen`
   compacts quiescent actor heaps into read-only old-generation slices, seals boot
@@ -853,6 +860,15 @@ let (ep_a, _ep_b) = IsolateBridge::pair(IsolateId(1), IsolateId(2), 4096, Some(a
 ep_a.send(&EtfTerm::SmallInteger(7))?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+When matching `EtfTerm` (`erly_etf::Term`) results returned from
+`call_with_fuel` or `IsolateBridge`, note that `Term::SmallInteger(u8)`,
+`Term::Integer(i32)`, and `Term::BigInt(BigInt)` reflect the ETF wire tag
+(`SMALL_INTEGER_EXT`, `INTEGER_EXT`, and `SMALL_BIG_EXT`/`LARGE_BIG_EXT`),
+whose decoded numeric ranges can overlap when external encoders emit
+non-minimal tags (for example, `1` encoded as `SMALL_BIG_EXT` decodes as
+`Term::BigInt`). Prefer `erly_etf::term_to_i64` or `erly_etf::term_to_u64`
+instead of matching a single integer variant.
 
 ## Current limits
 

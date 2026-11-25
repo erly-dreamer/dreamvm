@@ -157,7 +157,10 @@ pub struct CoreBifRegistration {
     pub arity: u32,
     /// Declared base reduction cost (`1` when defaulted).
     pub base_cost: u32,
-    /// Optional construction-time capability tag (`None` for unconditional BIFs).
+    /// Optional capability introspection tag (`None` for untagged BIFs),
+    /// exposed via `dreamvm mcp`; runtime BIF visibility is enforced by MFA
+    /// through `SandboxSurface` / `BifVisibilityMask` (while `#[bif]` still
+    /// enforces its compile-time stateless-callback check).
     pub capability: Option<&'static str>,
     /// Whether BEAM resolves this through external MFA lookup (`true`) or private NIF stub (`false`).
     pub is_public: bool,

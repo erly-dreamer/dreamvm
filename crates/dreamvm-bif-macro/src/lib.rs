@@ -54,10 +54,12 @@ pub(crate) const NATIVE_BIF_MODULE_CONST: &str = "__BIF_MODULE";
 /// automatically at runtime (`BifCtx::charge_bytes`, `charge_items`, and
 /// `charge_work` remain available for explicit per-call billing).
 ///
-/// `capability` gates stateless callbacks on a VM construction-time capability
-/// tag. `visibility = "private_nif"` restricts lookup to the declaring module's
-/// local NIF stub. `wants_process = true` marks callbacks that inspect live
-/// process state.
+/// `capability = "..."` records introspection metadata on the registration (for
+/// `dreamvm mcp` and surface catalogs) and does not block calls on an ordinary
+/// `Vm`; runtime BIF restriction uses `SandboxSurface` / `BifVisibilityMask`
+/// inside `ScriptSandbox` and `SandboxedIsolate`. `visibility = "private_nif"`
+/// restricts lookup to the declaring module's local NIF stub.
+/// `wants_process = true` marks callbacks that inspect live process state.
 #[proc_macro_attribute]
 pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attr2 = TokenStream2::from(attr);
@@ -96,7 +98,9 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `module: "<erlang-module>"` (required): stamped onto every contained
 ///   `#[bif]` that does not carry its own `module`.
 /// - `capability: "<tag>"` (optional): stamped as `capability = "<tag>"` onto
-///   the same functions.
+///   the same functions as introspection metadata (for `dreamvm mcp` / surface
+///   catalogs; it does not block calls on an ordinary `Vm`, whereas runtime BIF
+///   restriction uses `SandboxSurface` / `BifVisibilityMask`).
 ///
 /// ## Statement form (one-module-per-crate)
 ///

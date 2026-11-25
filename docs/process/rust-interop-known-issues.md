@@ -141,3 +141,38 @@ keys rather than fabricating values (no-fabrication discipline). The socket's
 real wire counters remain available through `inet:getstat/1,2`.
 
 Owner: `dreamvm-bif-inet` classic socket host.
+
+## SDK promotion candidates
+
+### Elixir module casing inconsistency (`DreamVm.Grain` vs `DreamVM.LiveView.Adapter`)
+
+Public Elixir helper modules currently mix `DreamVm.*` (`DreamVm.Grain`) and
+`DreamVM.*` (`DreamVM.LiveView.Adapter`). Standardize the public Elixir module
+prefix before `0.1` so user-facing guides and code share one spelling.
+
+Owner: `dreamvm-cli` / Elixir runtime facade and `dreamvm-liveview`.
+
+### No public `dreamvm::codec` / `dreamvm::bif::BifCtx` API for zero-copy dynamic `FlatMap` lookup and `SPACE_LITERAL` key-tuple identity checks
+
+`dreamvm::codec::{TurnDecoder, TermSink}` and `dreamvm::bif::BifCtx` currently
+expose typed wrappers, while dynamic zero-copy `FlatMap` atom-key scanning
+(`dreamvm_core_heap::flatmap::find_atom_key_fast`) and `SPACE_LITERAL`
+key-tuple pinning remain internal to `dreamvm-core-word` and
+`dreamvm-core-heap`. Downstream frameworks that bind arbitrary contract-defined
+Elixir/Erlang maps on live BIF hot paths (such as `dreamvm-koba`) therefore
+have to import `dreamvm-core-word`, `dreamvm-core-heap`, and `dreamvm-core-bif`
+directly rather than staying on the public `dreamvm` facade.
+
+A safe public `dreamvm::codec::{TurnDecoder, TermSink}` / `dreamvm::bif::BifCtx`
+promotion should preserve the underlying heap safety invariant: comparing a
+`FlatMap` key tuple's raw `u64` (`RawWord`) coordinate for O(1) schema-cache
+hits is sound **only** when **both** conditions hold: (1) the reference key
+tuple lives in `SPACE_LITERAL` and is pinned for the lifetime of the consumer's
+execution plan (for example via `persistent_term` / `LiteralPool`), **and** (2)
+both coordinates belong to the identical `LiteralPool` identity (`Arc::ptr_eq` /
+same VM). Comparing raw `RawWord` coordinates across different `LiteralPool`
+instances or on movable `SPACE_YOUNG` or `SPACE_OLD` actor heaps is unsound
+because distinct VMs have independent pools and minor/full GC cycles relocate
+mutable heap objects.
+
+Owner: `dreamvm` facade and `dreamvm-nif` core codec boundary.

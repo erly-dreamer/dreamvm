@@ -2,8 +2,9 @@
 //! dialects, Elixir `Dbgi` / `@spec`, Gleam `.cache`, and structural `.beam`
 //! diffing.
 //!
-//! `erly-syntax` consolidates BEAM syntax and `.beam`-metadata views in a
-//! pure-Rust, filesystem-free crate with zero C or `tree-sitter` dependencies.
+//! `erly-syntax` consolidates Erlang and Core Erlang syntax trees, `-spec`/`@spec`
+//! views, OTP behaviours, Elixir `Dbgi` metadata, Gleam `.cache` module
+//! interfaces, and structural `.beam` diffing in a pure-Rust, sans-I/O crate.
 //!
 //! ## Modules and feature flags
 //!

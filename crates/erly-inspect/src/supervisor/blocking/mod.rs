@@ -55,7 +55,7 @@
 //! than a raw proplist).
 //!
 //! If you need async rather than blocking, use
-//! `erly-supervisor-tokio`. If you need full protocol control (custom
+//! `erly_inspect::supervisor::tokio`. If you need full protocol control (custom
 //! transport, pooling, etc.), use the [`crate::supervisor`] codec
 //! directly.
 //!
@@ -73,14 +73,14 @@
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
 //! The codec types ([`crate::supervisor::ChildSpec`], [`ChildCounts`],
-//! [`ChildInfo`], etc.) are re-exported so you do not need a separate
-//! `erly-supervisor` dependency for the common cases.
+//! [`ChildInfo`], etc.) are re-exported so you do not need separate imports
+//! for the common cases.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-supervisor` - the sans-io codec. Use directly if you drive
+//! - `erly_inspect::supervisor` - the sans-io codec. Use directly if you drive
 //!   your own transport.
-//! - `erly-supervisor-tokio` - async tokio sibling with the same API
+//! - `erly_inspect::supervisor::tokio` - async tokio sibling with the same API
 //!   shape.
 //!
 //! ## Runtime stance

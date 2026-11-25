@@ -1,10 +1,17 @@
 # Embed DREAM in a Tokio application
 
 **Why this matters.** If you already have a Rust application running on Tokio,
-you don't need to give up your runtime to use DREAM. This example shows how
+you do not need to give up your runtime to use DREAM. This example shows how
 DREAM borrows your existing Tokio runtime instead of creating its own. Your
 application keeps full control of the runtime lifecycle, and DREAM's processes
 run as ordinary Tokio tasks alongside your other work.
+
+## File Map
+
+| File | Role | What it contains |
+| --- | --- | --- |
+| [`src/main.rs`](src/main.rs) | **DREAM / Domain Code & Host Entrypoint** | Typed multiplier service, `VmConfig::tokio_handle` runtime lending, and async test |
+| [`Cargo.toml`](Cargo.toml) | **Build Scaffolding** | Manifest pairing `dreamvm` (`actors` profile) with an application-owned `tokio` runtime |
 
 This example lends an application's Tokio runtime to a native-only DREAM VM.
 It starts a typed service, awaits a call through its VM-scoped process handle,

@@ -38,10 +38,13 @@ slot on `RealDriver`, while callbacks whose output or internal work exceeds
 shallow input headers can add explicit deterministic reductions via
 `BifCtx::charge_bytes`, `BifCtx::charge_items`, or `BifCtx::charge_work`.
 
-`capability = "..."` gates registration behind a VM construction-time
-capability string. `visibility = "private_nif"` marks the entry private so it
-resolves only from the declaring module's local NIF stub (`is_public: false`)
-while remaining absent from public MFA lookup and `module_info(exports)`.
+`capability = "..."` records introspection metadata on the registration
+(exposed via `dreamvm mcp`) and retains the macro's compile-time
+stateless-callback check; runtime BIF visibility is enforced by MFA via
+`SandboxSurface` and `BifVisibilityMask`. `visibility = "private_nif"` marks
+the entry private so it resolves only from the declaring module's local NIF
+stub (`is_public: false`) while remaining absent from public MFA lookup and
+`module_info(exports)`.
 
 ## Callback forms
 

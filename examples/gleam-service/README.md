@@ -1,5 +1,23 @@
 # Call a Rust service from Gleam
 
+**Why this matters.** Gleam compiles to standard BEAM bytecode, so a Gleam
+application running on DREAM can supervise and call a typed Rust service
+through ordinary OTP APIs. Your Gleam code keeps its type safety and OTP
+supervision tree while delegating stateful or compute-heavy workers to Rust
+with clean `terminate` and `Drop` lifecycle handling.
+
+## File Map
+
+| File | Role | What it contains |
+| --- | --- | --- |
+| [`gleam/src/gleam_service.gleam`](gleam/src/gleam_service.gleam) | **Gleam Domain Code** | Gleam client starting the OTP application, calling the counter, and stopping cleanly |
+| [`src/main.rs`](src/main.rs) | **DREAM / Rust Domain Code & Entrypoint** | Typed Rust `Counter` service registered via `register_service!`, plus VM startup |
+| [`gleam/src/gleam_service_bridge.erl`](gleam/src/gleam_service_bridge.erl) | **Erlang FFI Bridge** | Small Gleam FFI module calling standard OTP `application` and `gen_server` APIs |
+| [`beam/gleam_counter_sup.erl`](beam/gleam_counter_sup.erl) | **OTP Supervision** | Standard OTP supervisor spawning the Rust service via `dreamvm:spawn_native/3` |
+| [`beam/gleam_counter_app.erl`](beam/gleam_counter_app.erl), [`beam/gleam_counter.app`](beam/gleam_counter.app) | **OTP App Scaffolding** | Standard OTP application callback and `.app` descriptor |
+| [`build.rs`](build.rs), [`Cargo.toml`](Cargo.toml), [`gleam/gleam.toml`](gleam/gleam.toml) | **Build Scaffolding** | Compiles Gleam and Erlang sources at build time and bundles them with `dreamvm-build` |
+| [`tests/otp_counterpart.rs`](tests/otp_counterpart.rs), [`tests/otp/gleam_counter_otp.erl`](tests/otp/gleam_counter_otp.erl) | **Test Scaffolding** | Runs the same Gleam client against a stock OTP counter to verify behavioral parity |
+
 The Gleam client starts an ordinary OTP application. Its supervisor starts a
 registered Rust counter through `dreamvm:spawn_native/3`. Repeated
 `gen_server:call/2` requests return the same service PID and updated count.

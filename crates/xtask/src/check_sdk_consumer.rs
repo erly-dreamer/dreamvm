@@ -536,11 +536,17 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                 .iter()
                 .find(|dependency| dependency.name == "dreamvm")
                 .ok_or_else(|| format!("{name} must depend on dreamvm"))?;
-            if sdk.uses_default_features
-                || !matches!(sdk.features.as_slice(), [f] if f == "native-processes" || f == "actors")
-            {
+            let valid_features = match (*name, sdk.features.as_slice()) {
+                ("native-counter" | "native-supervision" | "tokio-host", [f]) => f == "actors",
+                ("process-homes", [f]) => f == "native-processes",
+                ("process-homes", [a, b]) => {
+                    (a == "actors" && b == "fiber") || (a == "fiber" && b == "actors")
+                }
+                _ => false,
+            };
+            if sdk.uses_default_features || !valid_features {
                 return Err(format!(
-                    "{name} must request only the explicit native-processes/actors capability; default_features={}, features={:?}",
+                    "{name} must request only `actors` (or `actors` + `fiber` / legacy `native-processes` for process-homes); default_features={}, features={:?}",
                     sdk.uses_default_features, sdk.features
                 ));
             }

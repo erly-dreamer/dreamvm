@@ -12,7 +12,11 @@ A native function runs inside the calling BEAM process, on its scheduler
 thread, and must finish promptly. Its arguments are valid only for the call. Use
 a Rust process when Rust should own a receive loop and state, wait for another
 process, call back into BEAM code, or do asynchronous or blocking work; see
-[Process homes](process-homes.md).
+[Process homes](process-homes.md). Note that `#[bif(capability = "...")]`
+records introspection metadata (for `dreamvm mcp` and surface catalogs) and does
+**not** block calls on an ordinary `Vm`; runtime BIF restriction uses
+`SandboxSurface` and `BifVisibilityMask` inside
+[`ScriptSandbox`](script-sandbox.md) and `SandboxedIsolate`.
 
 The external linked-Rustler consumer loads a committed wrapper through the
 public VM builder and checks exceptions, dirty CPU/I/O resource identity,

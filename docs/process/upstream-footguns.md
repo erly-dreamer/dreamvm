@@ -650,7 +650,7 @@ all navigation races.
 
 ## Native APIs with status and output values
 
-### Rustler's subbinary “view” copies through OTP's small-binary threshold
+### Rustler's subbinary "view" copies through OTP's small-binary threshold
 
 - **Audit:** does a Rustler-compatible `Binary::make_subbinary` implementation
   share every checked slice because Rustler describes the method as a
@@ -743,7 +743,7 @@ all navigation races.
   OTP `erts/emulator/beam/erl_nif.c::enif_alloc_resource`; OTP ERTS NIF
   reference, resource-object lifecycle section.
 
-### `erts_active_export_entry` does not mean “currently loaded function”
+### `erts_active_export_entry` does not mean "currently loaded function"
 
 - **Audit:** does a safe `EXPORT_EXT` decoder treat OTP's
   `erts_active_export_entry(M,F,A)` as a simple loaded/exported-function test?
@@ -828,7 +828,7 @@ all navigation races.
   of the value written through the output pointer.
 - **DREAM behavior:** match OTP 29 at the BEAM-visible boundary so existing
   `zstd.beam` observes `false`. Keep the reason next to the implementation; do
-  not “simplify” it into returning DREAM's tracked value until the supported
+  not "simplify" it into returning DREAM's tracked value until the supported
   OTP contract changes.
 - **Mitigation and proof:** `dreamvm-bif-zstd` tracks set values for the other
   parameter kinds and deliberately returns `false` for flags.
@@ -892,12 +892,13 @@ all navigation races.
 ### Two `-setcookie` flags are worth less than one
 
 - **Audit:** can the node you are starting receive `-setcookie` from more than
-  one source at once — an inherited `ERL_FLAGS` and its own argv, an args file
-  and a command line — and if it can, are you assuming the first one wins?
+  one source at once (such as an inherited `ERL_FLAGS` and its own argv, or an
+  args file and a command line), and if it can, are you assuming the first one
+  wins?
 - **What bit us:** `auth:init_setcookie/3` collects every arity-0 and arity-1
   `-setcookie` occurrence and honours the result only for the exact shape
-  `[[Cookie]]`: one occurrence carrying one value. Any other combination —
-  two of them, *even with identical values* — takes the
+  `[[Cookie]]`: one occurrence carrying one value. Any other combination
+  (even two occurrences with identical values) takes the
   `_ when is_list(OurCookies)` arm, which OTP's own comment calls legacy
   behaviour, and falls through to `init_no_setcookie()` and
   `$HOME/.erlang.cookie`. Nothing is logged. The node comes up with the
@@ -919,7 +920,7 @@ all navigation races.
 - **Mitigation and proof:** four unit tests in `dreamvm-config`'s `vm_args`
   cover the duplicate, the differing duplicate, the bare arity-0 occurrence,
   and the per-node cookie that must *not* cancel our own. The corpus driver
-  clears `ERL_FLAGS` in `main/1` — the emulator has already consumed it, so
+  clears `ERL_FLAGS` in `main/1`: the emulator has already consumed it, so
   the origin keeps its cookie and no child inherits a second copy.
 - **Upstream status:** intentional legacy behaviour with a comment saying so;
   the reportable part is that it is silent, not that it exists.
@@ -1404,3 +1405,39 @@ all navigation races.
   `inet::udp::tests::a_source_path_that_fills_sun_path_is_reported_whole` in
   `dreamvm-port`; `crates/dreamvm-cli/tests/dream_inet_local_full_path_diff.rs`
   against the pinned OTP.
+
+## Elixir compiler scaffolding and static `.beam` import audits
+
+### Module-wide `ImpT` scanning trips on Elixir `__info__/1` and macro helpers
+
+- **Audit:** does a static `.beam` capability analyzer reject an entire module
+  because its `ImpT` import chunk lists disallowed MFAs (for example
+  `erlang:apply/3` or `Code` helpers), even though the audited operation
+  entrypoints never reach them?
+- **What bit us:** `elixirc` emits compiler scaffolding (notably `__info__/1`)
+  and `use` / macro helper functions into real Elixir `.beam` modules. Those
+  synthetic or non-operation functions routinely import functions that
+  pure-subset operations never call, causing naive module-wide `ImpT` scans to
+  false-positive on valid Elixir modules.
+- **Mitigation:** audit reachability per exported operation entrypoint (`op/2`)
+  rather than scanning `ImpT` module-wide: traverse local call edges
+  (`call`, `call_only`, `call_last`), `Lambda` (`FunT`) closure bodies, and
+  intra-module `ExtFunc` edges from each operation entrypoint, and report
+  disallowed imports or escape opcodes (`apply`, `send`, `receive`,
+  process-dictionary mutations) with `Line`-chunk source locations.
+- **Test:** validate `.beam` capability checkers against real `elixirc`-compiled
+  modules containing `__info__/1` and `FunT` closures, not synthetic minimal
+  chunks.
+
+### Elixir `Plug.init/1` compile-time `Macro.escape/1` rejects private function captures
+
+- **Audit:** does a Plug or Phoenix integration store a private function
+  capture (`&default_helper/1`) in default options returned or processed by
+  `Plug.init/1`?
+- **What bit us:** Phoenix evaluates `plug MyPlug, ...` options at compile time
+  and injects the resulting map via `Macro.escape/1`. `Macro.escape/1` rejects
+  local/private function captures (`&default_principal/1`), failing compilation
+  even though `&Module.default_principal/1` works.
+- **Mitigation:** default callbacks stored in `Plug.init/1` option maps must be
+  public remote captures (`&MyPlug.default_principal/1`), never private local
+  captures (`&default_principal/1`).

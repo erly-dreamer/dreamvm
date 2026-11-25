@@ -1,6 +1,6 @@
 //! Async tokio client for OTP supervisor queries and mutations.
 //!
-//! The async counterpart of `erly-supervisor-blocking`. Wraps the same
+//! The async counterpart of `erly_inspect::supervisor::blocking`. Wraps the same
 //! sans-io codec ([`crate::supervisor`]) and exposes the same typed API,
 //! but each method is `async fn` driven over a tokio dist adapter.
 //!
@@ -44,7 +44,7 @@
 //!
 //! ## Background
 //!
-//! This crate mirrors `erly-supervisor-blocking` method-for-method.
+//! This module mirrors `erly_inspect::supervisor::blocking` method-for-method.
 //! The difference is runtime: the blocking client owns a thread and
 //! blocks on each call; this client drives the same codec over a tokio
 //! task and awaits each call. Use this when your application is already
@@ -69,10 +69,10 @@
 //! The codec types are re-exported from [`crate::supervisor`] so you do
 //! not need a separate dependency for the common cases.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-supervisor-blocking` - blocking sibling with the same API.
-//! - `erly-supervisor` - the sans-io codec shared by both clients.
+//! - `erly_inspect::supervisor::blocking` - blocking sibling with the same API.
+//! - `erly_inspect::supervisor` - the sans-io codec shared by both clients.
 //!
 //! ## Runtime stance
 //!

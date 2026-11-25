@@ -20,9 +20,9 @@ Rust code needs state, a receive loop, independent failure, or supervision.
 | `ProcessSpec::fiber` | A coroutine stack on a VM scheduler | A receive loop reads best as sequential, blocking-looking code | Only `Fiber` methods yield to the scheduler |
 
 `TypedGenServer` and the `ProcessSpec` homes create ordinary DREAM processes.
-They follow BEAM process semantics even in a Rust-only `native-processes`
-build. `ProcessSpec::fiber_coroutine` adds a stackless home for a
-hand-written `CoreFiberCoroutine` state machine; most code uses `fiber`.
+They follow BEAM process semantics even in a Rust-only `actors` (or
+`actors, fiber`) build. `ProcessSpec::fiber_coroutine` adds a stackless home
+for a hand-written `CoreFiberCoroutine` state machine; most code uses `fiber`.
 
 ## Start with a typed service for state
 
@@ -240,7 +240,7 @@ Use the raw `gen_server` API in `dreamvm::process::raw` instead when
 callbacks should see arbitrary Erlang terms rather than typed values. It
 implements OTP's callback, timeout, `{continue, Term}`, and `sys` message
 contract and starts through `ServiceSpec::gen_server`. Raw services also run
-in a Rust-only `native-processes` VM; there, preparing a `#[import(process)]`
+in a Rust-only `actors` VM; there, preparing a `#[import(process)]`
 call returns `ImportError::Unavailable`.
 
 ## Use an async process for async Rust
@@ -288,7 +288,7 @@ The context also sends (`send`), calls typed services under this process's pid
 signals, and arms timers. Do not call a `*_blocking` `Node` method from the
 body; use its async sibling.
 
-With the `beam` feature, `ctx.apply(module, function, &args).await` calls
+With the `full` (or `beam-core`) profile, `ctx.apply(module, function, &args).await` calls
 `module:function(Args)` as `erlang:apply/3` would (a loaded or BIF export, or a
 module autoloaded from the code path) under this process's pid, mailbox, and process
 dictionary, then resumes the Rust body with the decoded result. An uncaught
@@ -464,7 +464,7 @@ returns `ProcessScopeError::Panicked`.
 calling BEAM process, charges that process's reductions, and fails with that
 process's exception. It does not create another process, and its body must not
 wait: no blocking I/O, locks held across slow work, or `Handle::block_on`.
-BIF authoring requires the `beam` feature. See
+BIF authoring requires the `full` (or `beam-core`) profile. See
 [Native functions](native-functions.md) for the callback contract.
 
 ## Process contracts shared by every home

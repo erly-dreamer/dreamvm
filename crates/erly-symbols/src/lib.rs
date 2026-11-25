@@ -2,8 +2,8 @@
 //! node names, and module references.
 //!
 //! Every other erly crate uses these types, so a [`crate::Pid`] in
-//! `erly-etf` is the same `Pid` you get back from `erly-erldist` or
-//! pass to `erly-supervisor-blocking`. No conversion at layer
+//! `erly-etf` is the same `Pid` you get back from `erly-dist` or
+//! inspect in `erly-beam` and higher-layer tools. No conversion at layer
 //! boundaries.
 //!
 //! ## Quick start
@@ -67,8 +67,10 @@
 //!
 //! - `erly-etf` - carries these identity types in its `Term`
 //!   enum and handles byte-level encode/decode.
-//! - `erly-erldist` - produces [`crate::Pid`] / [`crate::Port`] /
-//!   [`crate::Ref`] values from the distribution protocol.
+//! - `erly-dist` - produces [`crate::Pid`] / [`crate::Port`] /
+//!   [`crate::Ref`] values from the Erlang distribution protocol.
+//! - `erly-beam` - uses [`Atom`] for `.beam` module, function, and
+//!   metadata views.
 //!
 //! ## Runtime stance
 //!

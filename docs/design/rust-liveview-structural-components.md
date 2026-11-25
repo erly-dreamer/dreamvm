@@ -981,3 +981,89 @@ ownership remain unchanged. Production HTTP hosting still requires strict
 five-second Drained with joined WS, parked LP, incomplete headers and a
 backpressured reader; that consumer qualifies its complete Quit/signal budget.
 Smaller local-app capacity does not prove default-workload performance recovery.
+
+## Tokenboard qualification harness and fixture maintenance
+
+Maintainer verification notes for `examples/tokenboard/` (moved here so the
+example README stays focused on application developers):
+
+### Loopback endpoint profile and fixture producer
+
+Both HTTP and HTTPS in `examples/tokenboard/beam/` use one ThousandIsland
+acceptor, 16 connections, and a 1,000 ms connection shutdown grace. The
+existing supervisor escalates unfinished connections after that grace; normal
+write timeouts and Phoenix drainer defaults remain unchanged, and the embedding
+VM retains its ordinary two-second shutdown bound. Host Mix is an explicit
+fixture producer for `examples/tokenboard/beam/`; this does not establish
+DREAM's default self-hosted Mix compilation behavior for Phoenix.
+
+### Host-contract, resource-budget, and phase diagnostics
+
+Run the optimized wire and browser test harness on a quiet host:
+
+```console
+export TOKENBOARD_BEAM_ROOT="$HOME/dream-tokenboard-disk/test"
+export MIX_BUILD_PATH="$TOKENBOARD_BEAM_ROOT"
+(cd examples/tokenboard/beam && MIX_ENV=test mise exec -- mix deps.get && MIX_ENV=test mise exec -- mix compile)
+export TOKENBOARD_PLAYWRIGHT_MODULE="/path/to/installed/playwright"
+export TOKENBOARD_CHROMIUM="/path/to/chromium"
+CARGO_PROFILE_TEST_OPT_LEVEL=1 mise exec -- cargo test --manifest-path examples/tokenboard/Cargo.toml --test liveview_wire -- --test-threads=1
+```
+
+- **Host-contract tests:** Exercise two test-only routes and real native
+  services through the production companion, verifying timeout/service-death
+  outcomes, discarded temporary assigns, monitor-DOWN cleanup without a
+  terminate hook, reconnect without replay, stale-reply isolation, and bounded
+  `Drained` retirement (including destructor cleanup without panicking after a
+  poisoned assertion).
+- **Maximum-row resource checks:** Use 1,024 complete six-field records under
+  default budgets on an explicit single-scheduler topology (checking total and
+  online counts without claiming physical same-thread placement). Cold native
+  template/descriptor production is bounded at 100 ms (observed ~40 ms), and
+  full Adapter preparation requires positive sibling progress before/during/after
+  with a maximum 100 ms progress gap (observed ~35 ms). Full Adapter preparation
+  around 134/128 ms cold/warm remains an unmet optimization target under the
+  [reviewed resource contract](#reviewed-resource-contract-amendment).
+- **Optional phase diagnosis:** Supplements the automatic resource checks by
+  running each mode in a fresh test process and VM:
+
+```console
+for phase in native adapter; do
+  TOKENBOARD_HOST_PHASE="$phase" CARGO_PROFILE_TEST_OPT_LEVEL=1 mise exec -- cargo test \
+    --manifest-path examples/tokenboard/Cargo.toml --test liveview_wire \
+    diagnose_max_row_preparation_phases -- --ignored --test-threads=1 --nocapture
+done
+```
+
+### Wire, browser, and stalled-TLS verification
+
+- **Wire and browser parity:** Reuses DREAM's acceptance TLS/WebSocket client
+  plus Playwright/Chromium (required explicit inputs, never silently skipped)
+  over both WebSocket and forced long-poll. Compares independently authored
+  ordinary `~H` templates on stock OTP (`beam/test_support/stock_counter_live.ex`
+  and `beam/test_support/structural_live.ex`, available only under
+  `MIX_ENV=test`) against Rust templates on DREAM for HTML diffs, keyed DOM
+  identity, SVG namespace and tooltips, nested bracket-named forms, query and
+  fragment encoding, Back/Forward/reconnect, and channel retirement + `Drained`
+  within five seconds.
+- **Stalled-TLS case:** Retains a joined WebSocket, parked long-poll GET, and
+  incomplete HTTP headers on a third connection through `quit` while holding
+  the client's write side open after server `close_notify`. Pinned OTP's SSL
+  application waits up to five seconds for peer transport close (so the stock
+  counterpart explicitly stops SSL as well); DREAM's unchanged two-second VM
+  deadline reports `TimedOut` while verifying peer closure, listener
+  retirement, and process exit within its bounded observation window.
+  Backpressured response shutdown remains outside this example's proof.
+
+### Regenerating the committed structural fixture
+
+Regenerate `examples/tokenboard/fixtures/Elixir.Tokenboard.StockStructuralLive.beam`
+with the pinned tools after compiling the test endpoint:
+
+```console
+(cd examples/tokenboard/beam && MIX_ENV=test mise exec -- mix run --no-start --no-compile -e 'source = File.read!("test_support/structural_live.ex"); for {module, bytes} <- Code.compile_string(source, "/workspace/examples/tokenboard/beam/test_support/structural_live.ex"), module == Tokenboard.StockStructuralLive, do: File.write!("../fixtures/Elixir.Tokenboard.StockStructuralLive.beam", bytes)')
+mise exec -- cargo xtask normalize-fixture-paths examples/tokenboard/fixtures/Elixir.Tokenboard.StockStructuralLive.beam examples/tokenboard/beam/test_support/structural_live.ex
+```
+
+The lock retains the historical LiveView 1.1.30 oracle; production applications
+must independently qualify their own patched dependency graph.

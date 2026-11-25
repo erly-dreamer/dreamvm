@@ -12,8 +12,9 @@ is less than you might expect.
 
 **The Rust SDK has no ETS binding.** There is no `dreamvm::ets`, and ETS
 does not appear in the SDK surface inventory. A Rust-only build
-(`default-features = false, features = ["native-processes"]`) omits ETS from
-the binary entirely, along with the rest of the BEAM engine.
+(`default-features = false, features = ["actors"]`, or adding `"cluster"` for
+distributed actors) omits ETS from the binary entirely, along with the rest of
+the BEAM engine (which requires `beam-core` or the default `full` profile).
 
 So the option you reach for depends on which build you are in:
 
@@ -56,7 +57,7 @@ The cost is that every read is a message round-trip, and the owner is a
 serialization point. That is fine for a table read a few thousand times a
 second and wrong for one read on every request in a hot path.
 
-Reach for something else when the owner becomes the bottleneck — and measure
+Reach for something else when the owner becomes the bottleneck, and measure
 before believing it has.
 
 ## ETS, when you have the BEAM engine
@@ -66,7 +67,7 @@ one process owns each table, and others read it directly without a message.
 Terms are copied in and out, so readers still cannot mutate what the writer
 sees.
 
-From Rust, reach it the same way you reach any BEAM function — a typed import:
+From Rust, reach it the same way you reach any BEAM function: a typed import:
 
 ```rust
 # use dreamvm::prelude::*;
@@ -85,7 +86,7 @@ mod ets {
 
 This is a normal BEAM call with a normal deadline, so it is cheaper than a
 round-trip to a busy owner process but not free. Table ownership, access rules,
-and concurrency options are OTP's, unchanged — DREAM implements ETS to match
+and concurrency options are OTP's, unchanged: DREAM implements ETS to match
 the pinned release, including its term-copying rules.
 
 The owner can hand a table to another live local process with
@@ -155,16 +156,16 @@ an owner process.
 ## Sharing Rust memory directly
 
 Two native processes can capture the same `Arc<Mutex<_>>`. Nothing stops you,
-and sometimes it is genuinely the right call — a large read-only index that
-would be wasteful to copy, or a counter that several processes bump.
+and sometimes it is genuinely the right call (for example, a large read-only
+index that would be wasteful to copy, or a counter that several processes bump).
 
 Be clear about what it costs. Shared mutable state is exactly the thing process
 isolation was buying you: a panic while the lock is held poisons it, and a
 restarted process rejoins holding state its supervisor did not reset. The
 recovery guarantees stop applying to precisely the data you shared.
 
-If you do it, prefer types that cannot be left inconsistent by a panic —
-`Arc<AtomicU64>`, or an `Arc<ArcSwap<_>>` style replace-whole-value pattern —
+If you do it, prefer types that cannot be left inconsistent by a panic, such as
+`Arc<AtomicU64>` or an `Arc<ArcSwap<_>>` style replace-whole-value pattern,
 over a `Mutex` around a structure with invariants across fields.
 
 ## Choosing
@@ -180,9 +181,9 @@ over a `Mutex` around a structure with invariants across fields.
 
 ## What to read next
 
-- [The process model](../concepts/process-model.md) — why isolation is worth
+- [The process model](../concepts/process-model.md): why isolation is worth
   the round-trip.
-- [Typed imports](imports.md) — how the ETS and `persistent_term` calls above
+- [Typed imports](imports.md): how the ETS and `persistent_term` calls above
   are declared.
-- [Performance and scheduling](performance.md) — measuring before you decide
+- [Performance and scheduling](performance.md): measuring before you decide
   the owner is too slow.

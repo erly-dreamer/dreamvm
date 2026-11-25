@@ -20,7 +20,8 @@ cargo run --manifest-path examples/native-counter/Cargo.toml
 
 This example needs only Rust. It starts a VM, spawns a typed service, makes two
 calls, and shuts the VM down cleanly. Its manifest selects the Rust-only
-`native-processes` feature, so it does not link the BEAM bytecode engine.
+`actors` profile (`default-features = false, features = ["actors"]`), so it
+links neither the BEAM bytecode engine nor `corosensei` fibers.
 
 The same behavior is covered by an automated test:
 
@@ -46,9 +47,9 @@ compilation profiles (`actors`, `actors + cluster`, `beam-core`, and `full`):
 
 | Profile | What it includes | Choose it when |
 | --- | --- | --- |
-| `actors` (`default-features = false, features = ["actors"]`) | Native pids, mailboxes, links, monitors, supervision, and Rust process homes (zero `.beam`, zero JIT, zero C deps) | The application uses DREAM's process model purely from Rust on one node |
-| `actors, cluster` (`default-features = false, features = ["actors", "cluster"]`) | Pure-Rust actors plus TCP Erlang distribution and cluster supervision (zero `.beam`, zero C deps over TCP; `tls`/`quic` opt-in) | Pure-Rust services need multi-node Erlang clustering over TCP, mTLS, or QUIC |
-| `beam-core` (`default-features = false, features = ["beam-core"]`) | Minimal embedded or sandboxed BEAM interpreter (`CoreVm` isolates, `PrevalidatedBootImage`, safe `zlib-rs`; add `aot` for `.text` AOT with zero Cranelift/`memmap2`) | The application embeds sandboxed `.beam` rules, CLI plugins, or AOT images |
+| `actors` (`default-features = false, features = ["actors"]`) | Native pids, mailboxes, links, monitors, supervision, and Tokio/thread process homes (Rust-only build; add `fiber` or `grains` as needed) | The application uses DREAM's process model purely from Rust on one node |
+| `actors, cluster` (`default-features = false, features = ["actors", "cluster"]`) | Pure-Rust actors plus TCP Erlang distribution and cluster supervision (Rust-only over TCP; `tls`/`quic` opt-in) | Pure-Rust services need multi-node Erlang clustering over TCP, mTLS, or QUIC |
+| `beam-core` (`default-features = false, features = ["beam-core"]`) | Synchronous, Tokio-free BEAM interpreter and `ScriptSandbox` (`CoreVm` isolates, `PrevalidatedBootImage`, safe `zlib-rs`; add `aot` for `.text` AOT execution) | The application embeds sandboxed `.beam` rules, CLI plugins, or AOT images |
 | `full` (default features) | Native processes, full OTP 29 + Elixir BEAM execution, Cranelift JIT, I/O, crypto, mTLS distribution, and Rustler SDK | The application runs full Erlang, Elixir, Gleam, or Phoenix workloads |
 
 Runtime-installed compiled Rust process factories support

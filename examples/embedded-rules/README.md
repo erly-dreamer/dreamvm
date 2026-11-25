@@ -3,8 +3,20 @@
 **Why this matters.** You can ship an Erlang module inside a standalone Rust
 binary with no Erlang installation needed at runtime. Cargo compiles the Erlang
 code at build time and packages it into the executable. This is useful for
-embedding business rules, configuration logic, or validation in a language
-that's easy to change without recompiling Rust.
+embedding business rules, configuration logic, or validation in Erlang so the
+rules can change without editing Rust source; rerun `cargo build` to compile
+updated rules into the embedded bundle.
+
+## File Map
+
+| File | Role | What it contains |
+| --- | --- | --- |
+| [`beam/order_rules.erl`](beam/order_rules.erl) | **BEAM Domain Code** | Erlang pricing and discount rules calling back into the Rust service and linked fee BIF |
+| [`beam/embedded_rules.app`](beam/embedded_rules.app) | **BEAM App Metadata** | Minimal OTP `.app` resource descriptor for the embedded Erlang module |
+| [`src/main.rs`](src/main.rs) | **DREAM / Rust Domain Code & Entrypoint** | Linked `#[bif]` fee helper, `DiscountRules` Rust service, typed imports, and same-pid call walkthrough |
+| [`build.rs`](build.rs) | **Build Scaffolding** | Invokes `erlc` and packs `beam/` into an embedded bundle with `dreamvm-build` |
+| [`tests/smoke.rs`](tests/smoke.rs) | **Test Scaffolding** | Runs the built binary in a clean directory with a cleared environment to prove zero runtime Erlang dependency |
+| [`Cargo.toml`](Cargo.toml) | **Build Scaffolding** | Manifest depending on `dreamvm` (runtime) and `dreamvm-build` (build-time only) |
 
 This example keeps a small Erlang rules application beside its Rust host. Cargo
 compiles the Erlang module, packages its `ebin` directory with the same
@@ -100,7 +112,7 @@ The output test checks every observed value.
 This embedded runtime explicitly loads the application modules. Linking a
 Rust helper provides its implementation; loading its BEAM module makes the
 call available. The helper's Erlang stub raises `nif_not_loaded`, so a successful quote also
-proves that the linked Rust implementation ran. This synchronous lexical
+proves that the linked Rust implementation ran. This synchronous native
 callback computes a fee and returns; it does not suspend or enter BEAM again.
 
 The Async and Thread quote callers use `#[import(process)]` as well. Generated

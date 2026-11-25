@@ -105,10 +105,23 @@ VM ownership is useful for lifecycle, namespaces, testing, and application
 composition. It does not by itself create an OS security boundary: VMs in one
 process share the address space and the authority of that process.
 
-In-process capability restrictions can still reduce accidental authority and
-are worth designing as additive APIs. Hostile workloads require a separate
-process plus explicit OS controls. Any future sandbox claim must name what is
-isolated, what resources are capped, and which communication paths remain.
+DREAM ships additive in-process BEAM isolation via `ScriptSandbox` and
+`SandboxedIsolate` (`dreamvm::sandbox`). These APIs run compiled BEAM modules
+with explicit capability surfaces (`BifVisibilityMask`), hard memory caps
+(`IsolateMemoryQuota`), bounded per-isolate atom creation
+(`IsolateAtomDeltaPolicy`), deterministic CPU reduction limits
+(`IsolateFuelBudget`), and default-deny virtual I/O (`VirtualIoRealm`). They
+contain runaway loops, excessive memory or atom growth, and unintended host
+access inside BEAM bytecode, while letting multiple isolates safely share a
+read-only `PrevalidatedBootImage`.
+
+In-process isolates are still **not** an OS kernel boundary against hostile
+native code, speculative execution side channels, or arbitrary OS-level
+exploitation. Hostile native workloads and untrusted multi-tenant code that
+require kernel-enforced isolation still need a separate OS process plus
+explicit OS controls (such as containers, seccomp, or cgroups). Every sandbox
+claim must name what is isolated, which resources are capped, and which host
+boundaries remain shared.
 
 ## Review rule
 
@@ -120,5 +133,5 @@ When adding a boundary, state:
 - how failure is reported; and
 - whether the boundary is for correctness, fault containment, or security.
 
-Do not use “single tenant” as a substitute for that reasoning. It explains the
+Do not use "single tenant" as a substitute for that reasoning. It explains the
 current threat model, not an exemption from well-defined failure behaviour.

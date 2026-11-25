@@ -60,13 +60,12 @@
 //! - [`min_cleanup_timeout`] - shortest caller-side timeout that still
 //!   lets the companion report cleanup completion.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
-//! - `erly-anchor-tokio` - async sibling with the same API shape.
-//! - `erly-companion-beams` - the bundled `.beam` bytes this crate loads
+//! - `erly_inspect::anchor::tokio` - async sibling with the same API shape.
+//! - `erly_beam::companion` - the bundled `.beam` bytes this module loads
 //!   onto the peer.
-//! - `erly-rpc`, `erly-erldist` - the RPC and distribution layer the
-//!   handle drives.
+//! - `erly-dist` - the RPC and distribution layer the handle drives.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -85,8 +84,8 @@ mod types;
 
 pub use crate::deps::erly_erldist::Adapter;
 pub use anchor::{Anchor, MIN_COMPANION_VERSION, min_cleanup_timeout};
-/// Argument builders re-exported for sibling crates (for example
-/// `erly-cover-blocking`) that stash only the `anchor_pid` rather than the
+/// Argument builders re-exported for sibling modules (for example
+/// `erly_inspect::cover::blocking`) that stash only the `anchor_pid` rather than the
 /// full [`Anchor`] handle, to avoid sharing it across a session. Those
 /// callers call `cleanup_anchor` / `update_anchor` over RPC directly;
 /// re-exporting the builders avoids duplicating the wire-shape

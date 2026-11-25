@@ -1,37 +1,49 @@
-# Build a durable payment ledger with virtual actors (`dreamvm::grain`)
+# Build a durable payment ledger with virtual actors
 
-**Why this matters.** Stateful entities such as financial accounts, workflow
-sagas, device twins, and AI agent sessions map naturally onto identity-addressed
-virtual actors ("grains"). Callers address `("payment_ledger", "acct-alice")`
-directly without managing process startup, registries, or locks. DREAM activates
-each grain lazily on first message arrival, serializes mutations in safe Rust
-without holding `&State` or `&mut State` across `.await`, prevents deadlocks on
-causal `A -> B -> A` call cycles, fences zombie incarnations with monotonic
-epochs, and replays recorded side effects deterministically after a crash.
+**Why this matters.** Many backend services manage thousands of long-lived
+stateful entities: bank accounts, order sagas, IoT device twins, or user
+sessions. Wiring process startup, lookup tables, locks, crash recovery, and
+idle cleanup by hand is tedious and easy to get wrong. With DREAM virtual
+actors ("grains"), you send messages directly to an account's logical ID (such
+as `("payment_ledger", "acct-alice")`). DREAM wakes the account on demand,
+keeps its state consistent across concurrent calls and crashes, replays
+recorded side effects without running them twice, and puts idle accounts to
+sleep automatically.
 
-This example runs on DREAM's pure-Rust `actors` + `grains` profile
-(`default-features = false, features = ["actors", "grains"]`), linking zero
-`.beam` bytecode loader, zero JIT compiler, and zero C libraries.
+This example uses DREAM's `actors` and `grains` features
+(`default-features = false, features = ["actors", "grains"]`) to run durable
+local virtual actors directly in Rust.
+
+## File Map
+
+| File | Role | What it contains |
+| --- | --- | --- |
+| [`src/ledger.rs`](src/ledger.rs) | **DREAM / Domain Code** | `LedgerGrain` virtual actor, protocol types, transfer saga, reminders, and schema upcasting |
+| [`src/demo.rs`](src/demo.rs) | **Demo Walkthrough** | End-to-end `run_ledger_demo` scenario exercising idempotency, transfers, crash replay, and reminders |
+| [`src/lib.rs`](src/lib.rs) | **Library Root & Tests** | Module re-exports and automated tests for disk durability, schema migration, and FIFO isolation |
+| [`src/main.rs`](src/main.rs) | **Host Entrypoint** | Thin CLI wrapper running the ledger demo and printing its report |
+| [`Cargo.toml`](Cargo.toml) | **Build Scaffolding** | Manifest enabling `dreamvm` (`actors`, `grains`) and `tokio` |
 
 ## What it checks
 
-1. **Lazy identity activation and `RequestId` idempotency:** funds `"acct-alice"`
-   on demand via `node.grain::<LedgerGrain>("acct-alice")` and proves
-   that retrying the same `RequestId` returns the committed balance without
-   double-crediting the account.
-2. **Cycle-safe `CallChain` transfer saga (`A -> B -> A`):** transfers funds from
-   `"acct-alice"` to `"acct-bob"` across an `.await` boundary while `"acct-bob"`
-   calls back into `"acct-alice"` to verify sender fee standing, using
-   borrow-bounded `ctx.state` and `ctx.update` closures in `#![forbid(unsafe_code)]`
-   Rust while keeping unrelated callers queued FIFO.
-3. **Deterministic `DurabilityMode::Journal` side-effect replay:** records an
-   external audit receipt via `ctx.effect(...)` over `FsWalGrainStore`, simulates
-   an ungraceful crash, and verifies that waking `"acct-alice"` replays the
-   committed state without re-executing the external side effect.
-4. **Durable `ReminderSchedule::OneShot` delivery and `upcast` schema evolution:**
-   schedules a durable settlement reminder that wakes a passivated grain to
-   record a notice, and migrates `schema = 1` persisted records to `schema = 2`
-   on wake.
+1. **Accounts wake on demand and ignore duplicate retries.** Sending a deposit
+   to `"acct-alice"` activates the account automatically, and retrying the same
+   request returns the committed balance without double-crediting
+   (`node.grain::<LedgerGrain>`, `RequestId`).
+2. **Transfers can call back into the sender without deadlocking.** Transferring
+   money from `"acct-alice"` to `"acct-bob"` lets Bob query Alice's fee status
+   mid-transfer while unrelated callers wait their turn in FIFO order, with
+   compile-time borrow checks keeping state safe across `.await`
+   (`ReentrancyPolicy::CallChain`, `ctx.state`, `ctx.update`).
+3. **Crashes replay committed state without repeating external side effects.**
+   After recording an external audit receipt on disk, the example drops Alice's
+   in-memory state abruptly and wakes her back up; the balance and receipt
+   return intact while the external audit gateway runs only once
+   (`DurabilityMode::Journal`, `ctx.effect`, `FsWalGrainStore`).
+4. **Durable reminders wake sleeping accounts, and old records upgrade on read.**
+   A scheduled settlement reminder wakes a passivated account to record a
+   notice, and older version-1 snapshots and journal entries migrate cleanly to
+   version 2 on wake (`ReminderSchedule::OneShot`, `upcast`, `upcast_entry`).
 
 ## Run it
 

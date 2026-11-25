@@ -63,6 +63,19 @@
 //!
 //! ## Inspecting a term
 //!
+//! ETF decodes integers into three [`Term`] variants that reflect the ETF wire
+//! tag rather than disjoint numeric ranges:
+//!
+//! - [`Term::SmallInteger(u8)`](Term::SmallInteger) for `SMALL_INTEGER_EXT`
+//! - [`Term::Integer(i32)`](Term::Integer) for `INTEGER_EXT`
+//! - [`Term::BigInt(BigInt)`](Term::BigInt) for `SMALL_BIG_EXT` / `LARGE_BIG_EXT`
+//!
+//! Because external encoders can emit non-minimal tags (for example, `1`
+//! encoded as `SMALL_BIG_EXT` decodes as `Term::BigInt`), the decoded numeric
+//! ranges of these three variants can overlap. Prefer [`term_to_i64`] or
+//! [`term_to_u64`] (re-exported at the crate root, alongside [`bigint_to_u64`])
+//! over matching a single integer variant.
+//!
 //! Match on a borrowed term when you need its children:
 //!
 //! ```
@@ -119,9 +132,9 @@
 //! - [`erly_symbols`] - the identity types ([`erly_symbols::Atom`],
 //!   [`erly_symbols::Pid`], [`erly_symbols::Port`],
 //!   [`erly_symbols::Ref`]) carried by [`Term`].
-//! - `erly-erldist` - wraps this crate with an atom-cache-resolving
+//! - `erly-dist` - wraps this crate with an atom-cache-resolving
 //!   layer for the Erlang distribution protocol.
-//! - `erly-beam-format` - reads the BEAM IFF container; several chunk
+//! - `erly-beam` - reads the BEAM IFF container; several chunk
 //!   types carry ETF-encoded payloads decoded here.
 //!
 //! ## Runtime stance and limitations

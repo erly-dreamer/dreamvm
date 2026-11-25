@@ -116,7 +116,13 @@ DREAM is pre-1.0 and built from source. The
 from pinned OTP behavior is a bug unless it is a documented additive
 extension.
 
-## Port lifecycle tracing
+## Subsystem verification highlights
+
+The sections below summarize verified OTP-parity behaviors across ports,
+sockets, garbage collection, and map sharing (see the
+[compatibility matrix](beam-compat-matrix.md) for the full per-module table).
+
+### Port lifecycle tracing
 
 Enable future Port lifecycle events before opening a Port:
 
@@ -124,59 +130,36 @@ Enable future Port lifecycle events before opening a Port:
 0 = erlang:trace(new_ports, true, [ports, {tracer, self()}]).
 ```
 
-A traced birth delivers `{trace, Port, open, Owner, DriverAtom}`; closing
-it delivers `{trace, Port, closed, Reason}`. `trace_info/2` reports the inherited
-flags and tracer. An exact Port accepts `send` tracing, including the raw binary
-control reply in `{trace, Port, send, {Port, {control, Binary}}, Receiver}`.
-Future SEND defaults, Port RECEIVE and `running_ports` are not yet supported.
-The combined `new` target does not accept Port event masks.
+- A traced birth delivers `{trace, Port, open, Owner, DriverAtom}`; closing
+  delivers `{trace, Port, closed, Reason}`. `trace_info/2` reports inherited
+  flags and the tracer.
+- An exact Port accepts `send` tracing, including raw binary control replies in
+  `{trace, Port, send, {Port, {control, Binary}}, Receiver}`.
+- Future `send` defaults, Port `receive` events, `running_ports`, and the
+  combined `new` target mask for Ports are not yet supported.
 
-## Classic socket metadata
+### Classic TCP and UDP socket behavior
 
-`file:sendfile/2,5` transfers host files over connected classic TCP sockets.
-A live TCP listener returns `{error, enotconn}`; it cannot accept a transfer
-merely because it shares socket storage with connected Ports. Invalid numeric
-ranges are rejected before the transport refusal.
+- **`file:sendfile/2,5` and `inet:info/1`:** Transfers host files over
+  connected classic TCP sockets while rejecting live listeners (`{error,
+  enotconn}`) and invalid numeric ranges. `inet:info/1` reports `listen`,
+  `open`, `connected`, and accepting states (transient connecting and driver
+  busy states are omitted).
+- **Backend routing (`{inet_backend, socket}`):** Putting `{inet_backend,
+  socket}` first in `gen_tcp:listen/2` or `gen_tcp:connect/3,4` selects the
+  modern socket backend through OTP's loaded wrappers; classic Port
+  `gen_udp:recv/2,3` calls likewise honor `inet_db`'s configured backend across
+  direct calls, external funs, and dynamic `apply`.
+- **Options and accept inheritance:** `line_delimiter` updates line framing
+  while `inet:getopts(Socket, [line_delimiter])` returns `{error, einval}` as
+  on OTP; out-of-range IPv4 UDP TOS values return `{error, einval}`; and raw
+  asynchronous TCP accepts inherit listener framing and binary/list modes
+  (starting passive until `prim_inet:accept` applies the listener's `active`
+  setting).
 
-Read a completed classic socket's lifecycle state and counters with
-`inet:info/1`:
+### Classic descriptor attachment and send queues
 
-```erlang
-{ok, Listener} = gen_tcp:listen(0, [{active, false}]),
-#{states := States} = inet:info(Listener),
-[listen, open] = lists:sort(States),
-ok = gen_tcp:close(Listener).
-```
-
-Connected TCP sockets report `connected` and `open`; UDP sockets report
-`open`. Pending accepts report accepting state, including the retained
-multiple-accept cohort. The current backend does not report transient
-connecting or driver busy states.
-
-For the modern TCP backend, put `{inet_backend, socket}` first in the
-options passed to `gen_tcp:listen/2` or `gen_tcp:connect/3,4`. OTP's loaded
-wrappers select that backend and route its module socket handles through
-`gen_tcp` and `inet`; classic sockets continue to use Port handles. Without
-an override, the wrapper uses the kernel's configured `inet_backend`.
-
-Classic Port `gen_udp:recv/2,3` calls use the loaded OTP wrappers and the
-socket's current `inet_db` backend. Direct calls, external funs and dynamic
-apply preserve that backend selection; native Rust Resource receivers retain
-their typed provider.
-
-Setting `line_delimiter` changes line framing, while querying it with
-`inet:getopts(Socket, [line_delimiter])` returns `{error, einval}`, as in OTP.
-An IPv4 UDP ancillary TOS value must fit in a byte; an out-of-range value
-returns `{error, einval}`.
-
-A raw asynchronous TCP accept inherits the listener's current framing and
-binary/list mode when acceptance succeeds. The raw child starts passive;
-`prim_inet:accept` applies the listener's active setting through its loaded
-wrapper.
-
-## Classic descriptor attachment
-
-Attach a connected TCP descriptor without transferring its ownership:
+Attach a connected TCP descriptor without transferring ownership:
 
 ```erlang
 {ok, Fd} = prim_inet:getfd(Socket),
@@ -186,109 +169,46 @@ ok = prim_inet:ignorefd(Wrapper, false),
 ok = prim_inet:close(Wrapper).
 ```
 
-Closing the wrapper leaves the donor open. Explicit shutdown still affects
-its shared descriptor. `ignorefd/2` gates active and passive reads; repeating
-the current setting returns `{error, einval}`.
+Verified classic descriptor-attachment and queue behaviors include:
 
-On a connected TCP Port, repeated FDOPEN retains an already accepted receive
-and its timeout. Its original readiness event qualifies a read from the new
-descriptor; a later receive uses the replacement directly. Replacing an
-originally owned descriptor leaves the overwritten descriptor open, matching
-OTP. Its supplied FDOPEN family and type remain visible through GETTYPE.
-An opened or listening TCP Port can attach a connected donor, restore its
-original descriptor, then connect or listen again through that same Port.
-An already selected active reader stays quiet while the current replacement
-is unconnected. Restoring a connected descriptor resumes that reader through
-its existing readiness selection.
+- **Donor survival and descriptor replacement (`prim_inet:fdopen/4`):** Closing
+  a wrapper leaves the donor descriptor open (while explicit shutdown still
+  affects the shared descriptor), and `ignorefd/2` gates reads (returning
+  `{error, einval}` on duplicate state). Re-attaching a descriptor on a
+  connected TCP or UDP Port (including repeated `FDOPEN` replacements on the
+  same Port) preserves socket identity, in-flight passive receives, readiness
+  selections, socket family/type metadata, and active-reader gating, and leaves
+  an overwritten originally owned descriptor open as OTP does.
+- **Framing and byte accounting (`prim_inet:setopts/2`):** Switching packet
+  modes in active mode (or switching passive input to `once`) drains complete
+  buffered frames before returning, preserving any accepted option prefix if a
+  later option fails. Changing the `buffer` option takes effect on the next new
+  input allocation, positive passive receive lengths bound read-ahead, and
+  `recv_oct` counts completed packets (including stripped length headers,
+  excluding incomplete lines across timeouts or descriptor replacement).
+- **Busy queues, `send_timeout_close`, and linger:** Writes into an empty
+  driver queue acknowledge immediately while later writes block at busy
+  watermarks (`{error, timeout}` on zero timeout; `false` on `port_command/3`
+  with `nosuspend`). Blocked commands survive trapped exits and retry when
+  output drains, while killing the caller retires unsent commands. Finite
+  busy-send alarms survive descriptor replacement and later infinite-timeout
+  connects; `send_timeout_close` discards queued tails, preserves borrowed
+  donors, sends timeout replies before `tcp_closed` (once per Port in active
+  mode), honors `exit_on_close` for monitor/link fanout and ownership transfers,
+  and retains the original driver's linger close policy across borrowed donors.
+- **Port exit flushing (`kill` vs. `killed`) and async connect completion:**
+  `exit(Port, kill)` discards queued output, whereas literal `exit(Port,
+  killed)` flushes accepted output while keeping the Port visible in
+  `erlang:ports/0` and `port_info/1,2` (refusing new commands) until drained.
+  Both deliver `killed` to links and monitors. Retained writable readiness
+  events can complete an async connect against a newly attached descriptor even
+  when `peername` still returns `enotconn`, matching OTP; closing a wrapper
+  after write interest is withdrawn discards remaining queued bytes.
 
-UDP Port FDOPEN also preserves an accepted passive receive and its original
-timeout. The original selected event still gates input from the replacement;
-a later receive uses the current descriptor. Restoring the original descriptor
-preserves the socket endpoint, and closing the wrapper leaves the donor open.
+### Modern socket protocol names and batched receive
 
-On connected TCP, a successful `prim_inet:setopts/2` packet change in active
-mode delivers complete frames from already buffered bytes before returning.
-Changing passive input to `once` also settles buffered input first; if it
-delivers a frame, `active` already reads back as `false` when the call returns.
-An invalid option suffix preserves its accepted prefix without running the
-successful callback's buffered-input trigger.
-
-TCP input captures the configured `buffer` size when a new input allocation
-begins. Changing that option preserves an ongoing incomplete frame; the next
-allocation uses the new size. A positive passive receive length instead limits
-how much input that receive reads ahead.
-
-TCP receive statistics count completed packets. An incomplete line stays
-uncounted through a receive timeout and descriptor replacement; completing it
-counts the whole line once. Packet-length headers contribute to `recv_oct`
-even when they are stripped from the returned payload. Active/passive changes
-and buffered SETOPTS delivery preserve the same accounting; HTTP counts each
-complete parsed line.
-
-A TCP send into an empty driver queue can acknowledge accepted bytes while
-physical output is still blocked. Later output waits at the configured busy
-watermarks. A busy append with zero send timeout reports `{error, timeout}`;
-`port_command/3` with `nosuspend` returns `false` before decoding command data.
-A blocked ordinary command survives a trapped exit and retries its original
-bytes when output drains. Killing its caller retires the unsent command.
-
-A finite busy-send alarm survives descriptor replacement and a later CONNECT
-with an infinite timeout. If it expires while the Port is Connecting, the
-original CONNECT reference receives `{error, timeout}`, the wrapper queue is
-cleared, and the former send reply stays pending. Borrowed donors remain open.
-
-On a passive borrowed TCP Port, a busy-send timeout with `send_timeout_close`
-clears queued output while retaining the same descriptor and connected state.
-The same Port accepts a later send, and closing its wrapper leaves the donor
-open. With active input, the timeout reply precedes `tcp_closed`. Repeated
-active timeout-close callbacks send that closed notice only once on the same
-Port. With `exit_on_close` disabled, the borrowed descriptor and connected state
-remain usable. With it enabled, the Port exits normally: its connected owner
-receives monitor `DOWN` without a linked `EXIT`, while other linked processes
-receive the normal exit. The queued tail is discarded and the donor stays open.
-A terminal close fixes the connected recipient before publishing its closed
-notice. An ownership transfer already waiting at another process cannot
-retarget that accepted exit. When the timeout leaves the Port open, ownership
-can still transfer.
-
-On a passive owned TCP Port, `send_timeout_close` releases the physical
-socket. The peer receives the accepted physical prefix followed by EOF; the
-unsent driver tail is discarded. The same Port can then attach a borrowed
-connected descriptor through FDOPEN and exchange bytes again. Closing that
-wrapper leaves its donor usable. FDOPEN preserves the Port's existing
-once-only closed-notice state. Owned active timeout-close uses the same
-reply-before-closed ordering. With `exit_on_close` disabled, the original
-Port remains reusable after physical EOF; a later borrowed timeout does not
-repeat `tcp_closed`. With it enabled, the Port exits normally, unlinks its
-connected owner and notifies independently linked observers.
-
-FDOPEN also preserves the original driver's linger disposition. A Port set
-to `{linger, {false, 0}}` still flushes its accepted output after attaching a
-borrowed donor with kernel `{linger, {true, 0}}`. Reading back the donor's
-kernel option does not replace that original close policy. Both donors remain
-usable after the wrapper closes.
-
-For queued output on an owned TCP Port, `exit(Port, kill)` discards the
-unsent tail. A literal `exit(Port, killed)` lets the accepted output flush.
-Both deliver `killed` to linked processes and monitors; the original cause
-still determines the physical prefix delivered before peer EOF.
-
-During literal-`killed` flushing, `erlang:ports/0` still lists the same owned TCP
-Port and `port_info/1,2` exposes its metadata and queued bytes. New commands
-fail. Once accepted output drains, the Port disappears. The peer receives the
-complete payload followed by EOF; exit and monitor messages can arrive earlier.
-
-A retained old writable event can complete CONNECT against the current
-FDOPEN descriptor. This can report `ok` even when `peername` still reports
-`enotconn`, matching OTP. Closing the wrapper discards its remaining queued
-bytes when the callback has withdrawn write interest, even if the old event
-registration survives. The borrowed donor stays open. A Port `DOWN` is not a
-flush acknowledgement.
-
-## Modern socket protocol names
-
-A local stream reports its default protocol through the same name table as
-other modern sockets:
+`socket:supports(protocols)` reports host protocol names and aliases, and local
+stream sockets report their default protocol consistently:
 
 ```erlang
 {ok, S} = socket:open(local, stream, default),
@@ -297,86 +217,52 @@ other modern sockets:
 ok = socket:close(S).
 ```
 
-`socket:supports(protocols)` reports protocol names and aliases known to the
-host. A recognized protocol number can still fail to open for a particular
-domain, type, kernel configuration or set of process privileges.
+`socket:recvmmsg/6` receives batched messages with payloads, source addresses,
+control messages, and truncation flags, sharing `socket:recvmsg/5`'s `nowait`
+selection/cancellation protocol and retaining the received batch across
+allocation retries.
 
-## Batched socket receive
+## Memory, GC, and map sharing
 
-`socket:recvmmsg/6` receives up to the requested number of available messages
-with each message's payload, source address, controls, and truncation flags.
-Its `nowait` handle uses the same socket selection and cancellation protocol
-as `socket:recvmsg/5`. The original received batch remains retained until its
-result is installed, so a result allocation retry does not receive again.
+### GC accounting and heap sizing
 
-## Allocation observations
+- Running-process GC trace events emit OTP-matching keys and collection tags,
+  and scheduler yields inside multi-step map updates (such as `maps:remove/2`)
+  resume without re-running or double-charging.
+- `recent_size` (in GC traces and `process_info(Pid,
+  garbage_collection_info)`) tracks the mature young prefix; boxed integers and
+  finite floats charge both header and payload words; installed message
+  fragments appear in `mbuf_size` until collected into `heap_size`; stack
+  readings include saved continuation words; and remote `process_info/2`
+  replies build off-heap without mutating or triggering GC on the target.
+- Independent term-graph copies (boxed integers, floats, refs, external
+  PIDs/Ports, and Port monitor `DOWN` reasons) account for their full copied
+  sizes, while internal PIDs and Ports remain zero-word immediate identities
+  (`erts_debug:same/2`).
 
-Running-process GC trace events report the same information keys and
-collection-kind tags as pinned OTP. Map updates such as `maps:remove/2`
-complete across scheduler yields without repeating the call or charging its
-entry again. The `recent_size` field in GC traces and
-`process_info(Pid, garbage_collection_info)` reports the mature young prefix,
-excluding fresh appends. Boxed-integer headers and magnitude limbs, and the
-header and payload words of finite floats, are included in the corresponding
-young, old and message-buffer quantities.
-Installed message-fragment words appear in `mbuf_size` until collection
-incorporates them into the contiguous `heap_size`. The stack reading includes
-saved continuation words. Remote `process_info/2` replies are built outside the
-target heap, so constructing the response does not add words to the target or
-trigger its garbage collection.
+### Maps and `persistent_term` sharing
 
-Repeated boxed integers, finite floats, ordinary references and external
-PID, Port or reference values copy independently in nonliteral tuple or cons
-graphs with these leaves and immediate values. Generated Port monitor DOWN
-messages also copy their qualified reason graphs independently. On-heap fit
-uses the complete copied quantity, and GC-info reports their allocated words
-in the contiguous heap or message buffer as appropriate. Internal PIDs and
-Ports remain zero-word immediate identities, including independently obtained
-values compared with `erts_debug:same/2`.
+- `maps:put/3` on received large maps (`HAMT`) preserves shared binary headers
+  for unchanged values across collections, and `maps:merge/2` on nonempty flat
+  maps reuses the right map when it already holds every left key or retains the
+  left literal key tuple (`erts_internal:map_to_tuple_keys/1`).
+- `persistent_term` point lookups retain stored literal values while `get/0`
+  copies list/pair/key containers and shares values; replacing or erasing
+  values preserves active BEAM and Rust readers. Unread messages keep private
+  copies of retired off-heap occurrences while preserving module-literal
+  aliases. Native records, empty tuples, funs, resources, and magic references
+  take owning copies for the complete key/value graph (see the
+  [core-bif scope](../crates/dreamvm-core-bif.md)).
 
-`maps:put/3` on a received large map preserves the binary header for an
-unchanged value. Keeping both map versions alive does not charge that binary
-again when it survives collection.
+### Heap limits and shared-binary credit
 
-For nonempty Flat maps, `maps:merge/2` reuses the right map when it already
-contains every left key. Equal keys can also retain the left map's literal
-key tuple, as on OTP. `erts_internal:map_to_tuple_keys/1` returns the original
-Flat map key tuple, so its identity remains observable.
-
-For complete `persistent_term` bindings built from supported nonempty tuples,
-lists, maps, scalar identities and binaries, repeated point lookups retain the
-original value. `get/0` builds fresh list and pair containers and copies keys
-while retaining stored values. Replacing or erasing a retained value preserves
-existing BEAM and Rust-hosted readers. Unread messages keep their original
-copy purpose: retired off-heap occurrences get private copies, including
-nested binary headers, while unrelated published and module-literal values
-keep their aliases. Bare literal messages copy in either queue mode without a
-full (Major) garbage collection; resident message shells can require that
-collection.
-
-Borrowing is selected for the complete key and value graph. Native-record,
-empty-tuple, fun, resource and magic-reference bindings retain owning copies. The
-[core-bif scope](../crates/dreamvm-core-bif.md) defines the
-supported graph boundary.
-
-Ordinary running-process and parked-process GCs check `max_heap_size` before
-copying. A limit kill emits collection start and `gc_max_heap_size`, without
-an end event or completed-GC accounting. A Minor attempt checks its limit
-before Full fallback. Remote request replies preserve their original kill
-ordering.
-
-With `include_shared_binaries` enabled, the heap limit includes settled backing
-credit for atomics and both counters backends. Their `info/1` memory values
-report the compatible backing allocation size, separately from DREAM's physical
-Rust storage. A copied magic-reference shell gains credit when collection moves
-it. An unread off-heap message preserves its prior credit through collection
-and dequeue until its shell is collected. Other magic payload and native
-resource backing contracts remain incomplete.
-
-`erlang:system_info(allocated_areas)` reports `[{process_heap, Bytes}]`.
-`Bytes` is the requested backing size of published DREAM process heaps,
-including their reserved space. It excludes borrowed module literals, external
-binary owners and temporary collection candidates. Scheduler observations are
-non-atomic, so concurrent allocation, process retirement and migration can
-affect the result. This implementation-dependent row is neither allocator usable
-bytes nor a total of all VM memory.
+- `max_heap_size` is checked before copying on running and parked GCs (and
+  before Minor-to-Full fallback), emitting start and `gc_max_heap_size` events
+  without an end event and preserving remote-reply kill ordering.
+- With `include_shared_binaries` enabled, heap limits include settled backing
+  credit for `atomics`, `counters`, copied magic-reference shells, and unread
+  off-heap message shells (other magic payload and native resource backing
+  contracts remain incomplete).
+- `erlang:system_info(allocated_areas)` reports `[{process_heap, Bytes}]` for
+  published DREAM process heaps (including reserved space, excluding borrowed
+  literals, external binaries, and temporary collection candidates).

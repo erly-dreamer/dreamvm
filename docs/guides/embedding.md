@@ -15,23 +15,28 @@ The runnable version is the [tokio-host example](../../examples/tokio-host/).
 
 `dreamvm` provides four composable feature profiles (all `Apache-2.0`):
 
-- **`actors`**: pure-Rust local supervised actors (pids, mailboxes, links,
-  monitors, supervision, and Tokio/thread process homes) with zero `.beam`
-  execution, zero JIT, and zero C dependencies.
-- **`actors` + `cluster`**: adds multi-node pure-Rust TCP Erlang distribution
-  (`dreamvm-cluster` / `erly-dist`) with zero `.beam` loader code and zero C
-  dependencies over TCP (mutual TLS and QUIC are opt-in via `tls` / `quic`).
-- **`beam-core`**: minimal embedded or sandboxed BEAM interpreter (`CoreVm`
-  isolates, `PrevalidatedBootImage`, pure-Rust `zlib-rs`) without `tokio`,
-  `corosensei`, `ring`, or `zstd-sys`. Pair with `aot` for `.text` AOT
-  execution with zero Cranelift or `memmap2`.
-- **`full`** (default): adds full OTP 29 and Elixir execution, Cranelift JIT,
-  fibers, I/O, crypto, mutual TLS distribution, and Rustler NIF support.
+- **`actors`**: local supervised Rust actors (pids, mailboxes, links, monitors,
+  supervision, and Tokio async and OS-thread process homes; add `fiber` for
+  coroutine fibers or `grains` for durable virtual actors), compiling with Rust
+  alone.
+- **`actors` + `cluster`**: multi-node distributed Rust actors over TCP Erlang
+  distribution (`dreamvm-cluster` and `erly-dist`), compiling with Rust alone
+  over TCP (`tls` and `quic` are opt-in and add a C toolchain).
+- **`beam-core`**: synchronous, Tokio-free BEAM interpreter and `ScriptSandbox`
+  (`CoreVm` isolates, `PrevalidatedBootImage`, and pure-Rust `zlib-rs`),
+  compiling with Rust alone; pair with `aot` for ahead-of-time `.text`
+  execution in locked-down environments.
+- **`full`** (default): complete OTP 29 and Elixir execution, Cranelift JIT and
+  AOT, fibers, I/O, crypto, mutual TLS distribution, grains, and Rustler NIF
+  support (requires Rust plus a C toolchain).
+
+Until DREAM's crates are published to crates.io, point `path` at your DREAM
+checkout:
 
 ```toml
 # Pure-Rust local actors using the dreamvm profile surface
 [dependencies]
-dreamvm = { version = "0.1", default-features = false, features = ["actors"] }
+dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, features = ["actors"] }
 ```
 
 Leave the default features on for the full BEAM build.
@@ -66,7 +71,7 @@ right choice when the host is not already async.
 
 ## Give the VM BEAM code
 
-In a full-BEAM build, `VmConfig::new()` starts with an empty code path — the VM
+In a full-BEAM build, `VmConfig::new()` starts with an empty code path: the VM
 has no opinion about where your modules live. Point it at the libraries you
 need:
 
@@ -138,7 +143,7 @@ let product = svc
 # }
 ```
 
-Outside async context — a dedicated thread, or a plain synchronous `main` — use
+Outside async context (a dedicated thread, or a plain synchronous `main`), use
 `Vm::start_blocking`, `spawn_service_blocking`, and `call_blocking`. The
 `_blocking` variants are not a lesser API; they are the correct one when there
 is no executor to yield to. Calling them from inside an async task is the
@@ -179,10 +184,17 @@ short-lived process.
 
 ## Snapshot and sandbox BEAM workloads
 
-When your host evaluates untrusted rules or spins up many short-lived BEAM
-tenants, `dreamvm::sandbox` lets you capture a pre-warmed
-`PrevalidatedBootImage` once and instantiate capability-gated isolates sharing
-its immutable bytecode, frozen atoms, and read-only boot heaps zero-copy:
+If your host evaluates stateless untrusted rules, formulas, or transforms
+synchronously without Tokio or background scheduler threads, start with the
+10-line [`ScriptSandbox`](script-sandbox.md) (`dreamvm::sandbox::ScriptSandbox`)
+on the minimal `beam-core` profile.
+
+When you need multi-process isolates, custom `VirtualIoRealm` providers,
+cross-isolate bridges, or a shared pre-warmed `PrevalidatedBootImage`,
+`dreamvm::sandbox` also exposes `SnapshotVm` (`VmProfile::SandboxedIsolate`),
+letting you capture a boot snapshot once and instantiate capability-gated
+isolates sharing its immutable bytecode, frozen atoms, and read-only boot heaps
+zero-copy:
 
 ```rust
 use dreamvm::process::raw::EtfTerm;
@@ -282,13 +294,16 @@ for the complete workflow.
 
 ## What to read next
 
-- [Ownership and lifetime](../concepts/ownership-and-lifetime.md) — who owns
+- [Run untrusted BEAM scripts in `ScriptSandbox`](script-sandbox.md):
+  synchronous, Tokio-free BEAM rule evaluation under `SandboxSurface` and
+  memory/fuel quotas.
+- [Ownership and lifetime](../concepts/ownership-and-lifetime.md): who owns
   the VM, and what stopping versus dropping commits.
-- [Application assembly](assembly.md) — packaging a mixed application into one
+- [Application assembly](assembly.md): packaging a mixed application into one
   executable.
-- [Process homes](process-homes.md) — which processes land on the borrowed
+- [Process homes](process-homes.md): which processes land on the borrowed
   runtime.
-- [Tokio host example](../../examples/tokio-host/) — this guide as a checked
+- [Tokio host example](../../examples/tokio-host/): this guide as a checked
   program.
-- [Embedded Elixir example](../../examples/embedded-elixir/) — an Elixir
+- [Embedded Elixir example](../../examples/embedded-elixir/): an Elixir
   application inside a Rust host, on owned and borrowed runtimes.

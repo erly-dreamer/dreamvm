@@ -1,6 +1,6 @@
 //! Error type for the async `supervisor` wrapper.
 //!
-//! Mirrors `erly-supervisor-blocking::SupervisorClientError`, replacing
+//! Mirrors `erly_inspect::supervisor::blocking::SupervisorClientError`, replacing
 //! `DistBlockingError` with `DistTokioError` and `BlockingError` with the
 //! `From<DriveError<A::Error>>` bound required by `AsyncClient`.
 

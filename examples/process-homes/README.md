@@ -1,14 +1,21 @@
-# Process homes
+# Choose where a Rust process runs
 
 **Why this matters.** Not all work fits the same execution model. Async tasks
-are great for I/O-heavy work but can't run code that truly blocks without
+are great for I/O-heavy work but cannot run code that truly blocks without
 stalling the runtime. OS threads handle blocking calls safely but are expensive
 to create in large numbers. BEAM-style fibers (scheduled by the VM) let
-thousands of lightweight processes cooperate on a small thread pool, but they
-assume short computation slices. DREAM gives each process a *home*—Async,
-Thread, or Fiber—so you pick the right tradeoff per workload while all three
-share the same pids, mailboxes, links, and supervision. This example runs
-one job through all three homes to show how they interact.
+thousands of lightweight processes cooperate on a small thread pool, assuming
+short computation slices. DREAM gives each process a *home* (Async, Thread, or
+Fiber) so you pick the right tradeoff per workload while all three share the
+same pids, mailboxes, links, and supervision. This example runs one job through
+all three homes to show how they interact.
+
+## File Map
+
+| File | Role | What it contains |
+| --- | --- | --- |
+| [`src/main.rs`](src/main.rs) | **DREAM / Domain Code & Entrypoint** | Shared job protocol across Async, Thread, and Fiber processes, supervisor restart, thread ceiling check, and test |
+| [`Cargo.toml`](Cargo.toml) | **Build Scaffolding** | Manifest enabling `dreamvm`'s `actors` and `fiber` features |
 
 This example runs one small job through DREAM's three receive-loop process
 homes:
@@ -31,7 +38,7 @@ runtime.
 The manifest makes the boundary explicit:
 
 ```toml
-dreamvm = { path = "../../crates/dreamvm", default-features = false, features = ["native-processes"] }
+dreamvm = { path = "../../crates/dreamvm", default-features = false, features = ["actors", "fiber"] }
 ```
 
 Run it from the DREAM repository root:

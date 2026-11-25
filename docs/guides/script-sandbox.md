@@ -22,8 +22,9 @@ Add `dreamvm` with default features disabled and only `beam-core` enabled:
 dreamvm = { version = "0.1", default-features = false, features = ["beam-core"] }
 ```
 
-This configuration excludes `tokio`, `mio`, `corosensei`, `ring`, clustering,
-networking, filesystem drivers, and Cranelift JIT dependencies.
+This profile compiles only the synchronous BEAM bytecode interpreter and
+sandbox surface, keeping your binary lightweight and independent of async
+executors, clustering, host I/O drivers, or the Cranelift JIT.
 
 ## Evaluate a compiled `.beam` module
 
@@ -63,8 +64,9 @@ For a complete runnable project, see [`examples/script-sandbox/`](../../examples
 - `with_beam_module` and `with_beam_modules`: load raw `.beam` payloads directly.
 - `with_app_zip_bytes`: unpack all `.beam` files from an in-memory `.zip` archive.
 - `with_embedded_application`: install an `EmbeddedApplication` assembled at build time.
-- `with_boot_image`: share a read-only `PrevalidatedBootImage` across many
-  sandboxes while keeping per-sandbox heaps, atom deltas, and quotas isolated.
+- `with_boot_image`: reuse a `PrevalidatedBootImage` (a pre-checked, read-only
+  module bundle loaded once and shared across many sandboxes) while keeping
+  each sandbox's heap, atom delta, and quotas isolated.
 
 ## Grant selective capabilities
 

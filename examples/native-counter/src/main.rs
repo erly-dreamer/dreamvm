@@ -1,52 +1,20 @@
-//! Typed Rust service inside a native-only DREAM VM.
+//! Host entry point for the typed Rust counter service inside DREAM.
 //!
-//! Shows a request/reply pair derived with `Request`, a typed gen server
-//! (`TypedGenServer` with per-request `HandleCall<R>` impls), starting the VM
-//! with `Vm::start_blocking`, spawning through `ServiceSpec::typed`, and making
-//! a typed call plus a cast through the returned VM-scoped process handle.
-//! Verifies graceful drain (`ShutdownOutcome::Drained`) on `Vm::stop_blocking`.
+//! Starts DREAM with `Vm::start_blocking`, spawns the `Counter` service from
+//! `src/counter.rs` via `ServiceSpec::typed`, makes typed calls and a cast
+//! through the VM-scoped process handle, and verifies `ShutdownOutcome::Drained`
+//! on `Vm::stop_blocking`.
 //!
 //! See `README.md` for the runnable story and
 //! `docs/guides/coming-from-rust.md` for choosing between typed
 //! services, async processes, fibers, and threads.
 
+mod counter;
+
 use std::time::Duration;
 
+use counter::{Add, Count, Counter, CurrentCount, Get, Increment};
 use dreamvm::prelude::*;
-
-#[derive(Clone, Debug, Decode, Encode, Request)]
-#[term(tuple)]
-#[reply(Count)]
-struct Increment {
-    by: u64,
-}
-
-#[derive(Clone, Debug, Decode, Encode)]
-#[term(tuple)]
-struct Add {
-    by: u64,
-}
-
-#[derive(Clone, Debug, Decode, Encode, Request)]
-#[term(tuple)]
-#[reply(CurrentCount)]
-struct Get;
-
-#[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
-#[term(tuple)]
-struct CurrentCount {
-    value: u64,
-}
-
-#[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
-#[term(tuple)]
-struct Count {
-    value: u64,
-}
-
-struct Counter {
-    value: u64,
-}
 
 #[derive(Debug, PartialEq, Eq)]
 struct RunReport {
@@ -55,41 +23,9 @@ struct RunReport {
     shutdown: ShutdownOutcome,
 }
 
-impl TypedGenServer for Counter {
-    type Calls = calls![Increment, Get];
-    type Cast = Add;
-    type Info = NoMessage;
-
-    fn handle_cast(&mut self, message: Add, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
-        self.value += message.by;
-        TypedAction::Continue
-    }
-}
-
-impl HandleCall<Increment> for Counter {
-    fn handle_call(
-        &mut self,
-        request: Increment,
-        _: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<Count, Self> {
-        self.value += request.by;
-        TypedCallReply::Reply(Count { value: self.value })
-    }
-}
-
-impl HandleCall<Get> for Counter {
-    fn handle_call(
-        &mut self,
-        _request: Get,
-        _: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<CurrentCount, Self> {
-        TypedCallReply::Reply(CurrentCount { value: self.value })
-    }
-}
-
 fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
-    // This build contains only DREAM's native process runtime. Enable the
-    // default `beam` feature when an application also needs BEAM modules.
+    // This build uses DREAM's `actors` profile. Enable the default `full`
+    // profile when an application also needs BEAM modules.
     let vm = Vm::start_blocking(VmConfig::new())?;
     let node = vm.node();
     // The handle remembers which VM owns this process, so calls cannot

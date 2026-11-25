@@ -39,8 +39,8 @@ command reports "command not found".
 
 ## Run something
 
-The smallest useful check is the native counter example. It needs only Rust —
-no Erlang or Elixir code is involved:
+The smallest useful check is the native counter example. It needs only Rust,
+with no Erlang or Elixir code involved:
 
 ```console
 cargo run --manifest-path examples/native-counter/Cargo.toml
@@ -67,21 +67,21 @@ prerequisites, and reports what it finds.
 
 ## If something goes wrong
 
-[Troubleshooting](troubleshooting.md) covers the common build failures —
-missing erly, toolchain mismatches, and the `RUSTUP_TOOLCHAIN` override that
-can silently win over `rust-toolchain.toml`.
+[Troubleshooting](troubleshooting.md) covers common build failures, including
+toolchain mismatches and the `RUSTUP_TOOLCHAIN` override that can silently win
+over `rust-toolchain.toml`.
 
 ## Where to go next
 
 Pick the door that matches what you already know:
 
-- **You know Rust, not the BEAM** → [Coming from Rust](coming-from-rust.md),
+- **You know Rust, not the BEAM:** read [Coming from Rust](coming-from-rust.md),
   then [your first DREAM service](getting-started.md).
-- **You know Erlang or Elixir, not Rust** →
+- **You know Erlang or Elixir, not Rust:** read
   [Coming from Erlang or Elixir](coming-from-beam.md), then
   [Elixir with Rust](elixir-with-rust.md) or
   [Erlang with Rust](erlang-with-rust.md).
-- **You are evaluating DREAM** → [Why DREAM](../concepts/why-dream.md) and
+- **You are evaluating DREAM:** read [Why DREAM](../concepts/why-dream.md) and
   [what works end-to-end today](../reference/what-works.md).
 
 For putting `dreamvm` on your `PATH` and the release-tree layouts, continue to
