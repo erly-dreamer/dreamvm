@@ -1,18 +1,40 @@
 ---
 # DREAM CI -- v0.1
 #
-# Runs `just preflight` (full local CI sweep: fmt-check, build, clippy,
-# test, check-layers) on every push and on PRs targeting main.
+# Jobs on every push, pull request against main, and manual dispatch:
 #
-# BEAM toolchain (Erlang / Elixir / Gleam) is installed via mise,
-# matching the pins in mise.toml exactly -- versions live THERE, not
-# here, so this file cannot drift when a pin bumps.
-# Rust toolchain is installed via dtolnay/rust-toolchain; we install
-# stable, which satisfies the MSRV declared in Cargo.toml
-# workspace.package.rust-version.
+#   preflight                 `just preflight`: the full local CI sweep (build,
+#                             clippy -D warnings, nextest, doctest, SDK
+#                             consumers, integrity checks) via cargo xtask.
+#   allocation-origin safety  clippy plus the layout/refusal properties for
+#                             the selected allocation provider on the pinned
+#                             toolchain, then Miri provenance, refusal and
+#                             conservation checks on the pinned nightly.
+#   core JIT and ordinary CLI clippy and interpreter/JIT differential tests
+#                             for dreamvm-core-jit, then the ordinary CLI
+#                             scalar-binary differential against pinned OTP.
 #
-# just is pinned in mise.toml and installed via mise; no separate
-# just-setup step is needed.
+# The acceptance job runs only on the nightly schedule and manual dispatch:
+# it boots a 3-node DREAM cluster of real OS processes over TLS dist plus the
+# wider Phoenix / LiveView assembly and CLI build differentials, which is too
+# heavy for the per-push gate.
+#
+# Toolchain contract: every plain `cargo` step resolves through
+# rust-toolchain.toml, which pins the exact compiler (1.100.0) used to develop
+# and test the workspace, including the warning-denying clippy vocabulary.
+# mise installs that same Rust pin (`rust` in mise.toml) alongside the BEAM
+# toolchain, cargo-nextest and just, and its env export sets RUSTUP_TOOLCHAIN
+# so every cargo invocation -- including ones outside the workspace directory
+# -- resolves that pin. Versions live THERE, not here, so this file cannot
+# drift when a pin bumps. The allocator job, which uses no mise, installs
+# the pin explicitly. The dated nightly is used only for the Miri steps.
+#
+# Actions are pinned to full commit SHAs so a moved upstream ref cannot
+# change what a given DREAM revision runs. To update a pin, re-resolve the
+# ref and replace the SHA, keeping the upstream ref named in the step
+# comment; resolve `<ref>^{}` for annotated tags so the pin is the commit,
+# not the tag object
+# (`git ls-remote https://github.com/<owner>/<repo>.git "refs/tags/<ref>^{}"`).
 
 name: CI
 
@@ -23,40 +45,49 @@ on:
   pull_request:
     branches:
       - main
-  # The G1 acceptance job is a GATED stage (it spawns 3 OS-process daemons and
-  # binds EPMD), so it runs on a nightly schedule + on-demand, NOT on every push.
   schedule:
     - cron: "0 4 * * *"
   workflow_dispatch: {}
 
+# These jobs build and test checked-out code; nothing here publishes.
+permissions:
+  contents: read
+
+# Group by event AND ref: GitHub uses refs/heads/<branch> for pushes but
+# refs/pull/<n>/merge for pull requests, so a push and its PR run land in
+# different groups and both still run, and a scheduled nightly on main does
+# not share a group with pushes to main. Within one event and ref, a newer
+# run cancels the outdated one, except on main, where a newer run waits for
+# the running one (GitHub keeps only the newest waiting run).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: "${{ github.ref != 'refs/heads/main' }}"
+
 jobs:
   preflight:
     name: preflight
-    # Skip the per-push preflight on the scheduled run (the acceptance job
-    # carries it); run it on push / PR / manual dispatch as before.
+    # Push / PR / dispatch run the full sweep. The nightly schedule carries
+    # only the acceptance job below; it does not re-run preflight.
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
 
     steps:
       - name: Check out dreamvm
-        uses: actions/checkout@v4
+        # actions/checkout v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       # mise installs the pinned BEAM toolchain (Erlang / Elixir /
-      # Gleam), cargo-nextest, and just, all declared in mise.toml.
-      # The action runs `mise install` automatically (install: true is
-      # the default).
+      # Gleam), the pinned Rust toolchain, cargo-nextest, and just, all
+      # declared in mise.toml. The action runs `mise install` automatically
+      # (install: true is the default).
       - name: Install mise and pinned toolchain
-        uses: jdx/mise-action@v2
-
-      # Rust stable satisfies the MSRV declared in
-      # [workspace.package].rust-version; pin to stable so the
-      # toolchain file check in Cargo is deterministic.
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        # jdx/mise-action v2
+        uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac
 
       # Cargo build cache -- speeds up repeat runs significantly.
       - name: Cache Cargo build artifacts
-        uses: Swatinem/rust-cache@v2
+        # Swatinem/rust-cache v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: "${{ github.workspace }} -> target"
 
@@ -67,8 +98,16 @@ jobs:
         run: mise exec -- just preflight
         working-directory: ${{ github.workspace }}
 
-  # ADR 0052 selects one allocation-origin provider. Global installation
-  # remains gated on the complete runtime accounting and CPU evidence.
+  # ADR 0052 selects one allocation-origin provider, and the shipped CLI
+  # already installs it as an observing #[global_allocator] in every
+  # configuration: dreamvm-runner declares `dreamvm_alloc::Allocator<T>` over
+  # System, jemalloc or mimalloc behind the alloc-* feature gates
+  # (`alloc-jemalloc` is a default CLI feature) and verifies that the
+  # installed provider can be observed. This job keeps the selected provider
+  # qualified: clippy and the layout/refusal properties on the pinned
+  # toolchain, then Miri provenance, refusal and conservation checks
+  # (dreamvm-alloc plus dreamvm-core-heap origin accounting) on the pinned
+  # nightly.
   allocation-origin-evidence:
     name: allocation-origin safety (dreamvm-alloc)
     if: github.event_name != 'schedule'
@@ -76,20 +115,26 @@ jobs:
 
     steps:
       - name: Check out dreamvm
-        uses: actions/checkout@v4
+        # actions/checkout v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (rust-toolchain.toml pin)
+        # dtolnay/rust-toolchain master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.100.0"
 
       - name: Install pinned Rust nightly and Miri
-        uses: dtolnay/rust-toolchain@nightly-2026-11-09
+        # dtolnay/rust-toolchain master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
+          toolchain: nightly-2026-11-09
           components: miri
 
       - name: Check isolated provider, layout properties and refusal
         run: |
-          cargo +stable clippy -p dreamvm-alloc --all-targets -- -D warnings
-          cargo +stable test -p dreamvm-alloc --lib \
+          cargo clippy -p dreamvm-alloc --all-targets -- -D warnings
+          cargo test -p dreamvm-alloc --lib \
             --test origin_allocator_uninstalled
         working-directory: ${{ github.workspace }}
 
@@ -103,73 +148,87 @@ jobs:
             --test origin_accounting --test oom_and_drop_containment
         working-directory: ${{ github.workspace }}
 
-  # Core Tier-2 Cranelift JIT checks and ordinary CLI scalar-binary differential.
+  # Core Tier-2 Cranelift JIT checks and the ordinary CLI scalar-binary
+  # differential. The scalar probe stages committed `.beam` fixtures and runs
+  # both engines against the pinned `erl`; it self-skips only when no OTP
+  # installation is available.
   unsafe-jit:
     name: core JIT and ordinary CLI
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    # Direct cargo steps on crates that drive BEAM execution share the
+    # production interpreter thread stack (see CONTRIBUTING.md).
+    env:
+      RUST_MIN_STACK: "16777216"
 
     steps:
       - name: Check out dreamvm
-        uses: actions/checkout@v4
+        # actions/checkout v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
+      # mise installs the pinned Erlang -- the `erl` both legs of the scalar
+      # differential run against -- plus the pinned Rust toolchain and just.
       - name: Install mise and pinned toolchain
-        uses: jdx/mise-action@v2
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        # jdx/mise-action v2
+        uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac
 
       - name: Cache Cargo build artifacts
-        uses: Swatinem/rust-cache@v2
+        # Swatinem/rust-cache v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: "${{ github.workspace }} -> target"
 
-      - name: Core JIT checks and ordinary CLI build
+      - name: Core JIT checks and ordinary CLI differential
         run: |
           cargo clippy -p dreamvm-core-jit --all-targets -- -D warnings
           cargo test -p dreamvm-core-jit
           cargo build -p dreamvm-cli
-          cargo test -p dreamvm-cli --test dream_trace_match_context_arg_diff --no-fail-fast scalar_match_consumers_match_pinned_otp
+          cargo test -p dreamvm-cli --test cli_erl_core_diff \
+            scalar_match_consumers_match_pinned_otp
         working-directory: ${{ github.workspace }}
 
-  # v0.5 G1 acceptance: spawn a 3-node DREAM cluster (real OS processes) over
-  # TLS dist and assert cluster-formation + crash-handling. GATED: runs on the
-  # nightly schedule and on manual dispatch only -- it spawns OS-process daemons
-  # and binds the standard EPMD port, so it is unsuitable for the per-push gate.
-  # The default `cargo test` never compiles this (it is behind `--cfg
-  # acceptance`); `just acceptance` builds the release CLI and runs it. The
-  # harness self-skips green when `epmd`/the mise OTP toolchain is unavailable.
+  # The gated acceptance suite: a 3-node DREAM cluster of real OS processes
+  # over TLS dist plus the wider Phoenix / LiveView assembly and CLI build
+  # differentials (the `just acceptance` recipes). GATED: nightly schedule and
+  # manual dispatch only. It boots OS-process daemons and private EPMD
+  # instances -- each on an ephemeral port, never the standard 4369 -- so it
+  # is unsuitable for the per-push gate. The suite is behind `--cfg
+  # acceptance`, which ordinary `cargo test` never compiles; `just acceptance`
+  # builds the release runtimes and runs it with DREAM_ACCEPTANCE_STRICT=1,
+  # under which missing prerequisites and reported skips FAIL the job rather
+  # than self-skipping green.
   acceptance:
-    name: acceptance (3-node cluster)
+    name: acceptance (cluster + Phoenix assembly differentials)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
 
     steps:
       - name: Check out dreamvm
-        uses: actions/checkout@v4
+        # actions/checkout v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      # mise installs the pinned BEAM toolchain (the mise.toml-pinned
-      # Erlang supplies the `epmd` the harness's private daemon runs)
-      # and just.
+      # mise installs the pinned BEAM toolchain -- the pinned Erlang supplies
+      # the `epmd` the harness's private daemons run, and Elixir / Mix compile
+      # the assembly differentials -- plus the pinned Rust toolchain and just.
       - name: Install mise and pinned toolchain
-        uses: jdx/mise-action@v2
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        # jdx/mise-action v2
+        uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac
 
       - name: Cache Cargo build artifacts
-        uses: Swatinem/rust-cache@v2
+        # Swatinem/rust-cache v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: "${{ github.workspace }} -> target"
 
-      # The harness routes `epmd` through `mise exec erlang@$ERLY_OTP_VERSION`
-      # when that var is set, matching the dist-test convention. Derive the
-      # version from mise.toml rather than hardcoding it: a hardcoded value
-      # here once drifted to a stale OTP (28.3 vs the pinned 29.0.1), which
-      # made `mise exec` resolve a NON-pinned Erlang -- either pulling a
-      # second OTP the fixtures were not generated against, or failing so
-      # `epmd_available()` turned false and the whole suite self-skipped
-      # green. Deriving from the pin makes that drift impossible.
+      # Export the pinned OTP version for the suite's older OTP-tooling
+      # helpers: dreamvm-test-support's otp_harness routes `erl`/`epmd`
+      # through a versioned `mise exec` when ERLY_OTP_VERSION is set. The
+      # cluster harness itself selects differently: it discovers the canonical
+      # OTP installation via DREAM_OTP_ROOT or the `erl` on PATH (pin-checked)
+      # and launches that installation's absolute `epmd`. Derive the version
+      # from mise.toml rather than hardcoding it: a hardcoded value here once
+      # drifted from the pin and resolved a NON-pinned Erlang for the helpers
+      # above.
       - name: Export the pinned OTP version for the harness
         run: |
           version="$(awk -F'"' '/^erlang[[:space:]]*=/ {print $2}' mise.toml)"
@@ -180,7 +239,7 @@ jobs:
           echo "ERLY_OTP_VERSION=$version" >> "$GITHUB_ENV"
         working-directory: ${{ github.workspace }}
 
-      # Build the release CLI + run the gated 3-process cluster test.
+      # Build the release runtimes and run the gated acceptance suite.
       - name: Run just acceptance
         run: mise exec -- just acceptance
         working-directory: ${{ github.workspace }}
