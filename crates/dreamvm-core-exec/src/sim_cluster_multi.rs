@@ -4,7 +4,7 @@
 
 use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_core_actor::kernel::SpawnSeqTrace;
 use dreamvm_core_actor::{
@@ -845,16 +845,17 @@ impl SimNetFabric {
 struct SimNodeHooks {
     node_idx: usize,
     code_view: CodeServerView,
-    fabric: SimNetFabric,
+    // The fabric owns the node directories that own these hooks.
+    fabric: Weak<Mutex<FabricState>>,
 }
 
 impl CoreSubsystemHooks for SimNodeHooks {
     fn dist_is_alive(&self) -> bool {
-        true
+        self.fabric.strong_count() != 0
     }
 
     fn dist_longnames(&self) -> Option<bool> {
-        Some(false)
+        self.dist_is_alive().then_some(false)
     }
 
     fn dist_nodes(
@@ -890,7 +891,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
             }
         };
 
-        let st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fabric) = self.fabric.upgrade() else {
+            return Ok(Vec::new());
+        };
+        let st = fabric.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for (idx, ep) in st.endpoints.iter().enumerate() {
             let include = if idx == self.node_idx {
@@ -921,7 +925,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
         let Some(peer_name) = atoms.resolve(node_atom) else {
             return Ok(ATOM_FALSE);
         };
-        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fabric) = self.fabric.upgrade() else {
+            return Ok(atoms.intern("ignored"));
+        };
+        let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
         if peer_name == st.endpoints[self.node_idx].name {
             return Ok(atoms.intern("ignored"));
         }
@@ -940,7 +947,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
         _heap: &RegionOwner,
         _atoms: &AtomTable,
     ) -> Result<(), u32> {
-        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fabric) = self.fabric.upgrade() else {
+            return Ok(());
+        };
+        let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
         let set = st.monitor_all_nodes.entry(self.node_idx).or_default();
         if flag {
             set.insert(caller_pid.0);
@@ -960,7 +970,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
         let Some(peer_name) = atoms.resolve(node_atom) else {
             return Err(ATOM_BADARG);
         };
-        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fabric) = self.fabric.upgrade() else {
+            return dreamvm_core_actor::kernel::monitor_node_when_not_alive(node_atom, atoms);
+        };
+        let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
         if peer_name == st.endpoints[self.node_idx].name {
             return Ok(());
         }
@@ -1030,7 +1043,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
         let sender_etf = encode_word_on_owner(heap, caller_pid, atoms, &cs.nodes, &local_vm_id)
             .unwrap_or_default();
 
-        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fabric) = self.fabric.upgrade() else {
+            return Ok("ok");
+        };
+        let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
         let Some(to_node) = st.node_idx_by_name(&peer_name) else {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
@@ -1078,7 +1094,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
         let sender_etf = encode_word_on_owner(heap, caller_pid, atoms, &cs.nodes, &local_vm_id)
             .unwrap_or_default();
 
-        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fabric) = self.fabric.upgrade() else {
+            return Ok("ok");
+        };
+        let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
         let Some(to_node) = st.node_idx_by_name(&peer_name) else {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
@@ -1135,7 +1154,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 .flatten()
             };
 
-        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fabric) = self.fabric.upgrade() else {
+            return Ok(());
+        };
+        let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
         let noconn_a = atoms.intern("noconnection");
         let noproc_a = atoms.intern("noproc");
 
@@ -1247,7 +1269,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
     }
 
     fn dist_demonitor_remote(&self, caller_pid: RawWord, mon_ref_id: u64) {
-        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fabric) = self.fabric.upgrade() else {
+            return;
+        };
+        let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
         st.proc_monitors.retain(|m| {
             !(m.watcher_node == self.node_idx
                 && m.watcher_pid == caller_pid
@@ -1286,7 +1311,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
             return Err(ATOM_BADARG);
         };
 
-        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fabric) = self.fabric.upgrade() else {
+            return Ok(());
+        };
+        let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
         let Some(peer_idx) = st.node_idx_by_name(&peer_name) else {
             return Err(noconn_a);
         };
@@ -1390,7 +1418,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
         else {
             return Ok(());
         };
-        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fabric) = self.fabric.upgrade() else {
+            return Ok(());
+        };
+        let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
         let Some(peer_idx) = st.node_idx_by_name(&peer_name) else {
             return Ok(());
         };
@@ -1483,7 +1514,8 @@ impl CoreSubsystemHooks for SimNodeHooks {
         let pid_a_etf = encode_word_on_owner(heap, caller_pid, atoms, &cs.nodes, &local_vm_id)
             .ok_or(ATOM_BADARG)?;
 
-        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let fabric = self.fabric.upgrade().ok_or(ATOM_BADARG)?;
+        let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
         st.next_seq += 1;
         let req_ref_id = 0x51A0_0000_0000_u64.wrapping_add(st.next_seq);
         let noconn_a = atoms.intern("noconnection");
@@ -1992,7 +2024,7 @@ impl MultiNodeSimCluster {
             let hooks = Arc::new(SimNodeHooks {
                 node_idx: idx,
                 code_view,
-                fabric: fabric.clone(),
+                fabric: Arc::downgrade(&fabric.inner),
             });
             sim.dir.set_subsystems(Some(hooks));
 
@@ -3076,4 +3108,26 @@ fn read_utf8_arg(heap: &RegionOwner, w: RawWord) -> Option<String> {
         None
     })
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulator_releases_fabric_and_directories_after_run() {
+        let (fabric, dirs) = {
+            let mut sim = MultiNodeSimCluster::new(&["left", "right"], 1, 1);
+            let fabric = Arc::downgrade(&sim.fabric.inner);
+            let dirs: Vec<_> = sim
+                .nodes
+                .iter()
+                .map(|node| Arc::downgrade(&node.dir))
+                .collect();
+            sim.run_until_quiescent(4_000, 1);
+            (fabric, dirs)
+        };
+        assert!(fabric.upgrade().is_none(), "simulation retained its fabric");
+        assert!(dirs.iter().all(|dir| dir.upgrade().is_none()));
+    }
 }
