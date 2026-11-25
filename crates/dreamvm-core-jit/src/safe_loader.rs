@@ -1,18 +1,14 @@
-#![cfg_attr(not(feature = "jit"), forbid(unsafe_code))]
-
-//! Bounded W^X native artifact loader (`ADR 0053`, `< 250` LOC combined with `safe_aot_entry`).
-
-pub use crate::runtime::{MAX_ARTIFACT_BYTES, SafeLoaderError};
-pub use crate::safe_aot_entry::{JitModuleEntryFn, StaticNativeArtifact};
+//! Bounded W^X native artifact loader and entry for host-compiled code.
 
 /// ABI signature tag for BEAM module/function RX artifacts (`JitModuleEntryFn`).
-pub const SAFE_SIG_BEAM_MODULE: u8 = 1;
+pub(crate) const SAFE_SIG_BEAM_MODULE: u8 = 1;
 /// ABI signature tag for pure leaf `CompiledMatchSpec` RX artifacts (`MatchSpecJitFn`).
-pub const SAFE_SIG_MATCH_SPEC: u8 = 2;
+pub(crate) const SAFE_SIG_MATCH_SPEC: u8 = 2;
 
-#[cfg(feature = "jit")]
 mod wx {
     use dreamvm_core_actor::ActorHot;
+    use dreamvm_core_code::ModuleCoverage;
+    use dreamvm_core_heap::match_spec::MS_JIT_MAX_SLOTS;
     use dreamvm_core_word::RawWord;
     use memmap2::{Mmap, MmapMut};
 
@@ -27,18 +23,21 @@ mod wx {
     type MatchSpecJitFn = unsafe extern "C" fn(u64, *const u64, usize, *mut u64) -> u64;
 
     /// Immutable, W^X-sealed (`PROT_READ | PROT_EXEC`) native machine-code artifact.
-    pub struct SealedNativeArtifact {
+    pub(crate) struct SealedNativeArtifact {
         rx_map: Mmap,
         code_len: usize,
         sig_tag: u8,
+        // Native coverage probes embed addresses into this exact allocation.
+        _coverage: Option<std::sync::Arc<ModuleCoverage>>,
     }
 
     impl SealedNativeArtifact {
-        pub fn seal_wx(
+        pub(crate) fn seal_wx(
             code: &[u8],
             reloc_count: usize,
             trap_count: usize,
             stackmap_count: usize,
+            coverage: Option<std::sync::Arc<ModuleCoverage>>,
         ) -> Result<Self, SafeLoaderError> {
             Self::seal_wx_with_sig(
                 code,
@@ -46,16 +45,21 @@ mod wx {
                 trap_count,
                 stackmap_count,
                 SAFE_SIG_BEAM_MODULE,
+                coverage,
             )
         }
 
-        #[allow(unsafe_code)]
-        pub fn seal_wx_with_sig(
+        pub(crate) fn seal_match_spec(code: &[u8]) -> Result<Self, SafeLoaderError> {
+            Self::seal_wx_with_sig(code, 0, 0, 0, SAFE_SIG_MATCH_SPEC, None)
+        }
+
+        fn seal_wx_with_sig(
             code: &[u8],
             reloc_count: usize,
             trap_count: usize,
             stackmap_count: usize,
             sig_tag: u8,
+            coverage: Option<std::sync::Arc<ModuleCoverage>>,
         ) -> Result<Self, SafeLoaderError> {
             if code.is_empty() {
                 return Err(SafeLoaderError::EmptyCode);
@@ -82,17 +86,13 @@ mod wx {
                 rx_map,
                 code_len: code.len(),
                 sig_tag,
+                _coverage: coverage,
             })
         }
 
         #[inline]
         pub fn code_len(&self) -> usize {
             self.code_len
-        }
-
-        #[inline]
-        pub fn sig_tag(&self) -> u8 {
-            self.sig_tag
         }
 
         #[inline]
@@ -119,31 +119,30 @@ mod wx {
         }
 
         #[allow(unsafe_code)]
-        pub fn enter_jit_module(
+        pub(crate) fn enter_jit_module(
             &self,
-            entry_offset: usize,
             actor_hot: &mut ActorHot,
             ctx: &mut JitTurnCtx<'_, '_>,
         ) -> Result<RawOutcomePair, SafeLoaderError> {
-            self.check_beam_entry(entry_offset)?;
+            self.check_beam_entry(0)?;
             ctx.refresh_raw_views();
             let actor_ptr: *mut ActorHot = core::ptr::from_mut(actor_hot);
             let ctx_ptr: *mut JitTurnCtx<'_, '_> = core::ptr::from_mut(ctx);
-            // SAFETY: Sealed RX with `SAFE_SIG_BEAM_MODULE` (0 relocs/traps/stackmaps) and bounds-checked.
+            // SAFETY: The host compiler places the module ABI dispatcher at
+            // offset zero. Runtime callers supply the matching actor and turn.
             let out = unsafe {
-                let func: JitModuleEntryFn =
-                    core::mem::transmute(self.rx_map.as_ptr().add(entry_offset));
+                let func: JitModuleEntryFn = core::mem::transmute(self.rx_map.as_ptr());
                 func(actor_ptr, ctx_ptr)
             };
             Ok(out)
         }
 
         #[allow(unsafe_code)]
-        pub fn enter_match_spec(
+        pub(crate) fn enter_match_spec(
             &self,
             root: RawWord,
             row_words: &[RawWord],
-            out_slots: &mut [RawWord; 32],
+            out_slots: &mut [RawWord; MS_JIT_MAX_SLOTS],
         ) -> Result<u64, SafeLoaderError> {
             if self.sig_tag != SAFE_SIG_MATCH_SPEC {
                 return Err(SafeLoaderError::SignatureMismatch {
@@ -166,5 +165,4 @@ mod wx {
     }
 }
 
-#[cfg(feature = "jit")]
-pub use wx::SealedNativeArtifact;
+pub(crate) use wx::SealedNativeArtifact;

@@ -5,14 +5,40 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::{JIT_UNIT_INSN_LIMIT, JitEngine, SharedJitEngine, admits, admits_function};
 use dreamvm_core_actor::{DetachedTerm, ExecutionHome, LocalTimerWheel, XRegFile};
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{CodeServer, JIT_STATE_READY, JIT_WHOLE_MODULE_INSN_LIMIT};
 use dreamvm_core_exec::MultiSchedulerPool;
 use dreamvm_core_exec::beam_ops::BeamExecResult;
 use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn};
-use dreamvm_core_jit::{JIT_UNIT_INSN_LIMIT, JitEngine, SharedJitEngine, admits, admits_function};
 use dreamvm_core_word::{AtomTable, RawWord};
+
+#[test]
+fn host_mfa_rejects_compound_arguments_before_starting_a_turn() {
+    let atoms = AtomTable::with_bootstrap();
+    let cs = CodeServer::new();
+    let mut jit = JitEngine::new(false).unwrap();
+    let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(32, 32);
+    let (tuple, _) = owner
+        .with_heap_mut(|heap| heap.alloc_tuple2(RawWord::small(1), RawWord::nil()))
+        .unwrap();
+    let args = &[RawWord::small(0), tuple];
+
+    assert!(matches!(
+        jit.execute_beam_mfa(&cs, &atoms, "test", "run", args, 32, 32),
+        Err(crate::JitCompileError::NonImmediateMfaArgument { index: 1 })
+    ));
+    assert!(matches!(
+        jit.execute_tiered_mfa(&cs, &atoms, "test", "run", args, 32, 32),
+        Err(crate::JitCompileError::NonImmediateMfaArgument { index: 1 })
+    ));
+    assert!(matches!(
+        crate::AotRuntimeEngine::new()
+            .execute_beam_mfa_with_stats(&cs, &atoms, "test", "run", args, 32, 32),
+        Err(crate::JitCompileError::NonImmediateMfaArgument { index: 1 })
+    ));
+}
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -84,19 +110,15 @@ fn large_modules_admit_and_compile_per_function() {
         let compiled = jit
             .get_or_compile_function(&code_server, mod_id, target_idx)
             .unwrap_or_else(|err| panic!("{name}[{target_idx}] should compile: {err}"));
-        assert!(compiled.artifact.code_len() > 0);
-        let rx = module.func_jit_slots[target_idx]
-            .rx_entry_ptr
-            .load(Ordering::Acquire);
+        assert!(compiled.code_len() > 0);
+        let rx = module.func_jit_slots()[target_idx].rx_entry(Ordering::Acquire);
         assert_ne!(rx, 0, "{name}[{target_idx}] must publish non-zero RX entry");
         assert_eq!(
-            module.func_jit_slots[target_idx]
-                .state
-                .load(Ordering::Acquire),
+            module.func_jit_slots()[target_idx].state(Ordering::Acquire),
             JIT_STATE_READY
         );
         assert_eq!(
-            module.module_rx_entry_ptr.load(Ordering::Acquire),
+            module.module_rx_entry(Ordering::Acquire),
             0,
             "{name} compiles per function without whole-module publication"
         );
@@ -466,23 +488,22 @@ fn has_map_fields_and_partial_get_map_elements_jit_matches_interp() {
                 actor_j.hot.x[idx] = *w;
             }
             let _ = xregs.load(&actor_j.hot.x, &actor_j.exec.x_ext);
-            let mut ctx =
-                dreamvm_core_jit::helpers::JitTurnCtx::new(dreamvm_core_jit::helpers::JitRustEnv {
-                    exec: &mut actor_j.exec,
-                    module: cs.get_by_id(mod_id).unwrap(),
-                    active_mod_id: mod_id,
-                    code_server: Some(&cs),
-                    atoms: Some(&atoms),
-                    timer_wheel: &mut wheel,
-                    outbox: &mut outbox,
-                    xregs: &mut xregs,
-                    fregs: &mut fregs,
-                    kernel: None,
-                    callout_count: 0,
-                });
+            let mut ctx = crate::helpers::JitTurnCtx::new(crate::helpers::JitRustEnv {
+                exec: &mut actor_j.exec,
+                module: cs.get_by_id(mod_id).unwrap(),
+                active_mod_id: mod_id,
+                code_server: Some(&cs),
+                atoms: Some(&atoms),
+                timer_wheel: &mut wheel,
+                outbox: &mut outbox,
+                xregs: &mut xregs,
+                fregs: &mut fregs,
+                kernel: None,
+                callout_count: 0,
+            });
             let pair = compiled
                 .artifact
-                .enter_jit_module(0, &mut actor_j.hot, &mut ctx)
+                .enter_jit_module(&mut actor_j.hot, &mut ctx)
                 .expect("enter jit");
             ctx.sync_native_depths_into_exec(&actor_j.hot);
             if iter == 1 {

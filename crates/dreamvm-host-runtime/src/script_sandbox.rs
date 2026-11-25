@@ -561,7 +561,7 @@ impl ScriptSandboxBuilder {
                             return Err(ScriptSandboxError::JitCompile(err.to_string()));
                         }
                     } else {
-                        for fi in 0..code_mod.func_jit_slots.len() {
+                        for fi in 0..code_mod.func_jit_slots().len() {
                             if let Err(err) = compiler.get_or_compile_function_with_atoms(
                                 &cs,
                                 mod_id,

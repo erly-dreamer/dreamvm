@@ -122,7 +122,7 @@ impl ThreeWayEngine {
             .expect("main module registered");
         let main_cm = cs.get_by_id(main_id).expect("main CodeModule");
         assert_eq!(
-            main_cm.module_rx_entry_ptr.load(Ordering::Acquire),
+            main_cm.module_rx_entry(Ordering::Acquire),
             0,
             "pure interpreter CodeServer must never publish native RX pointers"
         );
@@ -131,7 +131,7 @@ impl ThreeWayEngine {
                 .active_id_of(self.atoms.intern(cmod))
                 .expect("callee module registered");
             let ccm = cs.get_by_id(cid).expect("callee CodeModule");
-            assert_eq!(ccm.module_rx_entry_ptr.load(Ordering::Acquire), 0);
+            assert_eq!(ccm.module_rx_entry(Ordering::Acquire), 0);
         }
 
         project_cluster_outcome(&cluster, pid, cs, &self.atoms)
@@ -202,28 +202,26 @@ fn assert_module_compiled_natively(
         .compiled_module(mod_id)
         .unwrap_or_else(|| panic!("{mod_name} missing from JitEngine::compiled_module"));
     assert!(
-        compiled.artifact.code_len() > 0,
+        compiled.code_len() > 0,
         "{mod_name} native artifact is empty"
     );
     let cm = cs.get_by_id(mod_id).expect("CodeModule present");
     assert_ne!(
-        cm.module_rx_entry_ptr.load(Ordering::Acquire),
+        cm.module_rx_entry(Ordering::Acquire),
         0,
         "{mod_name} module_rx_entry_ptr was not published"
     );
     let compiled_slots = cm
-        .func_jit_slots
+        .func_jit_slots()
         .iter()
-        .filter(|s| s.rx_entry_ptr.load(Ordering::Acquire) != 0)
+        .filter(|s| s.rx_entry(Ordering::Acquire) != 0)
         .count();
     assert!(
         compiled_slots >= 1,
         "{mod_name} published 0 FuncJitSlot rx_entry_ptrs"
     );
-    let fast_tail_slots = cm
-        .func_fast_rx_ptrs
-        .iter()
-        .filter(|p| p.load(Ordering::Acquire) != 0)
+    let fast_tail_slots = (0..cm.fast_jit_slots_len())
+        .filter(|&i| cm.fast_jit_entry(i) != 0)
         .count();
     assert!(
         fast_tail_slots >= 1,

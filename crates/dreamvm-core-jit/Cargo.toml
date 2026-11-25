@@ -121,19 +121,11 @@ name = "jit_wave3b_bsmatch_export_ic_tierup"
 required-features = ["jit"]
 
 [[test]]
-name = "module_admission"
-required-features = ["jit"]
-
-[[test]]
 name = "opcode_shapes_otp29"
 required-features = ["jit"]
 
 [[test]]
 name = "process_oracle_otp29"
-required-features = ["jit"]
-
-[[test]]
-name = "safe_loader_wx_and_faults"
 required-features = ["jit"]
 
 [[test]]
@@ -158,6 +150,14 @@ required-features = ["jit", "aot-emit"]
 
 [[test]]
 name = "s5c_fun_eq_and_proc_info_diff"
+required-features = ["jit"]
+
+[[test]]
+name = "perf1_closed_aot_champ_append_phash2"
+required-features = ["jit", "aot-emit"]
+
+[[test]]
+name = "sandbox_surface_5seams_jit"
 required-features = ["jit"]
 
 

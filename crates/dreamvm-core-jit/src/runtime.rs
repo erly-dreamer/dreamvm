@@ -24,6 +24,9 @@ use crate::safe_loader::SealedNativeArtifact;
 /// Hard ceiling on single-module native code bytes (`16 MiB`, accommodating large OTP generated tables like `unicode_util`).
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Linked AOT artifact factories keyed by the loaded BEAM digest.
+pub type StaticAotArtifactMap = HashMap<[u8; 32], fn() -> StaticNativeArtifact>;
+
 #[derive(Debug)]
 pub enum SafeLoaderError {
     EmptyCode,
@@ -93,6 +96,10 @@ pub enum JitCompileError {
     NotAdmitted {
         insns: usize,
     },
+    /// The host MFA driver starts a fresh actor and only accepts immediate words.
+    NonImmediateMfaArgument {
+        index: usize,
+    },
     /// Offline AOT compilation encountered an immediate atom ID above `FrozenAtomBase::len()`.
     UnfrozenAtom {
         atom_id: u32,
@@ -118,6 +125,12 @@ impl core::fmt::Display for JitCompileError {
                 f,
                 "unit of {insns} instructions exceeds the JIT's per-function limit {JIT_FUNC_INSN_LIMIT}"
             ),
+            Self::NonImmediateMfaArgument { index } => {
+                write!(
+                    f,
+                    "host MFA argument {index} must be an immediate BEAM word"
+                )
+            }
             Self::UnfrozenAtom {
                 atom_id,
                 frozen_len,
@@ -137,6 +150,18 @@ impl core::fmt::Display for JitCompileError {
 }
 
 impl std::error::Error for JitCompileError {}
+
+pub(crate) fn check_mfa_args(args: &[RawWord]) -> Result<(), JitCompileError> {
+    use dreamvm_core_word::{TAG_IMM, TAG_SMALL};
+
+    match args
+        .iter()
+        .position(|word| !matches!(word.tag(), TAG_SMALL | TAG_IMM))
+    {
+        Some(index) => Err(JitCompileError::NonImmediateMfaArgument { index }),
+        None => Ok(()),
+    }
+}
 
 /// Single-function safety cap in loaded instructions. Modules of any total size
 /// are admitted via per-function compilation; modules up to
@@ -173,7 +198,7 @@ pub fn admits_function(module: &CodeModule, func_idx: usize) -> bool {
 /// Executable native code backing for a [`CompiledModule`]: either a W^X `memmap2` JIT buffer
 /// (`SealedNativeArtifact`, when `feature = "jit"` is enabled) or pre-linked Tier-1 `.text`
 /// AOT symbols (`StaticNativeArtifact`).
-pub enum CompiledArtifact {
+pub(crate) enum CompiledArtifact {
     #[cfg(feature = "jit")]
     Wx(SealedNativeArtifact),
     Static(StaticNativeArtifact),
@@ -187,11 +212,6 @@ impl CompiledArtifact {
             Self::Wx(s) => s.code_len(),
             Self::Static(_) => 0,
         }
-    }
-
-    #[inline]
-    pub fn is_static_aot(&self) -> bool {
-        matches!(self, Self::Static(_))
     }
 
     #[inline]
@@ -212,78 +232,68 @@ impl CompiledArtifact {
     }
 
     #[inline]
-    pub fn enter_jit_module(
+    pub(crate) fn enter_jit_module(
         &self,
-        entry_offset: usize,
         actor_hot: &mut ActorHot,
         ctx: &mut JitTurnCtx<'_, '_>,
     ) -> Result<RawOutcomePair, SafeLoaderError> {
         match self {
             #[cfg(feature = "jit")]
-            Self::Wx(s) => s.enter_jit_module(entry_offset, actor_hot, ctx),
-            Self::Static(st) => {
-                if entry_offset != 0 {
-                    return Err(SafeLoaderError::EntryOutOfBounds {
-                        offset: entry_offset,
-                        len: 1,
-                    });
-                }
-                Ok(st.enter_static_module(actor_hot, ctx))
-            }
+            Self::Wx(s) => s.enter_jit_module(actor_hot, ctx),
+            Self::Static(st) => Ok(st.enter_static_module(actor_hot, ctx)),
         }
     }
 }
 
 /// Compiled native module pairing a W^X-sealed RX or static `.text` AOT artifact with optional disassembly.
 pub struct CompiledModule {
-    pub artifact: CompiledArtifact,
+    pub(crate) artifact: CompiledArtifact,
     pub disasm: String,
     pub inline_fast_ops: usize,
     pub helper_callouts_emitted: usize,
     /// Per-function byte offsets into `artifact` for `CallConv::Tail` fast entries (`Wx` mode).
-    pub fast_func_offsets: Vec<Option<usize>>,
+    #[cfg(feature = "jit")]
+    pub(crate) fast_func_offsets: Vec<Option<usize>>,
     /// Host capability surface under which inline BIF lowering was validated.
-    pub sandbox_surface: dreamvm_core_code::SandboxSurface,
-    /// Retains `ModuleCoverage` backing storage for as long as native RX code referencing its
-    /// counter array addresses can execute.
-    pub coverage_keepalive: Option<Arc<dreamvm_core_code::ModuleCoverage>>,
+    pub(crate) sandbox_surface: dreamvm_core_code::SandboxSurface,
 }
 
 impl CompiledModule {
+    /// Length of the mapped native code, or zero for a linked AOT module.
+    pub fn code_len(&self) -> usize {
+        self.artifact.code_len()
+    }
+
     /// Wraps a pre-linked Tier-1 `.text` AOT [`StaticNativeArtifact`] (`0` runtime JIT, `0` `mmap`).
     #[must_use]
-    pub fn from_static_aot(artifact: StaticNativeArtifact) -> Self {
+    fn from_static_aot(artifact: StaticNativeArtifact) -> Self {
         let sandbox_surface = artifact.sandbox_surface();
         Self {
             artifact: CompiledArtifact::Static(artifact),
             disasm: String::new(),
             inline_fast_ops: 0,
             helper_callouts_emitted: 0,
+            #[cfg(feature = "jit")]
             fast_func_offsets: Vec::new(),
             sandbox_surface,
-            coverage_keepalive: None,
         }
     }
 
-    #[cfg(feature = "jit")]
     pub(crate) fn fast_rx_addrs(&self) -> Result<Vec<u64>, JitCompileError> {
-        if let CompiledArtifact::Static(st) = &self.artifact {
-            return Ok(st.fast_rx_addrs().to_vec());
+        match &self.artifact {
+            CompiledArtifact::Static(st) => Ok(st.fast_rx_addrs().to_vec()),
+            #[cfg(feature = "jit")]
+            CompiledArtifact::Wx(wx) => self
+                .fast_func_offsets
+                .iter()
+                .map(|offset| {
+                    offset.map_or(Ok(0), |offset| {
+                        wx.entry_rx_addr(offset)
+                            .map_err(JitCompileError::LoaderError)
+                    })
+                })
+                .collect(),
         }
-        let mut out = Vec::with_capacity(self.fast_func_offsets.len());
-        for &off_opt in &self.fast_func_offsets {
-            match off_opt {
-                Some(off) => {
-                    let addr = self
-                        .artifact
-                        .entry_rx_addr(off)
-                        .map_err(JitCompileError::LoaderError)?;
-                    out.push(addr);
-                }
-                None => out.push(0),
-            }
-        }
-        Ok(out)
     }
 
     #[cfg(feature = "jit")]
@@ -324,16 +334,14 @@ pub fn bind_static_aot_module(
     if expected_beam_sha256 == [0u8; 32] || module.raw_sha256 != expected_beam_sha256 {
         return Err(JitCompileError::AotSha256Mismatch);
     }
-    if artifact.fast_rx_addrs().len() != module.func_fast_rx_ptrs.len() {
+    if artifact.fast_rx_addrs().len() != module.fast_jit_slots_len() {
         return Err(JitCompileError::AotFastSlotsMismatch {
-            expected: module.func_fast_rx_ptrs.len(),
+            expected: module.fast_jit_slots_len(),
             got: artifact.fast_rx_addrs().len(),
         });
     }
-    let rx_addr = artifact.entry_rx_addr();
-    let fast_ptrs = artifact.fast_rx_addrs().to_vec();
     let compiled = Arc::new(CompiledModule::from_static_aot(artifact));
-    module.publish_jit_rx_with_fast(rx_addr, &fast_ptrs, Arc::clone(&compiled) as _);
+    compiled.publish_module(module)?;
     Ok(compiled)
 }
 
@@ -407,6 +415,238 @@ impl AotRuntimeEngine {
         self.bound_by_id.len()
     }
 
+    /// Builds a scheduler turn runner backed by linked AOT modules and the interpreter.
+    #[doc(hidden)]
+    pub fn custom_beam_runner(
+        by_hash: Arc<StaticAotArtifactMap>,
+        reduction_budget: u32,
+    ) -> dreamvm_core_exec::cluster::CustomBeamRunner {
+        use crate::helpers::JitKernelHooks;
+        use dreamvm_core_actor::{OutboundMsg, PidSlotDirectory};
+
+        Box::new(
+            move |actor: &mut Actor,
+                  cs: &CodeServer,
+                  atoms: &dreamvm_core_word::AtomTable,
+                  dir: &PidSlotDirectory,
+                  xregs: &mut XRegFile,
+                  fregs: &mut [f64; NUM_F_REGS],
+                  timer_wheel: &mut LocalTimerWheel,
+                  outbox: &mut Vec<OutboundMsg>,
+                  events: &mut Vec<dreamvm_core_exec::cluster::KernelTurnEvent>,
+                  terminate_self: &mut Option<dreamvm_core_actor::DetachedTerm>,
+                  default_young_cap: usize,
+                  default_old_cap: usize|
+                  -> TurnOutcome {
+                loop {
+                    let active_mod_id = match &actor.exec.home {
+                        ExecutionHome::Beam(b) => b.active_mod_id,
+                        _ => return TurnOutcome::fault(FAULT_BAD_PC),
+                    };
+                    let Some(active_mod) = cs.get_by_id(active_mod_id) else {
+                        return TurnOutcome::fault(FAULT_BAD_PC);
+                    };
+                    if active_mod.jit_keepalive_ref().is_none()
+                        && let Some(&make_fn) = by_hash.get(&active_mod.raw_sha256)
+                    {
+                        let _ =
+                            bind_static_aot_module(active_mod, active_mod.raw_sha256, make_fn());
+                    }
+                    let compiled_opt = if actor.parked_bif_mfa().is_none()
+                        && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
+                        && !cs.has_every_process_breakpoints()
+                    {
+                        active_mod
+                            .jit_keepalive_for_pc(actor.hot.pc)
+                            .and_then(|any| any.downcast_ref::<CompiledModule>())
+                    } else {
+                        None
+                    };
+
+                    let Some(compiled) = compiled_opt else {
+                        let mut osr_yielded = false;
+                        let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+                            return TurnOutcome::fault(FAULT_BAD_PC);
+                        };
+                        let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
+                        let mut active_id = beam.active_mod_id;
+                        let mut env = InterpTurnEnv {
+                            raising_bif: None,
+                            self_pid: actor.hot.pid,
+                            regs: xregs.regs(),
+                            x_window,
+                            fregs,
+                            pc: &mut actor.hot.pc,
+                            reductions_left: &mut actor.hot.reds,
+                            msg_head: &mut actor.hot.msg_head,
+                            save_cursor: &mut actor.hot.save_cursor,
+                            prio_save_cursor: &mut actor.hot.prio_save_cursor,
+                            heap: &mut actor.exec.heap,
+                            gc_reductions: &mut actor.exec.gc_reductions,
+                            mailbox: &mut actor.exec.mailbox,
+                            cold_suspended: &mut actor.exec.cold_suspended,
+                            call_frames: &mut beam.call_frames,
+                            catch_frames: &mut beam.catch_frames,
+                            saved_words: &mut beam.saved_words,
+                            young_stack_watermark: &mut beam.young_stack_watermark,
+                            ic_table: &mut beam.ic_table,
+                            module: active_mod,
+                            active_mod_id: &mut active_id,
+                            code_server: Some(cs),
+                            atoms: Some(atoms),
+                            timer_wheel,
+                            outbox,
+                        };
+                        let mut kctx = dreamvm_core_exec::cluster::KernelTurnCtx {
+                            dir,
+                            gates: &mut actor.hot.gates,
+                            trap_exit: &mut actor.hot.trap_exit,
+                            links: &mut actor.exec.links,
+                            monitored_by: &actor.exec.monitors,
+                            events,
+                            terminate_self: None,
+                            default_young_cap,
+                            default_old_cap,
+                            total_reds_base: actor.hot.total_reds,
+                            turn_budget: reduction_budget,
+                            answering_for_rust_home: false,
+                        };
+                        let out = run_turn_with_kernel_osr_tracked(
+                            &mut env,
+                            Some(&mut kctx),
+                            false,
+                            &mut osr_yielded,
+                        );
+                        let x_window = env.x_window;
+                        *terminate_self = kctx.terminate_self;
+                        beam.active_mod_id = active_id;
+                        if let Some(cur_arc) = cs.get_arc_by_id(active_id)
+                            && !Arc::ptr_eq(&beam.module, cur_arc)
+                        {
+                            beam.module = Arc::clone(cur_arc);
+                        }
+                        xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
+                        actor.hot.young_top = actor.exec.heap.young_top as u32;
+                        actor.hot.y_top = beam.saved_words.len() as u32;
+                        return out;
+                    };
+
+                    actor.hot.young_top = actor.exec.heap.young_top as u32;
+                    actor.hot.young_limit = if actor.exec.heap.needs_gc
+                        || actor
+                            .exec
+                            .cold_suspended
+                            .as_ref()
+                            .is_some_and(|c| c.max_heap.size > 0)
+                    {
+                        0
+                    } else {
+                        actor.exec.heap.young_alloc_limit() as u32
+                    };
+                    actor.hot.y_top = match &actor.exec.home {
+                        ExecutionHome::Beam(b) => b.saved_words.len() as u32,
+                        _ => 0,
+                    };
+
+                    let raw_pair = {
+                        let mut ctx = JitTurnCtx::new(JitRustEnv {
+                            exec: &mut actor.exec,
+                            module: active_mod,
+                            active_mod_id,
+                            code_server: Some(cs),
+                            atoms: Some(atoms),
+                            timer_wheel,
+                            outbox,
+                            xregs,
+                            fregs,
+                            kernel: Some(JitKernelHooks {
+                                dir,
+                                events,
+                                terminate_self,
+                                default_young_cap,
+                                default_old_cap,
+                                turn_budget: reduction_budget,
+                            }),
+                            callout_count: 0,
+                        });
+                        let mut cur_compiled = compiled;
+                        let pair = loop {
+                            let p = match cur_compiled
+                                .artifact
+                                .enter_jit_module(&mut actor.hot, &mut ctx)
+                            {
+                                Ok(p) => p,
+                                Err(_) => {
+                                    ctx.sync_native_depths_into_exec(&actor.hot);
+                                    return TurnOutcome::fault(FAULT_BAD_PC);
+                                }
+                            };
+                            if p.kind != RAW_KIND_MODULE_SWITCH
+                                || actor.hot.reds == 0
+                                || ctx.has_parked_bif()
+                                || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
+                                    != 0
+                                || cs.has_every_process_breakpoints()
+                                || ctx
+                                    .rust_env
+                                    .kernel
+                                    .as_ref()
+                                    .is_some_and(|k| k.terminate_self.is_some())
+                            {
+                                break p;
+                            }
+                            let next_mod_id = ctx.active_mod_id;
+                            let Some(next_mod) = cs.get_by_id(next_mod_id) else {
+                                break p;
+                            };
+                            if next_mod.jit_keepalive_ref().is_none()
+                                && let Some(&make_fn) = by_hash.get(&next_mod.raw_sha256)
+                            {
+                                let _ = bind_static_aot_module(
+                                    next_mod,
+                                    next_mod.raw_sha256,
+                                    make_fn(),
+                                );
+                            }
+                            let Some(next_c) = next_mod
+                                .jit_keepalive_for_pc(actor.hot.pc)
+                                .and_then(|any| any.downcast_ref::<CompiledModule>())
+                            else {
+                                break p;
+                            };
+                            ctx.switch_to_module_in_place(next_mod_id, next_mod);
+                            cur_compiled = next_c;
+                        };
+                        ctx.sync_native_depths_into_exec(&actor.hot);
+                        pair
+                    };
+
+                    if let ExecutionHome::Beam(beam) = &mut actor.exec.home
+                        && let Some(cur_arc) = cs.get_arc_by_id(beam.active_mod_id)
+                        && !Arc::ptr_eq(&beam.module, cur_arc)
+                    {
+                        beam.module = Arc::clone(cur_arc);
+                    }
+
+                    if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
+                        if terminate_self.is_some()
+                            || actor.hot.reds == 0
+                            || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
+                            || cs.has_every_process_breakpoints()
+                        {
+                            return TurnOutcome::YIELD;
+                        }
+                        continue;
+                    }
+                    return raw_pair
+                        .into_turn_outcome()
+                        .unwrap_or(TurnOutcome::fault(FAULT_BAD_PC));
+                }
+            },
+        )
+    }
+
+    /// Runs an MFA in a fresh actor. Arguments must be immediate BEAM words.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_beam_mfa_with_stats(
         &self,
@@ -418,6 +658,7 @@ impl AotRuntimeEngine {
         young_cap: usize,
         old_cap: usize,
     ) -> Result<(Option<BeamExecResult>, TieredExecStats), JitCompileError> {
+        check_mfa_args(args)?;
         let mut stats = TieredExecStats::default();
         atoms.attach_node_table(Arc::clone(&code_server.nodes));
         atoms.attach_fun_table(Arc::clone(&code_server.fun_identities));
@@ -567,7 +808,7 @@ impl AotRuntimeEngine {
                     let pair = loop {
                         let p = cur_compiled
                             .artifact
-                            .enter_jit_module(0, &mut actor.hot, &mut ctx)
+                            .enter_jit_module(&mut actor.hot, &mut ctx)
                             .map_err(JitCompileError::LoaderError)?;
                         if !self.preemption_enabled
                             && p.kind == RAW_KIND_MODULE_SWITCH

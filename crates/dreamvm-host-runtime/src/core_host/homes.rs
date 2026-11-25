@@ -7053,8 +7053,7 @@ fn vm_tokio(
 #[cfg(feature = "beam-core")]
 fn build_dirty_typed_park_module(atoms: &AtomTable) -> dreamvm_core_code::CodeModule {
     use dreamvm_core_code::{
-        BifIC, CodeModule, FunLabelDesc, FunctionDesc, Insn, InsnTypeHints, JIT_STATE_REFUSED,
-        Opcode,
+        BifIC, CodeModule, FunLabelDesc, FunctionDesc, Insn, InsnTypeHints, Opcode,
     };
     use dreamvm_core_heap::origin_alloc::{Code, OriginAlloc};
 
@@ -7089,10 +7088,7 @@ fn build_dirty_typed_park_module(atoms: &AtomTable) -> dreamvm_core_code::CodeMo
     m.bif_ics = bics.into_boxed_slice();
     m.exports.insert((fun_atom, arity), 0);
     m.x_regs_needed = u32::from(arity);
-    if let Some(slot) = m.func_jit_slots.first() {
-        slot.state
-            .store(JIT_STATE_REFUSED, core::sync::atomic::Ordering::Relaxed);
-    }
+    m.mark_func_jit_refused(0);
     m
 }
 

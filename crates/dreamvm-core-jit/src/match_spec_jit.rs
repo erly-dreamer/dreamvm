@@ -39,7 +39,7 @@ use target_lexicon::Triple;
 
 use crate::compiler::target_call_conv;
 use crate::runtime::JitCompileError;
-use crate::safe_loader::{SAFE_SIG_MATCH_SPEC, SealedNativeArtifact};
+use crate::safe_loader::SealedNativeArtifact;
 
 const DETACHED_CONS_LOW5: i64 = (((SPACE_DETACHED as u64) << 3) | TAG_CONS) as i64;
 const DETACHED_TUPLE_LOW5: i64 = (((SPACE_DETACHED as u64) << 3) | TAG_TUPLE) as i64;
@@ -49,29 +49,8 @@ const ATOM_FALSE_RAW: i64 = RawWord::atom(ATOM_FALSE).0 as i64;
 const MAX_EXACT_F64_ABS_I64: i64 = 1_i64 << 53;
 
 /// Sealed RX native `MatchSpec` evaluator implementing [`CompiledMatchSpecAccel`].
-pub struct JitCompiledMatchSpec {
+struct JitCompiledMatchSpec {
     artifact: SealedNativeArtifact,
-    disasm: Option<String>,
-}
-
-impl JitCompiledMatchSpec {
-    #[inline]
-    #[must_use]
-    pub fn code_len(&self) -> usize {
-        self.artifact.code_len()
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn disasm(&self) -> Option<&str> {
-        self.disasm.as_deref()
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn artifact(&self) -> &SealedNativeArtifact {
-        &self.artifact
-    }
 }
 
 impl CompiledMatchSpecAccel for JitCompiledMatchSpec {
@@ -91,12 +70,11 @@ impl CompiledMatchSpecAccel for JitCompiledMatchSpec {
 /// Cranelift `MatchSpec` compiler (`#![forbid(unsafe_code)]`).
 pub struct MatchSpecJitCompiler {
     isa: OwnedTargetIsa,
-    want_disasm: bool,
 }
 
 impl MatchSpecJitCompiler {
     /// Creates a host-ISA `MatchSpec` compiler.
-    pub fn new_host(want_disasm: bool) -> Result<Self, JitCompileError> {
+    fn new_host() -> Result<Self, JitCompileError> {
         let mut flag_builder = settings::builder();
         let _ = flag_builder.set("opt_level", "speed");
         let _ = flag_builder.set("preserve_frame_pointers", "true");
@@ -107,12 +85,16 @@ impl MatchSpecJitCompiler {
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
-        Ok(Self { isa, want_disasm })
+        Ok(Self { isa })
     }
 
-    /// Creates a cross-ISA `MatchSpec` compiler targeting `triple` (e.g. `aarch64-apple-darwin`
-    /// or `aarch64-unknown-linux-gnu`) for machine-code and calling-convention verification.
-    pub fn new_for_triple(triple: Triple, want_disasm: bool) -> Result<Self, JitCompileError> {
+    /// Compiles match-spec IR for an explicit target and returns bytes and optional disassembly.
+    /// Use it for offline machine-code and calling-convention inspection.
+    pub fn compile_ir_for_triple(
+        triple: Triple,
+        want_disasm: bool,
+        spec: &MsIrSpec,
+    ) -> Result<(Vec<u8>, Option<String>), JitCompileError> {
         let mut flag_builder = settings::builder();
         let _ = flag_builder.set("opt_level", "speed");
         let _ = flag_builder.set("preserve_frame_pointers", "true");
@@ -123,18 +105,26 @@ impl MatchSpecJitCompiler {
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
-        Ok(Self { isa, want_disasm })
+        Self { isa }.compile_ir_raw(spec, want_disasm)
     }
 
     /// Compiles `spec` to raw machine-code bytes and optional VCode disassembly, verifying zero
     /// external relocations, zero traps, and zero stackmaps.
-    pub fn compile_ir_raw(
+    fn compile_ir_raw(
         &self,
         spec: &MsIrSpec,
+        want_disasm: bool,
     ) -> Result<(Vec<u8>, Option<String>), JitCompileError> {
         if spec.slots > MS_JIT_MAX_SLOTS || spec.clauses.is_empty() {
             return Err(JitCompileError::CodegenError(
                 "MatchSpec IR exceeds slot limit or has zero clauses".to_owned(),
+            ));
+        }
+        if spec.clauses.iter().any(|clause| {
+            matches!(&clause.body, MsIrBody::FlatTuple(elems) if elems.len() > MS_JIT_MAX_SLOTS)
+        }) {
+            return Err(JitCompileError::CodegenError(
+                "MatchSpec tuple projection exceeds native result slots".to_owned(),
             ));
         }
         let ptr_ty = self.isa.pointer_type();
@@ -215,7 +205,7 @@ impl MatchSpecJitCompiler {
         }
 
         let mut ctx = Context::for_function(func);
-        ctx.set_disasm(self.want_disasm);
+        ctx.set_disasm(want_disasm);
         let mut ctrl = ControlPlane::default();
         let compiled = ctx
             .compile(&*self.isa, &mut ctrl)
@@ -244,26 +234,6 @@ impl MatchSpecJitCompiler {
         let disasm = compiled.vcode.clone();
         Ok((code, disasm))
     }
-
-    /// Compiles `spec` and seals the native machine code into an RX [`JitCompiledMatchSpec`].
-    pub fn compile_ir(&self, spec: &MsIrSpec) -> Result<JitCompiledMatchSpec, JitCompileError> {
-        let (code, disasm) = self.compile_ir_raw(spec)?;
-        let artifact = SealedNativeArtifact::seal_wx_with_sig(&code, 0, 0, 0, SAFE_SIG_MATCH_SPEC)
-            .map_err(JitCompileError::LoaderError)?;
-        Ok(JitCompiledMatchSpec { artifact, disasm })
-    }
-
-    /// Exports IR from `ms` and compiles it into an `Arc<dyn CompiledMatchSpecAccel>`.
-    pub fn compile_match_spec(
-        &self,
-        ms: &CompiledMatchSpec,
-    ) -> Result<Arc<dyn CompiledMatchSpecAccel>, JitCompileError> {
-        let spec = ms.export_jit_ir().ok_or_else(|| {
-            JitCompileError::CodegenError("MatchSpec exceeds native IR bounds".to_owned())
-        })?;
-        let compiled = self.compile_ir(&spec)?;
-        Ok(Arc::new(compiled))
-    }
 }
 
 thread_local! {
@@ -275,13 +245,12 @@ fn compile_match_spec_hook(ms: &CompiledMatchSpec) -> Option<Arc<dyn CompiledMat
     THREAD_MS_JIT_COMPILER.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if borrow.is_none() {
-            *borrow = MatchSpecJitCompiler::new_host(false).ok();
+            *borrow = MatchSpecJitCompiler::new_host().ok();
         }
         let compiler = borrow.as_ref()?;
-        compiler
-            .compile_ir(&ir)
-            .ok()
-            .map(|c| Arc::new(c) as Arc<dyn CompiledMatchSpecAccel>)
+        let (code, _) = compiler.compile_ir_raw(&ir, false).ok()?;
+        let artifact = SealedNativeArtifact::seal_match_spec(&code).ok()?;
+        Some(Arc::new(JitCompiledMatchSpec { artifact }) as Arc<dyn CompiledMatchSpecAccel>)
     })
 }
 
@@ -320,7 +289,7 @@ impl MsFuncLower {
             bx.switch_to_block(next_blk);
         }
 
-        self.emit_body(bx, &clause.body, fail_blk);
+        self.emit_body(bx, &clause.body);
     }
 
     /// Emits a check that if `w` is a direct pointer (`TAG_CONS | TAG_TUPLE | TAG_BOXED`), its
@@ -1251,7 +1220,9 @@ impl MsFuncLower {
         bx.block_params(merge_blk)[0]
     }
 
-    fn emit_body(&mut self, bx: &mut FunctionBuilder<'_>, body: &MsIrBody, fail_blk: Block) {
+    // A matched clause owns the result. The interpreter catches projection errors
+    // as 'EXIT' and finishes the body, including any remaining tuple elements.
+    fn emit_body(&mut self, bx: &mut FunctionBuilder<'_>, body: &MsIrBody) {
         match body {
             MsIrBody::True => {
                 let code = bx.ins().iconst(types::I64, MS_JIT_MATCH_TRUE as i64);
@@ -1262,7 +1233,7 @@ impl MsFuncLower {
                 bx.ins().return_(&[code]);
             }
             MsIrBody::Operand(op) => {
-                let Some(w) = self.emit_operand_word(bx, op, fail_blk) else {
+                let Some(w) = self.emit_operand_word(bx, op, self.fallback_blk) else {
                     bx.ins().jump(self.fallback_blk, &[]);
                     return;
                 };
@@ -1282,7 +1253,7 @@ impl MsFuncLower {
             }
             MsIrBody::FlatTuple(elems) => {
                 for (i, op) in elems.iter().enumerate() {
-                    let Some(w) = self.emit_operand_word(bx, op, fail_blk) else {
+                    let Some(w) = self.emit_operand_word(bx, op, self.fallback_blk) else {
                         bx.ins().jump(self.fallback_blk, &[]);
                         return;
                     };
@@ -1297,5 +1268,31 @@ impl MsFuncLower {
                 bx.ins().jump(self.fallback_blk, &[]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuple_body_fits_the_fixed_result_slots() {
+        let compiler = MatchSpecJitCompiler::new_host().unwrap();
+        let operand = MsIrOperand::Imm(RawWord::small(1));
+        let mut spec = MsIrSpec {
+            slots: 0,
+            clauses: vec![MsIrClause {
+                head: MsIrPat::Wildcard,
+                guards: vec![],
+                body: MsIrBody::FlatTuple(vec![operand.clone(); MS_JIT_MAX_SLOTS]),
+            }],
+        };
+        assert!(compiler.compile_ir_raw(&spec, false).is_ok());
+        spec.clauses[0].body = MsIrBody::FlatTuple(vec![operand; MS_JIT_MAX_SLOTS + 1]);
+        assert!(matches!(
+            compiler.compile_ir_raw(&spec, false),
+            Err(JitCompileError::CodegenError(message))
+                if message == "MatchSpec tuple projection exceeds native result slots"
+        ));
     }
 }

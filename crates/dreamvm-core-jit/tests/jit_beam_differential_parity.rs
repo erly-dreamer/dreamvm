@@ -12,7 +12,7 @@ use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::beam_ops::{BeamExecResult, execute_beam_mfa};
 use dreamvm_core_heap::term_cmp::term_eq_exact;
 use dreamvm_core_heap::{AllocCategory, Binary, Code, Ets, Processes};
-use dreamvm_core_jit::{JitEngine, SafeLoaderError, SealedNativeArtifact};
+use dreamvm_core_jit::JitEngine;
 use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, AtomTable, RawWord};
 
 fn fixture_beam_path(name: &str) -> PathBuf {
@@ -130,33 +130,6 @@ fn digest_rec(read: &dreamvm_core_heap::TurnRead<'_, '_>, w: RawWord, depth: usi
 }
 
 #[test]
-fn safe_loader_enforces_wx_bounds_and_fail_closed_invariants_under_250_loc() {
-    let loader_src = include_str!("../src/safe_loader.rs");
-    let loc = loader_src.lines().count();
-    assert!(
-        loc < 250,
-        "safe_loader.rs must stay < 250 LOC per ADR 0053, got {loc} LOC"
-    );
-
-    assert!(matches!(
-        SealedNativeArtifact::seal_wx(&[], 0, 0, 0),
-        Err(SafeLoaderError::EmptyCode)
-    ));
-    assert!(matches!(
-        SealedNativeArtifact::seal_wx(&[0xC3], 1, 0, 0),
-        Err(SafeLoaderError::UnexpectedRelocations(1))
-    ));
-    assert!(matches!(
-        SealedNativeArtifact::seal_wx(&[0xC3], 0, 2, 0),
-        Err(SafeLoaderError::UnexpectedTraps(2))
-    ));
-    assert!(matches!(
-        SealedNativeArtifact::seal_wx(&[0xC3], 0, 0, 1),
-        Err(SafeLoaderError::UnexpectedStackMaps(1))
-    ));
-}
-
-#[test]
 fn committed_beam_fixtures_run_identically_on_cranelift_jit_and_interpreter() {
     let _guard = ORIGIN_SERIAL_LOCK.lock().unwrap();
     let _ = std::hint::black_box(dreamvm_bif_stdlib::core_bif_link_anchor());
@@ -192,7 +165,7 @@ fn committed_beam_fixtures_run_identically_on_cranelift_jit_and_interpreter() {
     // Inspect Cranelift's emitted x86-64 machine code for `fib.beam`!
     let fib_mod_id = server.active_id_of(atoms.intern("fib")).unwrap();
     let fib_compiled = jit.compiled_module(fib_mod_id).unwrap();
-    assert!(fib_compiled.artifact.code_len() > 64);
+    assert!(fib_compiled.code_len() > 64);
     assert!(fib_compiled.inline_fast_ops >= 6);
     assert!(
         fib_compiled.disasm.contains("sub") && fib_compiled.disasm.contains("add"),
@@ -496,8 +469,8 @@ cross_loop(K, Seed, Acc) ->
         let worker_id = server.active_id_of(atoms.intern("c10_worker")).unwrap();
         let suite_compiled = jit.compiled_module(suite_id).unwrap();
         let worker_compiled = jit.compiled_module(worker_id).unwrap();
-        assert!(suite_compiled.artifact.code_len() > 256);
-        assert!(worker_compiled.artifact.code_len() > 64);
+        assert!(suite_compiled.code_len() > 256);
+        assert!(worker_compiled.code_len() > 64);
         assert!(
             suite_compiled.inline_fast_ops >= 40,
             "expected >= 40 inline SSA fast-path ops in c10_jit_suite, got {}",

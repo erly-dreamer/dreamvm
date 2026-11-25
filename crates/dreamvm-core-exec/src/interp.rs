@@ -1347,11 +1347,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                     } else if let Some((target_id, entry_pc)) =
                         cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
                     {
-                        let rx_ptr = cs
-                            .get_by_id(target_id)
-                            .map(|m| m.rx_entry_for_pc(entry_pc))
-                            .unwrap_or(0);
-                        ic.populate_with_rx(mod_ep, target_id, entry_pc, rx_ptr);
+                        ic.populate(mod_ep, target_id, entry_pc);
                         Some((target_id, entry_pc))
                     } else {
                         None
@@ -2723,8 +2719,7 @@ fn backedge_ready_for_osr(
     }
     let rx_or_claim_ready = if env
         .module
-        .module_rx_entry_ptr
-        .load(core::sync::atomic::Ordering::Relaxed)
+        .module_rx_entry(core::sync::atomic::Ordering::Relaxed)
         != 0
     {
         true

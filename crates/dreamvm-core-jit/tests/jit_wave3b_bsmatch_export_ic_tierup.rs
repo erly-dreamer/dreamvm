@@ -688,8 +688,8 @@ hot_loop(N, Acc) ->
         let mut server = CodeServer::new();
         let mod_id = register_beam(&mut server, &atoms, &beam_bytes);
         let mod_ref = server.get_by_id(mod_id).unwrap();
-        assert_eq!(mod_ref.module_rx_entry_ptr.load(Ordering::Acquire), 0);
-        assert_eq!(mod_ref.func_jit_slots[0].state.load(Ordering::Acquire), 0);
+        assert_eq!(mod_ref.module_rx_entry(Ordering::Acquire), 0);
+        assert_eq!(mod_ref.func_jit_slots()[0].state(Ordering::Acquire), 0);
 
         let mut jit = JitEngine::new(false).unwrap();
         for call_no in 1..=20_i64 {
@@ -716,21 +716,21 @@ hot_loop(N, Acc) ->
                 assert_eq!(stats.interp_turns, 1);
                 assert_eq!(stats.native_turns, 0);
                 assert_eq!(stats.tiered_compilations, 0);
-                assert_eq!(m.module_rx_entry_ptr.load(Ordering::Acquire), 0);
+                assert_eq!(m.module_rx_entry(Ordering::Acquire), 0);
                 assert_eq!(
-                    m.func_jit_slots[0].state.load(Ordering::Acquire),
+                    m.func_jit_slots()[0].state(Ordering::Acquire),
                     call_no as u8
                 );
             } else if (call_no as u8) == JIT_WARMUP_THRESHOLD {
                 assert_eq!(stats.interp_turns, 1);
                 assert_eq!(stats.tiered_compilations, 1);
-                let rx = m.module_rx_entry_ptr.load(Ordering::Acquire);
+                let rx = m.module_rx_entry(Ordering::Acquire);
                 assert_ne!(rx, 0, "8th call must publish non-zero RX entry ptr");
                 assert_eq!(
-                    m.func_jit_slots[0].state.load(Ordering::Acquire),
+                    m.func_jit_slots()[0].state(Ordering::Acquire),
                     JIT_STATE_READY
                 );
-                assert_eq!(m.func_jit_slots[0].rx_entry_ptr.load(Ordering::Acquire), rx);
+                assert_eq!(m.func_jit_slots()[0].rx_entry(Ordering::Acquire), rx);
             } else {
                 assert_eq!(stats.interp_turns, 0);
                 assert_eq!(stats.native_turns, 1);
@@ -774,8 +774,7 @@ hot_loop(N, Acc) ->
             server
                 .get_by_id(mod_id)
                 .unwrap()
-                .module_rx_entry_ptr
-                .load(Ordering::Acquire),
+                .module_rx_entry(Ordering::Acquire),
             0
         );
     }

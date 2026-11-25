@@ -36,8 +36,8 @@ use dreamvm_core_heap::match_spec::{
 use dreamvm_core_heap::region::{HeapMut, RegionOwner};
 use dreamvm_core_jit::{
     AotCompileOptions, AotTargetTriple, JitCompiler, JitEngine, MatchSpecJitCompiler,
-    SAFE_SIG_BEAM_MODULE, SAFE_SIG_MATCH_SPEC, SafeLoaderError, SharedJitEngine,
-    compile_module_aot_object_with_options, install_match_spec_jit_hook, target_call_conv,
+    SharedJitEngine, compile_module_aot_object_with_options, install_match_spec_jit_hook,
+    target_call_conv,
 };
 use dreamvm_core_word::{
     ATOM_BADARITH, ATOM_ERROR, AtomTable, FrozenAtomBase, RawWord, SMALL_MIN, TAG_CONS, TAG_TUPLE,
@@ -438,7 +438,7 @@ bs_unit3_tail(_) ->
                     )
                 });
             assert!(
-                compiled_arm64.artifact.code_len() > 128,
+                compiled_arm64.code_len() > 128,
                 "{triple_str}: expected non-trivial ARM64 code buffer"
             );
             let dis = compiled_arm64.disasm.to_ascii_lowercase();
@@ -570,7 +570,7 @@ fn format_term_for_diff(heap: &HeapMut<'_>, atoms: &AtomTable, w: RawWord) -> St
 }
 
 #[test]
-fn match_spec_jit_three_way_otp29_differential_and_safe_loader_sig_isolation() {
+fn match_spec_jit_three_way_otp29_differential() {
     install_match_spec_jit_hook();
 
     let atoms = Arc::new(AtomTable::with_bootstrap());
@@ -718,6 +718,13 @@ specs() ->
         %% 9. Fallback hybrid spec: map literal in body delegates matched rows via `MS_JIT_FALLBACK_INTERP`
         {{s9_hybrid_fallback, [
             {{{{'$1', alpha, '_', '_'}}, [{{'=<', '$1', 10}}], [#{{id => '$1'}}]}}
+        ]}},
+        {{scalar_body_projection_failure, [
+            {{{{1, '$1', '_', '_'}}, [], [{{element, 1, '$1'}}]}},
+            {{{{1, '_', '_', '_'}}, [], [second]}}
+        ]}},
+        {{tuple_body_projection_failure, [
+            {{{{1, '_', '_', '$1'}}, [], [{{{{projected, {{element, 3, '$1'}}}}}}]}}
         ]}}
     ].
 
@@ -757,19 +764,18 @@ run_all_otp() ->
         panic!("expected Ok from specs/0");
     };
 
-    let ms_compiler = MatchSpecJitCompiler::new_host(true).expect("host MatchSpecJitCompiler");
     for arm_triple in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
-        let arm_ms = MatchSpecJitCompiler::new_for_triple(
-            AotTargetTriple::from_str(arm_triple).unwrap(),
-            true,
-        )
-        .unwrap();
         spec_actor.exec.heap.with_heap_mut(|h| {
             let first_pair = h.object_tail(specs_list_word, TAG_CONS).unwrap()[0];
             let spec_term = h.object_tail(first_pair, TAG_TUPLE).unwrap()[2];
             let cms = CompiledMatchSpec::compile_from_heap(h, &atoms, spec_term).unwrap();
             let ir = cms.export_jit_ir().expect("exportable IR");
-            let (arm_code, arm_dis) = arm_ms.compile_ir_raw(&ir).unwrap();
+            let (arm_code, arm_dis) = MatchSpecJitCompiler::compile_ir_for_triple(
+                AotTargetTriple::from_str(arm_triple).unwrap(),
+                true,
+                &ir,
+            )
+            .unwrap();
             assert!(!arm_code.is_empty(), "{arm_triple}: empty MatchSpec code");
             assert!(
                 arm_dis.as_deref().unwrap_or("").contains("ret"),
@@ -798,17 +804,6 @@ run_all_otp() ->
                     cms_lazy.has_jit_accel(),
                     "ad-hoc MatchSpec scanning 90 >= 64 candidate rows must lazily JIT-compile"
                 );
-
-                let ir0 = cms_lazy.export_jit_ir().unwrap();
-                let jit_ms0 = ms_compiler.compile_ir(&ir0).unwrap();
-                assert_eq!(jit_ms0.artifact().sig_tag(), SAFE_SIG_MATCH_SPEC);
-                assert!(matches!(
-                    jit_ms0.artifact().entry_rx_addr(0),
-                    Err(SafeLoaderError::SignatureMismatch {
-                        expected: SAFE_SIG_BEAM_MODULE,
-                        actual: SAFE_SIG_MATCH_SPEC,
-                    })
-                ));
             }
             idx += 1;
 

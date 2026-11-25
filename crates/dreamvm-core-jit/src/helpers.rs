@@ -228,7 +228,7 @@ const DUMMY_CATCH_FRAME: CatchFrame = CatchFrame {
     y_stack_depth: 0,
 };
 
-pub struct JitKernelHooks<'turn> {
+pub(crate) struct JitKernelHooks<'turn> {
     pub dir: &'turn PidSlotDirectory,
     pub events: &'turn mut Vec<KernelTurnEvent>,
     pub terminate_self: &'turn mut Option<DetachedTerm>,
@@ -237,7 +237,7 @@ pub struct JitKernelHooks<'turn> {
     pub turn_budget: u32,
 }
 
-pub struct JitRustEnv<'turn, 'code> {
+pub(crate) struct JitRustEnv<'turn, 'code> {
     pub exec: &'turn mut ActorColdExec,
     pub module: &'code CodeModule,
     pub active_mod_id: u32,
@@ -259,55 +259,55 @@ pub struct JitRustEnv<'turn, 'code> {
 pub struct JitTurnCtx<'turn, 'code> {
     /// `[0] = young_base`, `[1] = old_base`, `[2] = lit_base`, `[3] = young_base`.
     /// Indexed branchlessly in native code via `space_byte_off = raw_word & 0x18`!
-    pub space_ptrs: [*const RawWord; 4],
-    pub y_stack_ptr: *mut RawWord,
-    pub y_stack_len: usize,
-    pub y_stack_watermark: u32,
+    pub(crate) space_ptrs: [*const RawWord; 4],
+    pub(crate) y_stack_ptr: *mut RawWord,
+    pub(crate) y_stack_len: usize,
+    pub(crate) y_stack_watermark: u32,
     /// `X6` of the scheduler's [`XRegFile`].
-    pub x_ext_ptr: *mut RawWord,
+    pub(crate) x_ext_ptr: *mut RawWord,
     /// Live register window (`InterpTurnEnv::x_window`), widened on every module entry.
-    pub x_window: u64,
-    pub fregs_ptr: *mut f64,
-    pub ic_table_ptr: *mut u32,
-    pub root_lits_ptr: *const RawWord,
-    pub export_ics_ptr: *const ExportIC,
-    pub func_jit_slots_ptr: *const dreamvm_core_code::FuncJitSlot,
-    pub fast_func_slots_ptr: *const core::sync::atomic::AtomicU64,
-    pub mod_epochs_ptr: *const core::sync::atomic::AtomicU64,
-    pub mod_epochs_len: usize,
-    pub mod_views_ptr: *const JitModView,
-    pub mod_views_len: usize,
-    pub call_frames_ptr: *mut CallFrame,
-    pub catch_frames_ptr: *mut CatchFrame,
-    pub helpers_ptr: *const JitHelperTable,
-    pub exit_kind: u64,
-    pub exit_payload: u64,
-    pub call_depth: u32,
-    pub call_frames_cap: u32,
-    pub catch_depth: u32,
-    pub catch_frames_cap: u32,
-    pub active_mod_id: u32,
-    pub fun_entry_id: u32,
-    pub native_floor_depth: u32,
-    pub native_call_depth: u32,
-    pub has_code_server: u32,
+    pub(crate) x_window: u64,
+    pub(crate) fregs_ptr: *mut f64,
+    pub(crate) ic_table_ptr: *mut u32,
+    pub(crate) root_lits_ptr: *const RawWord,
+    pub(crate) export_ics_ptr: *const ExportIC,
+    pub(crate) func_jit_slots_ptr: *const dreamvm_core_code::FuncJitSlot,
+    pub(crate) fast_func_slots_ptr: *const core::sync::atomic::AtomicU64,
+    pub(crate) mod_epochs_ptr: *const core::sync::atomic::AtomicU64,
+    pub(crate) mod_epochs_len: usize,
+    pub(crate) mod_views_ptr: *const JitModView,
+    pub(crate) mod_views_len: usize,
+    pub(crate) call_frames_ptr: *mut CallFrame,
+    pub(crate) catch_frames_ptr: *mut CatchFrame,
+    helpers_ptr: *const JitHelperTable,
+    pub(crate) exit_kind: u64,
+    pub(crate) exit_payload: u64,
+    pub(crate) call_depth: u32,
+    pub(crate) call_frames_cap: u32,
+    pub(crate) catch_depth: u32,
+    pub(crate) catch_frames_cap: u32,
+    pub(crate) active_mod_id: u32,
+    pub(crate) fun_entry_id: u32,
+    pub(crate) native_floor_depth: u32,
+    pub(crate) native_call_depth: u32,
+    pub(crate) has_code_server: u32,
     /// Non-zero when inline canonical BIF fast paths (`erlang:++/2`, `lists:reverse/2`) may execute
     /// without `save_calls` or every-process breakpoint side effects.
-    pub fast_bif_enabled: u32,
-    pub cached_refc_bin_id: u64,
-    pub cached_refc_ptr: *const u8,
-    pub cached_refc_len: usize,
+    pub(crate) fast_bif_enabled: u32,
+    pub(crate) cached_refc_bin_id: u64,
+    pub(crate) cached_refc_ptr: *const u8,
+    pub(crate) cached_refc_len: usize,
     /// Last verified `TAG_BOXED` root binary word (`HDR_HEAP_BIN` or `HDR_REFC_BIN`), or `u64::MAX`
     /// when empty/invalidated by GC or slice movement; enables 1-compare `data_base` lookup in `BsMatch`.
-    pub cached_bin_word: u64,
-    pub cached_bin_ptr: *const u8,
-    pub native_ext_calls: u64,
+    pub(crate) cached_bin_word: u64,
+    pub(crate) cached_bin_ptr: *const u8,
+    pub(crate) native_ext_calls: u64,
     /// Cached `RawWord::atom(local_node)` for zero-callout `erlang:node/0`, or `NON_VALUE_RAW` if unknown.
-    pub local_node_atom: RawWord,
+    pub(crate) local_node_atom: RawWord,
     cache_view_stamp: u64,
     max_ic_count: usize,
     mod_views_storage: Vec<JitModView>,
-    pub rust_env: JitRustEnv<'turn, 'code>,
+    pub(crate) rust_env: JitRustEnv<'turn, 'code>,
 }
 
 /// Per-scheduler-thread reusable cache of `JitModView` pointers across quantum turns,
@@ -363,7 +363,10 @@ impl Drop for JitTurnCtx<'_, '_> {
 }
 
 impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
-    pub fn new(rust_env: JitRustEnv<'turn, 'code>) -> Self {
+    #[cfg(any(feature = "jit", feature = "aot-emit"))]
+    pub(crate) const HELPERS_PTR_OFFSET: usize = core::mem::offset_of!(Self, helpers_ptr);
+
+    pub(crate) fn new(rust_env: JitRustEnv<'turn, 'code>) -> Self {
         let mut cached = THREAD_JIT_VIEW_CACHE.with(core::cell::Cell::take);
         let mut mod_views_storage = core::mem::take(&mut cached.views);
         let mut max_ic_count = rust_env.module.ic_count.max(1);
@@ -397,16 +400,12 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                             },
                             x_regs_needed: u64::from(m.x_regs_needed),
                             fun_generation,
-                            func_jit_slots_ptr: if m.func_jit_slots.is_empty() {
+                            func_jit_slots_ptr: if m.func_jit_slots().is_empty() {
                                 core::ptr::null()
                             } else {
-                                m.func_jit_slots.as_ptr()
+                                m.func_jit_slots().as_ptr()
                             },
-                            fast_func_slots_ptr: if m.func_fast_rx_ptrs.is_empty() {
-                                core::ptr::null()
-                            } else {
-                                m.func_fast_rx_ptrs.as_ptr()
-                            },
+                            fast_func_slots_ptr: m.fast_jit_slots_ptr(),
                             fun_entry_id: u64::from(m.fun_entry_id),
                             _reserved: 0,
                         });
@@ -511,7 +510,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
     /// Commits native-side `active_mod_id`, `call_depth`, `catch_depth`, `y_top`, and `young_top`
     /// back into safe `BeamHome` `Vec` lengths before running any Rust helper or exiting the turn.
     #[inline]
-    pub fn sync_native_depths_into_exec(&mut self, actor: &ActorHot) {
+    pub(crate) fn sync_native_depths_into_exec(&mut self, actor: &ActorHot) {
         self.rust_env.active_mod_id = self.active_mod_id;
         if let Some(cs) = self.rust_env.code_server
             && let Some(m) = cs.get_by_id(self.active_mod_id)
@@ -541,7 +540,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
     /// `call_frames` and `catch_frames` slack) so Stacked/Tree Borrows always keep fresh
     /// `SharedRW` tags above `self.rust_env.exec` across helper returns!
     #[inline]
-    pub fn refresh_raw_views(&mut self) {
+    pub(crate) fn refresh_raw_views(&mut self) {
         if let Some(cs) = self.rust_env.code_server {
             if let Some(m) = cs.get_by_id(self.active_mod_id) {
                 self.rust_env.module = m;
@@ -573,16 +572,12 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         } else {
             self.rust_env.module.export_ics.as_ptr()
         };
-        self.func_jit_slots_ptr = if self.rust_env.module.func_jit_slots.is_empty() {
+        self.func_jit_slots_ptr = if self.rust_env.module.func_jit_slots().is_empty() {
             core::ptr::null()
         } else {
-            self.rust_env.module.func_jit_slots.as_ptr()
+            self.rust_env.module.func_jit_slots().as_ptr()
         };
-        self.fast_func_slots_ptr = if self.rust_env.module.func_fast_rx_ptrs.is_empty() {
-            core::ptr::null()
-        } else {
-            self.rust_env.module.func_fast_rx_ptrs.as_ptr()
-        };
+        self.fast_func_slots_ptr = self.rust_env.module.fast_jit_slots_ptr();
         self.fun_entry_id = self.rust_env.module.fun_entry_id;
         let has_bp = self
             .rust_env
@@ -690,7 +685,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
     /// intra-turn `RAW_KIND_MODULE_SWITCH` transition without dropping/rebuilding
     /// `JitTurnCtx`, reloading `xregs`, or touching `THREAD_JIT_VIEW_CACHE`.
     #[inline]
-    pub fn switch_to_module_in_place(&mut self, mod_id: u32, module: &'code CodeModule) {
+    pub(crate) fn switch_to_module_in_place(&mut self, mod_id: u32, module: &'code CodeModule) {
         self.active_mod_id = mod_id;
         self.native_floor_depth = 0;
         self.native_call_depth = 0;
@@ -706,16 +701,12 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         } else {
             module.export_ics.as_ptr()
         };
-        self.func_jit_slots_ptr = if module.func_jit_slots.is_empty() {
+        self.func_jit_slots_ptr = if module.func_jit_slots().is_empty() {
             core::ptr::null()
         } else {
-            module.func_jit_slots.as_ptr()
+            module.func_jit_slots().as_ptr()
         };
-        self.fast_func_slots_ptr = if module.func_fast_rx_ptrs.is_empty() {
-            core::ptr::null()
-        } else {
-            module.func_fast_rx_ptrs.as_ptr()
-        };
+        self.fast_func_slots_ptr = module.fast_jit_slots_ptr();
         self.fun_entry_id = module.fun_entry_id;
         self.reserve_module_x_regs();
         if let ExecutionHome::Beam(beam) = &mut self.rust_env.exec.home {
@@ -751,7 +742,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
     }
 
     #[inline(always)]
-    pub fn has_parked_bif(&self) -> bool {
+    pub(crate) fn has_parked_bif(&self) -> bool {
         self.rust_env
             .exec
             .cold_suspended
@@ -1321,10 +1312,8 @@ pub extern "C" fn rt_call_ext(
                 if let Some(hit) = ic.probe(mod_ep) {
                     if let Some(m) = cs.get_by_id(hit.0) {
                         let rx = tagged_export_rx_for_pc(m, hit.1, ext.arity, cs.sandbox_surface());
-                        if rx != 0
-                            && ic.target_rx_ptr.load(core::sync::atomic::Ordering::Relaxed) != rx
-                        {
-                            ic.populate_with_rx(mod_ep, hit.0, hit.1, rx);
+                        if rx != 0 && ic.rx_entry() != rx {
+                            crate::safe_aot_entry::populate_export_ic(ic, mod_ep, hit.0, hit.1, rx);
                         }
                     }
                     Some(hit)
@@ -1355,7 +1344,9 @@ pub extern "C" fn rt_call_ext(
                             tagged_export_rx_for_pc(m, entry_pc, ext.arity, cs.sandbox_surface())
                         })
                         .unwrap_or(0);
-                    ic.populate_with_rx(mod_ep, target_id, entry_pc, rx_ptr);
+                    crate::safe_aot_entry::populate_export_ic(
+                        ic, mod_ep, target_id, entry_pc, rx_ptr,
+                    );
                     Some((target_id, entry_pc))
                 } else {
                     None

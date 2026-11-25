@@ -160,7 +160,7 @@ compute(X) -> X * 10 + 1.
     let mut server = CodeServer::new();
     let m1 = load_beam_module(&v1_beam, &atoms).expect("load v1 .beam");
     let v1_sha = m1.raw_sha256;
-    let fast_slots = m1.func_fast_rx_ptrs.len();
+    let fast_slots = m1.fast_jit_slots_len();
     let mod_atom = m1.name_atom;
     let _ = server.register_module(m1);
     let mod_id_v1 = server.active_id_of(mod_atom).expect("v1 mod_id");

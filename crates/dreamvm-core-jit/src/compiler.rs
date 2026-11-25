@@ -84,12 +84,16 @@ use crate::helpers::{
 };
 #[cfg(feature = "jit")]
 use crate::helpers::{JitKernelHooks, JitRustEnv};
+#[cfg(feature = "jit")]
+use crate::runtime::CompiledArtifact;
 pub use crate::runtime::{
-    CompiledArtifact, CompiledModule, JIT_UNIT_INSN_LIMIT, JIT_WHOLE_MODULE_LIMIT, JitCompileError,
-    TieredExecStats, admits, admits_function, bind_static_aot_module,
+    CompiledModule, JIT_UNIT_INSN_LIMIT, JIT_WHOLE_MODULE_LIMIT, JitCompileError,
+    StaticAotArtifactMap, TieredExecStats, admits, admits_function, bind_static_aot_module,
 };
 #[cfg(feature = "jit")]
-use crate::safe_loader::{SealedNativeArtifact, StaticNativeArtifact};
+use crate::safe_aot_entry::StaticNativeArtifact;
+#[cfg(feature = "jit")]
+use crate::safe_loader::SealedNativeArtifact;
 
 // Compile-time verified struct byte offsets (`#![forbid(unsafe_code)]` `offset_of!`).
 const OFF_ACTOR_PID: i32 = offset_of!(ActorHot, pid) as i32;
@@ -124,7 +128,7 @@ const OFF_CTX_CALL_FRAMES_PTR: i32 =
     offset_of!(JitTurnCtx<'static, 'static>, call_frames_ptr) as i32;
 const OFF_CTX_CATCH_FRAMES_PTR: i32 =
     offset_of!(JitTurnCtx<'static, 'static>, catch_frames_ptr) as i32;
-const OFF_CTX_HELPERS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, helpers_ptr) as i32;
+const OFF_CTX_HELPERS_PTR: i32 = JitTurnCtx::<'static, 'static>::HELPERS_PTR_OFFSET as i32;
 const OFF_CTX_EXIT_KIND: i32 = offset_of!(JitTurnCtx<'static, 'static>, exit_kind) as i32;
 const OFF_CTX_EXIT_PAYLOAD: i32 = offset_of!(JitTurnCtx<'static, 'static>, exit_payload) as i32;
 const OFF_CTX_CALL_DEPTH: i32 = offset_of!(JitTurnCtx<'static, 'static>, call_depth) as i32;
@@ -176,9 +180,9 @@ const OFF_H_REMOVE_MESSAGE: i32 = offset_of!(JitHelperTable, remove_message) as 
 const OFF_H_FAST_EXT_BIF: i32 = offset_of!(JitHelperTable, fast_ext_bif) as i32;
 const OFF_H_PHASH2_FAST: i32 = offset_of!(JitHelperTable, phash2_fast) as i32;
 
-const OFF_EIC_EPOCH: i32 = offset_of!(ExportIC, cached_epoch) as i32;
-const OFF_EIC_RX_PTR: i32 = offset_of!(ExportIC, target_rx_ptr) as i32;
-const OFF_EIC_MOD_AND_PC: i32 = offset_of!(ExportIC, target_mod_and_pc) as i32;
+const OFF_EIC_EPOCH: i32 = ExportIC::EPOCH_OFFSET as i32;
+const OFF_EIC_RX_PTR: i32 = ExportIC::RX_ENTRY_OFFSET as i32;
+const OFF_EIC_MOD_AND_PC: i32 = ExportIC::MOD_AND_PC_OFFSET as i32;
 const SIZE_EXPORT_IC: i64 = core::mem::size_of::<ExportIC>() as i64;
 
 const OFF_MV_ROOT_LITS: i32 = offset_of!(JitModView, root_lits_ptr) as i32;
@@ -190,7 +194,7 @@ const OFF_MV_FAST_FUNC_SLOTS: i32 = offset_of!(JitModView, fast_func_slots_ptr) 
 const OFF_MV_FUN_ENTRY_ID: i32 = offset_of!(JitModView, fun_entry_id) as i32;
 
 const SIZE_FUNC_JIT_SLOT: i64 = core::mem::size_of::<FuncJitSlot>() as i64;
-const OFF_FJS_RX_PTR: i32 = offset_of!(FuncJitSlot, rx_entry_ptr) as i32;
+const OFF_FJS_RX_PTR: i32 = FuncJitSlot::RX_ENTRY_OFFSET as i32;
 
 const SIZE_CALL_FRAME: i64 = core::mem::size_of::<CallFrame>() as i64;
 const OFF_CF_CALLER_MOD_ID: i32 = offset_of!(CallFrame, caller_mod_id) as i32;
@@ -792,10 +796,8 @@ impl JitCompiler {
         if is_whole_mod && fast_funcs.len() > 4 {
             let mut reachable: HashSet<usize> = HashSet::new();
             let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-            for (fi, slot) in module.func_jit_slots.iter().enumerate() {
-                if slot.hotness.load(core::sync::atomic::Ordering::Relaxed) > 0
-                    && reachable.insert(fi)
-                {
+            for (fi, slot) in module.func_jit_slots().iter().enumerate() {
+                if slot.hotness(core::sync::atomic::Ordering::Relaxed) > 0 && reachable.insert(fi) {
                     queue.push_back(fi);
                 }
             }
@@ -998,7 +1000,7 @@ impl JitCompiler {
         )?;
         debug_assert_eq!(entry_off, 0);
 
-        let mut fast_func_offsets = vec![None; module.func_jit_slots.len()];
+        let mut fast_func_offsets = vec![None; module.fast_jit_slots_len()];
         for &func_idx in &fast_funcs {
             let Some((f_start, f_end)) = module.function_pc_range(func_idx) else {
                 continue;
@@ -1055,6 +1057,7 @@ impl JitCompiler {
             unresolved_relocs,
             total_trap_count,
             total_stackmap_count,
+            module.coverage.clone(),
         )
         .map_err(JitCompileError::LoaderError)?;
 
@@ -1087,7 +1090,6 @@ impl JitCompiler {
             helper_callouts_emitted,
             fast_func_offsets,
             sandbox_surface: self.sandbox_surface,
-            coverage_keepalive: module.coverage.clone(),
         })
     }
 }
@@ -6107,7 +6109,7 @@ impl<'m> LowerState<'m> {
     }
 
     fn load_cur_func_slots_ptr(&self, bx: &mut FunctionBuilder<'_>) -> Value {
-        if self.module.func_jit_slots.is_empty() {
+        if self.module.func_jit_slots().is_empty() {
             return bx.ins().iconst(types::I64, 0);
         }
         match self.mode {
@@ -6126,7 +6128,7 @@ impl<'m> LowerState<'m> {
     }
 
     fn load_cur_fast_func_slots_ptr(&self, bx: &mut FunctionBuilder<'_>) -> Value {
-        if self.module.func_fast_rx_ptrs.is_empty() {
+        if self.module.fast_jit_slots_len() == 0 {
             return bx.ins().iconst(types::I64, 0);
         }
         match self.mode {
@@ -16922,7 +16924,7 @@ impl<'m> LowerState<'m> {
 
 /// Multi-module native JIT execution engine caching compiled `SealedNativeArtifact`s by `mod_id`
 /// (whole-module for `<= 512` insns) and `(mod_id, func_idx)` (per-function for larger modules),
-/// publishing RX entry pointers (`CodeModule::publish_jit_rx` / `publish_func_jit_rx`).
+/// publishing module and function entries with their compiled owner.
 #[cfg(feature = "jit")]
 pub struct JitEngine {
     compiler: Arc<JitCompiler>,
@@ -17143,10 +17145,7 @@ impl JitEngine {
         let lits = code_server.global_literals();
         let compiler = self.compiler_for_surface(code_server.sandbox_surface())?;
         if module.uses_whole_module_jit()
-            || module
-                .module_rx_entry_ptr
-                .load(core::sync::atomic::Ordering::Acquire)
-                != 0
+            || module.module_rx_entry(core::sync::atomic::Ordering::Acquire) != 0
         {
             self.get_or_compile_module_with(mod_id, module, &compiler, atoms, Some(&lits))
         } else {
@@ -17174,11 +17173,8 @@ impl JitEngine {
         atoms: Option<&AtomTable>,
         literal_words: Option<&[RawWord]>,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
-        if module
-            .module_rx_entry_ptr
-            .load(core::sync::atomic::Ordering::Acquire)
-            != 0
-            && let Some(any_arc) = module.jit_keepalive.get()
+        if module.module_rx_entry(core::sync::atomic::Ordering::Acquire) != 0
+            && let Some(any_arc) = module.jit_keepalive_ref()
             && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
             && existing.sandbox_surface == compiler.sandbox_surface()
         {
@@ -17198,12 +17194,7 @@ impl JitEngine {
         }
         let compiled =
             Arc::new(compiler.compile_module_with_context(module, atoms, literal_words)?);
-        let rx_addr = compiled
-            .artifact
-            .entry_rx_addr(0)
-            .map_err(JitCompileError::LoaderError)?;
-        let fast_ptrs = compiled.fast_rx_addrs()?;
-        module.publish_jit_rx_with_fast(rx_addr, &fast_ptrs, Arc::clone(&compiled) as _);
+        compiled.publish_module(module)?;
         self.compiled_funcs.retain(|&(m, _), _| m != mod_id);
         self.compiled_by_id.insert(mod_id, Arc::clone(&compiled));
         Ok(compiled)
@@ -17218,11 +17209,8 @@ impl JitEngine {
         atoms: Option<&AtomTable>,
         literal_words: Option<&[RawWord]>,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
-        if module
-            .module_rx_entry_ptr
-            .load(core::sync::atomic::Ordering::Acquire)
-            != 0
-            && let Some(any_arc) = module.jit_keepalive.get()
+        if module.module_rx_entry(core::sync::atomic::Ordering::Acquire) != 0
+            && let Some(any_arc) = module.jit_keepalive_ref()
             && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
             && existing.sandbox_surface == compiler.sandbox_surface()
         {
@@ -17230,12 +17218,7 @@ impl JitEngine {
             self.compiled_by_id.insert(mod_id, Arc::clone(&existing));
             return Ok(existing);
         }
-        if module
-            .func_jit_slots
-            .get(func_idx)
-            .is_some_and(|s| s.rx_entry_ptr.load(core::sync::atomic::Ordering::Acquire) != 0)
-            && let Some(ka) = module.func_jit_keepalives.get(func_idx)
-            && let Some(any_arc) = ka.get()
+        if let Some(any_arc) = module.func_jit_keepalive(func_idx)
             && let Ok(existing) = Arc::clone(any_arc).downcast::<CompiledModule>()
             && existing.sandbox_surface == compiler.sandbox_surface()
         {
@@ -17265,17 +17248,7 @@ impl JitEngine {
                     return Err(e);
                 }
             };
-        let rx_addr = compiled
-            .artifact
-            .entry_rx_addr(0)
-            .map_err(JitCompileError::LoaderError)?;
-        let fast_rx = compiled.fast_func_rx_addr(func_idx)?.unwrap_or(0);
-        module.publish_func_jit_rx_with_fast(
-            func_idx,
-            rx_addr,
-            fast_rx,
-            Arc::clone(&compiled) as _,
-        );
+        compiled.publish_function(module, func_idx)?;
         self.compiled_by_id.remove(&mod_id);
         self.compiled_funcs
             .insert((mod_id, func_idx), Arc::clone(&compiled));
@@ -17311,7 +17284,7 @@ impl JitEngine {
 
     /// Executes `mod_name:fun_name(args...)` 100% through Cranelift-compiled native RX machine code
     /// across preemptive reduction slices (`reds = 128` per turn), multi-module `ExportIC` switches,
-    /// and tight `Young` heap capacities.
+    /// and tight `Young` heap capacities. Arguments must be immediate BEAM words.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_beam_mfa(
         &mut self,
@@ -17337,6 +17310,7 @@ impl JitEngine {
 
     /// Executes `mod_name:fun_name(args...)` eagerly in native RX machine code and returns `TieredExecStats`
     /// (including `native_ext_calls` via `24 B` `ExportIC`s and `helper_callouts`).
+    /// Arguments must be immediate BEAM words.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_beam_mfa_with_stats(
         &mut self,
@@ -17363,7 +17337,7 @@ impl JitEngine {
     /// Executes `mod_name:fun_name(args...)` under lock-free `AtomicU8` warmup tier-up:
     /// runs in the interpreter while `FuncJitSlot.state < 8`, automatically claims `CAS(8 -> 9)`
     /// on the 8th call (`JIT_WARMUP_THRESHOLD = 8`), compiles + publishes `rx_entry_ptr` (`state = 10`),
-    /// and runs all subsequent turns natively!
+    /// and runs all subsequent turns natively. Arguments must be immediate BEAM words.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_tiered_mfa(
         &mut self,
@@ -17399,6 +17373,7 @@ impl JitEngine {
         old_cap: usize,
         tiered_warmup: bool,
     ) -> Result<(Option<BeamExecResult>, TieredExecStats), JitCompileError> {
+        crate::runtime::check_mfa_args(args)?;
         let mut stats = TieredExecStats::default();
         atoms.attach_node_table(Arc::clone(&code_server.nodes));
         atoms.attach_fun_table(Arc::clone(&code_server.fun_identities));
@@ -17616,7 +17591,7 @@ impl JitEngine {
                         )?;
                         let p = compiled
                             .artifact
-                            .enter_jit_module(0, &mut actor.hot, &mut ctx)
+                            .enter_jit_module(&mut actor.hot, &mut ctx)
                             .map_err(JitCompileError::LoaderError)?;
                         if !preemp
                             && p.kind == RAW_KIND_MODULE_SWITCH
@@ -17990,11 +17965,10 @@ impl JitEngine {
                                     return TurnOutcome::fault(FAULT_BAD_PC);
                                 }
                             };
-                            let p = match compiled.artifact.enter_jit_module(
-                                0,
-                                &mut actor.hot,
-                                &mut ctx,
-                            ) {
+                            let p = match compiled
+                                .artifact
+                                .enter_jit_module(&mut actor.hot, &mut ctx)
+                            {
                                 Ok(p) => p,
                                 Err(e) => {
                                     ctx.sync_native_depths_into_exec(&actor.hot);
@@ -18115,10 +18089,6 @@ impl JitEngine {
 ///   `dream-jit` thread, never on a scheduler: compiling can take far longer than a time slice,
 ///   and every process on that scheduler, timers included, would wait for it. Turns keep
 ///   interpreting the module until its native entry is published.
-#[cfg(feature = "jit")]
-pub type StaticAotArtifactMap =
-    HashMap<[u8; 32], fn() -> crate::safe_aot_entry::StaticNativeArtifact>;
-
 #[cfg(feature = "jit")]
 #[derive(Clone)]
 pub struct SharedJitEngine {
@@ -18273,8 +18243,7 @@ fn execute_background_compile_job(
         JitTierClaim::WholeModule => {
             if job
                 .module
-                .module_rx_entry_ptr
-                .load(core::sync::atomic::Ordering::Acquire)
+                .module_rx_entry(core::sync::atomic::Ordering::Acquire)
                 != 0
             {
                 return;
@@ -18290,24 +18259,13 @@ fn execute_background_compile_job(
                 return;
             };
             let compiled = Arc::new(compiled_raw);
-            let Ok(rx_addr) = compiled.artifact.entry_rx_addr(0) else {
-                return;
-            };
-            let Ok(fast_ptrs) = compiled.fast_rx_addrs() else {
-                return;
-            };
             let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
             if job
                 .module
-                .module_rx_entry_ptr
-                .load(core::sync::atomic::Ordering::Acquire)
+                .module_rx_entry(core::sync::atomic::Ordering::Acquire)
                 == 0
+                && compiled.publish_module(&job.module).is_ok()
             {
-                job.module.publish_jit_rx_with_fast(
-                    rx_addr,
-                    &fast_ptrs,
-                    Arc::clone(&compiled) as _,
-                );
                 eng.compiled_funcs.retain(|&(m, _), _| m != job.mod_id);
                 eng.compiled_by_id.insert(job.mod_id, compiled);
             }
@@ -18315,9 +18273,9 @@ fn execute_background_compile_job(
         JitTierClaim::Function(func_idx) => {
             if job
                 .module
-                .func_jit_slots
+                .func_jit_slots()
                 .get(func_idx)
-                .is_some_and(|s| s.rx_entry_ptr.load(core::sync::atomic::Ordering::Acquire) != 0)
+                .is_some_and(|s| s.rx_entry(core::sync::atomic::Ordering::Acquire) != 0)
             {
                 return;
             }
@@ -18337,28 +18295,17 @@ fn execute_background_compile_job(
                     return;
                 }
             };
-            let Ok(rx_addr) = compiled.artifact.entry_rx_addr(0) else {
-                job.module.mark_func_jit_refused(func_idx);
-                return;
-            };
-            let Ok(fast_rx_opt) = compiled.fast_func_rx_addr(func_idx) else {
-                job.module.mark_func_jit_refused(func_idx);
-                return;
-            };
-            let fast_rx = fast_rx_opt.unwrap_or(0);
             let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
             if job
                 .module
-                .func_jit_slots
+                .func_jit_slots()
                 .get(func_idx)
-                .is_some_and(|s| s.rx_entry_ptr.load(core::sync::atomic::Ordering::Acquire) == 0)
+                .is_some_and(|s| s.rx_entry(core::sync::atomic::Ordering::Acquire) == 0)
             {
-                job.module.publish_func_jit_rx_with_fast(
-                    func_idx,
-                    rx_addr,
-                    fast_rx,
-                    Arc::clone(&compiled) as _,
-                );
+                if compiled.publish_function(&job.module, func_idx).is_err() {
+                    job.module.mark_func_jit_refused(func_idx);
+                    return;
+                }
                 eng.compiled_by_id.remove(&job.mod_id);
                 eng.compiled_funcs.insert((job.mod_id, func_idx), compiled);
             }
@@ -18928,11 +18875,10 @@ impl SharedJitEngine {
                             });
                             let mut cur_compiled = compiled;
                             let pair = loop {
-                                let p = match cur_compiled.artifact.enter_jit_module(
-                                    0,
-                                    &mut actor.hot,
-                                    &mut ctx,
-                                ) {
+                                let p = match cur_compiled
+                                    .artifact
+                                    .enter_jit_module(&mut actor.hot, &mut ctx)
+                                {
                                     Ok(p) => p,
                                     Err(_) => {
                                         ctx.sync_native_depths_into_exec(&actor.hot);

@@ -107,6 +107,14 @@ sum_loop(N, Acc) ->
     .unwrap();
     assert!(mod_fc.coverage.is_some());
     assert!(mod_lc.coverage.is_some());
+    // Guard counter retention after the loaded module drops and release with the compiled code.
+    let isolated = mod_lc.clone_with_fresh_ics();
+    let coverage = Arc::downgrade(isolated.coverage.as_ref().unwrap());
+    let compiled = compiler.compile_module(&isolated).unwrap();
+    drop(isolated);
+    assert!(coverage.upgrade().is_some());
+    drop(compiled);
+    assert!(coverage.upgrade().is_none());
     assert!(matches!(
         compile_module_aot_object(&mod_lc, &frozen, None),
         Err(JitCompileError::NotAdmitted { .. })

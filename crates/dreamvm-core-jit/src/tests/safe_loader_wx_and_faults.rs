@@ -4,10 +4,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::helpers::{JitRustEnv, JitTurnCtx, RAW_KIND_COMPLETED};
+use crate::safe_loader::{SAFE_SIG_BEAM_MODULE, SAFE_SIG_MATCH_SPEC, SealedNativeArtifact};
+use crate::{JitCompiler, MAX_ARTIFACT_BYTES, SafeLoaderError};
 use dreamvm_core_actor::{Actor, LocalTimerWheel, XRegFile};
 use dreamvm_core_code::{CodeModule, Insn};
-use dreamvm_core_jit::helpers::{JitRustEnv, JitTurnCtx, RAW_KIND_COMPLETED};
-use dreamvm_core_jit::{JitCompiler, MAX_ARTIFACT_BYTES, SafeLoaderError, SealedNativeArtifact};
 use dreamvm_core_word::RawWord;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,7 +56,7 @@ fn assert_no_rwx_mappings(maps: &[ProcMapEntry], phase: &str) {
 
 #[test]
 fn safe_loader_enforces_fail_closed_size_reloc_trap_stackmap_and_entry_bounds() {
-    let loader_src = include_str!("../src/safe_loader.rs");
+    let loader_src = include_str!("../safe_loader.rs");
     let loc = loader_src.lines().count();
     assert!(
         loc < 250,
@@ -64,70 +65,44 @@ fn safe_loader_enforces_fail_closed_size_reloc_trap_stackmap_and_entry_bounds() 
 
     // 1. Empty code rejected
     assert!(matches!(
-        SealedNativeArtifact::seal_wx(&[], 0, 0, 0),
+        SealedNativeArtifact::seal_wx(&[], 0, 0, 0, None),
         Err(SafeLoaderError::EmptyCode)
     ));
 
-    // 2. Oversized code (> MAX_ARTIFACT_BYTES = 4 MiB) rejected before mmap
+    // 2. Oversized code (> MAX_ARTIFACT_BYTES) rejected before mmap
     let oversized = vec![0xC3u8; MAX_ARTIFACT_BYTES + 1];
     assert!(matches!(
-        SealedNativeArtifact::seal_wx(&oversized, 0, 0, 0),
+        SealedNativeArtifact::seal_wx(&oversized, 0, 0, 0, None),
         Err(SafeLoaderError::CodeTooLarge { len, max })
             if len == MAX_ARTIFACT_BYTES + 1 && max == MAX_ARTIFACT_BYTES
     ));
 
     // Exact MAX_ARTIFACT_BYTES succeeds and drops cleanly
     let exact_max = vec![0xC3u8; MAX_ARTIFACT_BYTES];
-    let max_art = SealedNativeArtifact::seal_wx(&exact_max, 0, 0, 0)
+    let max_art = SealedNativeArtifact::seal_wx(&exact_max, 0, 0, 0, None)
         .expect("exact MAX_ARTIFACT_BYTES must seal");
     assert_eq!(max_art.code_len(), MAX_ARTIFACT_BYTES);
     drop(max_art);
 
     // 3. Relocations, traps, and stackmaps rejected
     assert!(matches!(
-        SealedNativeArtifact::seal_wx(&[0xC3], 3, 0, 0),
+        SealedNativeArtifact::seal_wx(&[0xC3], 3, 0, 0, None),
         Err(SafeLoaderError::UnexpectedRelocations(3))
     ));
     assert!(matches!(
-        SealedNativeArtifact::seal_wx(&[0xC3], 0, 2, 0),
+        SealedNativeArtifact::seal_wx(&[0xC3], 0, 2, 0, None),
         Err(SafeLoaderError::UnexpectedTraps(2))
     ));
     assert!(matches!(
-        SealedNativeArtifact::seal_wx(&[0xC3], 0, 0, 4),
+        SealedNativeArtifact::seal_wx(&[0xC3], 0, 0, 4, None),
         Err(SafeLoaderError::UnexpectedStackMaps(4))
     ));
 
     // 4. Entry offset >= code_len fails closed without executing
-    let tiny = SealedNativeArtifact::seal_wx(&[0xC3; 16], 0, 0, 0).unwrap();
-    let module = Arc::new(CodeModule::new(
-        1,
-        &[Insn::load_small(0, 1), Insn::ret(0)],
-        Arc::from([RawWord::nil()]),
-        &[],
-        0,
-    ));
-    let mut actor = Actor::new_beam(RawWord::pid(1, 1), Arc::clone(&module), 32, 32);
-    let mut wheel = LocalTimerWheel::new(0);
-    let mut outbox = Vec::new();
-    let mut xregs = XRegFile::new();
-    let mut fregs = [0.0f64; 16];
-    let mut ctx = JitTurnCtx::new(JitRustEnv {
-        exec: &mut actor.exec,
-        module: &module,
-        active_mod_id: 0,
-        code_server: None,
-        atoms: None,
-        timer_wheel: &mut wheel,
-        outbox: &mut outbox,
-        xregs: &mut xregs,
-        fregs: &mut fregs,
-        kernel: None,
-        callout_count: 0,
-    });
-
+    let tiny = SealedNativeArtifact::seal_wx(&[0xC3; 16], 0, 0, 0, None).unwrap();
     for bad_offset in [16usize, 17, 4096, usize::MAX] {
         assert!(matches!(
-            tiny.enter_jit_module(bad_offset, &mut actor.hot, &mut ctx),
+            tiny.entry_rx_addr(bad_offset),
             Err(SafeLoaderError::EntryOutOfBounds { offset, len: 16 }) if offset == bad_offset
         ));
     }
@@ -149,7 +124,7 @@ fn run_proc_maps_wx_and_drop_child() {
             .collect()
     };
 
-    let artifact = SealedNativeArtifact::seal_wx(&buf, 0, 0, 0).expect("seal_wx succeeds");
+    let artifact = SealedNativeArtifact::seal_wx(&buf, 0, 0, 0, None).expect("seal_wx succeeds");
     assert_eq!(artifact.code_len(), size);
 
     let during_maps = read_proc_self_maps();
@@ -227,7 +202,7 @@ fn run_proc_maps_wx_and_drop_child() {
     });
     let outcome = compiled
         .artifact
-        .enter_jit_module(0, &mut actor.hot, &mut ctx)
+        .enter_jit_module(&mut actor.hot, &mut ctx)
         .unwrap();
     assert_eq!(outcome.kind, RAW_KIND_COMPLETED);
     assert_eq!(outcome.payload, RawWord::small(777).0);
@@ -255,7 +230,7 @@ fn proc_self_maps_proves_strict_rx_never_rwx_and_unmaps_on_drop() {
     let exe = std::env::current_exe().expect("current test binary path");
     let output = std::process::Command::new(exe)
         .arg("--exact")
-        .arg("proc_self_maps_proves_strict_rx_never_rwx_and_unmaps_on_drop")
+        .arg("safe_loader_wx_and_faults::proc_self_maps_proves_strict_rx_never_rwx_and_unmaps_on_drop")
         .arg("--nocapture")
         .arg("--test-threads=1")
         .env(CHILD_ENV, "1")
@@ -267,4 +242,16 @@ fn proc_self_maps_proves_strict_rx_never_rwx_and_unmaps_on_drop() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn match_spec_artifact_rejects_beam_entries() {
+    let artifact = SealedNativeArtifact::seal_match_spec(&[0xC3]).unwrap();
+    assert!(matches!(
+        artifact.entry_rx_addr(0),
+        Err(SafeLoaderError::SignatureMismatch {
+            expected: SAFE_SIG_BEAM_MODULE,
+            actual: SAFE_SIG_MATCH_SPEC,
+        })
+    ));
 }

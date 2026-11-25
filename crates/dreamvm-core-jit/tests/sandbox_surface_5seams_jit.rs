@@ -351,8 +351,8 @@ leak_self() -> self().
 
     let fresh_self = load_beam_module(&self_beam, &atoms).expect("fresh self");
     let fresh_pure = load_beam_module(&pure_beam, &atoms).expect("fresh pure");
-    assert_eq!(fresh_self.func_fast_rx_ptrs.len(), 3);
-    assert_eq!(fresh_pure.func_fast_rx_ptrs.len(), 3);
+    assert_eq!(fresh_self.fast_jit_slots_len(), 3);
+    assert_eq!(fresh_pure.fast_jit_slots_len(), 3);
     let mut static_map = std::collections::HashMap::new();
     static_map.insert(
         fresh_self.raw_sha256,

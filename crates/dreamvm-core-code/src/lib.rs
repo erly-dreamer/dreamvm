@@ -774,18 +774,24 @@ impl Insn {
 // Exact-Size Inline-Cache Side-Tables (`ExportIC` = 24B, `MapKeyIC` = 24B, `BifIC` = 16B)
 // ============================================================================
 
-/// 24-byte cross-module export call inline cache (`cached_epoch`, `target_rx_ptr`, `(mod_id << 32) | entry_pc`).
-/// Shared by both interpreter (`probe`) and Cranelift JIT (`target_rx_ptr` direct native call!).
+/// Cross-module export call cache shared by the interpreter and native code.
+/// The interpreter caches the bytecode destination. Native publication can also
+/// cache an ABI-tagged executable entry for that destination.
 #[repr(C)]
 pub struct ExportIC {
-    pub cached_epoch: AtomicU64,
-    pub target_rx_ptr: AtomicU64,
-    pub target_mod_and_pc: AtomicU64,
+    cached_epoch: AtomicU64,
+    target_rx_ptr: AtomicU64,
+    target_mod_and_pc: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<ExportIC>() == 24);
 
 impl ExportIC {
+    /// Byte offsets read by generated native code.
+    pub const EPOCH_OFFSET: usize = core::mem::offset_of!(Self, cached_epoch);
+    pub const RX_ENTRY_OFFSET: usize = core::mem::offset_of!(Self, target_rx_ptr);
+    pub const MOD_AND_PC_OFFSET: usize = core::mem::offset_of!(Self, target_mod_and_pc);
+
     pub const fn new(_mfa_packed: u64) -> Self {
         Self {
             cached_epoch: AtomicU64::new(0),
@@ -804,8 +810,14 @@ impl ExportIC {
         }
     }
 
-    #[inline(always)]
-    pub fn probe_with_rx(&self, current_epoch: u64) -> Option<(u32, u32, u64)> {
+    /// Reads the cached native entry for comparison during publication.
+    #[inline]
+    pub fn rx_entry(&self) -> u64 {
+        self.target_rx_ptr.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn probe_with_rx(&self, current_epoch: u64) -> Option<(u32, u32, u64)> {
         if current_epoch != 0 && self.cached_epoch.load(Ordering::Acquire) == current_epoch {
             let packed = self.target_mod_and_pc.load(Ordering::Relaxed);
             let rx = self.target_rx_ptr.load(Ordering::Acquire);
@@ -815,13 +827,22 @@ impl ExportIC {
         }
     }
 
+    /// Caches a bytecode destination with an empty native entry.
     #[inline(always)]
     pub fn populate(&self, epoch: u64, mod_id: u32, entry_pc: u32) {
         self.populate_with_rx(epoch, mod_id, entry_pc, 0);
     }
 
+    /// Caches the bytecode destination and its native entry for the given epoch.
+    ///
+    /// # Safety
+    /// A nonzero entry must point to executable code for `mod_id` and `entry_pc`
+    /// at `epoch`, with the tag for its calling convention. The generation must
+    /// retain the executable owner for as long as native code can use the entry.
+    pub const POPULATE_WITH_RX: unsafe fn(&Self, u64, u32, u32, u64) = Self::populate_with_rx;
+
     #[inline(always)]
-    pub fn populate_with_rx(&self, epoch: u64, mod_id: u32, entry_pc: u32, rx_ptr: u64) {
+    fn populate_with_rx(&self, epoch: u64, mod_id: u32, entry_pc: u32, rx_ptr: u64) {
         if epoch != 0 {
             let packed = ((mod_id as u64) << 32) | (entry_pc as u64);
             self.target_mod_and_pc.store(packed, Ordering::Relaxed);
@@ -1925,14 +1946,14 @@ pub enum JitTierClaim {
 #[repr(C)]
 pub struct FuncJitSlot {
     /// `0..=7`: small-module warmup count; `8`: ready to claim; `9`: compiling; `10`: RX ready; `0xFF`: refused.
-    pub state: AtomicU8,
+    state: AtomicU8,
     /// Cached `functions` sort order on slot 0 (`0`: unchecked, `1`: sorted, `2`: unsorted).
-    pub sorted_cache: AtomicU8,
-    pub _pad: [u8; 2],
+    sorted_cache: AtomicU8,
+    _pad: [u8; 2],
     /// Per-function hotness counter (entries + loop backedges) for per-function tier-up.
-    pub hotness: AtomicU32,
+    hotness: AtomicU32,
     /// Non-zero native RX entry address once `state == JIT_STATE_READY` (`10`).
-    pub rx_entry_ptr: AtomicU64,
+    rx_entry_ptr: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<FuncJitSlot>() == 16);
@@ -1944,6 +1965,24 @@ impl Default for FuncJitSlot {
 }
 
 impl FuncJitSlot {
+    /// Byte offset of the RX entry in the native slot layout.
+    pub const RX_ENTRY_OFFSET: usize = core::mem::offset_of!(Self, rx_entry_ptr);
+
+    #[inline]
+    pub fn state(&self, order: Ordering) -> u8 {
+        self.state.load(order)
+    }
+
+    #[inline]
+    pub fn hotness(&self, order: Ordering) -> u32 {
+        self.hotness.load(order)
+    }
+
+    #[inline]
+    pub fn rx_entry(&self, order: Ordering) -> u64 {
+        self.rx_entry_ptr.load(order)
+    }
+
     pub const fn new() -> Self {
         Self {
             state: AtomicU8::new(0),
@@ -2499,13 +2538,13 @@ pub struct CodeModule {
     pub line_files: Box<[CodeBytes], OriginAlloc<Code>>,
     pub line_spans: Box<[LineSpanEntry], OriginAlloc<Code>>,
     pub type_table: type_table::LazyTypeTable,
-    pub func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
-    pub func_fast_rx_ptrs: Box<[AtomicU64], OriginAlloc<Code>>,
-    pub func_jit_keepalives:
+    func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
+    func_fast_rx_ptrs: Box<[AtomicU64], OriginAlloc<Code>>,
+    func_jit_keepalives:
         Box<[std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>], OriginAlloc<Code>>,
     pub pending_func_tierup: AtomicU32,
-    pub module_rx_entry_ptr: AtomicU64,
-    pub jit_keepalive: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
+    module_rx_entry_ptr: AtomicU64,
+    jit_keepalive: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
     pub ic_count: usize,
     /// Upper bound on the X registers this module's code reads or writes, including the
     /// registers implied by function and call arities. A process entering the module keeps
@@ -2651,11 +2690,6 @@ impl CodeModule {
         } else {
             self.module_rx_entry_ptr.load(Ordering::Acquire)
         };
-        let jit_ka = if strip_jit {
-            None
-        } else {
-            self.jit_keepalive.get().cloned()
-        };
         let func_jit_slots = alloc_code_vec_with(self.func_jit_slots.len(), |i| {
             let slot = FuncJitSlot::new();
             if !strip_jit {
@@ -2683,8 +2717,10 @@ impl CodeModule {
             cell
         });
         let jit_keepalive = std::sync::OnceLock::new();
-        if let Some(ka) = jit_ka {
-            let _ = jit_keepalive.set(ka);
+        // A concurrent publication can fill function slots after we sample
+        // the whole-module entry. Retain its owner after reading those slots.
+        if !strip_jit && let Some(ka) = self.jit_keepalive.get() {
+            let _ = jit_keepalive.set(Arc::clone(ka));
         }
         let line_files = alloc_code_vec_with(self.line_files.len(), |i| {
             alloc_code_slice(&self.line_files[i])
@@ -2881,6 +2917,37 @@ impl CodeModule {
             .map_or(0, |slot| slot.rx_entry_ptr.load(Ordering::Acquire))
     }
 
+    #[inline]
+    pub fn module_rx_entry(&self, order: Ordering) -> u64 {
+        self.module_rx_entry_ptr.load(order)
+    }
+
+    #[inline]
+    pub fn func_jit_slots(&self) -> &[FuncJitSlot] {
+        &self.func_jit_slots
+    }
+
+    #[inline]
+    pub fn fast_jit_slots_len(&self) -> usize {
+        self.func_fast_rx_ptrs.len()
+    }
+
+    #[inline]
+    pub fn fast_jit_slots_ptr(&self) -> *const AtomicU64 {
+        if self.func_fast_rx_ptrs.is_empty() {
+            core::ptr::null()
+        } else {
+            self.func_fast_rx_ptrs.as_ptr()
+        }
+    }
+
+    #[inline]
+    pub fn fast_jit_entry(&self, func_idx: usize) -> u64 {
+        self.func_fast_rx_ptrs
+            .get(func_idx)
+            .map_or(0, |slot| slot.load(Ordering::Acquire))
+    }
+
     /// Returns the published `CallConv::Tail` fast native RX entry pointer for `pc`
     /// when `pc` is the exact `entry_pc` of an `expected_arity`-argument BEAM function,
     /// or `0` otherwise.
@@ -2899,9 +2966,7 @@ impl CodeModule {
         {
             return 0;
         }
-        self.func_fast_rx_ptrs
-            .get(idx)
-            .map_or(0, |slot| slot.load(Ordering::Acquire))
+        self.fast_jit_entry(idx)
     }
 
     /// Lock-free borrowed access to the published native JIT artifact covering `pc`.
@@ -2910,12 +2975,19 @@ impl CodeModule {
         if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0 {
             return self.jit_keepalive.get();
         }
-        let idx = self.func_slot_index_containing_pc(pc)?;
-        let slot = self.func_jit_slots.get(idx)?;
+        self.func_jit_keepalive(self.func_slot_index_containing_pc(pc)?)
+    }
+
+    #[inline]
+    pub fn func_jit_keepalive(
+        &self,
+        func_idx: usize,
+    ) -> Option<&Arc<dyn core::any::Any + Send + Sync>> {
+        let slot = self.func_jit_slots.get(func_idx)?;
         if slot.rx_entry_ptr.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.func_jit_keepalives.get(idx)?.get()
+        self.func_jit_keepalives.get(func_idx)?.get()
     }
 
     /// Resolves `pc` to `(file_bytes, line)` using the module's decoded `.beam` `"Line"` table.
@@ -3170,14 +3242,22 @@ impl CodeModule {
         self.try_claim_warmup_compile()
     }
 
-    /// Publishes the sealed native RX entry pointer (`rx_ptr`) and pins `keepalive` inside `CodeModule`
-    /// so the RX mapping lives strictly as long as `Arc<CodeModule>`!
-    pub fn publish_jit_rx(&self, rx_ptr: u64, keepalive: Arc<dyn core::any::Any + Send + Sync>) {
-        self.publish_jit_rx_with_fast(rx_ptr, &[], keepalive);
-    }
+    /// Publishes the whole-module dispatcher and its per-function fast entries.
+    ///
+    /// # Safety
+    /// The owner must keep the host-executable code and its backing data alive.
+    /// The dispatcher must match this module generation and the JIT module ABI.
+    /// Each nonzero fast entry must use the fast ABI for its function in this module.
+    // The implementation only stores Rust values. The unsafe pointer transfers
+    // responsibility for the executable-code contract to the native publisher.
+    pub const PUBLISH_JIT_RX_WITH_FAST: unsafe fn(
+        &Self,
+        u64,
+        &[u64],
+        Arc<dyn core::any::Any + Send + Sync>,
+    ) = Self::publish_jit_rx_with_fast;
 
-    /// Publishes whole-module `rx_ptr` alongside per-function fast `CallConv::Tail` RX entry pointers.
-    pub fn publish_jit_rx_with_fast(
+    fn publish_jit_rx_with_fast(
         &self,
         rx_ptr: u64,
         fast_ptrs: &[u64],
@@ -3197,18 +3277,21 @@ impl CodeModule {
         }
     }
 
-    /// Publishes a per-function sealed native RX entry pointer (`rx_ptr`) for `func_idx`.
-    pub fn publish_func_jit_rx(
-        &self,
-        func_idx: usize,
-        rx_ptr: u64,
-        keepalive: Arc<dyn core::any::Any + Send + Sync>,
-    ) {
-        self.publish_func_jit_rx_with_fast(func_idx, rx_ptr, 0, keepalive);
-    }
+    /// Publishes a function dispatcher and its optional fast entry.
+    ///
+    /// # Safety
+    /// The owner must keep the host-executable code and its backing data alive.
+    /// Both entries must belong to the given function in this module generation.
+    /// The dispatcher uses the JIT module ABI and a nonzero fast entry uses the fast ABI.
+    pub const PUBLISH_FUNC_JIT_RX_WITH_FAST: unsafe fn(
+        &Self,
+        usize,
+        u64,
+        u64,
+        Arc<dyn core::any::Any + Send + Sync>,
+    ) = Self::publish_func_jit_rx_with_fast;
 
-    /// Publishes a per-function `rx_ptr` and optional `fast_rx_ptr` for `func_idx`.
-    pub fn publish_func_jit_rx_with_fast(
+    fn publish_func_jit_rx_with_fast(
         &self,
         func_idx: usize,
         rx_ptr: u64,
@@ -7390,6 +7473,14 @@ fn shift_lit_ptr(w: RawWord, delta: usize) -> RawWord {
         w
     }
 }
+
+#[cfg(test)]
+#[path = "tests/export_ic_publication.rs"]
+mod export_ic_publication;
+
+#[cfg(all(test, feature = "loader"))]
+#[path = "tests/type_table_reload_and_behaviours.rs"]
+mod type_table_reload_and_behaviours;
 
 #[cfg(test)]
 mod tests {

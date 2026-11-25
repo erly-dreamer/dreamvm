@@ -539,9 +539,9 @@ fn eval_on_pool(beam_bytes: &[u8], use_jit: bool, fun_name: &str, args: &[Detach
             while {
                 let m = cs.get_active(mod_atom).unwrap();
                 m.jit_keepalive_ref().is_none()
-                    && m.func_jit_slots
+                    && m.func_jit_slots()
                         .iter()
-                        .all(|s| s.rx_entry_ptr.load(Ordering::Acquire) == 0)
+                        .all(|s| s.rx_entry(Ordering::Acquire) == 0)
             } && Instant::now() < deadline
             {
                 std::thread::sleep(Duration::from_millis(5));
@@ -549,9 +549,9 @@ fn eval_on_pool(beam_bytes: &[u8], use_jit: bool, fun_name: &str, args: &[Detach
             let m = cs.get_active(mod_atom).unwrap();
             assert!(
                 m.jit_keepalive_ref().is_some()
-                    || m.func_jit_slots
+                    || m.func_jit_slots()
                         .iter()
-                        .any(|s| s.rx_entry_ptr.load(Ordering::Acquire) != 0),
+                        .any(|s| s.rx_entry(Ordering::Acquire) != 0),
                 "s5c_probe must compile to native Cranelift code under SharedJitEngine"
             );
         }

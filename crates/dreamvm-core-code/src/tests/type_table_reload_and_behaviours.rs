@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! End-to-end verification for Wave F2 in `dreamvm-core-code`:
+//! Type table, reload, and behaviour verification:
 //! 1. 4-language `CodeModule::type_table` (`ModuleTypeTable`) distillation across real OTP 29
 //!    Erlang (`-spec` + `"Type"` chunk), Elixir `1.20.5` (`@spec` + `defstruct` closed `FlatMap`
 //!    `StructShapeHint`), Gleam `1.19.2` (`.cache` `ModuleInterface` ADTs + cross-module refs),
@@ -19,16 +19,16 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use dreamvm_core_code::beam_loader::{
+use crate::beam_loader::{
     beamfile_module_md5, load_beam_module, load_beam_module_with_gleam_cache,
 };
-use dreamvm_core_code::snapshot_codec::{decode_module_meta, encode_module_meta};
-use dreamvm_core_code::type_table::{
+use crate::snapshot_codec::{decode_module_meta, encode_module_meta};
+use crate::type_table::{
     DrmtFunctionEntry, DrmtImportEntry, DrmtTypeDesc, IntBounds, NO_STRUCT_SHAPE, TypeSourceFlags,
     TypeTagBits, UNTYPED_SIG_FINGERPRINT, append_drmt_chunk, encode_drmt_v1,
     validate_module_behaviours,
 };
-use dreamvm_core_code::{CodeLoadError, CodeServer};
+use crate::{CodeLoadError, CodeServer};
 use dreamvm_core_heap::{AllocCategory, Code};
 use dreamvm_core_word::AtomTable;
 use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
@@ -497,12 +497,8 @@ compute(N) -> N * 3 + 1.
             .find(|e| e.mod_atom == callee_atom && e.fun_atom == compute_atom)
             .expect("ext_call to reload_callee:compute/1");
         let ic = &caller_mod.export_ics[ec.export_ic_idx as usize];
-        ic.cached_epoch
-            .store(epoch_before, core::sync::atomic::Ordering::Release);
-        ic.target_rx_ptr
-            .store(0x1234_5670, core::sync::atomic::Ordering::Release);
-        ic.target_mod_and_pc
-            .store(0x0001_0002, core::sync::atomic::Ordering::Release);
+        let (target, pc) = server.resolve_export(callee_atom, compute_atom, 1).unwrap();
+        ic.populate_with_rx(epoch_before, target, pc, 0x1234_5670);
     }
 
     // 1. Strict mode (`strict_reload_types = true`): first stage a compatible reload so BOTH `curr`
@@ -551,10 +547,8 @@ compute(N) -> N * 3 + 1.
             .find(|e| e.mod_atom == callee_atom && e.fun_atom == compute_atom)
             .unwrap();
         let ic = &caller_mod.export_ics[ec.export_ic_idx as usize];
-        ic.cached_epoch
-            .store(epoch_v3, core::sync::atomic::Ordering::Release);
-        ic.target_rx_ptr
-            .store(0x9999_0000, core::sync::atomic::Ordering::Release);
+        let (target, pc) = server.resolve_export(callee_atom, compute_atom, 1).unwrap();
+        ic.populate_with_rx(epoch_v3, target, pc, 0x9999_0000);
     }
 
     let m_bad_v2_warn = load_beam_module(&callee_bad_v2, &atoms).unwrap();

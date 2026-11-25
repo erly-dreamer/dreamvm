@@ -494,12 +494,9 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
 }
 
 #[cfg(all(feature = "aot", not(feature = "jit")))]
-type StaticAotArtifactMap = HashMap<[u8; 32], fn() -> dreamvm_core_jit::StaticNativeArtifact>;
-
-#[cfg(all(feature = "aot", not(feature = "jit")))]
 #[derive(Clone)]
 struct AotOnlyCoreBackend {
-    by_hash: Arc<StaticAotArtifactMap>,
+    by_hash: Arc<dreamvm_core_jit::StaticAotArtifactMap>,
 }
 
 #[cfg(all(feature = "aot", not(feature = "jit")))]
@@ -508,246 +505,6 @@ impl AotOnlyCoreBackend {
         Self {
             by_hash: Arc::new(static_aot_artifact_map()),
         }
-    }
-
-    fn make_runner(
-        by_hash: Arc<StaticAotArtifactMap>,
-        reduction_budget: u32,
-    ) -> dreamvm_core_exec::cluster::CustomBeamRunner {
-        use dreamvm_core_actor::{
-            Actor, ExecutionHome, LocalTimerWheel, OutboundMsg, TurnOutcome, XRegFile,
-        };
-        use dreamvm_core_code::{FAULT_BAD_PC, NUM_F_REGS};
-        use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn_with_kernel_osr_tracked};
-        use dreamvm_core_jit::CompiledModule;
-        use dreamvm_core_jit::helpers::{
-            JitKernelHooks, JitRustEnv, JitTurnCtx, RAW_KIND_MODULE_SWITCH,
-        };
-
-        Box::new(
-            move |actor: &mut Actor,
-                  cs: &CodeServer,
-                  atoms: &dreamvm_core_word::AtomTable,
-                  dir: &PidSlotDirectory,
-                  xregs: &mut XRegFile,
-                  fregs: &mut [f64; NUM_F_REGS],
-                  timer_wheel: &mut LocalTimerWheel,
-                  outbox: &mut Vec<OutboundMsg>,
-                  events: &mut Vec<dreamvm_core_exec::cluster::KernelTurnEvent>,
-                  terminate_self: &mut Option<dreamvm_core_actor::DetachedTerm>,
-                  default_young_cap: usize,
-                  default_old_cap: usize|
-                  -> TurnOutcome {
-                loop {
-                    let active_mod_id = match &actor.exec.home {
-                        ExecutionHome::Beam(b) => b.active_mod_id,
-                        _ => return TurnOutcome::fault(FAULT_BAD_PC),
-                    };
-                    let Some(active_mod) = cs.get_by_id(active_mod_id) else {
-                        return TurnOutcome::fault(FAULT_BAD_PC);
-                    };
-                    if active_mod.jit_keepalive_ref().is_none()
-                        && let Some(&make_fn) = by_hash.get(&active_mod.raw_sha256)
-                    {
-                        let _ = dreamvm_core_jit::bind_static_aot_module(
-                            active_mod,
-                            active_mod.raw_sha256,
-                            make_fn(),
-                        );
-                    }
-                    let compiled_opt = if actor.parked_bif_mfa().is_none()
-                        && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
-                        && !cs.has_every_process_breakpoints()
-                    {
-                        active_mod
-                            .jit_keepalive_for_pc(actor.hot.pc)
-                            .and_then(|any| any.downcast_ref::<CompiledModule>())
-                    } else {
-                        None
-                    };
-
-                    let Some(compiled) = compiled_opt else {
-                        let mut osr_yielded = false;
-                        let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
-                            return TurnOutcome::fault(FAULT_BAD_PC);
-                        };
-                        let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
-                        let mut active_id = beam.active_mod_id;
-                        let mut env = InterpTurnEnv {
-                            raising_bif: None,
-                            self_pid: actor.hot.pid,
-                            regs: xregs.regs(),
-                            x_window,
-                            fregs,
-                            pc: &mut actor.hot.pc,
-                            reductions_left: &mut actor.hot.reds,
-                            msg_head: &mut actor.hot.msg_head,
-                            save_cursor: &mut actor.hot.save_cursor,
-                            prio_save_cursor: &mut actor.hot.prio_save_cursor,
-                            heap: &mut actor.exec.heap,
-                            gc_reductions: &mut actor.exec.gc_reductions,
-                            mailbox: &mut actor.exec.mailbox,
-                            cold_suspended: &mut actor.exec.cold_suspended,
-                            call_frames: &mut beam.call_frames,
-                            catch_frames: &mut beam.catch_frames,
-                            saved_words: &mut beam.saved_words,
-                            young_stack_watermark: &mut beam.young_stack_watermark,
-                            ic_table: &mut beam.ic_table,
-                            module: active_mod,
-                            active_mod_id: &mut active_id,
-                            code_server: Some(cs),
-                            atoms: Some(atoms),
-                            timer_wheel,
-                            outbox,
-                        };
-                        let mut kctx = dreamvm_core_exec::cluster::KernelTurnCtx {
-                            dir,
-                            gates: &mut actor.hot.gates,
-                            trap_exit: &mut actor.hot.trap_exit,
-                            links: &mut actor.exec.links,
-                            monitored_by: &actor.exec.monitors,
-                            events,
-                            terminate_self: None,
-                            default_young_cap,
-                            default_old_cap,
-                            total_reds_base: actor.hot.total_reds,
-                            turn_budget: reduction_budget,
-                            answering_for_rust_home: false,
-                        };
-                        let out = run_turn_with_kernel_osr_tracked(
-                            &mut env,
-                            Some(&mut kctx),
-                            false,
-                            &mut osr_yielded,
-                        );
-                        let x_window = env.x_window;
-                        *terminate_self = kctx.terminate_self;
-                        beam.active_mod_id = active_id;
-                        if let Some(cur_arc) = cs.get_arc_by_id(active_id)
-                            && !Arc::ptr_eq(&beam.module, cur_arc)
-                        {
-                            beam.module = Arc::clone(cur_arc);
-                        }
-                        xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
-                        actor.hot.young_top = actor.exec.heap.young_top as u32;
-                        actor.hot.y_top = beam.saved_words.len() as u32;
-                        return out;
-                    };
-
-                    actor.hot.young_top = actor.exec.heap.young_top as u32;
-                    actor.hot.young_limit = if actor.exec.heap.needs_gc
-                        || actor
-                            .exec
-                            .cold_suspended
-                            .as_ref()
-                            .is_some_and(|c| c.max_heap.size > 0)
-                    {
-                        0
-                    } else {
-                        actor.exec.heap.young_alloc_limit() as u32
-                    };
-                    actor.hot.y_top = match &actor.exec.home {
-                        ExecutionHome::Beam(b) => b.saved_words.len() as u32,
-                        _ => 0,
-                    };
-
-                    let raw_pair = {
-                        let mut ctx = JitTurnCtx::new(JitRustEnv {
-                            exec: &mut actor.exec,
-                            module: active_mod,
-                            active_mod_id,
-                            code_server: Some(cs),
-                            atoms: Some(atoms),
-                            timer_wheel,
-                            outbox,
-                            xregs,
-                            fregs,
-                            kernel: Some(JitKernelHooks {
-                                dir,
-                                events,
-                                terminate_self,
-                                default_young_cap,
-                                default_old_cap,
-                                turn_budget: reduction_budget,
-                            }),
-                            callout_count: 0,
-                        });
-                        let mut cur_compiled = compiled;
-                        let pair = loop {
-                            let p = match cur_compiled.artifact.enter_jit_module(
-                                0,
-                                &mut actor.hot,
-                                &mut ctx,
-                            ) {
-                                Ok(p) => p,
-                                Err(_) => {
-                                    ctx.sync_native_depths_into_exec(&actor.hot);
-                                    return TurnOutcome::fault(FAULT_BAD_PC);
-                                }
-                            };
-                            if p.kind != RAW_KIND_MODULE_SWITCH
-                                || actor.hot.reds == 0
-                                || ctx.has_parked_bif()
-                                || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE)
-                                    != 0
-                                || cs.has_every_process_breakpoints()
-                                || ctx
-                                    .rust_env
-                                    .kernel
-                                    .as_ref()
-                                    .is_some_and(|k| k.terminate_self.is_some())
-                            {
-                                break p;
-                            }
-                            let next_mod_id = ctx.active_mod_id;
-                            let Some(next_mod) = cs.get_by_id(next_mod_id) else {
-                                break p;
-                            };
-                            if next_mod.jit_keepalive_ref().is_none()
-                                && let Some(&make_fn) = by_hash.get(&next_mod.raw_sha256)
-                            {
-                                let _ = dreamvm_core_jit::bind_static_aot_module(
-                                    next_mod,
-                                    next_mod.raw_sha256,
-                                    make_fn(),
-                                );
-                            }
-                            let Some(next_c) = next_mod
-                                .jit_keepalive_for_pc(actor.hot.pc)
-                                .and_then(|any| any.downcast_ref::<CompiledModule>())
-                            else {
-                                break p;
-                            };
-                            ctx.switch_to_module_in_place(next_mod_id, next_mod);
-                            cur_compiled = next_c;
-                        };
-                        ctx.sync_native_depths_into_exec(&actor.hot);
-                        pair
-                    };
-
-                    if let ExecutionHome::Beam(beam) = &mut actor.exec.home
-                        && let Some(cur_arc) = cs.get_arc_by_id(beam.active_mod_id)
-                        && !Arc::ptr_eq(&beam.module, cur_arc)
-                    {
-                        beam.module = Arc::clone(cur_arc);
-                    }
-
-                    if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
-                        if terminate_self.is_some()
-                            || actor.hot.reds == 0
-                            || (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0
-                            || cs.has_every_process_breakpoints()
-                        {
-                            return TurnOutcome::YIELD;
-                        }
-                        continue;
-                    }
-                    return raw_pair
-                        .into_turn_outcome()
-                        .unwrap_or(TurnOutcome::fault(FAULT_BAD_PC));
-                }
-            },
-        )
     }
 }
 
@@ -759,7 +516,10 @@ impl CoreJitBackend for AotOnlyCoreBackend {
         reduction_budget: u32,
         max_turns: usize,
     ) -> Result<usize, String> {
-        let mut runner = Self::make_runner(Arc::clone(&self.by_hash), reduction_budget);
+        let mut runner = dreamvm_core_jit::AotRuntimeEngine::custom_beam_runner(
+            Arc::clone(&self.by_hash),
+            reduction_budget,
+        );
         Ok(cluster.run_until_quiescent_with(
             reduction_budget,
             max_turns,
@@ -773,7 +533,10 @@ impl CoreJitBackend for AotOnlyCoreBackend {
         reduction_budget: u32,
         stop_flag: &core::sync::atomic::AtomicBool,
     ) -> Result<Option<i32>, String> {
-        let mut runner = Self::make_runner(Arc::clone(&self.by_hash), reduction_budget);
+        let mut runner = dreamvm_core_jit::AotRuntimeEngine::custom_beam_runner(
+            Arc::clone(&self.by_hash),
+            reduction_budget,
+        );
         Ok(cluster.park_until_halt_or_stop(
             reduction_budget,
             stop_flag,
@@ -787,7 +550,10 @@ impl CoreJitBackend for AotOnlyCoreBackend {
     ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
         let map = Arc::clone(&self.by_hash);
         Some(Arc::new(move || {
-            Self::make_runner(Arc::clone(&map), reduction_budget)
+            dreamvm_core_jit::AotRuntimeEngine::custom_beam_runner(
+                Arc::clone(&map),
+                reduction_budget,
+            )
         }))
     }
 }

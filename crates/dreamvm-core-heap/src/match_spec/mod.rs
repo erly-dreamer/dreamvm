@@ -51,7 +51,8 @@ pub const MATCH_SPEC_JIT_HOT_THRESHOLD: u64 = 64;
 pub trait CompiledMatchSpecAccel: Send + Sync {
     /// Evaluates `(root, row_words)` and returns an `MS_JIT_*` status code, populating `out_slots`
     /// for projected word/binding/tuple bodies or returning [`MS_JIT_FALLBACK_INTERP`] to delegate
-    /// that matched row to the full `match_spec` interpreter.
+    /// that row to the full `match_spec` interpreter. A body projection failure needs
+    /// fallback so the interpreter can produce `'EXIT'` inside the matching clause.
     fn eval_row(
         &self,
         root: RawWord,
