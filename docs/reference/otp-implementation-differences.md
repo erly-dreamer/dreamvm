@@ -46,8 +46,8 @@ integers 61 payload bits (`[-1_152_921_504_606_846_976, 1_152_921_504_606_846_97
   `[-2^60, -2^59 - 1]` allocate `0` heap words on DREAM (`erts_debug:flat_size/1`
   returns `0`), never trigger garbage collection, compare identical under
   `erts_debug:same/2`, and take small-integer paths in `lists:keyfind/3`
-  (tuple-position bounds and `f64` key comparison) and match-spec
-  `{current_stacktrace, Depth}` linting.
+  (tuple-position bounds and `f64` key comparison), match-spec
+  `{current_stacktrace, Depth}` linting, `is_record/3` size, and spawn's `fullsweep_after`.
 - **Must match OTP (audit check):**
   - Overflow past `SMALL_MIN..=SMALL_MAX` promotes seamlessly to heap `BigInt`,
     and results shrinking back into `SMALL_MIN..=SMALL_MAX` demote back to

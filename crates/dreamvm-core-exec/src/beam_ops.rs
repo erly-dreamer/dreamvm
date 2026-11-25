@@ -973,7 +973,11 @@ pub fn eval_body_binop(
                     return Ok(w);
                 }
             }
-            Opcode::BBsr => return eval_small_bsr(a, b),
+            Opcode::BBsr => {
+                if let Some(w) = try_eval_small_bsl_fast(a, -b) {
+                    return Ok(w);
+                }
+            }
             _ => return Err(ATOM_BADARITH),
         }
     }
@@ -1036,22 +1040,6 @@ fn try_eval_small_bsl_fast(a: i64, shift: i64) -> Option<RawWord> {
     } else {
         None
     }
-}
-
-fn eval_small_bsr(a: i64, shift: i64) -> Result<RawWord, u32> {
-    if shift < 0 {
-        let Some(lsh) = shift.checked_neg() else {
-            return Err(ATOM_BADARITH);
-        };
-        if let Some(w) = try_eval_small_bsl_fast(a, lsh) {
-            return Ok(w);
-        }
-        return Err(ATOM_BADARITH);
-    }
-    if shift >= 61 {
-        return Ok(RawWord::small(if a < 0 { -1 } else { 0 }));
-    }
-    Ok(RawWord::small(a >> (shift as u32)))
 }
 
 pub fn eval_body_unop(
@@ -2410,10 +2398,8 @@ fn eval_is_record3(
     let Some(sz) = arg3.as_small() else {
         return Err(ATOM_BADARG);
     };
-    if sz < 1 || term.tag() != TAG_TUPLE {
-        return Ok(bool_word(false));
-    }
-    let matched = check_tagged_tuple(env.heap, term, sz as u32, atom2);
+    let matched =
+        u32::try_from(sz).is_ok_and(|arity| check_tagged_tuple(env.heap, term, arity, atom2));
     Ok(bool_word(matched))
 }
 

@@ -1789,7 +1789,8 @@ pub fn run_turn_with_kernel_osr_tracked(
             x if x == Opcode::BGetTupleElem as u8 => {
                 let dst = insn.reg_a16();
                 let src = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
-                let idx_1based = (insn.c16() as usize) + 1;
+                let idx_0based = (usize::from(insn.flags_u8()) << 16) | usize::from(insn.c16());
+                let idx_1based = idx_0based + 1;
                 let elem = env
                     .heap
                     .with_turn_read(src, |read, bw| {

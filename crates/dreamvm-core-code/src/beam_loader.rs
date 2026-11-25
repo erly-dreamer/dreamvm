@@ -179,6 +179,8 @@ fn extract_executable_line_operands(insn: &DisasmInsn) -> Option<(u32, u32)> {
 
 /// Parses and lowers a compiled OTP 29 `.beam` binary into an immutable `CodeModule`
 /// accounted under `OriginAlloc<Code>` with `LitT` materialized in `SPACE_LITERAL`.
+/// The caller's atom admission policy applies to both atom-table entries and
+/// literal names, including the module and function names of external funs.
 pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, BeamLoadError> {
     load_beam_module_with(bytes, atoms, LoadOptions::default())
 }
@@ -225,7 +227,7 @@ pub fn load_beam_module_with(
     // `CoverageMode::None`; `Line | LineCounters` without `BEAMFILE_EXECUTABLE_LINE` or without
     // any valid `loc_idx > 0` `executable_line` instruction falls back to `CoverageMode::None`).
     let line_flags = line_table.as_ref().map_or(0, |lt| lt.flags);
-    let mut loc_to_line_slot: HashMap<u32, u32> = HashMap::new();
+    let mut line_slots = HashMap::new();
     let mut cov_line_entries: Vec<(u32, u32)> = Vec::new();
     let effective_cov_mode = if options.coverage_mode == CoverageMode::None
         && (line_flags & BEAMFILE_FORCE_LINE_COUNTERS) == 0
@@ -235,19 +237,34 @@ pub fn load_beam_module_with(
         if let Some(lt) = line_table.as_ref()
             && (line_flags & (BEAMFILE_EXECUTABLE_LINE | BEAMFILE_FORCE_LINE_COUNTERS)) != 0
         {
-            for func in &disasm.functions {
-                for insn in &func.instructions {
+            for (f_idx, func) in disasm.functions.iter().enumerate() {
+                // OTP starts a new line position at each function. Within a
+                // function only consecutive references to a location share it.
+                let mut previous = None;
+                for (i_idx, insn) in func.instructions.iter().enumerate() {
                     if let Some((loc_idx, cover_id)) = extract_executable_line_operands(insn)
                         && loc_idx > 0
                         && let Some(entry) = lt.entries.get((loc_idx - 1) as usize)
                     {
-                        if let Some(&slot) = loc_to_line_slot.get(&loc_idx) {
+                        let slot = if let Some((loc, slot)) = previous
+                            && loc == loc_idx
+                        {
                             cov_line_entries[slot as usize].1 = cover_id;
+                            slot
                         } else {
                             let slot = cov_line_entries.len() as u32;
-                            loc_to_line_slot.insert(loc_idx, slot);
                             cov_line_entries.push((entry.line, cover_id));
-                        }
+                            slot
+                        };
+                        line_slots.insert((f_idx, i_idx), slot);
+                        previous = Some((loc_idx, slot));
+                    } else if insn.op.name == "debug_line"
+                        || (insn.op.name == "line"
+                            && previous.is_some_and(|(loc, _)| {
+                                !matches!(insn.args.first(), Some(Operand::U(idx)) if *idx == u64::from(loc))
+                            }))
+                    {
+                        previous = None;
                     }
                 }
             }
@@ -271,7 +288,7 @@ pub fn load_beam_module_with(
         }
     };
     if !effective_cov_mode.is_line_mode() {
-        loc_to_line_slot.clear();
+        line_slots.clear();
         cov_line_entries.clear();
     }
 
@@ -285,7 +302,7 @@ pub fn load_beam_module_with(
     let mut cov_func_line_slots: Vec<u32> = Vec::new();
     if effective_cov_mode != CoverageMode::None {
         func_cov_slots.reserve(disasm.functions.len());
-        for func in &disasm.functions {
+        for (f_idx, func) in disasm.functions.iter().enumerate() {
             if is_synthesized_module_info(func.name.as_str(), func.arity) {
                 func_cov_slots.push(u32::MAX);
             } else {
@@ -296,10 +313,9 @@ pub fn load_beam_module_with(
                 func_cov_slots.push(if emit_func_probes { slot } else { u32::MAX });
                 if effective_cov_mode.is_line_mode() {
                     let start = cov_func_line_slots.len() as u32;
-                    for insn in &func.instructions {
-                        if let Some((loc_idx, _)) = extract_executable_line_operands(insn)
-                            && let Some(&lslot) = loc_to_line_slot.get(&loc_idx)
-                            && !cov_func_line_slots[start as usize..].contains(&lslot)
+                    for i_idx in 0..func.instructions.len() {
+                        if let Some(&lslot) = line_slots.get(&(f_idx, i_idx))
+                            && cov_func_line_slots[start as usize..].last() != Some(&lslot)
                         {
                             cov_func_line_slots.push(lslot);
                         }
@@ -318,7 +334,7 @@ pub fn load_beam_module_with(
     let mut scan_pc: u32 = 0;
     for (f_idx, func) in disasm.functions.iter().enumerate() {
         let fn_cov_slot = func_cov_slots.get(f_idx).copied().unwrap_or(u32::MAX);
-        for insn in &func.instructions {
+        for (i_idx, insn) in func.instructions.iter().enumerate() {
             if insn.op.name == "label" {
                 let lbl = extract_u32(insn.args.first(), "label", "id")?;
                 if lbl >= label_count {
@@ -334,7 +350,8 @@ pub fn load_beam_module_with(
                     scan_pc = scan_pc.checked_add(1).ok_or(BeamLoadError::PcOverflow)?;
                 }
             } else {
-                let count = insn_word_count(insn, options, &loc_to_line_slot)?;
+                let count =
+                    insn_word_count(insn, options, line_slots.contains_key(&(f_idx, i_idx)))?;
                 scan_pc = scan_pc
                     .checked_add(count as u32)
                     .ok_or(BeamLoadError::PcOverflow)?;
@@ -452,7 +469,6 @@ pub fn load_beam_module_with(
     let mut ctx = LowerCtx::new(mod_atom, atoms, &label_to_pc);
     ctx.line_breakpoints = options.line_breakpoints;
     ctx.coverage_mode = effective_cov_mode;
-    ctx.loc_to_line_slot = loc_to_line_slot;
     for t in &lit_terms {
         let w = ctx.materialize_etf_term(t)?;
         ctx.lit_table_roots.push(w);
@@ -520,7 +536,7 @@ pub fn load_beam_module_with(
             raw_insn_count: func.instructions.len() as u32,
         });
 
-        for insn in &func.instructions {
+        for (i_idx, insn) in func.instructions.iter().enumerate() {
             let cur_pc = ctx.insns.len() as u32;
             let resolved_loc: Option<(&str, u32)> = if let Some(loc) = &insn.location {
                 let loc_file: &str = &loc.file;
@@ -599,12 +615,13 @@ pub fn load_beam_module_with(
                 ctx.debug_line = resolved_loc.map_or(0, |(_, line)| line);
             }
             let before = ctx.insns.len();
-            ctx.lower_one(insn, func_idx)?;
+            let line_slot = line_slots.get(&(f_idx, i_idx)).copied();
+            ctx.lower_one(insn, func_idx, line_slot)?;
             let emitted = ctx.insns.len() - before;
             ctx.record_insn_type_hints(before, insn);
             debug_assert_eq!(
                 emitted,
-                insn_word_count(insn, options, &ctx.loc_to_line_slot)?,
+                insn_word_count(insn, options, line_slot.is_some())?,
                 "Pass 1 / Pass 2 PC mismatch on opcode {}",
                 insn.op.name
             );
@@ -894,18 +911,13 @@ fn code_header_label_count(parsed: &ParsedBeam) -> Result<u32, BeamLoadError> {
 fn insn_word_count(
     insn: &DisasmInsn,
     options: LoadOptions,
-    loc_to_line_slot: &HashMap<u32, u32>,
+    emit_line_probe: bool,
 ) -> Result<usize, BeamLoadError> {
     match insn.op.name {
         // An instrumented line marker is `BDebugLine`, the `erts_internal:breakpoint/4`
         // call, and `BDebugLineRestore`.
         "debug_line" if options.line_breakpoints && is_debug_line_marker(insn) => Ok(3),
-        "executable_line"
-            if extract_executable_line_operands(insn)
-                .is_some_and(|(loc_idx, _)| loc_to_line_slot.contains_key(&loc_idx)) =>
-        {
-            Ok(1)
-        }
+        "executable_line" if emit_line_probe => Ok(1),
         "label" | "line" | "executable_line" | "debug_line" | "int_code_end" => Ok(0),
         "init_yregs" => {
             let Some(Operand::List(items)) = insn.args.first() else {
@@ -997,7 +1009,6 @@ struct LowerCtx<'a> {
     /// [`LoadOptions::line_breakpoints`].
     line_breakpoints: bool,
     coverage_mode: CoverageMode,
-    loc_to_line_slot: HashMap<u32, u32>,
     /// The line of the `debug_line` being lowered.
     debug_line: u32,
     debug_line_sites: Vec<DebugLineSite>,
@@ -1041,7 +1052,6 @@ impl<'a> LowerCtx<'a> {
             x_regs_needed: 0,
             line_breakpoints: false,
             coverage_mode: CoverageMode::None,
-            loc_to_line_slot: HashMap::new(),
             debug_line: 0,
             debug_line_sites: Vec::new(),
             debug_item_lines: Vec::new(),
@@ -1579,8 +1589,14 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             Term::Export(exp) => {
-                let m = self.atoms.intern(exp.module.as_str());
-                let f = self.atoms.intern(exp.function.as_str());
+                let m = self
+                    .atoms
+                    .try_intern(exp.module.as_str())
+                    .map_err(BeamLoadError::AtomTableFull)?;
+                let f = self
+                    .atoms
+                    .try_intern(exp.function.as_str())
+                    .map_err(BeamLoadError::AtomTableFull)?;
                 let packed = ((m as u64) << 32) | (f as u64);
                 let idx = self.lit_words.len();
                 self.lit_words
@@ -1893,7 +1909,12 @@ impl<'a> LowerCtx<'a> {
         self.x_regs_needed = need.min(MAX_X_REGS as u32);
     }
 
-    fn lower_one(&mut self, insn: &DisasmInsn, func_idx: u32) -> Result<(), BeamLoadError> {
+    fn lower_one(
+        &mut self,
+        insn: &DisasmInsn,
+        func_idx: u32,
+        line_slot: Option<u32>,
+    ) -> Result<(), BeamLoadError> {
         let op = insn.op.name;
         let args = &insn.args;
         self.note_x_regs(op, args);
@@ -1930,9 +1951,7 @@ impl<'a> LowerCtx<'a> {
             }
 
             "executable_line" => {
-                if let Some((loc_idx, _)) = extract_executable_line_operands(insn)
-                    && let Some(&slot) = self.loc_to_line_slot.get(&loc_idx)
-                {
+                if let Some(slot) = line_slot {
                     self.insns.push(Insn::pack_ri32(
                         Opcode::BExecutableLine,
                         u8::from(self.coverage_mode.is_line_counters()),
@@ -2170,15 +2189,27 @@ impl<'a> LowerCtx<'a> {
 
             "test_arity" => {
                 let lbl = extract_label(args.first(), op)?;
-                let fail_pc = self.resolve_label_pc24(lbl)?;
                 let src = self.lower_src_op(args.get(1), op)?;
-                let arity = extract_u32(args.get(2), op, "arity")? as u16;
-                self.insns.push(Insn::pack_ab_pc24(
-                    Opcode::BTestArity,
-                    src.0,
-                    arity,
-                    fail_pc,
-                ));
+                let arity = extract_u32(args.get(2), op, "arity")?;
+                if let Ok(arity) = u16::try_from(arity) {
+                    let fail_pc = self.resolve_label_pc24(lbl)?;
+                    self.insns.push(Insn::pack_ab_pc24(
+                        Opcode::BTestArity,
+                        src.0,
+                        arity,
+                        fail_pc,
+                    ));
+                } else {
+                    // The tuple dispatch table holds a full-width arity.
+                    let pass_pc = self.insns.len() as u32 + 1;
+                    let table = self.jump_tables.len() as u32;
+                    self.jump_tables.push(JumpTableDesc::tuple_arity(
+                        vec![(arity, pass_pc)],
+                        self.resolve_label(lbl)?,
+                    ));
+                    self.insns
+                        .push(Insn::pack_ri32(Opcode::BSelectTupleArity, 0, src.0, table));
+                }
             }
 
             "is_tagged_tuple" => {
@@ -2291,10 +2322,22 @@ impl<'a> LowerCtx<'a> {
 
             "get_tuple_element" => {
                 let src = self.lower_src_op(args.first(), op)?;
-                let idx0 = extract_u32(args.get(1), op, "index")? as u16;
+                let idx0 = extract_u32(args.get(1), op, "index")?;
+                // OTP's MAX_ARITYVAL is the largest one-based tuple index.
+                if idx0 >= (1 << 24) - 1 {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "tuple element index exceeds OTP's arity limit",
+                    });
+                }
                 let dst = self.lower_dst_reg(args.get(2), op)?;
-                self.insns
-                    .push(Insn::pack_rrr(Opcode::BGetTupleElem, 0, dst.0, src.0, idx0));
+                self.insns.push(Insn::pack_rrr(
+                    Opcode::BGetTupleElem,
+                    (idx0 >> 16) as u8,
+                    dst.0,
+                    src.0,
+                    idx0 as u16,
+                ));
             }
 
             "update_record" => {

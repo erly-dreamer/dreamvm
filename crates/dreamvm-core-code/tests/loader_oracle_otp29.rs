@@ -8,9 +8,9 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_code::beam_loader::{BeamLoadError, load_beam_module};
 use dreamvm_core_code::{CodeModule, CodeServer};
 use dreamvm_core_heap::binary::{read_binary, read_bits_be_u64};
 use dreamvm_core_heap::literal_pool::LiteralSnapshot;
@@ -18,9 +18,9 @@ use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_heap::{AllocCategory, Code, TurnRead};
 use dreamvm_core_word::{
-    AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT,
-    HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN,
-    HeaderWord, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, FrozenAtomBase,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_REFC_BIN,
+    HDR_SUB_BIN, HeaderWord, IsolateAtomDeltaPolicy, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, Sign, Term};
 use erly_symbols::Atom;
@@ -35,6 +35,31 @@ fn fixture_beam_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../dreamvm-test-support/fixtures")
         .join(format!("{name}.beam"))
+}
+
+#[test]
+fn external_fun_names_use_the_loader_atom_policy() {
+    let _guard = CODE_ORIGIN_LOCK.lock().unwrap();
+    let bytes = std::fs::read(fixture_beam_path("convergence_apply_identity")).unwrap();
+    let base = FrozenAtomBase::from_beam_iff_slices([bytes.as_slice()]).unwrap();
+    let rejected_name = "convergence_fun_identity";
+    assert!(base.lookup(rejected_name).is_none());
+
+    let admitted = Arc::new(base.extend_with_atoms([rejected_name, "error"]).unwrap());
+    load_beam_module(&bytes, &AtomTable::with_frozen_base(admitted)).unwrap();
+
+    let base = Arc::new(base.extend_with_atoms(["error"]).unwrap());
+    let atoms = AtomTable::with_split_isolate(
+        base,
+        IsolateAtomDeltaPolicy {
+            max_delta_atoms: 0,
+            charge_bytes: None,
+            on_exhausted: None,
+        },
+    );
+    let result = load_beam_module(&bytes, &atoms);
+    assert!(matches!(result, Err(BeamLoadError::AtomTableFull(_))));
+    assert!(atoms.lookup(rejected_name).is_none());
 }
 
 #[test]

@@ -1176,10 +1176,10 @@ impl KnownRegType {
             && let Some(&hdr) = slice.get(w.ptr_index())
         {
             if w.tag() == TAG_TUPLE {
-                let arity = RawWord::header_payload(hdr.0).min(u16::MAX as usize) as u16;
+                let arity = RawWord::header_payload(hdr.0);
                 return Self::TupleMinArity {
-                    min: arity,
-                    exact: true,
+                    min: arity.min(usize::from(u16::MAX)) as u16,
+                    exact: u16::try_from(arity).is_ok(),
                 };
             }
             if w.tag() == TAG_BOXED {
@@ -1908,7 +1908,7 @@ pub(crate) fn detect_closed_pure_leaf(
                 && let Some(a) = x_arg_of_op16(insn.op_a16())
                 && guarded_arg.is_none_or(|g| g == a)
             {
-                let ar = u16::from(insn.flags_u8());
+                let ar = insn.b16();
                 guarded_arg = Some(a);
                 min_arity = min_arity.max(ar);
                 if exact_arity.is_some_and(|prev| prev != ar) {
@@ -1919,12 +1919,12 @@ pub(crate) fn detect_closed_pure_leaf(
                 cur += 1;
             } else if op == Opcode::BIsTaggedTuple as u8
                 && let Some(tt) = module.tagged_tuples.get(insn.imm_u32() as usize)
+                && let Ok(ar) = u16::try_from(tt.arity)
                 && valid_fail(tt.fail_pc)
                 && is_inlinable_lit(RawWord::atom(tt.tag_atom), frozen_atom_limit)
                 && let Some(a) = x_arg_of_op16(insn.op_a16())
                 && guarded_arg.is_none_or(|g| g == a)
             {
-                let ar = tt.arity as u16;
                 guarded_arg = Some(a);
                 min_arity = min_arity.max(ar);
                 if exact_arity.is_some_and(|prev| prev != ar)
@@ -1943,7 +1943,7 @@ pub(crate) fn detect_closed_pure_leaf(
         }
         if ok_tuple_prefix && cur + 1 == ret_pos {
             let get_i = body[cur];
-            if get_i.op_byte() == Opcode::BGetTupleElem as u8 {
+            if get_i.op_byte() == Opcode::BGetTupleElem as u8 && get_i.flags_u8() == 0 {
                 let dst = get_i.reg_a16();
                 let elem_idx_0 = get_i.c16();
                 if !dst.is_y()
@@ -13488,7 +13488,7 @@ impl<'m> LowerState<'m> {
                     if let Some(slot) = pass_types.get_mut(idx) {
                         *slot = KnownRegType::TupleMinArity {
                             min: desc.arity.min(u16::MAX as u32) as u16,
-                            exact: true,
+                            exact: u16::try_from(desc.arity).is_ok(),
                         };
                     }
                 }
@@ -13872,7 +13872,8 @@ impl<'m> LowerState<'m> {
                 self.inline_fast_ops += 1;
                 let src = self.read_op16(bx, insn.op_b16());
                 let obj_ptr = self.resolve_direct_ptr(bx, src);
-                let byte_off = ((1 + (insn.c16() as usize)) * 8) as i32;
+                let idx0 = (i32::from(insn.flags_u8()) << 16) | i32::from(insn.c16());
+                let byte_off = (1 + idx0) * 8;
                 let elem = bx
                     .ins()
                     .load(types::I64, MemFlags::trusted(), obj_ptr, byte_off);

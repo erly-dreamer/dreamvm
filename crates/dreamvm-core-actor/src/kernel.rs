@@ -1384,6 +1384,8 @@ pub struct SpawnMemOpts {
     pub min_bin_vheap_size: u64,
     /// `{min_heap_size, N}` as the spawn rounds it; `0` takes the system minimum.
     pub min_heap_size: u64,
+    /// `{fullsweep_after, N}`, or `None` to use the VM default.
+    pub fullsweep_after: Option<u32>,
     /// `{scheduler, N}`: the 1-based scheduler the process is bound to, `0` unbound.
     pub bound_scheduler: u16,
     /// `{priority, P}`.

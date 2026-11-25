@@ -3,17 +3,23 @@
 
 #![forbid(unsafe_code)]
 
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+#[cfg(unix)]
+use dreamvm_core_actor::io_port_driver::PortCmdResult;
 use dreamvm_core_actor::{DetachedTerm, ProcessPriority};
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_exec::MultiSchedulerPool;
 use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 
 const PERF3_ERL: &str = r#"-module(perf3_probe).
--export([add_entry/0, idle_sys/0, second_entry/0, seq_port_entry/1, traced_sender/2]).
+-export([add_entry/0, idle_sys/0, second_entry/0, seq_port_entry/1, traced_sender/2,
+         port_send_trace/0]).
 
 add_entry() ->
     20 + 22.
@@ -52,21 +58,37 @@ seq_port_entry(Port) ->
     %% Receiving a port-originated message MUST preserve the active `seq_trace` token!
     {label, Lbl} = erlang:seq_trace_info(label),
     Lbl.
+
+port_send_trace() ->
+    Parent = self(),
+    Port = open_port({spawn, "cat"}, [binary]),
+    Msg = {Parent, {command, <<"hello">>}},
+    Tracer = spawn(fun() ->
+        receive
+            {seq_trace, port_send, {send, {0,1}, Parent, Port, Msg}} ->
+                Parent ! traced
+        end
+    end),
+    erlang:system_flag(sequential_tracer, Tracer),
+    erlang:seq_trace(label, port_send),
+    erlang:seq_trace(send, true),
+    Port ! Msg,
+    receive traced -> true after 1000 -> false end.
 "#;
 
 fn compile_probe_beam(dir: &std::path::Path) -> Vec<u8> {
     std::fs::create_dir_all(dir).expect("mkdir");
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let otp = OtpInstallation::discover().expect("discover OTP");
     let erl_file = dir.join("perf3_probe.erl");
     std::fs::write(&erl_file, PERF3_ERL).expect("write erl");
-    let status = Command::new(otp.executable("erlc").expect("erlc"))
-        .arg("-o")
-        .arg(dir)
-        .arg(&erl_file)
-        .stdin(Stdio::null())
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "erlc failed");
+    let output = output_bounded(
+        Command::new(otp.executable("erlc").expect("erlc"))
+            .current_dir(dir)
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .arg(&erl_file),
+        Duration::from_secs(5),
+    );
+    assert!(output.status.success(), "erlc failed: {output:?}");
     std::fs::read(dir.join("perf3_probe.beam")).expect("read beam")
 }
 
@@ -210,4 +232,89 @@ fn clear_prelowered_reclaims_unused_entries_and_in_turn_port_drain_preserves_seq
     ));
 
     pool.shutdown_and_join();
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct PortSendHooks {
+    owner: AtomicU64,
+}
+
+#[cfg(unix)]
+impl dreamvm_core_actor::CoreSubsystemHooks for PortSendHooks {
+    fn open_port(
+        &self,
+        _sched_home: u16,
+        caller_pid: RawWord,
+        _heap: &mut dreamvm_core_heap::RegionOwner,
+        _atoms: &AtomTable,
+        _name: RawWord,
+        _opts: RawWord,
+        _traces: &mut dyn dreamvm_core_actor::port_trace::PortTraceSink,
+    ) -> Result<RawWord, u32> {
+        self.owner.store(caller_pid.0, Ordering::Release);
+        Ok(RawWord::port(9, 0))
+    }
+
+    fn port_connected_owner(&self, port: RawWord) -> Option<RawWord> {
+        (port == RawWord::port(9, 0)).then(|| RawWord(self.owner.load(Ordering::Acquire)))
+    }
+
+    fn port_command(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        data: Option<&[u8]>,
+        _flags: u32,
+        _traces: &mut dyn dreamvm_core_actor::port_trace::PortTraceSink,
+    ) -> Result<PortCmdResult, u32> {
+        assert_eq!(self.port_connected_owner(port), Some(caller_pid));
+        assert_eq!(data, Some(b"hello".as_slice()));
+        Ok(PortCmdResult::SyncOk)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_port_message_emits_a_sequential_send_trace() {
+    let dir = std::env::temp_dir().join(format!("dreamvm_port_send_trace_{}", std::process::id()));
+    let bytes = compile_probe_beam(&dir);
+    let otp = OtpInstallation::discover().unwrap();
+    otp.require_canonical_beam().unwrap();
+    let output = output_bounded(
+        Command::new(otp.executable("erl").unwrap())
+            .current_dir(&dir)
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .args([
+                "+S",
+                "1:1",
+                "-noshell",
+                "-pa",
+                ".",
+                "-eval",
+                "io:format(\"~w\",[perf3_probe:port_send_trace()]), halt().",
+            ]),
+        Duration::from_secs(5),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"true");
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut cs = CodeServer::new();
+    cs.register_module(dreamvm_core_code::beam_loader::load_beam_module(&bytes, &atoms).unwrap());
+    let mut pool = MultiSchedulerPool::new(2, Arc::new(cs), Arc::clone(&atoms), 4_000);
+    pool.dir
+        .set_subsystems(Some(Arc::new(PortSendHooks::default())));
+    let pid = pool.spawn_beam_mfa("perf3_probe", "port_send_trace", &[]);
+    assert!(pool.wait_for_target_or_halt(pid, Duration::from_secs(5)));
+    let record = pool.completed_record(pid).unwrap();
+    pool.shutdown_and_join();
+    assert!(
+        matches!(
+            record.normal_return,
+            Some(DetachedTerm::Immediate(w)) if w == RawWord::atom(atoms.intern("true"))
+        ),
+        "expected matching port send trace, got {record:?}"
+    );
 }

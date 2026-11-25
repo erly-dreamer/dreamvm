@@ -162,6 +162,13 @@ Every known live deviation follows, grouped by classification.
   signal argument instead of the option. Native-BIF exception lowering
   currently drops the cause; the BIF itself already raises it.
 
+- **`spawn_opt/2` with an `{M,F}` pair and invalid options.** The call
+  raises `badarg` with `cause => badopt`, as OTP does, but from
+  `erlang:spawn_opt/2` with its two arguments. OTP's wrapper reports
+  `erlang:spawn_opt(erlang, apply, [{M,F},[]], BadOpts)` first and then an
+  `{erlang,spawn_opt,2,[]}` frame; matching that top frame needs a synthetic
+  wrapper frame the shared error builder cannot insert yet.
+
 - **Unbound processes on an offline scheduler.** When
   `erlang:system_flag(schedulers_online, N)` takes a scheduler offline, its
   unbound processes keep running there, where OTP migrates them to an online

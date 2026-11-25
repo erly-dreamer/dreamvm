@@ -640,9 +640,7 @@ fn send_to_port_or_badsig(
         return PortSend::Done;
     };
     // `do_send`'s `port_common` traces a live port by its id, before the command.
-    if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0 {
-        crate::trace_ops::emit_send_trace(env, kctx, port, msg);
-    }
+    let _ = crate::trace_ops::on_send(env, kctx, port, port, msg);
     let decoded = env
         .heap
         .with_turn_read(msg, |read, bw| {
@@ -1980,17 +1978,19 @@ pub fn try_eval_kernel_bif<'code>(
         ("spawn", 1) | ("spawn_link", 1) | ("spawn_monitor", 1) => {
             let do_link = fname == "spawn_link";
             let do_mon = fname == "spawn_monitor";
-            // `spawn_monitor(F) when is_function(F, 0)` (erlang.erl); spawn/1 and
-            // spawn_link/1 take any fun and let the child's apply fail.
-            if do_mon
-                && !crate::beam_ops::eval_is_function2(
+            let fun_w = env.regs[0];
+            let valid = if do_link || do_mon {
+                crate::beam_ops::eval_is_function2(
                     env.heap,
-                    env.regs[0],
+                    fun_w,
                     RawWord::small(0),
                     env.module,
                     env.code_server,
                 )
-            {
+            } else {
+                is_spawn_fun_or_mf(env.heap, fun_w)
+            };
+            if !valid {
                 return Some(Err(crate::beam_ops::raise_bif_cause(
                     env,
                     pc,
@@ -1999,12 +1999,12 @@ pub fn try_eval_kernel_bif<'code>(
                     None,
                 )));
             }
-            Some(spawn_closure_with_opts(
+            Some(spawn_fun_with_opts(
                 env,
                 kctx,
                 pc,
                 *reds,
-                env.regs[0],
+                fun_w,
                 do_link,
                 do_mon,
                 None,
@@ -2015,9 +2015,8 @@ pub fn try_eval_kernel_bif<'code>(
         ("spawn_opt", 2) => {
             let fun_w = env.regs[0];
             let opts_w = env.regs[1];
-            // `erlang:spawn_opt/2` takes a fun before it reads the options
-            // (`badarg_with_info([F, O])`, erlang.erl).
-            if !is_callable_fun(env.heap, fun_w) {
+            // `spawn_opt/2` checks the callable before reading the options.
+            if !is_spawn_fun_or_mf(env.heap, fun_w) {
                 return Some(Err(crate::beam_ops::raise_bif_cause(
                     env,
                     pc,
@@ -2040,7 +2039,7 @@ pub fn try_eval_kernel_bif<'code>(
                     Some("badopt"),
                 )));
             };
-            Some(spawn_closure_with_opts(
+            Some(spawn_fun_with_opts(
                 env, kctx, pc, *reds, fun_w, do_link, do_mon, mon_tag, mem_opts, y_cap,
             ))
         }
@@ -4768,7 +4767,14 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                         };
                         mem_opts.priority = level;
                     }
-                    Some("fullsweep_after" | "tag") => {}
+                    Some("fullsweep_after") => {
+                        let Some(n) = parse_spawn_fullsweep_after(v_w) else {
+                            bad_opt = true;
+                            continue;
+                        };
+                        mem_opts.fullsweep_after = Some(n);
+                    }
+                    Some("tag") => {}
                     _ => {
                         bad_opt = true;
                         continue;
@@ -5917,12 +5923,20 @@ fn parse_spawn_opts(
                         .and_then(|a| atoms.resolve(a))
                         .and_then(|n| dreamvm_core_actor::ProcessPriority::from_name(&n))?;
             }
-            "fullsweep_after" => {}
+            "fullsweep_after" => {
+                mem_opts.fullsweep_after = Some(parse_spawn_fullsweep_after(kv.1)?);
+            }
             _ => return None,
         }
     }
     max_heap_fits_min_heap(mem_opts.max_heap, min_heap)
         .then_some((do_link, do_mon, mon_tag, mem_opts, y_cap))
+}
+
+/// Reads a nonnegative small integer, saturating at the process setting's limit.
+fn parse_spawn_fullsweep_after(value: RawWord) -> Option<u32> {
+    let n = value.as_small().filter(|&n| n >= 0)?;
+    Some(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// A spawn's `min_heap_size` option as `erts_parse_spawn_opts` (`erl_process.c`)
@@ -6076,7 +6090,8 @@ fn parent_group_leader(env: &mut InterpTurnEnv<'_, '_>) -> Option<DetachedTerm> 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_closure_with_opts(
+/// Spawns a fun or module/function tuple admitted by the Erlang wrapper.
+fn spawn_fun_with_opts(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
@@ -6088,18 +6103,41 @@ fn spawn_closure_with_opts(
     mem_opts: SpawnMemOpts,
     young_cap: usize,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    if fun_w.tag() == TAG_TUPLE {
+        let Some(atoms) = env.atoms else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        };
+        // OTP starts the child at `erlang:apply({M,F}, [])`.
+        env.saved_words.extend(mon_tag);
+        env.saved_words.push(fun_w);
+        let tail = alloc_cons_gc(env, RawWord::nil(), RawWord::nil());
+        let fun_w = env.saved_words.pop().unwrap_or(fun_w);
+        let args = alloc_cons_gc(env, fun_w, tail);
+        let mon_tag = mon_tag.map(|tag| env.saved_words.pop().unwrap_or(tag));
+        return spawn_mfa_with_opts(
+            env,
+            kctx,
+            pc,
+            reds,
+            RawWord::atom(dreamvm_core_word::ATOM_ERLANG),
+            RawWord::atom(atoms.intern("apply")),
+            args,
+            do_link,
+            do_mon,
+            mon_tag,
+            mem_opts,
+            young_cap,
+        );
+    }
     // `{monitor, [{tag, Tag}]}`: the `DOWN` message leads with `Tag`, kept detached
     // across the allocations below.
     let mon_tag = mon_tag.map(|tag| DetachedTerm::from_owner(env.heap, tag));
-    if !is_callable_fun(env.heap, fun_w) {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ));
-    }
     let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(env, kctx.dir, &mem_opts)
     else {
         return Err(raise_process_table_full(env, kctx, pc, reds));
@@ -8227,6 +8265,22 @@ fn is_callable_fun(heap: &RegionOwner, w: RawWord) -> bool {
     .unwrap_or(false)
 }
 
+fn is_spawn_fun_or_mf(heap: &RegionOwner, w: RawWord) -> bool {
+    is_callable_fun(heap, w)
+        || (w.tag() == TAG_TUPLE
+            && heap
+                .with_turn_read(w, |read, tuple| {
+                    (read.tuple_arity(tuple) == Some(2))
+                        && read
+                            .tuple_element_1based(tuple, 1)
+                            .is_some_and(|m| m.as_atom().is_some())
+                        && read
+                            .tuple_element_1based(tuple, 2)
+                            .is_some_and(|f| f.as_atom().is_some())
+                })
+                .unwrap_or(false))
+}
+
 /// Whether the external pid, port or reference `w` names this node: one of an
 /// earlier incarnation.
 fn external_names_this_node(
@@ -9023,7 +9077,8 @@ impl SchedulerShard {
                     }
                     let flags = ((hdr >> 7) & 0xFF) as u8;
                     let w1 = s.get(idx + 1)?.0;
-                    ((flags & CLOSURE_FLAG_EXT_FUN) != 0).then_some((w1 >> 32) as u32)
+                    ((flags & CLOSURE_FLAG_EXT_FUN) != 0 && s.get(idx + 2)?.as_small() == Some(0))
+                        .then_some((w1 >> 32) as u32)
                 })
                 .flatten();
             if let Some(m) = ext_mod
@@ -9065,9 +9120,7 @@ impl SchedulerShard {
                         arity,
                     )
                 {
-                    let tramp = Arc::new(CodeModule::new_ext_call_trampoline(
-                        mod_atom, fun_atom, arity,
-                    ));
+                    let tramp = Arc::new(self.spawn_bif_trampoline(mod_atom, fun_atom, arity));
                     Ok(self.new_spawned_beam_actor(&req, tramp, u32::MAX, 0, args))
                 } else if let Some(arity) = arity
                     && let Some((mod_id, entry_pc)) =
@@ -9273,6 +9326,9 @@ impl SchedulerShard {
                     }
                     cold.min_bin_vheap_size = min_vheap as u64;
                 }
+                if let Some(n) = req.mem_opts.fullsweep_after {
+                    ensure_cold_state(&mut actor.exec.cold_suspended).fullsweep_after = Some(n);
+                }
                 if let Some(leader) = &req.group_leader {
                     actor.set_group_leader(leader);
                 }
@@ -9367,10 +9423,8 @@ impl SchedulerShard {
         }
     }
 
-    /// `[Fun, Args]` for `erlang:apply/2` when the local fun `fun_det` takes a
-    /// number of arguments other than `args_det` holds; `None` otherwise.
-    /// For a fun that takes arguments, the list `[Fun, []]` its child applies
-    /// `erlang:apply/2` to, so that call raises `badarity`; `None` otherwise.
+    /// Returns `[Fun, []]` for a local or native fun that takes arguments, so
+    /// the child's `erlang:apply/2` raises `badarity`.
     fn closure_badarity_apply(
         &self,
         fun_det: &DetachedTerm,
@@ -9411,6 +9465,27 @@ impl SchedulerShard {
         Some(DetachedTerm::from_owner(&mut heap, list))
     }
 
+    fn spawn_bif_trampoline(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> CodeModule {
+        let mut module = CodeModule::new_ext_call_trampoline(mod_atom, fun_atom, arity);
+        if mod_atom == dreamvm_core_word::ATOM_ERLANG
+            && arity == 2
+            && self.atoms.eq_str(fun_atom, "apply")
+        {
+            // A failed fun call in a spawned apply/2 reports apply/2 as its frame.
+            module.functions = Box::new_in(
+                [dreamvm_core_code::FunctionDesc {
+                    fun_atom,
+                    arity,
+                    is_exported: false,
+                    func_info_pc: 0,
+                    entry_pc: 0,
+                }],
+                OriginAlloc::new(),
+            );
+        }
+        module
+    }
+
     /// The child of `spawn(Fun)`, which runs `erlang:apply(Fun, [])`. Its heap
     /// holds what `erl_create_process` copies: the fun and the cell of the list
     /// `[Fun, []]` whose tail `erlang.erl` builds as a literal.
@@ -9445,7 +9520,9 @@ impl SchedulerShard {
             return Err(DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)));
         };
 
-        if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+        if (flags & CLOSURE_FLAG_EXT_FUN) != 0
+            && env_words.first().and_then(|w| w.as_small()) == Some(0)
+        {
             let mod_atom = (packed >> 32) as u32;
             let fun_atom = packed as u32;
             let arity = 0;
@@ -9486,24 +9563,20 @@ impl SchedulerShard {
             return Ok(actor);
         }
 
-        // A fun with no loaded generation (decoded without matching code, or of purged
-        // code) starts at `erlang:apply(Fun, [])`, as every OTP spawn does, so the call
-        // finds its code, or the error handler loads it, or the child exits as OTP's does.
+        // Apply preserves an external fun's descriptor when raising badarity.
+        // It also handles wire, native, and purged funs through normal dispatch.
         let has_mod_id = (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0;
         let generation = has_mod_id
             .then(|| self.code_server.fun_generation(packed as u32))
             .flatten()
             .map(|(id, _)| id);
-        if (flags & CLOSURE_FLAG_WIRE_FUN) != 0
+        if (flags & (CLOSURE_FLAG_WIRE_FUN | CLOSURE_FLAG_EXT_FUN)) != 0
             || (flags & dreamvm_core_word::CLOSURE_FLAG_NATIVE_FUN) != 0
             || (has_mod_id && generation.is_none())
         {
-            let apply = Arc::new(CodeModule::new_ext_call_trampoline(
-                dreamvm_core_word::ATOM_ERLANG,
-                self.atoms.intern("apply"),
-                2,
-            ));
-            let mut actor = Actor::new_beam_with_heap(pid, apply, temp_heap);
+            let apply_atom = self.atoms.intern("apply");
+            let apply = self.spawn_bif_trampoline(dreamvm_core_word::ATOM_ERLANG, apply_atom, 2);
+            let mut actor = Actor::new_beam_with_heap(pid, Arc::new(apply), temp_heap);
             if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
                 beam.active_mod_id = u32::MAX;
             }
@@ -16602,7 +16675,10 @@ fn answer_process_info(
     let pc = actor.hot.pc as usize;
     let mark = actor.exec.heap.young_mark();
     let had_cold = actor.exec.cold_suspended.is_some();
-    ensure_cold_state(&mut actor.exec.cold_suspended).gc_delayed = true;
+    let gc_was_delayed = core::mem::replace(
+        &mut ensure_cold_state(&mut actor.exec.cold_suspended).gc_delayed,
+        true,
+    );
     let items_w = ask.items.materialize_into(&mut actor.exec.heap);
     let reply = with_signal_env(actor, &mut scope, |env, kctx| {
         kctx.answering_for_rust_home = rust_home;
@@ -16647,11 +16723,16 @@ fn answer_process_info(
         DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
         |(reply, _)| reply,
     );
-    if had_cold {
-        if let Some(cold) = actor.exec.cold_suspended.as_mut() {
-            cold.gc_delayed = false;
-        }
-    } else {
+    if let Some(cold) = actor.exec.cold_suspended.as_mut() {
+        cold.gc_delayed = gc_was_delayed;
+    }
+    if !had_cold
+        && actor
+            .exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|cold| cold.save_calls == 0)
+    {
         actor.exec.cold_suspended = None;
     }
     actor.exec.heap.rewind_young(mark);
