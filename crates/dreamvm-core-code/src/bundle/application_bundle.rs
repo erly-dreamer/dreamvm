@@ -130,7 +130,11 @@ impl EmbeddedApplication {
         let bytes = bytes.into();
         validate_application_archive(&name, &version, bytes.as_ref())?;
 
-        let root: Arc<str> = format!("/__dream_embedded_app__/{name}-{version}").into();
+        // The first hyphen separates the name from the version, as the code
+        // server reads it. The identity validator excludes '+', so replacing
+        // name hyphens keeps distinct identities on distinct roots.
+        let path_name = name.replace('-', "+");
+        let root: Arc<str> = format!("/__dream_embedded_app__/{path_name}-{version}").into();
         Ok(Self {
             name: name.into(),
             version: version.into(),
@@ -148,7 +152,10 @@ impl EmbeddedApplication {
         &self.version
     }
 
-    /// The synthetic immutable application root.
+    /// The synthetic archive root for this name and version.
+    ///
+    /// Different identities have separate roots. Registering another archive
+    /// with the same identity replaces its content at the same root.
     pub fn root(&self) -> &str {
         self.archive.root()
     }
@@ -688,6 +695,60 @@ mod tests {
                 "/__dream_embedded_app__/probe-1.0.0/priv/message.txt"
             )),
             Some(b"hello".to_vec())
+        );
+    }
+
+    #[test]
+    fn distinct_application_identities_keep_separate_archives() {
+        fn application(name: &str, version: &str, message: &[u8]) -> EmbeddedApplication {
+            let app_path = format!("ebin/{name}.app");
+            let app = format!("{{application, '{name}', [{{vsn, \"{version}\"}}]}}.");
+            let entries = [
+                (app_path.as_str(), app.as_bytes()),
+                ("priv/message.txt", message),
+            ];
+            EmbeddedApplication::from_zip_bytes(
+                name,
+                version,
+                indexed_zip(&entries, &entries, name, version),
+            )
+            .unwrap()
+        }
+
+        let first = application("probe-tools", "1.0", b"first");
+        let second = application("probe", "tools-1.0", b"second");
+        let mut path = crate::CodePath::from_dirs([]);
+        ApplicationBundle::new([first.clone(), second.clone()])
+            .unwrap()
+            .install(&mut path);
+        assert_eq!(path.get_path(), &[first.ebin_dir(), second.ebin_dir()]);
+        // Applications are looked up by the name before the first hyphen.
+        assert!(
+            path.priv_dir("probe")
+                .is_some_and(|dir| dir.starts_with(second.root()))
+        );
+
+        let first_file = Path::new(first.root()).join("priv/message.txt");
+        let second_file = Path::new(second.root()).join("priv/message.txt");
+        assert_eq!(
+            path.embedded_read_file(&first_file),
+            Some(b"first".to_vec())
+        );
+        assert_eq!(
+            path.embedded_read_file(&second_file),
+            Some(b"second".to_vec())
+        );
+
+        ApplicationBundle::new([application("probe-tools", "1.0", b"replacement")])
+            .unwrap()
+            .install(&mut path);
+        assert_eq!(
+            path.embedded_read_file(&first_file),
+            Some(b"replacement".to_vec())
+        );
+        assert_eq!(
+            path.embedded_read_file(&second_file),
+            Some(b"second".to_vec())
         );
     }
 
