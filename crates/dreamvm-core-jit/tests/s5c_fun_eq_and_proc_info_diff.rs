@@ -67,7 +67,8 @@ const PROBE_ERL: &str = r#"-module(s5c_probe).
     run_fun_eq_and_maps/1,
     hot_fun_eq_loop/6,
     run_proc_info_and_flags/1,
-    exported_step/1
+    exported_step/1,
+    run_ystack_watermark_stress/1
 ]).
 
 make_zero_fun() ->
@@ -415,6 +416,36 @@ run_proc_info_and_flags(CheckRootUndefined) ->
     assert_all_true(monitors_and_monitored_by, MonitorsOk),
     assert_all_true(save_calls_and_last_calls, SaveCallsOk),
     length(ParentAndMqdOk) * 10000 + length(MonitorsOk) * 100 + length(SaveCallsOk).
+
+alloc_churn(0, Acc) ->
+    erlang:phash2(Acc);
+alloc_churn(K, Acc) ->
+    alloc_churn(K - 1, [{K, K + 1, {nested, K}} | Acc]).
+
+wm_callee(I) ->
+    Tab = ets:new(wm_tmp, [set, private]),
+    lists:foreach(fun(X) -> ets:insert(Tab, {X, alloc_churn(40, [])}) end, [1, 2, 3, 4]),
+    [{1, V1}] = ets:lookup(Tab, 1),
+    true = ets:delete(Tab),
+    {young_box, I, [I, I + 1, V1]}.
+
+wm_after_gc(Seed) ->
+    H = alloc_churn(180, [Seed]),
+    {after_gc, H}.
+
+wm_round(I, Acc) ->
+    KeepImm = I + 100,
+    FreshYoung = wm_callee(I),
+    {after_gc, Noise} = wm_after_gc(KeepImm),
+    self() ! {wm_verify, FreshYoung},
+    receive
+        {wm_verify, {young_box, I, [I, INext, V1]}} ->
+            Acc + INext + ((Noise + V1) band 15)
+    end.
+
+run_ystack_watermark_stress(Rounds) ->
+    Seq = lists:seq(1, Rounds),
+    lists:foldl(fun(I, Acc) -> wm_round(I, Acc) end, 0, Seq).
 "#;
 
 fn compile_probe(dir: &Path) -> Vec<u8> {
@@ -494,12 +525,12 @@ fn eval_on_pool(beam_bytes: &[u8], use_jit: bool, fun_name: &str, args: &[Detach
     let pool = MultiSchedulerPool::new(4, Arc::clone(&cs), Arc::clone(&atoms), 4_000);
     if let Some(jit) = &shared_jit {
         pool.set_custom_beam_factory(Some(jit.custom_beam_factory(4_000)));
-        if fun_name == "run_fun_eq_and_maps" {
+        if fun_name == "run_fun_eq_and_maps" || fun_name == "run_ystack_watermark_stress" {
             // Warm up so `s5c_probe` compiles to native Cranelift RX before the main assertion run!
             for _ in 0..8 {
                 let warm = pool.spawn_beam_mfa(
                     "s5c_probe",
-                    "run_fun_eq_and_maps",
+                    fun_name,
                     &[DetachedTerm::immediate(RawWord::small(64))],
                 );
                 assert!(pool.wait_for_target_or_halt(warm, Duration::from_secs(10)));
@@ -603,4 +634,34 @@ fn process_info_parent_monitors_monitored_by_mqd_and_save_calls_match_otp() {
     assert_eq!(otp_val, 11 * 10_000 + 12 * 100 + 10);
     assert_eq!(interp_val, otp_val, "Interpreter diverged from OTP");
     assert_eq!(jit_val, otp_val, "JIT pool diverged from OTP");
+}
+
+#[test]
+fn per_func_jit_switch_in_place_preserves_clamped_y_stack_watermark() {
+    let scratch = ScratchDir::new("wm-stress");
+    let beam_bytes = compile_probe(scratch.path());
+
+    let otp_val = eval_on_otp(
+        scratch.path(),
+        "s5c_probe:run_ystack_watermark_stress(400)",
+        "wm_stress_otp",
+    );
+    let interp_val = eval_on_pool(
+        &beam_bytes,
+        false,
+        "run_ystack_watermark_stress",
+        &[DetachedTerm::immediate(RawWord::small(400))],
+    );
+    let jit_val = eval_on_pool(
+        &beam_bytes,
+        true,
+        "run_ystack_watermark_stress",
+        &[DetachedTerm::immediate(RawWord::small(400))],
+    );
+
+    assert_eq!(interp_val, otp_val, "Interpreter diverged from OTP");
+    assert_eq!(
+        jit_val, otp_val,
+        "Per-function JIT switch_in_place watermark diverged from OTP"
+    );
 }

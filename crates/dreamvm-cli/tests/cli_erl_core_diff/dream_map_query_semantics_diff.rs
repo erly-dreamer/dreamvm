@@ -27,6 +27,7 @@ use crate::support;
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 use support::tempdir;
 
 const CORPUS: &str = include_str!("../support/map_query_corpus.erl");
@@ -45,19 +46,19 @@ fn run_both(otp_root: &Path, function: &str) -> (String, String) {
         &[(MODULE, CORPUS)],
     );
     let eval = format!("{MODULE}:{function}(), halt().");
-    let otp = Command::new(support::tool_bin(otp_root, "erl"))
+    let mut otp_cmd = Command::new(support::tool_bin(otp_root, "erl"));
+    otp_cmd
         .args(["-noshell", "-pa"])
         .arg(&*dir)
-        .args(["-eval", &eval])
-        .output()
-        .expect("run OTP erl");
-    let dream = Command::new(support::dream_bin())
+        .args(["-eval", &eval]);
+    let otp = support::output_bounded(&mut otp_cmd, Duration::from_secs(30));
+    let mut dream_cmd = Command::new(support::dream_bin());
+    dream_cmd
         .arg("erl")
         .args(["-noshell", "-pa"])
         .arg(&*dir)
-        .args(["-eval", &eval])
-        .output()
-        .expect("run dreamvm erl");
+        .args(["-eval", &eval]);
+    let dream = support::output_bounded(&mut dream_cmd, Duration::from_secs(90));
     let otp_stdout = String::from_utf8_lossy(&otp.stdout).into_owned();
     let dream_stdout = String::from_utf8_lossy(&dream.stdout).into_owned();
     assert!(

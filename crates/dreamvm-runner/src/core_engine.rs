@@ -868,7 +868,12 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
         let base_frozen = aot_frozen.or_else(|| {
             #[cfg(feature = "embedded-otp")]
             {
-                dreamvm_embedded_bundles::embedded_frozen_atoms_arc()
+                // Pre-seeding the ~28K-atom embedded archive base enables zero-alloc
+                // frozen atom resolution across OTP/Elixir modules, while explicit
+                // small `+t` limits must retain free capacity for user/probe atoms.
+                dreamvm_embedded_bundles::embedded_frozen_atoms_arc().filter(|frozen| {
+                    (frozen.len() as u64).saturating_add(16_384) <= limits.atom.capacity()
+                })
             }
             #[cfg(not(feature = "embedded-otp"))]
             {

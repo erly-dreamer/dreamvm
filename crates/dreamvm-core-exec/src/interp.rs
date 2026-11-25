@@ -2971,6 +2971,14 @@ fn gc_turn_roots_impl(
             .min(saved_len);
         (*env.young_stack_watermark).min(frame_base)
     };
+    #[cfg(debug_assertions)]
+    for (slot_idx, &w) in env.saved_words[..minor_watermark].iter().enumerate() {
+        debug_assert!(
+            !(w.is_direct_ptr() && w.ptr_space() == SPACE_YOUNG),
+            "young_stack_watermark ({minor_watermark}) skipped live SPACE_YOUNG pointer {:#x} at saved_words[{slot_idx}]",
+            w.0
+        );
+    }
 
     // Zero-allocation in-place root scanning (`0` `Global` `Vec<RawWord>` allocations on the
     // common path!). Only if a rare parked BIF is active do we pull its tiny root list.

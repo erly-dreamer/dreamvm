@@ -334,6 +334,14 @@ impl Drop for JitTurnCtx<'_, '_> {
         if let ExecutionHome::Beam(beam) = &mut self.rust_env.exec.home {
             beam.call_frames.truncate(self.call_depth as usize);
             beam.catch_frames.truncate(self.catch_depth as usize);
+            let frame_base = beam
+                .call_frames
+                .last()
+                .map_or(0, |f| f.saved_base as usize)
+                .min(beam.saved_words.len());
+            let clamped_wm = (self.y_stack_watermark as usize).min(frame_base);
+            beam.young_stack_watermark = clamped_wm;
+            self.y_stack_watermark = clamped_wm as u32;
         }
         // Saves `X6..` and leaves the scheduler's file `nil` above `X5` for the next process.
         self.rust_env
@@ -523,7 +531,9 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                 .last()
                 .map_or(0, |f| f.saved_base as usize)
                 .min(beam.saved_words.len());
-            beam.young_stack_watermark = (self.y_stack_watermark as usize).min(frame_base);
+            let clamped_wm = (self.y_stack_watermark as usize).min(frame_base);
+            beam.young_stack_watermark = clamped_wm;
+            self.y_stack_watermark = clamped_wm as u32;
         }
     }
 
@@ -659,7 +669,15 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                 beam.saved_words.len()
             };
             self.y_stack_ptr = beam.saved_words.as_mut_ptr();
-            self.y_stack_watermark = beam.young_stack_watermark as u32;
+            let frame_base = if cd == 0 {
+                0
+            } else {
+                beam.call_frames[cd - 1].saved_base as usize
+            }
+            .min(beam.saved_words.len());
+            let clamped_wm = (self.y_stack_watermark as usize).min(frame_base);
+            self.y_stack_watermark = clamped_wm as u32;
+            beam.young_stack_watermark = clamped_wm;
             let needed_ics = self.max_ic_count.max(self.rust_env.module.ic_count).max(1);
             if beam.ic_table.len() < needed_ics {
                 beam.ic_table.resize(needed_ics, 0);
@@ -771,7 +789,6 @@ fn with_synced_env<R>(
 
         let regs = ctx.rust_env.xregs.regs();
         regs[..INLINE_X_REGS].copy_from_slice(&actor.x);
-
         let mut active_id = ctx.active_mod_id;
         let mut env = InterpTurnEnv {
             raising_bif: None,
