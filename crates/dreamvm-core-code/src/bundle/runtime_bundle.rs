@@ -120,7 +120,7 @@ pub enum RuntimeArchiveError {
     /// An entry is not a normalized relative file path.
     #[error("invalid runtime archive path {0:?}")]
     InvalidPath(String),
-    /// Runtime payloads contain files, not directory or link entries.
+    /// A runtime payload entry is a link or another entry that is not a regular file.
     #[error("runtime archive entry {0:?} is not a regular file")]
     NonRegularFile(String),
     /// Two central-directory entries name the same file.

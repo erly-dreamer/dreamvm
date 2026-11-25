@@ -461,8 +461,11 @@ impl fmt::Debug for PrimaryArchive {
 /// in-memory zip rather than the filesystem. This is the DREAM equivalent of
 /// `erl_prim_loader`'s `primary_archive` state: OTP stores the open `PrimZip`
 /// handle and the escript path in its process dictionary, while DREAM stores
-/// the raw bytes (the archive is small enough to hold in memory) and re-opens
-/// the zip reader per lookup.
+/// the immutable ZIP bytes and shares the parsed directory across lookups.
+///
+/// Publish disk `.ez` archive updates by atomically replacing the file.
+/// The bounded snapshot cache checks mtime and length, and also file identity
+/// and change time on Unix. Concurrent in-place writes can invalidate a read.
 #[derive(Clone)]
 pub struct CodePath {
     /// `ebin` directories in precedence order (front = highest precedence).
@@ -474,14 +477,10 @@ pub struct CodePath {
     /// assembled applications use disjoint virtual roots and share this one
     /// resolver path.
     embedded_archives: Vec<crate::EmbeddedArchive>,
-    /// Lazy backing files used only when an embedded resource is opened through
-    /// OTP's device-based file protocol. Clones share the store; independently
-    /// constructed code paths do not.
+    /// Lazy disk backing for callers that request a host path for a resource.
+    /// Clones share the store.
     materializations: Arc<EmbeddedMaterializationStore>,
-    /// `.ez` container bytes retained across lookups, revalidated by file
-    /// length and modification time. Shared by clones on the same terms as
-    /// `materializations`, so a resolver handed around the VM reads one
-    /// archive revision once rather than once per module.
+    /// Bounded cache of parsed `.ez` snapshots shared by clones.
     archives: Arc<ez_archive::ArchiveCache>,
 }
 
@@ -671,7 +670,7 @@ impl CodePath {
             .map(std::borrow::Cow::into_owned)
     }
 
-    /// Give an embedded file a host path for OTP's device-based file APIs.
+    /// Give an embedded file a host path for a caller that needs a disk file.
     ///
     /// The first open writes the archive bytes beneath a lazy per-code-path
     /// temporary directory. Later opens of the same content reuse the path.
@@ -703,7 +702,7 @@ impl CodePath {
     ///
     /// The outer option distinguishes a host path from a virtual archive
     /// path. The inner option distinguishes an archive directory from a path
-    /// with no directory entry, which the primitive loader reports as `error`.
+    /// without either a directory entry or members beneath it.
     pub fn loader_virtual_list_dir(&self, path: &Path) -> Option<Option<Vec<String>>> {
         if self.embedded_owns(path) {
             return Some(self.embedded_list_dir(path));
@@ -926,16 +925,10 @@ impl CodePath {
         };
         let suffix = suffix.to_string_lossy();
         let suffix = suffix.trim_end_matches('/');
-        if suffix.is_empty() {
-            return true;
-        }
-        let prefix = format!("{suffix}/");
         archive
             .with_archive(|zip| {
-                Some(
-                    zip.file_names()
-                        .any(|name| name == suffix || name.starts_with(&prefix)),
-                )
+                let prefix = format!("{suffix}/");
+                Some(suffix.is_empty() || zip.file_names().any(|name| name.starts_with(&prefix)))
             })
             .unwrap_or(false)
     }
@@ -1026,12 +1019,8 @@ impl CodePath {
     /// Both matches are tried against every entry, in path order, and the
     /// first entry that satisfies *either* is removed. OTP's `del_path1/5`
     /// (`lib/kernel/src/code_server.erl`) walks the path with two clauses per
-    /// entry -- `get_name(P) =:= Name` then `Name =:= P` -- and does not branch
-    /// on whether the caller passed an atom or a charlist, because
-    /// `code_server:del_path/4` has already normalised the argument with
-    /// `filename:join([to_list(Name0)])`. Routing the two forms to disjoint
-    /// strategies made `code:del_path("kernel")` miss a `.../kernel-9.2/ebin`
-    /// entry that OTP removes.
+    /// entry (`get_name(P) =:= Name`, followed by `Name =:= P`).
+    /// `code_server:del_path/4` normalizes atoms and charlists before matching.
     pub fn del_path(&mut self, target: &str) -> bool {
         let target_os = std::ffi::OsStr::new(target);
         if let Some(pos) = self
@@ -1698,47 +1687,25 @@ pub(crate) fn archive_list_dir_from_zip<R: std::io::Read + std::io::Seek>(
         format!("{directory}/")
     };
     let mut found = false;
+    let mut seen = std::collections::HashSet::new();
     let mut children = Vec::new();
     for index in 0..zip.len() {
         let entry = zip.by_index_raw(index).ok()?;
-        let name = entry.name();
-        let Some(child) = name.strip_prefix(&prefix) else {
+        let Some(child_path) = entry.name().strip_prefix(&prefix) else {
             continue;
         };
-        if child.is_empty() {
-            found = true;
-        } else if let Some(sub) = child.strip_suffix('/') {
-            if !sub.is_empty() && !sub.contains('/') {
-                children.push(sub.to_owned());
-                found |= directory.is_empty();
+        found = true;
+        // OTP synthesizes a directory when a member first implies it.
+        if let Some((child, rest)) = child_path.split_once('/') {
+            if !child.is_empty() && (seen.insert(child.to_owned()) || rest.is_empty()) {
+                children.push(child.to_owned());
             }
-        } else if !child.contains('/') {
-            children.push(child.to_owned());
-            found |= directory.is_empty();
+        } else if !child_path.is_empty() {
+            children.push(child_path.to_owned());
         }
     }
     children.reverse();
     found.then_some(children)
-}
-
-/// Enumerate unique `<app>/ebin` directory names inside a ZIP archive.
-///
-/// Scans the ZIP central directory for entries whose path has `ebin` as the
-/// second component: `<app>/ebin/...`. Returns the set of `<app>/ebin`
-/// strings in sorted order.
-///
-/// This is the Rust equivalent of OTP's `erl_prim_loader:load_prim_archive/3`
-/// fold, which matches reversed components to collect ebin directories.
-#[cfg(test)]
-fn collect_ebin_dirs_from_zip(bytes: &[u8]) -> Vec<String> {
-    // Locate the ZIP signature -- escript files have a header before the ZIP.
-    let start = find_zip_start(bytes).unwrap_or(0);
-    let cursor = Cursor::new(&bytes[start..]);
-    let zip = match zip::ZipArchive::new(cursor) {
-        Ok(z) => z,
-        Err(_) => return Vec::new(),
-    };
-    collect_ebin_dirs_from_names(zip.file_names())
 }
 
 /// The `<app>/ebin` prefixes present among already-enumerated ZIP entry names.
@@ -1764,20 +1731,6 @@ fn collect_ebin_dirs_from_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec
         .into_iter()
         .map(|app| format!("{app}/ebin"))
         .collect()
-}
-
-/// Read a named entry from a ZIP archive byte slice.
-///
-/// `entry_path` is the path inside the archive (e.g. `"rebar/ebin/rebar3.beam"`).
-/// Returns `None` if the archive cannot be parsed or the entry is absent.
-#[cfg(test)]
-fn read_entry_from_zip(bytes: &[u8], entry_path: &str) -> Option<Vec<u8>> {
-    let start = find_zip_start(bytes).unwrap_or(0);
-    let cursor = Cursor::new(&bytes[start..]);
-    let mut zip = zip::ZipArchive::new(cursor).ok()?;
-    let mut file = zip.by_name(entry_path).ok()?;
-    let size = file.size();
-    read_archive_entry(&mut file, size).ok()
 }
 
 fn clean_filesystem_miss(kind: io::ErrorKind) -> bool {
@@ -2027,30 +1980,15 @@ mod tests {
         assert_eq!(path.get_path(), &[PathBuf::from("/lib/stdlib-6.2/ebin")]);
     }
 
-    /// OTP's `del_path1/5` tries `get_name(P) =:= Name` and then `Name =:= P`
-    /// on every entry regardless of how the caller spelled the argument, so
-    /// `code:del_path("kernel")` -- a charlist naming an *application* --
-    /// removes `.../kernel-9.2/ebin`. Verified on OTP 29.0.5.
     #[test]
-    fn del_path_matches_an_app_name_given_as_a_directory_style_string() {
-        let mut path = CodePath::from_dirs([
-            PathBuf::from("/lib/stdlib-6.2/ebin"),
-            PathBuf::from("/lib/kernel-9.2/ebin"),
-        ]);
-        assert!(path.del_path("kernel"), "app name must match by name");
-        assert_eq!(path.get_path(), &[PathBuf::from("/lib/stdlib-6.2/ebin")]);
-    }
-
-    /// The two tests are per entry, not per pass: the first entry satisfying
-    /// *either* is the one removed.
-    #[test]
-    fn del_path_removes_the_first_entry_matching_either_test() {
-        let mut path = CodePath::from_dirs([
-            PathBuf::from("/opt/other/ebin"),
-            PathBuf::from("/lib/kernel-9.2/ebin"),
-        ]);
-        assert!(path.del_path("/opt/other/ebin"));
-        assert_eq!(path.get_path(), &[PathBuf::from("/lib/kernel-9.2/ebin")]);
+    fn del_path_uses_path_order_when_a_name_also_names_an_exact_entry() {
+        let app = PathBuf::from("/lib/kernel-9.2/ebin");
+        let exact = PathBuf::from("kernel");
+        for (first, second) in [(&app, &exact), (&exact, &app)] {
+            let mut path = CodePath::from_dirs([first.clone(), second.clone()]);
+            assert!(path.del_path("kernel"));
+            assert_eq!(path.get_path(), std::slice::from_ref(second));
+        }
     }
 
     #[test]
@@ -2196,6 +2134,21 @@ mod tests {
                 b"later".to_vec(),
             ))
         );
+    }
+
+    #[test]
+    fn first_operational_source_error_wins_when_no_source_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first.ez");
+        let second = tmp.path().join("second.ez");
+        fs::write(&first, b"not a zip").unwrap();
+        fs::write(&second, b"also not a zip").unwrap();
+        let path = CodePath::from_dirs([first.join("app/ebin"), second.join("other/ebin")]);
+        let error = path.resolve_module(&atom("missing")).unwrap_err();
+        assert_eq!(error.source_kind, ModuleSourceKind::EzArchive);
+        assert_eq!(error.path, first);
+        assert_eq!(error.entry.as_deref(), Some("app/ebin/missing.beam"));
+        assert_eq!(error.kind, ModuleReadErrorKind::InvalidArchive);
     }
 
     #[test]
@@ -2525,6 +2478,15 @@ mod tests {
         path.add_embedded_archive(embedded);
         assert!(path.is_valid_path_entry(&virtual_ebin));
         assert!(!path.is_valid_path_entry(&PathBuf::from("/embedded/otp/lib/absent")));
+
+        let primary = tmp.path().join("escript");
+        path.set_primary_archive(
+            primary.clone(),
+            make_zip_with_files(&[("app/ebin/", b""), ("app/ebin/mod.beam", b"BEAM")]),
+        );
+        assert!(path.is_valid_path_entry(&primary));
+        assert!(path.is_valid_path_entry(&primary.join("app/ebin")));
+        assert!(!path.is_valid_path_entry(&primary.join("app/ebin/mod.beam")));
     }
 
     #[test]
@@ -2549,7 +2511,7 @@ mod tests {
     }
 
     #[test]
-    fn programmatic_library_dirs_expand_without_string_conversion() {
+    fn programmatic_library_dirs_expand_ebins_in_input_order() {
         let tmp = tempfile::tempdir().unwrap();
         let first = tmp.path().join("first");
         let second = tmp.path().join("second");
@@ -2786,7 +2748,7 @@ mod tests {
     }
 
     #[test]
-    fn hard_exit_cleanup_releases_a_live_materialization_root() {
+    fn materialization_registers_and_runs_its_exit_cleanup() {
         let (code_path, virtual_path) =
             code_path_with_embedded_file("/__dream_materialization_exit_test__", b"contents");
         let file = code_path
@@ -2809,7 +2771,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_materialization_reuses_one_backing_file() {
+    fn concurrent_materialization_returns_one_live_path() {
         let (code_path, virtual_path) =
             code_path_with_embedded_file("/__dream_materialization_race_test__", b"shared");
         let code_path = Arc::new(code_path);
@@ -2841,28 +2803,18 @@ mod tests {
     }
 
     #[test]
-    fn collect_ebin_dirs_from_zip_finds_app_ebin_dirs() {
-        let zip_bytes = make_zip_bytes(&[
+    fn primary_archive_enumerates_ebin_dirs_in_sorted_order() {
+        let zip = make_zip_bytes(&[
             ("rebar", "rebar3", b"FAKE"),
-            ("bbmustache", "bbmustache", b"FAKE2"),
+            ("rebar", "shared", b"FAKE2"),
+            ("bbmustache", "bbmustache", b"FAKE3"),
         ]);
-        let dirs = collect_ebin_dirs_from_zip(&zip_bytes);
-        assert_eq!(dirs, vec!["bbmustache/ebin", "rebar/ebin"]);
-    }
-
-    #[test]
-    fn read_entry_from_zip_returns_bytes_for_known_entry() {
-        let content = b"REBAR3_BEAM";
-        let zip_bytes = make_zip_bytes(&[("rebar", "rebar3", content)]);
-        let result = read_entry_from_zip(&zip_bytes, "rebar/ebin/rebar3.beam");
-        assert_eq!(result.as_deref(), Some(content as &[u8]));
-    }
-
-    #[test]
-    fn read_entry_from_zip_returns_none_for_missing_entry() {
-        let zip_bytes = make_zip_bytes(&[("rebar", "rebar3", b"X")]);
-        let result = read_entry_from_zip(&zip_bytes, "rebar/ebin/ghost.beam");
-        assert!(result.is_none());
+        let mut path = CodePath::new();
+        path.set_primary_archive(PathBuf::from("/fake/escript"), zip);
+        assert_eq!(
+            path.enumerate_archive_ebin_dirs(),
+            ["bbmustache/ebin", "rebar/ebin"]
+        );
     }
 
     #[test]
@@ -2934,6 +2886,11 @@ mod tests {
         fs::write(&ez, zip).unwrap();
         assert_eq!(path.loader_virtual_list_dir(&ez.join("app/ebin")), expected);
         assert_eq!(path.loader_virtual_list_dir(temp.path()), None);
+    }
+
+    #[test]
+    fn priv_dir_resolves_compound_archive_and_relative_disk_paths() {
+        let temp = tempfile::tempdir().unwrap();
         // Name lookup strips the first hyphen; archive lookup strips the last.
         let compound_archive = temp.path().join("foo-bar-1.0.ez");
         fs::write(
@@ -2960,20 +2917,46 @@ mod tests {
     }
 
     #[test]
+    fn loader_lists_directories_inferred_from_archive_members() {
+        let zip = make_zip_with_files(&[
+            ("app/ebin/first.beam", b"a"),
+            ("app/ebin/second.beam", b"b"),
+            ("app/priv/nested/data", b"c"),
+        ]);
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("escript");
+        let ez = temp.path().join("app.ez");
+        fs::write(&ez, &zip).unwrap();
+        let mut path = CodePath::new();
+        path.set_primary_archive(primary.clone(), zip);
+        for archive in [primary, ez] {
+            assert_eq!(
+                path.loader_virtual_list_dir(&archive),
+                Some(Some(vec!["app".into()]))
+            );
+            assert_eq!(
+                path.loader_virtual_list_dir(&archive.join("app")),
+                Some(Some(vec!["priv".into(), "ebin".into()]))
+            );
+            assert_eq!(
+                path.loader_virtual_list_dir(&archive.join("app/ebin")),
+                Some(Some(vec!["second.beam".into(), "first.beam".into()]))
+            );
+            assert!(!path.is_valid_path_entry(&archive.join("app/ebin/first.beam")));
+        }
+    }
+
+    #[test]
     fn read_file_from_primary_archive_serves_non_beam_resource() {
         // An escript archive carries a `.app` resource alongside its `.beam`
         // modules. `application:load/1` resolves it via `where_is_file` then
         // reads it through `erl_prim_loader:read_file/1`. The archive case
         // must serve the bytes the same way module reads do.
         let app_resource = b"{application,rebar,[{env,[{providers,[a,b]}]}]}.";
-        let zip_bytes = make_zip_bytes(&[("rebar", "rebar3", b"BEAM")]);
-        // make_zip_bytes only writes <app>/ebin/<mod>.beam; build a second zip
-        // that also has the .app entry by hand via the same helper shape.
         let zip_with_app = make_zip_with_files(&[
             ("rebar/ebin/rebar3.beam", b"BEAM"),
             ("rebar/ebin/rebar.app", app_resource),
         ]);
-        let _ = zip_bytes; // keep the simple fixture available for clarity
 
         let archive_path = PathBuf::from("/fake/escript/rebar3");
         let mut code_path = CodePath::new();
@@ -2983,7 +2966,7 @@ mod tests {
         let resolved = code_path
             .where_is_file("rebar.app")
             .expect("where_is_file must resolve the .app inside the primary archive");
-        assert!(resolved.to_string_lossy().contains("rebar.app"));
+        assert_eq!(resolved, archive_path.join("rebar/ebin/rebar.app"));
 
         // `read_file_from_primary_archive` on that virtual path returns bytes.
         let bytes = code_path.read_file_from_primary_archive(&resolved);

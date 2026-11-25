@@ -27,8 +27,9 @@
 //! expose a public type to downstream crates beyond what the code path needs;
 //! all functions are `pub(crate)`.
 
-use std::collections::HashMap;
-use std::io::Cursor;
+use std::collections::VecDeque;
+use std::fs::{File, Metadata};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -41,18 +42,42 @@ pub(crate) struct ResolvedArchiveModule {
     pub(crate) bytes: Vec<u8>,
 }
 
-/// The identity a cached archive is validated against before reuse.
+const MAX_CACHED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CACHED_CONTAINERS: usize = 16;
+
+/// The observed revision of a regular file. Unix also detects replacement
+/// with the same length and mtime by comparing the inode and change time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ArchiveStamp {
     len: u64,
-    modified: Option<SystemTime>,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
 }
 
-/// Owns an `Arc` clone of the container bytes so the cached [`zip::ZipArchive`]
-/// is not self-referential. Derefs to the slice, satisfying `Cursor`'s
-/// `AsRef<[u8]>` bound. Same shape as `embedded::BlobBytes`.
+impl ArchiveStamp {
+    fn from_metadata(metadata: &Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
+}
+
+/// An immutable snapshot. ZIP reader clones share the bytes and ZIP metadata
+/// and have independent cursor positions.
 #[derive(Clone)]
-pub(crate) struct ContainerBytes(Arc<Vec<u8>>);
+struct ContainerBytes(Arc<Vec<u8>>);
 
 impl AsRef<[u8]> for ContainerBytes {
     fn as_ref(&self) -> &[u8] {
@@ -60,35 +85,21 @@ impl AsRef<[u8]> for ContainerBytes {
     }
 }
 
-/// A `.ez` container read and parsed once per on-disk revision.
-pub(crate) type CachedContainer = zip::ZipArchive<Cursor<ContainerBytes>>;
+type CachedContainer = zip::ZipArchive<Cursor<ContainerBytes>>;
+type CacheSlot = (PathBuf, ArchiveStamp, CachedContainer);
 
-/// One cache slot: the file identity the container was read at, and the shared
-/// parsed container itself.
-type CacheSlot = (ArchiveStamp, Arc<Mutex<CachedContainer>>);
-
-/// `.ez` containers held open across lookups, revalidated by file identity.
+/// Parsed `.ez` snapshots shared by clones of a code path. Only the most
+/// recently used containers fit in the bounded cache. Missing or changed
+/// files evict their old snapshot when observed.
 ///
-/// Every entry read from a `.ez` needs the whole container: a ZIP's central
-/// directory lives at its end, so a member cannot be read without the file.
-/// Reading and reparsing per module made resolving an application's own modules
-/// quadratic in the archive -- 200 modules out of a 5 MB archive cost 62 ms
-/// against 0.5 ms for the same modules as loose files.
-///
-/// OTP holds the same shared handle: `erl_prim_loader` opens an archive once
-/// and keeps the `PrimZip` in its state. Its invalidation is coarser than this
-/// one -- `lib/kernel/src/code.erl`'s archive documentation tells the user to
-/// reset the code path "possibly to the same path as before, to trigger the
-/// directory resolution update" after changing an archive on disk. DREAM needs
-/// no such instruction: a cached container is reused only while its length and
-/// modification time are unchanged, so replacing the file is picked up on the
-/// next lookup. The saved work is the read and the parse, not the `stat`.
-///
-/// Clones of a [`CodePath`](crate::CodePath) share one cache, on the same terms
-/// as the embedded-materialization store.
+/// Publish archive updates by renaming a complete file over the old one.
+/// Cache hits compare available filesystem metadata, so a change that keeps
+/// the same stamp may remain cached. A filesystem without mtime skips reuse.
+/// Concurrent in-place writes are unsupported. OTP likewise checks the mtime
+/// of its open archive, independently of code-path directory resolution.
 #[derive(Default)]
 pub(crate) struct ArchiveCache {
-    entries: Mutex<HashMap<PathBuf, CacheSlot>>,
+    entries: Mutex<VecDeque<CacheSlot>>,
 }
 
 impl std::fmt::Debug for ArchiveCache {
@@ -104,61 +115,103 @@ impl std::fmt::Debug for ArchiveCache {
 }
 
 impl ArchiveCache {
-    /// The parsed container at `archive_path`, opened at most once per on-disk
-    /// revision.
-    ///
-    /// `Ok(None)` is a clean absence: no container there, or the path names
-    /// something that cannot be one. Any other I/O failure is returned, so a
-    /// permission or hardware error is never mistaken for a miss. A container
-    /// that exists but does not parse as a ZIP is reported as a typed archive
-    /// error by the caller that has the entry name to report with it.
-    fn open(
-        &self,
-        archive_path: &Path,
-    ) -> Result<Option<Arc<Mutex<CachedContainer>>>, ContainerError> {
-        let stamp = match std::fs::metadata(archive_path) {
-            Ok(metadata) if metadata.is_file() => ArchiveStamp {
-                len: metadata.len(),
-                modified: metadata.modified().ok(),
-            },
-            Ok(_) => return Ok(None),
+    fn open(&self, archive_path: &Path) -> Result<Option<CachedContainer>, ContainerError> {
+        let named_metadata = match std::fs::metadata(archive_path) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(metadata)),
+            Ok(_) => Ok(None),
+            Err(error) if clean_container_miss(error.kind()) => Ok(None),
+            Err(error) => Err(ContainerError::Io(error)),
+        };
+        let named_stamp = named_metadata
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(ArchiveStamp::from_metadata);
+        if let Some(reader) = self.cached(archive_path, named_stamp) {
+            return Ok(Some(reader));
+        }
+        if named_metadata?.is_none() {
+            return Ok(None);
+        }
+
+        let mut file = match File::open(archive_path) {
+            Ok(file) => file,
             Err(error) if clean_container_miss(error.kind()) => return Ok(None),
             Err(error) => return Err(ContainerError::Io(error)),
         };
+        let metadata = file.metadata().map_err(ContainerError::Io)?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        let stamp = ArchiveStamp::from_metadata(&metadata);
+        let mut bytes = if metadata.len() <= MAX_CACHED_BYTES {
+            Vec::with_capacity(metadata.len() as usize + 1)
+        } else {
+            Vec::new()
+        };
+        (&mut file)
+            .take(metadata.len().saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(ContainerError::Io)?;
+        let after = file.metadata().map_err(ContainerError::Io)?;
+        if bytes.len() as u64 != metadata.len() || stamp != ArchiveStamp::from_metadata(&after) {
+            return Err(ContainerError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "archive changed while it was being read",
+            )));
+        }
+
+        let parsed = zip::ZipArchive::new(Cursor::new(ContainerBytes(Arc::new(bytes))))
+            .map_err(ContainerError::Zip)?;
+        if let Some(stamp) = stamp.filter(|stamp| stamp.len <= MAX_CACHED_BYTES) {
+            let mut evicted = Vec::new();
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(position) = entries.iter().position(|(path, _, _)| path == archive_path) {
+                evicted.extend(entries.remove(position));
+            }
+            let mut retained = entries.iter().map(|(_, stamp, _)| stamp.len).sum::<u64>();
+            while entries.len() >= MAX_CACHED_CONTAINERS || retained + stamp.len > MAX_CACHED_BYTES
+            {
+                let Some(slot) = entries.pop_front() else {
+                    break;
+                };
+                retained -= slot.1.len;
+                evicted.push(slot);
+            }
+            entries.push_back((archive_path.to_path_buf(), stamp, parsed.clone()));
+        }
+        Ok(Some(parsed))
+    }
+
+    fn cached(&self, path: &Path, stamp: Option<ArchiveStamp>) -> Option<CachedContainer> {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some((cached, container)) = entries.get(archive_path)
-            && *cached == stamp
-        {
-            return Ok(Some(Arc::clone(container)));
+        let position = entries.iter().position(|(name, _, _)| name == path)?;
+        let slot = entries.remove(position)?;
+        if Some(slot.1) != stamp {
+            drop(entries);
+            return None;
         }
-        let bytes = match std::fs::read(archive_path) {
-            Ok(bytes) => ContainerBytes(Arc::new(bytes)),
-            Err(error) if clean_container_miss(error.kind()) => {
-                entries.remove(archive_path);
-                return Ok(None);
-            }
-            Err(error) => return Err(ContainerError::Io(error)),
-        };
-        let parsed = zip::ZipArchive::new(Cursor::new(bytes)).map_err(ContainerError::Zip)?;
-        let container = Arc::new(Mutex::new(parsed));
-        entries.insert(archive_path.to_path_buf(), (stamp, Arc::clone(&container)));
-        Ok(Some(container))
+        let reader = slot.2.clone();
+        entries.push_back(slot);
+        Some(reader)
     }
 
-    /// Run `read` against the parsed container, if there is one.
+    /// Run `read` on an independent cursor over the current snapshot.
     fn with_container<T>(
         &self,
         archive_path: &Path,
         read: impl FnOnce(&mut CachedContainer) -> Result<T, ContainerError>,
     ) -> Result<Option<T>, ContainerError> {
-        let Some(container) = self.open(archive_path)? else {
+        let Some(mut container) = self.open(archive_path)? else {
             return Ok(None);
         };
-        let mut guard = container.lock().unwrap_or_else(|error| error.into_inner());
-        read(&mut guard).map(Some)
+        read(&mut container).map(Some)
     }
 }
 
@@ -314,7 +367,7 @@ pub(crate) fn archive_dir_exists(cache: &ArchiveCache, dir: &Path) -> bool {
         let with_separator = format!("{prefix}/");
         Ok(zip
             .file_names()
-            .any(|name| name == prefix || name.starts_with(&with_separator)))
+            .any(|name| name.starts_with(&with_separator)))
     });
     matches!(found, Ok(Some(true)))
 }
@@ -558,7 +611,48 @@ pub(crate) mod tests {
         // And a removed container stops resolving.
         std::fs::remove_file(&archive).expect("remove archive");
         assert!(read_entry(&cache, &archive, "pkg-0.1/ebin/pkg_module.beam").is_none());
+        assert!(cache.entries.lock().unwrap().is_empty());
         drop(tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_archive_preserving_length_and_mtime_refreshes_the_cache() {
+        let (tmp, archive) = written_archive("pkg.ez", make_ez_bytes("pkg", "mod", b"ABC"));
+        let cache = ArchiveCache::default();
+        let entry = "pkg/ebin/mod.beam";
+        assert_eq!(
+            read_entry(&cache, &archive, entry).as_deref(),
+            Some(&b"ABC"[..])
+        );
+        let original = std::fs::metadata(&archive).unwrap();
+        let replacement = tmp.path().join("replacement.ez");
+        std::fs::write(&replacement, make_ez_bytes("pkg", "mod", b"DEF")).unwrap();
+        let replacement_file = std::fs::File::open(&replacement).unwrap();
+        replacement_file
+            .set_times(std::fs::FileTimes::new().set_modified(original.modified().unwrap()))
+            .unwrap();
+        assert_eq!(replacement_file.metadata().unwrap().len(), original.len());
+        std::fs::rename(&replacement, &archive).unwrap();
+        assert_eq!(
+            read_entry(&cache, &archive, entry).as_deref(),
+            Some(&b"DEF"[..])
+        );
+    }
+
+    #[test]
+    fn container_cache_keeps_only_the_most_recent_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = ArchiveCache::default();
+        let bytes = make_ez_bytes("pkg", "mod", b"BEAM");
+        for index in 0..=MAX_CACHED_CONTAINERS {
+            let archive = temp.path().join(format!("pkg-{index}.ez"));
+            std::fs::write(&archive, &bytes).unwrap();
+            assert!(cache.open(&archive).ok().flatten().is_some());
+        }
+        let entries = cache.entries.lock().unwrap();
+        assert_eq!(entries.len(), MAX_CACHED_CONTAINERS);
+        assert_eq!(entries.front().unwrap().0, temp.path().join("pkg-1.ez"));
     }
 
     #[test]
