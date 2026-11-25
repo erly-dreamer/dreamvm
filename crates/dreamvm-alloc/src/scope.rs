@@ -141,11 +141,13 @@ impl Drop for OriginSlotGuard {
     }
 }
 
-/// Switches the active thread's `OriginAlloc` `u16` slot when `slot != 0` (`no-op` when `0`).
+/// Switches the active thread's allocation origin to a slot from a live account.
+/// Keep that account alive for the scope. Slot zero and out-of-range slots leave
+/// the current origin in place.
 #[inline(always)]
 #[must_use]
 pub fn enter_origin_slot(slot: u16) -> OriginSlotGuard {
-    if slot == 0 {
+    if slot == 0 || usize::from(slot) > crate::account::MAX_ORIGINS {
         return OriginSlotGuard { prev: None };
     }
     let prev = ORIGIN.with(|o| o.replace(slot));
@@ -208,4 +210,19 @@ pub fn capture_context() -> Option<AccountingContext> {
         })
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_out_of_range_slot_leaves_the_current_origin_in_place() {
+        let account = Account::new();
+        let origin = with_account(&account, || {
+            let _invalid = enter_origin_slot(u16::MAX);
+            current_origin()
+        });
+        assert_eq!(origin, account.slot());
+    }
 }

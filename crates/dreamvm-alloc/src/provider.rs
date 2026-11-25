@@ -39,7 +39,7 @@ use std::{
 /// How a block's origin is found depends on the backend, chosen by its type:
 /// with the `jemalloc` feature, `Allocator<tikv_jemallocator::Jemalloc>` gives
 /// each origin its own arena and reads the origin from where a block lives,
-/// touching no shared state per allocation; every other backend records tracked
+/// without recording individual addresses; every other backend records tracked
 /// blocks in a slim sharded index. Both are exact.
 pub struct Allocator<A> {
     inner: A,
@@ -143,6 +143,9 @@ impl<A: GlobalAlloc + 'static> Allocator<A> {
         if places_in_arenas::<A>() {
             // SAFETY: the caller supplies a valid layout with a nonzero size.
             if let arena::Placed::Block(block) = unsafe { arena::alloc(slot, layout, zeroed) } {
+                if !block.is_null() {
+                    account::charge_block(slot, layout.size());
+                }
                 return block;
             }
             // A thread without explicit caches, or a slot without an arena:
@@ -158,7 +161,7 @@ impl<A: GlobalAlloc + 'static> Allocator<A> {
             unsafe { self.inner.dealloc(pointer, layout) };
             return std::ptr::null_mut();
         }
-        account::charge(slot, layout.size());
+        account::charge_block(slot, layout.size());
         pointer
     }
 
@@ -204,6 +207,7 @@ unsafe impl<A: GlobalAlloc + 'static> GlobalAlloc for Allocator<A> {
             if slot != 0 {
                 // SAFETY: a live block of that origin, with its own layout.
                 unsafe { arena::dealloc(slot, pointer, layout) };
+                account::release_block(slot, layout.size());
                 return;
             }
         }
@@ -212,7 +216,7 @@ unsafe impl<A: GlobalAlloc + 'static> GlobalAlloc for Allocator<A> {
         // allocated with.
         unsafe { self.inner.dealloc(pointer, layout) };
         if let Some(slot) = slot {
-            account::release(slot, layout.size());
+            account::release_block(slot, layout.size());
         }
     }
 
@@ -230,7 +234,7 @@ unsafe impl<A: GlobalAlloc + 'static> GlobalAlloc for Allocator<A> {
             if slot != 0 {
                 // SAFETY: a live block of that origin with `old`'s layout and
                 // a nonzero size that keeps the alignment valid.
-                return unsafe { arena::realloc(slot, pointer, old, new.size()) };
+                return unsafe { arena::realloc(slot, pointer, old, new) };
             }
         }
         // SAFETY (both calls): the caller passes a live block, its layout, and
@@ -297,6 +301,7 @@ impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
             // SAFETY: the layout has a nonzero size.
             if let arena::Placed::Block(block) = unsafe { arena::alloc(slot, layout, zeroed) } {
                 let pointer = NonNull::new(block).ok_or(AllocError)?;
+                account::charge(slot, layout.size());
                 return Ok(NonNull::slice_from_raw_parts(pointer, layout.size()));
             }
         }
@@ -317,6 +322,7 @@ impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
             // SAFETY: the handle that allocated this block passes it back with
             // the layout it was allocated with.
             unsafe { arena::dealloc(slot, pointer.as_ptr(), layout) };
+            account::release(slot, layout.size());
             return;
         }
         // SAFETY: the handle that allocated this block passes it back with
@@ -341,7 +347,7 @@ impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
         if slot != 0 && places_in_arenas::<A>() && arena::origin_of(pointer.as_ptr().addr()) == slot
         {
             // SAFETY: a live block of this arena with `old`'s layout.
-            let resized = unsafe { arena::realloc(slot, pointer.as_ptr(), old, new.size()) };
+            let resized = unsafe { arena::realloc(slot, pointer.as_ptr(), old, new) };
             let resized = NonNull::new(resized).ok_or(AllocError)?;
             return Ok(NonNull::slice_from_raw_parts(resized, new.size()));
         }
@@ -410,13 +416,22 @@ impl<A: GlobalAlloc + Sync + 'static> Allocator<A> {
         // gives that origin its arena.
         let _ = places_in_arenas::<A>();
         let account = account::Account::try_new().map_err(|_| unavailable)?;
-        let observed = scope::with_account(&account, || {
-            let probe = std::hint::black_box(Box::new(std::hint::black_box([0_u8; 257])));
-            let address = std::hint::black_box(probe.as_ptr()).addr();
-            let recorded = self.attributes(address, account.slot()) && account.live_bytes() == 257;
-            drop(probe);
-            recorded && account.live_bytes() == 0
-        });
+        let probe_instance = || {
+            scope::with_account(&account, || {
+                let probe = std::hint::black_box(Box::new(std::hint::black_box([0_u8; 257])));
+                let address = std::hint::black_box(probe.as_ptr()).addr();
+                let recorded = self.slim.slot_of(address) == Some(account.slot())
+                    && account.live_bytes() == 257;
+                drop(probe);
+                recorded && account.live_bytes() == 0
+            })
+        };
+        // Placed blocks have process-wide metadata. Use the instance's own
+        // index to prove it received the probe.
+        #[cfg(feature = "jemalloc")]
+        let observed = arena::without_thread_caches(probe_instance);
+        #[cfg(not(feature = "jemalloc"))]
+        let observed = probe_instance();
         if !observed {
             return Err(unavailable);
         }
@@ -425,15 +440,6 @@ impl<A: GlobalAlloc + Sync + 'static> Allocator<A> {
             return Err(unavailable);
         }
         Ok(GlobalObservation::new())
-    }
-
-    /// Whether `address` is attributed to `slot` by this provider.
-    fn attributes(&self, address: usize, slot: u16) -> bool {
-        #[cfg(feature = "jemalloc")]
-        if places_in_arenas::<A>() && arena::origin_of(address) == slot {
-            return true;
-        }
-        self.slim.slot_of(address) == Some(slot)
     }
 }
 

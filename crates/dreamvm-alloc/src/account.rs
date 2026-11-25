@@ -7,8 +7,8 @@
 //!
 //! [`Account`] is the owner's handle. While any clone lives the slot is
 //! leased. When the last clone drops the slot is retired, and a retired slot
-//! returns to the pool once its live bytes reach zero (blocks charged to it
-//! may still be freed after the VM is gone). A recycled slot keeps whatever
+//! returns to the pool once its last tracked block is freed. Direct allocator
+//! handles keep the account alive themselves. A recycled slot keeps whatever
 //! placement state the provider attached to it.
 
 use std::{
@@ -33,7 +33,11 @@ const SHARED_STRIPE: usize = STRIPES - 1;
 
 // 128 bytes covers CPUs that fetch adjacent cache-line pairs.
 #[repr(align(128))]
-struct Stripe(AtomicUsize);
+struct Stripe {
+    bytes: AtomicUsize,
+    /// Blocks tracked by the global allocator that can outlive the lease.
+    blocks: AtomicUsize,
+}
 
 struct Slot {
     stripes: [Stripe; STRIPES],
@@ -45,7 +49,12 @@ struct Slot {
 
 #[allow(clippy::declare_interior_mutable_const)]
 const EMPTY_SLOT: Slot = Slot {
-    stripes: [const { Stripe(AtomicUsize::new(0)) }; STRIPES],
+    stripes: [const {
+        Stripe {
+            bytes: AtomicUsize::new(0),
+            blocks: AtomicUsize::new(0),
+        }
+    }; STRIPES],
     placement: AtomicU32::new(0),
 };
 
@@ -119,7 +128,7 @@ impl Table {
     fn lease(&mut self) -> Option<u16> {
         let mut index = 0;
         while index < self.retired.len() {
-            if live_bytes(self.retired.get(index)) == 0 {
+            if live_blocks(self.retired.get(index)) == 0 {
                 self.free.push(self.retired.swap_remove(index));
             } else {
                 index += 1;
@@ -211,29 +220,61 @@ fn assign_stripe() -> usize {
 }
 
 #[inline]
-fn add(slot: u16, bytes: usize) {
+fn add(slot: u16, bytes: usize, blocks: usize) {
     let index = stripe();
-    let cell = &SLOTS[usize::from(slot)].stripes[index].0;
+    let stripe = &SLOTS[usize::from(slot)].stripes[index];
     if index == SHARED_STRIPE {
-        cell.fetch_add(bytes, Ordering::Relaxed);
+        stripe.bytes.fetch_add(bytes, Ordering::Relaxed);
+        if blocks != 0 {
+            stripe.blocks.fetch_add(blocks, Ordering::Release);
+        }
     } else {
         // This thread is the only writer of its stripe, so the sum needs no
         // atomic read-modify-write; readers see either value.
-        cell.store(
-            cell.load(Ordering::Relaxed).wrapping_add(bytes),
+        stripe.bytes.store(
+            stripe.bytes.load(Ordering::Relaxed).wrapping_add(bytes),
             Ordering::Relaxed,
         );
+        if blocks != 0 {
+            stripe.blocks.store(
+                stripe.blocks.load(Ordering::Relaxed).wrapping_add(blocks),
+                Ordering::Release,
+            );
+        }
     }
 }
 
 #[inline]
 pub(crate) fn charge(slot: u16, bytes: usize) {
-    add(slot, bytes);
+    add(slot, bytes, 0);
 }
 
 #[inline]
 pub(crate) fn release(slot: u16, bytes: usize) {
-    add(slot, bytes.wrapping_neg());
+    add(slot, bytes.wrapping_neg(), 0);
+}
+
+#[inline]
+pub(crate) fn charge_block(slot: u16, bytes: usize) {
+    add(slot, bytes, 1);
+}
+
+#[inline]
+pub(crate) fn release_block(slot: u16, bytes: usize) {
+    // Publish the byte release before the retired slot can be leased again.
+    add(slot, bytes.wrapping_neg(), 1_usize.wrapping_neg());
+}
+
+fn live_blocks(slot: u16) -> usize {
+    // Once the lease is retired, no stripe can gain blocks. A scan may miss
+    // some frees, but it can only overestimate how many blocks remain. A resize
+    // leaves the count unchanged even if it moves the block to a new address.
+    SLOTS[usize::from(slot)]
+        .stripes
+        .iter()
+        .fold(0_usize, |sum, stripe| {
+            sum.wrapping_add(stripe.blocks.load(Ordering::Acquire))
+        })
 }
 
 /// The live bytes of `slot`, exact when no thread is charging or releasing.
@@ -247,7 +288,7 @@ pub(crate) fn live_bytes(slot: u16) -> usize {
         .stripes
         .iter()
         .fold(0_usize, |sum, stripe| {
-            sum.wrapping_add(stripe.0.load(Ordering::Relaxed))
+            sum.wrapping_add(stripe.bytes.load(Ordering::Relaxed))
         })
 }
 
@@ -379,26 +420,49 @@ mod tests {
     fn a_retired_slot_is_reused_only_once_its_blocks_are_freed() {
         let mut table = Table::new(FIRST, FIRST + 3);
         let slot = table.lease().unwrap();
-        charge(slot, 10);
+        charge_block(slot, 10);
         table.retired.push(slot);
         let other = table.lease().unwrap();
         assert_ne!(other, slot, "a slot with live bytes stays retired");
-        release(slot, 10);
+        release_block(slot, 10);
         let again = table.lease().unwrap();
         assert_eq!(again, slot, "freed bytes return the slot to the pool");
+    }
+
+    #[test]
+    fn a_zero_byte_sample_does_not_recycle_a_retired_slot_with_a_live_block() {
+        let mut table = Table::new(FIRST + 5, FIRST + 6);
+        let slot = table.lease().unwrap();
+        let bytes = size_of::<u64>();
+        let block = {
+            let _scope = crate::enter_origin_slot(slot);
+            std::hint::black_box(Box::new(0_u64))
+        };
+        table.retired.push(slot);
+
+        // Emulate a torn scan that missed a growth charge on one stripe but
+        // saw the corresponding release on another. The block is still live.
+        release(slot, bytes);
+        assert_eq!(live_bytes(slot), 0);
+        let leased = table.lease();
+        charge(slot, bytes);
+
+        drop(block);
+        assert_ne!(leased, Some(slot));
+        assert_eq!(table.lease(), Some(slot));
     }
 
     #[test]
     fn a_full_table_refuses_a_lease() {
         let mut table = Table::new(FIRST + 10, FIRST + 11);
         let slots = [table.lease().unwrap(), table.lease().unwrap()];
-        charge(slots[0], 1);
+        charge_block(slots[0], 1);
         for slot in slots {
             table.retired.push(slot);
         }
         assert_eq!(table.lease(), Some(slots[1]), "the empty one comes back");
         assert_eq!(table.lease(), None, "the one with live bytes does not");
-        release(slots[0], 1);
+        release_block(slots[0], 1);
         assert_eq!(table.lease(), Some(slots[0]));
     }
 

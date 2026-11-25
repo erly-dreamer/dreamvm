@@ -75,9 +75,23 @@ fn grow(block: Block, state: &mut u64) -> Block {
     } else {
         (block.layout.size() / 2).max(1)
     };
+    let payload = [0xa5; 16];
+    let prefix = payload.len().min(block.layout.size()).min(new_size);
+    // SAFETY: the block is exclusively owned and the prefix fits both layouts.
+    unsafe {
+        block
+            .pointer
+            .copy_from_nonoverlapping(payload.as_ptr(), prefix)
+    };
     // Resized with no scope at all: the block stays charged to its origin.
     let pointer = unsafe { GLOBAL.realloc(block.pointer, block.layout, new_size) };
     assert!(!pointer.is_null());
+    assert_eq!(pointer.addr() % block.layout.align(), 0);
+    // SAFETY: the successful resize preserves the initialized prefix.
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(pointer, prefix) },
+        &payload[..prefix]
+    );
     assert_eq!(arena::origin_of(pointer.addr()), block.placed);
     Block {
         pointer,
@@ -90,6 +104,56 @@ fn grow(block: Block, state: &mut u64) -> Block {
 fn release(block: Block) {
     assert_eq!(arena::origin_of(block.pointer.addr()), block.placed);
     unsafe { GLOBAL.dealloc(block.pointer, block.layout) };
+}
+
+#[test]
+fn a_cached_probe_confirms_only_the_installed_wrapper() {
+    static NOT_INSTALLED: crate::Allocator<tikv_jemallocator::Jemalloc> =
+        crate::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
+
+    assert!(arena::ready());
+    crate::use_thread_caches();
+    assert!(arena::thread_has_caches());
+    assert!(matches!(
+        NOT_INSTALLED.observe_global(),
+        Err(crate::AccountingError::GlobalObservationUnavailable)
+    ));
+    GLOBAL.observe_global().unwrap();
+    assert!(arena::thread_has_caches());
+}
+
+#[test]
+fn cached_shrink_below_alignment_preserves_alignment_and_bytes() {
+    let account = account::Account::new();
+    crate::use_thread_caches();
+    assert!(arena::thread_has_caches());
+    let old = Layout::from_size_align(64, 16).unwrap();
+    let new = Layout::from_size_align(8, 16).unwrap();
+    let mut blocks = [std::ptr::null_mut(); 16];
+    for block in &mut blocks {
+        let pointer = crate::scope::with_account(&account, || unsafe { GLOBAL.alloc_zeroed(old) });
+        assert!(!pointer.is_null());
+        assert_eq!(arena::origin_of(pointer.addr()), account.slot());
+        // SAFETY: the allocation is live, zero-initialized, and exclusively owned.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(pointer, old.size()) };
+        assert_eq!(bytes, &[0; 64]);
+        bytes[..8].copy_from_slice(b"preserve");
+
+        // SAFETY: the original layout and a nonzero new size with the same alignment.
+        *block = unsafe { GLOBAL.realloc(pointer, old, new.size()) };
+        assert!(!block.is_null());
+        assert_eq!(block.addr() % new.align(), 0);
+        // SAFETY: the successful shrink retains the initialized eight-byte prefix.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(*block, new.size()) },
+            b"preserve"
+        );
+    }
+    for block in blocks {
+        // SAFETY: all blocks are live and have the resized layout.
+        unsafe { GLOBAL.dealloc(block, new) };
+    }
+    assert_eq!(account.live_bytes(), 0);
 }
 
 #[test]
@@ -158,10 +222,12 @@ fn placement_oracle_holds_across_threads_vms_resizes_and_cross_thread_frees() {
 #[test]
 fn a_dropped_vm_with_live_blocks_keeps_its_origin_until_they_are_freed() {
     let vm = certified();
+    crate::use_thread_caches();
     let context = vm.context(AllocationCategory::Binary);
     let slot = context.account().slot();
     let layout = Layout::from_size_align(100, 8).unwrap();
     let block = context.with_scope(|| unsafe { GLOBAL.alloc(layout) });
+    assert_eq!(arena::origin_of(block.addr()), slot);
     drop(context);
     drop(vm);
     // New VMs lease other slots while the old one still has a live block.
@@ -176,7 +242,7 @@ fn a_dropped_vm_with_live_blocks_keeps_its_origin_until_they_are_freed() {
         pointer: block,
         layout,
         slot,
-        placed: 0,
+        placed: slot,
     };
     assert_eq!(account::live_bytes(slot), 100);
     std::thread::spawn(move || release(handoff)).join().unwrap();

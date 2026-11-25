@@ -413,6 +413,23 @@ pub(crate) fn thread_has_caches() -> bool {
     TABLE.with(|table| table.get().is_some())
 }
 
+/// Runs `probe` as though this thread had no explicit caches.
+pub(crate) fn without_thread_caches<R>(probe: impl FnOnce() -> R) -> R {
+    struct Restore<'a>(
+        &'a Cell<Option<&'static [AtomicU32]>>,
+        Option<&'static [AtomicU32]>,
+    );
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    TABLE.with(|table| {
+        let _restore = Restore(table, table.take());
+        probe()
+    })
+}
+
 /// Returns the calling thread's cached blocks to their arenas, for a
 /// scheduler that is about to park.
 pub(crate) fn flush_thread_caches() {
@@ -542,14 +559,10 @@ pub(crate) unsafe fn alloc(slot: u16, layout: Layout, zeroed: bool) -> Placed {
     let flags = if zeroed { flags | ZERO } else { flags };
     // SAFETY: a nonzero size and a flag word built from this arena and a
     // thread cache that only holds this arena's blocks.
-    let block = unsafe { je::mallocx(layout.size(), flags) }.cast::<u8>();
-    if !block.is_null() {
-        account::charge(slot, layout.size());
-    }
-    Placed::Block(block)
+    Placed::Block(unsafe { je::mallocx(layout.size(), flags) }.cast::<u8>())
 }
 
-/// Frees a block of `slot` and releases its charge.
+/// Frees a block of `slot`.
 ///
 /// # Safety
 ///
@@ -560,28 +573,28 @@ pub(crate) unsafe fn dealloc(slot: u16, pointer: *mut u8, layout: Layout) {
     // SAFETY: the block's own size and alignment flag, and a cache that only
     // ever holds this arena's blocks.
     unsafe { je::sdallocx(pointer.cast(), layout.size(), flags) };
-    account::release(slot, layout.size());
 }
 
 /// Resizes a block of `slot` within its arena. The charge moves by the size
-/// difference. A refusal leaves the block, its bytes and its charge as they
-/// were.
+/// difference, because a resize is the only operation that changes a live
+/// block's bytes without allocating or freeing it. A refusal leaves the block,
+/// its bytes and its charge as they were.
 ///
 /// # Safety
 ///
 /// `pointer` must be a live block of `slot` allocated with `old`, and
-/// `new_size` nonzero.
+/// `new` must have a nonzero size and the same alignment as `old`.
 #[inline]
-pub(crate) unsafe fn realloc(slot: u16, pointer: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
-    let flags = account::placement(slot) as c_int | tcache(slot) | align_flag(old);
+pub(crate) unsafe fn realloc(slot: u16, pointer: *mut u8, old: Layout, new: Layout) -> *mut u8 {
+    let flags = account::placement(slot) as c_int | tcache(slot) | align_flag(new);
     // SAFETY: the block's flags, the same arena and alignment; on null the
     // original is intact.
-    let resized = unsafe { je::rallocx(pointer.cast(), new_size, flags) }.cast::<u8>();
+    let resized = unsafe { je::rallocx(pointer.cast(), new.size(), flags) }.cast::<u8>();
     if !resized.is_null() {
-        if new_size > old.size() {
-            account::charge(slot, new_size - old.size());
+        if new.size() > old.size() {
+            account::charge(slot, new.size() - old.size());
         } else {
-            account::release(slot, old.size() - new_size);
+            account::release(slot, old.size() - new.size());
         }
     }
     resized
