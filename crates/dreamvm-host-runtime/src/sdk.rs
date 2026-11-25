@@ -3047,8 +3047,10 @@ struct TurnResult<S> {
     stop: Option<OwnedTerm>,
     hibernate: bool,
     timeout: Option<Duration>,
-    /// `(tag ref id, client, {Tag, Reply})` for a call reply.
-    reply: Option<(Option<u64>, RawWord, DetachedTerm)>,
+    /// `(tag ref id, client word, client pid, {Tag, Reply})` for a call reply.
+    /// The client word is the caller's own when it is a plain local pid, and
+    /// `nil` when the caller is on another node and the reply routes by pid.
+    reply: Option<(Option<u64>, RawWord, Pid, DetachedTerm)>,
     /// An import to run first, with its arguments.
     import: Option<(PendingTypedImport<S>, ImportArgPack)>,
 }
@@ -3094,7 +3096,7 @@ impl<S> TurnResult<S> {
         node: &Node,
         dispatched: CallDispatch<S>,
         reply_to: Option<ReplyTo>,
-        reply: impl FnOnce(PreparedCallReply) -> Option<(Option<u64>, RawWord, DetachedTerm)>,
+        reply: impl FnOnce(PreparedCallReply) -> Option<(Option<u64>, RawWord, Pid, DetachedTerm)>,
     ) {
         self.hibernate = dispatched.hibernate;
         self.timeout = dispatched.timeout;
@@ -3546,6 +3548,9 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 dispatched: Box<CallDispatch<S>>,
                 /// The reply route the callback did not take.
                 reply_to: Option<ReplyTo>,
+                /// The caller's decoded pid, which routes a reply to a caller
+                /// whose word is a boxed pid from another node.
+                route_client: Pid,
             },
             Cast(C),
             Info(I),
@@ -3604,6 +3609,9 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                             } else {
                                 RawWord::nil()
                             };
+                            // The decoded caller keeps its destination past the
+                            // turn: an immediate reply routes by it.
+                            let route_client = client_pid.clone();
                             let reply_to = ReplyTo {
                                 client_pid,
                                 raw_client,
@@ -3634,6 +3642,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                                     raw_tag: tag_bw.raw(),
                                     dispatched: Box::new(dispatched),
                                     reply_to: ctx.current_from.take(),
+                                    route_client,
                                 };
                             }
                             return TurnEvent::UnknownCall(req_bw.raw());
@@ -3684,6 +3693,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                 raw_tag,
                 dispatched,
                 reply_to,
+                route_client,
             } => result.absorb_call(&self.node, *dispatched, reply_to, |prepared| {
                 // The reply echoes the caller's exact tag; OTP's
                 // `gen:call` matches `{[alias | Mref], Reply}`, not `Mref`.
@@ -3694,7 +3704,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                         reply_message(heap, raw_tag, reply_w)
                     }
                 };
-                Some((tag_ref_id, client_raw, det))
+                Some((tag_ref_id, client_raw, route_client, det))
             }),
             TurnEvent::Cast(cmsg) => result.absorb(service.handle_cast(cmsg, &mut ctx)),
             TurnEvent::Info(imsg) => result.absorb(service.handle_info(imsg, &mut ctx)),
@@ -3772,8 +3782,8 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         // The reply goes out before the exit signal; a stop runs `terminate` first.
         let send_reply =
             |sent: &mut crate::raw_gen_server::TurnSends,
-             reply: Option<(Option<u64>, RawWord, DetachedTerm)>| {
-                let Some((tag_ref_id, client_raw, det)) = reply else {
+             reply: Option<(Option<u64>, RawWord, Pid, DetachedTerm)>| {
+                let Some((tag_ref_id, client_raw, route_client, det)) = reply else {
                     return;
                 };
                 if let Some(ref_id) = tag_ref_id
@@ -3782,6 +3792,20 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                     sent.push(SentTo::Alias(ref_id), det);
                 } else if client_raw.as_pid().is_some() {
                     sent.push(SentTo::Process(client_raw), det);
+                } else {
+                    // A caller whose word is a boxed pid (another node's) gets
+                    // its reply routed by its decoded pid, as a raw service's
+                    // in-turn reply does; an unreachable caller drops it.
+                    if let Ok(route) = n.send_route(&CoreDest::Pid(route_client)) {
+                        let _ = n.deliver(
+                            self_pid,
+                            route,
+                            || Ok(det),
+                            |to, message| {
+                                n.send_detached(crate::core_host::homes::local_pid(to), message)
+                            },
+                        );
+                    }
                 }
             };
         if let Some(reason) = stop_reason_opt {
@@ -3947,21 +3971,22 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
                         let route = reply_to.as_ref().map(|to| {
                             let client_raw = reply_client(&inner, to).unwrap_or(RawWord::nil());
                             let bare_tag = is_bare.then(|| to.tag.materialize_into(heap));
-                            (to.tag_ref_id, client_raw, bare_tag)
+                            (to.tag_ref_id, client_raw, to.client_pid.clone(), bare_tag)
                         });
                         result.absorb_call(&self.node, dispatched, reply_to, |prepared| {
                             match prepared {
                                 PreparedCallReply::Envelope(det) => {
-                                    let (tag_ref_id, client_raw, _) = route?;
-                                    Some((tag_ref_id, client_raw, det))
+                                    let (tag_ref_id, client_raw, route_client, _) = route?;
+                                    Some((tag_ref_id, client_raw, route_client, det))
                                 }
                                 PreparedCallReply::Bare(bare) => {
-                                    let (tag_ref_id, client_raw, bare_tag) = route?;
+                                    let (tag_ref_id, client_raw, route_client, bare_tag) = route?;
                                     let tag_w = bare_tag?;
                                     let reply_w = bare.materialize_into(heap);
                                     Some((
                                         tag_ref_id,
                                         client_raw,
+                                        route_client,
                                         reply_message(heap, tag_w, reply_w),
                                     ))
                                 }
