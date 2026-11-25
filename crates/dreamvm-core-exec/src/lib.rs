@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! # `dreamvm-core-exec` (Layer 8)
+//! # `dreamvm-core-exec` (Layer 13)
 //!
 //! End-to-end composed execution runtime uniting:
 //! - Single-loop 64-bit `Insn(u64)` bytecode interpreter (`run_turn`) returning a 16-byte
@@ -13,8 +13,8 @@
 //! - Exported `asm_probe_*` codegen verification seams for `rustc 1.100.0` (`LLVM 23.1.5`).
 
 /// `dreamvm_user_io` (`sources/dreamvm_user_io.erl`): the headless `user` and
-/// `standard_error` io servers over the `dreamvm_user_io:host_write/2` BIF, and the
-/// stand-ins for ERTS's preloaded processes in a VM that does not boot OTP's `init`.
+/// `standard_error` I/O servers, a minimal `init` responder for embedded startup,
+/// and startup code for OTP's loader, code purger, and literal-area collector.
 pub const DREAMVM_USER_IO_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_user_io.beam");
 
 pub mod backtrace;

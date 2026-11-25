@@ -13,15 +13,15 @@
 %%             `{io_reply, ReplyAs, {error, Reason}}` when Chars is not
 %%             character data (see `put_chars_reply/4`).
 %%   - Output: `{io_request, From, ReplyAs, {requests, Reqs}}`
-%%             Walk Reqs in order, applying each, reply ok when done.
+%%             Apply output and option requests in order, stopping at the first error.
 %%   - Opts:   `{io_request, From, ReplyAs, {setopts, Opts}}`
 %%             Store opts per OTP's proplist shape; reply ok.
 %%   - Opts:   `{io_request, From, ReplyAs, getopts}`
 %%             Return the stored opts or OTP defaults.
 %%   - Input:  `{io_request, From, ReplyAs, {get_line | get_chars | get_until, ...}}`
 %%             Read from the VM process's standard-input pipe and preserve
-%%             unread bytes for the next request. Reply `eof` only after the
-%%             host pipe actually closes.
+%%             unread input for the next request. Invalid UTF-8 switches the
+%%             reader to Latin-1. Closed input returns EOF after complete characters.
 %%   - Unknown: reply `{io_reply, ReplyAs, {error, request}}`.
 %%
 %% OTP source authority:
@@ -145,14 +145,14 @@ ensure_standard_error_tree() ->
     case whereis(standard_error_sup) of
         undefined ->
             Sup = spawn(?MODULE, standard_error_sup_loop, []),
-            register(standard_error_sup, Sup),
+            register_spawned(standard_error_sup, Sup),
             ok;
         _ -> ok
     end,
     case whereis(standard_error_writer) of
         undefined ->
             Writer = spawn(?MODULE, standard_error_writer_loop, []),
-            register(standard_error_writer, Writer),
+            register_spawned(standard_error_writer, Writer),
             ok;
         _ -> ok
     end,
@@ -187,14 +187,12 @@ start() ->
 %% Bare kernel-I/O bootstrap has no OTP user_sup or io module requirement.
 start_standard_io(Opts) ->
     Pid = spawn(?MODULE, loop, [Opts, dreamvm_host_stdout]),
-    register(user, Pid),
-    Pid.
+    register_spawned(user, Pid).
 
 -spec start_link() -> {ok, pid()}.
 start_link() ->
     Pid = spawn_link(?MODULE, loop, [default_opts(), dreamvm_host_stdout]),
-    register(user, Pid),
-    {ok, Pid}.
+    {ok, register_spawned(user, Pid)}.
 
 %% --- `standard_error` (stderr) ---------------------------------------------
 %%
@@ -208,14 +206,12 @@ start_link() ->
 -spec start_standard_error() -> pid().
 start_standard_error() ->
     Pid = spawn(?MODULE, loop, [default_opts(), dreamvm_host_stderr]),
-    register(standard_error, Pid),
-    Pid.
+    register_spawned(standard_error, Pid).
 
 -spec start_standard_error_link() -> {ok, pid()}.
 start_standard_error_link() ->
     Pid = spawn_link(?MODULE, loop, [default_opts(), dreamvm_host_stderr]),
-    register(standard_error, Pid),
-    {ok, Pid}.
+    {ok, register_spawned(standard_error, Pid)}.
 
 %% --- `user_drv` (raw-mode probe responder) ---------------------------------
 %%
@@ -252,8 +248,7 @@ start_standard_error_link() ->
 -spec start_user_drv() -> pid().
 start_user_drv() ->
     Pid = spawn(?MODULE, user_drv_loop, [false]),
-    register(user_drv, Pid),
-    Pid.
+    register_spawned(user_drv, Pid).
 
 %% --- `init` (message sink) -------------------------------------------------
 %%
@@ -279,10 +274,15 @@ ensure_preloaded_processes() ->
     ensure_literal_area_collector().
 
 %% OTP's literal-area collector, which ERTS starts as a system process before init
-%% (`erl_init.c`). It is the only system process, and it is not registered.
+%% (`erl_init.c`). It is identified by its system-process entry point.
 -spec ensure_literal_area_collector() -> ok.
 ensure_literal_area_collector() ->
-    case lists:any(fun erts_internal:is_system_process/1, processes()) of
+    IsCollector = fun(Pid) ->
+        erts_internal:is_system_process(Pid) andalso
+            process_info(Pid, initial_call) =:=
+                {initial_call, {erts_literal_area_collector, start, 0}}
+    end,
+    case lists:any(IsCollector, processes()) of
         false ->
             _ = erts_internal:spawn_system_process(erts_literal_area_collector, start, []),
             ok;
@@ -296,32 +296,57 @@ ensure_literal_area_collector() ->
 -spec start_erl_prim_loader() -> pid().
 start_erl_prim_loader() ->
     Self = self(),
-    Parent = spawn(fun() ->
-                           Self ! {self(), erl_prim_loader:start()},
-                           receive after infinity -> ok end
-                   end),
+    {Parent, Mon} = spawn_monitor(fun() ->
+        process_flag(trap_exit, true),
+        case erl_prim_loader:start() of
+            {ok, Pid} ->
+                Self ! {self(), {ok, Pid}},
+                receive {'EXIT', Pid, Reason} -> exit(Reason) end;
+            {error, Reason} -> exit(Reason)
+        end
+    end),
     receive
-        {Parent, {ok, Pid}} -> Pid
+        {Parent, {ok, Pid}} ->
+            demonitor(Mon, [flush]),
+            Pid;
+        {'DOWN', Mon, process, Parent, Reason} ->
+            error({erl_prim_loader, Reason})
     end.
 
 %% OTP's own code purger, which ERTS starts before init. It registers itself, so
 %% wait until it has: code_server sends purge requests to the name.
 -spec start_erts_code_purger() -> pid().
 start_erts_code_purger() ->
-    Pid = spawn(erts_code_purger, start, []),
-    await_registered(erts_code_purger, Pid).
+    {Pid, Mon} = spawn_monitor(erts_code_purger, start, []),
+    await_registered(erts_code_purger, Pid, Mon).
 
-await_registered(Name, Pid) ->
+await_registered(Name, Pid, Mon) ->
     case whereis(Name) of
-        Pid -> Pid;
-        _ -> receive after 1 -> await_registered(Name, Pid) end
+        Owner when is_pid(Owner) ->
+            demonitor(Mon, [flush]),
+            Owner;
+        undefined ->
+            receive
+                {'DOWN', Mon, process, Pid, Reason} ->
+                    error({Name, Reason})
+            after 1 -> await_registered(Name, Pid, Mon)
+            end
     end.
 
 -spec start_init_sink() -> pid().
 start_init_sink() ->
     Pid = spawn(?MODULE, init_sink_loop, []),
-    register(init, Pid),
-    Pid.
+    register_spawned(init, Pid).
+
+register_spawned(Name, Pid) ->
+    try register(Name, Pid) of
+        true -> Pid
+    catch
+        error:badarg:Stack ->
+            unlink(Pid),
+            exit(Pid, kill),
+            erlang:raise(error, badarg, Stack)
+    end.
 
 -spec init_sink_loop() -> no_return().
 init_sink_loop() ->
@@ -441,62 +466,55 @@ effective_terminal_mode(Mode, _IsTTY) -> Mode.
 -spec loop([{atom(), term()}], dreamvm_host_stdout | dreamvm_host_stderr) -> no_return().
 loop(Opts, Device) ->
     {Input, Eof} = initial_input(Device),
-    loop(Opts, Device, Input, <<>>, Eof, []).
+    FromEnc = case effective_encoding(Opts) of
+        latin1 -> latin1;
+        _ -> utf8
+    end,
+    loop(Opts, Device, Input, {FromEnc, <<>>}, <<>>, Eof, []).
 
-loop(Opts, Device, Input, Buffer, Eof, Pending) ->
+loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending) ->
     receive
         %% -- output requests --------------------------------------------------
 
-        {io_request, From, ReplyAs, {put_chars, Encoding, Chars}} ->
-            reply(From, ReplyAs,
-                  put_chars_reply(Device, Chars, effective_encoding(Opts),
-                                  Encoding)),
-            loop(Opts, Device, Input, Buffer, Eof, Pending);
+        {io_request, From, ReplyAs, {put_chars, _, _} = Request} ->
+            reply(From, ReplyAs, output_request(Request, Opts, Device)),
+            loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
 
-        {io_request, From, ReplyAs, {put_chars, _Encoding, Mod, Fun, Args}} ->
-            try apply(Mod, Fun, Args) of
-                Chars when is_list(Chars); is_binary(Chars) ->
-                    case write_formatted_chars(Device, Chars, effective_encoding(Opts)) of
-                        ok -> reply(From, ReplyAs, ok);
-                        error -> reply(From, ReplyAs, {error, Fun})
-                    end;
-                _ ->
-                    reply(From, ReplyAs, {error, Fun})
-            catch
-                _:_ ->
-                    reply(From, ReplyAs, {error, Fun})
-            end,
-            loop(Opts, Device, Input, Buffer, Eof, Pending);
+        {io_request, From, ReplyAs, {put_chars, _, _, _, _} = Request} ->
+            reply(From, ReplyAs, output_request(Request, Opts, Device)),
+            loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
 
-        %% BC with pre-R13: {put_chars, Chars} (latin1 implied)
-        {io_request, From, ReplyAs, {put_chars, Chars}} ->
-            reply(From, ReplyAs,
-                  put_chars_reply(Device, Chars, effective_encoding(Opts),
-                                  latin1)),
-            loop(Opts, Device, Input, Buffer, Eof, Pending);
+        %% Requests without an explicit encoding use latin1.
+        {io_request, From, ReplyAs, {put_chars, _} = Request} ->
+            reply(From, ReplyAs, output_request(Request, Opts, Device)),
+            loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
+
+        {io_request, From, ReplyAs, {put_chars, _, _, _} = Request} ->
+            reply(From, ReplyAs, output_request(Request, Opts, Device)),
+            loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
 
         %% Batch requests
         {io_request, From, ReplyAs, {requests, Reqs}} ->
             NewOpts = handle_requests(Reqs, From, ReplyAs, Opts, Device),
-            loop(NewOpts, Device, Input, Buffer, Eof, Pending);
+            loop(NewOpts, Device, Input, Decoder, Buffer, Eof, Pending);
 
         %% -- option requests --------------------------------------------------
 
         {io_request, From, ReplyAs, {setopts, NewOpts}} ->
             Merged = merge_opts(NewOpts, Opts),
             reply(From, ReplyAs, ok),
-            loop(Merged, Device, Input, Buffer, Eof, Pending);
+            loop(Merged, Device, Input, Decoder, Buffer, Eof, Pending);
 
         {io_request, From, ReplyAs, getopts} ->
             reply(From, ReplyAs, Opts),
-            loop(Opts, Device, Input, Buffer, Eof, Pending);
+            loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
 
         %% -- geometry / terminal state ----------------------------------------
 
         {io_request, From, ReplyAs, {get_geometry, _What}} ->
             %% This server has no terminal dimensions.
             reply(From, ReplyAs, {error, enotsup}),
-            loop(Opts, Device, Input, Buffer, Eof, Pending);
+            loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
 
         %% -- input requests ---------------------------------------------------
         %%
@@ -511,7 +529,7 @@ loop(Opts, Device, Input, Buffer, Eof, Pending) ->
                        proplists:get_value(binary, Opts, false)},
             {NewBuffer, NewPending} =
                 drive_input(Buffer, ReadyEof, Pending ++ [Request]),
-            loop(Opts, Device, ReadyInput, NewBuffer, ReadyEof, NewPending);
+            loop(Opts, Device, ReadyInput, Decoder, NewBuffer, ReadyEof, NewPending);
 
         {io_request, From, ReplyAs, {get_chars, Encoding, Prompt, N}} ->
             write_chars(Device, Prompt, effective_encoding(Opts)),
@@ -520,7 +538,7 @@ loop(Opts, Device, Input, Buffer, Eof, Pending) ->
                        proplists:get_value(binary, Opts, false)},
             {NewBuffer, NewPending} =
                 drive_input(Buffer, ReadyEof, Pending ++ [Request]),
-            loop(Opts, Device, ReadyInput, NewBuffer, ReadyEof, NewPending);
+            loop(Opts, Device, ReadyInput, Decoder, NewBuffer, ReadyEof, NewPending);
 
         {io_request, From, ReplyAs, {get_until, Encoding, Prompt, M, F, As}} ->
             write_chars(Device, Prompt, effective_encoding(Opts)),
@@ -529,44 +547,49 @@ loop(Opts, Device, Input, Buffer, Eof, Pending) ->
                        proplists:get_value(binary, Opts, false)},
             {NewBuffer, NewPending} =
                 drive_input(Buffer, ReadyEof, Pending ++ [Request]),
-            loop(Opts, Device, ReadyInput, NewBuffer, ReadyEof, NewPending);
+            loop(Opts, Device, ReadyInput, Decoder, NewBuffer, ReadyEof, NewPending);
 
         {io_request, From, ReplyAs, {get_password, _Encoding}} ->
             %% OTP's noshell group cannot disable echo for a password read.
             reply(From, ReplyAs, {error, enotsup}),
-            loop(Opts, Device, Input, Buffer, Eof, Pending);
+            loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
 
         %% -- host stdin port --------------------------------------------------
 
         {Input, {data, Bytes}} when is_port(Input), is_binary(Bytes) ->
-            Appended = append_input(Buffer, Bytes),
+            {FromEnc, Suffix} = Decoder,
+            {Decoded, NextDecoder} = decode_input(<<Suffix/binary, Bytes/binary>>, FromEnc),
+            Appended = append_input(Buffer, Decoded),
             {NewBuffer, NewPending} = drive_input(Appended, Eof, Pending),
-            loop(Opts, Device, Input, NewBuffer, Eof, NewPending);
+            loop(Opts, Device, Input, NextDecoder, NewBuffer, Eof, NewPending);
 
         {Input, eof} when is_port(Input) ->
+            %% An unfinished UTF-8 sequence belongs to the reader. Deliver EOF
+            %% to the collectors after the complete characters in Buffer.
+            {FromEnc, _Suffix} = Decoder,
             {NewBuffer, NewPending} = drive_input(Buffer, true, Pending),
-            loop(Opts, Device, Input, NewBuffer, true, NewPending);
+            loop(Opts, Device, Input, {FromEnc, <<>>}, NewBuffer, true, NewPending);
 
         %% -- unknown request --------------------------------------------------
 
         {io_request, From, ReplyAs, _Unknown} ->
             reply(From, ReplyAs, {error, request}),
-            loop(Opts, Device, Input, Buffer, Eof, Pending);
+            loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
 
         %% -- EXIT from a linked process ---------------------------------------
 
         {'EXIT', _Pid, normal} ->
-            loop(Opts, Device, Input, Buffer, Eof, Pending);
+            loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
         {'EXIT', _Pid, _Reason} ->
             %% On abnormal linked-process exit, stay up. `user` outlives
             %% individual shell processes. OTP's user_drv restarts the group;
             %% our stub just keeps running.
-            loop(Opts, Device, Input, Buffer, Eof, Pending);
+            loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
 
         %% -- anything else: discard ------------------------------------------
 
         _Other ->
-            loop(Opts, Device, Input, Buffer, Eof, Pending)
+            loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending)
     end.
 
 initial_input(dreamvm_host_stdout) -> {none, false};
@@ -584,12 +607,23 @@ ensure_input(dreamvm_host_stdout, none, false) ->
 ensure_input(_Device, Input, Eof) ->
     {Input, Eof}.
 
+%% Keep complete characters in UTF-8 for the collectors. Like OTP's
+%% prim_tty reader, switch to Latin-1 at the first invalid UTF-8 byte.
+decode_input(Bytes, FromEnc) ->
+    case unicode:characters_to_binary(Bytes, FromEnc, utf8) of
+        {error, Good, Bad} ->
+            Latin1 = unicode:characters_to_binary(Bad, latin1, utf8),
+            {<<Good/binary, Latin1/binary>>, {latin1, <<>>}};
+        {incomplete, Good, Suffix} ->
+            {Good, {FromEnc, Suffix}};
+        Decoded when is_binary(Decoded) ->
+            {Decoded, {FromEnc, <<>>}}
+    end.
+
 append_input(<<>>, Bytes) ->
     Bytes;
 append_input(Buffer, Bytes) when is_binary(Buffer) ->
     <<Buffer/binary, Bytes/binary>>;
-append_input(Buffer, Bytes) when is_list(Buffer) ->
-    Buffer ++ unicode:characters_to_list(Bytes, utf8);
 append_input(eof, _Bytes) ->
     eof.
 
@@ -601,39 +635,47 @@ drive_input(Buffer, _Eof, []) ->
     {Buffer, []};
 drive_input(Buffer, Eof,
             [{From, ReplyAs, Kind, Encoding, Cont, BinaryMode} = Request | Rest]) ->
-    case input_chunk(Buffer, Eof, BinaryMode) of
+    case input_chunk(Buffer, Eof, BinaryMode, Encoding) of
         wait ->
             {Buffer, [Request | Rest]};
-        {Data, Empty} ->
+        {error, Reason} ->
+            reply(From, ReplyAs, {error, Reason}),
+            drive_input(<<>>, Eof, Rest);
+        Data ->
             case collect_input(Kind, Cont, Data, Encoding) of
                 {stop, Result, Remaining} ->
                     reply(From, ReplyAs, Result),
-                    drive_input(normalize_rest(Remaining, Empty), Eof, Rest);
+                    drive_input(keep_input_rest(Remaining, BinaryMode, Encoding), Eof, Rest);
+                _ when Data =:= eof ->
+                    reply(From, ReplyAs, {error, collector_name(Kind)}),
+                    drive_input(<<>>, Eof, Rest);
                 NewCont ->
                     Updated = {From, ReplyAs, Kind, Encoding, NewCont, BinaryMode},
-                    %% At true EOF, immediately give the continuation the EOF
-                    %% marker. Otherwise wait for the next fd-port data event.
                     case Eof of
-                        true -> drive_input(Empty, true, [Updated | Rest]);
-                        false -> {Empty, [Updated | Rest]}
+                        true -> drive_input(<<>>, true, [Updated | Rest]);
+                        false -> {<<>>, [Updated | Rest]}
                     end
             end
     end.
 
-input_chunk(<<>>, false, _BinaryMode) ->
+input_chunk(<<>>, false, _BinaryMode, _Encoding) ->
     wait;
-input_chunk([], false, _BinaryMode) ->
-    wait;
-input_chunk(<<>>, true, _BinaryMode) ->
-    {eof, <<>>};
-input_chunk([], true, _BinaryMode) ->
-    {eof, []};
-input_chunk(eof, _Eof, _BinaryMode) ->
-    {eof, eof};
-input_chunk(Buffer, _Eof, true) ->
-    {to_binary(Buffer), <<>>};
-input_chunk(Buffer, _Eof, false) ->
-    {to_list(Buffer), []}.
+input_chunk(Buffer, _Eof, _BinaryMode, _Encoding)
+  when Buffer =:= <<>>; Buffer =:= eof ->
+    eof;
+input_chunk(Buffer, _Eof, true, latin1) ->
+    case unicode:characters_to_binary(Buffer, utf8, latin1) of
+        Chars when is_binary(Chars) -> Chars;
+        _ -> {error, {no_translation, unicode, latin1}}
+    end;
+input_chunk(Buffer, _Eof, true, _Encoding) ->
+    Buffer;
+input_chunk(Buffer, _Eof, false, _Encoding) ->
+    unicode:characters_to_list(Buffer, utf8).
+
+collector_name({get_until, _, Fun, _}) -> Fun;
+collector_name({get_chars, _}) -> get_chars;
+collector_name(get_line) -> get_line.
 
 collect_input(get_line, Cont, Data, Encoding) ->
     io_lib:collect_line(Cont, Data, Encoding, []);
@@ -642,18 +684,11 @@ collect_input({get_chars, N}, Cont, Data, Encoding) ->
 collect_input({get_until, M, F, As}, Cont, Data, Encoding) ->
     io_lib:get_until(Cont, Data, Encoding, {M, F, As}).
 
-normalize_rest(eof, _Empty) -> eof;
-normalize_rest(<<>>, Empty) -> Empty;
-normalize_rest([], Empty) -> Empty;
-normalize_rest(Rest, _Empty) -> Rest.
-
-to_binary(Bin) when is_binary(Bin) -> Bin;
-to_binary(List) when is_list(List) -> unicode:characters_to_binary(List, unicode, utf8);
-to_binary(eof) -> eof.
-
-to_list(List) when is_list(List) -> List;
-to_list(Bin) when is_binary(Bin) -> unicode:characters_to_list(Bin, utf8);
-to_list(eof) -> eof.
+keep_input_rest(Rest, true, latin1) when is_binary(Rest) ->
+    unicode:characters_to_binary(Rest, latin1, utf8);
+keep_input_rest(Rest, _BinaryMode, _Encoding) when is_list(Rest) ->
+    unicode:characters_to_binary(Rest, unicode, utf8);
+keep_input_rest(Rest, _BinaryMode, _Encoding) -> Rest.
 
 %% Walk a `{requests, Reqs}` batch. Each sub-request is applied in order.
 %% OTP's group.erl::putc_requests/4 sends all but the last with `undefined`
@@ -670,19 +705,32 @@ handle_requests([], From, ReplyAs, Opts, _Device) ->
 handle_requests([{setopts, NewOpts} | Rest], From, ReplyAs, Opts, Device) ->
     Merged = merge_opts(NewOpts, Opts),
     handle_requests(Rest, From, ReplyAs, Merged, Device);
-handle_requests([{put_chars, Encoding, Chars} | Rest], From, ReplyAs, Opts, Device) ->
-    case put_chars_reply(Device, Chars, effective_encoding(Opts), Encoding) of
+handle_requests([Request | Rest], From, ReplyAs, Opts, Device) ->
+    case output_request(Request, Opts, Device) of
         ok -> handle_requests(Rest, From, ReplyAs, Opts, Device);
         Error -> reply(From, ReplyAs, Error), Opts
     end;
-handle_requests([{put_chars, Chars} | Rest], From, ReplyAs, Opts, Device) ->
-    case put_chars_reply(Device, Chars, effective_encoding(Opts), latin1) of
-        ok -> handle_requests(Rest, From, ReplyAs, Opts, Device);
-        Error -> reply(From, ReplyAs, Error), Opts
+handle_requests(_ImproperTail, From, ReplyAs, Opts, _Device) ->
+    reply(From, ReplyAs, {error, request}),
+    Opts.
+
+output_request({put_chars, Encoding, Chars}, Opts, Device) ->
+    put_chars_reply(Device, Chars, effective_encoding(Opts), Encoding);
+output_request({put_chars, _Encoding, Mod, Fun, Args}, Opts, Device) ->
+    try
+        case write_formatted_chars(Device, apply(Mod, Fun, Args), effective_encoding(Opts)) of
+            ok -> ok;
+            error -> {error, Fun}
+        end
+    catch
+        _:_ -> {error, Fun}
     end;
-handle_requests([_ | Rest], From, ReplyAs, Opts, Device) ->
-    %% Unknown sub-request: skip, continue.
-    handle_requests(Rest, From, ReplyAs, Opts, Device).
+output_request({put_chars, Chars}, Opts, Device) ->
+    output_request({put_chars, latin1, Chars}, Opts, Device);
+output_request({put_chars, Mod, Fun, Args}, Opts, Device) ->
+    output_request({put_chars, latin1, Mod, Fun, Args}, Opts, Device);
+output_request(_, _Opts, _Device) ->
+    {error, request}.
 
 %% Send the io_reply ACK back to the *caller pid* (`From`), tagged with
 %% `ReplyAs`. This mirrors OTP's `group:io_reply/3`

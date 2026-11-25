@@ -7,8 +7,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-23T02:33:38Z"
-git_commit       = "3f47daee7080f8a7bbab881e05544867eccaaa04"
+generated_at     = "2026-11-25T16:52:05Z"
+git_commit       = "a2356a1a374bc8217c7eb2997718a2dcd80aaae4"
 
 [sources]
-dreamvm_user_io = "bdf62418ec445d74f863efa05abc750ff81a45bf9181b4844389f503348776ff"
+dreamvm_user_io = "473d91db7c3e263d4b97a96460d4b59fbf00229c7138316f6bad3bc582610180"
