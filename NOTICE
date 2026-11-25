@@ -13,16 +13,16 @@ also includes mechanically extracted OTP stdlib specs (`erly-types-stdlib`),
 OTP test fixtures, and compatibility ports of OTP interfaces.
 
 Erlang/OTP is Copyright Ericsson AB and contributors and is licensed under the
-Apache License, Version 2.0 -- the same license as DREAM. The upstream license
-text and attribution travel with this repository in `licenses/otp/`
-(`LICENSE.txt` and `NOTICE`) and are embedded alongside the OTP artifacts in
-the binary blob.
+Apache License, Version 2.0. The upstream license text and attribution travel
+with this repository in `licenses/otp/` (`LICENSE.txt` and `NOTICE`) and are
+embedded alongside the OTP artifacts in the binary blob.
 
 Source: https://github.com/erlang/otp (pinned version per `mise.toml`).
 
 To build without bundling OTP, compile `dreamvm-cli` with
-`--no-default-features`; such a build carries no OTP artifacts and boots only
-against an explicit on-disk OTP install (`DREAM_OTP_ROOT` / `--otp-root`).
+`--no-default-features`. To boot the daemon with that build, set `DREAM_OTP_ROOT`
+or pass `--otp-root` with the path to an installed OTP. Use `--otp-root auto`
+to discover OTP through an installed `erl` on `PATH`.
 
 Elixir
 ------
@@ -53,7 +53,7 @@ Source: https://github.com/gleam-lang/gleam
 jiffy
 -----
 
-The `dreamvm-bif-jiffy` JSON decoder (`crates/dreamvm-bif-jiffy/src/parser.rs`)
+The JSON decoder in `crates/dreamvm-bif-stdlib/src/json/parser.rs`
 incorporates compatibility behavior derived from Paul J. Davis's `jiffy` JSON
 library (`c_src/decoder.c`).
 

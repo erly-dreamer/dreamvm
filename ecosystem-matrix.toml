@@ -1,18 +1,12 @@
 # Ecosystem conformance corpora: the test suites of the packages people
 # actually deploy.
 #
-# Deliberately NOT part of `otp-matrix.toml`. That file pins the *toolchain*,
-# and the corpora it carries are the toolchain's own suites -- OTP-29.0.5's
-# tests test OTP 29.0.5, so their tags derive from the pin because they are the
-# same artifact. The packages here are a different kind of object: they are
-# expected to run unchanged across a RANGE of OTP, Elixir and Gleam releases.
-# That range is the package's published contract, not drift to be eliminated,
-# and filing one under `[canonical]` would assert it belongs to OTP 29.0.5,
-# which is false.
+# `otp-matrix.toml` pins the toolchain and its own suites. The package
+# releases here have their own support ranges. Each `observed` entry records
+# the toolchain versions used for that historical run.
 #
-# Run these with `just ecosystem`. They are never part of `just gate` or
-# `just preflight`: they are explicitly triggered when someone wants this kind
-# of confirmation.
+# Run upstream package suites with `just ecosystem`. `just gate` and
+# `just preflight` check the version anchors without running those suites.
 #
 # ## Adding a package
 #
@@ -20,27 +14,26 @@
 # changes are needed for a package whose `runner` already exists.
 #
 #   repo    upstream git remote
-#   tag     the release to fetch; written by `upstream-corpus refresh`
+#   tag     the release to fetch, set by `cargo xtask ecosystem refresh`
 #   commit  `tag` dereferenced, recorded so acquisition is immutable
-#   paths   cone sparse-checkout roots -- only these are fetched
+#   paths   cone sparse-checkout roots
 #   runner  which harness drives it (`exunit-mix` | `gleeunit` | `rebar3-ct`)
 #   anchor  the in-tree file whose version this tag must agree with
-#   claims  the package's OWN declared support range
-#   tier    `recipe` (run and read by a human) | `baselined` (per-case diff)
+#   tier    `recipe` (default) | `baselined` (per-case diff)
+#
+# Optional annotations for readers:
+#   claims    the package's declared support range
+#   observed  a recorded outcome with the toolchain versions used
 #
 # ## Why `anchor` is required
 #
-# The invariant this manifest keeps is not "one version axis" -- it is *no
-# orphan version literal that nothing prompts anyone to bump*. A tag that
-# tracks something already in the tree gets bumped when that thing does;
-# a tag that tracks nothing rots silently. `check-ecosystem-anchors` fails when
-# an entry and its anchor disagree.
+# Each tag tracks a version already used in the workspace. After changing an
+# anchor, run `cargo xtask ecosystem refresh` to derive the tag from the anchor
+# and resolve it to a commit. `check-ecosystem-anchors` reports mismatches.
 #
-# This is not a new mechanism: three committed `mix.lock` files already pin 17
-# Hex packages by exact version and content hash, `scripts/seed-hex-fixtures.sh`
-# seeds them offline, and a preflight prerequisite fails when one is absent.
-# Where a candidate has no anchor, create one by adding the dependency to an
-# existing fixture rather than inventing a literal here.
+# Preflight checks the Hex cache against `mix.lock` files under
+# `crates/dreamvm-cli/tests/fixtures`. It can run `scripts/seed-hex-fixtures.sh`
+# online to prepare that cache for offline CLI fixture tests.
 #
 # ## Why `claims` is recorded but not tested
 #
@@ -50,11 +43,8 @@
 # as a second OTP, which is the deferred matrix tier in `otp-matrix.toml`.
 
 [package.rustler]
-# Every case crosses the Rust<->BEAM boundary DREAM implements entirely itself
-# -- the one surface no OTP suite reaches at any point. It also REDUCES
-# maintenance: `examples/ported-nif` carries ~4,400 lines of hand-written
-# corpus that is the in-house twin of this suite. Keep that example; it covers
-# the DREAM-native leg upstream has no concept of.
+# This suite exercises Rustler's Rust/BEAM boundary. The in-tree
+# `examples/ported-nif` corpus also covers DREAM's statically linked Rustler path.
 repo = "https://github.com/rusterlium/rustler"
 tag = "rustler-0.37.4"
 commit = "0370e411a1fd2f69d9a95b54e56aadc29d241dac"
@@ -75,18 +65,8 @@ paths = [
 runner = "exunit-mix"
 anchor = { file = "crates/dreamvm-rustler-shim/Cargo.toml", field = "package.version", rule = "rustler-{version}" }
 claims = { otp = ">= 24", elixir = ">= 1.14" }
-# What we actually saw, which is not what the package claims. Against the
-# pinned OTP 29 the NIF crates fail to build on BOTH engines:
-#
-#   error: the package 'rustler_test' does not contain this feature:
-#          nif_version_2_18
-#
-# OTP 29 raised the NIF version to 2.18 and rustler 0.37.4 knows up to 2.17, so
-# `>= 24` is optimistic at the top end. Failing identically on C BEAM and DREAM
-# is the two-engine run doing its job: this is upstream version skew, recorded
-# once, with no DREAM investigation opened. It resolves when the shim tracks a
-# rustler release that knows 2.18 -- and because `tag` is anchored to the
-# shim's version, that bump moves this entry automatically.
+# In this run both engines hit the same build error. OTP 29 requested NIF
+# version 2.18 and Rustler 0.37.4 supported up to 2.17.
 observed = { otp = "29.0.5", elixir = "1.20.3", result = "does not build: nif_version_2_18" }
 tier = "recipe"
 
@@ -110,11 +90,8 @@ tier = "recipe"
 anchor = { file = "crates/dreamvm-cli/tests/fixtures/build-projects/gleam/app/manifest.toml", field = "gleam_otp", rule = "v{version}" }
 
 [package.phoenix]
-# The strongest adoption-readiness argument of any candidate, and the weakest
-# per-case VM signal -- which is exactly what `recipe` tier is for. Its
-# `test/test_helper.exs` starts `plug_cowboy`, so it drags in cowboy and ranch:
-# an HTTP stack DREAM has never run, because the acceptance app is
-# Bandit/thousand_island.
+# Its `test/test_helper.exs` starts `plug_cowboy`, so the suite also exercises
+# cowboy and ranch; the acceptance app uses Bandit.
 repo = "https://github.com/phoenixframework/phoenix"
 tag = "v1.8.17"
 commit = "bd8b91c97c3e3b657fa29f81f7287461e6d34c9e"
@@ -126,26 +103,7 @@ runner = "exunit-mix"
 # anchor reader takes `field` as the package name there.
 anchor = { file = "acceptance/phoenix_app/mix.lock", field = "phoenix", rule = "v{version}" }
 claims = { otp = ">= 24", elixir = ">= 1.15" }
-# First run, and the tier's first genuinely asymmetric ecosystem result:
-#
-#   cbeam: Result: 1059 passed (11 doctests, 1048 tests), 33 excluded
-#   dream: ** (ArgumentError) could not register #PID<0.37.0> with name
-#          :standard_error because it is not alive, the name is already taken,
-#          or it has already been given another name
-#
-# ExUnit's capture machinery swaps :standard_error to a capture device and then
-# restores the original process; the restore fails on DREAM. Plain
-# register/unregister/re-register semantics were checked against OTP first and
-# match exactly, including the badarg for renaming an already-named process --
-# so the difference is not register/2 itself and is not yet isolated.
-#
-# 1059 of 1059 on C BEAM is what makes this attributable: the suite is not
-# flaky, and the asymmetry is DREAM's.
-# Superseded. The `:standard_error` failure was DREAM's `register/2` refusing a
-# live process owned by a sibling scheduler; ExUnit's `CaptureServer` restores
-# the device from whichever process drains the capture, so it hit that
-# constantly. Fixed, and Phoenix now runs to completion with attributable
-# per-case results -- which is exactly the point at which per-case recording
-# earns its keep, so this is `baselined` rather than `recipe`.
+# This run follows the fix for an earlier `register/2` defect that blocked
+# ExUnit's `:standard_error` restore.
 observed = { otp = "29.0.5", elixir = "1.20.3", result = "runs to completion on both engines; per-case verdicts recorded" }
 tier = "baselined"

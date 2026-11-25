@@ -23,25 +23,26 @@ If you are a Rust developer familiar with Tokio, think of DREAM as a runtime
 that gives every task a stable identity (pid), a dedicated message queue
 (mailbox), and a policy for what happens when it fails (supervisor). Tokio
 tasks share memory, so a panic in one can leave shared state inconsistent for
-the rest; DREAM processes share nothing, which is what makes restarting one a
-complete repair.
+the rest. DREAM keeps each process's VM-managed state separate, so a restart
+resets everything the VM owns for that process. Native Rust code remains
+responsible for any host state it shares.
+See [trust and isolation](docs/concepts/trust-and-isolation.md).
 
 ### What makes this different
 
-Existing approaches to combining Rust and BEAM (NIFs, ports, and sidecars) all
-keep Rust outside the process model, so it cannot be supervised, linked, or
-addressed by pid. DREAM puts Rust code inside it, compiled as safe Rust on top
-of DREAM's micro-core VM.
+A NIF runs inside its caller's BEAM process, a BEAM port connects to an external
+program, and a sidecar runs as a separate service. DREAM can run Rust code as a
+BEAM process with its own pid and mailbox.
 
-|                      | NIF       | Port      | Sidecar   | DREAM    |
-|----------------------|-----------|-----------|-----------|----------|
-| Has a pid            | No (host) | No        | No        | Yes      |
-| Own mailbox          | No        | Binary    | No        | Yes      |
-| Links and monitors   | No        | Exit only | No        | Yes      |
-| Supervisor restarts  | No        | Yes       | External  | Yes      |
-| Crash isolation      | None      | OS proc   | Network   | Process  |
-| Call overhead        | ~0        | Pipe      | Network   | Message  |
-| Distribution         | No        | No        | Manual    | Built-in |
+|                      | NIF       | Port       | Sidecar   | DREAM    |
+|----------------------|-----------|------------|-----------|----------|
+| Has a pid            | No (host) | No         | No        | Yes      |
+| Own mailbox          | No        | No         | No        | Yes      |
+| Links and monitors   | No        | Yes (port) | No        | Yes      |
+| Supervisor restarts  | No        | Yes        | External  | Yes      |
+| Crash isolation      | None      | OS proc    | Network   | Process  |
+| Call overhead        | ~0        | Pipe       | Network   | Message  |
+| Distribution         | No        | No         | Manual    | Built-in |
 
 What you can build with DREAM:
 
@@ -62,12 +63,10 @@ What you can build with DREAM:
   chains, survive crashes with deterministic side-effect replay, and migrate
   cleanly across cluster nodes. See the
   [durable grains guide](docs/guides/durable-grains.md).
-- **Capability-gated script sandboxes.** Run untrusted or multi-tenant Erlang
-  and Elixir rules inside a Rust application with explicit capability allowlists
-  plus hard CPU, memory, atom, and virtual I/O limits. See the
-  [script sandbox guide](docs/guides/script-sandbox.md). The sandbox limits
-  what BEAM bytecode can call and consume inside your process; it is not an OS
-  security boundary, so run hostile native code in a separate OS process.
+- **Capability-gated script sandboxes.** Evaluate BEAM rules in Rust with a
+  capability allowlist, execution fuel, and quotas on resources tracked by the
+  VM. Use a separate, OS-sandboxed process for hostile native code. See the
+  [script sandbox guide](docs/guides/script-sandbox.md).
 - **Deterministic cluster simulation and time-travel debugging.** Reproduce
   multi-node races on a single thread with virtual time and automatic failure
   shrinking (`dreamvm test --sim`), step backward through failures in a
@@ -113,7 +112,8 @@ cargo run --manifest-path examples/native-counter/Cargo.toml
 The [complete program](examples/native-counter/) starts DREAM inside a Rust
 application, spawns a typed Rust *gen server* (a long-lived process that owns
 some state and answers requests, the BEAM's standard building block), and calls
-it through the public SDK:
+it through the public SDK. The caller below uses the example's imports and
+service types.
 
 ```rust
 let vm = Vm::start_blocking(VmConfig::new())?;
@@ -126,6 +126,7 @@ let count: Count = counter.call_blocking(
     Increment { by: 42 },
     std::time::Duration::from_secs(2),
 )?;
+assert_eq!(count.value, 42);
 
 assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 ```
@@ -212,7 +213,7 @@ directly to a scenario:
 | Use an existing Tokio runtime | [Tokio host](examples/tokio-host/) | Async startup, calls, and shutdown while DREAM borrows your application's Tokio runtime. |
 | Choose between async, thread, and fiber processes | [Process homes](examples/process-homes/) | One typed protocol running across all three native process styles with a bounded thread ceiling. |
 | Model keyed entities with durable virtual actors | [Durable grains](examples/durable-grains/) | Keyed virtual actors that wake on demand, survive crashes with deterministic side-effect replay, run durable reminders, and migrate schemas. |
-| Evaluate untrusted BEAM rules synchronously | [Script sandbox](examples/script-sandbox/) | Synchronous BEAM rule evaluation on the calling thread with strict capability allowlists, CPU fuel limits, and memory quotas. |
+| Evaluate BEAM rules synchronously | [Script sandbox](examples/script-sandbox/) | BEAM rule evaluation on the calling thread with capability allowlists, execution fuel, and VM memory quotas. |
 | Call Erlang or Elixir functions from Rust | [Calling BEAM](examples/calling-beam/) | Typed imports and dynamic eval across all process homes, deferred replies, and typed Rust failure handling. |
 | Call Erlang from Rust and Rust from Erlang | [Embedded rules](examples/embedded-rules/) | A small Erlang application compiled and embedded by Cargo into a standalone Rust binary. |
 | Develop and reload Elixir from a Rust host | [Embedded Elixir](examples/embedded-elixir/) | Filesystem-backed Elixir code hot-reloading live while calling a typed Rust service on owned or borrowed Tokio runtimes. |
@@ -235,7 +236,8 @@ See the [assembly guide](docs/guides/assembly.md) and
 ## Run Erlang and Elixir
 
 A default source build includes the Erlang and Elixir standard libraries. Build
-it and run the committed factorial fixture:
+it and run the committed factorial fixture. The executable path below assumes
+Cargo's default `target` directory.
 
 ```console
 mise install
@@ -291,10 +293,9 @@ default.
 For the verified end-to-end scenarios and the test or example that proves each,
 see [What works end-to-end today](docs/reference/what-works.md).
 
-Read [known limitations](docs/reference/known-limitations.md) before evaluating DREAM for
-a real deployment. Compatibility claims should be backed by a differential or
-acceptance test; differences from the pinned OTP behavior are bugs unless they
-are documented additive extensions.
+DREAM aims to match observable behavior on the pinned OTP release. See
+[OTP implementation differences](docs/reference/otp-implementation-differences.md)
+and [known limitations](docs/reference/known-limitations.md) before deploying.
 
 ## Documentation
 
@@ -323,8 +324,9 @@ just preflight
 `just gate` checks integrated candidates before landing; `just preflight` runs
 the full local CI sweep (preparing and verifying release prerequisites, then
 running the workspace build, nextest suite, doctests, Rust SDK consumer modes,
-launcher differential, and integrity checks). A fresh checkout needs one
-toolchain setup command before the first preflight:
+launcher differential, and integrity checks). On a fresh checkout, install the
+pinned tools first. Preflight can download missing packages for offline fixture
+tests.
 
 ```console
 mise install
