@@ -70,6 +70,7 @@ thread_local! {
 /// Returns the current upper-bound watermark of claimed local reference IDs.
 ///
 /// Any local reference ID issued before this call is strictly `< current_ref_id_watermark()`.
+/// The watermark advances in blocks of 4096 IDs.
 #[inline]
 #[must_use]
 pub fn current_ref_id_watermark() -> u64 {
@@ -78,17 +79,18 @@ pub fn current_ref_id_watermark() -> u64 {
 
 /// Advances the process-wide local reference generator past `min_next` so every
 /// subsequent [`alloc_ref_id`] on any thread returns an ID `>= min_next`.
+///
+/// # Panics
+///
+/// Panics if rounding `min_next` up to a block leaves no unclaimed ID space.
 pub fn advance_ref_id_past(min_next: u64) {
     if min_next == 0 {
         return;
     }
-    let aligned = min_next
-        .saturating_add(BLOCK - 1)
-        .checked_and_not(BLOCK - 1)
-        .max(BLOCK);
+    let aligned = (min_next.saturating_add(BLOCK - 1) & !(BLOCK - 1)).max(BLOCK);
     assert!(
         aligned < REF_ID_LIMIT,
-        "snapshot reference id watermark exceeds local reference id space"
+        "reference id watermark exceeds local reference id space"
     );
     MIN_REF_ID_FLOOR.fetch_max(min_next, Ordering::AcqRel);
     NEXT_BLOCK.fetch_max(aligned, Ordering::AcqRel);
@@ -100,18 +102,11 @@ pub fn advance_ref_id_past(min_next: u64) {
     });
 }
 
-trait CheckedBitAndNot {
-    fn checked_and_not(self, mask: Self) -> Self;
-}
-
-impl CheckedBitAndNot for u64 {
-    #[inline(always)]
-    fn checked_and_not(self, mask: Self) -> Self {
-        self & !mask
-    }
-}
-
 /// Returns a fresh local reference id, unique within the OS process.
+///
+/// # Panics
+///
+/// Panics when the local reference ID space is exhausted.
 #[inline]
 #[must_use]
 pub fn alloc_ref_id() -> u64 {
@@ -122,29 +117,41 @@ pub fn alloc_ref_id() -> u64 {
             range.set((next + 1, end));
             return next;
         }
-        let start = claim_block(floor);
-        range.set((start + 1, start + BLOCK));
+        let (start, end) = claim_block(&NEXT_BLOCK, floor);
+        range.set((start + 1, end));
         start
     })
 }
 
 #[cold]
-fn claim_block(floor: u64) -> u64 {
-    loop {
-        let start = NEXT_BLOCK.fetch_add(BLOCK, Ordering::AcqRel);
-        // At a billion references per second the id space lasts more than half a year
-        // of uptime; running out is an implementation limit, not a recoverable state.
-        assert!(start < REF_ID_LIMIT, "local reference id space exhausted");
-        if start + BLOCK > floor {
-            return start.max(floor);
-        }
-    }
+fn claim_block(cursor: &AtomicU64, floor: u64) -> (u64, u64) {
+    // A restore may publish its floor before advancing the block cursor.
+    let floor_block = floor & !(BLOCK - 1);
+    let previous = cursor
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+            let start = next.max(floor_block);
+            (start < REF_ID_LIMIT).then_some(start + BLOCK)
+        })
+        .expect("local reference id space exhausted");
+    let start = previous.max(floor_block);
+    // Clipping the start leaves the exclusive end of the claimed block intact.
+    (start.max(floor), start + BLOCK)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn claims_do_not_overlap_when_the_floor_is_published_first() {
+        let cursor = AtomicU64::new(BLOCK);
+        let floor = 3 * BLOCK + 1;
+        let (first, end) = claim_block(&cursor, floor);
+        let (second, _) = claim_block(&cursor, floor);
+        assert_eq!(first, floor);
+        assert_eq!(end, second, "clipped block overlaps its neighbor");
+    }
 
     #[test]
     fn reference_numbers_follow_otp_and_read_back() {
