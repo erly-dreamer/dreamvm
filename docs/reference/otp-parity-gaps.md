@@ -169,6 +169,12 @@ Every known live deviation follows, grouped by classification.
   `{erlang,spawn_opt,2,[]}` frame; matching that top frame needs a synthetic
   wrapper frame the shared error builder cannot insert yet.
 
+- **Binary match units above 255.** `erlc` output that matches a binary with
+  `unit:256` (for example `<<X:N/binary-unit:256, _/bits>>`) fails to load with
+  an implementation-limit error, where OTP matches a 256-bit segment. The loader
+  descriptor holds the unit in one byte; widening it also widens the snapshot
+  fields that carry it.
+
 - **Unbound processes on an offline scheduler.** When
   `erlang:system_flag(schedulers_online, N)` takes a scheduler offline, its
   unbound processes keep running there, where OTP migrates them to an online

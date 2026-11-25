@@ -38,6 +38,18 @@ fn fixture_beam_path(name: &str) -> PathBuf {
 }
 
 #[test]
+fn binary_match_unit_256_exceeds_the_compact_descriptor() {
+    let bytes = std::fs::read(fixture_beam_path("loader_binary_unit_256")).unwrap();
+    assert!(matches!(
+        load_beam_module(&bytes, &AtomTable::with_bootstrap()),
+        Err(BeamLoadError::ImplementationLimit {
+            op: "bs_get_binary2",
+            what: "unit",
+        })
+    ));
+}
+
+#[test]
 fn external_fun_names_use_the_loader_atom_policy() {
     let _guard = CODE_ORIGIN_LOCK.lock().unwrap();
     let bytes = std::fs::read(fixture_beam_path("convergence_apply_identity")).unwrap();

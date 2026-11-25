@@ -44,6 +44,8 @@ use crate::{
 };
 
 const FLATMAP_LITERAL_LIMIT: usize = 32;
+// OTP's executable loader bounds Y operands by MAX_REG (beam_file.c).
+const MAX_Y_REGS: u32 = 1024;
 
 #[derive(Debug)]
 pub enum BeamLoadError {
@@ -181,6 +183,8 @@ fn extract_executable_line_operands(insn: &DisasmInsn) -> Option<(u32, u32)> {
 /// accounted under `OriginAlloc<Code>` with `LitT` materialized in `SPACE_LITERAL`.
 /// The caller's atom admission policy applies to both atom-table entries and
 /// literal names, including the module and function names of external funs.
+/// Bit-syntax match instructions that need an eight-bit unit field reject
+/// larger units with [`BeamLoadError::ImplementationLimit`].
 pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, BeamLoadError> {
     load_beam_module_with(bytes, atoms, LoadOptions::default())
 }
@@ -929,11 +933,11 @@ fn insn_word_count(
             Ok(items.len())
         }
         "call_last" | "call_ext_last" => {
-            let dealloc = extract_u32(insn.args.get(2), insn.op.name, "dealloc")?;
+            let dealloc = tail_dealloc(insn.args.get(2), insn.op.name)?;
             Ok(if dealloc > 0 { 2 } else { 1 })
         }
         "apply_last" => {
-            let dealloc = extract_u32(insn.args.get(1), "apply_last", "dealloc")?;
+            let dealloc = tail_dealloc(insn.args.get(1), "apply_last")?;
             Ok(if dealloc > 0 { 2 } else { 1 })
         }
         "allocate_heap" | "allocate_heap_zero" => {
@@ -1321,10 +1325,7 @@ impl<'a> LowerCtx<'a> {
                 Ok(Reg16::x(*idx as u16))
             }
             Operand::YReg(idx) => {
-                let y = u16::try_from(*idx).map_err(|_| BeamLoadError::RegOutOfRange {
-                    kind: "Y",
-                    index: *idx,
-                })?;
+                let y = y_reg_index(*idx)?;
                 Ok(Reg16::y(y))
             }
             Operand::TypedReg { reg, .. } => Self::unwrap_reg(reg, op_name),
@@ -1365,12 +1366,7 @@ impl<'a> LowerCtx<'a> {
                 Ok(Op16::x_reg(*idx as u16))
             }
             Operand::YReg(idx) => {
-                let y = u16::try_from(*idx).ok().filter(|&v| v < 0x4000).ok_or(
-                    BeamLoadError::RegOutOfRange {
-                        kind: "Y",
-                        index: *idx,
-                    },
-                )?;
+                let y = y_reg_index(*idx)?;
                 Ok(Op16::y_reg(y))
             }
             Operand::TypedReg { reg, .. } => self.lower_operand_ref(reg, op_name),
@@ -1614,8 +1610,7 @@ impl<'a> LowerCtx<'a> {
 
     /// `code:get_debug_info/1`'s literal list. Each entry's map keeps OTP's key
     /// order, `frame_size, vars, calls`, which `MAP3` in `code_get_debug_info_1`
-    /// stores as given rather than in map-key order, so it prints and compares
-    /// as OTP's does.
+    /// stores as given. This preserves the debug map's presentation order.
     fn materialize_debug_info(
         &mut self,
         entries: &[crate::debug_info::DebugInfoEntry],
@@ -1650,7 +1645,6 @@ impl<'a> LowerCtx<'a> {
         Ok(list)
     }
 
-    /// Sorts literal map pairs into map-key order; `false` when two keys are equal.
     /// Appends an ordinary tuple to the literal area; `{}` is the immediate empty tuple.
     fn push_lit_tuple(&mut self, elems: &[RawWord]) -> RawWord {
         if elems.is_empty() {
@@ -1662,6 +1656,7 @@ impl<'a> LowerCtx<'a> {
         RawWord::direct(TAG_TUPLE, SPACE_LITERAL, idx)
     }
 
+    /// Sorts literal map pairs into map-key order. Returns `false` for duplicate keys.
     fn sort_lit_map_pairs(&self, kv: &mut [(RawWord, RawWord)]) -> bool {
         if kv.len() < 2 {
             return true;
@@ -2090,7 +2085,7 @@ impl<'a> LowerCtx<'a> {
             "call_last" => {
                 let arity = extract_arity(args.first(), op)?;
                 let lbl = extract_label(args.get(1), op)?;
-                let dealloc = extract_u32(args.get(2), op, "dealloc")? as u16;
+                let dealloc = tail_dealloc(args.get(2), op)?;
                 let target_pc = self.resolve_label(lbl)?;
                 if dealloc > 0 {
                     self.insns
@@ -2115,7 +2110,7 @@ impl<'a> LowerCtx<'a> {
             "call_ext_last" => {
                 let arity = extract_arity(args.first(), op)?;
                 let (m, f, a) = self.extract_ext_func(args.get(1), op)?;
-                let dealloc = extract_u32(args.get(2), op, "dealloc")? as u16;
+                let dealloc = tail_dealloc(args.get(2), op)?;
                 let ext_idx = self.intern_ext_call(m, f, a);
                 if dealloc > 0 {
                     self.insns
@@ -2523,14 +2518,11 @@ impl<'a> LowerCtx<'a> {
             }
 
             "nif_start" => {
+                let func_idx = u16_field(func_idx, op, "function index")?;
                 let bif_ic_idx = self.bif_ic_keys.len() as u32;
                 self.bif_ic_keys.push((self.mod_atom as u64) << 32);
-                self.insns.push(Insn::pack_ri32(
-                    Opcode::BNop,
-                    1,
-                    func_idx as u16,
-                    bif_ic_idx,
-                ));
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BNop, 1, func_idx, bif_ic_idx));
             }
 
             "on_load" | "fclearerror" | "fcheckerror" => {
@@ -2628,7 +2620,7 @@ impl<'a> LowerCtx<'a> {
 
             "apply_last" => {
                 let arity = extract_arity(args.first(), op)?;
-                let dealloc = extract_u32(args.get(1), op, "dealloc")? as u16;
+                let dealloc = tail_dealloc(args.get(1), op)?;
                 if dealloc > 0 {
                     self.insns
                         .push(Insn::pack_rrr(Opcode::BDeallocate, 0, dealloc, 0, 0));
@@ -2968,7 +2960,7 @@ impl<'a> LowerCtx<'a> {
                         op: BsGeneralOp::Int {
                             ctx,
                             size_units,
-                            unit: unit.min(255) as u8,
+                            unit: compact_match_unit(unit, op)?,
                             signed,
                             little,
                             dst,
@@ -2983,7 +2975,7 @@ impl<'a> LowerCtx<'a> {
                 let fail_lbl = extract_label(args.first(), op)?;
                 let fail_pc = self.resolve_label(fail_lbl)?;
                 let ctx = self.lower_src_op(args.get(1), op)?;
-                let unit = extract_u32(args.get(4), op, "unit")?.min(255) as u8;
+                let unit = compact_match_unit(extract_u32(args.get(4), op, "unit")?, op)?;
                 let dst = self.lower_dst_reg(args.get(6), op)?;
                 if matches!(args.get(3), Some(Operand::UOverflow(_))) {
                     self.emit_bs_never_matches(fail_pc);
@@ -3103,7 +3095,7 @@ impl<'a> LowerCtx<'a> {
                 let fail_lbl = extract_label(args.first(), op)?;
                 let fail_pc = self.resolve_label(fail_lbl)?;
                 let ctx = self.lower_src_op(args.get(1), op)?;
-                let unit = extract_u32(args.get(4), op, "unit")?.min(255) as u8;
+                let unit = compact_match_unit(extract_u32(args.get(4), op, "unit")?, op)?;
                 let (_, little) = parse_bs_flags(args.get(5), op)?;
                 let dst = self.lower_dst_reg(args.get(6), op)?;
                 if matches!(args.get(3), Some(Operand::UOverflow(_))) {
@@ -3425,7 +3417,10 @@ impl<'a> LowerCtx<'a> {
                     i += 5;
                 }
                 "binary" => {
-                    let unit = extract_u32(items.get(i + 3), "bs_match", "unit")?.min(255) as u8;
+                    let unit = compact_match_unit(
+                        extract_u32(items.get(i + 3), "bs_match", "unit")?,
+                        "bs_match",
+                    )?;
                     let dst = self.lower_dst_reg(items.get(i + 4), "bs_match")?;
                     match items.get(i + 2) {
                         Some(Operand::Atom(Some(a))) if a.as_str() == "all" => {
@@ -4098,6 +4093,21 @@ fn extract_alloc_words(arg: Option<&Operand>, op: &'static str) -> Result<u32, B
     }
 }
 
+fn y_reg_index(index: u32) -> Result<u16, BeamLoadError> {
+    if index >= MAX_Y_REGS {
+        return Err(BeamLoadError::RegOutOfRange { kind: "Y", index });
+    }
+    Ok(index as u16)
+}
+
+fn tail_dealloc(arg: Option<&Operand>, op: &'static str) -> Result<u16, BeamLoadError> {
+    u16_field(extract_u32(arg, op, "dealloc")?, op, "dealloc")
+}
+
+fn compact_match_unit(unit: u32, op: &'static str) -> Result<u8, BeamLoadError> {
+    u8::try_from(unit).map_err(|_| BeamLoadError::ImplementationLimit { op, what: "unit" })
+}
+
 /// A 16-bit instruction field, or [`BeamLoadError::ImplementationLimit`] for a value
 /// OTP accepts that the field cannot hold.
 fn u16_field(value: u32, op: &'static str, what: &'static str) -> Result<u16, BeamLoadError> {
@@ -4401,5 +4411,92 @@ fn write_canonical_etf(out: &mut String, term: &Term) {
             let _ = write!(out, "m({})", rendered.join(","));
         }
         _ => out.push_str("unsupported()"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_beam::disasm::Opcode as BeamOpcode;
+
+    fn instruction(name: &'static str, args: Vec<Operand>) -> DisasmInsn {
+        DisasmInsn {
+            op: BeamOpcode {
+                num: 0,
+                name,
+                arity: args.len() as u8,
+                deprecated: false,
+            },
+            args,
+            location: None,
+        }
+    }
+
+    #[test]
+    fn destination_y_register_respects_otp_index_limit() {
+        assert_eq!(
+            LowerCtx::unwrap_reg(&Operand::YReg(1023), "move")
+                .unwrap()
+                .index(),
+            1023
+        );
+        for index in [1024, 32768] {
+            assert!(matches!(
+                LowerCtx::unwrap_reg(&Operand::YReg(index), "move"),
+                Err(BeamLoadError::RegOutOfRange { kind: "Y", index: actual }) if actual == index
+            ));
+        }
+    }
+
+    #[test]
+    fn tail_frame_count_must_fit_before_sizing_or_lowering() {
+        let atoms = AtomTable::with_bootstrap();
+        let labels = HashMap::from([(1, 0)]);
+        let mut ctx = LowerCtx::new(0, &atoms, &labels);
+        for (name, args) in [
+            (
+                "call_last",
+                vec![Operand::U(0), Operand::Label(1), Operand::U(65536)],
+            ),
+            (
+                "call_ext_last",
+                vec![
+                    Operand::U(0),
+                    Operand::ExtFunc {
+                        module: erly_symbols::Atom::from_utf8(b"erlang").unwrap(),
+                        function: erly_symbols::Atom::from_utf8(b"self").unwrap(),
+                        arity: 0,
+                    },
+                    Operand::U(65536),
+                ],
+            ),
+            ("apply_last", vec![Operand::U(0), Operand::U(65536)]),
+        ] {
+            let insn = instruction(name, args);
+            assert!(matches!(
+                insn_word_count(&insn, LoadOptions::default(), false),
+                Err(BeamLoadError::ImplementationLimit { op, what: "dealloc" }) if op == name
+            ));
+            assert!(matches!(
+                ctx.lower_one(&insn, 0, None),
+                Err(BeamLoadError::ImplementationLimit { op, what: "dealloc" }) if op == name
+            ));
+        }
+    }
+
+    #[test]
+    fn nif_start_keeps_its_own_function_index() {
+        let atoms = AtomTable::with_bootstrap();
+        let labels = HashMap::new();
+        let mut ctx = LowerCtx::new(0, &atoms, &labels);
+        let insn = instruction("nif_start", Vec::new());
+        assert!(ctx.lower_one(&insn, u32::from(u16::MAX), None).is_ok());
+        assert!(matches!(
+            ctx.lower_one(&insn, u32::from(u16::MAX) + 1, None),
+            Err(BeamLoadError::ImplementationLimit {
+                op: "nif_start",
+                what: "function index"
+            })
+        ));
     }
 }
