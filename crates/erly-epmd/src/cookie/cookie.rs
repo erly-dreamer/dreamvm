@@ -21,7 +21,7 @@ use crate::cookie::error::{CookieError, FileKind};
 /// file so the OTP permission and content checks cannot be bypassed.
 /// Callers with a cookie from a flag or environment variable should
 /// pass it directly to the distribution layer as an [`Atom`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Cookie(Atom);
 
 impl Cookie {
@@ -36,11 +36,17 @@ impl Cookie {
     }
 }
 
+impl std::fmt::Debug for Cookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The cookie is an authentication secret; the wrapped atom's
+        // own Debug prints its full string, so neither impl forwards.
+        f.write_str("Cookie(<redacted>)")
+    }
+}
+
 impl std::fmt::Display for Cookie {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Cookies are an authentication secret; never print the
-        // body in Display. Debug renders the wrapped atom for
-        // dev-time inspection.
+        // Cookies are an authentication secret; never print the body.
         f.write_str("Cookie(<redacted>)")
     }
 }
@@ -146,25 +152,7 @@ fn read_default_ignore_perms_with(
 /// On Windows permission bits have no meaning; this function and
 /// [`read_from_path`] behave identically.
 pub fn read_from_path_ignore_perms(path: &Path) -> Result<Cookie, CookieError> {
-    let metadata = std::fs::metadata(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            CookieError::NotFound
-        } else {
-            CookieError::Io { source: e }
-        }
-    })?;
-    let ft = metadata.file_type();
-    if !ft.is_file() {
-        let kind = classify_file_type(ft);
-        return Err(CookieError::NotRegularFile { kind });
-    }
-
-    // Permission check intentionally skipped.
-
-    let bytes = std::fs::read(path).map_err(|e| CookieError::Io { source: e })?;
-    let body = validate_cookie_bytes(&bytes)?;
-    let atom = Atom::from_utf8(&body).map_err(|source| CookieError::AtomConstruction { source })?;
-    Ok(Cookie(atom))
+    read_cookie_file(path, true)
 }
 
 /// Read the cookie from an explicit filesystem path.
@@ -173,46 +161,86 @@ pub fn read_from_path_ignore_perms(path: &Path) -> Result<Cookie, CookieError> {
 /// Use this for release deployments, container setups, or override
 /// flags that materialise the cookie to a known file.
 pub fn read_from_path(path: &Path) -> Result<Cookie, CookieError> {
-    // 1. Stat the path, following symlinks. OTP uses
-    //    `file:raw_read_file_info` (stat, not lstat) so symlinks are
-    //    resolved before any type or permission check -- a symlink
-    //    pointing at a valid regular cookie file is accepted. The
-    //    `check_attributes` guard (`Type =/= regular`) then applies to
-    //    the resolved target, not the link itself.
-    let metadata = std::fs::metadata(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            CookieError::NotFound
-        } else {
-            CookieError::Io { source: e }
-        }
-    })?;
-    let ft = metadata.file_type();
-    if !ft.is_file() {
-        let kind = classify_file_type(ft);
-        return Err(CookieError::NotRegularFile { kind });
+    read_cookie_file(path, false)
+}
+
+/// Validate and read the cookie at `path` through the opened handle.
+///
+/// OTP checks attributes on a path stat and then opens the path again
+/// (`auth.erl:479-516`), so the two observations can disagree about
+/// which object supplies the bytes. DREAM first rejects non-regular
+/// targets by stat -- following symlinks, exactly as OTP's
+/// `raw_read_file_info` does -- so discovery never *opens* one:
+/// `File::open` on a FIFO blocks until a writer appears and would hang
+/// startup. The open handle's fstat then remains the authority for the
+/// mode, and the body is read through that same handle, so the
+/// predicates bind to the object supplying the bytes.
+///
+/// `skip_owner_only` selects the explicit warn-and-continue policy:
+/// the owner-only Unix mode guard is skipped, every other check still
+/// applies.
+fn read_cookie_file(path: &Path, skip_owner_only: bool) -> Result<Cookie, CookieError> {
+    // 1. Stat the path and reject non-regular targets before opening,
+    //    the check OTP's `check_attributes` performs (`Type =/=
+    //    regular`). A missing path is classified here too.
+    let metadata = std::fs::metadata(path).map_err(classify_open_error)?;
+    if !metadata.is_file() {
+        return Err(CookieError::NotRegularFile {
+            kind: classify_file_type(metadata.file_type()),
+        });
     }
 
-    // 2. Unix: validate owner-only permissions on the resolved target.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = metadata.permissions().mode();
-        if mode & 0o077 != 0 {
-            return Err(CookieError::BadPermissions { mode });
+    // 2. Open the file and fstat it: this handle's metadata is the
+    //    authority for everything read below.
+    let mut file = std::fs::File::open(path).map_err(classify_open_error)?;
+    let metadata = file.metadata().map_err(|e| CookieError::Io { source: e })?;
+
+    //    The type check repeats on the open handle: the fstat is the
+    //    authority for what the bytes below are read from, so a target
+    //    swapped between the stat and the open is still caught here.
+    if !metadata.is_file() {
+        return Err(CookieError::NotRegularFile {
+            kind: classify_file_type(metadata.file_type()),
+        });
+    }
+
+    // 3. Unix: validate owner-only permissions on the open file.
+    if !skip_owner_only {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode();
+            if mode & 0o077 != 0 {
+                return Err(CookieError::BadPermissions { mode });
+            }
         }
     }
 
-    // 3. Read file contents.
-    let bytes = std::fs::read(path).map_err(|e| CookieError::Io { source: e })?;
+    // 4. Read the body through the validated handle. `read_to_end`
+    //    grows the buffer with `try_reserve` and reports a typed error,
+    //    so a huge or sparse file cannot abort the process.
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| CookieError::Io { source: e })?;
 
-    // 4. Validate body per OTP check_cookie/check_cookie1 rules.
+    // 5. Validate body per OTP check_cookie/check_cookie1 rules.
     let body = validate_cookie_bytes(&bytes)?;
 
-    // 5. Construct Atom from body bytes.
+    // 6. Construct Atom from body bytes.
     let atom = Atom::from_utf8(&body).map_err(|source| CookieError::AtomConstruction { source })?;
 
-    // 6. Wrap and return.
     Ok(Cookie(atom))
+}
+
+/// Project an open failure onto the typed cookie errors: absence is
+/// [`CookieError::NotFound`], everything else is I/O.
+fn classify_open_error(e: std::io::Error) -> CookieError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        CookieError::NotFound
+    } else {
+        CookieError::Io { source: e }
+    }
 }
 
 /// Read the Erlang cookie if it exists; create it if it does not.
@@ -303,7 +331,7 @@ fn ensure_default_with(
 /// use [`ensure_default`].
 pub fn create_at_path(path: &Path) -> Result<Cookie, CookieError> {
     let cookie_str = gen_cookie_string();
-    write_cookie_file(path, cookie_str.as_bytes())?;
+    write_cookie_file(path, cookie_str.as_bytes(), true)?;
     // Parse through the normal reader to get the Cookie value and to
     // double-check our own output.
     read_from_path(path)
@@ -319,28 +347,59 @@ fn gen_cookie_string() -> String {
         .collect()
 }
 
-/// Write `content` to `path` and set Unix mode `0o400`.
-fn write_cookie_file(path: &Path, content: &[u8]) -> Result<(), CookieError> {
+/// Write `content` to `path` at Unix mode `0o400`, keeping the
+/// permission decision bound to the one open file.
+///
+/// With `replace` an existing file is truncated and rewritten; without
+/// it the create is exclusive and an existing path is left untouched.
+/// The file is created owner-only (`OpenOptions::mode` applies at
+/// creation), and the mode is then always tightened through the open
+/// handle before any byte is written: `mode()` is subject to the
+/// process umask, and an incumbent being replaced keeps its old mode at
+/// `open`. No credential byte is ever stored under broader access than
+/// owner-only, matching OTP's explicit `raw_write_file_info` mode set
+/// (`auth.erl:542-560`).
+fn write_cookie_file(path: &Path, content: &[u8], replace: bool) -> Result<(), CookieError> {
+    use std::io::Write as _;
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         std::fs::create_dir_all(parent).map_err(|e| CookieError::Io { source: e })?;
     }
-    std::fs::write(path, content).map_err(|e| CookieError::Io { source: e })?;
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .write(true)
+        .create(replace)
+        .create_new(!replace)
+        .truncate(replace);
     #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o400);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| CookieError::Io { source: e })?;
+    #[cfg(unix)]
+    {
+        // `mode()` is subject to the umask, so always tighten the mode
+        // through the open handle before any byte is written.
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))
             .map_err(|e| CookieError::Io { source: e })?;
     }
+    file.write_all(content)
+        .map_err(|e| CookieError::Io { source: e })?;
     Ok(())
 }
 
 /// Classify a non-regular file type for error reporting.
 ///
-/// Called only with metadata from `fs::metadata` (stat), which has already
-/// followed symlinks; `ft.is_symlink()` is always false here.
+/// Called with metadata from either cookie-file observation: the
+/// pre-open stat of the path or the open handle's fstat. Both resolve
+/// symlinks, so the `FileType` is the resolved target and
+/// `ft.is_symlink()` is always false here.
 fn classify_file_type(ft: std::fs::FileType) -> FileKind {
     if ft.is_dir() {
         return FileKind::Directory;
@@ -365,8 +424,12 @@ fn classify_file_type(ft: std::fs::FileType) -> FileKind {
 /// Returns the body bytes (printable-ASCII portion), or an error.
 /// The body excludes any trailing `\n`, `\r`, or space bytes that
 /// appear after the first non-body character.
+///
+/// Validation runs over the borrowed bytes in one pass and only the
+/// (small) body is copied out, so the retained allocation is bounded
+/// by the cookie body rather than the raw file length.
 fn validate_cookie_bytes(bytes: &[u8]) -> Result<Vec<u8>, CookieError> {
-    let mut body: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut body_end = 0;
     let mut in_trailing = false;
 
     for (pos, &byte) in bytes.iter().enumerate() {
@@ -384,7 +447,7 @@ fn validate_cookie_bytes(bytes: &[u8]) -> Result<Vec<u8>, CookieError> {
         } else {
             // check_cookie: body is 0x20..=0x7E (OTP's $\s..$~).
             match byte {
-                0x20..=0x7E => body.push(byte),
+                0x20..=0x7E => body_end = pos + 1,
                 _ => {
                     // First non-body byte: switch to trailing mode.
                     // Space (0x20) is in the body range so never reaches
@@ -404,11 +467,11 @@ fn validate_cookie_bytes(bytes: &[u8]) -> Result<Vec<u8>, CookieError> {
         }
     }
 
-    if body.is_empty() {
+    if body_end == 0 {
         return Err(CookieError::EmptyCookie);
     }
 
-    Ok(body)
+    Ok(bytes[..body_end].to_vec())
 }
 
 #[cfg(test)]

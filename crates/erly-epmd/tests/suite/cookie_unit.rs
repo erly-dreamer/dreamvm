@@ -322,6 +322,63 @@ fn read_atom_construction_failure_on_overlong_body() {
 }
 
 // ---------------------------------------------------------------------------
+// Secret redaction (Debug / Display)
+// ---------------------------------------------------------------------------
+
+/// The cookie value is an authentication secret: neither `Display` nor
+/// `Debug` may render it. The wrapped atom's own `Debug` prints its
+/// full string, so `Cookie`'s `Debug` must not forward to it.
+#[test]
+fn debug_and_display_redact_the_cookie_value() {
+    #[cfg(unix)]
+    let f = write_temp_with_mode(b"TOPSECRETCOOKIE", 0o600);
+    #[cfg(not(unix))]
+    let f = write_temp(b"TOPSECRETCOOKIE");
+
+    let cookie = read_from_path(f.path()).expect("read should succeed");
+    assert_eq!(
+        format!("{cookie:?}"),
+        "Cookie(<redacted>)",
+        "Debug must redact the secret"
+    );
+    assert_eq!(
+        format!("{cookie}"),
+        "Cookie(<redacted>)",
+        "Display must redact the secret"
+    );
+    // The value stays reachable for the distribution layer.
+    assert_eq!(atom_value(&cookie), "TOPSECRETCOOKIE");
+}
+
+/// A FIFO at the cookie path must be rejected as `NotRegularFile` by
+/// the pre-open stat: `File::open` on a FIFO blocks until a writer
+/// appears, which would hang discovery and `ensure` at startup. The
+/// read runs on a helper thread and the test bounds it, so a
+/// regression fails instead of hanging.
+#[cfg(unix)]
+#[test]
+fn fifo_at_cookie_path_is_rejected_without_hanging() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join(".erlang.cookie");
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600))
+        .expect("create fifo");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_from_path(&path));
+    });
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("read_from_path must not hang on a FIFO");
+    match result {
+        Err(CookieError::NotRegularFile {
+            kind: erly_epmd::cookie::FileKind::Fifo,
+        }) => {}
+        other => panic!("expected NotRegularFile{{Fifo}}, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Cookie creation tests
 // ---------------------------------------------------------------------------
 

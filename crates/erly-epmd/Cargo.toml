@@ -24,7 +24,7 @@ thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "rt", "macros", "sync"], optional = true }
 
 [dev-dependencies]
-nix = { workspace = true, features = ["socket"] }
+nix = { workspace = true, features = ["fs", "socket"] }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
