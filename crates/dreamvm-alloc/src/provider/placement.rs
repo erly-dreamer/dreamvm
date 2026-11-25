@@ -5,27 +5,28 @@
 //! the per-thread table of explicit tcache flags. `arena.rs` supplies the
 //! jemalloc calls and the extent hooks that fill these structures.
 
-#![cfg_attr(not(feature = "jemalloc"), allow(dead_code))]
-
 use std::{
     alloc::Layout,
     ffi::c_int,
     sync::atomic::{AtomicU16, AtomicU32, Ordering},
 };
 
-/// Each extent jemalloc asks the hook for is a whole number of chunks.
+/// Size and alignment granularity for mapped origin extents.
 pub(crate) const CHUNK_SHIFT: usize = 21;
 pub(crate) const CHUNK: usize = 1 << CHUNK_SHIFT;
 
 /// Virtual-address bits the chunk map covers. An address above it is a host
 /// address by definition, and the hook refuses to place a chunk there.
-pub(crate) const VA_BITS: usize = 48;
+#[cfg(all(feature = "jemalloc", unix, target_pointer_width = "64"))]
+const VA_BITS: usize = 48;
+#[cfg(all(feature = "jemalloc", unix, target_pointer_width = "64"))]
 pub(crate) const MAP_ENTRIES: usize = 1 << (VA_BITS - CHUNK_SHIFT);
 
 /// `mallocx` alignment the plain fast path already guarantees.
 const MIN_ALIGN: usize = 16;
 
 /// `MALLOCX_ZERO`.
+#[cfg(all(feature = "jemalloc", unix, target_pointer_width = "64"))]
 pub(crate) const ZERO: c_int = 0x40;
 
 /// `MALLOCX_TCACHE_NONE`: bypass every thread cache. Always exact.

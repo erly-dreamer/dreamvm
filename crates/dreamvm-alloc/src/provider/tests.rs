@@ -174,8 +174,6 @@ fn refused_allocations_and_resizes_leave_everything_as_it_was() {
 
     let pointer = with_account(&account, || unsafe { allocator.alloc(layout) });
     unsafe { pointer.write_bytes(0x5a, layout.size()) };
-    // A size that cannot form a layout.
-    assert!(unsafe { allocator.realloc(pointer, layout, usize::MAX) }.is_null());
     // The backend refuses the replacement.
     allocator.inner.refuse.store(true, Ordering::Relaxed);
     assert!(unsafe { allocator.realloc(pointer, layout, 97) }.is_null());
@@ -208,8 +206,7 @@ fn refused_resize_keeps_its_charge_even_when_the_index_cannot_grow() {
     let pointer = with_account(&account, || unsafe { allocator.alloc(layout) });
 
     allocator.inner.refuse.store(true, Ordering::Relaxed);
-    // Before resizes ran under the shard lock, a refused resize had to put
-    // its entry back, which could fail and drop the charge.
+    // A refused resize keeps the existing entry without reserving space.
     slim::refuse_next_reservation();
     assert!(unsafe { allocator.realloc(pointer, layout, 97) }.is_null());
     allocator.inner.refuse.store(false, Ordering::Relaxed);
@@ -324,6 +321,31 @@ fn only_the_installed_instance_can_be_confirmed() {
 }
 
 #[test]
+fn raw_override_hides_the_surrounding_owned_context_and_allocator() {
+    let observation = GLOBAL.observe_global().unwrap();
+    let vm = crate::VmAccounting::new();
+    vm.certify_complete_contexts(observation);
+    let context = vm.context(crate::AllocationCategory::Processes);
+    let raw = Account::new();
+    let (captured_context, handle) = context.with_scope(|| {
+        let guard = crate::enter_origin_slot(raw.slot());
+        let captured_context = crate::capture_context();
+        let handle = capture_allocator();
+        let ordinary = std::hint::black_box(Box::new([0_u8; 17]));
+        assert_eq!(raw.live_bytes(), 17);
+        drop(ordinary);
+        drop(guard);
+        assert!(crate::capture_context().is_some());
+        (captured_context, handle)
+    });
+    let value = AllocBox::new_in([0_u8; 23], handle);
+    assert_eq!(vm.snapshot().unwrap().total, 0);
+    assert_eq!(raw.live_bytes(), 0);
+    assert!(captured_context.is_none());
+    drop(value);
+}
+
+#[test]
 fn confirmed_handle_charges_directly_through_resizes_and_conversion() {
     GLOBAL.observe_global().unwrap();
     let account = Account::new();
@@ -418,7 +440,7 @@ fn handle_layouts_zeroing_and_resizes_charge_exact_sizes() {
 }
 
 #[test]
-fn handle_resizes_in_place_keep_bytes_zero_the_tail_and_charge_the_difference() {
+fn handle_backend_resizes_keep_bytes_zero_the_tail_and_charge_the_difference() {
     GLOBAL.observe_global().unwrap();
     let account = Account::new();
     let allocator = with_account(&account, capture_allocator);

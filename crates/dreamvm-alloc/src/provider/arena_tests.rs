@@ -6,12 +6,33 @@ use crate::{AllocationCategory, VmAccounting, account, capture_allocator, test_g
 use allocator_api2::vec::Vec as AllocVec;
 use std::{
     alloc::{GlobalAlloc, Layout},
-    sync::{Arc, Barrier, Mutex, mpsc},
+    sync::{Arc, Barrier, Mutex},
 };
 
+fn run_child(case: &str, test: &str, malloc_conf: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env("DREAMVM_ALLOC_TEST_CHILD", case)
+        .env("_RJEM_MALLOC_CONF", malloc_conf)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("allocator child finished"),
+        "allocator child exited with {}\n{stdout}\n{stderr}",
+        output.status
+    );
+}
+
+fn is_child(case: &str) -> bool {
+    std::env::var_os("DREAMVM_ALLOC_TEST_CHILD").as_deref() == Some(case.as_ref())
+}
+
 fn certified() -> VmAccounting {
+    let observation = GLOBAL.observe_global().unwrap();
     let accounting = VmAccounting::try_new().expect("origins available");
-    accounting.certify_complete_contexts(GLOBAL.observe_global().unwrap());
+    accounting.certify_complete_contexts(observation);
     accounting
 }
 
@@ -107,23 +128,34 @@ fn release(block: Block) {
 }
 
 #[test]
-fn a_cached_probe_confirms_only_the_installed_wrapper() {
+fn caches_require_observation_of_the_installed_wrapper() {
+    const CASE: &str = "require-observation";
+    if !is_child(CASE) {
+        run_child(
+            CASE,
+            "provider::arena_tests::caches_require_observation_of_the_installed_wrapper",
+            "",
+        );
+        return;
+    }
     static NOT_INSTALLED: crate::Allocator<tikv_jemallocator::Jemalloc> =
         crate::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
 
-    assert!(arena::ready());
     crate::use_thread_caches();
-    assert!(arena::thread_has_caches());
+    assert!(!arena::thread_has_caches());
     assert!(matches!(
         NOT_INSTALLED.observe_global(),
         Err(crate::AccountingError::GlobalObservationUnavailable)
     ));
     GLOBAL.observe_global().unwrap();
+    crate::use_thread_caches();
     assert!(arena::thread_has_caches());
+    println!("allocator child finished");
 }
 
 #[test]
 fn cached_shrink_below_alignment_preserves_alignment_and_bytes() {
+    GLOBAL.observe_global().unwrap();
     let account = account::Account::new();
     crate::use_thread_caches();
     assert!(arena::thread_has_caches());
@@ -159,10 +191,15 @@ fn cached_shrink_below_alignment_preserves_alignment_and_bytes() {
 #[test]
 fn placement_oracle_holds_across_threads_vms_resizes_and_cross_thread_frees() {
     const THREADS: usize = 4;
+    const CATEGORIES: [AllocationCategory; 3] = [
+        AllocationCategory::Processes,
+        AllocationCategory::Binary,
+        AllocationCategory::Ets,
+    ];
     let vms: Arc<Vec<VmAccounting>> = Arc::new((0..3).map(|_| certified()).collect());
     let slots: Vec<u16> = vms
         .iter()
-        .map(|vm| vm.context(AllocationCategory::Processes).account().slot())
+        .flat_map(|vm| CATEGORIES.map(|category| vm.context(category).account().slot()))
         .collect();
     let before: Vec<usize> = slots
         .iter()
@@ -185,11 +222,7 @@ fn placement_oracle_holds_across_threads_vms_resizes_and_cross_thread_frees() {
                 for _ in 0..20_000 {
                     let r = rng(&mut state);
                     let vm = &vms[(r >> 16) as usize % vms.len()];
-                    let category = [
-                        AllocationCategory::Processes,
-                        AllocationCategory::Binary,
-                        AllocationCategory::Ets,
-                    ][(r >> 24) as usize % 3];
+                    let category = CATEGORIES[(r >> 24) as usize % CATEGORIES.len()];
                     let mut block = allocate(vm, category, &mut state);
                     if (r >> 50).is_multiple_of(5) {
                         block = grow(block, &mut state);
@@ -209,13 +242,31 @@ fn placement_oracle_holds_across_threads_vms_resizes_and_cross_thread_frees() {
     for worker in workers {
         worker.join().unwrap();
     }
+    let mut live = before.clone();
+    for entry in pool.iter() {
+        if let Some(block) = entry.lock().unwrap().as_ref() {
+            let index = slots.iter().position(|&slot| slot == block.slot).unwrap();
+            live[index] += block.layout.size();
+        }
+    }
+    for (slot, expected) in slots.iter().zip(live) {
+        assert_eq!(
+            account::live_bytes(*slot),
+            expected,
+            "live blocks in slot {slot}"
+        );
+    }
     for entry in pool.iter() {
         if let Some(block) = entry.lock().unwrap().take() {
             release(block);
         }
     }
     for (slot, before) in slots.iter().zip(before) {
-        assert_eq!(account::live_bytes(*slot), before, "conservation");
+        assert_eq!(
+            account::live_bytes(*slot),
+            before,
+            "conservation in slot {slot}"
+        );
     }
 }
 
@@ -252,6 +303,9 @@ fn a_dropped_vm_with_live_blocks_keeps_its_origin_until_they_are_freed() {
 
 #[test]
 fn creating_and_dropping_far_more_vms_than_arenas_exist_keeps_working() {
+    GLOBAL.observe_global().unwrap();
+    crate::use_thread_caches();
+    assert!(arena::thread_has_caches());
     for round in 0..1500 {
         let vm = certified();
         let held = vm
@@ -300,26 +354,41 @@ fn only_opted_in_threads_get_explicit_tcaches() {
 
 #[test]
 fn a_block_freed_after_its_thread_caches_are_destroyed_stays_exact() {
+    struct Held(Option<Box<[u8; 200]>>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            assert!(
+                !arena::thread_has_caches(),
+                "caches must be destroyed before the held block"
+            );
+        }
+    }
+
+    thread_local! { static HELD: std::cell::RefCell<Held> = const { std::cell::RefCell::new(Held(None)) }; }
+
     let vm = certified();
     let processes = vm.context(AllocationCategory::Processes);
-    let (sender, receiver) = mpsc::channel();
-    let worker = std::thread::spawn(move || {
+    let charged = std::thread::spawn(move || {
+        // TLS destructors run in reverse registration order.
+        HELD.with(|_| {});
         crate::use_thread_caches();
-        let value = processes.with_scope(|| Box::new([9_u8; 200]));
-        sender.send(()).unwrap();
-        // Dropped from a thread-local destructor, after the tcaches are gone.
-        thread_local! { static HELD: std::cell::RefCell<Option<Box<[u8; 200]>>> = const { std::cell::RefCell::new(None) }; }
-        HELD.with(|held| *held.borrow_mut() = Some(value));
-    });
-    receiver.recv().unwrap();
-    worker.join().unwrap();
+        let value = processes.with_scope(|| std::hint::black_box(Box::new([9_u8; 200])));
+        let slot = processes.account().slot();
+        assert_eq!(arena::origin_of(value.as_ptr().addr()), slot);
+        HELD.with(|held| held.borrow_mut().0 = Some(value));
+        account::live_bytes(slot)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(charged, 200);
     assert_eq!(vm.snapshot().unwrap().total, 0);
 }
 
 #[test]
 fn handles_allocate_in_their_origin_and_grow_exactly() {
-    crate::use_thread_caches();
     let vm = certified();
+    crate::use_thread_caches();
     let context = vm.context(AllocationCategory::Ets);
     let slot = context.account().slot();
     let mut values = context.with_scope(|| AllocVec::new_in(capture_allocator()));
@@ -340,8 +409,8 @@ fn handles_allocate_in_their_origin_and_grow_exactly() {
 
 #[test]
 fn chunks_are_whole_and_aligned() {
-    crate::use_thread_caches();
     let vm = certified();
+    crate::use_thread_caches();
     let layout = Layout::from_size_align(3 * CHUNK + 1, 4096).unwrap();
     let context = vm.context(AllocationCategory::Code);
     let block = context.with_scope(|| unsafe { GLOBAL.alloc(layout) });
@@ -356,49 +425,152 @@ fn chunks_are_whole_and_aligned() {
     assert_eq!(vm.snapshot().unwrap().code, 0);
 }
 
-/// With jemalloc's thread caches switched off, `tcache.create` fails and every
-/// thread uses the cacheless path. Attribution and conservation stay exact.
-/// The child process sets `_RJEM_MALLOC_CONF` (the prefixed `MALLOC_CONF`)
-/// before jemalloc starts.
 #[test]
-fn accounting_stays_exact_with_jemalloc_thread_caches_off() {
-    const CHILD: &str = "DREAMVM_ALLOC_TCACHE_OFF_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let mut enabled = false;
-        let mut size = size_of::<bool>();
-        // SAFETY: reading a boolean option into a boolean buffer.
-        unsafe {
+fn exhausted_arenas_fall_back_to_the_index_without_retrying() {
+    const CASE: &str = "exhausted-arenas";
+    if !is_child(CASE) {
+        // Reserve most arena IDs at startup so only a few creations are needed.
+        run_child(
+            CASE,
+            "provider::arena_tests::exhausted_arenas_fall_back_to_the_index_without_retrying",
+            "narenas:4090",
+        );
+        return;
+    }
+
+    for expected in arena::arena_count().unwrap()..arena::ARENA_LIMIT {
+        let mut id: std::ffi::c_uint = 0;
+        let mut size = size_of_val(&id);
+        // SAFETY: `arenas.create` returns an unsigned ID. A null write
+        // argument requests the default extent hooks.
+        let status = unsafe {
             tikv_jemalloc_sys::mallctl(
-                c"opt.tcache".as_ptr(),
-                (&raw mut enabled).cast(),
+                c"arenas.create".as_ptr(),
+                (&raw mut id).cast(),
                 &raw mut size,
                 std::ptr::null_mut(),
                 0,
-            );
-        }
-        assert!(!enabled, "the child runs with thread caches off");
-        let vm = certified();
-        crate::use_thread_caches();
-        let mut state = 0x1234_5678_9abc_def1_u64;
-        let blocks: Vec<_> = (0..2000)
-            .map(|_| allocate(&vm, AllocationCategory::Processes, &mut state))
-            .collect();
-        assert!(vm.snapshot().unwrap().processes > 0);
-        for block in blocks {
-            release(block);
-        }
-        assert_eq!(vm.snapshot().unwrap().total, 0);
+            )
+        };
+        assert_eq!(status, 0);
+        assert_eq!(id as usize, expected);
+    }
+    assert_eq!(arena::arena_count(), Some(arena::ARENA_LIMIT));
+
+    let vm = certified();
+    let context = vm.context(AllocationCategory::Processes);
+    crate::use_thread_caches();
+    assert!(arena::thread_has_caches());
+    assert_eq!(account::placement(context.account().slot()), 0);
+    let attempts = arena::arena_create_attempts();
+    let allocate = || context.with_scope(|| std::hint::black_box(Box::new([0_u8; 17])));
+    let first = allocate();
+    assert_eq!(arena::arena_create_attempts(), attempts + 1);
+    let second = allocate();
+    assert_eq!(
+        arena::arena_create_attempts(),
+        attempts + 1,
+        "the second allocation retried arena creation"
+    );
+    for block in [&first, &second] {
+        assert!(GLOBAL.slim.tracks(block.as_ptr().addr()));
+    }
+    assert_eq!(vm.snapshot().unwrap().processes, 34);
+    drop((first, second));
+    assert_eq!(vm.snapshot().unwrap().total, 0);
+    println!("allocator child finished");
+}
+
+#[test]
+fn the_highest_explicit_tcache_id_is_released_at_thread_exit() {
+    const CASE: &str = "highest-tcache";
+    if !is_child(CASE) {
+        run_child(
+            CASE,
+            "provider::arena_tests::the_highest_explicit_tcache_id_is_released_at_thread_exit",
+            "",
+        );
         return;
     }
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "provider::arena_tests::accounting_stays_exact_with_jemalloc_thread_caches_off",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env("_RJEM_MALLOC_CONF", "tcache:false")
-        .status()
-        .unwrap();
-    assert!(status.success());
+
+    fn create() -> Result<std::ffi::c_uint, i32> {
+        let mut id = 0;
+        let mut size = size_of::<std::ffi::c_uint>();
+        // SAFETY: `tcache.create` returns an unsigned ID.
+        let status = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                c"tcache.create".as_ptr(),
+                (&raw mut id).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status == 0 { Ok(id) } else { Err(status) }
+    }
+
+    // Keep the lower IDs occupied until the isolated child exits.
+    for id in 0..4093 {
+        assert_eq!(create(), Ok(id));
+    }
+    let vm = certified();
+    std::thread::spawn(move || {
+        crate::use_thread_caches();
+        release(allocate(&vm, AllocationCategory::Processes, &mut 42));
+        assert!(create().is_err(), "the worker owns the last cache");
+        // A second origin must still place and charge without a cache.
+        let cacheless = allocate(&vm, AllocationCategory::Binary, &mut 43);
+        assert_eq!(cacheless.placed, cacheless.slot);
+        assert_eq!(vm.snapshot().unwrap().binary, cacheless.layout.size());
+        release(cacheless);
+        assert_eq!(vm.snapshot().unwrap().total, 0);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(create(), Ok(4093), "the worker returned the last cache");
+    println!("allocator child finished");
+}
+
+/// Automatic caches can be disabled independently of explicit origin caches.
+#[test]
+fn accounting_stays_exact_with_automatic_jemalloc_caches_off() {
+    const CASE: &str = "automatic-tcache-off";
+    if !is_child(CASE) {
+        run_child(
+            CASE,
+            "provider::arena_tests::accounting_stays_exact_with_automatic_jemalloc_caches_off",
+            "tcache:false",
+        );
+        return;
+    }
+    let mut enabled = true;
+    let mut size = size_of::<bool>();
+    // SAFETY: reading the boolean option into a boolean buffer.
+    let status = unsafe {
+        tikv_jemalloc_sys::mallctl(
+            c"opt.tcache".as_ptr(),
+            (&raw mut enabled).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert_eq!(status, 0);
+    assert!(!enabled, "the child runs with automatic caches off");
+    let vm = certified();
+    let mut state = 0x1234_5678_9abc_def1_u64;
+    let indexed = allocate(&vm, AllocationCategory::Processes, &mut state);
+    assert_eq!(indexed.placed, 0);
+    assert!(GLOBAL.slim.tracks(indexed.pointer.addr()));
+    crate::use_thread_caches();
+    let placed = allocate(&vm, AllocationCategory::Processes, &mut state);
+    assert_eq!(placed.placed, placed.slot);
+    assert_eq!(
+        vm.snapshot().unwrap().processes,
+        indexed.layout.size() + placed.layout.size()
+    );
+    release(indexed);
+    release(placed);
+    assert_eq!(vm.snapshot().unwrap().total, 0);
+    println!("allocator child finished");
 }

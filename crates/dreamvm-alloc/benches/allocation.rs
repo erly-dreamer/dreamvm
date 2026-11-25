@@ -10,25 +10,27 @@
 //!
 //! Workloads:
 //!
-//! - `tracked`: small allocate/free pairs inside a scope (index admit and
-//!   remove on every pair).
+//! - `tracked`: small allocate/free pairs inside a scope. Uses placement with
+//!   opted-in jemalloc threads and the address index with System.
 //! - `tracked_nocache`: `tracked` on a thread that did not opt in to explicit
 //!   thread caches.
 //! - `host`: the same pairs with no scope (the free path for untracked
 //!   blocks), with nothing tracked.
 //! - `host_busy`: `host` while thousands of tracked blocks stay live, as in a
-//!   running VM, so every index shard holds entries.
+//!   running VM. The retained blocks occupy origin arenas when placed and
+//!   populate the address index otherwise.
 //! - `tracked_growth`: growing a `Vec` by pushes inside a scope (tracked
 //!   resize through the global allocator).
 //! - `handle_growth`: growing a `Vec` in an `OriginAllocator` handle (direct
 //!   resize).
-//! - `threads`: eight threads doing `tracked` work in one category at once
-//!   (contention on shard locks and the category counter).
+//! - `threads`: eight threads doing `tracked` work in one category at once.
+//!   The System configuration exercises shard locks. Both configurations
+//!   update the category counter.
 //! - `threads_host`: the same threads with no scope (the backend allocator
 //!   and the untracked free path, without the category counter).
 //! - `threads_nocache`: `threads` with threads that did not opt in to explicit
-//!   thread caches (admitted Thread homes, Tokio workers): the exact,
-//!   cacheless path of the jemalloc provider.
+//!   thread caches (for example, Tokio workers). The jemalloc configuration
+//!   takes the indexed path for global allocations.
 //! - `threads_growth`: eight threads splitting `tracked_growth` in one
 //!   category (tracked resizes from several threads at once).
 
@@ -42,11 +44,11 @@ use dreamvm_alloc::{AllocationCategory, Allocator, VmAccounting, capture_allocat
 // `--features jemalloc` benches the CLI's configuration: jemalloc behind the
 // origin-arena provider. Without it the backend is the system allocator behind
 // the slim index.
-#[cfg(not(feature = "jemalloc"))]
+#[cfg(not(all(feature = "jemalloc", unix, target_pointer_width = "64")))]
 #[global_allocator]
 static GLOBAL: Allocator<std::alloc::System> = Allocator::system();
 
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", unix, target_pointer_width = "64"))]
 #[global_allocator]
 static GLOBAL: Allocator<tikv_jemallocator::Jemalloc> =
     Allocator::from_allocator(tikv_jemallocator::Jemalloc);
@@ -54,7 +56,6 @@ static GLOBAL: Allocator<tikv_jemallocator::Jemalloc> =
 /// What a scheduler thread does at start: keep explicit thread caches for the
 /// origins it allocates in. A no-op for every other backend.
 fn scheduler_thread() {
-    #[cfg(feature = "jemalloc")]
     dreamvm_alloc::use_thread_caches();
 }
 

@@ -1,21 +1,20 @@
 //! Jemalloc origin arenas: the origin of a block is where it lives.
 //!
-//! Each origin slot owns one explicit jemalloc arena, created with extent
-//! hooks that wrap jemalloc's default hooks. The `alloc` hook rounds every
-//! request up to whole 2 MiB chunks at 2 MiB alignment and writes the origin
-//! slot of each chunk into a static [`ChunkMap`]; there is no `dalloc` hook,
-//! so jemalloc retains extents instead of unmapping them and a chunk never
-//! leaves its arena. The origin of any pointer is then one load of the map.
+//! An opted-in thread can give an origin an explicit jemalloc arena with
+//! extent hooks that wrap jemalloc's default hooks. The `alloc` hook rounds
+//! origin extent mappings up to whole 2 MiB chunks and records their slots in a
+//! static [`ChunkMap`]. The full mapping stays reserved so another origin
+//! cannot share any of its chunks. Jemalloc only reuses the requested extent,
+//! so any rounded suffix consumes virtual address space for the process's
+//! lifetime. The origin of a pointer is one load of the map.
 //! The size of a block is the layout `dealloc` receives, so a free needs no
 //! other lookup.
 //!
-//! Blocks are allocated with `MALLOCX_ARENA(arena)` and a thread cache that
-//! only ever holds that arena's blocks: an explicit per-thread tcache for
-//! scheduler threads that opted in, `MALLOCX_TCACHE_NONE` for every other
-//! thread and for any thread whose caches are gone. Host allocations use
-//! jemalloc's automatic arenas and caches, so a block's chunk names its origin
-//! exactly. Nothing here allocates through the global allocator, and the hooks
-//! never unwind.
+//! Placed allocations pass `MALLOCX_ARENA(arena)` and use a per-origin explicit
+//! tcache when available. Operations on a placed block use `MALLOCX_TCACHE_NONE`
+//! if its thread has no such cache. Host allocations use jemalloc's automatic
+//! arenas and caches. Nothing here allocates through the global allocator, and
+//! the hooks never unwind.
 
 use super::placement::{
     CHUNK, ChunkMap, MAP_ENTRIES, TCACHE_NONE, TcacheFlags, ZERO, align_flag, arena_flag,
@@ -35,8 +34,12 @@ use std::{
 use tikv_jemalloc_sys as je;
 
 // jemalloc's own limits (`MALLOCX_ARENA_LIMIT`, `MALLOCX_TCACHE` ids).
-const ARENA_LIMIT: usize = 4096;
-const TCACHE_LIMIT: u32 = 4093;
+pub(super) const ARENA_LIMIT: usize = 4095;
+const MAX_TCACHE_ID: u32 = 4093;
+
+// A failed placement attempt stays with the slot. Origin arenas are retained
+// for the life of the process, and this word cannot encode an arena flag.
+const NO_ARENA: u32 = u32::MAX;
 
 const UNINITIALIZED: u8 = 0;
 const READY: u8 = 1;
@@ -47,16 +50,15 @@ static INIT: Mutex<()> = Mutex::new(());
 static CHUNKS: OnceLock<ChunkMap> = OnceLock::new();
 
 /// jemalloc's default hooks, read once from arena 0.
-static DEFAULT_HOOKS: OnceLock<ExtentHooks> = OnceLock::new();
+static DEFAULT_HOOKS: OnceLock<je::extent_hooks_t> = OnceLock::new();
 
 /// The one hook table every origin arena shares; the hooks learn which arena
 /// they serve from their `arena_ind` argument.
-static HOOKS: Hooks = Hooks(std::cell::UnsafeCell::new(ExtentHooks::EMPTY));
+static HOOKS: OnceLock<Hooks> = OnceLock::new();
 
-struct Hooks(std::cell::UnsafeCell<ExtentHooks>);
+struct Hooks(std::cell::UnsafeCell<je::extent_hooks_t>);
 
-// SAFETY: written once under `INIT` before `STATE` becomes `READY`, and only
-// read (by jemalloc) afterwards.
+// SAFETY: initialized before `STATE` becomes `READY`, then read by jemalloc.
 unsafe impl Sync for Hooks {}
 
 /// The origin slot served by each arena index, `0` while unknown.
@@ -64,74 +66,27 @@ static SLOT_OF_ARENA: [AtomicU16; ARENA_LIMIT] = [const { AtomicU16::new(0) }; A
 
 static ARENAS: Mutex<()> = Mutex::new(());
 
-// Explicit tcaches made by the calling thread, for tests of who gets one.
 #[cfg(test)]
-thread_local! { static TCACHES_CREATED: Cell<usize> = const { Cell::new(0) }; }
+thread_local! {
+    static ARENA_CREATE_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    static TCACHES_CREATED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn arena_create_attempts() -> usize {
+    ARENA_CREATE_ATTEMPTS.with(Cell::get)
+}
 
 #[cfg(test)]
 pub(crate) fn tcaches_created_by_this_thread() -> usize {
     TCACHES_CREATED.with(Cell::get)
 }
 
-type AllocHook = unsafe extern "C" fn(
-    *mut ExtentHooks,
-    *mut c_void,
-    usize,
-    usize,
-    *mut bool,
-    *mut bool,
-    c_uint,
-) -> *mut c_void;
-type DallocHook = unsafe extern "C" fn(*mut ExtentHooks, *mut c_void, usize, bool, c_uint) -> bool;
-type DestroyHook = unsafe extern "C" fn(*mut ExtentHooks, *mut c_void, usize, bool, c_uint);
-type RangeHook =
-    unsafe extern "C" fn(*mut ExtentHooks, *mut c_void, usize, usize, usize, c_uint) -> bool;
-type SplitHook =
-    unsafe extern "C" fn(*mut ExtentHooks, *mut c_void, usize, usize, usize, bool, c_uint) -> bool;
-type MergeHook = unsafe extern "C" fn(
-    *mut ExtentHooks,
-    *mut c_void,
-    usize,
-    *mut c_void,
-    usize,
-    bool,
-    c_uint,
-) -> bool;
-
-/// jemalloc's `extent_hooks_t`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ExtentHooks {
-    alloc: Option<AllocHook>,
-    dalloc: Option<DallocHook>,
-    destroy: Option<DestroyHook>,
-    commit: Option<RangeHook>,
-    decommit: Option<RangeHook>,
-    purge_lazy: Option<RangeHook>,
-    purge_forced: Option<RangeHook>,
-    split: Option<SplitHook>,
-    merge: Option<MergeHook>,
-}
-
-impl ExtentHooks {
-    const EMPTY: Self = Self {
-        alloc: None,
-        dalloc: None,
-        destroy: None,
-        commit: None,
-        decommit: None,
-        purge_lazy: None,
-        purge_forced: None,
-        split: None,
-        merge: None,
-    };
-}
-
 /// Whether origin arenas are in use. The first call sets them up; a setup
 /// that cannot be done (no address space for the map, no `arena.0` hooks)
 /// leaves the provider on the slim index for the life of the process.
 #[inline]
-pub(crate) fn ready() -> bool {
+fn ready() -> bool {
     match STATE.load(Ordering::Acquire) {
         READY => true,
         FAILED => false,
@@ -149,14 +104,13 @@ fn initialize() -> bool {
         FAILED => return false,
         _ => {}
     }
-    let ok = map_chunks() && read_default_hooks();
+    let ok = read_default_hooks() && map_chunks();
     if ok {
         let mut hooks = *DEFAULT_HOOKS.get().expect("set by read_default_hooks");
         hooks.alloc = Some(origin_alloc);
         hooks.dalloc = None;
         hooks.destroy = None;
-        // SAFETY: nothing else touches the table before `READY` is published.
-        unsafe { *HOOKS.0.get() = hooks };
+        let _ = HOOKS.set(Hooks(std::cell::UnsafeCell::new(hooks)));
     }
     STATE.store(if ok { READY } else { FAILED }, Ordering::Release);
     ok
@@ -166,13 +120,16 @@ fn initialize() -> bool {
 /// pages costing nothing.
 fn map_chunks() -> bool {
     let bytes = MAP_ENTRIES * std::mem::size_of::<AtomicU16>();
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    #[cfg(target_os = "linux")]
+    let flags = flags | libc::MAP_NORESERVE;
     // SAFETY: an anonymous private mapping, never unmapped.
     let pointer = unsafe {
         libc::mmap(
             ptr::null_mut(),
             bytes,
             libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            flags,
             -1,
             0,
         )
@@ -189,8 +146,8 @@ fn map_chunks() -> bool {
 }
 
 fn read_default_hooks() -> bool {
-    let mut defaults: *const ExtentHooks = ptr::null();
-    let mut size = std::mem::size_of::<*const ExtentHooks>();
+    let mut defaults: *const je::extent_hooks_t = ptr::null();
+    let mut size = std::mem::size_of::<*const je::extent_hooks_t>();
     // SAFETY: reading a pointer-sized value into a pointer-sized buffer.
     let failed = unsafe {
         je::mallctl(
@@ -205,7 +162,8 @@ fn read_default_hooks() -> bool {
         return false;
     }
     // SAFETY: jemalloc returned its live default hook table.
-    DEFAULT_HOOKS.set(unsafe { *defaults }).is_ok()
+    let defaults = unsafe { *defaults };
+    defaults.alloc.is_some() && defaults.destroy.is_some() && DEFAULT_HOOKS.set(defaults).is_ok()
 }
 
 #[inline]
@@ -225,7 +183,7 @@ pub(crate) fn origin_of(address: usize) -> u16 {
 /// origin owns them. Refuses an in-place expansion (`new_addr`), which makes
 /// jemalloc move the block instead.
 unsafe extern "C" fn origin_alloc(
-    _hooks: *mut ExtentHooks,
+    _hooks: *mut je::extent_hooks_t,
     new_addr: *mut c_void,
     size: usize,
     alignment: usize,
@@ -236,16 +194,27 @@ unsafe extern "C" fn origin_alloc(
     if !new_addr.is_null() {
         return ptr::null_mut();
     }
-    let Some(rounded) = size.checked_add(CHUNK - 1).map(|n| n & !(CHUNK - 1)) else {
-        return ptr::null_mut();
-    };
-    let (Some(defaults), Some(map)) = (DEFAULT_HOOKS.get(), chunks()) else {
+    let Some(defaults) = DEFAULT_HOOKS.get() else {
         return ptr::null_mut();
     };
     let Some(default_alloc) = defaults.alloc else {
         return ptr::null_mut();
     };
     let mut table = *defaults;
+    let slot = SLOT_OF_ARENA
+        .get(arena as usize)
+        .map_or(0, |slot| slot.load(Ordering::Acquire));
+    if slot == 0 {
+        // During arena creation jemalloc requests metadata at its exact
+        // configured huge-page alignment. Metadata carries no origin charge.
+        // SAFETY: the default hook receives jemalloc's original request.
+        return unsafe {
+            default_alloc(&mut table, new_addr, size, alignment, zero, commit, arena)
+        };
+    }
+    let (Some(rounded), Some(map)) = (size.checked_next_multiple_of(CHUNK), chunks()) else {
+        return ptr::null_mut();
+    };
     // SAFETY: jemalloc's own default hook, called with the arguments the
     // contract gives it, the size and alignment widened to whole chunks.
     let block = unsafe {
@@ -262,45 +231,73 @@ unsafe extern "C" fn origin_alloc(
     if block.is_null() {
         return block;
     }
-    if !map.covers(block.addr(), rounded) {
-        // A chunk the map cannot name must not become an origin block.
-        if let Some(default_dalloc) = defaults.dalloc {
+    // SAFETY: the block and commit state were returned by the default hook.
+    unsafe { record_extent(&mut table, map, block, rounded, *commit, arena, slot) }
+}
+
+/// Records a new extent, or returns it to the backend if it cannot be named.
+/// The block and its size and commit state must come from `table.alloc`.
+unsafe fn record_extent(
+    table: &mut je::extent_hooks_t,
+    map: ChunkMap,
+    block: *mut c_void,
+    size: usize,
+    committed: bool,
+    arena: c_uint,
+    slot: u16,
+) -> *mut c_void {
+    if !map.covers(block.addr(), size) {
+        // The extent was never published. Destroy it even when jemalloc's
+        // ordinary dalloc would retain it.
+        if let Some(destroy) = table.destroy {
             // SAFETY: returning exactly the extent just obtained.
-            unsafe { default_dalloc(&raw mut table, block, rounded, true, arena) };
+            unsafe { destroy(table, block, size, committed, arena) };
         }
         return ptr::null_mut();
     }
-    let slot = SLOT_OF_ARENA
-        .get(arena as usize)
-        .map_or(0, |slot| slot.load(Ordering::Acquire));
-    map.record(block.addr(), rounded, slot);
+    map.record(block.addr(), size, slot);
     block
 }
 
 // --- arenas ---------------------------------------------------------------
 
-/// Gives `slot` its arena if the provider is on arenas and it has none yet.
-/// `false` means the process cannot hold another arena.
-pub(crate) fn prepare(slot: u16) -> bool {
-    !ready() || ensure_arena(slot)
-}
-
-fn ensure_arena(slot: u16) -> bool {
-    if account::placement(slot) != 0 {
-        return true;
-    }
-    create_arena(slot)
+pub(super) fn arena_count() -> Option<usize> {
+    let mut count: c_uint = 0;
+    let mut size = size_of_val(&count);
+    // SAFETY: `arenas.narenas` returns an unsigned arena count.
+    let status = unsafe {
+        je::mallctl(
+            c"arenas.narenas".as_ptr(),
+            (&raw mut count).cast(),
+            &raw mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0).then_some(count as usize)
 }
 
 #[cold]
-fn create_arena(slot: u16) -> bool {
+fn create_arena(slot: u16) -> u32 {
     let _serial = ARENAS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if account::placement(slot) != 0 {
-        return true;
+    let placement = account::placement(slot);
+    if placement != 0 {
+        return placement;
     }
-    let mut hooks: *const ExtentHooks = HOOKS.0.get();
+    #[cfg(test)]
+    ARENA_CREATE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
+    // The vendor's create control indexes its arena metadata before checking
+    // the arena limit. Check here while holding the placement lock.
+    let hooks = HOOKS
+        .get()
+        .filter(|_| arena_count().is_some_and(|count| count < ARENA_LIMIT));
+    let Some(hooks) = hooks else {
+        account::set_placement(slot, NO_ARENA);
+        return NO_ARENA;
+    };
+    let mut hooks: *const je::extent_hooks_t = hooks.0.get();
     let mut arena: c_uint = 0;
     let mut size = std::mem::size_of::<c_uint>();
     // SAFETY: `arenas.create` takes the hook table pointer and returns the new
@@ -311,17 +308,19 @@ fn create_arena(slot: u16) -> bool {
             ptr::from_mut(&mut arena).cast(),
             &raw mut size,
             ptr::from_mut(&mut hooks).cast(),
-            std::mem::size_of::<*const ExtentHooks>(),
+            std::mem::size_of::<*const je::extent_hooks_t>(),
         )
     };
-    if failed != 0 || arena as usize >= ARENA_LIMIT {
-        return false;
-    }
-    // Published before the arena is handed out, so every extent its hook
-    // creates from now on names this slot.
-    SLOT_OF_ARENA[arena as usize].store(slot, Ordering::Release);
-    account::set_placement(slot, arena_flag(arena) as u32);
-    true
+    let placement = if failed == 0 && (arena as usize) < ARENA_LIMIT {
+        // Publish the slot before handing out the arena so its hook can
+        // record the origin of each extent.
+        SLOT_OF_ARENA[arena as usize].store(slot, Ordering::Release);
+        arena_flag(arena) as u32
+    } else {
+        NO_ARENA
+    };
+    account::set_placement(slot, placement);
+    placement
 }
 
 // --- thread caches --------------------------------------------------------
@@ -413,23 +412,6 @@ pub(crate) fn thread_has_caches() -> bool {
     TABLE.with(|table| table.get().is_some())
 }
 
-/// Runs `probe` as though this thread had no explicit caches.
-pub(crate) fn without_thread_caches<R>(probe: impl FnOnce() -> R) -> R {
-    struct Restore<'a>(
-        &'a Cell<Option<&'static [AtomicU32]>>,
-        Option<&'static [AtomicU32]>,
-    );
-    impl Drop for Restore<'_> {
-        fn drop(&mut self) {
-            self.0.set(self.1);
-        }
-    }
-    TABLE.with(|table| {
-        let _restore = Restore(table, table.take());
-        probe()
-    })
-}
-
 /// Returns the calling thread's cached blocks to their arenas, for a
 /// scheduler that is about to park.
 pub(crate) fn flush_thread_caches() {
@@ -437,52 +419,24 @@ pub(crate) fn flush_thread_caches() {
         return;
     };
     for id in TcacheFlags::new(entries).ids() {
-        let mut name = [0_u8; 32];
-        let text = tcache_flush_name(id, &mut name);
-        // SAFETY: a NUL-terminated control name for a tcache this thread owns.
-        unsafe {
+        let mut id = id;
+        // SAFETY: `tcache.flush` takes the unsigned ID of a cache we own.
+        let status = unsafe {
             je::mallctl(
-                text.as_ptr().cast(),
+                c"tcache.flush".as_ptr(),
                 ptr::null_mut(),
                 ptr::null_mut(),
-                ptr::null_mut(),
-                0,
-            );
-        }
+                ptr::from_mut(&mut id).cast(),
+                std::mem::size_of::<c_uint>(),
+            )
+        };
+        debug_assert_eq!(status, 0, "jemalloc tcache flush failed");
     }
-}
-
-/// `tcache.<id>.flush\0` written without allocating.
-fn tcache_flush_name(id: u32, buffer: &mut [u8; 32]) -> &[u8] {
-    let mut digits = [0_u8; 10];
-    let mut count = 0;
-    let mut rest = id;
-    loop {
-        digits[count] = b'0' + (rest % 10) as u8;
-        count += 1;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    let mut length = 0;
-    for byte in b"tcache." {
-        buffer[length] = *byte;
-        length += 1;
-    }
-    for index in (0..count).rev() {
-        buffer[length] = digits[index];
-        length += 1;
-    }
-    for byte in b".flush\0" {
-        buffer[length] = *byte;
-        length += 1;
-    }
-    &buffer[..length]
 }
 
 /// The tcache flag for `slot` on this thread: its explicit tcache, made on
-/// first use, or `MALLOCX_TCACHE_NONE`.
+/// first use, or `MALLOCX_TCACHE_NONE`. A creation failure keeps the slot
+/// cacheless until the thread exits.
 #[inline]
 fn tcache(slot: u16) -> c_int {
     let Some(entries) = TABLE.with(Cell::get) else {
@@ -512,7 +466,8 @@ fn create_tcache(table: &TcacheFlags, slot: u16) -> c_int {
             0,
         )
     };
-    let flag = if failed == 0 && id < TCACHE_LIMIT {
+    let flag = if failed == 0 {
+        debug_assert!(id <= MAX_TCACHE_ID);
         tcache_flag(id)
     } else {
         TCACHE_NONE
@@ -545,10 +500,10 @@ pub(crate) unsafe fn alloc(slot: u16, layout: Layout, zeroed: bool) -> Placed {
     };
     let mut word = account::placement(slot);
     if word == 0 {
-        if !ensure_arena(slot) {
-            return Placed::NoArena;
-        }
-        word = account::placement(slot);
+        word = create_arena(slot);
+    }
+    if word == NO_ARENA {
+        return Placed::NoArena;
     }
     let table = TcacheFlags::new(entries);
     let cache = match table.get(slot) {
@@ -598,4 +553,46 @@ pub(crate) unsafe fn realloc(slot: u16, pointer: *mut u8, old: Layout, new: Layo
         }
     }
     resized
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unrepresentable_extent_is_unmapped_even_when_jemalloc_retains() {
+        assert!(ready());
+        let mut hooks = *DEFAULT_HOOKS.get().unwrap();
+        let mut zero = false;
+        let mut commit = true;
+        // SAFETY: normal anonymous allocation from arena 0's default hooks.
+        let block = unsafe {
+            hooks.alloc.unwrap()(
+                &mut hooks,
+                ptr::null_mut(),
+                CHUNK,
+                CHUNK,
+                &mut zero,
+                &mut commit,
+                0,
+            )
+        };
+        assert!(!block.is_null());
+        // SAFETY: this extent came from `hooks.alloc` and the empty map rejects it.
+        let rejected =
+            unsafe { record_extent(&mut hooks, ChunkMap::new(&[]), block, CHUNK, commit, 0, 1) };
+        assert!(rejected.is_null());
+        let mut residency = 0;
+        // SAFETY: inspecting one page of a previously allocated range.
+        let status = unsafe { libc::mincore(block, 1, &mut residency) };
+        if status == 0 {
+            // SAFETY: free the still-mapped extent before failing the test.
+            unsafe { hooks.destroy.unwrap()(&mut hooks, block, CHUNK, commit, 0) };
+        }
+        assert_eq!(status, -1, "rejected extent still mapped");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOMEM)
+        );
+    }
 }

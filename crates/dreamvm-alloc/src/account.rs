@@ -11,23 +11,23 @@
 //! handles keep the account alive themselves. A recycled slot keeps whatever
 //! placement state the provider attached to it.
 
+#[cfg(all(feature = "jemalloc", unix, target_pointer_width = "64"))]
+use std::sync::atomic::AtomicU32;
 use std::{
     cell::Cell,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 /// Most origins alive or retired at once. Slot `0` means "no origin".
 pub(crate) const MAX_ORIGINS: usize = 4094;
-#[cfg(feature = "jemalloc")]
 pub(crate) const MAX_ORIGINS_PLUS_ONE: usize = MAX_ORIGINS + 1;
 
-// Each of the first `STRIPES - 1` threads to charge owns a stripe outright, so
-// it updates its cache line with a plain load and store: no other thread ever
-// writes it. Every later thread shares the last stripe, which is updated
-// atomically. A read sums the stripes.
+// Up to `STRIPES - 1` threads own a stripe each and update it with a load and
+// store. Threads that cannot claim one share the last stripe and update it
+// with atomic read-modify-write. A read sums the stripes.
 const STRIPES: usize = 64;
 const SHARED_STRIPE: usize = STRIPES - 1;
 
@@ -41,9 +41,8 @@ struct Stripe {
 
 struct Slot {
     stripes: [Stripe; STRIPES],
-    /// The provider's placement for this slot (for jemalloc, the arena flag);
-    /// `0` until the provider attaches one.
-    #[cfg_attr(not(feature = "jemalloc"), allow(dead_code))]
+    /// The provider's placement state. `0` before the first placement attempt.
+    #[cfg(all(feature = "jemalloc", unix, target_pointer_width = "64"))]
     placement: AtomicU32,
 }
 
@@ -55,10 +54,11 @@ const EMPTY_SLOT: Slot = Slot {
             blocks: AtomicUsize::new(0),
         }
     }; STRIPES],
+    #[cfg(all(feature = "jemalloc", unix, target_pointer_width = "64"))]
     placement: AtomicU32::new(0),
 };
 
-static SLOTS: [Slot; MAX_ORIGINS + 1] = [EMPTY_SLOT; MAX_ORIGINS + 1];
+static SLOTS: [Slot; MAX_ORIGINS_PLUS_ONE] = [EMPTY_SLOT; MAX_ORIGINS_PLUS_ONE];
 
 /// A fixed-capacity stack of slots. The table lives in a static, so it must not
 /// allocate: growth would be a stray block of the host process.
@@ -292,18 +292,18 @@ pub(crate) fn live_bytes(slot: u16) -> usize {
         })
 }
 
-/// The provider's placement word for `slot` (see [`Slot::placement`]).
-#[cfg(feature = "jemalloc")]
+/// Acquires the placement state and any arena metadata published for `slot`.
+#[cfg(all(feature = "jemalloc", unix, target_pointer_width = "64"))]
 #[inline]
 pub(crate) fn placement(slot: u16) -> u32 {
-    SLOTS[usize::from(slot)].placement.load(Ordering::Relaxed)
+    SLOTS[usize::from(slot)].placement.load(Ordering::Acquire)
 }
 
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", unix, target_pointer_width = "64"))]
 pub(crate) fn set_placement(slot: u16, word: u32) {
     SLOTS[usize::from(slot)]
         .placement
-        .store(word, Ordering::Relaxed);
+        .store(word, Ordering::Release);
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Table> {
@@ -343,7 +343,7 @@ impl std::fmt::Debug for Account {
 }
 
 impl Account {
-    /// Leases a slot and lets the provider attach its placement.
+    /// Leases an origin slot for a new account.
     ///
     /// The bookkeeping is host memory, so creating an account inside a scope
     /// charges nothing to that scope.
@@ -352,12 +352,7 @@ impl Account {
             let Some(slot) = lock().lease() else {
                 return Err(Exhausted);
             };
-            let lease = Lease { slot };
-            if !crate::provider::prepare_origin(slot) {
-                // The lease retires the slot as it drops.
-                return Err(Exhausted);
-            }
-            Ok(Self(Arc::new(lease)))
+            Ok(Self(Arc::new(Lease { slot })))
         })
     }
 
@@ -401,11 +396,6 @@ impl Account {
     #[cfg(test)]
     pub(crate) fn is(&self, other: &Self) -> bool {
         self.slot() == other.slot()
-    }
-
-    /// Identity for comparing scopes without cloning the handle.
-    pub(crate) fn id(&self) -> usize {
-        usize::from(self.slot())
     }
 }
 

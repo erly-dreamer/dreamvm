@@ -1,11 +1,9 @@
 //! The slim address index: exact origin attribution for any backend.
 //!
-//! A backend with no placement to read (`System`, mimalloc, an embedder's own
-//! allocator) cannot say which origin a block belongs to, so the provider
-//! records each tracked block's address and origin slot here and consults it
-//! on every free. One address hash picks the shard and the table slot; the
-//! shard lock is the only shared state. The jemalloc provider does not use
-//! this: it reads the origin from where the block lives.
+//! The provider records a tracked global allocation here when it cannot use
+//! placement. This covers other backends and jemalloc threads or origins
+//! without placement. One address hash picks the shard and the table slot.
+//! Frees use the filter to skip the shard lock when a bucket is empty.
 
 #![forbid(unsafe_code)]
 
@@ -38,8 +36,8 @@ fn shard_of(hash: u64) -> usize {
 // A counting filter in front of the shards. A free of a block that was never
 // tracked, which is nearly every free, finds a zero counter and returns without
 // taking a lock. A counter is nonzero while any tracked block hashes to it, so
-// a collision only costs a lock, never a wrong answer. Zero pages cost nothing
-// until touched.
+// a collision only costs a lock. A saturated bucket stays nonzero and defers
+// to the index permanently, since its exact occupancy is no longer known.
 const FILTER: usize = 1 << 18;
 
 fn filter_index(hash: u64) -> usize {
@@ -86,11 +84,19 @@ impl SlimIndex {
     }
 
     fn counted(&self, hash: u64) {
-        self.filter[filter_index(hash)].fetch_add(1, Ordering::Relaxed);
+        let _ = self.filter[filter_index(hash)].try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |count| count.checked_add(1),
+        );
     }
 
     fn uncounted(&self, hash: u64) {
-        self.filter[filter_index(hash)].fetch_sub(1, Ordering::Relaxed);
+        let _ = self.filter[filter_index(hash)].try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |count| (count != u16::MAX).then(|| count - 1),
+        );
     }
 
     /// Records the block. Fails only if the shard cannot grow.
@@ -199,4 +205,25 @@ thread_local! { static FAIL_RESERVATION: std::cell::Cell<bool> = const { std::ce
 #[cfg(test)]
 pub(crate) fn refuse_next_reservation() {
     FAIL_RESERVATION.with(|armed| armed.set(true));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crowded_filter_bucket_still_finds_a_tracked_address() {
+        static INDEX: SlimIndex = SlimIndex::new();
+        let address = 0x1000;
+        let hash = hash_address(address);
+        for _ in 0..u16::MAX {
+            INDEX.counted(hash);
+        }
+        assert!(INDEX.admit(address, 1));
+        assert!(INDEX.may_track(hash));
+        for _ in 0..u16::MAX {
+            INDEX.uncounted(hash);
+        }
+        assert_eq!(INDEX.remove(address), Some(1));
+    }
 }

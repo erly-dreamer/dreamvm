@@ -4,9 +4,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-/// The memory categories `erlang:memory/0,1` reports, as charged by DREAM.
+/// Memory categories for [`VmAccounting`] allocation scopes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(usize)]
 pub enum AllocationCategory {
     /// Process heaps, stacks, mailboxes, and other per-process memory.
     Processes,
@@ -47,7 +46,7 @@ pub struct AllocationSnapshot {
     /// Bytes in [`AllocationCategory::Processes`].
     pub processes: usize,
     /// Bytes in every category except processes: atom, binary, code, ETS, and
-    /// other. This is `erlang:memory(system)`.
+    /// other.
     pub system: usize,
     /// Bytes in [`AllocationCategory::Atom`]; part of `system`.
     pub atom: usize,
@@ -66,7 +65,8 @@ pub struct AllocationSnapshot {
 pub enum AccountingError {
     /// [`Allocator::observe_global`](crate::Allocator::observe_global) found
     /// that this `Allocator` is not the installed global allocator, or a
-    /// different instance was already confirmed.
+    /// different instance was already confirmed, or a probe origin was
+    /// unavailable.
     GlobalObservationUnavailable,
     /// [`VmAccounting::certify_complete_contexts`] has not been called, so the
     /// counts may be missing allocations made outside any scope.
@@ -122,20 +122,14 @@ impl VmAccounting {
     ///
     /// # Errors
     ///
-    /// [`AccountingError::OriginsExhausted`] when the process has too many
-    /// live VMs, or retired VMs that still hold live blocks, for the origin
-    /// table (and, with the jemalloc provider, jemalloc's arena limit).
+    /// [`AccountingError::OriginsExhausted`] when the origin table has too
+    /// few free slots. Live accounts and retired slots with live blocks
+    /// occupy the table.
     pub fn try_new() -> Result<Self, AccountingError> {
         scope::host_scope(|| {
-            let mut accounts = Vec::with_capacity(6);
-            for _ in 0..6 {
-                accounts.push(Account::try_new().map_err(|_| AccountingError::OriginsExhausted)?);
-            }
-            let Ok(accounts) = <[Account; 6]>::try_from(accounts) else {
-                unreachable!("six accounts were leased");
-            };
+            let lease = || Account::try_new().map_err(|_| AccountingError::OriginsExhausted);
             Ok(Self(Arc::new(Owner {
-                accounts,
+                accounts: [lease()?, lease()?, lease()?, lease()?, lease()?, lease()?],
                 complete: AtomicBool::new(false),
                 exhausted: false,
             })))
@@ -260,7 +254,15 @@ impl AccountingContext {
     }
 
     pub(crate) fn account(&self) -> &Account {
-        &self.owner.0.accounts[self.category as usize]
+        let [processes, atom, binary, code, ets, other] = &self.owner.0.accounts;
+        match self.category {
+            AllocationCategory::Processes => processes,
+            AllocationCategory::Atom => atom,
+            AllocationCategory::Binary => binary,
+            AllocationCategory::Code => code,
+            AllocationCategory::Ets => ets,
+            AllocationCategory::Other => other,
+        }
     }
 }
 
@@ -279,19 +281,17 @@ pub fn with_current_category<R>(category: AllocationCategory, f: impl FnOnce() -
     }
 }
 
-/// A standalone `128 B`-striped allocation account leased for an individual native
-/// actor or registered service cohort (`dreamvm_native:info/0,1` & `process_info(Pid, memory)`).
+/// An allocation account for a native actor or service cohort.
 ///
-/// Entering a [`NativeAccount`] writes its `u16` slot into a destructor-free thread-local
-/// `Cell<u16>` with zero heap allocations, attributing all Rust heap allocations (`Box`, `Vec`,
-/// `String`, `HashMap`, etc.) made during that native poll and crediting them back on `free`
-/// regardless of which OS thread frees them.
+/// With [`Allocator`](crate::Allocator) installed globally, successful
+/// allocations through it charge the active origin on the current thread.
+/// Freeing a tracked block releases its charge on any thread. Entering an
+/// account allocates nothing. [`Self::none`] supplies an unattributed scope.
 #[derive(Clone, Debug)]
 pub struct NativeAccount(Account);
 
 impl NativeAccount {
-    /// Leases a fresh `128 B`-striped origin slot, or returns [`AccountingError::OriginsExhausted`]
-    /// when all `MAX_ORIGINS` (`4,094`) slots are currently occupied.
+    /// Leases an origin slot for this account.
     ///
     /// # Errors
     ///
@@ -315,13 +315,13 @@ impl NativeAccount {
         self.0.slot()
     }
 
-    /// Current live bytes attributed to this account across all 64 stripes.
+    /// Current live requested bytes attributed to this account.
     #[must_use]
     pub fn live_bytes(&self) -> usize {
         self.0.snapshot_bytes()
     }
 
-    /// Charges new allocations on the current thread to this account until the guard drops.
+    /// Makes this account the active origin until the guard drops.
     pub fn enter(&self) -> crate::AccountingScopeGuard {
         scope::enter_account(self.0.clone())
     }
@@ -430,17 +430,12 @@ mod tests {
         );
         assert_eq!(second.snapshot().unwrap().total, 8);
 
-        assert_eq!(
-            with_current_category(AllocationCategory::Atom, || hold(5)).len(),
-            5
-        );
-        assert_eq!(
-            first.snapshot().unwrap().atom,
-            0,
-            "with no scope, nothing is charged"
-        );
+        let host = with_current_category(AllocationCategory::Atom, || hold(5));
+        assert_eq!(host.len(), 5);
+        assert_eq!(first.snapshot().unwrap(), snapshot);
+        assert_eq!(second.snapshot().unwrap().total, 8);
 
-        drop((process, binary, code));
+        drop((process, binary, code, host));
         assert_eq!(first.snapshot().unwrap().total, 0);
         assert_eq!(second.snapshot().unwrap().total, 0);
     }
@@ -492,12 +487,12 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "accounting scope guards dropped out of order")]
     fn dropping_guards_out_of_order_is_caught() {
-        let first = VmAccounting::new();
-        let second = VmAccounting::new();
-        let outer = first.context(AllocationCategory::Processes).enter();
-        let _inner = second.context(AllocationCategory::Processes).enter();
-        drop(outer);
+        let vm = VmAccounting::new();
+        let context = vm.context(AllocationCategory::Processes);
+        let outer = context.enter();
+        let _inner = context.enter();
+        let first_drop = std::panic::catch_unwind(|| drop(outer));
+        assert!(first_drop.is_err(), "the outer drop must panic immediately");
     }
 }

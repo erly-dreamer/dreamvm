@@ -15,12 +15,33 @@ thread_local! {
     // only this: a plain `Cell` with no destructor, so it needs no borrow and
     // no `Arc` operation and stays readable during thread teardown.
     static ORIGIN: Cell<u16> = const { Cell::new(0) };
+    #[cfg(debug_assertions)]
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(debug_assertions)]
+fn push_depth() -> usize {
+    DEPTH.with(|depth| {
+        let next = depth.get() + 1;
+        depth.set(next);
+        next
+    })
+}
+
+#[cfg(debug_assertions)]
+fn pop_depth(installed: usize) {
+    DEPTH.with(|depth| {
+        debug_assert!(
+            std::thread::panicking() || depth.get() == installed,
+            "accounting scope guards dropped out of order"
+        );
+        depth.set(installed - 1);
+    });
 }
 
 /// What new allocations on this thread are charged to.
-#[derive(Clone)]
 enum Scope {
-    /// A bare account, used by this crate for its own probes and tests.
+    /// A standalone account, without a VM category.
     Account(Account),
     /// A VM category. Its account is looked up from the context when needed.
     Context(AccountingContext),
@@ -31,13 +52,6 @@ impl Scope {
         match self {
             Self::Account(account) => account.clone(),
             Self::Context(context) => context.account().clone(),
-        }
-    }
-
-    fn id(&self) -> usize {
-        match self {
-            Self::Account(account) => account.id(),
-            Self::Context(context) => context.account().id(),
         }
     }
 
@@ -54,20 +68,15 @@ impl Scope {
 /// Guards must be dropped in the reverse of the order they were created, on
 /// the thread that created them, and before the code holding them suspends at
 /// an `.await`. Dropping guards out of order would leave the thread charging
-/// allocations to a scope that has already ended; debug builds panic instead.
+/// allocations to a scope that has already ended. Debug builds check the
+/// order of typed guards outside panic unwinding.
 #[must_use = "dropping the guard immediately restores the previous scope"]
 pub struct AccountingScopeGuard {
-    restore: Restore,
+    previous: Option<Scope>,
+    previous_origin: u16,
+    #[cfg(debug_assertions)]
+    depth: usize,
     _not_send: PhantomData<Rc<()>>,
-}
-
-enum Restore {
-    To {
-        previous: Option<Scope>,
-        installed: Option<usize>,
-    },
-    /// The thread-local scope was already destroyed when the guard was created.
-    Nothing,
 }
 
 impl std::fmt::Debug for AccountingScopeGuard {
@@ -79,57 +88,46 @@ impl std::fmt::Debug for AccountingScopeGuard {
 
 impl Drop for AccountingScopeGuard {
     fn drop(&mut self) {
-        let Restore::To {
-            previous,
-            installed,
-        } = std::mem::replace(&mut self.restore, Restore::Nothing)
-        else {
-            return;
+        #[cfg(debug_assertions)]
+        pop_depth(self.depth);
+        // A displaced account can enter a host scope when dropped, so let
+        // it drop after the cell is released and the origin is restored.
+        let displaced = CURRENT.try_with(|current| current.replace(self.previous.take()));
+        let slot = if displaced.is_ok() {
+            self.previous_origin
+        } else {
+            0
         };
-        // The displaced scope is dropped after the cell is released. If the
-        // thread-local is already gone, the closure is dropped uncalled, and
-        // `previous` with it.
-        let slot = previous.as_ref().map_or(0, Scope::slot);
-        let displaced = CURRENT.try_with(|current| current.replace(previous));
-        // Once the scope cell is gone the thread has no scope.
-        ORIGIN.with(|origin| origin.set(if displaced.is_ok() { slot } else { 0 }));
-        if let Ok(displaced) = displaced {
-            debug_assert!(
-                std::thread::panicking() || displaced.as_ref().map(Scope::id) == installed,
-                "accounting scope guards dropped out of order"
-            );
-        }
+        ORIGIN.with(|origin| origin.set(slot));
     }
 }
 
 fn enter(scope: Option<Scope>) -> AccountingScopeGuard {
-    let installed = scope.as_ref().map(Scope::id);
-    // During thread teardown the cell may already be destroyed. Treat that as
-    // "no scope" rather than panicking inside a destructor.
     let slot = scope.as_ref().map_or(0, Scope::slot);
-    let restore = match CURRENT.try_with(|current| current.replace(scope)) {
-        Ok(previous) => {
-            ORIGIN.with(|origin| origin.set(slot));
-            Restore::To {
-                previous,
-                installed,
-            }
-        }
-        Err(_) => {
-            ORIGIN.with(|origin| origin.set(0));
-            Restore::Nothing
-        }
-    };
+    // Once the owned scope cell is destroyed, typed entry acts as a host scope.
+    let previous = CURRENT.try_with(|current| current.replace(scope));
+    let slot = if previous.is_ok() { slot } else { 0 };
     AccountingScopeGuard {
-        restore,
+        previous: previous.ok().flatten(),
+        previous_origin: ORIGIN.with(|origin| origin.replace(slot)),
+        #[cfg(debug_assertions)]
+        depth: push_depth(),
         _not_send: PhantomData,
     }
 }
 
-/// Fast stack-scoped guard switching `ORIGIN` (`Cell<u16>`) to `slot` (`0` = no-op)
-/// and restoring the previous `u16` slot on `Drop` (`0` borrows, `0` `Arc` clones).
+/// Restores the previous allocation origin when dropped on its creating thread.
+/// Active guards follow the same drop order and suspension rules as
+/// [`AccountingScopeGuard`]. Raw guards rely on the caller to enforce drop
+/// order, including in debug builds. Entering a valid raw slot clones no account.
+///
+/// ```compile_fail
+/// fn require_send<T: Send>() {}
+/// require_send::<dreamvm_alloc::OriginSlotGuard>();
+/// ```
 pub struct OriginSlotGuard {
     prev: Option<u16>,
+    _not_send: PhantomData<Rc<()>>,
 }
 
 impl Drop for OriginSlotGuard {
@@ -143,15 +141,22 @@ impl Drop for OriginSlotGuard {
 
 /// Switches the active thread's allocation origin to a slot from a live account.
 /// Keep that account alive for the scope. Slot zero and out-of-range slots leave
-/// the current origin in place.
+/// the current origin in place. Use [`NativeAccount::enter`](crate::NativeAccount::enter)
+/// when a container needs to capture an owned account.
 #[inline(always)]
 #[must_use]
 pub fn enter_origin_slot(slot: u16) -> OriginSlotGuard {
     if slot == 0 || usize::from(slot) > crate::account::MAX_ORIGINS {
-        return OriginSlotGuard { prev: None };
+        return OriginSlotGuard {
+            prev: None,
+            _not_send: PhantomData,
+        };
     }
     let prev = ORIGIN.with(|o| o.replace(slot));
-    OriginSlotGuard { prev: Some(prev) }
+    OriginSlotGuard {
+        prev: Some(prev),
+        _not_send: PhantomData,
+    }
 }
 
 pub(crate) fn enter_context(context: AccountingContext) -> AccountingScopeGuard {
@@ -182,39 +187,76 @@ pub(crate) fn current_origin() -> u16 {
     ORIGIN.with(Cell::get)
 }
 
-/// The owner handle of the current scope, for a handle that must keep the
-/// origin alive. Cold: it clones an `Arc`.
-pub(crate) fn current_account() -> Option<Account> {
+fn with_current_scope<R>(capture: impl FnOnce(&Scope) -> Option<R>) -> Option<R> {
     CURRENT
         .try_with(|current| {
             let Ok(scope) = current.try_borrow() else {
                 std::process::abort();
             };
-            scope.as_ref().map(Scope::account)
+            capture(
+                scope
+                    .as_ref()
+                    .filter(|scope| scope.slot() == current_origin())?,
+            )
         })
         .ok()
         .flatten()
 }
 
+/// Clones the current origin's owner when an owned scope supplies it.
+pub(crate) fn current_account() -> Option<Account> {
+    with_current_scope(|scope| Some(scope.account()))
+}
+
 /// Returns the current thread's VM category scope, or `None` when no
-/// category is entered.
+/// category is active, including when a different raw slot overrides it.
 ///
 /// Pass the returned context to work that continues elsewhere (another
 /// thread, a later poll) so that it is charged to the same category.
 #[must_use]
 pub fn capture_context() -> Option<AccountingContext> {
-    CURRENT
-        .try_with(|current| match current.borrow().as_ref() {
-            Some(Scope::Context(context)) => Some(context.clone()),
-            _ => None,
-        })
-        .ok()
-        .flatten()
+    with_current_scope(|scope| match scope {
+        Scope::Context(context) => Some(context.clone()),
+        Scope::Account(_) => None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_guard_clears_origin_when_dropped_after_scope_tls() {
+        struct LateGuards(Cell<Option<(AccountingScopeGuard, AccountingScopeGuard)>>);
+
+        impl Drop for LateGuards {
+            fn drop(&mut self) {
+                let (outer, inner) = self.0.get_mut().take().unwrap();
+                drop(inner);
+                assert_eq!(
+                    current_origin(),
+                    0,
+                    "a destroyed scope cannot own the restored origin"
+                );
+                drop(outer);
+            }
+        }
+
+        thread_local! {
+            static LATE: LateGuards = const { LateGuards(Cell::new(None)) };
+        }
+
+        std::thread::spawn(|| {
+            // Register LATE before CURRENT, so the scope cell drops first.
+            LATE.with(|late| {
+                let outer = enter_account(Account::new());
+                let inner = enter_account(Account::new());
+                late.0.set(Some((outer, inner)));
+            });
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn an_out_of_range_slot_leaves_the_current_origin_in_place() {
@@ -224,5 +266,20 @@ mod tests {
             current_origin()
         });
         assert_eq!(origin, account.slot());
+    }
+
+    #[test]
+    fn typed_and_host_scopes_restore_the_surrounding_raw_origin() {
+        let raw = Account::new();
+        let typed = Account::new();
+        let _raw_guard = enter_origin_slot(raw.slot());
+        with_account(&typed, || assert_eq!(current_origin(), typed.slot()));
+        assert_eq!(current_origin(), raw.slot());
+        host_scope(|| assert_eq!(current_origin(), 0));
+        assert_eq!(current_origin(), raw.slot());
+        let value = std::hint::black_box(Box::new([0_u8; 17]));
+        assert_eq!(raw.live_bytes(), 17);
+        drop(value);
+        assert_eq!(raw.live_bytes(), 0);
     }
 }
