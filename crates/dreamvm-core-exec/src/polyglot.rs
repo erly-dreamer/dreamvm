@@ -457,14 +457,14 @@ fn drive_home_turn(
                             unread,
                         });
                     }
-                    AsyncDriverCommand::Pdict { key, value } => {
+                    AsyncDriverCommand::Pdict { key, value, seq } => {
                         let previous = dreamvm_core_actor::exchange_pdict_entry(
                             &mut actor.exec.cold_suspended,
                             &mut actor.exec.heap,
                             key,
                             value,
                         );
-                        fh.deliver_pdict_value(previous);
+                        fh.deliver_pdict_value(seq, previous);
                         pdict_answered = true;
                     }
                 }

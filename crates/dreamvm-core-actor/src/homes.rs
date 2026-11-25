@@ -629,10 +629,11 @@ pub enum AsyncDriverCommand {
         catch_exceptions: bool,
     },
     /// Reads, or with a value replaces, `key` in the process dictionary; the
-    /// previous value comes back to the body.
+    /// previous value comes back to the body as sequence `seq`.
     Pdict {
         key: RawWord,
         value: Option<DetachedTerm>,
+        seq: u64,
     },
 }
 
@@ -646,12 +647,6 @@ struct AsyncSharedMailbox {
     /// The sequence of the next [`AsyncHandle::pdict`], which pairs its result
     /// with its command.
     pdict_next: u64,
-    /// One sequence per [`AsyncDriverCommand::Pdict`] still queued, in queue
-    /// order.
-    pdict_pending: VecDeque<u64>,
-    /// One sequence per [`AsyncDriverCommand::Pdict`] the driver drained,
-    /// oldest first. Each [`AsyncHandle::pdict`] completion answers the oldest.
-    pdict_in_flight: VecDeque<u64>,
     /// Completed [`AsyncHandle::pdict`] results by sequence; an abandoned
     /// future's entry stays until the actor ends.
     pdict_results: Vec<(u64, Option<DetachedTerm>)>,
@@ -823,18 +818,20 @@ impl AsyncHandle {
         key: RawWord,
         value: Option<DetachedTerm>,
     ) -> impl Future<Output = Option<DetachedTerm>> + '_ {
-        let mut command = Some(AsyncDriverCommand::Pdict { key, value });
+        let mut command = Some(value);
         let mut seq = None;
         core::future::poll_fn(move |_cx| {
             let Some(seq) = seq else {
-                // The sequence pairs with the command under the same lock, so
-                // overlapping futures keep their own pairing.
+                // The sequence rides the command, so overlapping futures keep
+                // their own pairing.
                 self.update_and_poke(|g| {
                     let taken = g.pdict_next;
                     g.pdict_next += 1;
-                    g.pdict_pending.push_back(taken);
-                    g.commands
-                        .push_back(command.take().expect("queued on the first poll only"));
+                    g.commands.push_back(AsyncDriverCommand::Pdict {
+                        key,
+                        value: command.take().expect("queued on the first poll only"),
+                        seq: taken,
+                    });
                     seq = Some(taken);
                 });
                 return Poll::Pending;
@@ -1108,8 +1105,6 @@ impl AsyncFutureHome {
             sleeps: SleepRequests::default(),
             apply: ApplyState::Idle,
             pdict_next: 0,
-            pdict_pending: VecDeque::new(),
-            pdict_in_flight: VecDeque::new(),
             pdict_results: Vec::new(),
             external: external.then(|| ExternalSide {
                 waker: None,
@@ -1166,13 +1161,14 @@ impl AsyncFutureHome {
         self.shared.lock().unwrap().apply = ApplyState::Done(res);
     }
 
-    /// Completes the oldest in-flight [`AsyncHandle::pdict`] with the previous
-    /// value, pairing it with its request sequence.
-    pub fn deliver_pdict_value(&mut self, previous: Option<DetachedTerm>) {
-        let mut g = self.shared.lock().unwrap();
-        if let Some(seq) = g.pdict_in_flight.pop_front() {
-            g.pdict_results.push((seq, previous));
-        }
+    /// Completes the [`AsyncHandle::pdict`] with sequence `seq` with the
+    /// previous value.
+    pub fn deliver_pdict_value(&mut self, seq: u64, previous: Option<DetachedTerm>) {
+        self.shared
+            .lock()
+            .unwrap()
+            .pdict_results
+            .push((seq, previous));
     }
 
     /// The actor's wheel timer fired; the next turn fires the sleeps now due.
@@ -1244,15 +1240,6 @@ impl AsyncFutureHome {
             .any(|c| matches!(c, AsyncDriverCommand::ApplyBeam { .. }))
         {
             g.apply = ApplyState::Running;
-        }
-        // The driver executes commands in this order and completes one pdict per
-        // `Pdict`, so pairing by drain order pairs each result with its request.
-        for cmd in &commands {
-            if matches!(cmd, AsyncDriverCommand::Pdict { .. })
-                && let Some(seq) = g.pdict_pending.pop_front()
-            {
-                g.pdict_in_flight.push_back(seq);
-            }
         }
         commands
     }
@@ -2204,6 +2191,7 @@ mod async_handle_tests {
         Future::poll(fut, &mut cx)
     }
 
+    /// The previous value a `put` resolves to, as the immediate word it holds.
     fn poll_pdict_word(
         fut: Pin<&mut impl Future<Output = Option<DetachedTerm>>>,
     ) -> Poll<Option<RawWord>> {
@@ -2213,13 +2201,6 @@ mod async_handle_tests {
                 _ => None,
             })
         })
-    }
-
-    /// The previous value a `put` resolves to, as the immediate word it holds.
-    fn poll_pdict(
-        fut: Pin<&mut impl Future<Output = Option<DetachedTerm>>>,
-    ) -> Poll<Option<DetachedTerm>> {
-        poll_future(fut)
     }
 
     #[test]
@@ -2232,13 +2213,21 @@ mod async_handle_tests {
         // Two overlapping operations: a read, then a replace.
         let mut get = handle.pdict(key, None);
         let mut put = handle.pdict(key, Some(DetachedTerm::immediate(RawWord::small(7))));
-        assert!(matches!(poll_pdict(Pin::new(&mut get)), Poll::Pending));
-        assert!(matches!(poll_pdict(Pin::new(&mut put)), Poll::Pending));
+        assert!(matches!(poll_pdict_word(Pin::new(&mut get)), Poll::Pending));
+        assert!(matches!(poll_pdict_word(Pin::new(&mut put)), Poll::Pending));
 
-        // The driver drains both commands and completes them in order.
-        assert_eq!(home.drain_commands().len(), 2);
-        home.deliver_pdict_value(None);
-        home.deliver_pdict_value(Some(previous));
+        // The driver drains both commands and completes each by its sequence.
+        let cmds = home.drain_commands();
+        let get_seq = match cmds.first() {
+            Some(AsyncDriverCommand::Pdict { seq, .. }) => *seq,
+            _ => panic!("first command is a pdict"),
+        };
+        let put_seq = match cmds.get(1) {
+            Some(AsyncDriverCommand::Pdict { seq, .. }) => *seq,
+            _ => panic!("second command is a pdict"),
+        };
+        home.deliver_pdict_value(get_seq, None);
+        home.deliver_pdict_value(put_seq, Some(previous));
 
         // Each future resolves to its own operation's result, not to whichever
         // completion a shared slot holds.
