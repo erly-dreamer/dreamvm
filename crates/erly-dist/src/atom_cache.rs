@@ -143,6 +143,15 @@ pub struct AtomCache {
     out_attab: Vec<Atom>,
     /// Reusable per-message inbound `tix -> Atom` table (`<= 255` entries).
     in_attab: Vec<Atom>,
+    /// Outbound teachings staged by the last encoded distribution header,
+    /// applied only when the caller commits the completed frame.
+    ///
+    /// Encoding a frame teaches its new atoms to the peer as a side effect
+    /// of writing the header, but the frame is only valid once the caller's
+    /// framing checks pass. Keeping the teachings staged until the frame is
+    /// admitted means a rejected frame leaves the outbound cache untouched,
+    /// so cache state always agrees with what the peer actually received.
+    pending_outbound: Vec<(u16, Atom)>,
 
     // Observability counters.
     pub(crate) inbound_hits: u64,
@@ -168,6 +177,7 @@ impl Default for AtomCache {
             scratch_atoms: Vec::with_capacity(MAX_ENTRIES_PER_MSG),
             out_attab: Vec::with_capacity(MAX_ENTRIES_PER_MSG),
             in_attab: Vec::with_capacity(MAX_ENTRIES_PER_MSG),
+            pending_outbound: Vec::with_capacity(MAX_ENTRIES_PER_MSG),
             inbound_hits: 0,
             inbound_misses: 0,
             outbound_hits: 0,
@@ -231,6 +241,25 @@ impl AtomCache {
     /// Called after the header has been built and the new-entry record emitted.
     pub fn teach_outbound(&mut self, cix: u16, atom: Atom) {
         self.out_arr[cix as usize] = Some(atom);
+    }
+
+    /// Apply the outbound teachings staged while encoding the last frame.
+    ///
+    /// The staged frame is valid: the caller commits after its framing
+    /// checks pass, so the cache ends up exactly matching the bytes handed
+    /// to the transport.
+    pub(crate) fn commit_pending_outbound(&mut self) {
+        for (cix, atom) in self.pending_outbound.drain(..) {
+            self.out_arr[usize::from(cix)] = Some(atom);
+        }
+    }
+
+    /// Drop the outbound teachings staged while encoding the last frame.
+    ///
+    /// The staged frame was rejected before being handed to the transport;
+    /// the peer never saw its header, so its new atoms must stay untaught.
+    pub(crate) fn discard_pending_outbound(&mut self) {
+        self.pending_outbound.clear();
     }
 
     // ---- Decoder side ----
@@ -435,12 +464,20 @@ pub fn encode_dist_header_into(
     dedup_atoms_in_place(&mut atoms);
     let mut attab = Vec::with_capacity(atoms.len());
     encode_ordered_atoms_header(&atoms, cache, &mut attab, out);
+    cache.commit_pending_outbound();
     attab
 }
 
 /// Encode `control_tuple` and optional `payload` (preceded by a `'D'`
 /// distribution header) into `out` using `cache`'s reusable `tix` and scratch
 /// tables with zero per-message heap collection allocations.
+///
+/// New outbound atoms are *staged*, not taught: the caller commits with
+/// [`AtomCache::commit_pending_outbound`] once the completed frame has
+/// passed its framing checks, or discards with
+/// [`AtomCache::discard_pending_outbound`] if the frame was rejected, so a
+/// rejected frame never leaves the cache teaching atoms the peer did not
+/// receive.
 pub(crate) fn encode_outbound_message_into(
     control_tuple: &erly_etf::Term,
     payload: Option<&erly_etf::Term>,
@@ -453,6 +490,7 @@ pub(crate) fn encode_outbound_message_into(
     cache.dirty_len = 0;
     cache.scratch_atoms.clear();
     cache.out_attab.clear();
+    cache.pending_outbound.clear();
 
     let mut dedup_table = [u16::MAX; DEDUP_TABLE_CAP];
     collect_atoms_capped(control_tuple, &mut cache.scratch_atoms, &mut dedup_table);
@@ -605,7 +643,7 @@ fn encode_ordered_atoms_header(
 
         for (&(cix, is_new), atom) in entries.iter().zip(attab.iter()) {
             if is_new {
-                cache.teach_outbound(cix, atom.clone());
+                cache.pending_outbound.push((cix, atom.clone()));
             }
         }
     }
@@ -2257,6 +2295,7 @@ mod tests {
 
         let mut wire1 = Vec::new();
         encode_outbound_message_into(&ctrl, Some(&payload), &mut sender, &mut wire1);
+        sender.commit_pending_outbound();
         let out_cap = sender.out_attab.capacity();
         let scratch_cap = sender.scratch_atoms.capacity();
         let (_, consumed1) = decode_dist_header_into(&wire1[2..], &mut receiver).unwrap();
@@ -2272,6 +2311,7 @@ mod tests {
 
         let mut wire2 = Vec::new();
         encode_outbound_message_into(&ctrl, Some(&payload), &mut sender, &mut wire2);
+        sender.commit_pending_outbound();
         let (_, consumed2) = decode_dist_header_into(&wire2[2..], &mut receiver).unwrap();
         assert!(
             consumed2 < consumed1,
@@ -2280,5 +2320,60 @@ mod tests {
         assert_eq!(sender.out_attab.capacity(), out_cap);
         assert_eq!(sender.scratch_atoms.capacity(), scratch_cap);
         assert_eq!(receiver.in_attab.capacity(), in_cap);
+    }
+
+    /// Encoding stages new outbound atoms instead of teaching them: the
+    /// cache stays untouched until the caller commits, and a discard leaves
+    /// it exactly as it was, so a rejected frame cannot advertise atoms the
+    /// peer never received.
+    #[test]
+    fn outbound_teachings_stage_until_commit_or_discard() {
+        let mut cache = AtomCache::default();
+        let ctrl = Term::Tuple(vec![
+            Term::SmallInteger(2),
+            Term::Atom(Atom::from_static("stage_me")),
+            Term::Atom(Atom::from_static("rex")),
+        ]);
+        let payload = Term::Atom(Atom::from_static("call"));
+
+        let mut wire = Vec::new();
+        encode_outbound_message_into(&ctrl, Some(&payload), &mut cache, &mut wire);
+        assert!(
+            wire.starts_with(&[131, b'D']),
+            "header must be written before commit"
+        );
+        assert!(
+            cache.out_arr.iter().all(|slot| slot.is_none()),
+            "staged teachings must not touch the outbound table"
+        );
+
+        // Discarding the staged frame leaves the cache untouched.
+        cache.discard_pending_outbound();
+        assert!(
+            cache.out_arr.iter().all(|slot| slot.is_none()),
+            "discarded teachings must stay unapplied"
+        );
+
+        // Re-encode (the discard cleared the staging) and commit.
+        let mut wire = Vec::new();
+        encode_outbound_message_into(&ctrl, Some(&payload), &mut cache, &mut wire);
+        cache.commit_pending_outbound();
+        let taught = cache
+            .out_arr
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count();
+        assert_eq!(taught, 3, "commit must apply every staged teaching");
+
+        // A committed atom is a hit on the next encode: the header shrinks.
+        let mut wire2 = Vec::new();
+        encode_outbound_message_into(&ctrl, Some(&payload), &mut cache, &mut wire2);
+        cache.commit_pending_outbound();
+        let header_len1 = wire.len();
+        let header_len2 = wire2.len();
+        assert!(
+            header_len2 < header_len1,
+            "second encode must reuse taught slots: {header_len2} < {header_len1}"
+        );
     }
 }

@@ -934,6 +934,10 @@ impl Connection {
     /// PASS_THROUGH path, matching what real OTP nodes emit per
     /// `erts/emulator/beam/external.c:407-411`.
     ///
+    /// New outbound atom-cache teachings are applied only after the frame
+    /// passes its framing checks: a rejected frame leaves the cache
+    /// untouched, so it never advertises atoms the peer did not receive.
+    ///
     /// Returns `Err(DistError)` if the message cannot be encoded given
     /// the negotiated flags.
     pub fn send(&mut self, msg: DistMessage) -> Result<Vec<u8>, DistError> {
@@ -958,12 +962,19 @@ impl Connection {
             });
         }
 
-        let out = if let Some(ref mut cache) = self.atom_cache {
+        let out = if self.atom_cache.is_some() {
             // Atom-cache path: collect unique atoms from control + payload,
             // emit the distribution header, and encode the body with O(1)
             // ATOM_CACHE_REF substitution using `cache`'s reusable tables.
+            // The encoder only stages new teachings; they are applied below
+            // once the frame is admitted.
             let mut out = vec![0; 4];
-            encode_outbound_message_into(&control_tuple, payload.as_ref(), cache, &mut out);
+            encode_outbound_message_into(
+                &control_tuple,
+                payload.as_ref(),
+                self.atom_cache.as_mut().expect("atom-cache path checked above"),
+                &mut out,
+            );
 
             // Fragment if negotiated and body exceeds the threshold.
             //
@@ -972,13 +983,32 @@ impl Connection {
             // fragment size is large enough that this is always satisfied for
             // realistic control tuples (which are at most a few hundred bytes).
             let body_len = out.len() - 4;
-            if self.negotiated_flags.contains(DFlag::Fragments) && body_len > FRAGMENT_SIZE {
-                self.encode_fragmented(&out[4..])?
+            let framed = if self.negotiated_flags.contains(DFlag::Fragments)
+                && body_len > FRAGMENT_SIZE
+            {
+                self.encode_fragmented(&out[4..])
             } else {
-                let len = u32::try_from(body_len)
-                    .map_err(|_| DistError::FrameTooLarge { len: body_len })?;
-                out[..4].copy_from_slice(&len.to_be_bytes());
-                out
+                match u32::try_from(body_len) {
+                    Ok(len) => {
+                        out[..4].copy_from_slice(&len.to_be_bytes());
+                        Ok(out)
+                    }
+                    Err(_) => Err(DistError::FrameTooLarge { len: body_len }),
+                }
+            };
+            let cache = self
+                .atom_cache
+                .as_mut()
+                .expect("atom-cache path checked above");
+            match framed {
+                Ok(bytes) => {
+                    cache.commit_pending_outbound();
+                    bytes
+                }
+                Err(e) => {
+                    cache.discard_pending_outbound();
+                    return Err(e);
+                }
             }
         } else {
             // Pass-through path: no atom cache.

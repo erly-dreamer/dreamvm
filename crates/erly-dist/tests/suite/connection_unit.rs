@@ -284,6 +284,30 @@ fn send_emits_dist_header_when_cache_negotiated() {
     assert_eq!(frame[6], 2u8, "N must teach both Link pid node atoms");
 }
 
+/// A repeated send must reuse taught cache slots: the teachings staged by
+/// the first frame are applied once the frame is admitted, so the second
+/// frame's distribution header carries cache references instead of new
+/// entries.
+#[test]
+fn send_applies_staged_cache_teachings_after_admission() {
+    let mut conn = make_connection_via_handshake();
+    let to = make_pid("b@host", 2, 0, 1);
+    let msg = || DistMessage::Send {
+        to: to.clone(),
+        message: Term::Atom(Atom::from_utf8(b"unique_cache_probe_atom").expect("valid")),
+        trace_token: None,
+    };
+
+    let first = conn.send(msg()).expect("first encode");
+    let second = conn.send(msg()).expect("second encode");
+    assert!(
+        second.len() < first.len(),
+        "second send must reuse taught cache slots: {} < {}",
+        second.len(),
+        first.len()
+    );
+}
+
 /// When the connection was created without `DistHdrAtomCache` in the
 /// negotiated flags, the encoder emits `'p'` PASS_THROUGH per
 /// `erts/emulator/beam/external.c:407-411`.
