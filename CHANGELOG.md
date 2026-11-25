@@ -6,11 +6,13 @@ follows Keep a Changelog; pre-1.0 versioning per ADR 0007.
 ## [Unreleased]
 
 Pre-0.1 (`0.1.0-dev`) work accumulates here following reset from internal
-`0.1`–`0.7` construction tags: the unified `dreamvm-core-*` micro-core, the
-Rust and BEAM interoperability SDK, native process lifecycle, mixed-language
+`0.1` through `0.7` construction tags: the unified `dreamvm-core-*` micro-core,
+the Rust and BEAM interoperability SDK, native process lifecycle, mixed-language
 assembly, embedding, examples, documentation, test-suite acceleration, and
 inside-out performance closure. See `docs/reference/what-works.md` and
 `docs/reference/known-limitations.md`.
+
+### Literal storage
 
 `persistent_term` values are now literals, as on OTP: `put/2` copies the key and
 value once into the VM's global literal pool, and `get/1,2` return that stored
@@ -32,10 +34,13 @@ heap and `max_heap_size` as on OTP. Code reloading no longer leaks each old
 instance's literals. `erlang:garbage_collect/1,2` on another process now collects
 that process rather than the caller.
 
-An embedded VM can run as a distributed Erlang node. `dreamvm_native::distribution`
-adds `NamedVm`, which boots a VM under a node name, registers it with EPMD,
-and accepts connections from Erlang, Elixir, and DREAM nodes, and `VmCluster`,
-which starts several connected named VMs in one process over a private EPMD.
+### Distributed nodes
+
+An embedded VM can run as a distributed Erlang node. With the `cluster` feature,
+`dreamvm::distribution` exposes `NamedVm` and `VmCluster`. `NamedVm` boots a VM
+under a node name, registers it with EPMD, and accepts connections from Erlang,
+Elixir, and DREAM nodes. `VmCluster` starts several connected named VMs in one
+process over a private EPMD.
 `EpmdStrategy::Private` starts an EPMD that listens on exactly the configured
 address, never probes or borrows a daemon that answers there, and takes an
 OS-assigned port at port zero, so `127.0.0.1:0` gives a daemon only this host
@@ -81,6 +86,8 @@ through `pg.beam` like a BEAM process. `monitor/3` honours `{tag, UserTag}`, and
 `demonitor(Ref, [flush])` removes a tagged message, as
 `erts_internal:flush_monitor_messages/3` does.
 
+### Runtime and compatibility
+
 A panic inside a linked `#[bif]` now raises `error:rust_panic` in the calling
 process and the VM keeps running; it used to unwind the scheduler thread. A
 `#[bif]`'s declared `cost` is now charged to the caller's reductions, as OTP's
@@ -89,12 +96,11 @@ process and the VM keeps running; it used to unwind the scheduler thread. A
 port's wire number is its id and generation only, as in OTP; the home
 scheduler used to occupy high bits an OTP peer never sees.
 
-A map of more than 32 keys now has OTP's exact layout: the 16-way hash trie
-over OTP's 64-bit `erts_internal_hash`, with OTP's head, inner and collision
-nodes. `maps:keys/1`, `maps:to_list/1`, `maps:iterator/1`, comprehensions, `~p`,
-`term_to_binary/1` bytes and `erts_debug:flat_size/1` therefore match OTP for keys
-whose hashes are portable (atoms OTP creates before user code, numbers, binaries,
-and compound terms of those). `erlang:map_size/1` reads the size in constant time.
+A map of more than 32 keys now uses DREAM's 32-way HAMT, which supersedes the
+earlier OTP-shaped trie. Unordered traversal, formatted output, plain ETF
+entry order, and layout-dependent debug sizes can differ from OTP. Ordered
+and reversed iterators and ETF with `[deterministic]` match OTP.
+`erlang:map_size/1` reads the size in constant time.
 `erts_debug:size/1` works on maps again through `erts_internal:term_type/1`,
 `map_hashmap_children/1` and `map_to_tuple_keys/1`. `maps:to_list/1` accepts an
 iterator, and `maps:put/3`, `maps:update/3`, `maps:merge/2` and map update
@@ -374,8 +380,8 @@ pattern at the same seam that prunes a reloaded module's breakpoints, in that
 order: the new generation starts clean, and an on-load pattern is the one thing
 entitled to arm it again. Successive requests merge rather than replace, so
 `trace_info(on_load, Item)` now reads the merged request back across all eight
-items instead of answering `undefined`. Meta stays retained-not-executed here as
-everywhere else.
+items instead of answering `undefined`. Custom meta tracers run their
+`enabled` and `trace` callbacks when the resulting patterns fire.
 
 `RegisteredName ! {Owner, {command, Data}}` now commands the port that name is
 registered to, instead of raising `badarg`. OTP's `do_send` reaches its port
@@ -493,8 +499,8 @@ the sequence they report has changed and a `~p` of a large map now prints its
 associations in it. Code that folds a non-commutative operation over a large
 map, or that compares formatted output byte for byte, sees the difference. BEAM
 has always documented this order as unspecified; `maps:iterator(Map, ordered)`
-remains the supported way to ask for ascending term order, and small maps,
-map comparison, `erlang:phash2/1,2`, and `term_to_binary/1,2` are unchanged.
+remains the supported way to ask for ascending term order. Map comparison,
+`erlang:phash2/1,2`, and deterministic ETF retain OTP semantics.
 
 The reason for the change is that a total order is not survivable even though
 it is conforming. Ascending term order puts a given key in the same relative
@@ -580,8 +586,7 @@ the caller's own module, which is why that arm looked healthy;
 `erlang:purge_module/1` has its call site in preloaded `erlang`, so the resume
 landed at a position with no instruction behind it. Both entry points, and a
 holder count that crosses OTP's outstanding-kill bound so the kill phase takes
-more than one batch, are locked by a real-BEAM differential against pinned OTP
-29.0.5.
+more than one batch, are locked by a real-BEAM differential against OTP 29.0.5.
 
 `erlang:trace_info/2` now tells a missing function apart from an untraced one.
 OTP answers `undefined` when no such function exists, `false` when it exists and
@@ -594,7 +599,7 @@ because DREAM serves whole modules natively without loading their `.beam`.
 Fixed alongside it: an unknown item now raises `badarg` as OTP does, in place of
 the `{Item, undefined}` DREAM used to return. A real-BEAM differential locks all
 three states, every item, both orders of the item and existence checks, and the
-wildcard read-back against pinned OTP 29.0.5.
+wildcard read-back against OTP 29.0.5.
 
 `code:purge/1` with a process parked inside the purged generation no longer
 takes the VM down, and the whole OTP hard-purge contract is now pinned against
@@ -631,11 +636,11 @@ VALUE, where an ordinary missing-function `undef` reports a four-element
 tell "this callback is not exported" from "this fun outlived its code" can now
 make that distinction on DREAM.
 
-The reload half, the purge half, the `apply/2` route, and the frame shape are
-all locked against pinned OTP 29.0.5. One case still differs and is registered:
-a local fun encoded with `term_to_binary/1` or received over distribution is
-resolved against the current generation only, so decoding one whose generation
-has since been superseded raises `undef` where OTP still calls the old code.
+The reload half, the purge half, the `apply/2` route, and the frame shape were
+checked against OTP 29.0.5. For a local
+`binary_to_term(term_to_binary(Fun))` round trip, the decoder now resolves
+the fun by its module digest, including when that generation is still
+loaded as old code.
 
 A function called as `M:F(Args)` with a run-time function name is now traced.
 The compiler emits the `apply` opcode for that shape, not `call_ext`, and the
@@ -650,7 +655,7 @@ JIT's callee-entry hooks under a forced-inline compile shape; it reproduces cold
 at three calls with no compilation involved, so that diagnosis was wrong and the
 row now records only the JIT coverage that genuinely remains. A real-BEAM
 differential locks the cold arm, a JIT-warm arm, and both the counter and the
-`call` message surface against pinned OTP 29.0.5.
+`call` message surface against OTP 29.0.5.
 
 A traced function is now reported however DREAM's dispatch reached it. OTP has
 ONE breakpoint per function, on the callee's code entry, and it fires whatever
@@ -666,12 +671,8 @@ caller produced neither a `call` event nor a `call_count`. `trace_pattern/3`
 still answered with a match count, so the silence read as "this code never ran"
 rather than "this VM does not trace it": `binary_SUITE:rinse_and_repeat/2` waits
 on exactly the `erlang:term_to_binary/2` event that never arrived. All of those
-routes now run the seam, verified across roughly sixty MFAs against pinned OTP
-29.0.5 and locked by a real-BEAM differential covering one case per route. Two
-residual divergences are recorded in the parity register: a module DREAM serves
-natively without loading its `.beam` (`io`) is still invisible to
-`trace_pattern/3`, and `call_time` / `call_memory` remain uncharged for an MFA
-served by an intercept.
+routes now run the seam, verified across roughly sixty MFAs against OTP
+29.0.5 and locked by a real-BEAM differential covering one case per route.
 
 An installed trace pattern no longer reaches into code that was loaded after it
 ran. OTP resolves a pattern once, against the code that is current when
@@ -685,7 +686,7 @@ not loaded when it started, a reloaded module resumed its pre-load total, and
 never matched. Module registration now prunes every breakpoint class covering
 that module, and drops its accumulators with them. A real-BEAM differential
 locks the late load, the reload, the re-arm that does cover it, and the `call`
-message surface against pinned OTP 29.0.5.
+message surface against OTP 29.0.5.
 
 Tracing a recursive binary walker now delivers the same term C BEAM delivers.
 The compiler reuses such a function's binary match context as the callee's
@@ -697,8 +698,8 @@ guard compared the argument aborted the VM from the traced process itself. The
 argument list is now normalized where it is built, so a match context is
 published as an ordinary bitstring of its unconsumed bits, to the match-spec
 evaluator and the tracer alike, with the context's own read position untouched.
-A real-BEAM differential locks byte-aligned and sub-byte walks against pinned
-OTP 29.0.5.
+A real-BEAM differential locks byte-aligned and sub-byte walks against OTP
+29.0.5.
 
 A process spinning in a self-tail-recursive loop now observes the signals sent
 to it, whatever engine runs the loop. The reduction boundary reached inside
@@ -709,7 +710,7 @@ killable by `exit(Pid, kill)`, a linked `trap_exit` parent receives the
 aimed at such a process answers instead of blocking forever. The JIT is
 default-on in the shipped binary, so this was the default path for any hot loop
 it admitted. A real-BEAM differential over five loop shapes locks all three
-guarantees against pinned OTP 29.0.5.
+guarantees against OTP 29.0.5.
 
 Explicitly suspending a process already parked in `receive` now holds it as
 OTP does: it reports `suspended`, keeps accepting messages in order without
@@ -719,10 +720,9 @@ its mailbox in arrival order, `exit(Pid, kill)` terminates it immediately,
 and `erlang:garbage_collect/1` and `check_process_code` requests are served
 against its saved state with completion replies and reduction accounting,
 all without executing its code. A real-BEAM differential locks the contract
-against pinned OTP 29.0.5, including a live heap payload surviving the
-under-hold collection. One recorded divergence remains: OTP pauses a
-suspended process's receive timer, while DREAM lets the absolute deadline
-elapse (see the parity register).
+against OTP 29.0.5, including a live heap payload surviving the
+under-hold collection. DREAM saves the remaining receive time on the
+first hold and restarts the timer with that duration on the final release.
 
 Signals queued behind a fatal exit are no longer lost when the target is
 parked on an asynchronous operation. A process blocked in a socket read, a
@@ -737,8 +737,7 @@ pending `unlink/1` still gets its acknowledgement. In the same path an
 abnormal port exit (`badsig`) is now fatal to a parked non-trapping owner
 instead of being dropped, which had left the owner alive with its parked
 operation silently abandoned and running the code after the blocking call. A
-real-BEAM differential locks the port-exit behaviour against pinned OTP
-29.0.5.
+real-BEAM differential locks the port-exit behaviour against OTP 29.0.5.
 
 Unix `os:cmd/1,2` no longer blocks a scheduler thread while a command runs.
 The caller traps while a cancellable worker owns the shell and one merged
@@ -751,7 +750,7 @@ an arbitrary-precision Erlang integer under OTP's own `max_size` re-check,
 including its `badarg` when the bound cannot contain the frame. Killing the
 caller releases the worker promptly and leaves the command to finish under a
 shared reaper. A real-BEAM differential locks the framing, bounds, status,
-scheduler-progress, and lifecycle surface against pinned OTP 29.0.5.
+scheduler-progress, and lifecycle surface against OTP 29.0.5.
 Deeply nested ETS and trace match specifications now raise `system_limit`
 instead of exhausting a scheduler stack: the sole match-spec compiler bounds
 its active frames like OTP's `dmc_expr` stack guard, and every ETS BIF,
@@ -765,8 +764,7 @@ checks, `local`, `meta`, and the profile classes publish to independent
 surfaces, and `pause`/`restart` follow OTP's shared per-function breakpoint:
 on a function that already carries any breakpoint class they materialize an
 absent profile class as an active zeroed breakpoint, while on a bare function
-they install nothing. Every rule is pinned by a live differential against
-pinned OTP 29.0.5.
+they install nothing. A live differential covers these rules against OTP 29.0.5.
 
 Map term ordering now follows BEAM: two maps compare by size, then by their
 key sets in ascending term order, then by their values in ascending key order,
@@ -775,7 +773,7 @@ values first and ordered atom keys by DREAM's intern index rather than by name,
 so two equal-size maps with different keys could sort backwards, silently
 reordering `lists:sort/1,2`, `lists:max/min`, `lists:merge`, `ordsets`,
 `gb_trees`, `gb_sets`, ETS `ordered_set` traversal, and every guard or
-comparison operator applied to maps. A live differential against pinned OTP
+comparison operator applied to maps. A live differential against OTP
 29.0.5 drives each of those surfaces.
 
 Generated Mix release scripts can now select DREAM directly when assembled
@@ -794,7 +792,7 @@ completion, cancellation, and process exit promote exactly one successor;
 close aborts all waiters, live waiter counts are accurate, and forced
 backpressure no longer lets concurrent writes interleave. A real-BEAM
 differential locks the public ordering, cancellation, exit, close, count, and
-no-leak behavior against pinned OTP 29.0.1.
+no-leak behavior against OTP 29.0.1.
 
 Modern `socket` Unix-domain streams now cover open, pathname and Linux abstract
 bind/connect, listen/accept, endpoint names, live options and metadata,
@@ -805,7 +803,9 @@ capability. Local sockaddr validation matches OTP's strict map-key and
 255-element/byte limits, including native-name encoding of nested Unicode
 lists without recursive Rust parsing. The pinned OTP release's observable
 AF_LOCAL counter placement under `num_dinet6` is retained and documented as an
-upstream issue. Unix-domain datagrams remain unsupported.
+upstream issue. Modern Unix-domain datagram sockets also support binding,
+addressed sends and receives, and connected sends and receives where the
+host supports them.
 
 Modern stream and datagram operations now encode OTP's named and integer
 message-flag lists into the live host syscall mask. Capability discovery is
@@ -878,7 +878,7 @@ other. `ets:new/2` now requires an atom name for anonymous tables too, and its
 two-element `{heir, Pid}` option matches OTP's silent ownership transfer while
 the explicit three-element form remains message-bearing.
 Snapshot restore now returns and loads through the restored table's public
-handle—its name atom or ETS magic-reference tid—without leaking an internal
+handle (its name atom or ETS magic-reference tid) without leaking an internal
 numeric ID. `tab2file/3` option failures are ordinary error tuples, missing
 names and stale tids return `badtab`, invalid identifiers still raise
 `badarg`, and validation failures leave an existing destination untouched.
@@ -1036,9 +1036,9 @@ only decidable by running it, so the seam fires after the intercept body, and a
 cursor opened there would charge the caller with the callee's cost and the
 callee with the caller's next span. A finished call needs no cursor: the seam
 now charges the interval from both of its ends, flushing the caller as of the
-call's start and resuming it at the return. Hit counts are exact; the
-allocated-word column still counts only interpreter-built data, the same
-limitation every native body already had.
+call's start and resuming it at the return. Hit counts are exact.
+`call_memory` charges DREAM's physical process-heap allocations, so off-heap
+updates such as writes to the process dictionary contribute zero words.
 
 A dynamic `apply(M, F, A)` whose target is `erlang:apply/2` is now counted once
 rather than twice. That entry was counted by a special case in the apply/3 path,
@@ -1056,8 +1056,8 @@ The performance and native-code internal milestone. The type-specializing
 Cranelift JIT, multi-scheduler serving scale-out, and curated Rust-native NIF
 boundary shipped together with the standing OTP 29 compatibility sweep.
 Several measured performance residuals remain assigned to the v0.8 parallel
-program and v0.9 cleanup; the annotated `v0.7.0` tag and
-`docs/perf/runs/v0.7-cut-2026-07-11.md` hold the cut evidence.
+program and v0.9 cleanup. See `docs/perf/runs/v0.7-cut-2026-07-11.md`
+in the annotated `v0.7.0` tag for the cut evidence.
 
 ## [0.6.0] - 2026-06-30
 
@@ -1098,7 +1098,7 @@ stack_size, dictionary, garbage_collection_info, live `sequential_trace_token`);
 IP-tracer port + `:dbg`; `seq_trace`; `:recon` / `observer_cli`; crash-dump
 text producer; `statistics(io)` live counters.
 
-### Coverage: 100% of the standard OTP 29 BIF surface
+### Coverage of `erlang:*` BIFs
 
 Zero `erlang:*` residual where a standard OTP 29 build succeeds (the sole gap
 is the out-of-domain `wxe_util` GUI NIF). NIF-absent surfaces stay
@@ -1129,7 +1129,8 @@ request/reply RESUME primitive.
 ### Perf: the Application-latency report (FAIL at +S1, expected; closers are v0.7)
 
 The ADR-0019 aggregate application-latency rig landed + was first run
-2026-06-30 (`docs/perf/status.md`). Real-application latency classes
+2026-06-30 (`docs/process/perf-phase05-aggregate-2026-06-30.md` in the
+`v0.6.0` tag). Real-application latency classes
 cluster at a coherent 2.9-3.9x isolated interpreter-dispatch floor; the
 dispatch-ratio close (the JIT) and the parallel-scaling close (R6) are v0.7.
 Per ADR 0020 perf is a REPORT, so it does not gate the milestone.
@@ -1374,9 +1375,9 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
 
 Post-v0.4 cleanup pass (no new milestone; hygiene + correctness).
 Includes the Phase-2 independent audit resolution: ~159 accepts across
-26 crates, 42 declines recorded in `audits/dreamvm/false-positives.md`,
-all deferrals documented. 50 commits since the v0.4.0 post-ship base;
-full `just preflight` green at every step.
+26 crates, 42 recorded declines, and documented deferrals.
+50 commits since the v0.4.0 post-ship base with full `just preflight` green
+at every step.
 
 ### BEAM-compat error shapes
 
@@ -1475,8 +1476,9 @@ full `just preflight` green at every step.
 - **`fun_info/2`**: `erlang:fun_info/2` implemented, returning `{Key, Value}`
   pairs for `module`, `name`, `arity`, `type`, `env`, `pid`; matches
   `erl_bif_info.c:fun_info_2`.
-- **ETF NEW_FUN_EXT blocker recorded**: the `old_uniq` (MD5 over fun body) is
-  not yet computed; the `dreamvm-etf` crate records the blocker explicitly.
+- **ETF NEW_FUN_EXT blocker recorded**: the `old_uniq` (first 27 bits of the
+  module MD5) is not yet computed; the `dreamvm-etf` crate records the blocker
+  explicitly.
 - **`dreamvm-bif-pg` closure compatibility**: tests updated for new
   `FunClosure` fields.
 
@@ -1517,9 +1519,8 @@ full `just preflight` green at every step.
   etc. now check `is_function(Fun, Arity)` at the entry guard and raise
   `function_clause` when the argument is not a fun of the right arity,
   matching OTP's guard-fail path.
-- **`atom-table` >255-byte guard**: atoms with names exceeding 255 bytes
-  now return `AtomTableError::NameTooLong` instead of panicking. OTP's per-
-  atom byte limit (`MAX_ATOM_LENGTH = 255`) enforced at intern time.
+- **`atom-table` length guard**: atoms with names exceeding OTP's 255-character
+  limit now return `AtomTableError::NameTooLong` instead of panicking.
 - **`atom-table` ord0 formula**: OTP's staggered-shift collation formula
   corrected; oracle entries verified against live OTP.
 - **`code_server` `on_load` detection**: reads from the Code chunk (not the
@@ -1577,11 +1578,11 @@ See "Deferrals" section below for the full list with engineering reasons.
   deliver it; requires real port mailboxes. Engineering reason: `dreamvm-port`
   uses pipe I/O, not an Erlang-style mailbox; the mailbox integration is v0.5
   work.
-- **Oracle generators as true regenerators**: `gen-*-oracle` xtask subcommands
-  are spot-checkers (they verify a subset of the committed oracle against live
-  OTP), not full regenerators. Engineering reason: a true regenerator would
-  overwrite all oracle entries unconditionally, losing hand-curated entries;
-  the regenerator vs spot-checker distinction is a deferred ADR-0008 decision.
+- **Oracle generators as true regenerators**: with `gen-asn1-oracle` as the
+  exception, the `gen-*-oracle` xtask subcommands verify a subset of the
+  committed oracle against live OTP. Full regeneration would overwrite
+  hand-curated entries. The regenerator vs spot-checker distinction is a
+  deferred ADR-0008 decision.
   The current approach is honest about its provenance (headers say "spot-check").
 
 ### Workspace gates (Phase 2)
@@ -1756,8 +1757,8 @@ emit are enumerated for the v0.4 interp-coverage chunk).
 
 ### Headline
 
-The v0.1 factorial(20) and v0.2 ring(3,300) headlines continue to
-ship correctly. New v0.3 acceptance via the release binary at the
+The v0.1 factorial(20) headline continues to ship correctly, and
+ring(3,300) now returns 100. New v0.3 acceptance via the release binary at the
 callback-body level:
 
 ```
@@ -2014,8 +2015,8 @@ Build-time (proc-macro):
   layer 7 adds dreamvm-sched. dreamvm-bif-macro joins the excluded
   set (proc-macro crate sits outside the runtime layer graph).
 - Differential oracle coverage (ADR 0008):
-  - `dreamvm-bif-erlang`: 42 entries (42 BifTable BIFs + 3 process
-    BIFs via separate dispatch); spot-check passes against OTP 28.3
+  - `dreamvm-bif-erlang`: 37 cases, including three exercised through
+    separate process BIF dispatch. The spot-check passes against OTP 28.3
     with no value drift after the `#[bif]` rewrite.
   - `dreamvm-interp`: 10 entries (unchanged from v0.1).
   - `dreamvm-process`: 6 entries (spawn / linked-exit / DOWN /
@@ -2115,7 +2116,7 @@ Test infrastructure (exempt from layer rule):
 
 ### Discipline
 
-- 11 ADRs (0001-0008 plus 0033 MSRV bump).
+- Eight ADRs (0001 through 0008).
 - Stewardship docs (posture, goals, scope-and-completeness, BEAM
   compatibility, trust, resilience, performance, simplicity, test,
   ecosystem citizenship).
