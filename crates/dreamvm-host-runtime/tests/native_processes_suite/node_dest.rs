@@ -302,3 +302,86 @@ fn supervisor_specs_follow_otp_validation() {
     assert!(node.whereis("dup_sup").is_none());
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// A `gen_server:call/3` from another node arrives as a `$gen_call` whose
+/// caller pid is a boxed external pid and whose tag carries that node's
+/// reference, so neither of the immediate reply's local routes (alias, plain
+/// local pid) matches it. The reply routes by the caller's decoded pid and
+/// reaches the caller's `gen_server:call`.
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_from_another_node_receives_the_typed_reply() {
+    use std::net::SocketAddr;
+
+    use dreamvm_cluster::epmd::{EpmdLease, EpmdStrategy};
+    use dreamvm_host_runtime::embedded::{NamedNodeConfig, NamedVm};
+    use dreamvm_test::toolchain::OtpInstallation;
+    use erly_symbols::NodeName;
+
+    let lease = EpmdLease::start(EpmdStrategy::Private, SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("isolated EPMD");
+    let cookie = "typed-foreign-reply-cookie";
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let n1 = NodeName::parse("typed_call_n1@127.0.0.1").expect("node name");
+    let n2 = NodeName::parse("typed_call_n2@127.0.0.1").expect("node name");
+
+    // The embedded VMs autoload the pinned OTP applications from its tree,
+    // which `gen_server` needs on the caller.
+    let otp_lib = otp.root().join("lib");
+    let vm2 = NamedVm::start(
+        VmConfig::new().library_dir(&otp_lib),
+        NamedNodeConfig::new(n2.clone(), cookie).epmd(EpmdStrategy::External, lease.address()),
+    )
+    .await
+    .expect("vm2 starts");
+    vm2.node()
+        .spawn_service_blocking(ServiceSpec::typed(|| Echoer).named("echoer"))
+        .expect("service starts");
+
+    // The caller is BEAM on vm1: `gen_server:call({echoer, Node2}, echo,
+    // 2000)`. Without the foreign-pid reply route the reply is dropped and the
+    // call exits with `timeout` after its 2000 ms; with it the caller receives
+    // `pong`.
+    let caller = r#"
+-module(dream_cross_node_call_probe).
+-export([call/2]).
+call(Name, Node) -> gen_server:call({Name, Node}, echo, 2000).
+"#;
+    let tmp = tempfile::tempdir().expect("tmp");
+    let ebin = tmp.path().join("ebin");
+    std::fs::create_dir_all(&ebin).expect("create ebin");
+    let src = ebin.join("dream_cross_node_call_probe.erl");
+    std::fs::write(&src, caller).expect("write caller source");
+    let compiled = std::process::Command::new(otp.executable("erlc").expect("erlc"))
+        .arg("-o")
+        .arg(&ebin)
+        .arg(&src)
+        .output()
+        .expect("run erlc");
+    assert!(
+        compiled.status.success(),
+        "erlc failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let probe = std::fs::read(ebin.join("dream_cross_node_call_probe.beam")).expect("probe beam");
+
+    let vm1 = NamedVm::start(
+        VmConfig::new().library_dir(&otp_lib).with_beam_bytes(probe),
+        NamedNodeConfig::new(n1.clone(), cookie).epmd(EpmdStrategy::External, lease.address()),
+    )
+    .await
+    .expect("vm1 starts");
+    assert!(vm1.connect(&n2).await.expect("vm1 connects"), "connected");
+
+    let reply: Atom = vm1
+        .node()
+        .eval_blocking(
+            "dream_cross_node_call_probe",
+            "call",
+            &[atom("echoer"), atom("typed_call_n2@127.0.0.1")],
+            Duration::from_secs(15),
+        )
+        .expect("the cross-node call is answered");
+    assert_eq!(reply.as_str(), "pong");
+}
