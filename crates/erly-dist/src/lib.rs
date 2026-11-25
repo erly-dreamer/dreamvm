@@ -13,9 +13,12 @@
 //!
 //! ```no_run
 //! use erly_dist::{
-//!     DFlags, Framing, Handshake, HandshakeIdentity, HandshakeRole,
+//!     DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
+//!     HandshakeRole,
 //! };
 //! use erly_symbols::NodeName;
+//! use std::io::{Read, Write};
+//! use std::net::TcpStream;
 //!
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
@@ -25,19 +28,54 @@
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
 //!
-//! let (mut hs, initial_out) = Handshake::initiate(
-//!     local, peer, "cookie", 1, Framing::Packet2,
-//! );
+//! // `initiate` returns the machine and the first bytes to write.
+//! // The port is the peer's distribution port, which EPMD reports for
+//! // the peer's name; 127.0.0.1:5672 here stands in for that address.
+//! let (mut hs, initial_out) =
+//!     Handshake::initiate(local, peer, "cookie", 1, Framing::Packet2);
 //!
-//! // Write `initial_out` to the peer socket, then drive the exchange:
-//! //
-//! //   hs.feed_bytes(&peer_bytes);
-//! //   let conn = hs.into_connection().unwrap();
-//! //
-//! // On the established connection:
-//! //
-//! //   for event in conn.feed_bytes(&peer_bytes) { /* match on DistEvent */ }
-//! //   let out = conn.send(message).unwrap();   // write `out` to the socket
+//! let mut stream = TcpStream::connect("127.0.0.1:5672").unwrap();
+//! stream.write_all(&initial_out).unwrap();
+//!
+//! // Drive the handshake: read a chunk, feed it in, and answer every
+//! // `WriteBytes` event, until the handshake completes or the peer goes
+//! // away. Only `HandshakeComplete` means the machine is ready to
+//! // convert -- never call `into_connection_with_remainder` before it.
+//! let (mut conn, remainder) = loop {
+//!     let mut chunk = [0u8; 4096];
+//!     let n = stream.read(&mut chunk).unwrap();
+//!     if n == 0 {
+//!         panic!("peer closed the connection mid-handshake");
+//!     }
+//!     let mut complete = false;
+//!     for event in hs.feed_bytes(&chunk[..n]) {
+//!         match event {
+//!             HandshakeEvent::WriteBytes(out) => {
+//!                 stream.write_all(&out).unwrap();
+//!             }
+//!             HandshakeEvent::HandshakeComplete { .. } => complete = true,
+//!             HandshakeEvent::Closed { reason } => {
+//!                 panic!("handshake closed: {reason:?}")
+//!             }
+//!             _ => {} // diagnostics, pauses the adapter resolves, ...
+//!         }
+//!     }
+//!     if complete {
+//!         break hs
+//!             .into_connection_with_remainder()
+//!             .expect("complete handshake converts");
+//!     }
+//! };
+//!
+//! // The peer may have pipelined the first post-handshake message into
+//! // the same read as the final handshake frame; those bytes arrive here
+//! // as `remainder`. Feed them to the connection before entering the
+//! // steady-state read loop so nothing is lost.
+//! conn.feed_bytes(&remainder);
+//!
+//! // Steady state is the same pull-based loop with `Connection`:
+//! // `conn.feed_bytes(&chunk[..n])` yields `DistEvent`s per inbound
+//! // frame, and `conn.send(message)` returns framed bytes to write.
 //! ```
 //!
 //! ## Background

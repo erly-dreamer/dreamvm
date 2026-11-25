@@ -302,8 +302,13 @@ pub enum DistError {
     ///
     /// The only valid replies are `"true"` and `"false"` per OTP's
     /// `recv_status_reply` (`dist_util.erl` ~1092-1110).
+    ///
+    /// The retained extent depends on the parse stage: a frame whose first
+    /// byte is not the `'s'` status tag carries the complete frame body
+    /// (tag included); a recognized tag followed by an unrecognized reply
+    /// carries only the bytes after the tag.
     BadAliveReply {
-        /// The raw status bytes received (after the `'s'` tag was stripped).
+        /// The retained diagnostic bytes for this failure (see above).
         got: Vec<u8>,
     },
 

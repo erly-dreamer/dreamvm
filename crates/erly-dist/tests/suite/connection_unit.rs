@@ -5792,7 +5792,10 @@ fn fragment_open_sequence_count_is_capped() {
         }
         other => panic!("expected BadFrame(BadFraming), got {other:?}"),
     }
-    assert!(conn.is_failed(), "the sequence cap must fail the connection");
+    assert!(
+        conn.is_failed(),
+        "the sequence cap must fail the connection"
+    );
 }
 
 /// Retained fragment bytes are bounded in aggregate across sequences:
@@ -5853,10 +5856,18 @@ fn bare_tag_fragment_frames_reassemble_with_own_extent() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&[header, cont].concat());
 
-    assert_eq!(events.len(), 1, "expected one reassembled event: {events:?}");
+    assert_eq!(
+        events.len(),
+        1,
+        "expected one reassembled event: {events:?}"
+    );
     match &events[0] {
         DistEvent::Message(m) => match m.as_ref() {
-            DistMessage::Send { to: msg_to, message: msg, .. } => {
+            DistMessage::Send {
+                to: msg_to,
+                message: msg,
+                ..
+            } => {
                 assert_eq!(msg_to, &to);
                 assert_eq!(msg, &message);
             }

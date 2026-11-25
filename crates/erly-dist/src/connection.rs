@@ -938,6 +938,14 @@ impl Connection {
     /// passes its framing checks: a rejected frame leaves the cache
     /// untouched, so it never advertises atoms the peer did not receive.
     ///
+    /// Encoding remains available after a receive-side fatal error: this
+    /// method checks only message capabilities against the negotiated
+    /// flags, not the failed state. Transport adapters retire the whole
+    /// session on closure instead, so a standalone caller that observed
+    /// [`DistEvent::BadFrame`] / [`DistEvent::Closed`] decides for itself
+    /// whether encoded output is still worth writing; it is well-formed
+    /// but the peer may be gone.
+    ///
     /// Returns `Err(DistError)` if the message cannot be encoded given
     /// the negotiated flags.
     pub fn send(&mut self, msg: DistMessage) -> Result<Vec<u8>, DistError> {
@@ -1205,6 +1213,12 @@ impl Connection {
     /// Returns 4 bytes of zero (the tick convention from
     /// `dist_util.erl`). The adapter's timer wheel calls this on its
     /// tick interval; the state machine itself owns no clock.
+    ///
+    /// Encoding remains available after a receive-side failure: this
+    /// method never consults the failed state. Whether the session should
+    /// still send anything after the peer's channel died is the adapter's
+    /// decision (transport adapters close on [`DistEvent::Closed`] /
+    /// [`DistEvent::BadFrame`] and stop driving both directions).
     pub fn send_tick(&mut self) -> [u8; 4] {
         let frame = [0u8, 0, 0, 0];
         if let Some(obs) = &self.observer {
@@ -1664,6 +1678,12 @@ fn extract_flag_byte(term: &Term) -> Result<u8, DistError> {
 ///
 /// When `attab` is non-empty, uses the resolving decoder to expand
 /// `ATOM_CACHE_REF` bytes (including inside compound terms) inline.
+///
+/// The decoded term need not consume the whole remainder: OTP's shared
+/// decoder likewise decodes one term and advances its cursor without an
+/// extent check (`erts_decode_dist_ext`, `external.c:1273-1309`), so bytes
+/// left over inside the length-delimited frame are ignored rather than
+/// treated as a framing violation.
 fn decode_payload(
     remainder: &[u8],
     attab: &[erly_symbols::Atom],
@@ -1706,6 +1726,13 @@ fn check_arity(op: u8, elements: &[Term], expected: usize) -> Result<(), DistErr
 }
 
 /// Dispatch on opcode, parsing the control tuple elements into a DistMessage.
+///
+/// Control-only opcodes (LINK, GROUP_LEADER, EXIT and friends) intentionally
+/// leave the post-control-tuple remainder unvalidated: OTP decodes the
+/// control tuple and message terms without checking that the frame's byte
+/// extent is fully consumed (`erts_decode_dist_ext`,
+/// `external.c:1273-1309`), and this decoder matches that contract. Bytes
+/// beyond the decoded terms are ignored.
 fn dispatch_op(
     op: u8,
     elements: &[Term],

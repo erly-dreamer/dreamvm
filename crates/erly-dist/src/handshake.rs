@@ -37,17 +37,21 @@ use crate::{
 pub type AcceptCookieFuture =
     Pin<Box<dyn Future<Output = Result<Option<String>, CookieResolverError>> + Send>>;
 
-/// An asynchronous cookie query for one validated inbound peer.
-/// The adapter owns and awaits the returned future before resuming the handshake.
+/// An asynchronous cookie query for one inbound peer whose distribution
+/// name has been parsed from the wire (or assigned for a dynamic peer).
+/// The adapter owns and awaits the returned future before resuming the
+/// handshake. Distribution authentication itself happens later: the cookie
+/// selected here is first exercised when the peer's challenge reply is
+/// verified.
 pub type AcceptCookieResolver = Arc<dyn Fn(NodeName) -> AcceptCookieFuture + Send + Sync>;
 
 /// Correctness-bound cap on the declared body length of a handshake frame.
 ///
 /// Handshake frames are known-small: `send_name`, `send_challenge`,
 /// `send_challenge_reply`, and `send_challenge_ack` are all well under a few
-/// KiB (a node name capped at 255 bytes plus fixed header fields). Accepting
-/// an arbitrarily large declared length would drive an unbounded allocation
-/// before any body bytes are read.
+/// KiB (a node name capped at 255 codepoints plus fixed header fields).
+/// Accepting an arbitrarily large declared length would drive an unbounded
+/// allocation before any body bytes are read.
 ///
 /// 64 KiB is a generous but finite bound. This mirrors the post-handshake
 /// `MAX_FRAME_LEN` guard in `Connection` and is a correctness bound, not a
@@ -70,8 +74,9 @@ const TAG_LEGACY_SEND_NAME: u8 = b'n';
 /// bits) is enforced via `DFLAG_DIST_MANDATORY`; this slice is for producing
 /// human-readable diagnostic messages.
 ///
-/// Exported so that adapter crates (`erly-erldist-blocking`, etc.) can import
-/// for per-bit display rather than maintaining local copies.
+/// Exported so that the transport adapter modules of this crate
+/// (`erly_dist::blocking` and friends) can import it for per-bit display
+/// rather than maintaining local copies.
 pub const NAMED_MANDATORY_FLAGS: &[DFlag] = &[
     DFlag::Handshake23,
     DFlag::UnlinkId,
@@ -87,8 +92,7 @@ pub const NAMED_MANDATORY_FLAGS: &[DFlag] = &[
 /// One authoritative copy: the full mandatory set below and the
 /// `DFLAG_MANDATORY_25_DIGEST` shorthand expansion both derive from it, so
 /// the two can never drift apart.
-const DFLAG_DIST_MANDATORY_25: u64 =
-    0x04          // DFLAG_EXTENDED_REFERENCES
+const DFLAG_DIST_MANDATORY_25: u64 = 0x04          // DFLAG_EXTENDED_REFERENCES
     | 0x10        // DFLAG_FUN_TAGS
     | 0x100       // DFLAG_EXTENDED_PIDS_PORTS
     | 0x1_0000    // DFLAG_UTF8_ATOMS
@@ -110,20 +114,21 @@ const DFLAG_DIST_MANDATORY_25: u64 =
 /// rather than setting the individual bits; expansion normalises both before
 /// the check.
 ///
-/// Exported so that the adapter modules of this crate can import
-/// for per-bit display rather than maintaining local copies.
-pub const DFLAG_DIST_MANDATORY: u64 =
-    DFLAG_DIST_MANDATORY_25
+/// Exported as the canonical admission mask so that the transport adapter
+/// modules of this crate can surface it without maintaining local copies.
+pub const DFLAG_DIST_MANDATORY: u64 = DFLAG_DIST_MANDATORY_25
     // DFLAG_DIST_MANDATORY_26
     | 0x4_0000_0000 // DFLAG_V4_NC
     | 0x0200_0000; // DFLAG_UNLINK_ID
 
-// Per `dist.h` `DFLAG_DIST_REJECTABLE`, atom-cache and fragment flags are
-// negotiated as `peer & local`. We do not include them in our outgoing
-// `DFlags::default()`, so they are naturally masked out of the negotiated
-// set even when the peer sets them. No explicit reject is needed: a peer
-// that sets the flag and respects the negotiated AND will simply not use
-// the feature on the wire. This mirrors OTP's `dist_util.erl` behaviour.
+// Per `dist.h` `DFLAG_DIST_REJECTABLE`, the atom-cache and fragment flags
+// are negotiated as `peer & local`: a feature is usable only if both sides
+// offered it. Whether our own offer includes them is decided by whichever
+// `DFlags` the caller puts in the [`HandshakeIdentity`] -- the default
+// offer is defined in `dflags.rs` (`DFlags::default`). There is no explicit
+// reject step: a peer that sets a flag we did not offer simply sees the
+// intersection clear the bit, and a conforming peer will not use the
+// feature on the wire. This mirrors OTP's `dist_util.erl` behaviour.
 
 /// Handshake-stage packet-length framing.
 ///
@@ -344,8 +349,12 @@ pub enum HandshakeEvent {
 
     /// The handshake completed successfully.
     ///
-    /// The adapter should call [`Handshake::into_connection`] to obtain
-    /// the [`Connection`] driver.
+    /// The adapter should call
+    /// [`Handshake::into_connection_with_remainder`] to obtain the
+    /// [`Connection`] driver together with any bytes buffered beyond the
+    /// final handshake frame: a peer may pipeline the first post-handshake
+    /// message into the same read as the `challenge_ack`, and the plain
+    /// [`Handshake::into_connection`] discards that remainder.
     HandshakeComplete {
         /// Validated identity of the remote peer.
         peer: PeerInfo,
@@ -431,17 +440,21 @@ pub enum HandshakeEvent {
     /// The acceptor entered the simultaneous-connect up_pending path.
     ///
     /// Emitted on an acceptor marked via [`Handshake::mark_up_pending`] when
-    /// the `recv_name` frame arrives. The state machine has already sent
-    /// `WriteBytes("salive")` (the `"alive"` status) and transitioned to
-    /// [`HandshakeState::AwaitingAliveReply`]; this event carries the peer's
-    /// identity for the caller's bookkeeping. No further resolution call is
-    /// required -- the machine drives the initiator's reply automatically.
+    /// the `recv_name` frame arrives. The same call emits a
+    /// [`HandshakeEvent::WriteBytes`] request carrying the `"alive"` status
+    /// immediately before this event; the adapter performs that write, and
+    /// the machine itself records no completion for it. The state machine
+    /// transitions to [`HandshakeState::AwaitingAliveReply`] and processes
+    /// the initiator's reply frame automatically; this event carries the
+    /// peer's identity for the caller's bookkeeping. No further resolution
+    /// call is required.
     ///
     /// Reference: `dist_util.erl` `mark_pending/1` ~line 326-368,
     /// `up_pending` branch, and `do_alive/1` ~line 385-388.
     AcceptorUpPending {
-        /// The connecting node's identity (peer name, creation, flags) as
-        /// parsed from `send_name`.
+        /// The connecting node's name and creation as parsed from
+        /// `send_name`. Flags are not carried here; the negotiated flag
+        /// set arrives with [`HandshakeEvent::HandshakeComplete`].
         peer: PeerInfo,
     },
 
@@ -513,8 +526,9 @@ pub enum HandshakeEvent {
     /// The state machine transitions to `Failed` and emits `Closed` as a
     /// second event in the same call.
     EarlyStatus {
-        /// The raw status bytes (the body after the `'s'` tag was stripped
-        /// by the framing layer; the 2-byte length prefix is already gone).
+        /// The raw status bytes: the body after the `'s'` tag was stripped.
+        /// The framing-layer length prefix (2-byte or 4-byte, per the
+        /// configured [`Framing`]) is already gone as well.
         status: Vec<u8>,
     },
 
@@ -632,12 +646,13 @@ pub struct Handshake {
     /// Set when the acceptor's `handle_recv_name` detects a dynamic-name
     /// initiator (`DFLAG_NAME_ME`): holds the raw host string the initiator
     /// sent in place of a full `name@host`. A `DynamicPeerName` event is
-    /// emitted and this field is set; the acceptor's handshake continues
-    /// normally (emitting status + challenge). The `peer_name` field holds
-    /// a synthesised placeholder (`undefined@<host>`) for internal state
-    /// machine use; the caller uses the host from the `DynamicPeerName`
-    /// event (or from this field via `peer_dynamic_host()`) to assign a
-    /// real name.
+    /// emitted and this field is set; the machine pauses in
+    /// [`HandshakeState::AwaitingDynamicNameAssignment`] until the adapter
+    /// supplies a concrete identity via [`Handshake::assign_dynamic_peer`],
+    /// after which the acceptor continuation emits the `named:` status and
+    /// the challenge. Until assignment, no synthesised name exists: the
+    /// caller uses the host carried by the `DynamicPeerName` event to pick
+    /// the real name.
     ///
     /// `None` for static-name initiators and all initiator-side handshakes.
     peer_dynamic_host: Option<String>,
@@ -763,6 +778,12 @@ impl Handshake {
     /// `None` keeps the construction cookie; an empty selected cookie remains
     /// valid. Failure closes before challenge publication. Calls outside the
     /// pending state do nothing and cannot replace an already selected cookie.
+    ///
+    /// A selected cookie's encodability (Latin-1, per OTP's digest formula)
+    /// is first exercised when the peer's challenge reply is verified, not
+    /// at this call: OTP also publishes its challenge before computing the
+    /// first digest, so a cookie that cannot be represented fails the
+    /// session at the same protocol stage here as there.
     pub fn resolve_accept_cookie(
         &mut self,
         result: Result<Option<String>, CookieResolverError>,
@@ -1089,9 +1110,12 @@ impl Handshake {
     /// Signal that this acceptor handshake should enter the up_pending
     /// simultaneous-connect path.
     ///
-    /// Must be called **before** any bytes are fed via [`Handshake::feed_bytes`].
-    /// Calling it after bytes have been fed (i.e. the state is no longer
-    /// [`HandshakeState::AwaitingName`]) is a no-op.
+    /// Takes effect only while the state machine is still in
+    /// [`HandshakeState::AwaitingName`]; in any later state it is a no-op.
+    /// Note that feeding an incomplete packet leaves the machine in
+    /// `AwaitingName`, so the reliable boundary is the state, not whether
+    /// bytes have been fed: configure the mode before the first
+    /// `feed_bytes` call.
     ///
     /// When `mark_up_pending` has been called, the next `recv_name` frame will
     /// cause the state machine to:
@@ -1115,8 +1139,12 @@ impl Handshake {
     /// Signal that this acceptor handshake should send
     /// `"ok_simultaneous"` before continuing with the normal challenge path.
     ///
-    /// Must be called before any bytes are fed via [`Handshake::feed_bytes`].
-    /// Calling it after bytes have been fed is a no-op.
+    /// Takes effect only while the state machine is still in
+    /// [`HandshakeState::AwaitingName`]; in any later state it is a no-op.
+    /// As with [`Handshake::mark_up_pending`], the reliable boundary is the
+    /// state (feeding an incomplete packet still leaves the machine in
+    /// `AwaitingName`): configure the mode before the first `feed_bytes`
+    /// call.
     pub fn mark_allow_simultaneous(&mut self) {
         if matches!(self.state, HandshakeState::AwaitingName) {
             self.allow_simultaneous = true;
@@ -1273,14 +1301,14 @@ impl Handshake {
     }
 
     /// Compute the negotiated flags (local AND peer) with
-    /// `expand_mandatory_25_flag` normalisation.
+    /// `expand_mandatory_25_flag` normalisation applied to both operands.
     ///
     /// Mirrors `dist_util.erl:expand_mandatory_25_flag/1` (OTP source):
-    /// if the peer sets `DFLAG_MANDATORY_25_DIGEST`, it is a shorthand for
-    /// all of the flags that were individually mandatory in OTP 25
-    /// (`MANDATORY_DFLAGS_25` in `dist.hrl`).  We expand the peer's bit
-    /// set before ANDing with ours so that both representations produce the
-    /// same negotiated outcome.
+    /// if `DFLAG_MANDATORY_25_DIGEST` is set on a word, it is a shorthand
+    /// for all of the flags that were individually mandatory in OTP 25
+    /// (`MANDATORY_DFLAGS_25` in `dist.hrl`). Both the local and the peer
+    /// word are expanded before the intersection so that either
+    /// representation produces the same negotiated outcome.
     ///
     /// Expansion set per `dist.hrl` (values verbatim from
     /// `erts/emulator/beam/dist.h`):
@@ -1876,7 +1904,10 @@ impl Handshake {
         };
 
         if received_digest != expected_digest {
-            return self.fail_auth(AuthStage::ChallengeReply, vec![HandshakeEvent::ChallengeReplyMismatch]);
+            return self.fail_auth(
+                AuthStage::ChallengeReply,
+                vec![HandshakeEvent::ChallengeReplyMismatch],
+            );
         }
 
         // Valid. Send challenge_ack: MD5(Latin-1(cookie) ++ peer_challenge_as_decimal)
@@ -2153,14 +2184,12 @@ fn mandatory_failure_events(missing: DFlags, peer_offered: DFlags) -> Vec<Handsh
 /// Expand `DFLAG_MANDATORY_25_DIGEST` shorthand into the full set of flags
 /// it represents.
 ///
-/// This is the canonical implementation shared with `erly-erldist-blocking`
-/// so that its manual-acceptor path does not re-implement flag expansion.
-///
 /// Mirrors `dist_util.erl:expand_mandatory_25_flag/1`.  When the peer sets
 /// `DFLAG_MANDATORY_25_DIGEST` (bit 0x4000000) it is asserting that all of
 /// the flags in `?MANDATORY_DFLAGS_25` are also set, even if those individual
-/// bits are absent.  We expand them before negotiating so the `local & peer`
-/// AND produces the correct result.
+/// bits are absent.  Both sides of the negotiation are expanded before the
+/// `local & peer` intersection so both representations produce the same
+/// outcome.
 ///
 /// Expansion set sourced from `dist.hrl:MANDATORY_DFLAGS_25` and verified
 /// against `erts/emulator/beam/dist.h:DFLAG_DIST_MANDATORY_25`.
@@ -2175,9 +2204,6 @@ pub fn expand_mandatory_25_flag(flags: u64) -> u64 {
 }
 
 /// Generate a random u32 challenge value.
-///
-/// This is the canonical implementation shared with `erly-erldist-blocking`
-/// so that its manual-acceptor path does not re-implement challenge generation.
 ///
 /// For production use only. Tests use the deterministic constructors below.
 ///
