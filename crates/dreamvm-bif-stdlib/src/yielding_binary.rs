@@ -4,7 +4,9 @@
 //! Subjects up to `64 KiB` run inline; larger subjects yield across turns and
 //! report their real public BIF MFA.
 
-use dreamvm_core_heap::binary::{extract_otp_bitstring_raw, read_binary};
+use dreamvm_core_heap::binary::{
+    BinView, extract_otp_bitstring_raw, read_binary, read_binary_bytes_any_offset,
+};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::region::{HeapMut, TurnRead};
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
@@ -48,6 +50,9 @@ pub struct BinarySearch {
     searching: bool,
     /// For a build: the parts or matches still to cons, last first.
     pending: Vec<(usize, usize)>,
+    /// A subject the aligned view cannot borrow, held as owned bytes across
+    /// slices so a long search stays linear in the subject size.
+    subject_bytes: Option<Vec<u8>>,
 }
 
 const SUBJECT: usize = 0;
@@ -112,6 +117,7 @@ impl BinarySearch {
             found: Vec::new(),
             searching: true,
             pending: Vec::new(),
+            subject_bytes: None,
         };
         let mut roots = ProcWordVec::with_capacity_in(2, OriginAlloc::new());
         roots.push(subject);
@@ -262,7 +268,18 @@ impl BinarySearch {
         let subject = roots[SUBJECT];
         if self.searching {
             let r = read(&ctx.heap);
-            let Some(view) = read_binary(&r, r.brand(subject)) else {
+            let brand = r.brand(subject);
+            let view = match self.subject_bytes.take() {
+                Some(b) => Some(BinView::Owned(b)),
+                None => {
+                    // A whole-byte window shifted inside its parent (a binary
+                    // extracted after a non-byte-aligned prefix) is a valid
+                    // subject: realign it the way the setup reader admitted it.
+                    read_binary(&r, brand)
+                        .or_else(|| read_binary_bytes_any_offset(&r, brand).map(BinView::Owned))
+                }
+            };
+            let Some(view) = view else {
                 return CoreYieldStep::Failed {
                     err: BifErr::BadArg,
                     culprit: RawWord::nil(),
@@ -272,6 +289,11 @@ impl BinarySearch {
             let subj = view.as_slice();
             let len = subj.len();
             let (done, reductions) = self.search(subj, reductions_budget);
+            // A subject the aligned view cannot borrow stays owned by the
+            // search while it continues, so the remaining slices do not recopy it.
+            if let (false, BinView::Owned(b)) = (done, view) {
+                self.subject_bytes = Some(b);
+            }
             if !done {
                 return CoreYieldStep::BudgetExhausted {
                     reductions: reductions_budget,
