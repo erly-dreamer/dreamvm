@@ -6389,7 +6389,7 @@ fn seed_host_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
         } else {
             RawWord::atom(atoms.intern(v1))
         };
-        let _ = owner.with_heap_mut(|h| cs.persistent_terms.put(h, kw, vw));
+        let _ = owner.with_heap_mut(|h| cs.persistent_terms.put(h, atoms, kw, vw));
     }
 }
 

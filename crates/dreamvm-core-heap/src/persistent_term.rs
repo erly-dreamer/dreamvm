@@ -33,7 +33,9 @@ use dreamvm_core_word::{
 };
 
 use crate::cold_resources::{ColdHandleId, ColdRef, cold_handle_key};
-use crate::ets_full::{DetachedRow, EtsColdVec, EtsWordVec, hash_term_exact, term_eq_exact_cross};
+use crate::ets_full::{
+    DetachedRow, EtsColdVec, EtsWordVec, hash_term_exact_with_funs, term_eq_exact_cross_with_atoms,
+};
 use crate::flatmap::alloc_flatmap_pairs_raw;
 use crate::literal_pool::LiteralPool;
 use crate::literal_release::{shift_literal_block, shift_literal_ptr};
@@ -106,14 +108,15 @@ impl PersistentTermSnapshot {
         }
     }
 
-    /// Hashes `key` and finds its entry. `heap` must resolve every entry.
-    fn find(&self, heap: &HeapMut<'_>, key: RawWord) -> (u64, Option<usize>) {
-        let hash = hash_term_exact(heap, key);
+    /// Hashes `key` and finds its entry. `heap` must resolve every entry, and
+    /// `atoms` carries the VM's fun-identity table, so a closure key hashes and
+    /// compares as `=:=` compares it, not by its generation's packed coordinates.
+    fn find(&self, heap: &HeapMut<'_>, key: RawWord, atoms: &AtomTable) -> (u64, Option<usize>) {
+        let hash = hash_term_exact_with_funs(heap, key, atoms.fun_table());
         let pos = self.buckets.get(&hash).and_then(|indices| {
-            indices
-                .iter()
-                .copied()
-                .find(|&idx| term_eq_exact_cross(heap, self.entries[idx].key, heap, key))
+            indices.iter().copied().find(|&idx| {
+                term_eq_exact_cross_with_atoms(heap, self.entries[idx].key, heap, key, Some(atoms))
+            })
         });
         (hash, pos)
     }
@@ -211,14 +214,16 @@ impl CorePersistentTermTable {
         heap.with_literal_view(&lits, f)
     }
 
-    /// Looks up `key` (`=:=`) and returns its stored value, the same object on every call.
-    pub fn get(&self, heap: &mut HeapMut<'_>, key: RawWord) -> Option<RawWord> {
+    /// Looks up `key` (`=:=`) and returns its stored value, the same object on
+    /// every call. `atoms` carries the VM's atom and fun tables, so a closure
+    /// key is found whenever `=:=` calls the stored key and the probe equal.
+    pub fn get(&self, heap: &mut HeapMut<'_>, atoms: &AtomTable, key: RawWord) -> Option<RawWord> {
         let snap = self.snapshot();
         if snap.entries.is_empty() {
             return None;
         }
         self.with_covering(heap, snap.lit_version, true, |heap| {
-            let (_, pos) = snap.find(heap, key);
+            let (_, pos) = snap.find(heap, key, atoms);
             pos.map(|idx| snap.entries[idx].value)
         })
     }
@@ -241,30 +246,38 @@ impl CorePersistentTermTable {
         })
     }
 
-    /// Publishes `(key, value)` (`persistent_term:put/2`). No-op if already `=:=` equal.
+    /// Publishes `(key, value)` (`persistent_term:put/2`). No-op if already
+    /// `=:=` equal; `atoms` carries the VM's atom and fun tables, so an equal
+    /// write is detected whenever `=:=` calls the stored key and value equal
+    /// the new ones.
     pub fn put(
         &self,
         heap: &mut HeapMut<'_>,
+        atoms: &AtomTable,
         key: RawWord,
         value: RawWord,
     ) -> Result<RawWord, HeapErr> {
-        self.write(heap, key, value, false)?;
+        self.write(heap, atoms, key, value, false)?;
         Ok(RawWord::atom(ATOM_OK))
     }
 
-    /// Publishes `(key, value)` if absent or `=:=`-identical (`persistent_term:put_new/2`).
+    /// Publishes `(key, value)` if absent or `=:=`-identical
+    /// (`persistent_term:put_new/2`), with the VM's atom and fun tables as
+    /// [`Self::put`] does.
     pub fn put_new(
         &self,
         heap: &mut HeapMut<'_>,
+        atoms: &AtomTable,
         key: RawWord,
         value: RawWord,
     ) -> Result<PersistentPutNewResult, HeapErr> {
-        self.write(heap, key, value, true)
+        self.write(heap, atoms, key, value, true)
     }
 
     fn write(
         &self,
         heap: &mut HeapMut<'_>,
+        atoms: &AtomTable,
         key: RawWord,
         value: RawWord,
         only_new: bool,
@@ -272,10 +285,16 @@ impl CorePersistentTermTable {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot();
         self.with_covering(heap, prev.lit_version, false, |heap| {
-            let (hash, existing) = prev.find(heap, key);
+            let (hash, existing) = prev.find(heap, key, atoms);
             if let Some(pos) = existing {
                 // `put_common`: an `EQ` value changes nothing and keeps its identity.
-                if term_eq_exact_cross(&*heap, prev.entries[pos].value, &*heap, value) {
+                if term_eq_exact_cross_with_atoms(
+                    &*heap,
+                    prev.entries[pos].value,
+                    &*heap,
+                    value,
+                    Some(atoms),
+                ) {
                     return Ok(PersistentPutNewResult::Ok);
                 }
                 if only_new {
@@ -346,15 +365,19 @@ impl CorePersistentTermTable {
         })
     }
 
-    /// Removes `key` (`persistent_term:erase/1`), returning `true` when an entry was erased.
-    pub fn erase(&self, heap: &mut HeapMut<'_>, key: RawWord) -> bool {
+    /// Removes `key` (`persistent_term:erase/1`), returning `true` when an
+    /// entry was erased; `atoms` carries the VM's atom and fun tables, so a
+    /// closure key is erased whenever `=:=` calls the stored key and the probe
+    /// equal.
+    pub fn erase(&self, heap: &mut HeapMut<'_>, atoms: &AtomTable, key: RawWord) -> bool {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.snapshot();
         if prev.entries.is_empty() {
             return false;
         }
-        let (_, found) =
-            self.with_covering(heap, prev.lit_version, false, |heap| prev.find(heap, key));
+        let (_, found) = self.with_covering(heap, prev.lit_version, false, |heap| {
+            prev.find(heap, key, atoms)
+        });
         let Some(pos) = found else {
             return false;
         };
@@ -584,17 +607,17 @@ mod tests {
     use super::*;
     use crate::cold_resources::{SharedColdResourceTable, alloc_cold_handle_in_heap};
     use crate::region::RegionOwner;
-    use dreamvm_core_word::SPACE_YOUNG;
+    use dreamvm_core_word::{CLOSURE_FLAG_HAS_MOD_ID, FunIdentity, FunIdentityTable, SPACE_YOUNG};
 
-    fn table_and_heap() -> (CorePersistentTermTable, RegionOwner) {
+    fn table_and_heap() -> (CorePersistentTermTable, RegionOwner, AtomTable) {
         let table = CorePersistentTermTable::new();
         let owner = RegionOwner::with_literals(64, 64, table.literals().snapshot());
-        (table, owner)
+        (table, owner, AtomTable::with_bootstrap())
     }
 
     #[test]
     fn copied_literal_keys_and_values_keep_their_cold_handles() {
-        let (table, mut writer) = table_and_heap();
+        let (table, mut writer, atoms) = table_and_heap();
         let resources = SharedColdResourceTable::new();
         let key_source = RawWord::atom(7);
         let value_source = RawWord::atom(8);
@@ -604,7 +627,7 @@ mod tests {
                     let cold = resources.alloc_resource(source);
                     let handle = alloc_cold_handle_in_heap(heap, &cold);
                     let value = heap.alloc_tuple(&[handle]);
-                    table.put(heap, source, value).unwrap();
+                    table.put(heap, &atoms, source, value).unwrap();
                 }
             })
             .unwrap();
@@ -614,17 +637,17 @@ mod tests {
         let ((key, value), _) = reader
             .with_heap_mut(|heap| {
                 (
-                    table.get(heap, key_source).unwrap(),
-                    table.get(heap, value_source).unwrap(),
+                    table.get(heap, &atoms, key_source).unwrap(),
+                    table.get(heap, &atoms, value_source).unwrap(),
                 )
             })
             .unwrap();
         reader
             .with_heap_mut(|heap| {
                 assert!(heap.cold.is_empty());
-                table.put(heap, key, value).unwrap();
-                assert!(table.erase(heap, key_source));
-                assert!(table.erase(heap, value_source));
+                table.put(heap, &atoms, key, value).unwrap();
+                assert!(table.erase(heap, &atoms, key_source));
+                assert!(table.erase(heap, &atoms, value_source));
             })
             .unwrap();
         drop(reader);
@@ -648,23 +671,23 @@ mod tests {
 
     #[test]
     fn lookups_return_the_stored_object_and_publish_coverage() {
-        let (table, mut owner) = table_and_heap();
+        let (table, mut owner, atoms) = table_and_heap();
         let ((), _) = owner
             .with_heap_mut(|heap| {
                 let inner = heap.alloc_tuple(&[RawWord::small(1), RawWord::small(2)]);
                 let value = heap.alloc_tuple(&[inner, inner]);
-                table.put(heap, RawWord::atom(7), value).unwrap();
+                table.put(heap, &atoms, RawWord::atom(7), value).unwrap();
             })
             .unwrap();
         let top = owner.young_top;
         let (first, _) = owner
-            .with_heap_mut(|heap| table.get(heap, RawWord::atom(7)).unwrap())
+            .with_heap_mut(|heap| table.get(heap, &atoms, RawWord::atom(7)).unwrap())
             .unwrap();
         // The owner adopted a snapshot that resolves the literal it was handed.
         assert_eq!(first.ptr_space(), SPACE_LITERAL);
         assert!(owner.lit.len() > first.ptr_index());
         let (second, _) = owner
-            .with_heap_mut(|heap| table.get(heap, RawWord::atom(7)).unwrap())
+            .with_heap_mut(|heap| table.get(heap, &atoms, RawWord::atom(7)).unwrap())
             .unwrap();
         assert_eq!(first, second);
         // Runtime sharing survives the copy: both elements are one object.
@@ -675,12 +698,14 @@ mod tests {
 
     #[test]
     fn equal_puts_keep_identity_and_info_tracks_physical_memory() {
-        let (table, mut owner) = table_and_heap();
+        let (table, mut owner, atoms) = table_and_heap();
         let (c0, m0) = table.info();
         assert_eq!(c0, 0);
         let ((), _) = owner
             .with_heap_mut(|heap| {
-                table.put(heap, RawWord::atom(1), RawWord::atom(2)).unwrap();
+                table
+                    .put(heap, &atoms, RawWord::atom(1), RawWord::atom(2))
+                    .unwrap();
             })
             .unwrap();
         let (c1, m1) = table.info();
@@ -690,8 +715,8 @@ mod tests {
             .with_heap_mut(|heap| {
                 let v =
                     heap.alloc_tuple(&[RawWord::small(1), RawWord::small(2), RawWord::small(3)]);
-                table.put(heap, RawWord::atom(3), v).unwrap();
-                table.get(heap, RawWord::atom(3)).unwrap()
+                table.put(heap, &atoms, RawWord::atom(3), v).unwrap();
+                table.get(heap, &atoms, RawWord::atom(3)).unwrap()
             })
             .unwrap();
         let (c2, m2) = table.info();
@@ -701,22 +726,22 @@ mod tests {
             .with_heap_mut(|heap| {
                 let v =
                     heap.alloc_tuple(&[RawWord::small(1), RawWord::small(2), RawWord::small(3)]);
-                table.put(heap, RawWord::atom(3), v).unwrap();
+                table.put(heap, &atoms, RawWord::atom(3), v).unwrap();
                 assert_eq!(
                     table
-                        .put_new(heap, RawWord::atom(3), RawWord::nil())
+                        .put_new(heap, &atoms, RawWord::atom(3), RawWord::nil())
                         .unwrap(),
                     PersistentPutNewResult::Conflict
                 );
-                table.get(heap, RawWord::atom(3)).unwrap()
+                table.get(heap, &atoms, RawWord::atom(3)).unwrap()
             })
             .unwrap();
         assert_eq!(first, again);
         assert_eq!(table.info(), (2, m2));
         let ((), _) = owner
             .with_heap_mut(|heap| {
-                assert!(table.erase(heap, RawWord::atom(3)));
-                assert!(!table.erase(heap, RawWord::atom(3)));
+                assert!(table.erase(heap, &atoms, RawWord::atom(3)));
+                assert!(!table.erase(heap, &atoms, RawWord::atom(3)));
             })
             .unwrap();
         assert_eq!(table.info(), (1, m1));
@@ -724,15 +749,17 @@ mod tests {
 
     #[test]
     fn retired_bindings_go_to_the_collector_or_free_after_their_last_lookup() {
-        let (table, mut owner) = table_and_heap();
+        let (table, mut owner, atoms) = table_and_heap();
         let ((), _) = owner
             .with_heap_mut(|heap| {
                 let boxed = heap.alloc_tuple(&[RawWord::small(1)]);
-                table.put(heap, RawWord::atom(1), boxed).unwrap();
+                table.put(heap, &atoms, RawWord::atom(1), boxed).unwrap();
                 let key = heap.alloc_tuple(&[RawWord::small(2)]);
-                table.put(heap, key, RawWord::atom(9)).unwrap();
+                table.put(heap, &atoms, key, RawWord::atom(9)).unwrap();
                 // Two immediates take no range at all.
-                table.put(heap, RawWord::atom(3), RawWord::atom(9)).unwrap();
+                table
+                    .put(heap, &atoms, RawWord::atom(3), RawWord::atom(9))
+                    .unwrap();
             })
             .unwrap();
         let live = table.literals().stats().block_words;
@@ -740,10 +767,10 @@ mod tests {
         let held = table.snapshot();
         let ((), _) = owner
             .with_heap_mut(|heap| {
-                assert!(table.erase(heap, RawWord::atom(1)));
+                assert!(table.erase(heap, &atoms, RawWord::atom(1)));
                 let key = heap.alloc_tuple(&[RawWord::small(2)]);
-                assert!(table.erase(heap, key));
-                assert!(table.erase(heap, RawWord::atom(3)));
+                assert!(table.erase(heap, &atoms, key));
+                assert!(table.erase(heap, &atoms, RawWord::atom(3)));
             })
             .unwrap();
         // The boxed value may be held by a process: it waits for the collector.
@@ -758,13 +785,108 @@ mod tests {
     }
 
     #[test]
+    fn closure_keys_look_up_and_no_op_across_generations_like_eqeq() {
+        let funs = Arc::new(FunIdentityTable::default());
+        let atoms = AtomTable::with_bootstrap();
+        atoms.attach_fun_table(Arc::clone(&funs));
+        let m_atom = atoms.intern("m");
+        // Two generations of the same module: the funs of the same lambda are
+        // one fun to `=:=`, while their raw words carry different generation
+        // ids.
+        funs.record(
+            70,
+            FunIdentity {
+                module_atom: m_atom,
+                lambdas: Box::new([(0, -11)]),
+            },
+        );
+        funs.record(
+            71,
+            FunIdentity {
+                module_atom: m_atom,
+                lambdas: Box::new([(0, -11)]),
+            },
+        );
+
+        // The helper's seed atom table has no fun table; this test carries its
+        // own, with the two module generations recorded below.
+        let (table, mut owner, _) = table_and_heap();
+        let ((stored_word,), _) = owner
+            .with_heap_mut(|heap| {
+                let gen1 = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 70, &[]);
+                let value = heap.alloc_tuple(&[RawWord::atom(atoms.intern("v"))]);
+                table.put(heap, &atoms, gen1, value).unwrap();
+                // The binding's value is one stored literal object from here on.
+                let stored = table.get(heap, &atoms, gen1).unwrap();
+                (stored,)
+            })
+            .unwrap();
+
+        // A gen-2 fun of the same lambda looks the binding up, as `=:=` says.
+        let ((found, count), _) = owner
+            .with_heap_mut(|heap| {
+                let gen2 = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 71, &[]);
+                let found = table.get(heap, &atoms, gen2);
+                let (count, _) = table.info();
+                (found, count)
+            })
+            .unwrap();
+        assert_eq!(found, Some(stored_word), "lookup agrees with `=:=`");
+        assert_eq!(count, 1);
+
+        // An equal write through the gen-2 fun changes nothing and keeps the
+        // stored object's identity.
+        let ((identity_kept, count), _) = owner
+            .with_heap_mut(|heap| {
+                let gen2 = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 71, &[]);
+                let equal_value = heap.alloc_tuple(&[RawWord::atom(atoms.intern("v"))]);
+                table.put(heap, &atoms, gen2, equal_value).unwrap();
+                let kept = table.get(heap, &atoms, gen2);
+                let (count, _) = table.info();
+                (kept, count)
+            })
+            .unwrap();
+        assert_eq!(
+            identity_kept,
+            Some(stored_word),
+            "an equal put keeps its identity"
+        );
+        assert_eq!(count, 1);
+
+        // `put_new` sees the key as present through the gen-2 fun.
+        let ((conflict, count), _) = owner
+            .with_heap_mut(|heap| {
+                let gen2 = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 71, &[]);
+                let other = heap.alloc_tuple(&[RawWord::atom(atoms.intern("other"))]);
+                let conflict = table.put_new(heap, &atoms, gen2, other);
+                let (count, _) = table.info();
+                (conflict, count)
+            })
+            .unwrap();
+        assert_eq!(conflict, Ok(PersistentPutNewResult::Conflict));
+        assert_eq!(count, 1);
+
+        // Erasing through the gen-2 fun removes the one binding.
+        let ((erased, count), _) = owner
+            .with_heap_mut(|heap| {
+                let gen2 = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 71, &[]);
+                let erased = table.erase(heap, &atoms, gen2);
+                let (count, _) = table.info();
+                (erased, count)
+            })
+            .unwrap();
+        assert!(erased);
+        assert_eq!(count, 0);
+    }
+
+    #[test]
     fn snapshot_copies_keys_and_shares_values() {
-        let (table, mut owner) = table_and_heap();
+        let (table, mut owner, atoms) = table_and_heap();
         let ((), _) = owner
             .with_heap_mut(|heap| {
                 let key = heap.alloc_tuple(&[RawWord::atom(5)]);
                 let value = heap.alloc_tuple(&[RawWord::atom(6)]);
-                table.put(heap, key, value).unwrap();
+                table.put(heap, &atoms, key, value).unwrap();
             })
             .unwrap();
         let (list, _) = owner

@@ -1718,7 +1718,7 @@ impl CoreVm {
         let mut owner = RegionOwner::with_literals(128, 32, cs.global_literals());
         let kw = etf_to_raw_word_on_owner(&mut owner, atoms, &key_etf);
         let vw = etf_to_raw_word_on_owner(&mut owner, atoms, &val_etf);
-        let _ = owner.with_heap_mut(|h| self.shared_cs.persistent_terms.put(h, kw, vw));
+        let _ = owner.with_heap_mut(|h| self.shared_cs.persistent_terms.put(h, atoms, kw, vw));
         Ok(())
     }
 
@@ -3202,7 +3202,7 @@ fn seed_core_boot_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
     for (k_etf, v_etf) in pairs {
         let kw = etf_to_raw_word_on_owner(&mut owner, atoms, &k_etf);
         let vw = etf_to_raw_word_on_owner(&mut owner, atoms, &v_etf);
-        let _ = owner.with_heap_mut(|h| cs.persistent_terms.put(h, kw, vw));
+        let _ = owner.with_heap_mut(|h| cs.persistent_terms.put(h, atoms, kw, vw));
     }
 }
 

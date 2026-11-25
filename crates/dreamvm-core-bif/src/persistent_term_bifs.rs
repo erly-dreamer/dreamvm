@@ -29,7 +29,10 @@ fn cbif_pt_get_1<'call>(
     let [key] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    match env.persistent_terms.get(&mut env.ctx.heap, key.raw()) {
+    match env
+        .persistent_terms
+        .get(&mut env.ctx.heap, env.atoms, key.raw())
+    {
         Some(v) => BifRet::ok(BifVal::from_raw_unchecked_call(v)),
         None => BifRet::err(BifErr::BadArg),
     }
@@ -42,7 +45,10 @@ fn cbif_pt_get_2<'call>(
     let [key, default] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    match env.persistent_terms.get(&mut env.ctx.heap, key.raw()) {
+    match env
+        .persistent_terms
+        .get(&mut env.ctx.heap, env.atoms, key.raw())
+    {
         Some(v) => BifRet::ok(BifVal::from_raw_unchecked_call(v)),
         None => BifRet::ok(*default),
     }
@@ -57,7 +63,7 @@ fn cbif_pt_put_2<'call>(
     };
     match env
         .persistent_terms
-        .put(&mut env.ctx.heap, key.raw(), val.raw())
+        .put(&mut env.ctx.heap, env.atoms, key.raw(), val.raw())
     {
         Ok(ok_w) => BifRet::ok(BifVal::from_raw_unchecked_call(ok_w)),
         Err(_) => BifRet::err(BifErr::BadArg),
@@ -73,7 +79,7 @@ fn cbif_pt_put_new_2<'call>(
     };
     match env
         .persistent_terms
-        .put_new(&mut env.ctx.heap, key.raw(), val.raw())
+        .put_new(&mut env.ctx.heap, env.atoms, key.raw(), val.raw())
     {
         Ok(PersistentPutNewResult::Ok) => {
             BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK)))
@@ -89,7 +95,9 @@ fn cbif_pt_erase_1<'call>(
     let [key] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let erased = env.persistent_terms.erase(&mut env.ctx.heap, key.raw());
+    let erased = env
+        .persistent_terms
+        .erase(&mut env.ctx.heap, env.atoms, key.raw());
     let atom = if erased { ATOM_TRUE } else { ATOM_FALSE };
     BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(atom)))
 }
