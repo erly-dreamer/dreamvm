@@ -22,7 +22,6 @@
 
 use std::os::unix::io::{BorrowedFd, OwnedFd};
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::AdapterWaker;
 
@@ -33,8 +32,8 @@ use crate::AdapterWaker;
 /// Write-end handle for the wakeup descriptor held by [`crate::blocking::DistConnection`].
 ///
 /// Calling [`wake`](PipeWaker::wake) writes one byte / counter-increment to
-/// the underlying eventfd or socketpair, interrupting any `select(2)` that is
-/// watching the read end inside `DistConnection::poll`.
+/// the underlying eventfd or socketpair, interrupting any readiness wait that
+/// is watching the read end inside `DistConnection::poll`.
 ///
 /// Cheap to clone: the inner `Arc<OwnedFd>` is reference-counted; each clone
 /// shares ownership of the same write-end file descriptor.
@@ -51,8 +50,8 @@ pub struct PipeWaker {
 impl PipeWaker {
     /// Construct a `PipeWaker` from an `Arc<OwnedFd>` write-end reference.
     ///
-    /// Used by adapter crates that hold the write end themselves
-    /// (e.g. `erly-erldist-tls-blocking`).
+    /// Used by adapter modules that hold the write end themselves
+    /// (e.g. [`crate::blocking::tls`]).
     pub fn from_tx(tx: Arc<OwnedFd>) -> Self {
         Self { tx }
     }
@@ -77,7 +76,7 @@ impl AdapterWaker for PipeWaker {
 /// A wakeup descriptor pair: the read end stays in the adapter; the write end
 /// is shared by wakers.
 pub struct WakeupPipe {
-    /// Read end -- held by the adapter, watched by `select(2)` inside `poll`.
+    /// Read end -- held by the adapter, watched by the readiness wait inside `poll`.
     pub rx: OwnedFd,
     /// Write end -- given to wakers via `Arc`.
     pub tx: Arc<OwnedFd>,
@@ -104,14 +103,15 @@ impl Default for WakeupPipe {
 // Drain helper used inside DistConnection::poll
 // ---------------------------------------------------------------------------
 
-/// Drain the wakeup fd after `select(2)` signals it is readable.
+/// Drain the wakeup fd after the readiness wait signals it is readable.
 ///
 /// For eventfd: reads and discards the u64 counter.
 /// For socketpair: reads and discards up to 64 bytes (any accumulated single-
 /// byte writes since the last drain).
 ///
 /// Ignores errors: a drain failure on a wakeup-only fd is not fatal; it just
-/// means the next `select` will return immediately again with the fd still set.
+/// means the next readiness wait will return immediately again with the fd
+/// still readable.
 pub fn drain_wakeup(rx: BorrowedFd<'_>) {
     platform::drain_wakeup(rx);
 }
@@ -170,14 +170,19 @@ mod platform {
     use super::WakeupPipe;
 
     pub(super) fn create_wakeup_pipe() -> WakeupPipe {
+        // Nonblocking, not just close-on-exec: `wake()` runs on arbitrary
+        // publisher threads and a blocking send could park one on a full
+        // socket buffer. With O_NONBLOCK a full buffer returns EAGAIN, which
+        // `signal_wakeup` swallows -- the pending bytes already make the read
+        // end selectable, so the wake is coalesced, not lost.
         let (fd0, fd1) = socketpair(
             AddressFamily::Unix,
             SockType::Stream,
             None,
-            SockFlag::SOCK_CLOEXEC,
+            SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
         )
         .expect("socketpair allocation failed (fd exhaustion?)");
-        // fd0 = read end (watched by select in poll); fd1 = write end (shared by wakers).
+        // fd0 = read end (watched by the readiness wait in poll); fd1 = write end (shared by wakers).
         WakeupPipe {
             rx: fd0,
             tx: Arc::new(fd1),
@@ -187,7 +192,10 @@ mod platform {
     pub(super) fn signal_wakeup(tx: &Arc<OwnedFd>) {
         // Write one byte. MSG_NOSIGNAL prevents SIGPIPE if the read end has
         // been dropped (post-adapter-drop waker call). EPIPE is silently
-        // swallowed per ADR 0030's drop-semantics contract.
+        // swallowed per ADR 0030's drop-semantics contract; EAGAIN (the
+        // nonblocking socketpair's buffer is full) is swallowed too -- the
+        // bytes already queued make the read end selectable, so the wake the
+        // publisher wants is already pending.
         let _ = nix_send(tx.as_raw_fd(), &[1u8], MsgFlags::MSG_NOSIGNAL);
     }
 
@@ -198,23 +206,3 @@ mod platform {
         let _ = nix::unistd::read(rx, &mut buf);
     }
 }
-
-// ---------------------------------------------------------------------------
-// select(2) helpers used in DistConnection::poll
-// ---------------------------------------------------------------------------
-
-/// Build a `nix` `TimeVal` from a [`Duration`].
-///
-/// Clamps to zero if the duration would be negative (impossible with
-/// `std::time::Duration` but explicit for clarity). Uses microseconds for
-/// sub-second precision.
-pub fn duration_to_timeval(d: Duration) -> nix::sys::time::TimeVal {
-    use nix::sys::time::TimeValLike;
-    let us = d.as_micros().min(i64::MAX as u128) as i64;
-    nix::sys::time::TimeVal::microseconds(us)
-}
-
-// Re-export the select primitives used by DistConnection::poll so it has a
-// single import path.
-pub use nix::sys::select::FdSet;
-pub use nix::sys::select::select;

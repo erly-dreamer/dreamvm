@@ -15,20 +15,21 @@ use erly_dist::blocking::{AdapterWaker, PipeWaker};
 // path or a dedicated waker test that exercises the WakeupPipe directly.
 //
 // The most robust test: exercise the WakeupPipe primitives directly, then
-// verify the timing guarantee via a thread that wakes a sleeping FdSet-based
-// select.
+// verify the timing guarantee via a thread that wakes a readiness wait
+// parked in poll(2).
 
-use erly_dist::blocking::waker::{FdSet, WakeupPipe, drain_wakeup, duration_to_timeval, select};
+use erly_dist::blocking::waker::{WakeupPipe, drain_wakeup};
 
-/// Verify that `PipeWaker::wake()` makes a blocking `select(2)` return within
-/// a bounded latency.
+/// Verify that `PipeWaker::wake()` makes a blocking readiness wait return
+/// within a bounded latency.
 ///
-/// A thread sleeps briefly then calls `waker.wake()`. The test thread blocks
-/// in `select(2)` with a 30-second timeout (far beyond the test budget). The
-/// test asserts that `select` returns within 1 second -- well inside the
-/// thread's 50 ms sleep -- proving that `wake()` actually interrupts the wait.
+/// A thread sleeps briefly then calls `waker.wake()`. The test thread parks
+/// in `poll(2)` with a 30-second timeout (far beyond the test budget). The
+/// test asserts that the wait returns within 1 second -- well inside the
+/// thread's 50 ms sleep -- proving that `wake()` actually interrupts it.
 #[test]
-fn wake_interrupts_blocked_select() {
+fn wake_interrupts_blocked_readiness_wait() {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use std::os::unix::io::AsFd;
 
     let pipe = WakeupPipe::new();
@@ -42,19 +43,18 @@ fn wake_interrupts_blocked_select() {
 
     let start = Instant::now();
 
-    // Block in select with a 30-second timeout.
+    // Block in poll(2) with a 30-second timeout.
     let wakeup_fired = {
         let wakeup_bfd = pipe.rx.as_fd();
-        let mut rfds = FdSet::new();
-        rfds.insert(wakeup_bfd);
-        let mut tv = duration_to_timeval(Duration::from_secs(30));
-        let _ = select(None, Some(&mut rfds), None, None, Some(&mut tv));
-        rfds.contains(wakeup_bfd)
+        let mut fds = [PollFd::new(wakeup_bfd, PollFlags::POLLIN)];
+        let timeout = PollTimeout::try_from(Duration::from_secs(30)).unwrap_or(PollTimeout::MAX);
+        let _ = poll(&mut fds, timeout);
+        fds[0].revents().is_some_and(|r| r.contains(PollFlags::POLLIN))
     };
 
     let elapsed = start.elapsed();
 
-    // select returned: drain the wakeup fd.
+    // The wait returned: drain the wakeup fd.
     if wakeup_fired {
         drain_wakeup(pipe.rx.as_fd());
     }
@@ -67,7 +67,7 @@ fn wake_interrupts_blocked_select() {
     );
     assert!(
         elapsed < Duration::from_secs(1),
-        "select took {elapsed:?}; expected < 1s after 50ms wake"
+        "the readiness wait took {elapsed:?}; expected < 1s after 50ms wake"
     );
 }
 
@@ -244,12 +244,12 @@ fn spawn_idle_harness() -> (SocketAddr, std::thread::JoinHandle<()>) {
 /// `DistConnection::poll` returns promptly after `waker.wake()`.
 ///
 /// ADR 0030 contract: a blocked `poll(LONG_TIMEOUT)` must return within
-/// a tight budget after `wake()` is called. The `select(2)` wait watches the
+/// a tight budget after `wake()` is called. The readiness wait watches the
 /// wakeup descriptor alongside the socket, so it does; a wait that watched
 /// only the socket would not.
 ///
-/// Fail-when-reverted: drop `wakeup_rx` from `driver::poll`'s `select` set and
-/// the `wake()` call is ignored mid-poll; the test asserts <200 ms but the
+/// Fail-when-reverted: drop `wakeup_rx` from `driver::poll`'s readiness set
+/// and the `wake()` call is ignored mid-poll; the test asserts <200 ms but the
 /// poll returns after the full 10 s timeout, failing the assert.
 #[test]
 fn wake_interrupts_dist_connection_poll() {

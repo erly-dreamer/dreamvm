@@ -3,7 +3,7 @@
 //! Exposes [`BlockingDistState`], [`DriverError`], and the driver functions
 //! (`poll`, `send`, `send_blocking`, `health_check`, `close`).
 //!
-//! `pub` so the TLS adapter (`erly-erldist-tls-blocking`) can wire a
+//! `pub` so the TLS adapter ([`crate::blocking::tls`]) can wire a
 //! `BlockingTransport for TlsStream` impl and delegate to the same loop.
 
 use std::collections::VecDeque;
@@ -52,7 +52,7 @@ static NEXT_DIST_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 /// Internal error type for the shared driver functions.
 ///
-/// `pub` so the TLS adapter (`erly-erldist-tls-blocking`) can write
+/// `pub` so the TLS adapter ([`crate::blocking::tls`]) can write
 /// `impl From<DriverError> for TlsDistBlockingError` without redefining the
 /// shape. Callers see the per-adapter error type (`DistBlockingError` or
 /// `TlsDistBlockingError`), not this type directly.
@@ -188,7 +188,7 @@ fn rescale(remaining: Duration, old: Duration, new: Duration) -> Duration {
 ///
 /// Holds every field that the driver loop needs except the transport itself.
 /// The transport is kept outside so `DistConnection` (plaintext) and
-/// `TlsDistConnection` (TLS, in the `erly-erldist-tls-blocking` sibling) can
+/// `TlsDistConnection` (TLS, in the [`crate::blocking::tls`] sibling) can
 /// own their transport-specific type while delegating all I/O-loop logic here.
 ///
 /// `pub` so the TLS adapter can hold a `BlockingDistState` field directly
@@ -307,12 +307,12 @@ impl BlockingDistState {
         }
     }
 
-    /// Compute the select(2) slice duration for the waker-based poll loop.
+    /// Compute the readiness-wait slice duration for the waker-based poll loop.
     ///
     /// Returns `min(remaining, tick_interval, until_next_tick, 1ms floor)`.
-    /// Used by adapter crates to compute their `select(2)` timeout so the
+    /// Used by adapter crates to compute their readiness-wait timeout so the
     /// poll loop wakes for tick management on schedule. Public so the TLS
-    /// sibling crate (`erly-erldist-tls-blocking`) can use the same logic
+    /// sibling module ([`crate::blocking::tls`]) can use the same logic
     /// without duplicating field access.
     pub fn poll_select_slice(
         &self,
@@ -347,7 +347,7 @@ impl BlockingDistState {
     /// Sets `net_ticktime`, re-derives the tick interval from the unchanged
     /// `tick_intensity`, and rescales the outstanding not-responding deadline.
     /// The next [`poll`] iteration reads the new interval for its tick
-    /// decision, its `select(2)` slice, and its dead-peer deadline.
+    /// decision, its readiness-wait slice, and its dead-peer deadline.
     ///
     /// `tick_intensity` is preserved, exactly as OTP's
     /// `net_kernel:set_net_ticktime/2` does ("We need to preserve tick
@@ -565,7 +565,7 @@ impl BlockingDistState {
     /// Feed bytes that the peer pipelined immediately after the final
     /// handshake frame into the freshly-built connection state.
     ///
-    /// Intended for adapter crates (e.g. `erly-erldist-tls-blocking`) that
+    /// Intended for adapter modules (e.g. [`crate::blocking::tls`]) that
     /// complete the handshake externally and cannot call the `pub(crate)`
     /// `signal_remainder_close`. On a `BadFrame` event the method returns
     /// `Err(source)` carrying the decode error; the caller maps it to the
@@ -672,7 +672,7 @@ fn try_flush_write_buf<T: BlockingTransport>(
 ///    read, rescaled by any live `set_net_ticktime` change).
 /// 3. Flushes the write buffer opportunistically.
 /// 4. Sends a tick frame if the tick interval has elapsed.
-/// 5. Waits for the socket or the wakeup pipe via `select(2)`.
+/// 5. Waits for the socket or the wakeup pipe via `poll(2)`.
 /// 6. If the wakeup pipe fired, drains it and returns empty (caller
 ///    re-loops to drain commands).
 /// 7. If the socket fired, reads available bytes from the transport.
@@ -684,7 +684,7 @@ fn try_flush_write_buf<T: BlockingTransport>(
 /// if the dead-peer deadline fires.
 ///
 /// `wakeup_rx` is the read end of the wakeup descriptor from the owning
-/// adapter. `select(2)` watches it alongside the socket so `wake()` calls
+/// adapter. The readiness wait watches it alongside the socket so `wake()` calls
 /// on the adapter's `PipeWaker` interrupt a blocked poll promptly.
 pub fn poll<T: BlockingTransport>(
     state: &mut BlockingDistState,
@@ -819,53 +819,83 @@ pub fn poll<T: BlockingTransport>(
             }
         }
 
-        // Step 5: wait via select(2) over the socket and the wakeup pipe.
+        // Step 5: wait via poll(2) over the socket and the wakeup pipe.
         //
-        // select replaces the old `set_read_timeout` + blocking-read pattern.
-        // Two fds are watched:
+        // The readiness wait replaces the old `set_read_timeout` +
+        // blocking-read pattern. Two fds are watched:
         //   - `transport.socket_fd()`: the TCP (or TLS-over-TCP) socket.
         //   - `wakeup_rx`: the wakeup descriptor from the owning adapter.
         //
-        // `wake()` writes to the write end of the wakeup descriptor; `select`
-        // returns immediately when the read end is readable, which lets us
-        // drain the pipe and return empty so the caller can service commands.
-        // The tick / dead-peer / outer-deadline timings are preserved: the
-        // select slice is capped at the next meaningful deadline.
+        // `wake()` writes to the write end of the wakeup descriptor; the
+        // wait returns immediately when the read end is readable, which lets
+        // us drain the pipe and return empty so the caller can service
+        // commands. The tick / dead-peer / outer-deadline timings are preserved:
+        // The wait slice is capped at the next meaningful deadline.
         let now3 = Instant::now();
         let remaining = deadline.saturating_duration_since(now3);
-        if remaining.is_zero() {
-            return Ok(Vec::new());
-        }
 
-        let until_dead = state.not_responding_at.saturating_duration_since(now3);
-
-        // select slice: cap at next meaningful deadline (tick / dead-peer /
-        // outer caller timeout / poll_interval). `poll_select_slice` handles
-        // the tick-interval and poll_interval caps; we add the dead-peer cap
-        // so we wake up to fire PeerNotResponding on schedule. A 1 ms floor
-        // prevents busy-spin when a deadline has just expired.
-        let select_slice = state
-            .poll_select_slice(now3, remaining)
-            .min(until_dead)
-            .max(Duration::from_millis(1));
-
-        let socket_fd = transport.socket_fd();
         let socket_ready;
         let wakeup_ready;
-        {
-            use crate::blocking::waker::{FdSet, drain_wakeup, duration_to_timeval, select};
-            let mut rfds = FdSet::new();
-            rfds.insert(socket_fd);
-            rfds.insert(wakeup_rx);
-            let mut tv = duration_to_timeval(select_slice);
-            // Errors from select itself (EINTR, EBADF after close) are treated
-            // as timeout: re-enter the loop which will detect the deadline or
-            // the dead-peer timer on the next step 2 check.
-            let _ = select(None, Some(&mut rfds), None, None, Some(&mut tv));
-            socket_ready = rfds.contains(socket_fd);
-            wakeup_ready = rfds.contains(wakeup_rx);
-            if wakeup_ready {
-                drain_wakeup(wakeup_rx);
+        if remaining.is_zero() {
+            // A zero timeout must still attempt one non-blocking transport
+            // read, not only drain the decoded-event queue: callers use
+            // `poll(Duration::ZERO)` for a final receive of bytes already
+            // sitting in the OS receive buffer (the blocking RPC deadline
+            // finalizer, mirroring gen.erl do_call's same-receive reply
+            // arm). Skipping the read here would make that final receive
+            // blind to a reply that landed in the kernel buffer but was
+            // never handed to the decoder.
+            socket_ready = true;
+            wakeup_ready = false;
+        } else {
+            let until_dead = state.not_responding_at.saturating_duration_since(now3);
+
+            // Wait slice: cap at next meaningful deadline (tick / dead-peer /
+            // outer caller timeout / poll_interval). `poll_select_slice` handles
+            // the tick-interval and poll_interval caps; we add the dead-peer cap
+            // so we wake up to fire PeerNotResponding on schedule. A 1 ms floor
+            // prevents busy-spin when a deadline has just expired.
+            let select_slice = state
+                .poll_select_slice(now3, remaining)
+                .min(until_dead)
+                .max(Duration::from_millis(1));
+
+            let socket_fd = transport.socket_fd();
+            {
+                // poll(2), not select(2): select cannot represent a
+                // descriptor at or above FD_SETSIZE, and nix's `FdSet`
+                // panics when handed one. A host process holding many
+                // descriptors can legitimately land there, and this driver
+                // must not unwind over a valid socket -- the same rationale
+                // as `blocking::internal::wait_until`. EINTR and other poll
+                // errors are treated as timeout: re-enter the loop which
+                // will detect the deadline or the dead-peer timer on the
+                // next step 2 check.
+                use crate::blocking::waker::drain_wakeup;
+                use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+                let mut fds = [
+                    PollFd::new(socket_fd, PollFlags::POLLIN),
+                    PollFd::new(wakeup_rx, PollFlags::POLLIN),
+                ];
+                let timeout = PollTimeout::try_from(select_slice).unwrap_or(PollTimeout::MAX);
+                let _ = poll(&mut fds, timeout);
+                // The transport fd is ready on POLLIN, POLLHUP, or POLLERR:
+                // EOF (peer FIN) arrives as POLLIN | POLLHUP and is handled
+                // by the Ok(0) read below, and an error-only wakeup must
+                // reach the read so the typed transport error surfaces
+                // instead of the driver parking on a dead socket. The
+                // wakeup fd deliberately stays POLLIN-only: POLLHUP there
+                // means all wakers were dropped, which must not read as a
+                // wake or a dead waker would spin the loop.
+                socket_ready = fds[0].revents().is_some_and(|r| {
+                    r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+                });
+                wakeup_ready = fds[1]
+                    .revents()
+                    .is_some_and(|r| r.contains(PollFlags::POLLIN));
+                if wakeup_ready {
+                    drain_wakeup(wakeup_rx);
+                }
             }
         }
 
@@ -879,7 +909,7 @@ pub fn poll<T: BlockingTransport>(
             return Ok(Vec::new());
         }
 
-        // Neither fd fired (select timed out): check deadline and re-loop for
+        // Neither fd fired (wait timed out): check deadline and re-loop for
         // tick / dead-peer checks.
         if !socket_ready {
             if Instant::now() >= deadline {
@@ -889,7 +919,7 @@ pub fn poll<T: BlockingTransport>(
         }
 
         // Socket is ready: read. The socket is non-blocking, so this cannot
-        // park even if `select` woke us spuriously -- no `SO_RCVTIMEO` guard
+        // park even if the wait woke us spuriously -- no `SO_RCVTIMEO` guard
         // is needed, and none is installed.
         let n = match transport.read(&mut state.read_buf) {
             Ok(0) => {
@@ -912,7 +942,7 @@ pub fn poll<T: BlockingTransport>(
                 );
             }
             Ok(n) => n,
-            // Spurious `select` wake: it reported the socket readable but the
+            // Spurious readiness wake: it reported the socket readable but the
             // socket has nothing to hand us (a queued segment failed its
             // checksum; for TLS, a record arrived incomplete and rustls
             // consumed it without producing plaintext). Re-enter the loop; the
@@ -1646,15 +1676,16 @@ mod tests {
     /// A pre-signaled socketpair read end.
     ///
     /// The write end has a single byte written to it at construction so the
-    /// read end is always "readable" from select's perspective. This lets the
-    /// driver's select(2) immediately return the socket as ready in tests, after
+    /// read end is always "readable" from the readiness wait's perspective.
+    /// This lets the driver's poll(2) immediately return the socket as ready in tests, after
     /// which the scripted transport's `read()` impl returns the programmed data
     /// (or a timeout error when the queue is exhausted).
     ///
     /// The underlying byte is never consumed by `transport.read()` (which reads
-    /// from the scripted queue, not the actual fd), so select sees the fd as
-    /// readable on every loop iteration. That is fine for test correctness:
-    /// tests that want select to block use the short outer deadlines in `poll`.
+    /// from the scripted queue, not the actual fd), so the readiness wait sees
+    /// the fd as readable on every loop iteration. That is fine for test
+    /// correctness: tests that want the wait to block use the short outer
+    /// deadlines in `poll`.
     struct FakeSocketFd {
         rx: std::os::unix::io::OwnedFd,
         // Write end kept alive so the rx is never EOF-closed.
@@ -1691,7 +1722,7 @@ mod tests {
     ///
     /// Reads return queued byte slices one at a time; writes are silently
     /// accepted. Timeout-setting calls are no-ops. `socket_fd` returns a
-    /// pre-signaled pipe fd so the driver's `select(2)` always returns the
+    /// pre-signaled pipe fd so the driver's readiness wait always returns the
     /// socket as ready without blocking.
     struct ScriptedTransport {
         /// Bytes to return from successive `read` calls. Each `read`
@@ -1706,7 +1737,7 @@ mod tests {
         /// When set, accept at most this many bytes before one `WouldBlock`.
         max_write_len: Option<usize>,
         write_ready: bool,
-        /// Pre-signaled pipe so select(2) immediately sees the socket as ready.
+        /// Pre-signaled pipe so the readiness wait immediately sees the socket as ready.
         fake_fd: FakeSocketFd,
     }
 
@@ -2291,7 +2322,7 @@ mod tests {
         /// `try_flush_write_buf` returns with the buffer still non-empty and
         /// `send_blocking`'s flush loop is forced into its poll branch.
         write_stall: Cell<bool>,
-        /// Pre-signaled pipe so select(2) immediately sees the socket as ready.
+        /// Pre-signaled pipe so the readiness wait immediately sees the socket as ready.
         fake_fd: FakeSocketFd,
     }
 
@@ -2370,7 +2401,8 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // FAILING TEST -- F-0004
+    // REGRESSION TEST: events observed while send_blocking flushes must be
+    // re-queued, not dropped.
     //
     // Before the fix: `send_blocking`'s flush loop discards the events
     // returned by its internal `poll` (`Ok(_events) => {}`). An inbound
@@ -2430,8 +2462,48 @@ mod tests {
         );
     }
 
+    /// A zero-timeout poll performs one non-blocking transport read, not
+    /// only a decoded-event drain.
+    ///
+    /// The blocking RPC deadline finalizer calls `poll(Duration::ZERO)` for
+    /// a final receive of bytes already in the OS receive buffer (gen.erl
+    /// `do_call`'s same-receive reply arm). Before the fix the zero path
+    /// returned `Ok(vec![])` before the readiness/read dispatch, so a reply
+    /// that landed in the kernel buffer but had not been handed to the
+    /// decoder was invisible to the caller about to report Timeout.
+    ///
+    /// Fail-when-reverted: the pre-fix zero path never reaches the
+    /// transport's `read`, so the scripted frame is never consumed and the
+    /// event list comes back empty.
+    #[test]
+    fn zero_timeout_poll_performs_one_nonblocking_read() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+
+        let inbound = inbound_regsend_frame(flags);
+        let mut transport = ScriptedTransport::with_read(inbound);
+        let wakeup = test_wakeup_pipe();
+
+        use std::os::unix::io::AsFd;
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::ZERO,
+        )
+        .expect("poll(ZERO) succeeds");
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Message(_))),
+            "poll(ZERO) must attempt one non-blocking read of bytes already in \
+             the transport; got events: {events:?}"
+        );
+    }
+
     // -----------------------------------------------------------------------
-    // FAILING TEST -- F-0010
+    // REGRESSION TEST: close() must publish the Closed lifecycle event so
+    // post-close polls observe the shutdown instead of a bare Err(Closed).
     //
     // Before the fix: `close()` discards the state machine but never sets
     // `closed_signaled` or emits `DistEvent::Closed`. A caller polling
@@ -2689,7 +2761,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // F-0007: PeerNotResponding lifecycle event emitted before Closed
+    // PeerNotResponding lifecycle event emitted before Closed
     //
     // Pre-fix: dead-peer detection called signal_closed_or_err directly,
     // which pushed only Closed. Callers could not distinguish "peer went
@@ -2961,7 +3033,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // F-0006: PeerClosed lifecycle event emitted before Closed on peer TCP FIN
+    // PeerClosed lifecycle event emitted before Closed on peer TCP FIN
     //
     // Pre-fix: the Ok(0) read branch called signal_closed_or_err directly,
     // which pushed only Closed. Callers could not distinguish "peer sent TCP
@@ -3103,7 +3175,7 @@ mod tests {
     /// the connection.
     ///
     /// Fail-when-reverted: restore the `Err(e) if is_timeout_error(&e)` retry
-    /// arm on the post-`select` read and this returns `Ok([])` instead -- the
+    /// arm on the post-wait read and this returns `Ok([])` instead -- the
     /// dead connection then lingers until the net-tick deadline notices, with
     /// the typed cause discarded.
     #[test]
@@ -3134,7 +3206,7 @@ mod tests {
         );
     }
 
-    /// A read that fails with `WouldBlock` is a spurious `select` wake and
+    /// A read that fails with `WouldBlock` is a spurious readiness wake and
     /// must be retried, not treated as a closed connection.
     #[test]
     fn read_wouldblock_is_retried_not_a_close() {
