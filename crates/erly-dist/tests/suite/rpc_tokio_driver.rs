@@ -854,12 +854,20 @@ mod stalled_peer {
 
         // Call 1 is admitted (fits the watermark); call 2 is deferred.
         let (tx1, rx1) = oneshot::channel();
-        let (id1, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx1).await;
+        let (id1, send) = driver
+            .issue_call(atom("m"), atom("f"), Term::Nil, tx1)
+            .await;
         send.expect("first call admitted");
         let (tx2, rx2) = oneshot::channel();
-        let (id2, send2) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx2).await;
+        let (id2, send2) = driver
+            .issue_call(atom("m"), atom("f"), Term::Nil, tx2)
+            .await;
         send2.expect("second call deferred");
-        assert_eq!(driver.pending_outbound().1, 1, "call 2's request is deferred");
+        assert_eq!(
+            driver.pending_outbound().1,
+            1,
+            "call 2's request is deferred"
+        );
 
         // The deferred caller gives up (its timeout fired).
         drop(rx2);

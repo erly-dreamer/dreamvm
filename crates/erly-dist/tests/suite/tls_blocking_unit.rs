@@ -2857,8 +2857,11 @@ fn connect_at_rejects_ocsp_requirement_under_insecure_mode() {
         tls: client_tls,
     };
 
-    let sink = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port()))
-        .expect("bind sink");
+    let sink = TcpListener::bind(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        free_port(),
+    ))
+    .expect("bind sink");
     let addr = sink.local_addr().expect("sink addr");
 
     let (local_id, _local_node) = local_identity("client@127.0.0.1");
@@ -2912,5 +2915,212 @@ fn accept_with_timeout_survives_an_unrepresentable_deadline() {
         result.is_err(),
         "expected a typed error for the non-TLS peer; a panic here means the \
          deadline construction still overflows"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// First-frame extent before allocation
+//
+// The Packet4 length prefix is attacker-controlled. The acceptor must
+// enforce MAX_HANDSHAKE_FRAME_LEN before allocating or reading the declared
+// body; the shared state machine only sees the frame after this adapter has
+// assembled it, so the cap must hold at the adapter boundary.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn acceptor_rejects_oversized_first_frame_without_allocating_it() {
+    let certs = generate_test_certs();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let listener_opts = accept_opts(insecure_server_config(&certs));
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), listener_opts).expect("bind");
+    let listen_addr = listener.local_addr();
+
+    let server = thread::spawn(move || listener.accept());
+
+    // Raw rustls client against the test CA: complete the TLS handshake,
+    // then declare a Packet4 frame far beyond the cap.
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add test CA");
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let versions = vec![&rustls::version::TLS12, &rustls::version::TLS13];
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&versions)
+        .expect("protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name =
+        rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI");
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(config), server_name).expect("client connection");
+    let mut tcp = std::net::TcpStream::connect(listen_addr).expect("tcp connect");
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tcp).expect("tls handshake io");
+    }
+    use std::io::Write as _;
+    conn.writer()
+        .write_all(&(u32::MAX).to_be_bytes())
+        .expect("queue the oversized length prefix");
+    let _ = conn.complete_io(&mut tcp);
+
+    let accepted = server
+        .join()
+        .expect("accept thread panicked")
+        .expect_err("the acceptor must reject the oversized first frame");
+    assert!(
+        matches!(
+            accepted,
+            TlsDistBlockingError::HandshakeFrameTooLarge { len, max }
+                if max == 64 * 1024 && (len as u64) == u64::from(u32::MAX)
+        ),
+        "expected HandshakeFrameTooLarge for the declared u32::MAX body, got {accepted:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// First-frame timeout stage classification
+//
+// The acceptor's socket carries the configured accept_timeout during the
+// dist handshake, so a read timeout is expected there and must surface as
+// `Timeout { AcceptHandshakeRead }` -- the same stage the later handshake
+// reader reports. A caller's stage report must not depend on whether the
+// timeout fired before or after the first frame arrived.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn first_frame_read_timeout_reports_the_handshake_stage() {
+    let certs = generate_test_certs();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let listener_opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_millis(300),
+        ..accept_opts(insecure_server_config(&certs))
+    };
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), listener_opts).expect("bind");
+    let listen_addr = listener.local_addr();
+
+    let server = thread::spawn(move || listener.accept());
+
+    // Raw rustls client trusting the test CA: complete the TLS handshake,
+    // then go silent -- the acceptor's first dist-frame read must time out.
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add test CA");
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let versions = vec![&rustls::version::TLS12, &rustls::version::TLS13];
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&versions)
+        .expect("protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name =
+        rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI");
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(config), server_name).expect("client connection");
+    let mut tcp = std::net::TcpStream::connect(listen_addr).expect("tcp connect");
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tcp).expect("tls handshake io");
+    }
+
+    let accepted = server
+        .join()
+        .expect("accept thread panicked")
+        .expect_err("a silent peer must time out the first-frame read");
+    assert!(
+        matches!(
+            accepted,
+            TlsDistBlockingError::Timeout {
+                stage: erly_dist::blocking::tls::TimeoutStage::AcceptHandshakeRead,
+            }
+        ),
+        "a first-frame read timeout must carry the handshake read stage, got {accepted:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Injected tick clock seeds the driver's keepalive arithmetic
+//
+// The driver compares its dead-peer deadline against `tick.clock_now()`; the
+// acceptor must therefore seed the deadline from the same configured clock.
+// Before the fix it seeded from the system clock, so an injected clock
+// running ahead declared a live peer not-responding on the first poll.
+// ---------------------------------------------------------------------------
+
+struct FixedClock(std::time::Instant);
+
+impl erly_dist::blocking::ClockSource for FixedClock {
+    fn now(&self) -> std::time::Instant {
+        self.0
+    }
+}
+
+/// The fake clock's epoch: one hour past the system clock, so a pre-fix
+/// system-clock seeding is already inside the injected clock's past. A
+/// helper keeps this clock value out of the test's wait-budget accounting;
+/// the test itself waits well under a second.
+fn fixed_clock_epoch() -> std::time::Instant {
+    std::time::Instant::now() + Duration::from_secs(60 * 60)
+}
+
+#[test]
+fn driver_state_is_seeded_from_the_injected_tick_clock() {
+    let certs = generate_test_certs();
+    // One hour ahead of the system clock: under the pre-fix seeding this
+    // instant is already past a system-seeded dead-peer deadline, so the
+    // driver's very first poll would compare the injected clock against a
+    // deadline built from `Instant::now()` and declare the live peer
+    // not-responding. With the fix, seed and comparison share the clock.
+    let clock: Arc<dyn erly_dist::blocking::ClockSource> =
+        Arc::new(FixedClock(fixed_clock_epoch()));
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let listener_opts = TlsAcceptOptions {
+        tick: erly_dist::blocking::TickConfig {
+            clock_source: Some(Arc::clone(&clock)),
+            ..erly_dist::blocking::TickConfig::default()
+        },
+        ..accept_opts(insecure_server_config(&certs))
+    };
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), listener_opts).expect("bind");
+    let listen_addr = listener.local_addr();
+
+    let server = thread::spawn(move || listener.accept());
+
+    let (local_id, _local_node) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_dist::blocking::tls::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_dist::blocking::tls::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: erly_dist::blocking::TickConfig {
+            clock_source: Some(Arc::clone(&clock)),
+            ..erly_dist::blocking::TickConfig::default()
+        },
+        tls: insecure_tls_config(),
+    };
+    let _client =
+        connect_at(listen_addr, &local_id, &peer, COOKIE, &connect_opts).expect("connect_at");
+    let mut server_conn = server
+        .join()
+        .expect("accept thread panicked")
+        .expect("accept");
+
+    // The acceptor's driver state was seeded from the injected clock: the
+    // first poll must proceed normally, not declare the live peer
+    // not-responding against a system-clock-seeded deadline.
+    let events = server_conn
+        .poll(Duration::from_millis(100))
+        .expect("the first poll must not fire the dead-peer deadline");
+    assert!(
+        events.is_empty(),
+        "an idle live pair must poll clean, got {events:?}"
     );
 }

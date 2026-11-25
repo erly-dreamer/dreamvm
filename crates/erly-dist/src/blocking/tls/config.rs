@@ -708,9 +708,8 @@ pub(crate) fn build_client_config(
 ) -> Result<rustls::ClientConfig, TlsDistBlockingError> {
     use rustls::ClientConfig;
 
-    validate_client_policy(tls).map_err(|source| TlsDistBlockingError::TlsConfiguration {
-        source,
-    })?;
+    validate_client_policy(tls)
+        .map_err(|source| TlsDistBlockingError::TlsConfiguration { source })?;
     let versions = tls.allowed_versions.clone();
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());

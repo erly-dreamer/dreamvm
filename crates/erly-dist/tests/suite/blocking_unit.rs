@@ -1455,7 +1455,13 @@ fn accept_predicate_unwind_leaves_the_listener_reusable() {
     let addr2 = listen_addr;
     let connector2 = thread::spawn(move || {
         let peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
-        let _ = connect_at(addr2, &local_identity(), &peer, COOKIE, &connect_opts(addr2));
+        let _ = connect_at(
+            addr2,
+            &local_identity(),
+            &peer,
+            COOKIE,
+            &connect_opts(addr2),
+        );
     });
     let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         listener.accept_with_timeout(Duration::from_secs(5))
@@ -1464,9 +1470,9 @@ fn accept_predicate_unwind_leaves_the_listener_reusable() {
     let _ = connector2.join();
     match second {
         Err(_) => {}
-        other => panic!(
-            "expected the second accept to run the predicate again (unwind), got {other:?}"
-        ),
+        other => {
+            panic!("expected the second accept to run the predicate again (unwind), got {other:?}")
+        }
     }
 }
 

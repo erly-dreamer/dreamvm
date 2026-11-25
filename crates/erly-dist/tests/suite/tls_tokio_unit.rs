@@ -2284,3 +2284,140 @@ async fn inbound_cookie_selection_preserves_typed_failure_and_timeout() {
         assert!(client.is_err());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Terminal state resolves before retryable classification
+//
+// The AsyncAdapter contract promises exactly-once closure: once a terminal
+// transport failure is observed, the connection is retired through the
+// shared close owner and every later operation sees the closed state -- an
+// enqueue must answer Fatal(Closed), never the backpressure-shaped
+// BufferFull whose contract promises a healthy connection and a later
+// retry.
+// ---------------------------------------------------------------------------
+
+/// A peer that vanishes without close_notify surfaces its EOF as a read
+/// error. That error is terminal: the poll that observes it must retire the
+/// connection (subsequent polls answer `Closed`, the lifecycle stream
+/// records the close), and a later enqueue must not be misread as
+/// backpressure.
+#[tokio::test]
+async fn terminal_read_error_retires_the_connection() {
+    let certs = generate_test_certs();
+    let (client, mut server) =
+        connect_and_accept(insecure_tls_config(), || insecure_server_config(&certs)).await;
+
+    // Abrupt peer drop: plain TCP close, no TLS close_notify, so the EOF
+    // surfaces as a read error inside the server's poll.
+    drop(client);
+
+    use erly_dist::tokio::DistConnectionEvent;
+    use erly_dist::{AsyncAdapter, EnqueueError};
+    let first = server.poll().await;
+    assert!(
+        first.is_err(),
+        "the abrupt peer drop must surface as a read error, got {first:?}"
+    );
+
+    // The terminal error retired the connection: subsequent operations see
+    // the shared closed state, not another live-path read.
+    let second = server.poll().await;
+    assert!(
+        matches!(&second, Err(TlsDistTokioError::Closed)),
+        "after the terminal read error the connection must be retired; got {second:?}"
+    );
+    assert!(
+        server
+            .lifecycle_events()
+            .iter()
+            .any(|e| matches!(e, DistConnectionEvent::Closed)),
+        "the lifecycle stream must record the close the read error observed"
+    );
+
+    // And the known-closed connection must answer the trait enqueue with a
+    // fatal error, never a retryable one.
+    let msg = DistMessage::RegSend {
+        from: Pid::new(Atom::known("server@127.0.0.1"), 1, 0, 1),
+        to_name: Atom::known("rex"),
+        message: Term::Nil,
+        trace_token: None,
+    };
+    let enq = AsyncAdapter::enqueue(&mut server, msg);
+    assert!(
+        matches!(enq, Err(EnqueueError::Fatal(TlsDistTokioError::Closed))),
+        "a known-closed connection must answer Fatal(Closed), got {enq:?}"
+    );
+}
+
+/// A send failure on a dying connection retains the queued bytes in the
+/// write buffer. Once the terminal state is set, a later enqueue must
+/// resolve the closed state FIRST: with a one-byte watermark the retained
+/// buffer trips the backpressure predicate, and classifying that as
+/// `BufferFull` would promise a healthy connection and a later retry on a
+/// connection that is already dead.
+#[tokio::test]
+async fn enqueue_after_retirement_is_fatal_even_under_backpressure() {
+    let certs = generate_test_certs();
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+
+    // One-byte watermark: any retained byte trips the backpressure predicate.
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| {
+        let mut options = accept_opts(insecure_server_config(&certs));
+        options.max_pending_writes_bytes = 1;
+        options
+    })
+    .await;
+    let server_handle = tokio::spawn(async move { listener.accept().await.expect("accept") });
+
+    let local_id = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_dist::tokio::tls::TlsConnectOptions {
+        epmd_address: addr,
+        connect_timeout: Duration::from_secs(10),
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        tick_intensity: 4,
+        max_pending_writes_bytes: 16 * 1024 * 1024,
+        backpressure_warn_pct: 50,
+        backpressure_recover_pct: 25,
+        tls: insecure_tls_config(),
+        alive_resolution: erly_dist::tokio::tls::AliveResolution::Decline,
+        dynamic_name_admission: None,
+    };
+    let client = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
+        .await
+        .expect("connect_at");
+    let mut server = server_handle.await.expect("server task panicked");
+
+    use erly_dist::{AsyncAdapter, EnqueueError};
+    let msg = DistMessage::RegSend {
+        from: Pid::new(Atom::known("server@127.0.0.1"), 1, 0, 1),
+        to_name: Atom::known("rex"),
+        message: Term::Binary(vec![0x42; 256]),
+        trace_token: None,
+    };
+
+    // Abrupt peer drop, then send until the transport refuses: the failing
+    // send leaves its encoded bytes in the write buffer and sets the
+    // terminal state.
+    drop(client);
+    let mut refused = false;
+    for _ in 0..5 {
+        if server.send(msg.clone()).await.is_err() {
+            refused = true;
+            break;
+        }
+    }
+    assert!(
+        refused,
+        "a send against the dropped peer must fail within a few attempts"
+    );
+
+    // Closed state resolves first: Fatal(Closed), not BufferFull.
+    let enq = AsyncAdapter::enqueue(&mut server, msg);
+    assert!(
+        matches!(enq, Err(EnqueueError::Fatal(TlsDistTokioError::Closed))),
+        "a known-closed connection must answer Fatal(Closed) even with \
+         retained buffered bytes, got {enq:?}"
+    );
+}

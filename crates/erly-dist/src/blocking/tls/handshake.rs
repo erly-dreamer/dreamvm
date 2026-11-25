@@ -17,8 +17,10 @@ use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 
-use crate::blocking::{TickConfig, accept_before_deadline, check_ip_for_peer_with_provider, is_timeout_error};
 use crate::blocking::internal::deadline_after;
+use crate::blocking::{
+    TickConfig, accept_before_deadline, check_ip_for_peer_with_provider, is_timeout_error,
+};
 use crate::{DFlags, Framing, Handshake, HandshakeEvent, MAX_HANDSHAKE_FRAME_LEN};
 use erly_epmd::blocking::{AddressFamily, PortResponse};
 use erly_symbols::NodeName;
@@ -585,7 +587,8 @@ fn run_acceptor_dist_handshake(
     local: &crate::HandshakeIdentity,
     cookie: &str,
     options: &TlsAcceptOptions,
-) -> Result<TlsDistConnection, TlsDistBlockingError> {    // Read the send_name frame using the Framing-aware prefix size.
+) -> Result<TlsDistConnection, TlsDistBlockingError> {
+    // Read the send_name frame using the Framing-aware prefix size.
     // TLS dist uses {packet, 4} per inet_tls_dist.erl:367 (acceptor) and
     // inet_tls_dist.erl:657 (initiator); unlike plaintext which uses
     // {packet, 2}. Routing through Framing avoids duplicating the
@@ -593,9 +596,7 @@ fn run_acceptor_dist_handshake(
     let framing = Framing::Packet4;
     let prefix_len = framing.prefix_len();
     let mut len_buf = vec![0u8; prefix_len];
-    stream
-        .read_exact(&mut len_buf)
-        .map_err(map_pre_read_err)?;
+    stream.read_exact(&mut len_buf).map_err(map_pre_read_err)?;
     let frame_len = framing
         .decode_len(&len_buf)
         .expect("read_exact filled prefix bytes; decode_len cannot fail here");

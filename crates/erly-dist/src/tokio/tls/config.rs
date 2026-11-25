@@ -544,9 +544,8 @@ pub(crate) fn build_client_config(
 ) -> Result<rustls::ClientConfig, crate::tokio::tls::error::TlsDistTokioError> {
     use rustls::ClientConfig;
 
-    validate_client_policy(tls).map_err(|source| {
-        crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(source)
-    })?;
+    validate_client_policy(tls)
+        .map_err(crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration)?;
     let versions = tls.allowed_versions.clone();
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -655,11 +654,13 @@ pub(crate) fn build_server_config(
     // Same empty-policy rejection as the client builder: an empty allow-list
     // selects no protocols rather than a default.
     if tls.allowed_versions.is_empty() {
-        return Err(crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(
-            ConfigError::InvalidPolicy {
-                reason: "allowed_versions is empty; name at least one protocol version",
-            },
-        ));
+        return Err(
+            crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(
+                ConfigError::InvalidPolicy {
+                    reason: "allowed_versions is empty; name at least one protocol version",
+                },
+            ),
+        );
     }
     let versions = tls.allowed_versions.clone();
     let provider = Arc::new(rustls::crypto::ring::default_provider());

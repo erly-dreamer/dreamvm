@@ -1165,12 +1165,9 @@ impl Rpc {
             // `rpc:server_call` reply is exactly such a pid send
             // (`rpc.erl:603-641`, `dist.c` DOP_SEND_SENDER emit), so the
             // reply matcher must cover every non-exit delivery variant.
-            DistMessage::Send {
-                to, message, ..
-            }
-            | DistMessage::SendSender {
-                to, message, ..
-            } if to == self.self_pid => {
+            DistMessage::Send { to, message, .. } | DistMessage::SendSender { to, message, .. }
+                if to == self.self_pid =>
+            {
                 self.correlate_pid_reply(message)
             }
 
@@ -1187,7 +1184,10 @@ impl Rpc {
             //     addressed elsewhere is not ours even when its reference
             //     matches an entry in our spawn_index.
             DistMessage::SpawnReply {
-                request_id, result, to, ..
+                request_id,
+                result,
+                to,
+                ..
             } if to == self.self_pid => {
                 let pending_id = *self.spawn_index.get(&request_id)?;
                 match result {
@@ -1283,17 +1283,19 @@ impl Rpc {
             // reference matches a spawn_index entry; the event consumer
             // checks both participants at correlation.
             DistMessage::MonitorPExit {
-                from, to, ref_, reason,
-            } if to == self.self_pid => {
-                self.handle_monitor_exit(&ref_, &from, reason)
-            }
+                from,
+                to,
+                ref_,
+                reason,
+            } if to == self.self_pid => self.handle_monitor_exit(&ref_, &from, reason),
 
             // --- erpc PayloadMonitorPExit (worker exited, payload variant) ---
             DistMessage::PayloadMonitorPExit {
-                from, to, ref_, reason,
-            } if to == self.self_pid => {
-                self.handle_monitor_exit(&ref_, &from, reason)
-            }
+                from,
+                to,
+                ref_,
+                reason,
+            } if to == self.self_pid => self.handle_monitor_exit(&ref_, &from, reason),
 
             _ => None,
         }
