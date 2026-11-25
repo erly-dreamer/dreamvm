@@ -400,8 +400,9 @@ See
 [`WatchedBuffer`](../../../examples/ported-nif/native/rustler/src/lib.rs) for the
 Rust callbacks and NIFs, and
 [`rustler_stateful_resource_probe/0`](../../../examples/ported-nif/lib/ported_nif.ex)
-for the BEAM-side ownership barriers. The current directory is a stock OTP
-oracle; it does not run through DREAM's selected runtime.
+for the BEAM-side ownership barriers. Run the same source on stock OTP and an
+assembled DREAM executable using the commands in
+[Native functions](native-functions.md#current-examples-and-evidence).
 
 There is deliberately no hand-written DREAM lifecycle twin for this probe.
 DREAM-native resources have explicit close and owner-down semantics, while a
@@ -437,9 +438,9 @@ portable payload representation. Ordinary ETF can carry their reference
 identity, but the in-memory Rust value remains local to the VM that owns it.
 DREAM mints that reference from the exact VM identity domain, so matching node
 text alone never grants same-VM resource authority. A different VM sees only
-the reference value. The originating VM may recover the opaque payload when
-the exact reference returns through ETF or distribution while another local
-owner still keeps the allocation alive.
+the reference value. The originating VM recovers the opaque payload when
+the exact reference returns through same-VM `binary_to_term` or textual
+`list_to_ref` while another local owner still keeps the allocation alive.
 
 ## Current limits
 
@@ -504,12 +505,14 @@ its VM binding without inventing a provisional resource generation. Resource
 recovery is differentially exercised in the normal, dirty, destructor, and
 `down` contexts where stock Rustler defines it.
 
-Distribution carries only the resource's ordinary reference identity. A
-remote VM cannot access the Rust allocation, but if it returns that reference
-unchanged, the originating VM recovers the resource while another owner still
-keeps it alive. Expired allocations and references returned after a node
-incarnation changes remain ordinary references. Do not use serialized
-identities as a resource owner.
+Distribution carries only the resource's ordinary reference identity. A remote
+VM cannot access the Rust allocation, and distribution ETF decode does not
+currently attach the local resource table: a reference sent to a remote node
+and returned over distribution decodes as an ordinary reference rather than
+recovering the live resource handle (only same-VM `binary_to_term` and
+`ref_to_list` / `list_to_ref` recover a still-live resource today). Expired
+allocations and references from a prior node incarnation also remain ordinary
+references. Do not use serialized identities as a resource owner.
 
 Run the ported-NIF resource probes to compare clones, ETF, `LOCAL_EXT`,
 textual references, map keys, and normal NIF sends through the same source on
@@ -540,7 +543,6 @@ APIs intentionally keep their different lifecycle contracts rather than
 sharing a misleading facade.
 
 See [Writing native functions](native-functions.md) for choosing between
-the Rustler and DREAM-native authoring doors, and [Terms and codecs](terms-and-codec.md)
-for the wider boundary model. Maintainers extending the callback substrate
-should also read the
-[resource-finalization design](../../design/native/rustler-resource-finalization.md).
+the Rustler and DREAM-native authoring doors, [Terms and codecs](terms-and-codec.md)
+for the wider boundary model, and [Failures, exits, and cancellation](lifecycle.md)
+for shutdown and destructor timing.

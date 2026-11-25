@@ -529,8 +529,8 @@ or operate grains.
   `Journal` mode; `StaleEpoch` and quorum-lease checks fence superseded
   incarnations.
 - **Live migration and metrics:** Live migration streams state behind a
-  `HandoffFlushed` FIFO barrier in bounded `<= 64 KiB` frames (`[RawWord]`
-  fast-lane slices for eligible pure-data BEAM heaps, falling back to portable
-  ETF), carrying `RequestDedupRing` entries with the grain. `dreamvm top --grains`
-  also exposes fast-lane vs. ETF restore counters and `ActivationSemaphore`
-  in-flight and queued wake depth.
+  `HandoffFlushed` FIFO barrier in bounded `<= 64 KiB` frames (compact binary
+  fast-lane snapshot frames for eligible pure-data BEAM heaps, falling back to
+  portable ETF), carrying `RequestDedupRing` entries with the grain.
+  `dreamvm top --grains` also exposes fast-lane vs. ETF restore counters and
+  `ActivationSemaphore` in-flight and queued wake depth.

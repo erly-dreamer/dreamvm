@@ -21,8 +21,8 @@ The scope doc's "same module compiled across two OTP minor versions"
 fixture is deferred. v0.1 ships with OTP 29 only on the pinned
 toolchain; introducing a second OTP version into the fixture corpus
 needs either a second `mise` channel or a hand-curated `compile_info`
-rewrite. Recorded in the crate's Open Questions and tracked in
-`docs/process/backlog.md` under "Multi-toolchain fixture
+rewrite. Recorded in the crate's open questions and tracked in
+the project backlog under "Multi-toolchain fixture
 regeneration".
 
 ## Source

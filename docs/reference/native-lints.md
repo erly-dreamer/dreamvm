@@ -19,7 +19,7 @@ dreamvm lint --deny-lints native/my_app/src
 ```
 
 `dreamvm build` runs the same warning-level checks over native crates named in
-`dream.build.toml`. The DREAM workspace also runs the linter over its native
+`dream.toml`. The DREAM workspace also runs the linter over its native
 examples and external SDK fixture in `just gate`.
 
 ## Understand a finding

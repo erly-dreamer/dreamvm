@@ -16,7 +16,7 @@ Use this page for two purposes:
 1. **Application compatibility review:** verifying whether an Erlang, Elixir, or
    Gleam library relies on an undocumented ERTS side effect.
 2. **Parity audits:** distinguishing an intentional, conforming design choice
-   from an accidental semantic mismatch — especially around stacktraces,
+   from an accidental semantic mismatch, especially around stacktraces,
    `error_info` maps, reduction counts, ordering, and memory introspection.
 
 ## Quick reference by surface
@@ -28,7 +28,7 @@ Use this page for two purposes:
 | Unordered map iteration | Atom-ID order up to 32 keys; 16-way internal-hash HAMT above 32 keys | Atom-ID order for all-atom flat maps (`<= 32`), term order for mixed flat maps (`<= 32`), 32-way `splitmix64` HAMT above 32 keys | Unordered `maps:to_list/1`, `keys/1`, `values/1`, `~p`, and plain `term_to_binary/1` order differs; `ordered`/`reversed` iterators, `=:=`, `phash2`, and `[deterministic]` ETF match OTP |
 | Reduction counts | Per-instruction/per-BIF C macro deductions (`FCALLS`, `ERTS_BIF_PREP_YIELD2`, `gc_cost`) | `4,000`-reduction budget: `1` per call, `0` per intra-body scalar op, `O(1)` `work >> K` BIF scaling, pre-work chunked yielding | `process_info(Pid, reductions)` scales with `Theta(calls + work)` rather than matching ERTS integers; `+S 1` fairness and preemption hold |
 | Yielding BIF `current_function` | Often exposes private `erts_internal:*_trap` or `erlang:bif_return_trap/2` frames | Reports the public BIF MFA being resumed; completes medium inputs inline without post-hoc parking | Profilers and `process_info` see real public MFAs instead of private ERTS trap helpers |
-| Heap, GC, and object sizes | Fibonacci heap blocks, C struct word sizes (`OtpExtent`), `copy_struct` tree unfolding | Generational `RegionOwner` slices (`young` + `old`), off-heap binary custody, DAG-preserving copy past threshold | `heap_size`, `flat_size`, `size_shared`, and GC counts report DREAM's physical storage; `max_heap_size` and reclamation contracts hold |
+| Heap, GC, and object sizes | Fibonacci heap blocks, C struct word sizes, `copy_struct` tree unfolding | Generational `young` + `old` heap spaces, off-heap binary custody, DAG-preserving copy past threshold | `heap_size`, `flat_size`, `size_shared`, and GC counts report DREAM's physical storage; `max_heap_size` and reclamation contracts hold |
 | Process dictionary storage | Per-process C linear hash table charged to process heap words | Rust hash map outside the BEAM young/old word arena until materialized as terms | `get/0`, `get_keys/0,1`, and `erase/0` order differs; `call_memory` charges `0` words for pure `put/2` updates |
 | ETS `ordered_set` and continuations | C AVL tree with cached `static_stack`; opaque continuation tuples | Safe Rust B-tree; 8-tuple / 6-tuple continuations compatible with `ets:repair_continuation/2` | Exact BEAM arithmetic key order matches OTP; mutating private continuation elements via `setelement/3` is rejected |
 | Native fast-path stdlib BIFs | Pure-Erlang loops in `lists.beam` / `counters.beam` | Selected hot functions (`lists:seq/2,3`, `lists:reverse/2`, `counters:{add,sub,get,put}`) run natively | Exceptions still raise with the public MFA and `error_info` cause, without internal Erlang loop frames underneath |
@@ -36,9 +36,9 @@ Use this page for two purposes:
 
 ## Detailed behavioral contracts and audit boundaries
 
-### 1. Immediate integers (`61`-bit `TAG_SMALL`) vs. boxed bignums
+### 1. Immediate integers (`61`-bit smalls) vs. boxed bignums
 
-DREAM uses a 3-bit low tag on 64-bit `RawWord`s, giving signed immediate
+DREAM uses a 3-bit low tag on 64-bit tagged words, giving signed immediate
 integers 61 payload bits (`[-1_152_921_504_606_846_976, 1_152_921_504_606_846_975]`).
 64-bit ERTS uses a 4-bit immediate tag (`[-576_460_752_303_423_488, 576_460_752_303_423_487]`).
 
@@ -115,8 +115,11 @@ and maps with `> 32` entries as 32-way `popcnt`-indexed HAMTs routed by a
 DREAM schedules processes on a `4,000`-reduction budget per turn with four rules:
 `1` reduction per BEAM or BIF call, `0` per intra-function scalar/move/return
 instruction, `O(1)` inline work scaling (`work_items >> K`) on medium BIF
-inputs, and pre-work resumable `CoreYieldingBif` continuations when input sizes
-cross large chunk thresholds.
+inputs, and pre-work resumable yielding continuations when input sizes cross
+large chunk thresholds (`128 KiB` for ETF encode/decode, `64 KiB` for
+`iolist_to_binary`, `md5`, `binary:split`, and `binary:matches`, `32,768`
+elements for `unicode`, `16,384` for `lists:reverse` and `binary_to_list`, and
+`512` pairs for bulk `maps` BIFs).
 
 - **Intentional side effects:**
   - `process_info(Pid, reductions)` and `erlang:statistics(reductions)` do not
@@ -140,9 +143,9 @@ cross large chunk thresholds.
 
 ### 5. Heap geometry, garbage collection, and size introspection
 
-Each BEAM actor owns a generational `RegionOwner` (`young` nursery, `old`
-mature space, and a flat `ColdCustodyTable` for off-heap binaries and resource
-handles) plus causal `DetachedTerm` mailbox items.
+Each BEAM actor owns a generational heap (`young` nursery, `old` mature space,
+and an off-heap custody table for reference-counted binaries and resource
+handles) plus causally ordered detached mailbox items.
 
 - **Intentional side effects:**
   - `process_info` memory keys (`heap_size`, `total_heap_size`, `stack_size`,

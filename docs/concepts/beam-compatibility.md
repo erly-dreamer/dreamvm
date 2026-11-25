@@ -83,6 +83,13 @@ instrumentation are DREAM's own. When a choice is invisible to BEAM code and
 standard tools, clarity and speed decide it. When it is observable, or when
 nobody is sure, DREAM matches OTP and adds a test.
 
+OTP explicitly leaves several quantities unspecified or non-deterministic: map
+iteration order, exact reduction counts, garbage-collection timing and
+frequency, heap sizes, and internal hash values. DREAM does not imitate C ERTS
+internals to reproduce OTP's values for those quantities; see
+[OTP implementation differences](../reference/otp-implementation-differences.md)
+for the exact boundaries.
+
 Performance never justifies a compatibility regression. A faster answer that
 differs from OTP is a wrong answer.
 
@@ -100,8 +107,8 @@ result is harder to debug than an error.
 
 ## Related
 
-- [Known limitations](../reference/known-limitations.md) — what is unsupported today.
-- [Acceptance testing](../guides/acceptance-testing.md) — differentials in the
+- [Known limitations](../reference/known-limitations.md): what is unsupported today.
+- [Acceptance testing](../guides/acceptance-testing.md): differentials in the
   test suite.
-- [BEAM compatibility](../stewardship/beam-compatibility.md) — the
-  maintainer-facing standard.
+- [OTP implementation differences](../reference/otp-implementation-differences.md):
+  intentional runtime choices where OTP leaves behavior unspecified.

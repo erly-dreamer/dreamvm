@@ -78,9 +78,9 @@ ctx.link(worker_pid)?;
 # }
 ```
 
-Use a link when two processes have no independent meaning — a connection and
-its reader, say. It prevents the common leak where a worker outlives the thing
-it was working for.
+Use a link when two processes have no independent meaning (a connection and
+its reader, for example). It prevents the common leak where a worker outlives
+the thing it was working for.
 
 A `normal` exit does not propagate through a link. Only abnormal exits do.
 
@@ -166,8 +166,8 @@ match vm.stop_blocking() {
 cooperative deadline elapsed; a blocked Rust destructor may still be running.
 `Halted` means BEAM code called `init:stop/1` or `halt/1`, which stops every
 process at once, as OTP's halt does.
-Treat anything other than `Drained` as a signal worth reporting — ignoring the return value is how a
-partial shutdown becomes invisible.
+Treat anything other than `Drained` as a signal worth reporting; ignoring the
+return value is how a partial shutdown becomes invisible.
 
 ## `Result` or let-it-crash?
 
@@ -183,15 +183,15 @@ impossible state, a required configuration key missing, a dependency that has
 failed in a way retrying at this level cannot fix. Threading such an error
 upward through layers that cannot handle it adds code without adding recovery.
 Crashing hands the problem to the supervisor, which restarts the process with
-clean state — often the only reliable repair available.
+clean state, often the only reliable repair available.
 
 The dividing question is not "how bad is this?" but "does the caller have a
 better response than starting over?"
 
 ## What to read next
 
-- [The process model](../concepts/process-model.md) — why isolation makes
+- [The process model](../concepts/process-model.md): why isolation makes
   let-it-crash a repair rather than a gamble.
-- [Supervision](supervision.md) — restart policies and child specs.
-- [Messaging](messaging.md) — how `Delivery::Down` and `Delivery::Exit` reach a
+- [Supervision](supervision.md): restart policies and child specs.
+- [Messaging](messaging.md): how `Delivery::Down` and `Delivery::Exit` reach a
   receive loop.

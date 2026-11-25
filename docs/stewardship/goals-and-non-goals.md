@@ -1,8 +1,9 @@
 # Goals and non-goals
 
 This page names the outcomes DREAM optimizes for and the boundaries it does not
-cross. The [roadmap](../design/roadmap.md) owns milestone outcomes; this page
-owns the durable criteria beneath them.
+cross. [What works today](../reference/what-works.md) and
+[Known limitations](../reference/known-limitations.md) describe current shipped
+capabilities; this page owns the durable criteria beneath them.
 
 ## Goals
 

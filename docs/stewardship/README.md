@@ -1,11 +1,12 @@
 # Stewardship
 
-These pages define the project-wide rules used to evaluate features, fixes,
-refactors, and release work. They are written for maintainers and contributors.
-Current priorities live in [the plan](../process/plan.md), unfinished work lives
-in the [focused maintainer plans](../plans/) and
-[backlog](../process/backlog.md), and architectural decisions live in the
-[ADRs](../decisions/README.md).
+These pages define the project-wide principles and rules used to evaluate
+features, fixes, refactors, and release work. They help readers, contributors,
+and maintainers understand what DREAM aims for and what it declines. Current
+capabilities and open gaps live in [What works today](../reference/what-works.md),
+[OTP parity gaps](../reference/otp-parity-gaps.md), and
+[Known limitations](../reference/known-limitations.md); contributor workflow and
+repository checks live in [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
 ## Find the relevant rule
 
@@ -30,9 +31,7 @@ in the [focused maintainer plans](../plans/) and
 - [Test discipline](test-discipline.md) covers real `.beam` fixtures,
   differential oracles, and regression tests.
 - [Ecosystem citizenship](ecosystem-citizenship.md) covers OTP source,
-  canonical formats, version pins, the
-  [upstream issue register](../process/upstream-issues.md), and the
-  [ecosystem footgun checklist](../process/upstream-footguns.md).
+  canonical formats, version pins, and reporting upstream ambiguities or bugs.
 - [The erly boundary](erly-boundary.md) decides whether a primitive belongs in
   erly or in DREAM's VM assembly.
 

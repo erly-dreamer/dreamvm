@@ -73,19 +73,24 @@ That places native crates at the same trust level as any other dependency in
 your binary. Review them the way you review Cargo dependencies, because that is
 what they are.
 
+For Rustler crates, `erlang:load_nif/2` interception activates only compiled-in
+Rust code bound to the exact loaded BEAM module generation, and DREAM never
+dynamically loads `.so` files in production. Likewise, BEAM compiler `Type`
+chunks are treated purely as optimization hints and never elide runtime
+memory-safety or bounds checks.
+
 ## In-process capability-gated isolates (`ScriptSandbox` and `SandboxedIsolate`)
 
 For multi-tenant or untrusted BEAM bytecode inside a host Rust process,
 [`ScriptSandbox`](../guides/script-sandbox.md) provides a synchronous,
 Tokio-free rule evaluator over `beam-core`, while `dreamvm::sandbox::SnapshotVm`
 can launch multi-process `VmProfile::SandboxedIsolate` instances from a shared
-read-only `PrevalidatedBootImage`. Each isolate runs on safe-Rust
-`#![forbid(unsafe_code)]` micro-core primitives with private state and explicit
-limits:
+read-only `PrevalidatedBootImage`. Each isolate runs on safe-Rust runtime
+primitives with private state and explicit limits:
 
 - **Monotonic capability rings (`SandboxSurface`):** Five capability rings
   (`PureScript`, `SupervisedActors`, `StatefulIsolate`, `VirtualNode`,
-  `TrustedNode`) plus a per-VM `128 B` `BifVisibilityMask` and `AllowedModules`
+  `TrustedNode`) plus a per-VM BIF visibility mask and `AllowedModules`
   filter restrict BIF dispatch, process creation, messaging, ETS, and host I/O
   across interpreter, `apply`, `fun` capture, and JIT/AOT paths.
 - **Memory and atom bounds:** `IsolateMemoryQuota` bounds heap, off-heap
@@ -125,5 +130,5 @@ boundaries.
   EPMD, and cluster setup.
 - [Ownership and lifetime](ownership-and-lifetime.md) explains what multiple
   VMs in one process do share.
-- [Trust model](../stewardship/trust-model.md) is the maintainer-facing
-  version, including the rule for adding a new boundary.
+- [Run untrusted BEAM scripts in `ScriptSandbox`](../guides/script-sandbox.md)
+  walks through configuring capability, fuel, atom, and memory limits.

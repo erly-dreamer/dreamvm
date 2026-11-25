@@ -1,94 +1,55 @@
-# DREAM documentation
+# DREAM Documentation
 
-New to DREAM? Read [Why DREAM](concepts/why-dream.md) for what the project is and who it
-helps, then [your first DREAM service](guides/getting-started.md) to build
-something. The [project README](../README.md) has a runnable example you can
-try in under a minute.
+DREAM is a BEAM virtual machine written in Rust. It runs Erlang, Elixir, and
+Gleam applications and lets Rust code join the same VM as native processes,
+built-in functions, and supervised services.
 
-If a term is unfamiliar, the [glossary](reference/glossary.md) defines the Rust, BEAM,
-and DREAM-specific vocabulary these pages share.
+The documentation is organized into four areas. Start where your question
+lives:
 
-## How this tree is organised
-
-Four layers, by the question you are asking:
-
-| Layer | Answers | Where |
+| Area | Answers | Start here |
 | --- | --- | --- |
-| **Guides** | "How do I do X?" | [`guides/`](guides/README.md) |
-| **Concepts** | "Why does it work this way?" | [`concepts/`](concepts/README.md) |
-| **Reference** | "What exactly does this do?" | [`reference/`](reference/README.md) |
-| **Internals** | "How is it built, and why was it decided?" | design, decisions, crates, stewardship |
+| **Guides** | "How do I get this done?" | [guides/README.md](guides/README.md) |
+| **Concepts** | "How does DREAM think about this?" | [concepts/README.md](concepts/README.md) |
+| **Reference** | "What is the exact contract?" | [reference/README.md](reference/README.md) |
+| **Stewardship** | "What is DREAM aiming for and how is it built?" | [stewardship/README.md](stewardship/README.md) |
 
-The first three are written for people using DREAM. The fourth is written for
-people changing it. A user should never need an internal plan or a crate scope
-document to complete a supported workflow.
+## Pick your starting point
 
-## Start here
+- **New to DREAM:** [Install DREAM](guides/install.md), then walk through
+  [Getting started](guides/getting-started.md).
+- **Coming from Rust:** [Coming from Rust](guides/coming-from-rust.md) introduces
+  processes, mailboxes, and supervision in Rust terms, then points into
+  [Embedding DREAM](guides/embedding.md) and the
+  [Rust SDK reference](reference/rust-sdk/README.md).
+- **Coming from Erlang, Elixir, or Gleam:**
+  [Coming from BEAM](guides/coming-from-beam.md) covers running existing tools
+  and releases on DREAM, adding Rust functions, and testing against OTP.
+- **Operating DREAM in production:** [Deployment](guides/deployment.md),
+  [Distributed clusters](guides/distributed-clusters.md),
+  [Observability](guides/observability.md), and the
+  [Operations reference](reference/README.md#operations).
+- **Checking compatibility:** [What works today](reference/what-works.md),
+  [BEAM compatibility matrix](reference/beam-compat-matrix.md),
+  [OTP implementation differences](reference/otp-implementation-differences.md),
+  and [Known limitations](reference/known-limitations.md).
 
-- [Guides](guides/README.md): the learning path, from a first Rust service
-  through cross-language calls, testing, assembly, and deployment. Both
-  Rust-first and BEAM-first routes.
-- [Concepts](concepts/README.md): why it works this way: the
-  [process model](concepts/process-model.md),
-  [ownership and lifetime](concepts/ownership-and-lifetime.md),
-  [where the two type systems meet](concepts/type-systems.md),
-  [scheduling and fairness](concepts/scheduling.md),
-  [what BEAM compatibility means](concepts/beam-compatibility.md), and
-  [trust and isolation boundaries](concepts/trust-and-isolation.md).
-- [Reference](reference/README.md): commands, configuration, compatibility,
-  and operational contracts.
-- [Glossary](reference/glossary.md): the shared vocabulary.
+## Documentation map
 
-## Before you rely on it
+- **[Guides](guides/README.md):** task-oriented walkthroughs for installation,
+  embedding, Rust/BEAM interop, supervision, durable grains, Phoenix LiveView,
+  testing, performance, and troubleshooting.
+- **[Concepts](concepts/README.md):** the mental models behind DREAM, including
+  why DREAM exists, the BEAM process model, scheduling, ownership and lifetimes,
+  type systems, trust and isolation, virtual actors, and BEAM compatibility.
+- **[Reference](reference/README.md):** exact contracts for the `dreamvm` CLI,
+  `dream.toml` configuration, the Rust SDK, native lints, operations,
+  conformance suites (OTP, Elixir, Phoenix, Gleam), and the glossary.
+- **[Stewardship](stewardship/README.md):** project posture, goals and
+  non-goals, compatibility and safety principles, performance and test
+  discipline, and documentation standards.
+- **[Examples](../examples/README.md):** runnable Rust, Erlang, Elixir, and
+  LiveView projects that pair with the guides.
 
-Four registers answer four different questions. Pick by the question you have.
-
-| Your question | Open |
-| --- | --- |
-| Will this work for my project at all? | [Known limitations](reference/known-limitations.md): the gaps, with the five that stop most people first |
-| Has anyone run the thing I want to build? | [What works end-to-end today](reference/what-works.md): verified scenarios, each naming the test or example that proves it |
-| Is this specific OTP module covered? | [BEAM compatibility matrix](reference/beam-compat-matrix.md): per-module coverage, machine-checked against the dispatch tables |
-| Will this behave exactly like OTP? | [OTP parity gaps](reference/otp-parity-gaps.md): every known behavioral difference from the pinned release |
-
-When a build, an assembly, or a first run fails, go to
-[troubleshooting](guides/troubleshooting.md) instead.
-
-## Contribute and understand the implementation
-
-The rest of the tree is written primarily for maintainers and contributors:
-
-For the implementation sequence, start with the
-[performance recovery plan](plans/otp-performance-gap-closure.md) and
-[inside-out optimization map](perf/inside-out-optimization-map.md).
-Rust interoperability and performance are equal shipping requirements. The
-[backlog](process/backlog.md) preserves other unfinished work, while
-[performance status](perf/status.md) distinguishes qualified measurements from
-prototype evidence. A selected design is a target, not a public availability
-claim.
-
-
-- [Contributing guide](../CONTRIBUTING.md)
-- [Design](design/README.md): implementation architecture grouped by
-  subsystem, each page carrying a status so a closed program is
-  distinguishable from a live one. Start with
-  [architecture](design/architecture.md) and
-  [runtime operation costs](design/runtime-operation-costs.md).
-- [Architecture decisions](decisions/README.md)
-- [Per-crate scope documents](crates/README.md): what each crate owns and
-  refuses, indexed by architectural layer.
-- [Process](process/README.md): [orientation](process/bootstrap.md),
-  [current work](process/plan.md), [backlog](process/backlog.md), the
-  [working loop](process/loop.md), and the runbooks.
-- [Focused maintainer plans](plans/README.md)
-- [Project stewardship](stewardship/README.md), including the
-  [documentation standard](stewardship/documentation.md)
-- [Performance methods and evidence](perf/README.md)
-
-## Adding a page
-
-Put it in the layer that matches the question it answers, and link it from that
-layer's index: an unlinked page is an invisible one. A page that teaches a
-workflow is a guide even if it is long; a page that lists fields or flags is
-reference even if it is short. When a guide and a reference cover the same
-ground, the guide should hand off to the reference by name rather than trying
-to be complete.
+For contributor setup and repository checks, see
+[CONTRIBUTING.md](../CONTRIBUTING.md).

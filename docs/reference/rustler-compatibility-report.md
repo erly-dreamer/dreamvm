@@ -60,9 +60,9 @@ API needs an intentional scheduler cost.
 
 The report includes a small, stable summary so a saved artifact remains useful
 without a matching documentation checkout. The detailed item-by-item authority
-is the Rustler shim compatibility ledger named by `ledger_authority`; the
-embedded summary is deliberately coarse and is not a terminal conformance
-certificate.
+is the [Rustler shim compatibility ledger](rustler-shim-ledger.md) named by
+`ledger_authority`; the embedded summary is deliberately coarse and is not a
+terminal conformance certificate.
 
 Supported profile-family IDs:
 
@@ -151,9 +151,10 @@ mismatch is intentional for the executable being inspected.
 
 ## Related reading
 
-- [Rustler or DREAM-native?](../guides/rustler-vs-native.md) explains the
-  safety, runtime, and migration tradeoffs.
-- [Native functions](../reference/rust-sdk/native-functions.md) shows both
-  authoring paths.
-- [Assembling an application](../reference/rust-sdk/assembly.md) documents
+- [Rustler shim compatibility ledger](rustler-shim-ledger.md) is the
+  item-by-item Rustler 0.37.4 surface coverage and permanent-boundary authority.
+- [Migrating NIFs](../guides/migrating-nifs.md) explains the safety, runtime,
+  and migration tradeoffs between Rustler and DREAM-native functions.
+- [Native functions](rust-sdk/native-functions.md) shows both authoring paths.
+- [Assembling an application](rust-sdk/assembly.md) documents
   `rustler_shim = true`.

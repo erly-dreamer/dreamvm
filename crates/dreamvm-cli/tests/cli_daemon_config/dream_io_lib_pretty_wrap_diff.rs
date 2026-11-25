@@ -14,8 +14,8 @@
 //! lanes flagged column-wrapping in crash-report bodies as a residual `~p`
 //! divergence; this battery proves the wrapping algorithm itself is
 //! byte-faithful (the only divergence prior lanes saw was atom-keyed map order
-//! flowing *through* a wrapped term -- a pinned known-divergence, see
-//! `docs/process/backlog.md`).
+//! flowing *through* a wrapped term -- an intentional difference, see
+//! `docs/reference/otp-implementation-differences.md`).
 //!
 //! ## Surface covered (all confirmed byte-identical, OTP 29.0.5, 2026-06-21)
 //!

@@ -103,7 +103,7 @@
 //!
 //! The related quirk where OTP's `erts_internal:cmp_term/2` leaks this same
 //! index when comparing two MAPS is recorded in
-//! `docs/process/upstream-footguns.md` under "Map term ordering".
+//! `docs/reference/otp-implementation-differences.md` (map ordering).
 
 #[allow(unused_imports)]
 use crate::support;

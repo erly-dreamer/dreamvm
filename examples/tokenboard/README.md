@@ -85,10 +85,9 @@ export TOKENBOARD_CHROMIUM="/path/to/chromium"
 CARGO_PROFILE_TEST_OPT_LEVEL=1 mise exec -- cargo test --manifest-path examples/tokenboard/Cargo.toml --test liveview_wire -- --test-threads=1
 ```
 
-For maintainer qualification details (maximum-row resource budgets, phase
-diagnostics, stalled-TLS shutdown verification, and committed fixture
-regeneration), see
-[Structural Rust LiveView components](../../docs/design/rust-liveview-structural-components.md#tokenboard-qualification-harness-and-fixture-maintenance).
+For exact template allowlists, default phase admission budgets,
+`InternalRoute` validation rules, and `HostProtocol` contracts, see the
+[Rust LiveView SDK reference](../../docs/reference/rust-sdk/liveview.md).
 
 ## What to read next
 

@@ -248,7 +248,7 @@ fn fleet_error_peer_gone_is_distinct_from_node_down() {
 // Demonstrates that consumers can distinguish retryable from fatal failures
 // programmatically, without string-matching on a flattened message.
 // This is the load-bearing resilience guarantee introduced by the typed
-// variants (docs/stewardship/resilience.md: errors are values, source chain
+// variants (resilience discipline, `CONTRIBUTING.md`: errors are values, source chain
 // preserved).
 // ---------------------------------------------------------------------------
 

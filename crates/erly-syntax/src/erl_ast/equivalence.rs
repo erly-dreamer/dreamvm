@@ -423,9 +423,9 @@ fn normalise_expr(expr: Expr) -> Expr {
         },
         // Collapse Char to Integer so that a round-tripped module compares
         // equal to the original. erl_pp emits `{char, _, C}` as bare integer
-        // C; OTP re-parses that as `{integer, _, C}`. The by-design entry in
-        // docs/stewardship/beam-compatibility.md ("Why does Char {value: 10} equate to Integer
-        // {value: 10}?") documents that the equivalence relation must flatten
+        // C; OTP re-parses that as `{integer, _, C}`. BEAM compatibility
+        // ("Why does Char {value: 10} equate to Integer {value: 10}?")
+        // requires the equivalence relation to flatten
         // both to the same normalised form. Codepoints are non-negative u32
         // values that always fit i64 (max Unicode is 0x10FFFF << i64::MAX).
         Expr::Char { value, .. } => Expr::Integer {

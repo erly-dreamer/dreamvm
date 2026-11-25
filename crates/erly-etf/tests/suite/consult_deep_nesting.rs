@@ -6,7 +6,7 @@
 //! limit -- `erl_parse` is a yecc LALR parser whose stack lives on the process
 //! heap -- so the cap rejected terms OTP produces and accepts. The compound
 //! productions now park their state on a heap frame stack
-//! (`docs/stewardship/resilience.md`).
+//! (resilience discipline, `CONTRIBUTING.md`).
 //!
 //! These tests run on a deliberately small (128 KiB) thread stack: a
 //! recursive parser would abort there long before the depths used here.

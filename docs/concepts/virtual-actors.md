@@ -4,7 +4,7 @@ Virtual actors ("grains") let you address stateful entities directly by logical
 identity (`{GrainType, GrainId}`) instead of managing ephemeral process handles
 (`Pid`), registries, and restart races by hand. Every grain conceptually always
 exists: DREAM activates it on demand when a message or reminder arrives, runs it
-as a real `128 B` VM `Actor` while active, fences storage writes with monotonic
+as a real lightweight VM actor while active, fences storage writes with monotonic
 incarnation epochs, and passivates it out of RAM when idle.
 
 To build one right away, walk through the [durable grains guide](../guides/durable-grains.md)
@@ -58,16 +58,16 @@ modes appear.
 
 | Failure mode | Stock OTP + userland registries (`Horde`, `Swarm`, `syn`, `:global`) | DREAM VM-native grains (`dreamvm::grain` & `:dreamvm_grain`) |
 | --- | --- | --- |
-| **Cold lookup-or-spawn race** | Registry lookup and `DynamicSupervisor` start run in separate steps; concurrent cold calls can spawn duplicate processes that later fight via name-conflict kills. | `GrainHost` + `PidSlotDirectory` execute atomic node-local `lookup-or-spawn-and-enqueue` over `DetachedTerm` envelopes, serialized cluster-wide by a 128-vnode `(NodeName, creation)` Arbiter ring. |
+| **Cold lookup-or-spawn race** | Registry lookup and `DynamicSupervisor` start run in separate steps; concurrent cold calls can spawn duplicate processes that later fight via name-conflict kills. | The grain host and VM process directory execute atomic node-local `lookup-or-spawn-and-enqueue` in one step, serialized cluster-wide by a 128-vnode `(NodeName, creation)` Arbiter ring. |
 | **Topology-change migration storms** | Tying actor residence directly to a hash ring forces mass process kills or state migrations whenever a node joins or leaves. | **Authority** (Consistent-Hash Arbiter) is decoupled from **residence** (`GrainDirectory` cache): arbitership moves with the ring (adopting surviving grains in 1 RTT) while active grains stay put until idle passivation or planned `drain` / `migrate_to`. |
 | **Unfenced zombies and split-brain writes** | Partitioned or GC-stalled nodes keep running stale `gen_server` instances that overwrite external database rows after a replacement starts elsewhere; stale volatile reads persist until `net_ticktime`. | Monotonic `(grain_key, epoch, seq)` storage fencing rejects stale writers with `Err(StaleEpoch)` and evicts zombies immediately without running `on_passivate`; `Consistency` renews majority-quorum `lease_ttl` heartbeats, while `Availability` isolates minority branches for mandatory `merge`. |
 | **Call-cycle deadlocks and duplicate replay effects** | `gen_server:call` deadlocks on `A -> B -> A` cycles, and restarting a crashed workflow re-runs external HTTP or payment gateway calls. | `128`-bit `ChainId` enables causal `CallChain` reentrancy (checked at compile time in Rust via borrow-bounded closures and at runtime in BEAM via `state_rev`), `RequestId(u128)` deduplicates retries across snapshots, and `Journal` mode replays recorded `EffectCompletion` steps without re-executing I/O. |
-| **Serialization tax and memory footprint** | Checkpointing or migrating processes walks term graphs through `:erlang.term_to_binary/1`, and userland registry metadata inflates per-actor overhead. | Each active grain has a `128 B` `ActorHot` scheduler prefix and compact `RegionOwner` young heap (measuring ~`2.1 KiB` PSS/process at `1,000` idle workers and ~`5.6 KiB` PSS/process at `100,000` idle workers on Linux `x86_64` `--release`, while passivated grains consume `0 B` of actor RAM), and `DREAM_GRAIN_SNAP_V1` packs pure-data BEAM heaps (`SPACE_LITERAL` included) into pointer-free `[RawWord]` slices for `< 50 us` `--release` `memcpy` restores on multi-kilobyte pure-data heaps and ETF-free live cluster teleportation. |
+| **Serialization tax and memory footprint** | Checkpointing or migrating processes walks term graphs through `:erlang.term_to_binary/1`, and userland registry metadata inflates per-actor overhead. | Active grains have a compact resident footprint (while passivated grains consume `0 B` of actor RAM), and `DREAM_GRAIN_SNAP_V1` checkpoints pure-data BEAM heaps into a fast binary snapshot format for same-build restores and ETF-free live cluster teleportation, falling back to portable ETF across releases. |
 
 ```mermaid
 flowchart LR
     Caller["Caller (Rust or BEAM)"] -->|"1. Lookup {GrainType, GrainId}"| Dir["Local GrainDirectory Cache (0-hop lock-striped shard)"]
-    Dir -->|"Cache hit: {Pid, Node, Epoch}"| Resident["Active Grain Actor (128 B hot prefix, stays put across ring resizes)"]
+    Dir -->|"Cache hit: {Pid, Node, Epoch}"| Resident["Active Grain Actor (compact resident actor, stays put across ring resizes)"]
     Dir -->|"Cold miss or stale epoch"| Arb["128-vnode Consistent-Hash Arbiter (NodeName, creation)"]
     Arb -->|"2. 1-RTT probe or fence_bump_and_load -> Epoch N+1"| Store["Epoch-Fenced Storage (InMemory / FsWal / Custom)"]
     Arb -->|"3. Spawn or adopt"| Resident
@@ -82,12 +82,12 @@ two nodes in a gossip cluster each spawn local instances before convergence
 kills one of them.
 
 In DREAM, local activation and message enqueue happen inside one lock-striped
-`GrainHost` + `PidSlotDirectory` critical section over zero-copy `DetachedTerm`
-envelopes. Across a cluster, a 128-vnode consistent-hash ring keyed on
-`(NodeName, creation)` designates exactly one **Arbiter** for each
-`{GrainType, GrainId}`. Because `creation` participates in the ring view, even an
-instant node crash and restart under the same `NodeName` increments
-`ring_view_epoch`, preventing stale arbiter state from admitting duplicate wakes.
+critical section in the VM process directory. Across a cluster, a 128-vnode
+consistent-hash ring keyed on `(NodeName, creation)` designates exactly one
+**Arbiter** for each `{GrainType, GrainId}`. Because `creation` participates in
+the ring view, even an instant node crash and restart under the same `NodeName`
+increments `ring_view_epoch`, preventing stale arbiter state from admitting
+duplicate wakes.
 
 ### 2. Decoupled authority vs. residence (zero migration storms)
 
@@ -126,9 +126,9 @@ DREAM closes both write and read split-brain windows:
   calls `fence_bump_and_load(key, min_next_epoch)` to claim a strictly higher
   `GrainEpoch`. Every subsequent `put_snapshot`, `append_journal`, and
   `put_reminder` checks `epoch == fence.max_epoch`. If a replacement woke
-  elsewhere, storage returns `Err(StaleEpoch)` and `GrainHost` immediately aborts
-  the zombie turn, wakes any queued local callers with `Err(StaleEpoch)`, skips
-  `on_passivate` (so the zombie cannot flush stale state), invalidates its
+  elsewhere, storage returns `Err(StaleEpoch)` and the grain host immediately
+  aborts the zombie turn, wakes any queued local callers with `Err(StaleEpoch)`,
+  skips `on_passivate` (so the zombie cannot flush stale state), invalidates its
   directory entry, and terminates the actor.
 - **Bounded `Consistency` quorum leases (`lease_ttl`):** in multi-node clusters
   (`configured_voters > 1`), `PartitionPolicy::Consistency` requires majority
@@ -163,9 +163,9 @@ DREAM solves reentrancy and crash replay together:
   calls bearing that exact `ChainId` while keeping unrelated external callers
   queued FIFO.
 - **Compile-time borrow safety in Rust and `state_rev` safety in BEAM:** in
-  `#![forbid(unsafe_code)]` Rust, `GrainCtx` owns the state cell and exposes
-  synchronous `ctx.state(|s| ...)` and `ctx.update(|s| ...)` closures so `&State`
-  and `&mut State` never cross `.await`. In Erlang and Elixir, the host tracks
+  safe Rust, `GrainCtx` owns the state cell and exposes synchronous
+  `ctx.state(|s| ...)` and `ctx.update(|s| ...)` closures so `&State` and
+  `&mut State` never cross `.await`. In Erlang and Elixir, the host tracks
   `state_rev: u64`; if a reentrant callback mutates state while an outer turn is
   suspended and the outer turn returns a stale `{reply, Reply, OldDerivedState}`
   tuple without reloading `:dreamvm_grain.state()`, the host rejects the lost
@@ -184,24 +184,19 @@ DREAM solves reentrancy and crash replay together:
   (`effect #1`), recovery replays `effect #0` from the log without calling the
   gateway again, then resumes `effect #1` live.
 
-### 5. Warm resident density and `[RawWord]` slice teleportation
+### 5. Warm resident density and fast-lane binary snapshots
 
-Each active grain runs on a `128 B` cache-aligned `ActorHot` scheduler prefix
-and a compact `RegionOwner` young heap (measuring roughly `2.1 KiB` PSS per
-process at `1,000` idle workers and `5.6 KiB` PSS per process at `100,000` idle
-workers on Linux `x86_64` `--release`), while passivated grains consume `0 B` of
-actor RAM. A single node can keep large working sets of active grains warm in
-memory while capping cold reconnect bursts through `ActivationSemaphore`
-(`DEFAULT_MAX_CONCURRENT_ACTIVATIONS = 256`).
+Each active grain occupies a compact per-actor footprint while resident, and
+passivated grains consume `0 B` of actor RAM. A single node can keep large
+working sets of active grains warm in memory while capping cold reconnect bursts
+through `ActivationSemaphore` (`DEFAULT_MAX_CONCURRENT_ACTIVATIONS = 256`).
 
 When pure-data BEAM grains checkpoint or migrate across nodes running the same
-code hash, `DREAM_GRAIN_SNAP_V1` exploits DREAM's pointer-free `(SpaceId, word_idx)`
-heap representation: it evacuates live terms (including cross-module
-`SPACE_LITERAL` constants) into a contiguous `[RawWord]` slice verified by
-`CRC32C` and safe bounds checks. Live cluster teleportation transmits only that
-`[RawWord]` slice without ETF graph encoding, and `--release` restores of
-multi-kilobyte pure-data heaps complete in under `50 us` while preserving a
-portable ETF payload on disk for cross-release `upcast` migrations.
+code hash, `DREAM_GRAIN_SNAP_V1` evacuates live terms (including module
+literals) into a compact, checksummed (`CRC32C`) binary snapshot format verified
+by bounds checks on restore. Live cluster teleportation transmits that same
+fast-lane snapshot without ETF graph encoding, while durable storage retains a
+portable ETF fallback so cross-release `upcast` migrations remain safe.
 
 ## Eight core use-case archetypes
 

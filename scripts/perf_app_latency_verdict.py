@@ -8,7 +8,7 @@ quiesced host + minutes of boot; this host is noisy). The orchestrator imports
 nothing -- it pipes a JSON payload to `main()` on stdin -- but the test suite
 imports `compute_verdict` directly.
 
-THE METRIC (decided in ADR 0019 / docs/process/backlog.md "## application-latency"):
+THE METRIC (decided in ADR 0019):
 
   Per class c, a single ratio r_c, lower-is-better:
     - throughput classes  -> r_c = CBEAM_throughput / DREAM_throughput
@@ -49,8 +49,8 @@ import sys
 # The default basket weights, parallel to CLASS_ORDER. Mirrors
 # `MixWeights::default()` in crates/dreamvm-acceptance/src/ws_load.rs: the four
 # real-application gating classes 40/15/10/20 with `saturation` weighted 0 (a
-# synthetic diagnostic measured in isolation, never co-loaded -- see
-# docs/perf/experiments/meter-fix.md). saturation's weight is moot anyway: it is
+# synthetic diagnostic measured in isolation, never co-loaded). saturation's
+# weight is moot anyway: it is
 # a DIAGNOSTIC_CLASS and so is excluded from the aggregate regardless of weight.
 CLASS_ORDER = ["pingpong", "saturation", "fanout", "presence", "http"]
 DEFAULT_WEIGHTS = {
@@ -73,8 +73,7 @@ CLASS_DIRECTION = {
     "http": "latency",
 }
 
-# Synthetic dispatch-isolating proxies. Per ADR 0020 (and the methodology
-# decision in docs/perf/experiments/meter-fix.md), these are REPORT-ONLY
+# Synthetic dispatch-isolating proxies. Per ADR 0020, these are REPORT-ONLY
 # DIAGNOSTICS: their ratio is computed and shown, but they are EXCLUDED from the
 # aggregate geomean, the anti-cliff floor, and the zero-error condition. They are
 # the throughput/dispatch proxies (a real app does not generate a max-rate

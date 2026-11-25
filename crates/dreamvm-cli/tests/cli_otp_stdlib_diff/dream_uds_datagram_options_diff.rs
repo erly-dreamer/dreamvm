@@ -39,7 +39,7 @@
 //! DREAM currently loses datagrams across an active->passive `setopts`
 //! transition on *any* `gen_udp` socket, inet included (the reader task keeps
 //! draining the descriptor), and that is a distinct defect this file must not
-//! entangle itself with. It is recorded in `docs/process/backlog.md`.
+//! entangle itself with (documented in `docs/reference/otp-parity-gaps.md`).
 //!
 //! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
 //! kernel, so a byte difference is a real divergence.

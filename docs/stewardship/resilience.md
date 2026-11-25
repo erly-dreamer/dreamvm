@@ -101,7 +101,7 @@ scheduler thread and stalls unrelated BEAM processes.
 
 Use the synchronous standard-library operation when the syscall is actually
 synchronous, such as querying an address or closing an owned socket. Operations
-that wait—receive, send with backpressure, accept, or a database query—return a
+that wait (receive, send with backpressure, accept, or a database query) return a
 `BifReturn::Trap` and resume through the scheduler. Every trap must define
 completion, cancellation, owner exit, and late-result behaviour.
 
@@ -141,9 +141,9 @@ loom complements them and does not replace them.
 ## Review through user journeys
 
 Internal substrate changes can alter application behaviour without changing a
-public type. Apply the [user-journey smoke test](../process/smoke-test-discipline.md):
-consider an application using the process model, an embedder controlling VM
-lifecycle, and an operator diagnosing a failure.
+public type. Apply a user-journey smoke check: consider an application using
+the process model, an embedder controlling VM lifecycle, and an operator
+diagnosing a failure.
 
 This is a review lens, not a demand for three new journey tests for every
 internal edit. Reuse an existing journey when it crosses the changed reachable

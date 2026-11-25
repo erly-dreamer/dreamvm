@@ -29,16 +29,12 @@ DREAM still needs a defined behavior while an issue is open. Match the
 documented or established behavior unless the maintained limitation explains a
 different temporary result.
 
-Two project-wide registers keep these findings discoverable:
-
-- [Upstream issues](../process/upstream-issues.md) tracks findings worth reporting,
-  public issue links, and the first supported release containing a fix.
-- [Upstream footguns](../process/upstream-footguns.md) is the inward-facing checklist
-  for ecosystem behavior likely to surprise another implementer.
-
-Some findings belong in both. Keep the owning scope document and regression
-test focused on DREAM's behavior; put upstream status and cross-project history
-in the issue register.
+Document user-visible implementation choices in
+[OTP implementation differences](../reference/otp-implementation-differences.md)
+and remaining compatibility gaps in
+[OTP parity gaps](../reference/otp-parity-gaps.md). Keep regression tests
+focused on DREAM's observable behavior alongside the pinned OTP source citation
+or reduced reproducer.
 
 ## Preserve canonical formats
 

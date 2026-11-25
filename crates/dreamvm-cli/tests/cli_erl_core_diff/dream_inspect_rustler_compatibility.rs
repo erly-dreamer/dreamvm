@@ -24,7 +24,7 @@ fn plain_cli_reports_the_fixed_profile_without_claiming_manifest_coverage() {
     assert!(report["build"].is_null());
     assert_eq!(
         report["ledger_authority"],
-        "docs/plans/rustler-shim-ledger.md"
+        "docs/reference/rustler-shim-ledger.md"
     );
     assert_eq!(
         report["crates"].as_array().map(Vec::len),

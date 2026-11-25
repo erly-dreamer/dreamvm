@@ -1,56 +1,96 @@
 # Use Erlang and Rust with DREAM
 
-DREAM runs Erlang modules from Rust and assembles BEAM applications into a
-single executable. Erlang can start a linked Rust service supplied by a
-compiled factory in the runtime.
+DREAM runs Erlang modules directly, embeds Erlang inside Rust binaries, and
+assembles rebar3 applications alongside linked Rust crates into one standalone
+executable. Erlang code can call Rust directly through `#[bif]` functions or
+supported Rustler NIFs, and can start and supervise Rust services through
+`dreamvm:spawn_native/2,3`.
+
+## Package a rebar3 project with `dream.toml`
+
+Add a unified `dream.toml` at your rebar3 project root (or run `dreamvm init`
+to generate one):
+
+```toml
+[project]
+name = "catalog"
+runtime = "otp"
+beam = { kind = "rebar3", project = "services/catalog" }
+start_apps = ["catalog"]
+
+[rust]
+manifest = "native/Cargo.toml"
+companion_modules = ["catalog_native"]
+```
+
+Build and run the assembled executable:
+
+```console
+dreamvm build --locked --output dist/catalog
+./dist/catalog daemon --start catalog
+```
+
+`dreamvm build` invokes rebar3, bundles the resolved OTP application graph and
+`priv` assets, links your Rust crates, and synthesizes companion `.beam` stubs
+for modules listed in `[rust] companion_modules` so `code:which/1` and
+`erlang:function_exported/3` find them like ordinary BEAM modules. See
+[Application assembly](assembly.md) and
+[Configuring DREAM with `dream.toml`](configuration.md).
 
 ## Call Erlang from Rust
 
 [Calling BEAM](../../examples/calling-beam/) shows typed imports and dynamic
-calls from Rust into a loaded Erlang module. [Embedded rules](../../examples/embedded-rules/)
-compiles and packages Erlang source from a Rust build. Both keep ordinary
-BEAM calls on the selected runtime.
+calls from Rust into a loaded Erlang module.
+[Embedded rules](../../examples/embedded-rules/) compiles and packages Erlang
+source from a Rust build and calls back into a linked Rust `#[bif]` helper. See
+[Call BEAM code from Rust](calling-beam-from-rust.md) and
+[Typed imports](imports.md) for the full Rust-to-BEAM call patterns.
 
-For an existing rebar3 project, add a `[[beam_projects]]` entry to
-`dream.build.toml`:
+## Call Rust functions from Erlang
 
-```toml
-[runtime]
-profile = "otp"
+Link a Rust crate defining `#[bif]` or `#[bif(typed)]` callbacks (or supported
+Rustler 0.37.4 NIFs) and call them as ordinary `Module:Function(Args)` calls
+from Erlang:
 
-[[beam_projects]]
-kind = "rebar3"
-project = "services/catalog"
+```erlang
+{ok, Fee} = order_rules:service_fee(1000, gold).
 ```
 
-`dreamvm build` runs the producer and bundles its application graph. See
-[Application assembly](assembly.md) for lock handling, source paths, and
-compatibility commands.
+Use `#[bif]` for short bounded operations, `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`
+for bounded heavy CPU or blocking I/O helpers, and a Rust service when Rust
+needs owned state, a mailbox, or async tasks. See
+[Call Rust from BEAM code](calling-rust-from-beam.md) and
+[Native functions](native-functions.md).
 
 ## Start a compiled Rust service from Erlang
 
-Use the factory type supplied by your runtime and an atom for the registered
-process name:
+Register a service factory in Rust with `dreamvm::register_service!` and start
+it from an Erlang process or OTP supervisor with `dreamvm:spawn_native/2,3`:
 
 ```erlang
-{ok, Pid} = dreamvm:spawn_native(dreamvm_os_mon_disksup, [], my_disk_monitor).
+{ok, Pid} = dreamvm:spawn_native(my_worker_factory, {init, 0}, my_worker),
+{ok, Reply} = gen_server:call(my_worker, {compute, 42}).
 ```
 
 `spawn_native/3` takes `(Type, Arguments, Name)`. The two-argument form uses
-`Type` as the name. Arguments remain Erlang terms, including nested resources
-and closures; the factory decides which arguments it accepts. The child links
-to the caller, and success is returned after initialization and readiness.
-Initialization and admission failures return `{error, Reason}`. An occupied
-name returns `{error, {already_started, Owner}}`; an unknown factory type
-raises `{unknown_native_type, Type, KnownTypes}`.
+`Type` as the registered name. Arguments remain Erlang terms, including nested
+resources and closures; the factory decides which arguments it accepts. The
+child links to the caller, and `{ok, Pid}` is returned after initialization and
+readiness. Initialization and admission failures return `{error, Reason}`. An
+occupied name returns `{error, {already_started, Owner}}`; an unknown factory
+type raises `{unknown_native_type, Type, KnownTypes}`.
 
-This starts compiled Rust process factories installed by the runtime. It does
-not enable BEAM-callable Rust function, BIF, or Rustler registration. Rust
-callers can continue to start services through `Node` and `ServiceSpec`.
+From Rust, you can also start supervised services directly through `Node`,
+`ServiceSpec`, and `SupervisorSpec`; see [Supervision](supervision.md).
 
-## Compare with OTP
+## Develop and compare with OTP
 
-Run the same committed `.beam` and input under DREAM and the `mise.toml`
-pinned C BEAM. [Test from Rust](testing-from-rust.md) explains the fixture
-pattern. The former Erlang interop example with a BEAM-started Rust server is
-retained in Git history; it is not a current selected runtime example.
+Run `dreamvm dev` inside your rebar3 project to watch `.erl` and Rust files
+together with live code reload; see
+[Interactive development and hot reload](dev-workflow-and-hot-reload.md).
+
+To verify BEAM compatibility, run the same compiled `.beam` files and inputs on
+both DREAM and the `mise.toml`-pinned C BEAM. See
+[Test from BEAM](testing-from-beam.md) and
+[Test from Rust](testing-from-rust.md) for EUnit, Common Test, and differential
+oracle workflows.

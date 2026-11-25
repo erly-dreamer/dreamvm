@@ -49,7 +49,7 @@ compilation profiles (`actors`, `actors + cluster`, `beam-core`, and `full`):
 | --- | --- | --- |
 | `actors` (`default-features = false, features = ["actors"]`) | Native pids, mailboxes, links, monitors, supervision, and Tokio/thread process homes (Rust-only build; add `fiber` or `grains` as needed) | The application uses DREAM's process model purely from Rust on one node |
 | `actors, cluster` (`default-features = false, features = ["actors", "cluster"]`) | Pure-Rust actors plus TCP Erlang distribution and cluster supervision (Rust-only over TCP; `tls`/`quic` opt-in) | Pure-Rust services need multi-node Erlang clustering over TCP, mTLS, or QUIC |
-| `beam-core` (`default-features = false, features = ["beam-core"]`) | Synchronous, Tokio-free BEAM interpreter and `ScriptSandbox` (`CoreVm` isolates, `PrevalidatedBootImage`, safe `zlib-rs`; add `aot` for `.text` AOT execution) | The application embeds sandboxed `.beam` rules, CLI plugins, or AOT images |
+| `beam-core` (`default-features = false, features = ["beam-core"]`) | Synchronous, Tokio-free BEAM interpreter and `ScriptSandbox` (synchronous BEAM isolates, `PrevalidatedBootImage`, safe `zlib-rs`; add `aot` for `.text` AOT execution) | The application embeds sandboxed `.beam` rules, CLI plugins, or AOT images |
 | `full` (default features) | Native processes, full OTP 29 + Elixir BEAM execution, Cranelift JIT, I/O, crypto, mTLS distribution, and Rustler SDK | The application runs full Erlang, Elixir, Gleam, or Phoenix workloads |
 
 Runtime-installed compiled Rust process factories support
@@ -185,8 +185,10 @@ example also retains its stock OTP oracle for differential comparison.
 - [Calling BEAM from Rust](imports.md)
 - [Virtual actors and durable grains](grains.md) (paired with the [durable grains guide](../../guides/durable-grains.md))
 - [Script sandbox and isolates](sandbox.md) (paired with the [script sandbox guide](../../guides/script-sandbox.md))
+- [Phoenix LiveView components](liveview.md) (paired with the [Phoenix and LiveView guide](../../guides/phoenix-liveview.md))
 - [Writing native functions](native-functions.md)
 - [Dev reload and listener handoff](dev-reload.md)
+- [Observability and diagnostics](observability.md)
 - [Keeping supported Rustler source](rustler-functions.md)
 - [Using Rustler resources](rustler-resources.md)
 - [Using Serde in a Rustler-compatible NIF](rustler-serde.md)
@@ -195,6 +197,6 @@ example also retains its stock OTP oracle for differential comparison.
 - [Known limitations](../known-limitations.md)
 
 Crate rustdoc is the authority for an item's current signature, errors, and
-cancellation behavior. Generated surface inventories and dated contract reviews
-remain in this directory as maintainer records; they are not required reading
-for these workflows.
+cancellation behavior. See the
+[Rust SDK surface inventory](surface-inventory.md) for the generated listing of
+exported public items.

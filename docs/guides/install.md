@@ -8,14 +8,14 @@ binaries yet.
 
 ## Build requirements
 
-[Getting the source](getting-the-source.md) walks through the clone and
-first build. A source checkout needs:
+A source checkout needs:
 
 - the DREAM repository checkout (which contains both the `erly-*` foundational
   BEAM crates and `dreamvm-*` runtime crates under `crates/`);
 - the Rust toolchain pinned in `mise.toml` and `rust-toolchain.toml` (currently
   Rust 1.100.0);
-- `mise` for the Erlang and Elixir versions pinned in `mise.toml`;
+- [`mise`](https://mise.jdx.dev) for the Erlang, Elixir, and Rust versions
+  pinned in `mise.toml`;
 - `just`, the command runner holding the canonical build and test recipes;
 - a C toolchain and the normal native build dependencies used by Cargo crates.
 
@@ -28,28 +28,51 @@ binary runs without a separate Erlang or Elixir installation.
 
 ## Build from source
 
-From the DREAM repository root:
+Clone the repository and install the pinned toolchains:
 
 ```console
+git clone https://github.com/erly-dreamer/dreamvm.git
+cd dreamvm
 mise install
-cargo build --release -p dreamvm-cli
-./target/release/dreamvm --version
+mise current
 ```
 
-Run `dreamvm doctor` to inspect the runtime embedded in the executable and the
-local node prerequisites:
+`mise current` prints what is actually active, which is the first thing to
+check if a build fails with a toolchain mismatch.
+
+To verify a minimal Rust-only VM without Erlang or Elixir code, run the native
+counter example:
 
 ```console
+cargo run --manifest-path examples/native-counter/Cargo.toml
+```
+
+```text
+count: 50
+shutdown: Drained
+```
+
+To build the full `dreamvm` multi-call executable with bundled OTP and Elixir
+standard libraries:
+
+```console
+cargo build --release -p dreamvm-cli
+./target/release/dreamvm --version
 ./target/release/dreamvm doctor
 ```
 
-The normal check is self-contained. It does not look for the source checkout,
-`mise.toml`, or an external `erl` when the selected runtime is already embedded
-and validated. Contributors can opt into the pinned external OTP check:
+`dreamvm doctor` inspects the runtime embedded in the executable and the local
+node prerequisites. The normal check is self-contained: it does not look for
+the source checkout, `mise.toml`, or an external `erl` when the selected
+runtime is already embedded and validated. Contributors can opt into the pinned
+external OTP check:
 
 ```console
 ./target/release/dreamvm doctor --mise-toml mise.toml
 ```
+
+If a build fails on a toolchain mismatch (for example, `RUSTUP_TOOLCHAIN`
+overriding `rust-toolchain.toml`), see [Troubleshooting](troubleshooting.md).
 
 ## Put the binary on PATH
 
@@ -175,17 +198,19 @@ that already bundles C ERTS.
 ## Add application code
 
 Default builds contain OTP and Elixir, but not your application or third-party
-dependencies. For a distributable application, use `dreamvm build` with a
-`[[beam_projects]]` Mix entry or explicit `[[applications]]` trees. The output
-contains the selected runtime, application modules, dependency modules, and
-`priv` resources; see the [assembly guide](../reference/rust-sdk/assembly.md).
+dependencies. For a distributable application, declare your BEAM producer
+(`[project] beam`) or pre-built application trees (`[[project.applications]]`)
+in `dream.toml` and run `dreamvm build`. The output contains the selected
+runtime, application modules, dependency modules, and `priv` resources; see
+[Application assembly](assembly.md) and the
+[unified `dream.toml` configuration reference](../reference/configuration.md).
 
 For development and existing loose release trees, add `ebin` directories with
 the ordinary code-path mechanisms:
 
 - `-pa <dir>` or `-pz <dir>`;
 - `ERL_LIBS` for OTP-style library directories;
-- `[code].paths` in `dream.toml`.
+- `[project] code_paths` in `dream.toml`.
 
 The embedded Rust API is different: `VmConfig::new()` starts with an empty code
 path. Use `VmConfig::library_dir(...)` or `library_dirs(...)` when an embedded

@@ -781,7 +781,7 @@ fn check_entry(entry: &Entry) {
             // Wire-shape pin: OTP's spawn_request/4 BIF strips the
             // `{reply, no}` source-level option locally (`dist.c:5959`)
             // before the SpawnRequest hits the wire. The wire shape is an
-            // empty options list. See `docs/process/upstream-footguns.md` --
+            // empty options list (OTP 29 `rpc` behaviour) --
             // spawn_request BIF strips local-control options.
             assert!(
                 options

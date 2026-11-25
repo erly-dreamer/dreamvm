@@ -29,7 +29,7 @@
 //
 // Availability-gated (NOT `#[ignore]`): the tests self-skip via
 // `escript_available()` when the BEAM toolchain is absent and run by
-// default otherwise, per `docs/stewardship/test-discipline.md`.
+// default otherwise, per `CONTRIBUTING.md` test discipline.
 
 use std::io::Write;
 use std::path::PathBuf;

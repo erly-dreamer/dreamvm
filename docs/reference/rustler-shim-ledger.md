@@ -1,22 +1,16 @@
-<!-- Maintainer-only internal record. Not part of the public learning path. -->
-
 # Rustler shim compatibility surface ledger
 
-Maintainer-only internal record. Not part of the public learning path.
-
-This maintainer document maps the Rustler compatibility surface against what
-the `rustler`-named source shim actually delivers. It is the current
-compatibility reference for the high-level Rustler 0.37.4 surface;
-the [crate scope](../crates/dreamvm-rustler-shim.md) remains the authority on
-what exists today. Public guidance must summarize current supported behavior
-without importing this audit history or advertising a design-gated row.
+This reference maps the Rustler 0.37.4 compatibility surface against what
+DREAM's `rustler`-named source shim delivers. See
+[Keeping supported Rustler source](rust-sdk/rustler-functions.md) for the
+usage guide and `dreamvm-rustler-shim` rustdoc for crate-level API details.
 The current runtime executes the unchanged ported-NIF Rust source and Elixir
 wrapper against the same stock Rustler 0.37.4 oracle. Its value and codec,
 resource-lifecycle, and custom-tracer expressions agree in full stdout with
 the assembled DREAM executable. The example uses pinned host Mix for BEAM
 compilation; the resulting modules and linked callbacks execute on DREAM.
-The [public workflow](../reference/rust-sdk/native-functions.md#current-examples-and-evidence)
-keeps that compile-time and runtime distinction explicit.
+The [native functions reference](rust-sdk/native-functions.md) keeps that
+compile-time and runtime distinction explicit.
 
 The external linked-Rustler consumer additionally qualifies actual module
 activation, current external versus retained local generations, independent
@@ -31,27 +25,21 @@ supported-profile contracts, not a promise of the raw C NIF ABI or a newer
 Rustler source version. Fresh ordinary assembly and integrated release checks
 remain required when accepting a changed runtime.
 
-The [source-version policy](../crates/dreamvm-rustler-shim.md#supported-source-version)
-retains 0.37.4. Common-source stock controls on 0.38 do not qualify its new
-APIs; a future upgrade must update the package, feature graph, generated entry,
-ledger, public guidance and corpus anchor through one qualified consumer.
+The supported source-version policy retains 0.37.4. Common-source stock
+controls on 0.38 do not qualify its new APIs; a future upgrade must update the
+package, feature graph, generated entry, ledger, public guidance, and corpus
+anchor together.
 
 Rustler 0.37.4's `Env` has no owned BEAM-call selection API. DREAM-native
-process-aware callbacks expose `ProcessBifContext::apply` and `apply_fun`
-through their separate public contract. This ledger does not promise that
-those methods are available on a Rustler `Env`, and their presence does not
-qualify a Rustler lifecycle or generation row.
+process-aware callbacks expose same-pid BEAM calls through their separate
+public contract (see [Process homes](rust-sdk/process-homes.md)). This ledger
+does not promise that those methods are available on a Rustler `Env`, and
+their presence does not qualify a Rustler lifecycle or generation row.
 
-Authorities: the shim's scope doc
-(`docs/crates/dreamvm-rustler-shim.md`), the BIF-authoring decision
-(`docs/design/native/bif-authoring-ergonomics.md`, 2026-07-18) that made Rustler
-compatibility a prioritized on-ramp,
-and ADR 0025, which fixed the Rust-native boundary as the spine and put the C
-`erl_nif` ABI permanently out of scope. ADR 0025's original point 6 ("rustler
-compatibility is a migration guide, not an API shim") was revisited by the
-2026-07-18 decision on adoption grounds; the shim is that revisit. Completion
-now includes resources and the rest of the high-level surface up to the
-permanent `OwnedEnv` and raw-C boundaries below.
+Scope: DREAM compiles Rustler-shaped crates directly into the executable
+against its Rust-native boundary, keeping the C `erl_nif` ABI permanently out
+of scope. Completion covers values, derives, resources, and the high-level
+surface up to the permanent `OwnedEnv` and raw-C boundaries documented below.
 
 ## Audit authority and status language
 
@@ -87,14 +75,12 @@ exact registry sources. They are the source anchors for upstream contracts.
 The workspace `Cargo.lock` instead selects DREAM's local package named
 `rustler`, so it is not evidence about upstream topology.
 
-The completed
-[performance-isolation audit](../perf/experiments/rustler-performance-isolation.md)
-uses these same source locks for normal/dirty dispatch, conversion ordering,
-and timeslice accounting. It found no adapter work on pure-BEAM or ordinary
-DREAM-native paths, no scheduler wait on a dirty body, and no application
-callback under the compatibility runtime locks audited there. Its comparison
-is a path-and-ownership result backed by existing component instruments, not a
-universal Rustler/native latency ratio.
+Path-isolation checks against these same source locks confirm that normal and
+dirty Rustler dispatch add no adapter work on pure-BEAM or ordinary
+DREAM-native paths, hold no scheduler wait while a dirty body runs, and invoke
+no application callbacks under compatibility runtime locks. These are
+structural path-isolation properties rather than a universal Rustler/native
+latency ratio.
 
 The completed security-surface audit uses the same exact-owner boundary for
 static normal, dirty, and process-aware registrations. Local wrapper
@@ -170,7 +156,7 @@ around an opaque trampoline, not another facade-only re-export pass.
 | `rustler::{ErlOption, ListIterator}` | **supported** | Root aliases, codecs, standard conversions/traits, and exact list iteration behavior are present and differential-checked. Upstream: `rustler/src/types/{erlang_option,list}.rs`. |
 | `rustler::NewBinary` | **supported for normal and dirty calls** | The root alias and `types::binary::NewBinary` path provide the upstream mutable slice, deref, and consuming `Binary`/`Term` conversions. The three-leg oracle covers mutation and zero length. DREAM zero-initializes and currently copies completed nonempty bytes at freeze time; neither behavior is a portable Rustler promise. Upstream: `rustler/src/types/binary.rs:478-532`. |
 | `rustler::MapIterator` | **supported for normal and dirty calls** | The root alias and `types::map::MapIterator` path provide Rustler 0.37.4's constructor, decoder, forward iterator, and double-ended cursor laws. DREAM eagerly snapshots O(map size) pairs. OTP leaves pair order unspecified, so the oracle checks content and within-instance forward/reverse behavior without comparing raw stock/DREAM order. Upstream: `rustler/src/types/map.rs:281-345`. |
-| `rustler::{Monitor, Resource, ResourceArc, ResourceInitError}` | **supported high-level profile** | Normal/dirty `ResourceArc` construction, `From`/`Clone`/`Deref`, stable reference encoding, owned and borrowed decoding, `Term::try_get_resource`, and safe `make_binary` are supported with exact VM/generation/type leases. Retained resource binaries decode like opaque resource references; copied small views, `binary:copy`, and ETF materialization lose that identity. Dirty transport retains the exact generation and owner through completion. `Resource` registration propagates callback-presence constants. Custom destructors, process-down callbacks, and ordinary Drop run as bounded scheduler work with exact-generation callback authority. `ResourceArc::monitor/demonitor` and the matching Env methods use operational, copyable, exact-VM `Monitor` tokens. ERTS has a checked-build assertion and no defined supported allocation behavior in load/upgrade contexts; DREAM vetoes allocation from its load callback rather than queueing this as compatibility work. Unchecked and raw C helpers remain declined. Upstream: `rustler/src/lib.rs:49-50`, `rustler/src/resource/monitor.rs:3-30`, `rustler/src/resource/traits.rs:24-63`, `rustler/src/resource/arc.rs:16-260`, and `rustler/src/resource/error.rs:1-8`; OTP: `erts/emulator/beam/erl_nif.c::{enif_alloc_resource,enif_make_resource_binary,enif_get_resource}`. |
+| `rustler::{Monitor, Resource, ResourceArc, ResourceInitError}` | **supported high-level profile** | Normal/dirty `ResourceArc` construction, `From`/`Clone`/`Deref`, stable reference encoding, owned and borrowed decoding, `Term::try_get_resource`, and safe `make_binary` (enforcing the stricter `for<'a> FnOnce(&'a T) -> &'a [u8]` bound so closures cannot return non-resource local slices) are supported with exact VM/generation/type leases. Retained resource binaries decode like opaque resource references; copied small views, `binary:copy`, and ETF materialization lose that identity. Dirty transport retains the exact generation and owner through completion. `Resource` registration propagates callback-presence constants. Custom destructors, process-down callbacks, and ordinary Drop run as bounded scheduler work with exact-generation callback authority. `ResourceArc::monitor/demonitor` and the matching Env methods use operational, copyable, exact-VM `Monitor` tokens. ERTS has a checked-build assertion and no defined supported allocation behavior in load/upgrade contexts; DREAM vetoes `ResourceArc::new` inside a `load` callback rather than queueing this as compatibility work. Unchecked and raw C helpers remain declined. Upstream: `rustler/src/lib.rs:49-50`, `rustler/src/resource/monitor.rs:3-30`, `rustler/src/resource/traits.rs:24-63`, `rustler/src/resource/arc.rs:16-260`, and `rustler/src/resource/error.rs:1-8`; OTP: `erts/emulator/beam/erl_nif.c::{enif_alloc_resource,enif_make_resource_binary,enif_get_resource}`. |
 | `rustler::{SchedulerFlags, Error, Return, NifResult}` | **supported for the checked normal and dirty call surface** | `SchedulerFlags` is present at the root and through `schedule` with exact values `Normal = 0`, `DirtyCpu = 1`, and `DirtyIo = 2`. `Error`, `Return<'a>`, and `NifResult` have exact checked normal and dirty outcomes, including all five `Error` variants and atom-bearing payloads through the dirty exact-VM capability. Sources: `rustler/src/{schedule,error,return}.rs`. |
 | `rustler::{OwnedEnv, spawn, JobSpawner, ThreadSpawner}` | **permanently declined** | These names implement the handleless process-independent environment and arbitrary-thread send model. Migrate to explicit `Vm`/`Node`/`ProcessHandle` ownership and canonical `OwnedTerm` values. Upstream: `rustler/src/env.rs:204-350` and `rustler/src/thread.rs:7-70`. |
 | `rustler::{EnifAllocator, Nif}` | **permanently declined** as direct API | Both are C-entry/ERTS infrastructure rather than the high-level source model. Use Rust's allocator and `#[nif]`/`init!`; do not construct raw NIF entries. Upstream: `rustler/src/alloc.rs:1-52` and `rustler/src/nif.rs:1-27`. |
@@ -291,7 +277,7 @@ part of compatibility, not incidental conveniences.
 | `Reference<'a>` methods/traits and `Env::make_ref` | `rustler/src/types/reference.rs:9-63` | **supported for ordinary, dirty, and initialization calls.** The shim has Rustler 0.37.4's environment-scoped `Copy` term-wrapper shape, `Deref<Term>`, `From`/`TryFrom`, codecs, lifetime-generic checked same-arena `in_env`, and VM-owned creation. Ordinary calls mint through live `EnvOps`; initialization receives a narrow object-safe mint; dirty calls borrow the exact VM's mint for one worker arena. All use the VM's canonical local node and counter shared by DREAM reference sources. A mismatched callback arena panics; independently owned environments are classified with the permanently declined `OwnedEnv` family. |
 | `Term<'a>` core, inspection, list/map/tuple/binary extensions | `rustler/src/term.rs:15-167`, `rustler/src/dynamic.rs:47-118`, and `rustler/src/types/{atom,binary,list,map,tuple}.rs` | **supported for safe normal and dirty calls.** Both use a call arena; dirty argv/results cross the thread boundary only as detached owners. `Term::decode`, lifetime-generic checked same-arena `in_env`, inspection, list/map/tuple/binary/iodata helpers, `to_binary`, `hash_internal`, `hash_phash2`, and safe standard traits are covered. `Hash` writes `hash_internal(0)` as upstream does. Internal values are VM-local; `phash2` is portable. Raw `new`/`as_c_arg` and distinct-owner movement remain absent or declined. Raw `get_erl_type` is permanently declined with a compile-time migration to `get_type`, because its return type belongs to `sys`. DREAM uses an exact ordering tie-breaker to preserve Rust's `Eq`/`Ord` law. |
 | `TermType` / `dynamic::get_type` / `Term::is_*` | `rustler/src/dynamic.rs:9-118` | **supported.** All upstream variants and predicates are checked, including the default-feature partial-bitstring distinction. |
-| `Binary<'a>` | `rustler/src/types/binary.rs:269-482` | **supported for the safe normal/dirty call surface.** Direct input aliases arena-rooted bytes; Rustler 0.37.4 changed iodata inspection to root and re-encode the flattened binary and added `From<Binary> for Term`, both of which the oracle checks. Conversions, `to_term`, equality/hash/borrow traits, and term helpers are covered. Checked subbinary preserves overflow/bounds errors and the rooted view: up to 64 bytes copy into small storage, while larger and nested views retain their root allocation exactly as observed through `binary:referenced_byte_size/1`. The stock/shim threshold probe covers `0/1/64/65/128`, nesting, an unaligned whole-byte input, patterned value bytes, and `binary:copy/1`. Unsafe unchecked subbinary remains absent under ADR 0009. |
+| `Binary<'a>` | `rustler/src/types/binary.rs:269-482` | **supported for the safe normal/dirty call surface.** Direct input aliases arena-rooted bytes; Rustler 0.37.4 changed iodata inspection to root and re-encode the flattened binary and added `From<Binary> for Term`, both of which the oracle checks. Conversions, `to_term`, equality/hash/borrow traits, and term helpers are covered. Checked subbinary preserves overflow/bounds errors and the rooted view: up to 64 bytes copy into small storage, while larger and nested views retain their root allocation exactly as observed through `binary:referenced_byte_size/1`. The stock/shim threshold probe covers `0/1/64/65/128`, nesting, an unaligned whole-byte input, patterned value bytes, and `binary:copy/1`. Unsafe unchecked subbinary remains absent under DREAM's safe-Rust policy. |
 | `OwnedBinary` | `rustler/src/types/binary.rs:107-267` | **supported for the exact safe surface.** Allocation/mutation/resize, conversion, release, borrow/deref, equality/hash, and collection are implemented. Upstream leaves new bytes unspecified while DREAM zero-fills, so callers must write before relying on content. Raw `from_raw` is declined. Compile-fail evidence also rejects DREAM-only `from_vec`/`from_slice` conveniences; portable code allocates with `new` and writes through `as_mut_slice`, or collects an iterator. |
 | `NewBinary<'a>` | `rustler/src/types/binary.rs:478-532` | **supported for normal and dirty calls.** A call-branded owned buffer exposes immutable/mutable slices and deref, then consuming conversion freezes and roots `Binary` or `Term`. It is not a codec, resizable, or independently owned. DREAM zero-initializes and currently copies completed nonempty bytes at freeze time; callers must initialize bytes and cannot rely on storage placement. |
 | Map construction/mutation and `MapIterator` | `rustler/src/types/map.rs:9-370`, `rustler/src/types/mod.rs:136-185` | **supported for the checked normal/dirty call surface.** Empty/from-array/from-pair construction, exact duplicate-key rejection, get/size/put/remove/update, `HashMap`, Range decode, and double-ended map iteration are checked, including dirty atom-key admission through D2-VM. Iterator results are normalized because OTP does not define a portable pair order. |
@@ -308,7 +294,7 @@ part of compatibility, not incidental conveniences.
 | `thread::{spawn, JobSpawner, ThreadSpawner}` | `rustler/src/thread.rs:7-64` | **permanently declined.** `spawn(env, body)` first captures the call-scoped caller PID, but the spawned worker then creates a handleless `OwnedEnv` and uses arbitrary-thread `send_and_clear`; `JobSpawner` exists to choose that worker. Port work to explicit host/runtime ownership. |
 | `thread::is_scheduler_thread` | `rustler/src/thread.rs:66-70`; it returns `enif_thread_type() > 0`, whose normal/dirty values are in `rustler/src/sys/types.rs:299-302` | **supported.** A Rustler-only nested dispatch guard reports true in normal NIF bodies, DirtyCpu/DirtyIo worker bodies, module-load callbacks, resource destructors, and resource `down` callbacks; unmanaged host threads and direct off-slot shim calls report false. The guard is unwind-safe and `!Send`; it is not a scheduler hot-loop flag and grants no VM capability. The stock/shim same-source oracle covers every claimed context. |
 | `Resource` callbacks/constants | `rustler/src/resource/traits.rs:36-64` | **supported high-level profile.** Callback-presence constants are honored. Custom destructors, process-down callbacks, and ordinary final `Drop` run through bounded scheduler-owned work with fresh no-caller environments. Raw 2.16 `dyncall` is permanently declined. |
-| `ResourceArc` identity, codec, binary, monitor/demonitor | `rustler/src/resource/arc.rs:25-260`; OTP `erts/emulator/beam/erl_nif.c::{enif_alloc_resource,enif_make_resource_binary,enif_get_resource}` | **supported high-level profile.** Immutable shared identity, exact normal/dirty VM/generation/type leases, owned and borrowed codecs, stable reference behavior, mixed ownership, wrong-type/two-VM rejection, old-generation retention, dirty run-to-completion, scheduler-owned destruction, independent process monitors, and safe resource-owned binaries are supported. Small copied binary views and materialized resource-backed binary bytes deliberately lose resource identity. Encoding a resource term publishes only a weak same-VM reference association: direct ETF, `LOCAL_EXT`, textual references, and generic distribution re-encoding recover the exact allocation while it remains live, but bytes and text never retain or resurrect it. ERTS defines no supported load/upgrade allocation behavior; DREAM safely vetoes its load callback. |
+| `ResourceArc` identity, codec, binary, monitor/demonitor | `rustler/src/resource/arc.rs:25-260`; OTP `erts/emulator/beam/erl_nif.c::{enif_alloc_resource,enif_make_resource_binary,enif_get_resource}` | **supported high-level profile.** Immutable shared identity, exact normal/dirty VM/generation/type leases, owned and borrowed codecs, stable reference behavior, mixed ownership, wrong-type/two-VM rejection, old-generation retention, dirty run-to-completion, scheduler-owned destruction, independent process monitors, and safe resource-owned binaries (`ResourceArc::make_binary` enforces `for<'a> FnOnce(&'a T) -> &'a [u8]`, rejecting closures that capture non-resource local slices) are supported. Small copied binary views and materialized resource-backed binary bytes deliberately lose resource identity. Encoding a resource term publishes only a weak same-VM reference association: direct ETF, `LOCAL_EXT`, and textual references recover the exact allocation while it remains live on the same VM, but bytes and text never retain or resurrect it. ERTS defines no supported load/upgrade allocation behavior; DREAM vetoes `ResourceArc::new` inside a `load` callback. |
 | `Monitor`, registration, `#[resource_impl]`, `resource!` | `rustler/src/resource/monitor.rs:3-30`, `rustler/src/resource/registration.rs:16-243`, `rustler/src/resource/mod.rs:15-39`, and `rustler_codegen/src/resource_impl.rs:6-84` | **supported Rust source surface.** Transactional registration propagates destructor/down callback metadata. `Monitor` matches Rustler's opaque, `Copy`, `Clone`, `PartialEq` surface and dropping it is inert. Its operational identity remains exact across resources and VMs while the registry uses DREAM's canonical `VmIdentityDomain`. Monitoring, independent demonitoring, target-exit callback delivery, destruction cancellation, and exact callback context are operational. Raw C constructors/arguments/open-resource calls are declined. |
 | `sys`, `wrapper`, C-facing `codegen_runtime`, `Term::get_erl_type`, `dynamic_resource_call` | `rustler/src/{sys.rs,wrapper.rs,codegen_runtime.rs}`, `rustler/src/term.rs:142-148`, and `rustler/src/resource/arc.rs:174-196` | **permanently declined.** `get_erl_type` returns raw `sys::ErlNifTermType`; use safe `Term::get_type` / `TermType`, with a compile-fail proof preserving that migration. Use the high-level shim or port to DREAM-native APIs for the rest. No public `NIF_TERM`, `NIF_ENV`, `ErlNif*`, `enif_*`, dynamic `.so`, or C resource-call compatibility is planned. |
 
@@ -338,12 +324,12 @@ VM-managed thread), and `save`/`SavedTerm` moves a term across `run` calls and
 threads with generation checks. The dominant real-world use is a worker thread
 streaming progress messages back to a BEAM process.
 
-ADR 0025 names exactly this process-independent environment and
-arbitrary-thread send assumption as a semantic boundary DREAM does not
-reproduce. Rustler assumes one global VM per OS process; a bare
-`OwnedEnv::new()` carries no VM handle. DREAM supports multiple `Vm`s per
-process and requires explicit ownership, so introducing process-global "the
-VM" state is declined rather than retained as an implementation design gate.
+This process-independent environment and arbitrary-thread send assumption is a
+semantic boundary DREAM does not reproduce. Rustler assumes one global VM per
+OS process; a bare `OwnedEnv::new()` carries no VM handle. DREAM supports
+multiple `Vm`s per process and requires explicit ownership, so introducing
+process-global "the VM" state is declined rather than retained as an
+implementation design gate.
 Rustler worker-thread APIs coupled to that handleless send model are declined
 with it. In particular, `thread::spawn(env, body)` first captures the caller
 PID from its call-scoped `Env`, but the selected `JobSpawner` then runs a worker
@@ -367,18 +353,14 @@ facade compile tests pin rejection; explicit-handle APIs provide the migration.
 
 ## The C `erl_nif` ABI
 
-State: **permanently declined** (ADR 0025, decision point 2: "permanently out
-of scope").
+State: **permanently declined** (permanently out of scope).
 
 DREAM loads no shared objects. The shim's entire premise is the opposite
-mechanism: the NIF functions are `#[bif]`s compiled into the executable, and
-the module-keyed interception answers `load_nif` precisely *because* there is
-no `.so` and nothing to version-range against an external ABI. Binary
-`erl_nif` compatibility would require an Eterm-emulation arena and ~90
-`enif_*` shims coupled to term-representation internals (ADR 0025's rejected
-alternative A), serving a population the curated re-authoring strategy and
-this shim already address at the source level. ADR 0025 point 3 keeps one
-bounded escape hatch: a *curated* `.so` shim behind its own future ADR, only
-if a concrete consumer arrives whose NIF demonstrably cannot be re-authored.
-Nothing in the Rustler-shim track changes that calculus, because a Rustler
-crate by definition has Rust source.
+mechanism: the NIF functions are compiled into the executable, and the
+module-keyed interception answers `load_nif` precisely *because* there is no
+`.so` and nothing to version-range against an external ABI. Binary `erl_nif`
+compatibility would require an Eterm-emulation arena and roughly 90 `enif_*`
+shims coupled to term-representation internals, serving a population that
+re-authoring and this Rustler source shim already address at the source level.
+A Rustler crate by definition has Rust source, so compiling against the source
+shim avoids any C ABI layer.

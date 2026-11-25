@@ -19,9 +19,9 @@ $ dreamvm dev
 `dreamvm dev` inspects the project root and chooses the matching loop:
 
 - **BEAM-outer projects** (`mix.exs`, `gleam.toml`, `rebar.config`, or
-  `dream.build.toml`): `dreamvm` hosts the persistent VM, starts `phx.server`
+  `dream.toml`): `dreamvm` hosts the persistent VM, starts `phx.server`
   or an interactive shell, intercepts `:erlang.load_nif/2` for local Rust
-  crates without needing a `dream.build.toml` first, and watches BEAM and Rust
+  crates without needing a `dream.toml` first, and watches BEAM and Rust
   sources together.
 - **Rust-outer projects** (`Cargo.toml` with `src/main.rs` or `[[bin]]`):
   `dreamvm` supervises your binary, reloads embedded BEAM modules and leaf
@@ -227,8 +227,7 @@ in `erl`) directly at the prompt whenever you want an explicit check.
 ## Next steps
 
 - [Dev reload SDK contract](../reference/rust-sdk/dev-reload.md) for exact
-  types, error tuples, ABI stamp verification, and production release rules.
+  types, error tuples, ABI stamp verification, descriptor handoff, and
+  production release rules.
 - [Command-line guide](../reference/dreamvm-cli.md) for all `dreamvm dev` flags.
 - [Embedding DREAM](embedding.md) for Tokio ownership and multi-VM hosts.
-- Optional internals: [Native dev hot-reload architecture](../design/native/dev-hot-reload.md)
-  documents the C-ABI host vtable and descriptor handoff protocol.

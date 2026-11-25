@@ -8,7 +8,7 @@ repository.workspace = true
 publish = true
 description = "Erlang distribution protocol sans-io state machines, RPC, inet_opts, connection pools, and blocking/tokio/TLS/QUIC transports."
 
-# Layer 3 per ADR 0001 / 0009. Surface declared in `docs/crates/erly-dist.md`.
+# Layer 3 per ADR 0001 / 0009. Surface documented in crate rustdoc.
 
 [features]
 default = []

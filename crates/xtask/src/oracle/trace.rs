@@ -46,10 +46,10 @@
 //!
 //! # ADR 0008
 //!
-//! See `docs/decisions/0008-differential-testing.md`. Trace message SHAPES are
+//! See ADR 0008. Trace message SHAPES are
 //! BEAM-compat surface (a `.beam` tracer pattern-matches on them); this oracle
-//! pins them against the pinned OTP per the design's section-7 strategy
-//! (`docs/design/observability/beam-observability-surface.md`).
+//! pins them against the pinned OTP per the observability contract
+//! (`docs/reference/operations/profiling.md` and `docs/reference/operations/observability.md`).
 
 use super::{
     mise_in_workspace, oracle_toolchain_preamble, read_pinned_otp_version, workspace_root,

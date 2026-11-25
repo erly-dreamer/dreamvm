@@ -3,10 +3,9 @@
 # perf-throughput.sh -- compare DREAM and the pinned C BEAM on identical work.
 #
 # This is a manual release measurement, not a CI gate. It builds DREAM in
-# release mode, runs the same committed `.beam` fixtures on DREAM and OTP, and
-# reports the median DREAM/OTP compute ratio. See
-# `docs/stewardship/performance.md` for how to interpret the result and
-# `docs/perf/status.md` for the maintained baseline.
+# release mode, runs the same committed `.beam` fixtures on DREAM and OTP on a
+# quiet host, and reports the median DREAM/OTP compute ratio against the
+# maintained quiet-host baseline.
 #
 # The two sides exclude startup differently. OTP measures the workload inside
 # the VM with `erlang:monotonic_time/1`; DREAM subtracts a measured empty-run
@@ -37,8 +36,8 @@
 #     * callext   -- jit_callext_a:run/2, cross-module call_ext per iteration (S7).
 #       The last three are JIT call-path probes and accompany the Criterion
 #       JIT-vs-interpreter comparison in
-#       crates/dreamvm/benches/jit_call_paths.rs. See
-#       docs/perf/quiet-host-measurement.md for the full measurement runbook.
+#       crates/dreamvm/benches/jit_call_paths.rs (run on a quiet host with
+#       pinned cores and frozen release binaries).
 #
 # USAGE
 #   scripts/perf-throughput.sh            # build (if needed) + measure
@@ -184,7 +183,7 @@ FACT_BIG=50000                 # fact(50000): a long bignum-multiply chain
 FIB_N=35                       # fib(35)=9227465; fixnum, no bignum; clears DREAM's 4ms floor
 GENSERVER_N=10000              # 10,000 ping-pong rounds; clears DREAM's ~4ms floor
 # JIT call-path probes (companions to the Criterion comparison in
-# crates/dreamvm/benches/jit_call_paths.rs; see docs/perf/quiet-host-measurement.md).
+# crates/dreamvm/benches/jit_call_paths.rs; run on a quiet host).
 MUTUAL_N=32                    # rec_mutual:mf(32)=2178309; fib-like MUTUAL (SCC) recursion (S3d)
 TAILCHAIN_N=100000000          # jit_tailchain:run/1; 2-function mutual TAIL cycle (native tail-cycle SCC).
                                # Large enough to keep DREAM compute above startup-floor jitter.

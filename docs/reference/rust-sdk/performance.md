@@ -6,10 +6,10 @@ a mailbox round trip. A process adds isolation, state, supervision, and
 backpressure. The right choice depends more on those semantics and the work done
 per call than on a repository-wide ratio.
 
-This guide covers the costs a DREAM application can control. Current VM-wide
-performance results and the comparison with OTP live in
-[the performance notebook](../../perf/README.md); they change too often to copy
-into an API guide.
+This guide covers the costs a DREAM application can control. Run benchmarks on
+your own target hardware, because absolute numbers change as the VM evolves;
+see [Performance and scheduling](../../guides/performance.md) and
+[Profiling](../operations/profiling.md) for measurement workflows.
 
 ## Choose the boundary
 
@@ -137,8 +137,9 @@ Criterion builds the optimized bench profile and reports aggregate time and
 throughput. It does not report per-request tail latency, memory use, startup,
 distribution, or an equivalent C BEAM service. Run an application-shaped load
 test for those questions. Do not use debug-build timings or turn these rows
-into universal home rankings. The [performance notebook](../../perf/README.md)
-owns measurement runs and their environment details.
+into universal home rankings. See
+[Performance and scheduling](../../guides/performance.md) for workload
+measurement guidance.
 
 The `native_boundary_same_pid_apply` group measures loaded BEAM calls from
 `AsyncCtx`, `ThreadCtx` and `Fiber`. Each result is returned as an `OwnedTerm`, decoded,
@@ -267,11 +268,11 @@ For performance work:
 - Include the isolated helper lifecycle in the measurement. Do not compare an
   eval round trip with a local Rust function and call the difference a codec
   cost.
-- `#[import(inline)]` removes the helper-process hop, but it is available only
-  from an in-scheduler BIF context through `EnvImportHost`. The callee shares
-  the caller's reductions and cannot suspend. A plain import and an inline
-  import accept different host types, so one cannot silently substitute for
-  the other.
+- When Rust code already runs inside a native process (`AsyncCtx`, `ThreadCtx`,
+  `Fiber`, or a service callback), `#[import(process)]` runs the BEAM function
+  under the caller's own pid without spawning a helper process. Plain `#[import]`
+  and `#[import(process)]` have different failure and state-isolation semantics,
+  so choose based on ownership first and measure both when comparing costs.
 
 For a fixed, frequently called protocol with state, a resident BEAM or Rust
 service may be a better model than creating an eval helper for every operation.
@@ -306,15 +307,10 @@ operation may cost more than the useful work; checking only after a multi-second
 operation makes cancellation decorative. Measure both cancellation cadence and
 tail latency under load.
 
-The diagnostic benchmark compares inline and offloaded work at several sizes:
-
-```console
-cargo bench -p dreamvm-bif-file --bench dirty_offload
-```
-
-Its crossover is a property of that machine, Tokio runtime, and synthetic loop.
-Use it to detect regressions and to shape an application benchmark, not to set a
-universal byte or iteration threshold.
+Measure inline versus offloaded `#[bif(typed, schedule = "dirty_cpu" | "dirty_io")]`
+crossover on a representative application workload with release builds. The
+crossover point depends on the target CPU, Tokio runtime configuration, and
+payload size rather than a single universal byte or iteration threshold.
 
 Only a direct wrapper call outside a scheduler slot runs the dirty body
 synchronously; that path has no scheduler that could resume a trap. Attributed
@@ -354,7 +350,7 @@ just perf-throughput
 ```
 
 That script is a diagnostic suite for BEAM compute and process rows, not a Rust
-interop workload. The realistic Phoenix and distribution rigs, quiet-host
-procedure, and current results are indexed from
-[DREAM performance](../../perf/README.md). Add an application-shaped row when a
-generic rig omits the boundary being changed.
+interop workload. See [Performance and scheduling](../../guides/performance.md)
+and [Profiling](../operations/profiling.md) for workload measurement and OS
+profiling guidance, and add an application-shaped benchmark when a generic rig
+omits the boundary being changed.

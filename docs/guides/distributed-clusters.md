@@ -1,8 +1,8 @@
 # Distributed clusters
 
-Distribution lets several VM instances — nodes — behave as one system.
-Processes send messages across node boundaries with the same syntax they use
-locally, and nodes can monitor each other for failure.
+Distribution lets several VM instances (nodes) behave as one system. Processes
+send messages across node boundaries with the same syntax they use locally,
+and nodes can monitor each other for failure.
 
 DREAM speaks the Erlang distribution protocol (`erly-dist` and
 `dreamvm-cluster`) over pure-Rust TCP, mutual TLS (`rustls`), and multi-stream
@@ -18,7 +18,7 @@ dreamvm = { version = "0.1", default-features = false, features = ["actors", "cl
 **A DREAM node clusters with stock Erlang/OTP nodes**, not only with other
 DREAM nodes. That matters for migration: you can introduce a DREAM node into an
 existing cluster and move work across gradually, rather than converting
-everything at once. The acceptance suite exercises this directly — several
+everything at once. The acceptance suite exercises this directly: several
 cross-node differentials start a real `erl` node and a DREAM node together and
 compare their behaviour, covering ping, aliases, monitors, cross-node exits,
 `pg` scopes, and startup ordering.
@@ -32,8 +32,7 @@ local process usually works unchanged against a remote one.
 The part that is not transparent is failure. A local call fails when the callee
 crashes; a remote call additionally fails when the network partitions, when the
 remote node dies, or when it is merely slow. This is why every DREAM call takes
-an explicit timeout — across a network, "wait until it answers" is not a
-policy.
+an explicit timeout: across a network, "wait until it answers" is not a policy.
 
 ## Starting a node
 
@@ -60,6 +59,13 @@ explicit empty string. Cookie values supplied through configuration,
 `DREAM_COOKIE`, or `ERL_COOKIE` preserve the same distinction between an absent
 value and an empty value, following the normal configuration precedence.
 
+> **Avoid duplicate `-setcookie` flags:** If `-setcookie` appears more than
+> once across `ERL_FLAGS`, `vm.args`, and command-line arguments (even with
+> identical values), OTP's `auth:init_setcookie/3` (and DREAM matching it)
+> ignores both and silently falls back to `$HOME/.erlang.cookie`, surfacing
+> later as `Invalid challenge reply`. Pass `-setcookie` from exactly one
+> source.
+
 `erlang:set_cookie/1` changes the default for new incoming and outgoing
 handshakes. `erlang:set_cookie/2` sets a peer-specific override. Both accept
 the empty cookie atom. Each handshake selects its cookie after identifying
@@ -84,7 +90,7 @@ the next handshake fails instead of falling back to the construction cookie.
 
 The cookie is authentication, not authorization. A node that connects is a peer
 with full access, so distribution belongs on a trusted network or behind mutual
-TLS — not exposed to the internet with a strong cookie and nothing else.
+TLS, not exposed to the internet with a strong cookie and nothing else.
 
 ### From a Rust program
 
@@ -120,7 +126,7 @@ Use `--epmd-mode embedded` or `external` when your environment requires a
 specific arrangement.
 
 Connections are established lazily, when one node first tries to reach another
-— by sending to a remote process, or explicitly with `net_adm:ping/1`.
+(by sending to a remote process, or explicitly with `net_adm:ping/1`).
 
 During scripted startup, DREAM advertises its listener when the real
 `net_kernel` process registers and requests transport startup. Incoming
@@ -228,33 +234,64 @@ global:send(my_singleton, {hello, cluster}).
 
 `global` chooses consistency where `pg` chooses availability: it takes locks to
 keep a name unique, and if two partitions each register the same name, it
-resolves the conflict when they reconnect — which means one of those processes
+resolves the conflict when they reconnect, meaning one of those processes
 loses. Design for that outcome rather than assuming it cannot happen.
+
+## Distributed applications (`kernel.distributed`)
+
+DREAM supports OTP distributed application placement configured through
+`kernel`'s `distributed`, `sync_nodes_mandatory`, `sync_nodes_optional`, and
+`sync_nodes_timeout` parameters via `dreamvm_dist_ac`:
+
+- **Supported behavior:** ordered primary and standby node lists, startup
+  `sync_nodes_*` barriers, `global:trans` `sync_dacs` join handshakes,
+  automatic failover on `nodedown`, and explicit `application:takeover/2`.
+- **Current limits:** equal-preference `{N1, N2}` weight tie-break tuples are
+  flattened to positional order, and `application:permit/2`
+  (`permit_application` / `permit_only_loaded_application`) is not yet
+  supported.
+- **Partition heal matches OTP:** `dreamvm_dist_ac` ignores `{nodeup, _}`
+  (matching OTP's `dist_ac`), so a rejoining primary does not automatically
+  reclaim a failed-over application; call `application:takeover/2` explicitly
+  when ready to hand back.
+
+## Distributed Mnesia
+
+Unmodified OTP `mnesia.beam` runs on DREAM over DREAM's ETS, `dets`,
+`disk_log`, file, and distribution subsystems. Single-node and multi-node
+clusters support `ram_copies`, `disc_copies`, `disc_only_copies`,
+transactions, locks, QLC queries, `mnesia:add_table_copy/3`,
+`mnesia:set_master_nodes/1,2`, `mnesia_frag` with multi-node `node_pool`, and
+partition/heal recovery.
+
+Note for cluster operators: when `[node] seed_nodes` is configured on
+`dreamvm daemon`, the daemon's background reconnect loop periodically re-dials
+live peers after a manual `erlang:disconnect_node/1`.
 
 ## Verified cluster behaviour
 
 The acceptance suite exercises clustered scenarios:
 
-- **Phoenix LiveView across nodes** — three DREAM nodes forming a mutual-TLS
+- **Phoenix LiveView across nodes:** three DREAM nodes forming a mutual-TLS
   cluster, serving LiveView with PubSub and Presence.
-- **Node loss** — a node killed with `SIGKILL`, with survivors staying up and
+- **Node loss:** a node killed with `SIGKILL`, with survivors staying up and
   continuing to serve.
-- **Rolling reloads** — native code rolled out across the cluster while
+- **Rolling reloads:** native code rolled out across the cluster while
   sessions stay active.
-- **Distributed storage** — `global` names and `mnesia` converging after
+- **Distributed storage:** `global` names and `mnesia` converging after
   partitions and node churn.
 
 [What works end-to-end today](../reference/what-works.md) names the test behind each.
 
 ## What to read next
 
-- [Trust and isolation boundaries](../concepts/trust-and-isolation.md) — what
+- [Trust and isolation boundaries](../concepts/trust-and-isolation.md): what
   the cookie does and does not protect.
-- [Deployment](deployment.md) — running the nodes you are clustering, and the
+- [Deployment](deployment.md): running the nodes you are clustering, and the
   [deployment reference](../reference/operations/deployment.md) for `systemd` and Kubernetes.
-- [Diagnostic runbook](../reference/operations/diagnostics.md) — when a node will not join,
+- [Diagnostic runbook](../reference/operations/diagnostics.md): when a node will not join,
   or cross-node messages do not arrive.
-- [Phoenix and LiveView](phoenix-liveview.md) — the fullest clustered example.
-- [Observability](observability.md) — watching a cluster in production.
-- [Test from Rust](testing-from-rust.md) — a hermetic in-process cluster with
+- [Phoenix and LiveView](phoenix-liveview.md): the fullest clustered example.
+- [Observability](observability.md): watching a cluster in production.
+- [Test from Rust](testing-from-rust.md): a hermetic in-process cluster with
   deterministic node failure and network faults.

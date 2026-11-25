@@ -55,6 +55,6 @@ cargo xtask check-rustler-oracle --dream-executable examples/ported-nif/dreamvm
 To run only the stock OTP side, run `just rustler-oracle`.
 
 DREAM's Rustler shim targets the high-level Rustler 0.37.4 source API; it does
-not expose the raw C NIF ABI. See the
-[Rustler choice guide](../../docs/guides/rustler-vs-native.md) for supported
+not expose the raw C NIF ABI. See
+[Migrating Rustler NIFs](../../docs/guides/migrating-nifs.md) for supported
 capabilities and boundaries.

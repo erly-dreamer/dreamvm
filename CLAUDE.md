@@ -14,9 +14,9 @@ series (prior internal milestones are archived in `CHANGELOG.md` and annotated
 tags). Current work focuses on Rust and BEAM interoperability alongside
 sub-1.0x OTP performance: a coherent public Rust SDK, runtime ownership,
 mixed-language application assembly, executable examples, and developer
-documentation. Read `docs/process/plan.md` for the current direction and
-`docs/process/backlog.md` for durable unfinished work. Release history belongs
-in `CHANGELOG.md` and the annotated tags.
+documentation. See `docs/reference/what-works.md` and
+`docs/reference/known-limitations.md` for current user-visible capabilities
+and limits. Release history belongs in `CHANGELOG.md` and the annotated tags.
 
 This workspace is the implementation home and the authoritative
 source for all design and scope decisions. Workspace docs are self-
@@ -24,15 +24,13 @@ contained; no external doc-repo cross-references.
 
 ## To make progress on DREAM right now
 
-After this file, read `docs/process/bootstrap.md` for current-state
-orientation: project posture, the implementation-buildout state,
-environment prerequisites, and pointers into the rest of the doc tree.
-Then `docs/process/loop.md` for the working loop and
-`docs/process/plan.md` for the current direction.
-
-The architecture map lives in `docs/design/architecture.md`. Each crate has
-a scope document under `docs/crates/`; read the relevant one before changing
-that crate. `dreamvm-application` was retired by ADR 0012.
+After this file, read `CONTRIBUTING.md` for workspace setup, crate-layer
+boundaries, the four Cargo profiles, and repository checks. The authoritative
+crate-layer map lives in `crates/xtask/src/check_layers.rs`. Before changing
+a crate, read its `Cargo.toml` and `src/lib.rs` rustdoc. User-facing guides,
+concepts, and reference contracts live under `docs/README.md`
+(`docs/{concepts,guides,reference}/`). `dreamvm-application` was retired by
+ADR 0012.
 
 ## Execution and alignment
 
@@ -61,12 +59,10 @@ notes out of repository docs. Describe portable requirements and measurement
 controls; keep machine-specific details in external session scratch space.
 Measurements do not require permanent raw receipts.
 
-Maintain the post-Wave-6 inside-out qualification baseline in
-`docs/perf/runs/post-wave6-inside-out-qualification-2026-11-22.md` and the
-per-ring targets in `docs/perf/inside-out-optimization-map.md`. Historical
-pre-C1/C3 baseline summaries remain in Git history; improvements over an
-intermediate regressed product do not establish OTP parity. The current pinned
-OTP remains the semantic oracle.
+Maintain the post-Wave-6 inside-out qualification baseline and per-ring
+performance targets. Historical pre-C1/C3 baseline summaries remain in Git
+history; improvements over an intermediate regressed product do not establish
+OTP parity. The current pinned OTP remains the semantic oracle.
 
 Reread this file at the start of a new session, after context compaction, and
 before selecting the next major batch during a long session. Do this before
@@ -98,10 +94,9 @@ measurement queues take precedence over opening more implementation work.
 
 ## Stewardship
 
-Direction, trust model, goals, and explicit non-goals live in
-`docs/stewardship/`. That directory is the authority on what work
-DREAM takes on and what it declines. The summary below is enough for
-routine work; pull the relevant doc when an axis is in play.
+The rules below govern what work DREAM takes on and what it declines. See also
+`CONTRIBUTING.md` for contributor checks and `docs/concepts/` for user-facing
+compatibility and trust contracts.
 
 Pre-1.0: no backcompat, right design wins, dead variants get deleted.
 Post-1.0: stability obligations begin; ADR 0007 specifies the trigger and
@@ -152,8 +147,7 @@ Its source is committed on a coherent experiment branch before measurement,
 lives privately in the owning crate behind a direct default-off feature or
 test configuration, and is deleted after rejection while Git retains the
 evidence. Use an external harness only when the question is inherently
-external to the owning crate.
-See ADR 0051 and `docs/stewardship/performance.md`.
+external to the owning crate. See ADR 0051.
 
 ### Trust model
 
@@ -164,7 +158,7 @@ bytecode that passed the loader's validation. `ScriptSandbox` and
 `SandboxedIsolate` restrict capabilities and cap resources for BEAM bytecode
 in-process; neither is an OS security boundary against hostile native code.
 Separate-process sandboxing requires an explicit OS boundary rather than being
-inferred from VM-owned state. See `docs/stewardship/trust-model.md`.
+inferred from VM-owned state. See `docs/concepts/trust-and-isolation.md`.
 
 ### Resilience
 
@@ -174,7 +168,7 @@ correctness bounds. Fail fast on framework-level invariant violations
 (layer-rule violations, type-system invariants that cannot occur by
 construction). DREAM is user-facing infrastructure: a crashing VM is
 worse than a typed error, so degrade gracefully on user-supplied
-bytecode and configuration. See `docs/stewardship/resilience.md`.
+bytecode and configuration. See `CONTRIBUTING.md`.
 
 ### OTP parity and compatibility
 
@@ -231,7 +225,8 @@ the three-bucket check:
 
 Where DREAM extends BEAM (typed mailboxes, native Rust processes), the
 extensions are *additive*: pure-BEAM code observes BEAM semantics unchanged.
-See `docs/stewardship/beam-compatibility.md`.
+See `docs/concepts/beam-compatibility.md` and
+`docs/reference/otp-implementation-differences.md`.
 
 ### Test discipline
 
@@ -240,8 +235,7 @@ committed `.beam` bytes generated against the `mise.toml`-pinned OTP.
 Constructed-input tests are for unit-level invariants the real
 fixtures do not exercise. Differential oracle (ADR 0008) for any crate
 whose behaviour must match C BEAM. Tests as documentation; slow tests
-= slow code; failing test before fix. See
-`docs/stewardship/test-discipline.md`.
+= slow code; failing test before fix. See `CONTRIBUTING.md`.
 
 For mailbox object-identity tests, inspect the original value inside the
 receiver. `process_info(Pid, messages)` copies returned messages and cannot
@@ -255,8 +249,7 @@ similar lines are often easier to maintain than a helper with one caller.
 Identity types live once in `erly-symbols`; DREAM wraps but never forks them.
 Prefer pure computation, immutable values, enums over flag combinations, typed
 errors, and `panic!` only for implementation invariants. Delete dead variants
-and unused fields before 1.0. See
-`docs/stewardship/simplicity.md`.
+and unused fields before 1.0. See `CONTRIBUTING.md`.
 
 ### Documentation
 
@@ -265,17 +258,17 @@ Rust and BEAM vocabulary before adding mental models, contracts, limitations,
 and optional internals. Write for Rust-first and BEAM-first readers without
 requiring either to know the project's construction history. Keep rustdoc
 self-contained; milestones, lanes, inventory counts, ADR shorthand, and design
-accountability belong in maintainer docs. Every task must classify its
+accountability do not belong in user-facing docs. Every task must classify its
 documentation effect, and a user-visible change is incomplete until the
 relevant guide, example, reference, or rustdoc is current. See
-`docs/stewardship/documentation.md`.
+`CONTRIBUTING.md`.
 
 **Newcomer / first-time developer lens:** Whenever changing public SDKs, CLI
 commands, error diagnostics, guides, or examples, evaluate them cold wearing
 two hats: (a) a Rust developer who has never used Erlang or Elixir, and (b) a
 BEAM developer who has never written Rust. Verify that each reader can
 discover, run, and debug the feature from public documentation and compiler or
-CLI messages alone without opening `docs/design/` or reading `crates/`.
+CLI messages alone without reading `crates/` or internal maintainer notes.
 
 ### Ecosystem citizenship
 
@@ -283,11 +276,12 @@ File OTP issues upstream when differential testing surfaces
 ambiguities or doc gaps. Cite OTP source as authority
 (the pinned OTP source tree and published OTP docs); no fabrication from
 memory or training data. Stay compatible with what BEAM tools expect.
-Track reportable findings in `docs/process/upstream-issues.md` and surprising
-ecosystem behavior in `docs/process/upstream-footguns.md`.
+Record reportable findings with minimal reproducers and OTP source citations,
+and document user-visible parity differences in
+`docs/reference/otp-implementation-differences.md` or
+`docs/reference/otp-parity-gaps.md`.
 No silent OTP-version drift: the supported OTP is named in
-`mise.toml` and bumped deliberately with regenerated fixtures. See
-`docs/stewardship/ecosystem-citizenship.md`.
+`mise.toml` and bumped deliberately with regenerated fixtures.
 
 ### Common decisions
 
@@ -309,7 +303,7 @@ No silent OTP-version drift: the supported OTP is named in
   equals OTP's" -> decline; parity covers observable behaviour, and DREAM's
   internals are its own design. If an existing test fails solely because it
   asserts exact equality on an unspecified ERTS internal, normalize the test to
-  assert the behavioural contract (`docs/stewardship/test-discipline.md`) rather
+  assert the behavioural contract (`CONTRIBUTING.md`) rather
   than transcribing ERTS.
 - "Clamp 61-bit `TAG_SMALL` to 60 bits, add shadow `OtpExtent` word counters,
   walk a term a second time just to bill reductions, park an already-computed
@@ -352,7 +346,7 @@ No silent OTP-version drift: the supported OTP is named in
   syscalls wrapped in tokio types (close, peer_addr, bind), use
   `std::net` types directly. For genuine async (recv, send, accept,
   pg query), return `BifReturn::Trap(future)`. See
-  `docs/stewardship/resilience.md` + ADR 0011's amendment in 0012.
+  `CONTRIBUTING.md` and ADR 0011's amendment in ADR 0012.
 - "Add the Rust-AC back to main" -> decline; superseded by ADR 0012.
   A revival needs a fresh ADR with a concrete consumer.
 - "Keep the old runtime authority as a selector or shadow during structural
@@ -369,41 +363,30 @@ No silent OTP-version drift: the supported OTP is named in
 
 ## Reading order for an agent
 
-For execution (most sessions):
-
 1. This file end-to-end.
-2. `docs/process/bootstrap.md`: current state, environment prereqs,
-   pointers into the doc tree.
-3. `docs/process/loop.md`: the working loop. Then
-   `docs/process/plan.md` for the current direction.
-4. The scope doc for the crate you are touching:
-   `docs/crates/<name>.md`.
-
-For deeper orientation:
-
-5. `docs/stewardship/README.md`: index, then the relevant axis.
-6. `docs/decisions/`: ADRs; the README index carries current status and
-   supersession information.
-7. `docs/design/archive/overview.md`: what DREAM is.
-8. `docs/design/architecture.md`: crate map, layer tiers.
-9. `docs/design/roadmap.md`: milestone arc.
-10. `git log --oneline -50`: recent activity.
+2. `CONTRIBUTING.md`: workspace layout, crate layers, four Cargo profiles, and
+   repository checks.
+3. `crates/xtask/src/check_layers.rs`: authoritative crate-layer map.
+4. The target crate's `Cargo.toml` and `src/lib.rs` rustdoc.
+5. `docs/README.md` (`docs/{concepts,guides,reference}/`): user-facing guides,
+   compatibility contracts, and known limitations.
+6. `git log --oneline -50`: recent activity.
 
 ## Re-grounding
 
 After rereading this file, revisit the current task constraints,
-`docs/process/bootstrap.md`, `docs/process/plan.md`, and the active design and
-crate scopes. Inspect worktrees, diffs, recent commits, and upstream state
-across the workspace (including `erly-*` crates when touched). Check active agents and running
-builds or measurements before starting competing work. Establish the highest
-unfinished priority, its blocker if any, and the next useful step from that
-actual state. A compaction summary points to the work; it does not replace
-reading its current authorities.
+`CONTRIBUTING.md`, the target crate's `Cargo.toml` and `src/lib.rs`, and the
+relevant `docs/reference/` pages. Inspect worktrees, diffs, recent commits, and
+upstream state across the workspace (including `erly-*` crates when touched).
+Check active agents and running builds or measurements before starting
+competing work. Establish the highest unfinished priority, its blocker if any,
+and the next useful step from that actual state. A compaction summary points to
+the work; it does not replace reading its current authorities.
 
-Also reread the relevant scope, ADR or design whenever a signature, invariant
-or prior decision becomes uncertain. Search for moved code before declaring
-an old finding resolved. Correct stale plans in their existing owner instead
-of creating another progress ledger.
+Also reread the relevant crate docs, ADR, or reference contract whenever a
+signature, invariant or prior decision becomes uncertain. Search for moved code
+before declaring an old finding resolved. Correct stale plans in their existing
+owner instead of creating another progress ledger.
 
 ## Common pitfalls
 
@@ -413,18 +396,17 @@ of creating another progress ledger.
   not redefine identity (ADR 0004).
 - **Treating external design braindumps as
   authoritative for current implementation state.** The workspace
-  (`docs/crates/`, ADRs, stewardship docs, plan/backlog) is the only
-  authoritative source. Braindumps may exist on disk but are
+  (`CLAUDE.md`, `CONTRIBUTING.md`, crate rustdoc, and live code/tests) is the
+  only authoritative source. Braindumps may exist on disk but are
   archaeology; do not cross-reference them from workspace files.
 - **Putting maintainer tracking in public docs.** Rustdoc, guides, examples,
-  and public reference pages explain current behavior for users. Move audit
-  history, task status, dated inventory counts, and ADR shorthand to process,
-  scope, design, or performance documents. See
-  `docs/stewardship/documentation.md`.
+  and public reference pages explain current behavior for users. Keep audit
+  history, task status, dated inventory counts, and ADR shorthand out of
+  public documentation. See `CONTRIBUTING.md`.
 - **Mocking the VM in tests.** A test that mocks the interpreter to
   assert on its output is asserting on the mock, not the VM. Use a
   real `.beam` fixture compiled from `.erl` source against the
-  `mise.toml`-pinned OTP. See `docs/stewardship/test-discipline.md`.
+  `mise.toml`-pinned OTP. See `CONTRIBUTING.md`.
 - **Silent BEAM divergence.** If DREAM's observable behaviour on a
   `.beam` input differs from C BEAM's, that is a bug unless explicitly
   documented as an additive extension. A difference in a quantity OTP
@@ -434,13 +416,11 @@ of creating another progress ledger.
 - **Treating "out of scope" as code for "we'll get to it later."**
   Out-of-domain entries are durable ownership boundaries; deferred entries
   need a concrete engineering reason. "No internal consumer yet" and "we will
-  get to it later" are not valid for either. See
-  `docs/stewardship/scope-and-completeness.md`.
+  get to it later" are not valid for either.
 - **Naming commit SHAs in durable docs.** Pre-public rebase, commit
-  signing, and rebase merges all rewrite history; SHAs in scope
-  docs, ADRs, plan.md, and stewardship docs rot the moment a rebase
-  lands. Reference work by what it did, not by SHA. Commit message
-  bodies are exempt.
+  signing, and rebase merges all rewrite history; SHAs in durable
+  documentation rot the moment a rebase lands. Reference work by what it did,
+  not by SHA. Commit message bodies are exempt.
 - **Committing the worktree-local `.cargo/config.toml`.** The
   committed `.cargo/config.toml` has only `[alias]`; the
   init-worktree script adds `target-dir` locally and marks the file
@@ -552,9 +532,10 @@ tools.
 test whose own wall-clock budgets sum to at least the nextest cap that applies
 to it can never have its own deadline fire, so a wedge reports "test timed out"
 instead of which leg stopped and what the child printed. It is in the integrity
-tier (~0.5s). One known offender is waived in the check with a pointer to
-`docs/process/backlog.md`; `#[ignore]`d tests are exempt because the acceptance
-recipes run them through `cargo test -- --ignored`, under no cap at all.
+tier (~0.5s). Waived offenders are tracked directly in
+`crates/xtask/src/check_test_deadlines.rs`; `#[ignore]`d tests are exempt
+because the acceptance recipes run them through `cargo test -- --ignored`,
+under no cap at all.
 
 A test that drives a child VM bounds it with `support::run_bounded` or
 `output_bounded`, which run the child in its own process group and kill the
@@ -569,7 +550,7 @@ An interrupted `cargo xtask` reaps its children rather than orphaning them:
 process groups for bounded children, a signal handler, a parent-death watchdog
 (killing a `just` recipe leaves the `cargo xtask` under it running), and
 `cargo xtask corpus reap` to find leftovers by their work directory after a
-`SIGKILL`. See `docs/crates/xtask.md`.
+`SIGKILL`. See `crates/xtask/src/main.rs`.
 
 `.config/nextest.toml` sets `fail-fast = false`, so a bare
 `cargo nextest run -p <crate>` reports every failure rather than cancelling at

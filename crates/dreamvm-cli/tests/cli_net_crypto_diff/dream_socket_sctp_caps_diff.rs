@@ -283,8 +283,7 @@ fn dream_socket_sctp_matches_otp_on_this_host() {
             "NOTE: the pinned OTP 29.0.5 was built without SCTP, so this run compared \
              capability coherence and the protocol table only (DREAM reports \
              sctp={dream_has_sctp}). Full coverage requires both kernel SCTP support \
-             and a pinned OTP built with SCTP headers and libraries. See the \
-             Restore SCTP coverage entry in docs/process/backlog.md."
+             and a pinned OTP built with SCTP headers and libraries."
         );
         return;
     }

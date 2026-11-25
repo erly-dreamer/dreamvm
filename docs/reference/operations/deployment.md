@@ -7,7 +7,7 @@ executable, its configuration, and any application-owned external resources.
 
 This guide uses an assembled executable named `my_app`. Substitute `dreamvm`
 when running a loose application tree during development. See
-[Building a mixed Rust and BEAM application](../../reference/rust-sdk/assembly.md) for
+[Building a mixed Rust and BEAM application](../rust-sdk/assembly.md) for
 assembly and [VM tuning](vm-tuning.md) for scheduler and runtime flags.
 
 ## Check the deployment before starting it
@@ -17,7 +17,7 @@ Run the same executable and configuration that the service will use:
 ```console
 $ /opt/my_app/bin/my_app daemon --config /etc/my_app/dream.toml --check
 dreamvm daemon: DREAM <version> -- node <name@host>
-dreamvm daemon: BEAM-compatible VM (OTP-compat dist; -proto_dist inet_tls when [dist] TLS set)
+dreamvm daemon: BEAM-compatible VM (OTP-compat dist; -proto_dist inet_tls when [node.tls] set)
 dreamvm daemon: config OK (--check), not starting
 ```
 
@@ -50,12 +50,16 @@ The health listener is optional:
 
 - `/healthz` returns 200 while the listener is running.
 - `/readyz` returns 503 during boot and 200 after configured applications have
-  started. On a distributed node, DREAM also waits for its listener,
-  `sync_nodes` barrier, and deferred distributed applications.
+  started. `dreamvm daemon` boots through OTP's real `init:boot/1` and waits
+  until `{progress, started}` and all `[project] start_apps` / `--start`
+  applications finish starting before reporting `/readyz` `200` and
+  `sd_notify READY=1`. On a distributed node, DREAM also waits for its
+  listener, `sync_nodes` barrier, and deferred distributed applications.
 
-Configure it with `--healthz-addr HOST:PORT`, `DREAM_HEALTH_BIND`, or the
-`[health]` table. A bind failure is logged but does not stop the VM, so deployment
-checks should also verify that the endpoint becomes reachable.
+Configure it with `--healthz-addr HOST:PORT`, `DREAM_HEALTH_BIND`, or
+`[observability] health_bind` in [`dream.toml`](../configuration.md). A bind
+failure is logged but does not stop the VM, so deployment checks should also
+verify that the endpoint becomes reachable.
 
 ### Signals
 
@@ -65,7 +69,7 @@ checks should also verify that the endpoint becomes reachable.
 | `SIGINT` | Starts the same graceful shutdown when no interactive break menu owns Ctrl-C. |
 | `SIGUSR1` | Writes a best-effort live crashdump without stopping the VM. |
 | `SIGHUP` | Flushes stderr and, on Linux when stderr names a file, reopens it for log rotation. Configuration is not reloaded. |
-| `SIGUSR2` | Reserved for the unimplemented `heart` protocol; logged and ignored. |
+| `SIGUSR2` | Logged and ignored by `dreamvm daemon` (Unix `-heart` supervision uses its own `{packet, 2}` watchdog protocol). |
 | `SIGQUIT` | Goes to `erl_signal_server`, where kernel's handler halts the node. |
 
 The `SIGUSR1`, `SIGHUP`, and `SIGUSR2` rows are `dreamvm daemon` additions.
@@ -178,11 +182,11 @@ metadata:
   name: my-app-config
 data:
   dream.toml: |
-    [health]
-    bind = "0.0.0.0:9090"
-
-    [boot]
+    [project]
     start_apps = ["my_app"]
+
+    [observability]
+    health_bind = "0.0.0.0:9090"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -246,7 +250,7 @@ is replaced. Add that behavior at the application or routing layer.
 On the distributed compatibility-launcher path, command-line `-s`, `-run`, and
 `-eval` functions are spawned just before readiness and begin executing in the
 serve loop. Readiness does not wait for those functions to return. Put
-service-critical startup in an OTP application listed under `[boot]
+service-critical startup in an OTP application listed under `[project]
 start_apps`, where DREAM can wait for the application to reach `running`.
 
 ### Distributed pods
@@ -262,7 +266,7 @@ currently needs:
 - `DREAM_COOKIE_MODE=fail_if_missing`;
 - one fixed `ERL_DIST_PORT` on every pod, which makes DREAM dial the peer's
   hostname at that port and bypass EPMD; and
-- a `[cluster] seed_nodes` list or another discovery layer that supplies the
+- a `[node] seed_nodes` list or another discovery layer that supplies the
   complete `name@host` identities to dial.
 
 If peer discovery is part of boot, set `publishNotReadyAddresses: true` on the
@@ -270,7 +274,7 @@ headless Service so pod DNS does not depend on `/readyz` becoming healthy first.
 Without it, readiness and `sync_nodes` can wait on each other.
 
 Do not treat one embedded EPMD per pod as cluster discovery. DREAM currently
-uses one configured EPMD address for all outbound peer lookups, and `[dist]
+uses one configured EPMD address for all outbound peer lookups, and `[node]
 epmd` accepts a numeric socket address rather than a Service DNS name. A shared
 external EPMD or custom `epmd_module` can be used when OTP-compatible EPMD
 discovery is required, but the fixed-port bypass is the simpler DREAM-only

@@ -12,8 +12,7 @@
 # This oracle is the proof that DREAM's `re:` engine (`fancy-regex`)
 # reproduces C BEAM's PCRE2 results for the PCRE-only constructs the prior
 # RE2-style engine could not express: lookahead, lookbehind, back-
-# references, named groups. See the `re: engine decision` note in
-# docs/crates/dreamvm-bif-stdlib.md.
+# references, named groups. See docs/reference/known-limitations.md.
 #
 # Each entry drives `re:run(subject, pattern, options)` through DREAM's
 # BifTable and compares the result Term against `expected`.

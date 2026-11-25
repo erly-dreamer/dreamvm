@@ -19,8 +19,8 @@
 //!    `gc_cost`, `sequence_boxing_boundaries_match_otp`,
 //!    `rebuilt_integer_boxing_identity_matches_otp`, `erts_debug:map_info`)
 //!    unless a line carries `// parity-hygiene: ok (<reason>)`.
-//! 3. **Active documentation (`CLAUDE.md`, `docs/{stewardship,process,plans,crates}/**/*.md`,
-//!    `docs/perf/inside-out-optimization-map.md`, `docs/reference/otp-parity-gaps.md`):**
+//! 3. **Active documentation (`CLAUDE.md`, `CONTRIBUTING.md`, `README.md`, and
+//!    `docs/**/*.md` excluding generated `docs/reference/conformance/`):**
 //!    flags prohibited drift phrases (`exact OTP reductions`, `exact BEAM behavior`),
 //!    local user paths (`/home/`, `/Users/`, `dreamvm-docs`), and retired Wave-6
 //!    crate/type names (`dreamvm-sched`, `dreamvm_sched`, `dreamvm-interp`,
@@ -177,7 +177,7 @@ pub fn cmd_check_parity_hygiene(write_baseline: bool) -> Result<(), String> {
 
     let mut msg = String::from(
         "check-parity-hygiene: ERTS-costume, over-pinned test, or retired-authority drift detected.\n\
-         See CLAUDE.md and docs/stewardship/{beam-compatibility,test-discipline}.md.\n\n",
+         See CLAUDE.md and CONTRIBUTING.md.\n\n",
     );
     for e in &errors {
         msg.push_str("  - ");
@@ -203,17 +203,12 @@ fn classify_path(rel: &str) -> Option<ScanKind> {
             return Some(ScanKind::Test);
         }
     }
-    if rel == "docs/crates/xtask.md" {
-        return None;
-    }
     if rel == "CLAUDE.md"
-        || rel == "docs/perf/inside-out-optimization-map.md"
-        || rel == "docs/reference/otp-parity-gaps.md"
-        || ((rel.starts_with("docs/stewardship/")
-            || rel.starts_with("docs/process/")
-            || rel.starts_with("docs/plans/")
-            || rel.starts_with("docs/crates/"))
-            && rel.ends_with(".md"))
+        || rel == "CONTRIBUTING.md"
+        || rel == "README.md"
+        || (rel.starts_with("docs/")
+            && rel.ends_with(".md")
+            && !rel.starts_with("docs/reference/conformance/"))
     {
         return Some(ScanKind::Doc);
     }

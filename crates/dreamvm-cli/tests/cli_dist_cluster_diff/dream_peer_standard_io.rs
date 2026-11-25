@@ -42,7 +42,7 @@ use support::cli::dreamvm_cli;
 /// environment. This guard SIGKILLs any surviving `-sname <name> -user peer`
 /// process on drop -- pass, fail, or panic -- so the test never leaks a child.
 /// The systematic gap (child self-halt on uncleanly-killed origin) is tracked
-/// in `docs/process/backlog.md`; mirrors the `EpmdGuard` reap-on-drop pattern.
+/// in the project backlog; mirrors the `EpmdGuard` reap-on-drop pattern.
 #[cfg(unix)]
 struct PeerChildReaper {
     name: String,

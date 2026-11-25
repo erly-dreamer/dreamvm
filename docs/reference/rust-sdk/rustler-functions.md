@@ -711,8 +711,8 @@ back, but the already-delivered message remains delivered.
 
 ## Send a message to a local process
 
-Use `Env::send` when a normal or dirty Rustler NIF—or its module-load
-callback—already has a `LocalPid`:
+Use `Env::send` when a normal or dirty Rustler NIF (or its module-load
+callback) already has a `LocalPid`:
 
 ```rust
 #[rustler::nif]

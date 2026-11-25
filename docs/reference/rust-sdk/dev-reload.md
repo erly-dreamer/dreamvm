@@ -99,7 +99,7 @@ slot-recycling `ColdHandleId.generation`.
 1. **64-byte `.dreamvm_abi_stamp` check before execution:** Every leaf dev
    `cdylib` exports a `64`-byte `AbiStamp` (`magic = "DRMDEV01"`, format and
    vtable versions, `rustc -vV` BLAKE3 digest, target/profile BLAKE3 digest,
-   and `dreamvm-core-word` layout BLAKE3 digest). Any single-byte mismatch is
+   and word/ABI layout BLAKE3 digest). Any single-byte mismatch is
    rejected before `__dreamvm_dev_register` executes.
 2. **Permanent mapping (`RTLD_NODELETE`):** Loaded generations are mapped with
    `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` and are never unloaded during the

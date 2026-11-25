@@ -127,7 +127,7 @@ rename_and_link_smoke(RelDir) ->
 %% file:open(File, [write, {encoding, utf8}]) -- a NON-raw open, which on OTP
 %% returns a file_io_server pid that io:format/3 talks to over the io_request
 %% protocol. DREAM's file_io_server streaming device is deferred (see
-%% docs/crates/dreamvm-bif-io.md), so io:format/3 to that device currently
+%% dreamvm-bif-io), so io:format/3 to that device currently
 %% mis-routes to stdout, leaving the file empty -- an orthogonal substrate gap,
 %% filed separately, NOT folded into R4. Going through io_lib:format/2 (the
 %% byte-differential surface: ~tp term-formatting) + file:write_file/2 (a working

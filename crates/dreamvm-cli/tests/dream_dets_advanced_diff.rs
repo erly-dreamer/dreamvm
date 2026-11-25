@@ -35,7 +35,7 @@
 //! A chunked `select/3` / `match/3` continuation embeds the compiled
 //! match-spec, which DREAM now represents as an opaque `#Ref<>`-backed handle
 //! exactly like OTP (the N5 magic-ref-repr residual is closed; see
-//! `docs/crates/dreamvm-ets.md`). The full continuation term is still *not*
+//! `dreamvm-ets`). The full continuation term is still *not*
 //! printed here -- it carries a node-local pid + ref whose decimal rendering is
 //! not portable across VMs.
 //!

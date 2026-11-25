@@ -17,7 +17,7 @@
 //! two-node handshake and control-opcode conformance are covered by
 //! `crates/dreamvm-cluster/tests/core_dist_e2e.rs`.
 //!
-//! See ADR 0008 and `docs/crates/dreamvm-cluster.md`.
+//! See ADR 0008 and `dreamvm-cluster` module docs.
 
 use std::process::Command;
 

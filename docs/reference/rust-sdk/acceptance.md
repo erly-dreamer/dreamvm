@@ -6,11 +6,13 @@ LiveView, Channels, PubSub, Presence, JSON endpoints, TLS, HTTP/2, code
 reload, and distribution through real daemon processes. The application
 source is in [acceptance/phoenix_app](../../../acceptance/phoenix_app/).
 
-The C1 runtime executes BEAM code through the selected process heap and root
-authority. Runtime-installed compiled Rust service factories support BEAM
-callers; see [Use Erlang and Rust](../../guides/erlang-with-rust.md). Generated
-native execution remains unavailable. The former Tokenboard native example
-is retained in Git history; the current Phoenix application uses BEAM processes.
+DREAM executes BEAM bytecode with Tier-1 and Tier-2 Cranelift JIT compilation
+by default and supports build-time `.text` AOT compilation via `--codegen`.
+Runtime-installed compiled Rust service factories and linked `#[bif]` functions
+support BEAM callers; see [Use Erlang and Rust](../../guides/erlang-with-rust.md).
+For Rust LiveView components backed by Phoenix's socket process, see the
+[Tokenboard example](../../../examples/tokenboard/) and the
+[LiveView SDK reference](liveview.md).
 
 ## Prepare and run
 

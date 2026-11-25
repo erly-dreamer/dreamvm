@@ -1,7 +1,6 @@
 %% erly_companion -- peer-side helper for the erly toolbox.
 %%
-%% Implements the contract documented in
-%% `docs/crates/erly-inspect.md` "Companion library contract".
+%% Implements the `erly-inspect` companion library contract.
 %% The Rust side (initially erly-anchor) loads this module onto
 %% a peer at runtime via `code:load_binary/3`, then drives it
 %% over rpc. The compiled .beam bytes ship in the

@@ -3,8 +3,9 @@
 DREAM aims for C BEAM parity or better on representative workloads. Where the
 best safe-Rust implementation remains slower, record the gap and its measured
 cause rather than redefining success around it. ADR 0023 owns that standing
-direction; [performance status](../perf/status.md) records the latest maintained
-baseline.
+direction; see [Performance and scheduling](../guides/performance.md) and
+[Rust SDK performance](../reference/rust-sdk/performance.md) for user-facing
+guidance.
 
 Performance never permits observable BEAM incompatibility. A faster result with
 different ordering, exceptions, reduction behaviour, or protocol output is a
@@ -106,10 +107,9 @@ can tell "slower" from "not worth its complexity" and does not mistake an
 untested idea for a rejected one.
 
 A negative result is useful when it prevents the same idea from being repeated.
-Record useful negative results in the owning crate's file
-under [`docs/perf/rejected/`](../perf/rejected/README.md), with its verdict,
-evidence, the change itself, and when to reopen it. Do not turn the repository
-into a step-by-step lab transcript.
+Record useful negative results concisely with their verdict, evidence, the
+change itself, and when to reopen them rather than turning the repository into
+a step-by-step lab transcript.
 
 ## Safe Rust is the default
 
@@ -129,8 +129,8 @@ Any future raw-representation evidence tournament requires a fresh coordinated
 ADR, a default-off direct-crate feature with no facade forwarding or runtime
 consumer, one audited module, Miri, property, and injected-fault CI, plus
 mandatory deletion after rejection. Earlier retired raw-kernel ADRs (0046 and
-0049, superseded by ADR 0063's safe `RegionSet` owner) retain historical record
-only and grant no reusable unsafe exception.
+0049, superseded by safe `RegionOwner` heaps) retain historical record only and
+grant no reusable unsafe exception.
 
 The bounded integer JIT has an explicit default invocation exception in ADRs
 0053 and 0065 for its audited entry and scalar callback seams; the callback
@@ -154,9 +154,8 @@ A release decision distinguishes:
   and
 - a known parity gap with an owned follow-up, which remains visible in status.
 
-Per-crate benchmarks should live near the code they explain. Cross-runtime and
-release measurements live under `scripts/` and `docs/perf/`. The status page
-contains current claims; dated run notes preserve the evidence behind them.
+Per-crate benchmarks live near the code they explain, and cross-runtime
+measurement harnesses live under `scripts/`.
 
 ## What DREAM does not promise
 

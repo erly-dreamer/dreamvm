@@ -63,8 +63,8 @@ enum Frame<'a> {
 /// truncated ordinary terms with no way for the caller to say otherwise --
 /// OTP's `~p` has no cap at all, and its `~P` / `~W` take the depth from the
 /// caller. Compound state lives in `frames` on the heap instead, so an
-/// unlimited render is bounded by memory. See
-/// `docs/stewardship/resilience.md`.
+/// unlimited render is bounded by memory (resilience discipline,
+/// `CONTRIBUTING.md`).
 pub(crate) fn fmt_term(
     f: &mut fmt::Formatter<'_>,
     dialect: Dialect,

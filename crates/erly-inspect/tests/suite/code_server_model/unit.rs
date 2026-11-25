@@ -918,7 +918,7 @@ fn atomic_load_duplicate_reported_once_even_if_appears_three_times() {
 /// Model-simplification: deleted-state same-label load is `AlreadyCurrent`
 /// even when `holders_of_old` is non-empty.
 ///
-/// See "Model simplifications" in `docs/crates/erly-inspect.md`
+/// See "Model simplifications" in `erly-inspect` module docs
 /// (Label-as-identity contract, deleted-state same-label case). The snapshot
 /// must be unchanged: holders survive because the no-op takes the label-as-
 /// identity path rather than purging or loading anything.

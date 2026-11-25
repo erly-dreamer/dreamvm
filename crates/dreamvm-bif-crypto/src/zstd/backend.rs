@@ -349,8 +349,8 @@ impl CompressCtx {
             // (0), not the value -- so a boolean flag ALWAYS reads back `false`,
             // even right after being set `true`. Verified against the OTP 29
             // oracle; DREAM matches the pinned result rather than the value one
-            // might expect. The likely OTP bug is tracked in
-            // `docs/process/upstream-issues.md`.
+            // might expect. This noted OTP 29 `zstd_nif.c` boolean-readback bug
+            // is documented in `docs/reference/beam-compat-matrix.md`.
             CKind::Flag => ParamGet::Bool(false),
             CKind::Strategy => strategy_to_atom(value),
             CKind::Signed | CKind::Unsigned => ParamGet::Int(i64::from(value)),

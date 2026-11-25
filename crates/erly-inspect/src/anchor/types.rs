@@ -31,8 +31,8 @@ pub enum CleanupAction {
     /// This is deliberately not a call into OTP's `cover` module. `cover`
     /// exports no per-module uncover at any arity, and `cover:stop/1` takes
     /// a *node*, not a module — an atom argument type-checks either way, so
-    /// the wrong call reverts nothing and reports success. See
-    /// `docs/process/upstream-footguns.md`.
+    /// the wrong call reverts nothing and reports success (OTP anchor
+    /// semantics).
     CoverUncover {
         /// Module whose instrumentation is reverted.
         module: Atom,

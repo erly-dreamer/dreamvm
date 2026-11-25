@@ -106,9 +106,7 @@
 // File-based TLS config constructors are public API for operator code that
 // loads PEM material at startup. Their private load/parse helpers have no
 // in-tree caller outside those constructors, hence the crate-level allow.
-// The eligibility for removing this allow is documented in the scope doc's
-// Deferred section (`docs/crates/erly-dist.md`, "File-based TLS
-// config helpers" entry).
+// Deferred (`erly-dist`: "File-based TLS config helpers").
 
 pub mod cn_san_verifier;
 mod config;

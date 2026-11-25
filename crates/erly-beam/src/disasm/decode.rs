@@ -286,7 +286,7 @@ fn disassemble_inner(
 /// Every other fault is a typed error rather than a silent `""`.
 /// Returning `None` for a malformed `CInf` would fabricate an empty
 /// `SourceLocation.file` for every line in the module -- the "fallback
-/// to unknown" shape `docs/stewardship/resilience.md` rules out. OTP
+/// to unknown" shape DREAM's resilience discipline rules out. OTP
 /// makes no such substitution: `binary_to_term/1` raises `badarg` on a
 /// non-ETF payload and `proplists:get_value/3` raises `function_clause`
 /// on a non-list. `filename:basename/1` is liberal about the chardata

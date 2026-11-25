@@ -65,7 +65,7 @@ same values by raising `badarg`. DREAM preserves that seemingly asymmetric
 fallible `to_term` when application code wants to choose its own error policy.
 
 The complete source-compatible table, including newtype and tuple variants,
-is in [`rustler::serde` rustdoc](../../../crates/dreamvm-rustler-shim/src/core_rustler/serde_impl.rs).
+is documented in `dreamvm_rustler_shim::serde` rustdoc.
 
 The fallible conversion functions also work inside a module load callback for
 shapes that do not need atom creation or lookup, such as strings and numeric

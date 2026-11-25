@@ -57,14 +57,23 @@ The function has no BEAM module. Either name one for the whole crate with
 `bif_module!("my_module");`, or set it on the individual function with a
 `module = "my_module"` key in its `#[bif(...)]` attribute.
 
-### A `#[bif]` reports an unknown key
+### A `#[bif]` reports an unknown key or rejects `schedule`
 
-The attribute accepts `module`, `name`, `arity`, `cost`, `capability`,
-`visibility`, `wants_process`, and `charge_owner`; anything else fails with
-`unknown #[bif] key`. `schedule` is rejected on purpose: dirty scheduling is
-requested on `CoreBifEnv` from inside the callback. A stateless callback takes
-`&mut BifCtx` and `&[BifVal]`; one that needs ETS, resources, or other VM
-services takes a `CoreBifEnv` instead.
+The `#[bif(...)]` attribute accepts `module`, `name`, `arity`, `typed`,
+`schedule`, `capability`, `visibility`, `wants_process`, and `charge_owner`;
+anything else fails with `unknown #[bif] key` (static `cost = ...` was replaced
+by automatic adaptive reduction accounting).
+
+`schedule = "dirty_cpu"` and `schedule = "dirty_io"` require `typed`:
+
+- **Untyped `#[bif]`** runs on normal scheduler threads (rejecting `schedule`)
+  and yields cooperatively through `env.suspend(...)` when needed. A stateless
+  callback takes `&mut BifCtx` and `&[BifVal]`; a callback that needs ETS,
+  resources, or other VM services takes `&mut BifEnv` instead.
+- **Typed `#[bif(module = "...", typed, schedule = "dirty_cpu" | "dirty_io")]`**
+  offloads functions taking owned types (`Bytes`, `String`, `Vec<u8>`) to the
+  blocking dirty pool and rejects borrowed `&str`, `&[u8]`, `&mut BifCtx`, or
+  `&mut BifEnv` parameters at compile time.
 
 ### A type will not encode or decode
 
@@ -80,32 +89,50 @@ prelude, so `use dreamvm::prelude::*;` is usually the fix.
 
 ## Assembling an application
 
-### The manifest is rejected with an unknown field
+### `dream.toml` is rejected with an unknown field
 
-`dream.build.toml` sections reject unknown keys, so a typo or a key in the
-wrong section fails the parse rather than being ignored. Two that catch people
-out:
+Every section in unified `dream.toml` (`[project]`, `[rust]`, `[build]`,
+`[dev]`, `[vm]`, `[limits]`, `[node]`, `[logging]`, `[observability]`) rejects
+unknown keys immediately so typos fail before compilation or boot. Two common
+mistakes:
 
-- `rustler_shim` belongs on a crate entry under `[native]`, not in a section of
-  its own.
-- There is no `[build]` section.
+- Putting Rust `dependencies` inside `[rust]` is rejected: crate dependencies
+  belong in `Cargo.toml` and lock in `Cargo.lock`, while `[rust]` only
+  configures how DREAM invokes Cargo (`manifest`, `packages`, `features`,
+  `companion_modules`).
+- Top-level `[runtime]` and `[native]` sections do not exist in unified
+  `dream.toml`; place runtime and BEAM producer settings under `[project]` and
+  Cargo settings under `[rust]`. Run `dreamvm config check` and
+  `dreamvm config effective` to inspect winning keys and provenance.
 
 ```toml
-[native]
-crates = [
-  { name = "my_nif", path = "native/my_nif", rustler_shim = true },
-]
+[project]
+name = "my_app"
+runtime = "elixir"
+beam = { kind = "mix" }
+
+[rust]
+manifest = "native/Cargo.toml"
+companion_modules = ["Elixir.MyApp.Native"]
+
+[build]
+codegen = "jit"
 ```
 
-### A native crate is not found
+### A native crate is not linked
 
-Each crate entry needs exactly one source: a registry `version`, a `git` URL,
-or a local `path`. A relative `path` resolves from the manifest's directory.
+`dreamvm build` auto-discovers `native/Cargo.toml`, `native/service/Cargo.toml`,
+or root `Cargo.toml` unless `[rust] manifest` is set explicitly, and links
+workspace library crates that depend on `dreamvm`, `dreamvm-liveview`, or
+`rustler`. Check that the crate has a `[lib]` target and appears in the
+workspace members (or set `[rust] manifest` and `[rust] packages` explicitly).
 
 ### The build resolves different dependency versions than expected
 
-Pass `--locked` to require the existing `dream.build.lock` instead of
-re-resolving. Use it in CI for the same reason you use `cargo build --locked`.
+Pass `--locked` to `dreamvm build` so Cargo and your BEAM build tool require
+the committed `Cargo.lock` and BEAM lockfiles (`mix.lock`, `rebar.lock`,
+`manifest.toml`) instead of re-resolving. Use it in CI for the same reason you
+use `cargo build --locked`.
 
 ## Starting a VM
 
@@ -231,6 +258,14 @@ The [diagnostic runbook](../reference/operations/diagnostics.md) covers these by
 Start with `dreamvm doctor` to check the installation, and `dreamvm daemon
 --config dream.toml --check` to validate configuration without starting
 anything.
+
+### Distribution handshake fails with `Invalid challenge reply` after passing `-setcookie`
+
+Check whether `-setcookie` was supplied more than once (for example, once in
+`ERL_FLAGS` and once on the command line or `vm.args`, even with identical
+values). Matching OTP's `auth:init_setcookie/3`, duplicate `-setcookie` flags
+are ignored and the node silently falls back to `$HOME/.erlang.cookie`. Pass
+`-setcookie` from exactly one source.
 
 ### Rust panics do not crash the VM
 

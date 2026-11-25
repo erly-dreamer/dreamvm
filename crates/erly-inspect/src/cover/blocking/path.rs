@@ -90,8 +90,8 @@ fn resolve_auto(coverage_support: bool, mode: CoverageMode) -> Result<CoverPath,
         // Line/LineCounters would go here. In chunk A/B, modules not compiled
         // with [line_coverage] produce empty native data (best-effort) rather
         // than falling back to form-patch. Chunk-B-followup implements the
-        // per-module fallback; see docs/crates/erly-inspect.md "Path
-        // selection logic".
+        // per-module fallback; see `erly-inspect` module docs ("Path
+        // selection logic").
         return Ok(CoverPath::Native);
     }
 

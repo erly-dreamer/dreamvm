@@ -49,6 +49,7 @@ covers runtime `vm.args` flags and `dream.toml` VM knobs.
 12. [Node naming](#12-node-naming)
 13. [dream.toml equivalents at a glance](#13-dreamtoml-equivalents-at-a-glance)
 14. [Common production patterns](#14-common-production-patterns)
+15. [Mailbox memory and `max_heap_size`](#15-mailbox-memory-and-max_heap_size)
 
 ---
 
@@ -92,7 +93,7 @@ The VM keeps running. Spawning succeeds again once processes exit.
 
 **dream.toml equivalent**
 
-    [scheduler]
+    [limits]
     max_processes = 2097152
 
 The `vm.args` `+P` entry and the `dream.toml` key resolve at the same
@@ -141,8 +142,8 @@ through `erlang:system_info(port_limit)`.
 
 **dream.toml equivalent**
 
-None at the file rung yet; supply via `vm.args` or the `-- +Q N` trailing
-flags on `dreamvm daemon`.
+    [limits]
+    max_ports = 131072
 
 **Production recommendation**
 
@@ -200,10 +201,10 @@ To reserve eight workers but begin with four online:
 
 **dream.toml equivalent**
 
-    [scheduler]
+    [vm]
     schedulers = 8
 
-The `vm.args` `+S` entry takes precedence over `[scheduler] schedulers` in
+The `vm.args` `+S` entry takes precedence over `[vm] schedulers` in
 `dream.toml`. The TOML setting configures the total only; use `vm.args` or the
 command-line form when the initial online count differs.
 
@@ -232,7 +233,7 @@ Leave unset (the default) unless pinning to a CPU quota in a container.
 On a bare-metal host with 32 cores, the default (32 schedulers) is correct.
 
 In a Kubernetes pod with a 4-CPU limit, the OS still reports the host
-core count; set `+S 4` (or `dream.toml [scheduler] schedulers = 4`) to
+core count; set `+S 4` (or `dream.toml [vm] schedulers = 4`) to
 match the container's CPU quota and avoid oversubscribing the scheduler set:
 
     +S 4
@@ -278,7 +279,8 @@ failed.
 
 **dream.toml equivalent**
 
-None at the file rung; supply via `vm.args` or trailing `-- +t N` flags.
+    [limits]
+    max_atoms = 2097152
 
 **Production recommendation**
 
@@ -404,7 +406,8 @@ pool.
 
 **dream.toml equivalent**
 
-None yet; supply the value through `vm.args` or trailing Erlang flags.
+    [vm]
+    async_threads = 10
 
 **Production recommendation**
 
@@ -499,8 +502,10 @@ positive value sets the maximum drain time before DREAM forces exit.
 
 **dream.toml equivalent**
 
-None at the `dream.toml` file rung. Set via `vm.args` or as a kernel
-env entry in `sys.config`:
+    [vm]
+    shutdown_timeout = "30s"
+
+You can also set it via `vm.args` or as a kernel env entry in `sys.config`:
 
     [{kernel, [{shutdown_timeout, 30000}]}]
 
@@ -639,7 +644,8 @@ API. Wired into the node identity and EPMD registration.
 
 **dream.toml equivalent**
 
-    node = "n1@127.0.0.1"
+    [node]
+    name = "n1@127.0.0.1"
     cookie = "mycluster"
 
 **Daemon CLI equivalent**
@@ -664,7 +670,7 @@ Or set via environment:
 Always set the cookie explicitly in production. An absent cookie falls
 back to `~/.erlang.cookie` (auto-minted if missing); a shared explicit
 cookie in a `dream.toml` or sealed secret is the correct cluster posture.
-Set `[security] cookie_mode = "fail_if_missing"` to make a missing cookie
+Set `[node] cookie_mode = "fail_if_missing"` to make a missing cookie
 a hard boot error rather than a silent auto-mint.
 
 ---
@@ -673,28 +679,28 @@ a hard boot error rather than a silent auto-mint.
 
 | vm.args flag | dream.toml key | Precedence note |
 | ------------ | -------------- | --------------- |
-| `+P N` | `[scheduler] max_processes = N` | vm.args wins when `--vm-args` supplied |
-| `+Q N` | none yet | vm.args / trailing flags only |
-| `+S N` | `[scheduler] schedulers = N` | vm.args wins |
-| `+t N` | none yet | vm.args / trailing flags only |
-| `+A N` | none (honored via the Tokio worker count) | vm.args / trailing flags only |
+| `+P N` | `[limits] max_processes = N` | vm.args wins when `--vm-args` supplied |
+| `+Q N` | `[limits] max_ports = N` | vm.args wins |
+| `+S N` | `[vm] schedulers = N` | vm.args wins |
+| `+t N` | `[limits] max_atoms = N` | vm.args wins |
+| `+e N` | `[limits] max_ets_tables = N` | vm.args wins |
+| `+A N` | `[vm] async_threads = N` | vm.args wins |
 | `+zdbbl N` | none yet | vm.args / trailing flags only |
 | `+Bd / +Bi / +Bc` | none yet (STORED) | vm.args / trailing flags only |
 | `+W i/w/e` | none (honored via `error_logger` mapping) | vm.args / trailing flags only |
 | `+pc latin1/unicode` | none | vm.args / trailing flags only |
-| `-shutdown_time N` | `{kernel, [{shutdown_timeout, N}]}` in sys.config | sys.config |
+| `-shutdown_time N` | `[vm] shutdown_timeout = "30s"` (or `{kernel, [{shutdown_timeout, N}]}` in `sys.config`) | CLI / vm.args beat `dream.toml` |
 | `-mode embedded` | none (erl-flags / vm.args only) | vm.args / trailing flags |
 | `-config path` | via `--sys-config` flag | `--sys-config` beats vm.args |
-| `-name name@host` | `node = "name@host"` | CLI / vm.args beat dream.toml |
-| `-sname name` | `node = "name"` | CLI / vm.args beat dream.toml |
-| `-setcookie cookie` | `cookie = "cookie"` | CLI / vm.args beat dream.toml |
+| `-name name@host` | `[node] name = "name@host"` | CLI / vm.args beat `dream.toml` |
+| `-sname name` | `[node] name = "name"` | CLI / vm.args beat `dream.toml` |
+| `-setcookie cookie` | `[node] cookie = "cookie"` | CLI / vm.args beat `dream.toml` |
 
-Full precedence chain (highest wins):
-
-    CLI flags  >  env vars  >  dream.toml  >  built-in defaults
-
-vm.args entries feed the CLI rung (via `--vm-args`); explicit CLI flags
-win over them.
+See the [unified configuration reference](../configuration.md#precedence-ladder)
+for the complete 8-rung precedence ladder (`cli` > `env` > `runtime-file` >
+`dream.local.toml` > `[targets.*]` > `[profiles.*]` > base `dream.toml` >
+defaults). `vm.args` entries feed the CLI rung (via `--vm-args`); explicit CLI
+flags win over them.
 
 ---
 
@@ -713,11 +719,12 @@ per-user gen_server:
     -shutdown_time 30000
 
     # dream.toml
-    [scheduler]
-    max_processes = 2097152
-
-    [boot]
+    [project]
     start_apps = ["my_app"]
+
+    [limits]
+    max_processes = 2097152
+    max_ports = 262144
 
 Monitor headroom via:
 
@@ -743,16 +750,16 @@ channel before backpressure engages. Watch
 verify the value is appropriate.
 
     # dream.toml
-    [cluster]
+    [node]
     seed_nodes = ["n2@myhost", "n3@myhost"]
+    transport = "tls"
+    port_range = [9100, 9100]
 
-    [dist]
-    port_min = 9100
-    port_max = 9100
-    tls_cert = "/etc/dream/node.pem"
-    tls_key  = "/etc/dream/node.key"
-    tls_ca   = "/etc/dream/ca.pem"
-    tls_verify = "mutual"
+    [node.tls]
+    cert = "/etc/dream/node.pem"
+    key = "/etc/dream/node.key"
+    ca = "/etc/dream/ca.pem"
+    verify = "mutual"
 
 ### Embedded mode for releases
 
@@ -765,11 +772,12 @@ The standard posture for a `mix release` or `relx` build:
     +P 1048576
 
     # dream.toml alongside the release
-    node = "${RELEASE_NODE}"
-    cookie = "${RELEASE_COOKIE}"
-
-    [boot]
+    [project]
     start_apps = ["my_app"]
+
+    [node]
+    name = "${RELEASE_NODE}"
+    cookie = "${RELEASE_COOKIE}"
 
 With embedded mode, every module must be in the `.boot` preload list.
 DREAM detects the standard `releases/<vsn>/` layout and loads `sys.config`
@@ -782,9 +790,8 @@ Enable the health probe listener so k8s probes work without relying on
 the Phoenix port (which may be slow to accept during boot):
 
     # dream.toml
-    [health]
-    enabled = true
-    bind = "0.0.0.0:9090"
+    [observability]
+    health_bind = "0.0.0.0:9090"
 
 Or via environment (preferred for per-pod configuration):
 
@@ -811,3 +818,30 @@ Use separate probe paths in the k8s manifest:
 
 Use `dreamvm daemon --check` as a deployment-time configuration gate before
 starting the long-lived process.
+
+---
+
+## 15. Mailbox memory and `max_heap_size`
+
+Mailboxes in DREAM have no message-count cap (matching OTP);
+`erlang:system_monitor/2` `long_message_queue` is an observation watermark, not
+a rejection limit. Bounding runaway memory growth uses `max_heap_size` and
+`message_queue_data` (alongside the node-wide `[limits] max_memory` ceiling in
+`dream.toml`):
+
+- **`max_heap_size`:** Accepted by `erlang:process_flag/2`, `erlang:spawn_opt/2`,
+  and `erlang:system_flag/2` (and defaulted from
+  `[limits] default_max_heap_words` in `dream.toml`). Pass either a non-negative
+  word integer (`0` disables the limit) or a map with keys `size`, `kill`,
+  `error_logger`, and `include_shared_binaries`. Omitted map flags inherit the
+  current system defaults, unknown map keys are ignored, and a nonzero `size`
+  below `min_heap_size` raises `badarg`. When a process exceeds its cap with
+  `kill => true`, it exits with reason `killed`; with `error_logger => true`,
+  DREAM logs OTP's `maximum heap size reached` report (with DREAM heap sizes
+  and currently an empty stacktrace).
+- **`message_queue_data`:** Both `on_heap` (default) and `off_heap` are honored
+  on `erlang:process_flag/2`, `erlang:spawn_opt/2`, `erlang:process_info/2`,
+  and `erlang:system_info/1`. Setting `off_heap` keeps waiting mailbox messages
+  and exclusive magic references excluded from `max_heap_size` checks, letting
+  a process survive transient mailbox bursts while bounding its active working
+  heap.

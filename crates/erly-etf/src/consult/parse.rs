@@ -36,7 +36,7 @@ use super::tokenize::{Token, TokenKind, tokenize};
 /// about magnitude, so it was not a bound.
 ///
 /// One megabit -- 128 KiB of output -- is a hard cap as a correctness bound
-/// (`docs/stewardship/resilience.md`), not a security limit and not a
+/// (resilience discipline, `CONTRIBUTING.md`), not a security limit and not a
 /// performance target. It is far beyond any binary literal that appears in
 /// a `.app`, `.appup`, `.rel`, `sys.config`, or `rebar.lock`; a payload
 /// that size is written as a string literal, whose output is bounded by the
@@ -272,7 +272,7 @@ impl<'a> Parser<'a> {
     /// split at the point where it recursed), but the parent state lives in
     /// `frames` on the heap. Nesting is then bounded by memory, alongside the
     /// size, count, and allocation bounds the parser already enforces
-    /// (`docs/stewardship/resilience.md`).
+    /// (resilience discipline, `CONTRIBUTING.md`).
     ///
     /// Same shape as `erly_etf::decode` and `erly_ei_term::scan`: an outer
     /// loop that parses one term, and an inner loop that hands finished terms

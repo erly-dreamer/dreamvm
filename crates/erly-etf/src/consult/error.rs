@@ -99,8 +99,8 @@ pub enum ParseErrorKind {
     /// `<<Value:Size/unit:Unit>>` names its own output size in source, so a
     /// short literal can request an arbitrarily large binary
     /// (`<<1:100000000>>` is eighteen source bytes and 12.5 MB of output).
-    /// The bound is a correctness cap per
-    /// `docs/stewardship/resilience.md`: hitting it means something
+    /// The bound is a correctness cap per `CONTRIBUTING.md` (resilience
+    /// discipline): hitting it means something
     /// upstream has gone wrong. `bits` is what the segment asked for,
     /// `limit` is what the parser will build.
     ///

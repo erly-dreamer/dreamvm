@@ -18,18 +18,18 @@ OTP pin: **29.1.2**.
 
 > **Four crash-avoidance deviations**, each where OTP crashes rather than answering.
 > `socket:ioctl(S, sifflags, _, Flags)` with a flag map OTP cannot encode
-> segfaults OTP 29.0.5; DREAM returns the `{error, {invalid, {ioctl_flag, _}}}`
+> segfaults pinned OTP 29.1.2; DREAM returns the `{error, {invalid, {ioctl_flag, _}}}`
 > that OTP's own encoder built and stays up. A hand-assembled `bs_init_writable`
 > with a valid OTP-small hint above DREAM's binary limit
 > enters OTP's fatal binary allocator; DREAM raises catchable
 > `error:system_limit` before allocating. When dynamic atom creation reaches
-> the configured `+t` atom-table cap, OTP 29.0.5 aborts the entire emulator via
+> the configured `+t` atom-table cap, pinned OTP 29.1.2 aborts the entire emulator via
 > `erts_exit(ERTS_DUMP_EXIT, "no more index entries in atom_tab ...")` whereas
 > DREAM raises catchable `error:system_limit` in the creating process (fails the
 > module load, or drops the peer connection on inbound distribution decode) and
 > stays up. When a
 > message match specification clears a process's last active trace flag without
-> `{message, false}`, OTP 29.0.5 dereferences a freed/NULL tracer ref in
+> `{message, false}`, pinned OTP 29.1.2 dereferences a freed/NULL tracer ref in
 > `trace_send_session` / `trace_receive_session` and crashes with `SIGSEGV`;
 > DREAM drops trace emission cleanly and completes the send/receive. These choices favour
 > resilience over bug-for-bug replication of an upstream crash. The strongest
@@ -58,29 +58,23 @@ A deviation is only acceptable when it falls under DEFERRED, OUT-OF-DOMAIN, a
 trivial detail no realistic OTP build can observe, or a FEATURE-FLAG opt-in.
 
 **"No consumer yet", "later", or "when a workload needs it" is not a valid
-reason to defer parity.** DREAM is a framework/library: it cannot wait for
-consumers, and a user who hits a missing OTP feature does not file a bug, they
-have a bad experience and quietly leave. Consumer, workload, and measurement
-triggers are legitimate for performance work; for parity they are a red flag.
-This is enforced structurally: `backlog.md`'s "Triggered work" scope and
-`goals-and-non-goals.md`'s "speculative extension points" clause both exclude
-parity deferral, citing ADR 0005.
+reason to defer parity.** DREAM is a general-purpose BEAM runtime: a user who
+hits a missing OTP feature should not silently encounter broken behavior.
+Consumer, workload, and measurement triggers apply to optimization work, not to
+skipping documented OTP semantics.
 
-The stock `dreamvm` CLI retains jemalloc, `dreamvm-core-jit` native execution,
-and the embedded OTP/Elixir bundle. The curated C backends are
-different: ADRs 0026 and
-0027 deliberately keep `c-openssl` and `c-pcre2` default-off, and
-[ADR 0047](../decisions/0047-cli-c-backend-forwarding.md) forwards them to the
-CLI as `c-openssl`, `c-pcre2`, and the aggregate `c-backends`, still default-off.
-So the C-only crypto and regular-expression tails are reachable by opt-in rather
-than unreachable, while the ordinary build stays pure Rust for both. Enabling
+The stock `dreamvm` CLI retains jemalloc, Cranelift JIT native execution,
+and the embedded OTP/Elixir bundle. The curated C backends are different:
+`c-openssl` and `c-pcre2` are default-off optional Cargo features, forwarded by
+the CLI as `c-openssl`, `c-pcre2`, and the aggregate `c-backends`, still
+default-off. That keeps the C-only crypto and regular-expression tails
+reachable by opt-in while the ordinary build stays pure Rust for both. Enabling
 them is not "full parity" and the aggregate feature is deliberately not named
 that: the DEFERRED and OUT-OF-DOMAIN rows below are untouched by it.
 
 ## Detailed register
 
-Every known live deviation follows, grouped by classification. Follow-on work
-flagged inside a row is tracked in `backlog.md`.
+Every known live deviation follows, grouped by classification.
 
 ### ADDRESS: parity gaps to close
 
@@ -106,8 +100,7 @@ flagged inside a row is tracked in `backlog.md`.
   scheduler takes one process in turn. Pid text, `pid_to_list/1` and the term
   order of pids created on different schedulers therefore differ from OTP's.
   Closing the gap means an OTP-shaped pid number and serial that do not encode
-  the owning scheduler, which the scheduler routing described in ADR 0014
-  relies on.
+  the owning scheduler, which DREAM's current scheduler-indexed routing relies on.
 
 - **`process_info(Pid, parent)` is always `undefined`.** OTP reports the pid of
   the process that spawned `Pid` (`init` for the processes boot starts); only
@@ -166,8 +159,8 @@ flagged inside a row is tracked in `backlog.md`.
 - **`os:set_signal/2` error_info cause.** An invalid option raises `badarg`,
   but the error_info lacks OTP's `cause => badopt`
   (`erl_bif_os.c::os_set_signal_2`), so `erl_kernel_errors` explains the
-  signal argument instead of the option. Native-BIF exception lowering in
-  `dreamvm-core-exec` drops the cause; the BIF already raises it.
+  signal argument instead of the option. Native-BIF exception lowering
+  currently drops the cause; the BIF itself already raises it.
 
 - **Unbound processes on an offline scheduler.** When
   `erlang:system_flag(schedulers_online, N)` takes a scheduler offline, its
@@ -269,32 +262,30 @@ No open rows.
 
 ### FEATURE-FLAG: explicit optional capabilities
 
-The C backends are default-off in both their leaf crates and the stock CLI,
-exactly as ADRs 0026 and 0027 specify. Explicit feature builds are maintained,
-but they do not make the default executable parity-complete. wx is a separate
-host-capability gate.
+The C backends are default-off in both the library crates and the stock CLI.
+Explicit feature builds are maintained, but they do not make the default
+executable parity-complete. wx is a separate host-capability gate.
 
-| Item | Where | Shape |
+| Item | Feature / area | Shape |
 |---|---|---|
-| `re` PCRE2-only constructs (`\X` graphemes, `(?R)`/subroutines, `(?(DEFINE))`, CR/`\R` newline modes) | `dreamvm-bif-stdlib` `re_pcre2.rs`; `c-pcre2`; ADR 0027 | The safe default is differential-locked for the subset it accepts. Explicit `c-pcre2` builds cover the PCRE2 tail; the optional harness has one environment-dependent compile-test defect, while its runtime assertions pass. Stock CLI builds do not enable it. |
-| Importing a valid serialized regex recompiles its edited fallback fields | `dreamvm-bif-stdlib` selected regex import | Given the same OTP-exported version-1 pattern bytes, OTP runs the serialized program even if its original-source or original-options tuple fields are edited. DREAM recompiles those fallback fields, so changing a caseless `abc` export to source `xyz` or options `[]` changes a match for `AbC` into `nomatch`; OTP still matches. The unedited export matches on both engines. Header and CRC validation does not establish serialized-program equivalence. OTP `erl_bif_re.c::re_import_1` uses the decoded program when decoding succeeds and consults source/options only after an unsupported-format result. The optional PCRE2 backend owns a safe `pcre2::bytes::Regex`, whose current API exposes neither deserialization nor adoption of decoded code. Raw decoding cannot populate its private code owner, so exact imported-program execution needs a safe owned-code API and a separate safety and ownership decision in the [stdlib scope](../crates/dreamvm-bif-stdlib.md#capabilities-and-features). Portable unknown-version exports use OTP's fallback contract and do not close this obligation. |
-| c-openssl exotic crypto (Ed448, brainpool/binary curves, DSS, SRP, RSA-X9.31) | `dreamvm-bif-crypto`; ADR 0026 | The optional suite passes under `c-openssl`; stock CLI builds do not enable it. X448 has moved to the safe default. Ed448 remains optional until a stable mature Rust backend exists. |
-| **wx** (+ `observer`/`debugger`/`et`/`reltool` GUI frontends riding it) | `backlog.md` | See below. The GUI frontends ride the wx flag; the backends (`observer_backend`, `et_collector`, `reltool_server`) already auto-load and work. |
-| Native code coverage (`code:set_coverage_mode/1`, `get_coverage/2`, `reset_coverage/1`, `get_coverage_mode/0,1`) | `dreamvm-bif-stdlib` `core_bifs.rs`; `dream_code_coverage_diff` | OTP's capability predicate is `code:coverage_support/0`, true only in a `BEAMASM` build (`erts/emulator/beam/erl_bif_coverage.c`). DREAM answers `false` and raises `badarg` from every other coverage function, which is what OTP's `code.erl` documents for a runtime without coverage; the `cover` module then uses its own instrumentation and matches pinned OTP live. The native `function`, `function_counters`, `line` and `line_counters` modes are a planned capability tracked by the ignored differential. |
+| `re` PCRE2-only constructs (`\X` graphemes, `(?R)`/subroutines, `(?(DEFINE))`, CR/`\R` newline modes) | `c-pcre2` (`re` module) | The safe default is differential-locked for the subset it accepts. Explicit `c-pcre2` builds cover the PCRE2 tail; the optional harness has one environment-dependent compile-test defect, while its runtime assertions pass. Stock CLI builds do not enable it. |
+| Importing a valid serialized regex recompiles its edited fallback fields | `re:import/1` | Given the same OTP-exported version-1 pattern bytes, OTP runs the serialized program even if its original-source or original-options tuple fields are edited. DREAM recompiles those fallback fields, so changing a caseless `abc` export to source `xyz` or options `[]` changes a match for `AbC` into `nomatch`; OTP still matches. The unedited export matches on both engines. Header and CRC validation does not establish serialized-program equivalence. OTP `erl_bif_re.c::re_import_1` uses the decoded program when decoding succeeds and consults source/options only after an unsupported-format result. The optional PCRE2 backend owns a safe `pcre2::bytes::Regex`, whose current API exposes neither deserialization nor adoption of decoded code, so serialized regex execution requires a safe owned-code API before it can match OTP byte-for-byte. Portable unknown-version exports use OTP's fallback contract and do not close this obligation. |
+| c-openssl exotic crypto (Ed448, brainpool/binary curves, DSS, SRP, RSA-X9.31) | `c-openssl` (`crypto` module) | The optional suite passes under `c-openssl`; stock CLI builds do not enable it. X448 has moved to the safe default. Ed448 remains optional until a stable mature Rust backend exists. |
+| **wx** (+ `observer`/`debugger`/`et`/`reltool` GUI frontends riding it) | Optional GUI | See below. The GUI frontends ride the wx flag; the backends (`observer_backend`, `et_collector`, `reltool_server`) already auto-load and work. |
+| Native code coverage (`code:set_coverage_mode/1`, `get_coverage/2`, `reset_coverage/1`, `get_coverage_mode/0,1`) | `code` module | OTP's capability predicate is `code:coverage_support/0`, true only in a `BEAMASM` build (`erts/emulator/beam/erl_bif_coverage.c`). DREAM answers `false` and raises `badarg` from every other coverage function, which is what OTP's `code.erl` documents for a runtime without coverage; the `cover` module then uses its own instrumentation and matches pinned OTP live. Native `function`, `function_counters`, `line`, and `line_counters` modes remain unimplemented. |
 
 #### Packaging direction
 
-ADRs 0026 and 0027 intentionally chose additive default-off C features, and
-[ADR 0047](../decisions/0047-cli-c-backend-forwarding.md) now forwards them to
-the shipped executable as `c-openssl`, `c-pcre2`, and the aggregate
-`c-backends`. All three stay off by default, so nothing about the default
-posture changed: `--no-default-features` remains the leanest build, and
-ordinary defaults are still pure Rust for both capability tails.
+The C backends (`c-openssl` and `c-pcre2`) are additive default-off features,
+forwarded by the stock `dreamvm` CLI as `c-openssl`, `c-pcre2`, and the
+aggregate `c-backends`. All three stay off by default, so `--no-default-features`
+remains the leanest build, and ordinary defaults stay pure Rust for both
+capability tails.
 
 The tails are therefore reachable by opt-in rather than unreachable. They are
 still not *on* out of the box, and the aggregate feature is deliberately not
-called "full parity" — enabling it leaves SLH-DSA, wx, and every other DEFERRED
-and OUT-OF-DOMAIN row below untouched. ADR 0047 makes no static-packaging or
+called "full parity", because enabling it leaves SLH-DSA, wx, and every other
+DEFERRED and OUT-OF-DOMAIN row below untouched. There is no static-packaging or
 prebuilt-binary promise; an embedder enables the same features on its own
 dependency edge.
 
@@ -302,32 +293,28 @@ dependency edge.
 
 The real cost is large, and this is not "flip the bundled `.beam` on":
 
-- wx is a C-NIF app (`wxe_nif.c`, `ERL_NIF_INIT`/`enif_*`), so it rides the
-  general C-NIF ABI that ADR 0025 makes a permanent non-goal. `load_nif`
-  returns `{error,{load,not_supported}}`, so the wx `.beam` are dead without
-  the NIF and every GUI frontend raises.
+- wx is a C-NIF application (`wxe_nif.c`, `ERL_NIF_INIT`/`enif_*`), so it rides
+  the general C-NIF ABI that DREAM permanently keeps out of scope. `load_nif`
+  returns `{error,{load,not_supported}}`, so the wx `.beam` files are dead
+  without the NIF and every GUI frontend raises.
 - The binding is ~236 generated `.erl` modules plus ~95k lines of generated C++
   glue over the wxWidgets class tree.
-- A real opt-in needs either a narrow ADR exception to 0025 for a native `wxe`
-  port bridging wxWidgets (the ADR-0021 "necessary FFI" precedent), or a
-  curated Rust GUI backend mirroring the `wxe` surface, plus wxWidgets and a
-  display server at runtime. (This dev host is headless: no `wx-config`, no
-  `libwx`, empty `DISPLAY`; the flag ships off here.)
+- A real opt-in needs either a dedicated native `wxe` port bridging wxWidgets
+  or a curated Rust GUI backend mirroring the `wxe` surface, plus wxWidgets and
+  a display server at runtime.
 
-The current disposition is a FEATURE-FLAG opt-in behind a dedicated ADR plus
-native `wxe` design, not a packaging toggle. For a typical headless server/library
-project it is not a "just works" blocker (many teams use `observer_cli`, a
-pure-Erlang TUI that would auto-load, worth verifying as the batteries-included
-observability answer).
+The current disposition is a future opt-in requiring a native `wxe` design, not
+a packaging toggle. For a typical headless server or library project it is not
+a blocker (many teams use `observer_cli`, a pure-Erlang TUI that auto-loads).
 
 ### DEFERRED: genuine external constraints
 
-| Item | Where | Reason (verified) |
+| Item | Area | Reason (verified) |
 |---|---|---|
-| SLH-DSA | `dreamvm-bif-crypto` | A crate exists, but no mature, audited stable safe-Rust backend currently meets DREAM's security-primitive bar. Re-evaluate on backend maturity, not merely publication. |
-| Argon2 direct-MFA raw versions other than 16/19 | `dreamvm-bif-crypto` (`password` feature) | The reference C NIF accepts any `u32` version; RustCrypto Argon2 models versions 16 and 19. DREAM is exact for those and the package wrapper normalizes to 19. |
-| Exact numeric value of large-map `erts_internal:map_next/3` paths | `dreamvm-bif-stdlib`, `dreamvm-core-heap` | Large-map paths decode packed child indices against DREAM's canonical routing-hash trie. Negative Small paths use their unsigned immediate payload; negative boxed paths raise `badarg`. The map owner supplies bounded hashing, ordering and path selection under the original retained roots. OTP's private hash bits and raw numeric path sequence are not portable between VM implementations. Public `maps` iterators round-trip their own paths; hand-authored paths can select different associations or fail against different trie geometry. See the [stdlib scope](../crates/dreamvm-bif-stdlib.md#resident-map-boundary) for supported behavior. |
-| Backward (N-1) OTP stdlib selection | `backlog.md` | Post-1.0, and about running against older OTP, not a current-pinned-parity gap. |
+| SLH-DSA | `crypto` | A crate exists, but no mature, audited stable safe-Rust backend currently meets DREAM's security-primitive bar. Re-evaluate on backend maturity, not merely publication. |
+| Argon2 direct-MFA raw versions other than 16/19 | `password` feature | The reference C NIF accepts any `u32` version; RustCrypto Argon2 models versions 16 and 19. DREAM is exact for those and the package wrapper normalizes to 19. |
+| Exact numeric value of large-map `erts_internal:map_next/3` paths | `maps` / `erts_internal` | Large-map paths decode packed child indices against DREAM's canonical routing-hash trie. Negative Small paths use their unsigned immediate payload; negative boxed paths raise `badarg`. OTP's private hash bits and raw numeric path sequence are not portable between VM implementations. Public `maps` iterators round-trip their own paths; hand-authored paths can select different associations or fail against different trie geometry. See [OTP implementation differences](otp-implementation-differences.md) for map iteration guarantees. |
+| Backward (N-1) OTP stdlib selection | Release policy | Post-1.0, and about running against older OTP, not a current-pinned-parity gap. |
 
 ### OUT-OF-DOMAIN: durable boundaries
 
@@ -335,14 +322,14 @@ Not parity gaps, but durable ownership boundaries:
 
 - `erl_interface` / `jinterface`: C/Java client libs for external programs,
   never loaded in-VM.
-- `erl_ddll`: arbitrary `.so` loading (safe-Rust posture, ADR 0025).
-  `try_load/3` of a shared object that exists answers
+- `erl_ddll`: arbitrary `.so` loading is permanently out of scope under DREAM's
+  safe-Rust posture. `try_load/3` of a shared object that exists answers
   `{error, no_ddll_available}` where OTP loads it; every answer for the static
   drivers and for missing files matches OTP (`dream_erl_ddll_static_drivers_diff`).
   `runtime_tools`' `trace_ip_drv` is linked in rather than loaded, so `dbg`'s
   failed load is ignored and the driver opens anyway.
-- General C-NIF ABI: ADR 0025 non-goal (the reason wx needs a dedicated
-  exception).
+- General C-NIF ABI: permanently out of scope (the reason wx needs a dedicated
+  native bridge rather than loading `wxe_nif.so`).
 - Hostile-tenant isolation: needs an OS/process boundary.
 - Erlang-driven distribution carriers: DREAM terminates distribution
   connections in Rust, so no Erlang process is ever a dist controller and no
@@ -356,15 +343,15 @@ Not parity gaps, but durable ownership boundaries:
   `abort_pending_connection/2` keep OTP's pending-entry state per VM, so a
   handle they return resolves in those calls, and
   `erts_internal:create_dist_channel/3` returns `badarg` as OTP does when no
-  true `net_kernel` runs. `crates/dreamvm-cli/tests/dream_dist_bif_diff.rs`
-  compares all of it with the pinned OTP.
+  true `net_kernel` runs. The distribution BIF differential test compares all
+  of this behavior with pinned OTP.
 - SCTP through the classic inet driver: DREAM links in `tcp_inet` and
   `udp_inet` but not `sctp_inet`, so `gen_sctp:open/0,1,2` answers
   `{error, eprotonosupport}` and `open_port({spawn_driver, "sctp_inet"}, _)`
   raises `badarg`. That is what OTP does on a host whose kernel lacks SCTP; on
   a host with SCTP, OTP opens the socket.
 - C-BEAM internal observability: run-queue edges of port work the host runs
-  on its own, lock counting, DTrace/SystemTap (ADR 0016).
+  on its own, lock counting, and DTrace/SystemTap probes.
 - Ephemeral mid-turn GC status: OTP's `process_info(Pid, status)` can observe
   `garbage_collecting` concurrently while `ERTS_PSFLG_GC` is active. In DREAM,
   garbage collection executes synchronously within a single scheduler turn
@@ -373,16 +360,15 @@ Not parity gaps, but durable ownership boundaries:
   turns.
 - Cross-scheduler `process_info` signal round-trip latency: DREAM gives each
   scheduler private process records without shared cross-scheduler process-table
-  locks (`observability-o4-introspection.md`), so `process_info(P, K)` for a
-  process homed on a sibling scheduler uses a request/reply signal round trip
-  (~7 us at `+S 8`) rather than OTP's `erts_try_lock_sig_free_proc` in-place
-  read.
+  locks, so `process_info(P, K)` for a process homed on a sibling scheduler
+  uses a request/reply signal round trip (~7 us at `+S 8`) rather than OTP's
+  `erts_try_lock_sig_free_proc` in-place read.
 - Implementation-owned memory, hash, sizing, and reduction internals: per
-  [beam-compatibility.md](../stewardship/beam-compatibility.md#implementation-freedom)
-  and the full subsystem-by-subsystem callout table in
-  [otp-implementation-differences.md](otp-implementation-differences.md),
-  DREAM owns its internal word widths (61-bit signed `TAG_SMALL` vs. OTP's
-  60-bit smalls), per-object word layouts (`RegionOwner` physical word sizes vs.
+  [BEAM compatibility](../concepts/beam-compatibility.md) and the full
+  subsystem-by-subsystem callout table in
+  [OTP implementation differences](otp-implementation-differences.md),
+  DREAM owns its internal word widths (61-bit signed small integers vs. OTP's
+  60-bit smalls), per-object word layouts (DREAM's physical heap word sizes vs.
   ERTS C struct sizes in `erts_debug:{flat_size,size_shared}` and `process_info`
   heap metrics), atom-table creation order, internal map hashes and 32-way HAMT
   geometry, heap-growth and GC trigger timing, and exact per-BIF / per-signal /
@@ -390,12 +376,12 @@ Not parity gaps, but durable ownership boundaries:
   surfaces verify bounded growth, reclamation, and cooperative preemption rather
   than reproducing ERTS's exact internal numbers.
 - Undefined map and ETS iteration order, including the exact sequence of a
-  valid `digraph_utils:topsort/1` result. Within one map, `maps:keys/1` and
+  valid `digraph_utils:topsort/1` result (which depends on the unspecified
+  traversal order of underlying ETS tables). Within one map, `maps:keys/1` and
   `maps:values/1` preserve the association order of `maps:to_list/1` and the
   default iterator, including after updates that share a literal key tuple.
-  The `sofs:family_to_digraph/2`
-  documentation example reaches that boundary; its original failed verdict
-  remains recorded. See the [upstream footgun](../process/upstream-footguns.md#graph-traversal-order).
+  The `sofs:family_to_digraph/2` documentation example reaches that boundary
+  because OTP leaves graph vertex traversal order unspecified.
 
 <a id="intentional-deviations"></a>
 
@@ -452,18 +438,16 @@ Not parity gaps, but durable ownership boundaries:
 
 BEAM-compat is the rule; these are the consciously-chosen exceptions where DREAM
 does not match OTP because OTP's behaviour is a bug, not intended semantics.
-Each deviation is documented in code and carries the strongest safe executable
-or source evidence available for its shape. Reportable upstream defects are
-tracked in `upstream-issues.md`. Recorded here rather than decided silently:
-they touch the BEAM-compat non-negotiable. None of them changes a result OTP
-actually returns.
+Each deviation carries executable or source evidence for its shape, and
+reportable upstream OTP defects are filed independently. None of them changes a
+result OTP actually returns.
 
 - Term copying preserves internal sharing. OTP's `copy_struct` unfolds a
   shared graph into a tree, so a term crossing into another process, an ETS
   table, or off-heap storage costs its TREE size; DREAM's copy memoises by
   source word past a small threshold, so a graph reachable by several paths is
-  copied once and stays shared. The result is structurally identical — same
-  equality, same ordering, same `flat_size` — and strictly smaller in memory.
+  copied once and stays shared. The result is structurally identical (same
+  equality, same ordering, same `flat_size`) and strictly smaller in memory.
   Not a stylistic choice: without it, `maps:put/3` into a large map re-expanded
   a shared value on every insert, and compiling one `gleam_stdlib` module under
   the `inline` compile option passed 56 GB RSS where C BEAM takes 0.23 s.
@@ -471,7 +455,7 @@ actually returns.
   100 MB, DREAM 140 ms and no measurable growth. OTP specifies no sharing
   behaviour for copies and ships `erts_debug:size_shared/1` and `copy_shared/1`
   precisely because the unfolding is an artifact rather than a contract, so
-  nothing a pure-BEAM program can observe changes — only the footprint,
+  nothing a pure-BEAM program can observe changes, only the footprint
   downward. The threshold keeps small copies, which is nearly every message
   send, on exactly the path they were on before. Pinned by
   `dream_inline_copy_blowup_diff`.
@@ -479,14 +463,14 @@ actually returns.
 - `socket:ioctl(S, sifflags, Name, Flags)` with a flag map OTP cannot encode.
   `prim_socket:ioctl/4` forwards `enc_ioctl_flags/1`'s own
   `{error, {invalid, {ioctl_flag, _}}}` to the NIF as if it were the flag map,
-  and OTP 29.0.5 segfaults on both an unknown flag name and a non-boolean flag
+  and pinned OTP 29.1.2 segfaults on both an unknown flag name and a non-boolean flag
   value. DREAM returns that error and stays up. There is no oracle to diff
   against, so
   `dream_socket_modern_ops_diff::dream_rejects_unencodable_sifflags_where_otp_crashes`
-  pins DREAM's own answer; recorded in `upstream-issues.md`.
+  pins DREAM's own answer.
 
-- A valid OTP-small `bs_init_writable` hint above DREAM's binary limit. OTP
-  29.0.5 passes the value directly to `erts_bin_nrml_alloc`, whose rejection
+- A valid OTP-small `bs_init_writable` hint above DREAM's binary limit. Pinned
+  OTP 29.1.2 passes the value directly to `erts_bin_nrml_alloc`, whose rejection
   invokes `erts_alloc_enomem` instead of raising a BEAM exception. DREAM checks
   its 2^45-byte writable-binary limit first and raises catchable
   `error:system_limit` with the opcode's top frame, leaving X0 and the
@@ -502,33 +486,32 @@ actually returns.
   `erlang:apply(M, F, Args)` in `erts_internal:dist_spawn_init/1`. DREAM closes
   the carrying connection as a bad frame instead. The scheduler's inbound
   spawn path builds exactly one argument per list element, so carrying a
-  non-list would require a separate malformed-spawn carrier in
-  `dreamvm-core-actor` for a frame no released VM emits. A conforming peer is
-  unaffected; an argument-count versus MFA-arity mismatch is not a deviation,
-  because OTP ignores the arity field and DREAM does too.
+  non-list would require a separate malformed-spawn carrier for a frame no
+  released VM emits. A conforming peer is unaffected; an argument-count versus
+  MFA-arity mismatch is not a deviation, because OTP ignores the arity field
+  and DREAM does too.
 
 - Atom-table cap exhaustion raises catchable `error:system_limit` rather than
   aborting the emulator. DREAM enforces the configured `+t` capacity directly
   (whereas OTP rounds `+t` up to whole 1024-entry `index.c` pages, so `+t 20000`
   holds 20 000 on DREAM and 20 480 on OTP). Creating
-  one more past the cap makes pinned OTP 29.0.5 terminate the entire emulator via `erts_exit`
+  one more past the cap makes pinned OTP 29.1.2 terminate the entire emulator via `erts_exit`
   (`erts/emulator/beam/index.c::index_put_entry`), writing a crash dump and
-  killing every process on the node. DREAM's `AtomTable::try_intern`
-  (`dreamvm-core-word`) refuses the atom instead, and its callers report the
-  failure where it arose: `list_to_atom/1`, `binary_to_atom/1,2`, and
-  `binary_to_term/1,2` raise `error:system_limit` in the creating process;
-  `erlang:prepare_loading/2` and `code:load_binary/3` return
-  `{error, system_limit}` and a failed autoload surfaces as `undef`; an inbound
-  distribution frame that needs a new atom takes its connection down as a bad
-  frame. The VM and all sibling processes keep running, and existing atoms keep
-  resolving. This choice reflects DREAM's resilience posture
-  (`docs/stewardship/resilience.md`) and the embedded model, where aborting the
+  killing every process on the node. DREAM's atom table refuses the atom
+  instead, and its callers report the failure where it arose: `list_to_atom/1`,
+  `binary_to_atom/1,2`, and `binary_to_term/1,2` raise `error:system_limit` in
+  the creating process; `erlang:prepare_loading/2` and `code:load_binary/3`
+  return `{error, system_limit}` and a failed autoload surfaces as `undef`; an
+  inbound distribution frame that needs a new atom takes its connection down as
+  a bad frame. The VM and all sibling processes keep running, and existing
+  atoms keep resolving. This choice reflects DREAM's resilience model (typed
+  errors rather than process aborts) and the embedded model, where aborting the
   OS process would tear down unrelated host services. Atoms made by native code
   through the Rustler bridge (`Atom::from_str` and friends, OTP's
   `enif_make_atom`) raise `system_limit` the same way. Atoms the VM itself
-  names bypass the cap, as OTP creates its equivalents at boot. The
-  differential `crates/dreamvm-cli/tests/dream_atom_limit_diff.rs` proves the
-  shared capacity, OTP's abort, and DREAM's surviving behaviour.
+  names bypass the cap, as OTP creates its equivalents at boot. The atom-limit
+  differential test proves the shared capacity, OTP's abort, and DREAM's
+  surviving behaviour.
 
 - `dreamvm_net_kernel` answers unhandled `gen_server` calls with `{error, unsupported}`
   immediately instead of timing out. OTP's `net_kernel` handles its known request
@@ -537,34 +520,30 @@ actually returns.
   `gen_server:call(net_kernel, UnknownReq)` blocks until its call timeout
   (default 5000 ms) and exits `{timeout, {gen_server, call, ...}}`. DREAM's
   `dreamvm_net_kernel` surrogate answers unhandled calls with
-  `{reply, {error, unsupported}, State}` from its `handle_call/3` clause for
-  unknown requests (`crates/dreamvm/sources/dreamvm_net_kernel.erl`)
-  immediately, failing fast on unsupported distribution control requests rather
-  than freezing the caller for 5 seconds. Exercised in
-  `crates/dreamvm-cli/tests/dream_remsh_target_pty.rs:250`.
+  `{reply, {error, unsupported}, State}` immediately, failing fast on
+  unsupported distribution control requests rather than freezing the caller for
+  5 seconds. Exercised in the remote-shell PTY tests.
 
 - Blocking-pool / dirty-NIF admission saturation raises catchable
   `error:system_limit` rather than queuing unboundedly. When in-flight tasks on
-  `BlockingPool` (`crates/dreamvm-resources/src/blocking_pool.rs:43-54`, used for
-  `DirtyCpu`/`DirtyIo` Rustler NIFs and blocking BIF offloads) reach
-  `pool_size + 64`, DREAM rejects new admissions and raises a catchable
-  `error:system_limit` in the calling BEAM process instead of growing an
-  unbounded queue or stalling normal schedulers.
+  the blocking pool (used for `DirtyCpu`/`DirtyIo` Rustler NIFs and blocking
+  BIF offloads) reach `pool_size + 64`, DREAM rejects new admissions and raises
+  a catchable `error:system_limit` in the calling BEAM process instead of
+  growing an unbounded queue or stalling normal schedulers.
 
-- `dreamvm daemon` `[cluster].seeds` background reconnect policy. When
-  `[cluster].seeds` is non-empty in `dreamvm.toml`, `dreamvm-node`'s cluster
-  manager periodically re-dials configured seeds and dropped peers
-  (`crates/dreamvm-node/src/cluster.rs:584-621`) as an additive daemon-mode mesh
-  feature. When `[cluster].seeds` is empty (including all `erl`-compatible CLI
-  invocations and `net_kernel:connect_node/1` sessions), background reconnect is
-  disabled so pure-BEAM distribution and `global_group` observe OTP's manual
-  reconnection semantics unchanged.
+- `dreamvm daemon` `[node] seed_nodes` background reconnect policy. When
+  `[node] seed_nodes` is non-empty in `dream.toml`, DREAM's cluster manager
+  periodically re-dials configured seeds and dropped peers as an additive
+  daemon-mode mesh feature. When `[node] seed_nodes` is empty (including all
+  `erl`-compatible CLI invocations and `net_kernel:connect_node/1` sessions),
+  background reconnect is disabled so pure-BEAM distribution and `global_group`
+  observe OTP's manual reconnection semantics unchanged.
 
 - Message match-spec association removal during event evaluation cleanly drops
   trace emission rather than segfaulting. When a match specification action such
   as `{disable_trace, Flag}` or `{disable_trace, [all]}` clears the last active
-  trace flag for a process during message send or receive event evaluation, OTP
-  29.0.5's `clear_tracer_ref` and `delete_tracer_ref` unlink and free the tracer
+  trace flag for a process during message send or receive event evaluation,
+  pinned OTP 29.1.2's `clear_tracer_ref` and `delete_tracer_ref` unlink and free the tracer
   reference, setting `ref->session = NULL`. When `{message, false}` is omitted,
   OTP's `trace_send_session` / `trace_receive_session` proceeds to call
   `is_tracer_ref_enabled` and dereferences `ref->session` at
@@ -574,11 +553,10 @@ actually returns.
   for that session and completes the send or receive normally, without treating
   the absent association as a semantic failure or raising `error:system_limit`.
   Pinned by
-  `dream_trace_event_pattern_diff::send_message_match_spec_association_removal_case_c_divergence`;
-  recorded in `upstream-issues.md`.
+  `dream_trace_event_pattern_diff::send_message_match_spec_association_removal_case_c_divergence`.
 
-- Custom NIF tracer meta callback ABI avoids out-of-bounds stack read. In OTP
-  29.0.5 (`erts/emulator/beam/erl_trace.c:1234`), `erts_call_trace` invokes
+- Custom NIF tracer meta callback ABI avoids out-of-bounds stack read. In
+  pinned OTP 29.1.2 (`erts/emulator/beam/erl_trace.c:1234`), `erts_call_trace` invokes
   `call_enabled_tracer` with `TRACE_FUN_T_CALL` (`trace_call/5`) instead of
   `TRACE_FUN_E_CALL` (`enabled_call/3`) over a 3-element stack array
   `argv = {tag, ERTS_TRACER_STATE(tracer), t_p_id}`. If the custom tracer NIF
@@ -592,10 +570,9 @@ actually returns.
   arguments, and trace event delivery queries `trace_call/5` (falling back to
   `trace/5`) with 5 arguments. Qualified and pinned by
   `dream_trace_meta_diff` and
-  `dream_native_call_trace_and_profile_diff`; recorded in
-  `upstream-issues.md` and `upstream-footguns.md`.
+  `dream_native_call_trace_and_profile_diff`.
 
-- Match-variable rewriting preserves canonical map invariants and rejects duplicate normalized keys. Ordinary conditional whole-source rewriting is supported for table and trace match specifications. Pinned OTP can additionally preserve duplicate keys when distinct source atoms normalize to the same numbered label: under head `'$25'`, a constant map with keys `'$0'` and `'$4294967296'` retains size 2 and both `'$0'` entries in its list and ETF representation. DREAM's canonical builder detects the collision and refuses compilation rather than silently collapsing entries or producing a malformed map with duplicate keys, intentionally preserving canonical map invariants. Recorded in [upstream footguns](../process/upstream-footguns.md#ets-match-spec-compaction).
+- Match-variable rewriting preserves canonical map invariants and rejects duplicate normalized keys. Ordinary conditional whole-source rewriting is supported for table and trace match specifications. Pinned OTP can additionally preserve duplicate keys when distinct source atoms normalize to the same numbered label: under head `'$25'`, a constant map with keys `'$0'` and `'$4294967296'` retains size 2 and both `'$0'` entries in its list and ETF representation. DREAM's canonical builder detects the collision and refuses compilation rather than silently collapsing entries or producing a malformed map with duplicate keys, intentionally preserving canonical map invariants.
 
 ### Open work and follow-ons
 
@@ -604,14 +581,13 @@ discovered `ADDRESS` or `VERIFY` gap against pinned OTP is treated as a bug to
 close with a differential test against live OTP, prioritizing silent wrong
 results and resource/lifecycle failures ahead of loudly missing features.
 
-The generated status pages — [OTP](conformance/otp.md) and
-[Elixir](conformance/elixir.md) — render the same baselines as a per-suite
-view, so "how far along is DREAM" has an answer that regenerates rather than
-being remembered.
+The generated status pages ([OTP](conformance/otp.md),
+[Elixir](conformance/elixir.md), and [Phoenix](conformance/phoenix.md)) render
+the same baselines as a per-suite view, so "how far along is DREAM" has an
+answer that regenerates rather than being remembered.
 
 The upstream conformance corpus is now a second source of rows. Its per-case
-baselines under `crates/dreamvm-cli/tests/oracles/corpus/` classify every
-recorded divergence with this register's taxonomy, and a case that stops
-diverging shows up in a regeneration diff — which is the signal that a row here
-can close. The baselines record what a suite observed; this register stays
-authoritative for what the deviation *is*.
+baselines classify every recorded divergence with this register's taxonomy, and
+a case that stops diverging shows up in a regeneration diff, signaling that a
+row here can close. The baselines record what a suite observed; this register
+stays authoritative for what the deviation *is*.

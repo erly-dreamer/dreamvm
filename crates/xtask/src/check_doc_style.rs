@@ -3,7 +3,7 @@
 //!
 //! ## Background
 //!
-//! `docs/stewardship/documentation.md` says, for the documentation ladder
+//! `CONTRIBUTING.md` specifies, for the documentation ladder
 //! (`docs/`, `README.md`, and user-facing guide prose):
 //!
 //! > Do not use `--` as a separator or em-dash substitute. Use a single `-`
@@ -163,6 +163,7 @@ fn ladder_files(root: &Path) -> Result<Vec<String>, String> {
         .filter(|s| s.starts_with("docs/") || s.starts_with("examples/") || !s.contains('/'))
         .map(str::to_string)
         .collect();
+    files.retain(|rel| root.join(rel).is_file());
     files.sort();
     Ok(files)
 }

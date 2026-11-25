@@ -2,7 +2,7 @@
 //! and the stale-fun edges.
 //!
 //! This is the code-lifetime control for the process contract
-//! in `docs/design/process/rust-beam-process-convergence.md`. A local fun retains
+//! in `docs/reference/rust-sdk/process-homes.md` (same-pid Rust/BEAM convergence, ADR 0045). A local fun retains
 //! logical `ErlFunEntry` identity while dormant and acquires the selected
 //! callable-generation lease at invocation, while an external `fun M:F/A`
 //! resolves the latest exported generation. Those rules are meaningful only

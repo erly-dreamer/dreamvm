@@ -333,7 +333,7 @@ another. Call `pid()` on it when a protocol needs the plain BEAM pid.
 - [Configuring DREAM with `dream.toml`](configuration.md): unified project,
   profile, target, and runtime configuration (`dreamvm init` and
   `dreamvm config effective`).
-- [Building and deploying](building-and-deploying.md): assembling lean
-  `dreamvm-runner` executables and running `dreamvm daemon`.
+- [Application assembly](assembly.md): assembling lean `dreamvm-runner`
+  executables with JIT, AOT, or tree-shaking and running `dreamvm daemon`.
 - [Unified `dream.toml` reference](../reference/configuration.md): every
   schema field, precedence rung, feature preset, and environment variable.

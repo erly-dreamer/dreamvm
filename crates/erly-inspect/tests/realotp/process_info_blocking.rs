@@ -244,7 +244,7 @@ fn dictionary_key_query_against_real_otp() {
 /// `erl_bif_info.c:1830-1847`: `ERTS_MON_TYPE_TIME_OFFSET` emits
 /// `{time_offset, clock_service}`. The OTP type spec at `erlang.erl:8420-8422`
 /// lists only `process | port` -- that spec is incomplete relative to the
-/// implementation (see `docs/process/upstream-issues.md`).
+/// implementation (known upstream OTP quirk).
 #[test]
 fn time_offset_monitor_against_real_otp() {
     // Spawn a process that calls `erlang:monitor(time_offset, clock_service)`,

@@ -5,7 +5,7 @@ use crate::gleam_cache::types::ModuleInterface;
 
 /// Largest `.cache` file this crate will decode, in bytes.
 ///
-/// A correctness bound in the sense of `docs/stewardship/resilience.md`,
+/// A correctness bound in the sense of `CONTRIBUTING.md`,
 /// not a security limit: real caches are single-digit kilobytes (the
 /// largest in this crate's fixture corpus is under 4 KiB) and a whole
 /// package's caches together are well under a megabyte. Reaching 64 MiB

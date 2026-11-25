@@ -20,7 +20,7 @@
 #   Con: requires OTP installed alongside DREAM.
 #   Verdict: SHIM.  Bundling the OTP compiler is a v0.7 concern; v0.6 is
 #     "DREAM as a BEAM-compatible runtime", not a compiler distribution.
-#   See docs/crates/dreamvm-cli.md "erlc and epmd stance".
+#   See docs/guides/install.md for the erlc and epmd stance.
 
 set -eu
 

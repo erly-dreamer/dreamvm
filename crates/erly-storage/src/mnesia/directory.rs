@@ -812,8 +812,8 @@ fn has_staging_suffix(name: &str) -> bool {
     // produces such files as intermediate log artefacts, but they are
     // not classified as staging/temporary by OTP's suffix taxonomy.
     // The trailing "." (bare-dot files) is deferred -- it is in OTP's
-    // list but its meaning in a forensic scan is ambiguous; see
-    // docs/crates/erly-storage.md Open Questions.
+    // list but its meaning in a forensic scan is ambiguous (open question
+    // for `erly-storage` mnesia directory).
     let suffixes = [".TMP", ".BUPTMP", ".RET", ".DMP"];
     suffixes.iter().any(|suffix| name.ends_with(suffix))
 }

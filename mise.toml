@@ -6,7 +6,7 @@
 # DREAM is BEAM-compatible by design (Principle 4); the pinned OTP
 # version is the canonical reference. Bumping a tool here is a
 # deliberate change with implications for fixtures and oracles --
-# see ADR 0008 and `docs/stewardship/ecosystem-citizenship.md`.
+# see ADR 0008 and `CONTRIBUTING.md`.
 #
 # This pin tracks erly's `mise.toml` -- DREAM consumes erly crates via
 # path dep and shares its fixture toolchain. Bumps coordinate.

@@ -10,7 +10,7 @@ description = "Cross-cutting BEAM identity types and portable term hashing for t
 
 # Layer 0: identity and portable-hash foundation (see xtask layer map).
 # Pure `#![no_std]` + `alloc` core with default `std` feature. Identity types
-# defined once per ADR 0004; surface declared in `docs/crates/erly-symbols.md`.
+# defined once per ADR 0004; surface documented in crate rustdoc.
 
 [features]
 default = ["std"]

@@ -485,9 +485,10 @@ Application traits such as `Encode`, `Decode`, `Request`,
 `TypedGenServer`, `Resource`, and `IntoDest` remain open
 for downstream implementations.
 
-DREAM does not apply `#[non_exhaustive]` across the API before 1.0. ADR
-0007 places compatibility hardening at the 1.0 boundary; until then, the
-stability tier states how much change to expect.
+DREAM does not apply `#[non_exhaustive]` across the API before 1.0.
+Pre-1.0 stability rules place compatibility hardening at the 1.0
+boundary; until then, the stability tier states how much change to
+expect.
 
 ## Scope
 

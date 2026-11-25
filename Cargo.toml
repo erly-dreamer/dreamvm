@@ -317,7 +317,7 @@ x509-parser = "0.18"
 # Complements cargo-fuzz (which exercises single-threaded format inputs);
 # loom targets the multi-scheduler substrate (MPSC signal queue,
 # SocketDeliveryRegistry concurrent slot installs, PortTable, etc.).
-# See docs/stewardship/resilience.md for the model-checking discipline.
+# See CONTRIBUTING.md for the loom model-checking discipline.
 loom = "0.7"
 # Password-hashing surface (`dreamvm-bif-password`).
 # argon2 0.5 + scrypt 0.11 use the RustCrypto password-hash 0.5 PHC trait family.

@@ -64,8 +64,8 @@
 //! order-sensitive probe below therefore normalises (sorts vertices/edges/
 //! components as sets; validates `topsort` as a partial order rather than an
 //! exact sequence) -- the same discipline the qlc battery uses for ETS
-//! generator order. See `docs/process/backlog.md` (the map-order entry, extended
-//! with the ETS `set`-order corollary).
+//! generator order. See `docs/reference/otp-implementation-differences.md`
+//! (unspecified map and ETS `set` iteration order).
 //!
 //! ## Why differential, not golden
 //!

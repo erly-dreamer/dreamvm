@@ -40,8 +40,9 @@ single blocking Rust call. When a turn overruns `2 ms`, the scheduler forces an
 immediate yield on return, records a slice-overrun event, and emits a fairness
 warning when a warm native function routinely exceeds `1 ms`. Work that cannot
 stay sub-millisecond should leave the normal scheduler thread: move it to an
-async or thread process (or mark a Rustler NIF with
-`#[rustler::nif(schedule = "DirtyCpu")]` or `"DirtyIo"`). See
+async or thread process, mark a typed BIF with
+`#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`, or mark a Rustler
+NIF with `#[rustler::nif(schedule = "DirtyCpu")]` or `"DirtyIo"`. See
 [Environment and suspension](env-and-suspend.md).
 
 ## Process home tradeoffs
@@ -78,10 +79,10 @@ If work must block, or takes longer than roughly a millisecond:
 
 DREAM compiles hot BEAM functions through its 2-tier Cranelift JIT (and
 supports static `.text` AOT via `--codegen aot|aot-only|aot-closed`), uses
-pointer-free 61-bit `RawWord` immediates and 32-way bitmap `HAMT` maps in safe
-Rust (`#![forbid(unsafe_code)]`), and accelerates string/JSON/binary/zstd hot
-paths (`unicode`, `binary:match`, `jiffy`, and zero-copy sub-binary `zstd`
-streaming) with portable `[u8]::as_chunks` kernels.
+compact 61-bit immediate integers and cache-friendly maps in safe Rust, and
+accelerates string, JSON, binary, and `zstd` hot paths (`unicode`,
+`binary:match`, `jiffy`, and zero-copy sub-binary `zstd` streaming) with
+chunked binary scans.
 
 ## Message shape
 
@@ -122,8 +123,9 @@ For your own application:
 - **Never benchmark a debug build.** The difference is large enough to invert
   conclusions.
 
-The [performance methods and evidence](../perf/README.md) tree records how
-DREAM measures itself, including which claims have hardware-counter backing.
+For SDK-level measurement tradeoffs and OTP/OS profiling recipes, see the
+[Rust SDK performance reference](../reference/rust-sdk/performance.md) and
+[Profiling on DREAM](../reference/operations/profiling.md).
 
 ## What to read next
 

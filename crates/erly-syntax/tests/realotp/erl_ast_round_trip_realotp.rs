@@ -8,7 +8,7 @@
 //
 // The test then decodes the ETF hex, parses the form list into a Module,
 // and compares it to the original Module under the equivalence relation
-// defined in docs/crates/erly-syntax.md and print.rs:1-9:
+// defined in `erly-syntax` and print.rs:1-9:
 //
 //   Anno-erased AST + literal canonicalisation + parenthesisation-ignored.
 //
@@ -27,7 +27,7 @@
 //
 // Availability-gated (NOT `#[ignore]`): each test self-skips via
 // `escript_available()` when the BEAM toolchain is absent, and runs by default
-// otherwise -- per `docs/stewardship/test-discipline.md` ("Live tests run by
+// otherwise -- per `CONTRIBUTING.md` test discipline ("Live tests run by
 // default"). `print_module` is load-bearing for the erly-cover-blocking form-patch
 // path (which recompiles its output on real peers), so its OTP-compile fidelity
 // must be checked in the standard gate, not left ignored.

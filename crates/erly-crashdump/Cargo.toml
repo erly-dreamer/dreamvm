@@ -11,7 +11,7 @@ description = "OTP erl_crash.dump reader, text encoder, and structured CBOR sche
 # Layer 3: format reader, encoder, and CBOR schemas (see
 # crates/xtask/src/check_layers.rs::layer_map). Depends only on
 # `erly-symbols` for identity types per ADR 0004. Sans-io per
-# ADR 0002. Surface declared in `docs/crates/erly-crashdump.md`.
+# ADR 0002. Surface documented in crate rustdoc.
 
 [features]
 default = ["reader"]

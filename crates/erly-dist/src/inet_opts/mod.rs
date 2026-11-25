@@ -36,8 +36,8 @@
 //!   [`opts_from_term`] never coerce or fabricate: an unknown option
 //!   name, a wrong-shaped value, or an out-of-range integer surfaces as
 //!   a typed [`InetOptError`] carrying an [`erly_etf::TermDescription`]
-//!   (or the offending integer). See
-//!   `docs/stewardship/resilience.md`.
+//!   (or the offending integer). See `CONTRIBUTING.md` (resilience
+//!   discipline).
 //! - **Round-trips.** For every typed value `x`,
 //!   `InetOpt::from_term(&x.to_term()) == Ok(x)`. Verified by property
 //!   test in `tests/round_trip.rs`.
@@ -57,7 +57,7 @@
 //! `low_msgq_watermark`, `keepcnt`, `keepidle`, `keepintvl`, `header`,
 //! `read_packets`, and `user_timeout`. Exotic / rare options (raw
 //! socket opts, multicast membership, netns, bind-to-device, SCTP) are
-//! deferred honestly -- see `docs/crates/erly-dist.md`.
+//! deferred honestly -- see `erly-dist` crate docs.
 //!
 //! Reference: OTP `erts/preloaded/src/prim_inet.erl::type_opt_1/1`
 //! (the per-option value-type table) and

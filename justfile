@@ -288,7 +288,7 @@ test: _guard-cargo-target
 # `dreamvm-cli` first. Like the criterion benches, this is a measurement tool,
 # not a gate -- it spawns an external OTP toolchain and takes tens of seconds.
 # Env knobs: REPS (median over N, default 7), WARMUP, BAR, DREAM_BIN, FIXTURES.
-# See scripts/perf-throughput.sh header + docs/perf/status.md.
+# See scripts/perf-throughput.sh header.
 perf-throughput: _guard-cargo-target
     bash scripts/perf-throughput.sh
 
@@ -298,7 +298,7 @@ perf-throughput: _guard-cargo-target
 # baseline, gates bounded increments against current host and every visible
 # cgroup ancestor, and emits one versioned JSON packet. This is maintainer
 # evidence, not a gate.
-# See docs/perf/README.md for the sampling and safety boundaries.
+# See scripts/perf-process-density.py header for sampling and safety boundaries.
 perf-process-density: _guard-cargo-target
     cargo build --release -p dreamvm-cli
     python3 scripts/perf-process-density.py
@@ -473,12 +473,11 @@ _acceptance-suite:
     sweep_step "global converge under churn" 'cargo test -p dreamvm-acceptance --test global_converge --no-fail-fast -- global_cluster_survives_dist_churn_and_converges_when_gap_closes --ignored --show-output --test-threads=1'
     sweep_report "acceptance-suite"
 
-# Profile-guided-optimization release build (docs/perf/experiments/
-# pgo-release-build.md). Two-phase: an instrumented build trains on the
-# committed perf rigs + fixtures (the gate-basket shapes), then the final
-# binary is rebuilt with the merged profile. Measured: ~11-22% over the plain
-# release across pingpong/gs_pingpong/fib -- it more than erases the JIT
-# carrying cost (the PGO'd JIT binary beats the plain INTERPRETER build on
+# Profile-guided-optimization release build. Two-phase: an instrumented build
+# trains on the committed perf rigs + fixtures (the gate-basket shapes), then
+# the final binary is rebuilt with the merged profile. Measured: ~11-22% over
+# the plain release across pingpong/gs_pingpong/fib -- it more than erases the
+# JIT carrying cost (the PGO'd JIT binary beats the plain INTERPRETER build on
 # pure message-passing). Needs `rustup component add llvm-tools` (the
 # version-matched llvm-profdata; the system one may be a different LLVM).
 # ~10 min (two full release builds + training runs). The final binary is

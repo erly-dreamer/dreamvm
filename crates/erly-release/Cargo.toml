@@ -10,7 +10,7 @@ description = "OTP release artifacts (.app, .appup, .relup, .boot, sys.config, v
 
 # Layer 2: pure-Rust OTP release artifacts and Mix/rebar3/Gleam project discovery
 # (see crates/xtask/src/check_layers.rs).
-# Surface declared in `docs/crates/erly-release.md`.
+# Surface documented in crate rustdoc.
 
 [features]
 default = []

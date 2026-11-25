@@ -242,7 +242,7 @@ pub(crate) fn public_key_atoms() -> Vec<Atom> {
     // hand-written raw `openssl-sys` EVP FFI -- unsafe that this crate's
     // `unsafe_code = "forbid"` deliberately refuses for an algorithm no standard
     // OTP/Elixir/Phoenix code exercises. Deferred to the `slh-dsa` stable release;
-    // see ADR 0026 and docs/process/backlog.md.
+    // see ADR 0026 and docs/reference/otp-parity-gaps.md.
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();

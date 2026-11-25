@@ -66,8 +66,8 @@ by an OTP differential test.
 
 The `Calls` column of a `:call_memory` profile is exact. The `Words` column
 counts only heap words allocated by Erlang or Elixir bytecode. Functions that
-build their result inside a built-in function — `integer_to_binary/1`,
-`binary:copy/2`, most of `lists`, `maps`, and `sets` — report zero words on
+build their result inside a built-in function (such as `integer_to_binary/1`,
+`binary:copy/2`, and most of `lists`, `maps`, and `sets`) report zero words on
 DREAM where OTP reports the real total.
 
 Zero-word entries are dropped by `:tprof.analyze/1`, so a profile whose
@@ -213,8 +213,8 @@ mailbox grows unboundedly. Query `trace:info(Session, trace, dropped)` or
 `trace:session_info(Session)` to inspect the dropped count and configured queue
 limit.
 
-For combined BEAM scheduler, process mailbox, and attributed Rust `OriginAlloc`
-heap sampling without configuring trace sessions, run `dreamvm:top/0,1` inside
+For combined BEAM scheduler, process mailbox, and tracked native heap
+sampling without configuring trace sessions, run `dreamvm:top/0,1` inside
 the VM or `dreamvm top [--native] [--sort memory|reductions|mailbox]` from the
 CLI.
 
@@ -240,6 +240,26 @@ To remove an exact Port's current legacy trace association, clear all its flags:
 
 Use `trace:port(Session, Port, false, [all])` to clear a session association.
 The Port stays open and usable.
+
+Additional trace and inspection contracts:
+
+- **`trace:send/3` and `trace:recv/3`:** Both start unconditional
+  (`trace:info(Session, send, match_spec)` returns `true`, and replacing a
+  pattern returns `1`).
+- **`trace:session_info/1`:** Lists active sessions oldest-first with the
+  legacy session last (and local before global breakpoints when querying MFAs).
+- **`erlang:trace_delivered/1`:** Accepts `all` or a local live or dead pid and
+  delivers `{trace_delivered, Tracee, Ref}` once prior trace messages have been
+  queued; invalid targets raise `badarg`.
+- **`dbg:trace_client(ip, ...)`:** Uses DREAM's linked-in IP trace driver with
+  OTP's `[operation][size][term]` framing and a bounded queue that emits
+  coalesced drop reports under overload. When a client disconnects, the driver
+  returns cleanly to its listening state.
+- **`observer_backend` and `etop`:** Both non-GUI data collection backends
+  auto-load and work without wx.
+- **Unsupported timing/lock tools:** `cpu_timestamp` trace flags and `lcnt`
+  lock-counting instrumentation are not supported (matching a non-lock-counting
+  build).
 
 `recon` and `redbug` are community packages rather than OTP applications. Add
 them to the Mix or rebar3 project in the usual way. DREAM's standard test suite
@@ -283,3 +303,22 @@ global allocator capability.
 Profiler timing is workload evidence, not a compatibility oracle. Compare
 stable report structure and counts in tests; treat wall time and memory totals
 as measurements from the machine that produced them.
+
+## Native OS profiling on Linux (`perf`)
+
+When profiling mixed Rust and BEAM workloads (native processes, `#[bif]`
+functions, or Rustler NIFs alongside BEAM execution) on Linux, use hardware
+sampling with `perf` and frame pointers:
+
+```console
+$ CARGO_PROFILE_RELEASE_DEBUG=1 RUSTFLAGS="-C force-frame-pointers=yes" \
+    cargo build --release
+$ perf record -F 4000 -e instructions:u --call-graph fp -- ./my-app ...
+$ perf report --no-inline
+```
+
+- Always pass `--no-inline` to `perf report` on large Rust binaries with DWARF
+  debug info; inline unwinding can otherwise stall report generation or inflate
+  symbol attribution.
+- Prefer `perf` over Valgrind tools (`callgrind`, `dhat`) on Linux, because
+  Valgrind can fault on raw vDSO clock calls used by the runtime.

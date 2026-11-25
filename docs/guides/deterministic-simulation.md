@@ -70,13 +70,6 @@ during debugging or regression verification:
 $ dreamvm test --sim --pa _build/test/lib/my_app/ebin --replay counterexample.sim.cbor
 ```
 
-## Determinism hygiene in `dreamvm-core-*`
-
-`cargo xtask check-determinism-hygiene` (part of `just integrity-core` and
-`just preflight`) scans `crates/dreamvm-core-*/src/` and rejects unapproved
-ambient wall-clock (`Instant::now`, `SystemTime::now`) or unseeded OS RNG calls
-outside the explicit `RealDriver` boundary.
-
 ## Related guides
 
 - [Test from Rust](testing-from-rust.md) for single-VM `#[dreamvm_test::test(sim)]`

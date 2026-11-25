@@ -9,8 +9,8 @@ Pre-0.1 (`0.1.0-dev`) work accumulates here following reset from internal
 `0.1`–`0.7` construction tags: the unified `dreamvm-core-*` micro-core, the
 Rust and BEAM interoperability SDK, native process lifecycle, mixed-language
 assembly, embedding, examples, documentation, test-suite acceleration, and
-inside-out performance closure. See `docs/process/plan.md`,
-`docs/process/backlog.md`, and `docs/design/roadmap.md`.
+inside-out performance closure. See `docs/reference/what-works.md` and
+`docs/reference/known-limitations.md`.
 
 `persistent_term` values are now literals, as on OTP: `put/2` copies the key and
 value once into the VM's global literal pool, and `get/1,2` return that stored
@@ -1171,7 +1171,7 @@ differential-sweep BEAM-compat fixes against the pinned OTP 29.0.1.
 - **Unified single-scheduler run-loop**: a DREAM node now serves real
   workloads (HTTP/WS + cross-node dist + timers) on one scheduler thread
   without wedging. Reductions, BIF trap/resume, and the node drive loop are
-  one cohesive model; see `docs/design/scheduler/concurrency-run-loop.md`.
+  one cohesive model.
 - **BIF trap-and-resume**: blocking `gen_tcp`/`ssl` BIFs (accept/recv/send/
   connect) trap instead of `block_on`-ing the scheduler thread. They spawn a
   tokio driver task, arm a result channel, flag the trap, and return a

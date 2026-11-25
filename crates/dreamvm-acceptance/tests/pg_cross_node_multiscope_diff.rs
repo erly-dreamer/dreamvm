@@ -10,7 +10,7 @@
 //!
 //! # Why this test exists (the backlog item it settles)
 //!
-//! `docs/process/backlog.md` carried, under `### BEAM-compat divergences`, a
+//! Previously tracked under BEAM-compat divergences as a
 //! "pg per-scope host isolation -- cross-node multi-scope routing" residual.
 //! That residual described a limitation of a retired native single-wrapper
 //! substrate (only the default scope got a registered host and `CapturedSend`

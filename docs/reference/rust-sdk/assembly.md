@@ -7,10 +7,12 @@ without loose application files or an installed Erlang, Elixir, or Gleam
 runtime.
 
 The [Phoenix acceptance application](../../../acceptance/phoenix_app/) packages
-a Mix application into an assembled executable. Its selected C1 path runs
-BEAM processes. Linked application Rust functions and runtime-installed compiled Rust service
-factories support BEAM callers; see [Use Erlang and Rust](../../guides/erlang-with-rust.md). Generated
-native execution remains unavailable.
+a Mix application into an assembled executable running BEAM processes with
+Tier-1/Tier-2 Cranelift JIT (or build-time `--codegen` AOT). Linked application
+Rust functions, Rust LiveView components (see the
+[Tokenboard example](../../../examples/tokenboard/)), and runtime-installed
+compiled Rust service factories support BEAM callers; see
+[Use Erlang and Rust](../../guides/erlang-with-rust.md).
 
 If the application needs only DREAM's Rust process model, start with
 `dreamvm new --native PATH` instead. That command creates a native-only Cargo
@@ -72,10 +74,12 @@ Stock and generated runtime bundles load the raw BEAM bytes of their
 archives, as filesystem paths, `.ez` files, escripts, and explicit byte loading
 do.
 
-The bounded archive change that stores only OTP's 202 boot-selected BEAM
-entries improved startup and is now the source-pack default;
-`DREAM_EMBED_OTP_ZIP_POLICY=deflated` is the explicit compact opt-out.
-Configured and generated archives remain byte-authoritative.
+For embedded runtime archives, OTP defaults to storing its 202 boot-selected
+BEAM entries uncompressed (`DREAM_EMBED_OTP_ZIP_POLICY=boot-beams-stored`,
+with `deflated` as the explicit compact opt-out), and Elixir defaults to
+storing `ebin` entries uncompressed (`DREAM_EMBED_ELIXIR_ZIP_POLICY=ebin-stored`,
+with `deflated` as the explicit compact opt-out). Configured and generated
+archives remain byte-authoritative.
 
 DREAM's crates are not published yet. A normal source build of `dreamvm-cli`
 contains the DREAM and erly sources used by assembly. A generated application
@@ -85,19 +89,18 @@ not a previously assembled application, to run another build. See
 
 ## Assemble a Mix application
 
-Place `dream.build.toml` beside `mix.exs`:
+Place `dream.toml` beside `mix.exs`:
 
 ```toml
-[runtime]
-profile = "elixir"
+[project]
+name = "my_app"
+runtime = "elixir"
 
-[[beam_projects]]
+[[project.beam_projects]]
 kind = "mix"
 
-[native]
-crates = [
-  { name = "my-app-native", path = "native/my_app_native" },
-]
+[rust]
+manifest = "native/my_app_native/Cargo.toml"
 ```
 
 Then build the executable:
@@ -163,7 +166,7 @@ dreamvm build \
 
 `DREAM_BUILD_SCRATCH_DIR` provides the same host-level setting for scripts and
 CI. The command-line option takes precedence. This location is deliberately not
-part of `dream.build.toml`: it affects where a build runs, not what goes into
+part of `dream.toml`: it affects where a build runs, not what goes into
 the executable. DREAM does not fall back to the system temporary directory; if
 neither cache variable is available, the error explains how to choose a
 scratch directory.
@@ -238,23 +241,23 @@ runs the current executable with its `mix` command. Set `tool` only to override
 that behavior:
 
 ```toml
-[[beam_projects]]
+[[project.beam_projects]]
 kind = "mix"
 project = "apps/web"
 tool = ".mise/shims/mix"
 ```
 
 Relative project paths and tool paths containing a directory separator are
-resolved from the build manifest. A bare tool name is resolved through the
+resolved from `dream.toml`. A bare tool name is resolved through the
 original build-host `PATH` before DREAM adds its private language-tool prefix
 for producer subprocesses.
 
 Every command run by a Mix, rebar3, or Gleam producer has a 30-minute
-deadline. Set `timeout_seconds` on that `[[beam_projects]]` entry when a
+deadline. Set `timeout_seconds` on that `[[project.beam_projects]]` entry when a
 project needs a different limit:
 
 ```toml
-[[beam_projects]]
+[[project.beam_projects]]
 kind = "mix"
 timeout_seconds = 3600
 ```
@@ -284,14 +287,16 @@ contents, not Cargo features for your native crates.
 
 ### Pre-warmed boot snapshots
 
-Add `snapshot = true` under `[runtime]` (or pass `--snapshot` to `dreamvm build`)
-when the assembled executable should pre-warm its bundled modules, frozen atoms,
-literal pool, ETS tables, and quiescent actor heaps into read-only `.rodata` at
-build time:
+Set `snapshot = true` under `[build]` in `dream.toml` (the default, or pass
+`--snapshot` to `dreamvm build`) when the assembled executable should pre-warm
+its bundled modules, frozen atoms, literal pool, ETS tables, and quiescent
+actor heaps into read-only `.rodata` at build time:
 
 ```toml
-[runtime]
-profile = "otp"
+[project]
+runtime = "otp"
+
+[build]
 snapshot = true
 ```
 
@@ -334,10 +339,10 @@ name before being appended to the executable's code path.
 For rebar3:
 
 ```toml
-[runtime]
-profile = "otp"
+[project]
+runtime = "otp"
 
-[[beam_projects]]
+[[project.beam_projects]]
 kind = "rebar3"
 project = "services/catalog"
 profile = "prod"
@@ -354,10 +359,10 @@ and load changed source and `priv` content ahead of the bundle.
 For Gleam:
 
 ```toml
-[runtime]
-profile = "otp"
+[project]
+runtime = "otp"
 
-[[beam_projects]]
+[[project.beam_projects]]
 kind = "gleam"
 project = "services/rules"
 ```
@@ -378,19 +383,19 @@ because those tools produced its application archives.
 
 ## Embed already-built applications
 
-Use `[[applications]]` when another build step already produced ordinary OTP
+Use `[[project.applications]]` when another build step already produced ordinary OTP
 application trees:
 
 ```toml
-[runtime]
-profile = "otp"
+[project]
+runtime = "otp"
 
-[[applications]]
+[[project.applications]]
 name = "my_app"
 version = "1.2.3"
 path = "_build/prod/lib/my_app"
 
-[[applications]]
+[[project.applications]]
 name = "my_dependency"
 version = "2.0.0"
 path = "_build/prod/lib/my_dependency"
@@ -409,11 +414,20 @@ as `src/`, `test/`, or `doc/`. Application code can read bundled files with
 `prim_file` calls. Metadata reads through `file:read_file_info/1,2`,
 `file:read_link_info/1,2`, `erl_prim_loader:read_file_info/1`, `File.stat/1`,
 and `filelib` report the archive's exact size, file type, and mode. Bundles do
-not contain symlinks, so their stat and lstat results agree. An archive is not
-a host filesystem: access is `read`, unavailable timestamps are `undefined`,
-and host-only identity fields are zero.
+not contain symlinks, so their stat and lstat results agree. An archive is not a host filesystem: access is `read`, unavailable timestamps
+are `undefined`, and host-only identity fields are zero.
 `code:priv_dir/1` returns the virtual `priv` path used by those functions. No
 extraction beside the executable is required.
+
+Bundled-asset file and `sendfile` error contracts:
+
+- Opening a bundled asset for write or append returns `{error, eacces}`.
+- Writing to or truncating an open bundled descriptor returns `{error, ebadf}`.
+- Calling `prim_file:read_handle_info_nif/1` on a bundled descriptor returns
+  `{error, enotsup}`.
+- Passing a closed raw handle or negative offset to `socket:sendfile` or
+  `prim_file:get_handle_nif/1` returns `{error, einval}` (`{error, badarg}`
+  from `prim_inet:sendfile/4`).
 
 The packer rejects overlapping roots, symlinks, path traversal, native
 libraries, executable ports, and duplicate application identities. It
@@ -463,56 +477,40 @@ read the source tree, application output, or host language installation.
 
 ## Link native Rust crates
 
-Every `[native].crates` entry names one Cargo package and exactly one source:
+In unified `dream.toml`, `Cargo.toml` and `Cargo.lock` own the Rust dependency
+graph while `[rust]` controls Cargo invocation (`manifest`, `packages`,
+`features`, `default_features`, `cargo_profile`, `build_tool`, `rustflags`, and
+`companion_modules`; see the
+[unified configuration reference](../configuration.md#rust)):
 
 ```toml
-[native]
-crates = [
-  { name = "hex_package_native", version = "1.3.0" },
-  { name = "git_package_native", git = "https://example.com/native.git", rev = "abc123" },
-  { name = "local_native", path = "native/local_native" },
-]
-```
+[project]
+name = "my_app"
+runtime = "elixir"
 
-Paths are relative to `dream.build.toml`. Cargo resolves registry requirements
-and transitive dependencies into `dream.build.lock`; use a Git `rev` when the
-source must be pinned. The generated binary links each listed crate and collects its `#[bif]`
-registrations. Native functions become callable through the ordinary runtime
-provider table; NIF wrappers must complete their module load transaction.
-
-Enable a native crate's opt-in Cargo features in the same entry:
-
-```toml
-[native]
-crates = [
-  { name = "document_rules", version = "1.3.0", default_features = false, features = ["unicode"] },
-]
-```
-
-`default_features` defaults to `true`, matching Cargo. Feature names may not
-be empty or repeated. The manifest hash reported by `dreamvm:build_info/0`
-distinguishes artifacts assembled with different feature selections.
-
-To link a high-level Rustler 0.37.4 crate that stays within DREAM's supported
-compatibility subset, set `rustler_shim = true` on that crate entry:
-
-```toml
-[runtime]
-profile = "elixir"
-
-[[beam_projects]]
+[[project.beam_projects]]
 kind = "mix"
 
-[native]
-crates = [
-  { name = "ported-nif-rustler", path = "native/rustler", rustler_shim = true },
-]
+[rust]
+manifest = "native/local_native/Cargo.toml"
+default_features = false
+features = ["unicode"]
 ```
 
-The generated Cargo project can patch that crate's `rustler` dependency to
-DREAM's shim. The [ported-NIF directory](../../../examples/ported-nif/) retains
-the stock BEAM Rustler oracle; it no longer builds a DREAM port. Linked Rust callbacks execute through the shim after their wrapper commits
-`load_nif/2`. The general C NIF ABI and dynamic NIF libraries are not supported.
+When the linked Cargo crate depends on `rustler` (`0.37.4`), `dreamvm build`
+patches its `rustler` dependency to DREAM's source shim automatically (legacy
+`dream.build.toml` manifests mark the same crate entry with
+`rustler_shim = true`). The [ported-NIF example](../../../examples/ported-nif/)
+assembles an unchanged Rustler crate via `examples/ported-nif/dream.toml` and
+compares it directly against stock OTP. Linked Rust callbacks execute through
+the shim after their wrapper commits `load_nif/2`. The general C NIF ABI and
+dynamic NIF libraries are not supported.
+
+The generated binary links each selected crate and collects its `#[bif]`
+registrations. Native functions become callable through the ordinary runtime
+provider table; NIF wrappers must complete their module load transaction. The
+manifest hash reported by `dreamvm:build_info/0` distinguishes artifacts
+assembled with different feature selections.
 
 Native crates run in the same process and address space as the VM. Treat their
 entire Cargo dependency graph as trusted code. Assembly does not sandbox them.
@@ -534,12 +532,12 @@ application code must not use this mechanism to reach runtime internals.
 
 Assembly puts application modules, `.app` metadata, and `priv` resources on the
 code path. It does not start the applications merely because they are bundled.
-Start them through the normal OTP application controller. For a daemon, use a
-runtime configuration:
+Start them through the normal OTP application controller. For a daemon, list
+them under `[project] start_apps` in `dream.toml`:
 
 ```toml
 # dream.toml
-[boot]
+[project]
 start_apps = ["my_app"]
 ```
 
@@ -548,11 +546,12 @@ start_apps = ["my_app"]
 ```
 
 The repeatable `--start APP` daemon option is the command-line equivalent.
-Runtime configuration and secrets remain separate from `dream.build.toml` and
-are not embedded automatically.
+Deployment secrets and operator overrides (`--config`, `DREAM_CONFIG`,
+`dream.local.toml`) remain separate from the assembled binary and are not
+embedded automatically.
 
 For development, keep using filesystem code paths such as `-pa`, `-pz`,
-`ERL_LIBS`, or `[code].paths` in `dream.toml`. They take precedence over the
+`ERL_LIBS`, or `[project] code_paths` in `dream.toml`. They take precedence over the
 bundled baseline. An assembled Elixir application can run its normal Mix tasks
 directly:
 
@@ -669,8 +668,6 @@ limits.
 
 ## Current limitations
 
-- Generated BEAM-native machine code remains an internal capability. Linked
-  Rust callbacks use the ordinary interpreter and scheduler boundary.
 - DREAM's crates and release binaries are not published yet, so assembly starts
   from a source-built distribution executable carrying the compilation bundle.
 - Pinned rebar3 and Gleam releases have checked acquisition and offline cache

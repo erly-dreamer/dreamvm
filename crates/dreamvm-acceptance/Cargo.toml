@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 description = "Whole-system acceptance support for DREAM clusters and mixed Rust/BEAM applications"
 
-# Test-infra crate (ADR 0005 justification in docs/crates/dreamvm-acceptance.md):
+# Test-infra crate (ADR 0005 justification in crate docs):
 # it links no runtime crate into a shipped artifact -- the OS-process suite
 # drives the real `dreamvm-cli` *binary* and speaks the wire over real sockets;
 # the in-process oracles consume runtime crates strictly as test-only

@@ -10,7 +10,8 @@ main(_) ->
     Pr = fun(K, V) -> io:format("~s=~ts~n", [K, io_lib:print(V, 1, 1 bsl 30, -1)]) end,
     %% Rows that crash the OTP 29.0.5 emulator itself, so they have no oracle:
     %% shape_016 aborts in size_object ("bad tag for 0x100"), and a {trace, _, _}
-    %% or {trace, _, _, _} body segfaults. See docs/process/upstream-issues.md.
+    %% or {trace, _, _, _} body segfaults (upstream OTP 29 crash; see
+    %% docs/reference/otp-parity-gaps.md).
     OtpCrashes = ["shape_016", "trace_body_trace_003", "trace_body_trace_004"],
     Run = fun(Group, Cases) ->
         lists:foldl(

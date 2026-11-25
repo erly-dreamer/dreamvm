@@ -59,13 +59,13 @@ per-operation semantics, each subsystem has a contract page:
 | Observability | [Guide](../guides/observability.md) | [Contract](../reference/rust-sdk/observability.md) |
 | Performance | [Guide](../guides/performance.md) | [Contract](../reference/rust-sdk/performance.md) |
 
-- [Rustler or DREAM-native?](../guides/rustler-vs-native.md): choosing a
-  native surface.
+- [Migrating Rustler NIFs](../guides/migrating-nifs.md): choosing between
+  DREAM-native functions and the Rustler shim.
 - [Rust process recipes](../guides/cookbook.md): focused process,
   messaging, and embedding patterns.
 
 ## Deeper reading
 
-The [architecture overview](../design/architecture.md) and
-[architecture decisions](../decisions/README.md) explain DREAM's internals.
-They are useful once the concepts above are clear.
+See [OTP implementation differences](../reference/otp-implementation-differences.md)
+and [What works today](../reference/what-works.md) for concrete runtime details
+and verified scenarios.

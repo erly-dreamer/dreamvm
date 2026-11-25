@@ -4,7 +4,7 @@
 //! value, or an out-of-range integer surfaces as a typed
 //! [`InetOptError`] rather than a coerced or fabricated value. This
 //! follows the no-fabrication discipline in
-//! `docs/stewardship/resilience.md` -- the argument "OTP never sends
+//! `CONTRIBUTING.md` -- the argument "OTP never sends
 //! this today" does not license silently keeping going.
 
 pub use erly_etf::TermDescription;

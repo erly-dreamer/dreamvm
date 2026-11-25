@@ -80,5 +80,5 @@ $ dreamvm config effective --locked --json
 ## Related reading
 
 - [Unified `dream.toml` configuration reference](../reference/configuration.md)
-- [Building and deploying](building-and-deploying.md)
+- [Application assembly](assembly.md)
 - [`dreamvm` command reference](../reference/dreamvm-cli.md)

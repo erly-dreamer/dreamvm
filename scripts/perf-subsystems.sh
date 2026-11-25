@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # perf-subsystems.sh -- compare networking, codec, timer, and counter paths on
-# DREAM and the pinned OTP release. See docs/perf/subsystem-measurements.md.
+# DREAM and the pinned OTP release.
 #
 # Each row drives both VMs through `erl -noshell -eval` with the same input and
 # checks one comparable answer before measuring it. Boot counters are measured
@@ -11,7 +11,7 @@
 # counters; instructions are more stable under incidental host load, while a
 # larger cycle gap can point to allocation or cache stalls.
 #
-# CROSS-VM COMPARABILITY RULES (docs/perf/quiet-host-measurement.md)
+# CROSS-VM COMPARABILITY RULES (quiet host, pinned cores, frozen release binaries)
 #   - OTP runs `+S N +sbwt none` (busy-wait off; unpinned busy-wait inflates
 #     OTP cycles). DREAM runs its default config (idle workers park).
 #   - Boot subtraction per (VM, +S level); counters subtract linearly.

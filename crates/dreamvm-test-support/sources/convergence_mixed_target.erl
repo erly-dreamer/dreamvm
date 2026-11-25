@@ -1,5 +1,5 @@
 %% The application-shaped mixed-loop target for the process contract in
-%% docs/design/process/rust-beam-process-convergence.md, covering a mixed
+%% docs/reference/rust-sdk/process-homes.md (ADR 0045), covering a mixed
 %% Rust loop and a yielding or receiving BEAM target.
 %%
 %% This module is BOTH halves' BEAM side. `run/0` is a pure-BEAM differential

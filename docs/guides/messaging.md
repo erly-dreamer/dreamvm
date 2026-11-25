@@ -9,11 +9,11 @@ looks like from the BEAM side.
 
 DREAM uses the same three shapes OTP does, and they mean the same things:
 
-- **Call** — a synchronous request. The caller waits for a reply and gets a
+- **Call:** a synchronous request. The caller waits for a reply and gets a
   typed value back. Wire shape: `{'$gen_call', From, Msg}`.
-- **Cast** — fire-and-forget. The caller returns as soon as the message is
+- **Cast:** fire-and-forget. The caller returns as soon as the message is
   queued. Wire shape: `{'$gen_cast', Msg}`.
-- **Info** — a plain message with no envelope at all. Whatever term you sent
+- **Info:** a plain message with no envelope at all. Whatever term you sent
   lands in the mailbox as-is.
 
 An Elixir `GenServer.call/2` and a Rust `call_blocking` produce the identical
@@ -90,8 +90,8 @@ fn send_cast(worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `cast_blocking` returns once the VM has queued the message. Success means the
-message is on its way to the mailbox, not that anything has processed it — the
-same guarantee Erlang's `!` gives.
+message is on its way to the mailbox, not that anything has processed it (the
+same guarantee Erlang's `!` gives).
 
 ## Info messages
 
@@ -182,7 +182,7 @@ current-thread runtime, a DREAM scheduler thread, or a fiber it panics.
 
 ## What to read next
 
-- [Messages and terms](messages-and-terms.md) — how a Rust type becomes a term.
-- [Errors and process lifecycle](errors-and-lifecycle.md) — `Delivery::Down`
+- [Messages and terms](messages-and-terms.md): how a Rust type becomes a term.
+- [Errors and process lifecycle](errors-and-lifecycle.md): `Delivery::Down`
   and `Delivery::Exit` in context.
-- [Process homes](process-homes.md) — which receive API each home offers.
+- [Process homes](process-homes.md): which receive API each home offers.

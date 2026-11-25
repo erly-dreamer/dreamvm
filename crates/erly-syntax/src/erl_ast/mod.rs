@@ -133,7 +133,7 @@ pub use type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr, TypeR
 // `pub(crate)` items.  Wrapping every expression test in a full
 // `{function, ...}` wrapper form is busywork without payoff.
 // Downgrading to `pub(crate)` and moving the tests inline is
-// tracked as an open question in `docs/crates/erly-syntax.md`.
+// tracked as an open question in `erly-syntax`.
 #[doc(hidden)]
 pub use parse_expr::{parse_clause, parse_expr};
 #[doc(hidden)]

@@ -11,8 +11,8 @@
 #   C NIFs they replace. A ported surface grossly slower than its C NIF is a
 #   no-surprises violation on any workload using it (backlog "NIF-surface perf
 #   floor", ADR 0023). This rig measures each surface end to end through BOTH
-#   VMs and reports the ratio; it GATES nothing -- verdict adjudication lives in
-#   `docs/perf/status.md`.
+#   VMs and reports the ratio; it GATES nothing -- verdict adjudication tracks
+#   the maintained quiet-host baseline.
 #
 #   Each row drives both VMs through the SAME `nif_perf.beam` (compiled fresh
 #   from scripts/perf-rigs/nif_perf.erl by the pinned erlc, so both VMs execute

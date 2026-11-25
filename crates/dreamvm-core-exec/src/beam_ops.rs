@@ -4457,7 +4457,7 @@ fn lambda_entry_breakpoints(
 /// call's caller. A handler module that is not loaded, or does not export
 /// `breakpoint/3`, raises `undef` for `mfa`, as the emulator's
 /// `i_debug_breakpoint` does; it is not loaded on demand. (The pinned OTP's JIT
-/// crashes there instead; see `docs/process/upstream-issues.md`.) `frame_pushed`
+/// crashes there instead (OTP 29 `emit_debug_bp` segfault).) `frame_pushed`
 /// says the call has already pushed its return frame, which the `undef` drops
 /// so the trace names the caller once.
 #[cold]

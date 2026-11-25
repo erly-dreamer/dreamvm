@@ -18,9 +18,9 @@ and accurate. Landed behavior must also satisfy the standing project rules:
 - performance claims meet the measured bar in
   [performance.md](performance.md).
 
-The [roadmap](../design/roadmap.md) owns milestone outcomes. The
-[plan](../process/plan.md) owns current direction, and the
-[backlog](../process/backlog.md) owns durable unfinished work.
+[What works today](../reference/what-works.md) summarizes verified user-visible
+workflows, while [OTP parity gaps](../reference/otp-parity-gaps.md) and
+[Known limitations](../reference/known-limitations.md) record remaining gaps.
 
 ## Out of domain
 

@@ -1,8 +1,8 @@
 %% tls_acceptor_failed_handshake_liveness.erl
 %%
 %% Regression fixture for the persistent-TLS-acceptor liveness bug
-%% (docs/process/backlog.md: "Persistent TLS acceptor wedges after a client
-%% aborts the handshake"). A server that loops
+%% ("Persistent TLS acceptor wedges after a client aborts the handshake").
+%% A server that loops
 %% `ssl:transport_accept/2` -> `ssl:handshake/2` must keep accepting NEW
 %% connections after one client FAILS the handshake. The diagnosed defect: the
 %% failed-handshake trap completes but does not re-drive the parked acceptor, so

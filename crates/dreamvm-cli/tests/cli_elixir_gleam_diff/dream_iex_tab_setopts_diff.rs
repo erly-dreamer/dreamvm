@@ -1,6 +1,6 @@
 //! Differential regression for the interactive `iex` TAB-completion FREEZE.
 //!
-//! Symptom (filed top-priority in `docs/process/backlog.md`): pressing TAB in
+//! Symptom: pressing TAB in
 //! `iex` on DREAM locked the VM. A prior lane traced the group process and saw
 //! the wedge at `edlin:edit/5 -> string:to_graphemes/1`, but that was a red
 //! herring (the redraw path is fine -- it matches OTP byte-for-byte on every

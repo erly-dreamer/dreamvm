@@ -16,7 +16,7 @@
 //!
 //! A marked function whose process has no loaded handler exporting
 //! `breakpoint/3` crashes the pinned OTP's JIT emulator
-//! (`docs/process/upstream-issues.md`). DREAM raises `undef` for the marked
+//! (OTP 29 x86 JIT segfault in `emit_debug_bp`). DREAM raises `undef` for the marked
 //! function there, as OTP's own emulator loop does (`i_debug_breakpoint` in
 //! `erts/emulator/beam/emu/trace_instrs.tab`); the last test pins that.
 

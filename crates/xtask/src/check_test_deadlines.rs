@@ -104,7 +104,7 @@ use std::time::Duration;
 ///
 /// These are not exceptions to the rule; they are the backlog this check was
 /// written from. Each was found by the scan that motivated the check, measured
-/// in a debug build, and queued in `docs/process/backlog.md`. The check fails
+/// in a debug build, and queued in the project backlog. The check fails
 /// on a waiver that has become unnecessary, so the list cannot outlive the
 /// work, and deleting a name is the last step of fixing one.
 ///
@@ -213,7 +213,7 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
     if problems.is_empty() {
         eprintln!(
             "check-test-deadlines: {scanned} runnable test(s); every internal deadline can \
-             fire before its nextest cap ({} waived, see docs/process/backlog.md)",
+             fire before its nextest cap ({} waived; see check_test_deadlines.rs)",
             WAIVED.len()
         );
         return Ok(());

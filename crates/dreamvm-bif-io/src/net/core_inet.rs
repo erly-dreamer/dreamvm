@@ -6332,7 +6332,7 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
             match res.domain {
                 libc::AF_INET => num_dinet += 1,
                 // OTP's `esock_inc_socket` counts AF_LOCAL under numDomainInet6,
-                // so `num_dlocal` stays zero (docs/process/upstream-issues.md).
+                // so `num_dlocal` stays zero (OTP 29 `prim_socket_nif.c` bug).
                 libc::AF_INET6 | libc::AF_UNIX => num_dinet6 += 1,
                 _ => {}
             }

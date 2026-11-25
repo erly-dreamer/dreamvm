@@ -6,10 +6,9 @@
 #   Runs DREAM under sustained, varied churn on the default build and surfaces
 #   stability / correctness defects that only appear under
 #   load: memory leaks, GC corruption, lost messages, lost DOWN/EXIT signals,
-#   scheduler wedges, and process-table leaks. See
-#   `docs/process/stress-soak-plan.md` for the runbook and the limits of this
-#   rig. It exercises committed `.beam` fixtures through `dreamvm run`, so it
-#   runs in minutes and needs no cluster.
+#   scheduler wedges, and process-table leaks. This is a manual VM-core churn
+#   soak rig (not part of preflight). It exercises committed `.beam` fixtures
+#   through `dreamvm run`, so it runs in minutes and needs no cluster.
 #
 # WORKLOADS (all committed `.beam` fixtures, same input on DREAM and OTP)
 #   1. spawn churn      soak_spawn_churn:run/2  -- millions of short-lived

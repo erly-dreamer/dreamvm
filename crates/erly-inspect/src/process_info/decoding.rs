@@ -744,7 +744,7 @@ fn decode_monitors(t: &Term, call: &'static str) -> Result<Vec<MonitorTarget>, P
                 out.push(MonitorTarget::TimeOffset(payload));
             }
             _ => {
-                // Unknown monitor type tag. Per `docs/stewardship/ecosystem-citizenship.md`
+                // Unknown monitor type tag. Per `CONTRIBUTING.md` (no fabrication /
                 // ("no silent OTP-version drift"), fail loud rather than dropping
                 // the entry: the tag is the discriminant, so swallowing it would
                 // hide a new OTP-side variant. `Item::Monitors` plus the tag term

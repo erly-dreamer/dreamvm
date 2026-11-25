@@ -155,8 +155,8 @@ Use `--pa DIR` to prepend an `ebin` directory to the code path and `--pz DIR`
 to append one, as `erl -pa` and `-pz` do: modules the function calls load from
 them on first use. Both options may be repeated, and the first `--pa` directory
 given comes first. A directory with modules named like OTP's belongs on `--pz`,
-so it cannot shadow the modules OTP boots. `ERL_LIBS` and `[code].paths` in
-[`dream.toml`](dream-toml-schema.md) can also supply code paths. Like `daemon`,
+so it cannot shadow the modules OTP boots. `ERL_LIBS` and `[project] code_paths` in
+[`dream.toml`](configuration.md) can also supply code paths. Like `daemon`,
 `run` reads `dream.toml` from the current directory when `--config` is omitted;
 pass `--config FILE` to name another one.
 
@@ -207,7 +207,7 @@ Common options include:
 
 The full command also covers release discovery, code paths, distribution
 ports, logging, crashdumps, and shell startup. See `dreamvm daemon --help` and
-the [`dream.toml` reference](dream-toml-schema.md).
+the [unified `dream.toml` configuration reference](configuration.md).
 
 A named noninteractive daemon without `--boot` opens distribution before
 starting applications, so application startup can synchronize with peers. A
@@ -219,7 +219,7 @@ dotted host, so `-sname n@127.0.0.1` is refused at startup with `Can't set short
 node name!` and exit status 1, the same way Erlang refuses it. Use `-name` for a
 dotted host.
 A host without a dot is valid under either domain. A name supplied without
-choosing a domain (`node` in `dream.toml`, or `DREAM_NODE`) takes its domain
+choosing a domain (`[node] name` in `dream.toml`, or `DREAM_NODE`) takes its domain
 from the name itself, so a dotted host there selects long names rather than
 being refused. `dreamvm daemon --name` always selects long names, which accept
 both.
@@ -441,7 +441,17 @@ $ dreamvm erl -compile src/example.erl
 strings. For example, `dreamvm erl -S project_tool main check --verbose` calls
 `project_tool:main(["check", "--verbose"])` with no interactive shell.
 
+Local interactive `dreamvm erl` and `dreamvm iex` sessions run OTP's `user_drv`,
+`group`, and line editor over native `prim_tty`, supporting the Ctrl-C BREAK
+menu, `SIGWINCH` terminal resize, and `SIGTSTP`/`SIGCONT` job control. Non-TTY
+and headless runs register `dreamvm_user_io` as `user` and `standard_error`
+unless an explicit `-user` option is supplied.
+
 Erlang and IEx shells may act as either side of a remote shell connection:
+DREAM works as a target for stock `erl -name client@host -remsh dreamvm@host`
+as well as a client. Omitting `-name` or `-sname` on the client lets the target
+assign a hidden dynamic node name during the distribution handshake (matching
+OTP 23+):
 
 ```console
 $ dreamvm erl --cookie local-dev -- -remsh api@127.0.0.1
@@ -548,7 +558,7 @@ builds enable ThinLTO (`lto = "thin"`) by default. When `[rust]
 companion_modules` is set in `dream.toml`, `dreamvm build` synthesizes and
 packs matching companion `.beam` discovery stubs for linked `#[bif]` exports.
 
-See [Building and deploying](../guides/building-and-deploying.md) and the
+See [Application assembly](../guides/assembly.md) and the
 [unified configuration reference](configuration.md) for the manifest schema,
 runtime profiles, Cargo feature presets, and deployment workflow.
 
@@ -708,12 +718,12 @@ $ dreamvm top --grains --node api@127.0.0.1 --cookie local-dev
 $ dreamvm top --native --sort mailbox --json --dump erl_crash.dump.cbor
 ```
 
-`dreamvm top` renders scheduler run queues, combined VM and attributed Rust
-(`OriginAlloc`) memory totals, and process rows sorted by `reductions`,
+`dreamvm top` renders scheduler run queues, combined VM and tracked native
+heap memory totals, and process rows sorted by `reductions`,
 `memory`, or `mailbox`. Pass `--native` to restrict rows to native Rust
 processes, `--grains` on a live local or `--node` VM to inspect virtual-actor
 (`dreamvm::grain` and `:dreamvm_grain`) residency, forwarder stubs, activation
-and passivation totals, fast-lane `[RawWord]` vs. portable ETF restore counts,
+and passivation totals, fast-lane binary snapshot vs. portable ETF restore counts,
 activation semaphore queue depth, active durable reminders, `StaleEpoch` and
 quorum-lease kills, and hot grains (offline `--dump` files do not carry grain
 host counters), `--node` (with `--cookie`, `--epmd-address`, and `--name`) to

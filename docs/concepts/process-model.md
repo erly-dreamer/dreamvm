@@ -31,9 +31,9 @@ instead.
 
 The reasoning goes:
 
-1. Some errors are part of the protocol — a bad password, a missing record. The
+1. Some errors are part of the protocol: a bad password, a missing record. The
    caller has a real response, so return a `Result`.
-2. Some errors mean an assumption broke — a state machine in an impossible
+2. Some errors mean an assumption broke: a state machine in an impossible
    state, a dependency failing in a way retrying will not fix. The local code
    has no better response than starting over.
 3. Threading category 2 upward produces error-handling code at every layer that
@@ -73,12 +73,32 @@ are immutable. The rule holds where it has to.
 Mailboxes are unbounded, which trades a failure for a symptom: a process that
 receives faster than it consumes accumulates rather than crashing. That is
 usually the right default and occasionally the thing that eats your memory, so
-mailbox depth is worth watching.
+mailbox depth is worth watching. See
+[VM tuning](../reference/operations/vm-tuning.md) for `max_heap_size` limits
+and `message_queue_data` (`on_heap` vs. `off_heap`) mailbox memory controls.
+
+## Message, signal, and priority ordering
+
+Ordinary messages and control signals share one causal arrival order per
+sender-receiver pair. If a linked exit signal arrives before an ordinary
+message on a process that traps exits, the converted `{'EXIT', From, Reason}`
+message stays ahead of that ordinary message in the mailbox rather than moving
+to the tail. The same causal ordering applies to monitor `'DOWN'` notifications
+and messages sent after the monitored exit.
+
+Two BEAM priority rules refine ordinary FIFO order:
+
+- **Direct `kill` preemption:** an untrappable `exit(Pid, kill)` vetoes further
+  execution of the target while earlier signals already in transit settle in
+  arrival order.
+- **EEP-76 priority lane:** priority messages (delivered through a priority
+  alias, priority monitor, or priority link) enter a dedicated FIFO lane that
+  `receive` scans ahead of ordinary mail.
 
 ## What DREAM adds
 
-DREAM's extension is that a native Rust process gets all of this — pid,
-mailbox, links, monitors, supervision — rather than an approximation of it.
+DREAM's extension is that a native Rust process gets all of this (pid,
+mailbox, links, monitors, and supervision) rather than an approximation of it.
 BEAM code calling a Rust service uses the ordinary `gen_server` protocol, and a
 supervisor restarting one has no special case for it.
 

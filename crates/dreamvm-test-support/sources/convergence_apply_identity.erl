@@ -1,5 +1,5 @@
 %% Pinned-OTP reference for the "Applying identity" semantics under the
-%% process contract in docs/design/process/rust-beam-process-convergence.md.
+%% same-pid process contract in docs/reference/rust-sdk/process-homes.md (ADR 0045).
 %%
 %% ADR 0045 selects "ordinary same-pid MFA and fun invocation from a live
 %% native process". This fixture is the pure-BEAM statement of what "same pid"

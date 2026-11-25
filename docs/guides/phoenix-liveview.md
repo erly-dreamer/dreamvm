@@ -215,6 +215,8 @@ see [Use Erlang and Rust](erlang-with-rust.md). Use a service when Rust should
 own its receive loop and service state. A Rust LiveView instead supplies
 callbacks to Phoenix while its socket retains the assigns.
 
-See [known limitations](../reference/known-limitations.md) before a production
-trial, and [What works today](../reference/what-works.md) for the checked
-scenarios.
+See the [Rust LiveView SDK reference](../reference/rust-sdk/liveview.md) for
+exact template allowlists, default phase admission budgets, `InternalRoute`
+rules, and `HostProtocol` contracts, [known limitations](../reference/known-limitations.md)
+before a production trial, and [What works today](../reference/what-works.md)
+for the checked scenarios.

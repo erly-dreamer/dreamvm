@@ -275,7 +275,7 @@ fn update_keys_tls13_rekeys_and_data_flows() {
 /// `{key_update, update_not_requested}` to `tls_sender`, which rejects it and
 /// exits the calling process. DREAM runs the same `ssl` code, so the caller
 /// must crash the same way: no `update` line, and the same `tls_sender`
-/// termination report. (Reported upstream; see `docs/process/upstream-issues.md`.)
+/// termination report. (Known upstream OTP 29 TLS 1.2 KeyUpdate crash.)
 #[test]
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
 fn update_keys_tls12_crashes_the_caller_like_otp() {

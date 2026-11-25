@@ -20,8 +20,8 @@
 //! `Code.string_to_quoted_with_comments` returns comment metadata as an
 //! atom-keyed map (`%{line:, column:, text:, ...}`). OTP iterates atom-keyed
 //! flatmaps in atom-table-index (interning) order, which is non-portable and
-//! has no deterministic oracle (see the "Map iteration order is NOT a
-//! BEAM-compat bug" entry in `docs/process/backlog.md`, re-verified against
+//! has no deterministic oracle (map iteration order is unspecified in OTP; see
+//! `docs/reference/otp-implementation-differences.md`, re-verified against
 //! the `erts_cmp_flatmap_keys` C source). The probe sorts the comment map's
 //! `Map.to_list` before comparison so this known, adjudicated divergence does
 //! not leak into the test. Every other probe in the battery is byte-identical

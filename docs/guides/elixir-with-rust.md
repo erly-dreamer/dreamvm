@@ -2,23 +2,54 @@
 
 DREAM runs Elixir applications and exposes a Rust SDK for embedding the VM.
 Rust can call Elixir through typed imports or eval, and Elixir can call Rust
-services through the ordinary `GenServer.call` protocol. Linked `#[bif]`
-functions also let Elixir call short Rust operations directly; see
-[Call Rust from BEAM code](calling-rust-from-beam.md).
+services through the ordinary `GenServer.call/2` protocol. Linked `#[bif]`
+functions and supported Rustler 0.37.4 crates also let Elixir call Rust
+functions directly; see [Call Rust from BEAM code](calling-rust-from-beam.md).
 
-## Run Elixir from a Rust application
+## Assemble a Mix application with `dream.toml`
 
-Start with [Embedded Elixir](../../examples/embedded-elixir/). It shows a Rust
-application loading Elixir code, calling it, and reloading a module. For a
-smaller call example, use [Calling BEAM](../../examples/calling-beam/).
+Add a unified `dream.toml` at your Mix project root (or run `dreamvm init` to
+generate one automatically):
 
-An existing Mix application can be packaged into an executable with
-`dreamvm build`. The [Phoenix application](../../acceptance/phoenix_app/) is
-the checked BEAM-only assembly path; [Application assembly](assembly.md)
-explains its manifest and runtime profile.
+```toml
+[project]
+name = "my_app"
+runtime = "elixir"
+beam = { kind = "mix" }
+start_apps = ["my_app"]
 
-During daily development, run `dreamvm dev` (or `dreamvm iex -S mix`) in the Mix
-project directory without writing a `dream.build.toml` first. DREAM intercepts
+[rust]
+companion_modules = ["Elixir.MyApp.Native"]
+
+[build]
+codegen = "jit"
+snapshot = true
+```
+
+Build and run the self-contained executable:
+
+```console
+dreamvm build --locked --output dist/my_app
+./dist/my_app daemon --start my_app
+```
+
+When `[rust]` omits `manifest`, `dreamvm build` auto-discovers
+`native/Cargo.toml`, `native/service/Cargo.toml`, or root `Cargo.toml` and
+links crates that depend on `dreamvm`, `dreamvm-liveview`, or `rustler`. The
+[Phoenix acceptance application](../../acceptance/phoenix_app/) demonstrates a
+full BEAM-only Mix assembly, and [Ported NIF](../../examples/ported-nif/)
+demonstrates a Mix application with a statically linked Rustler crate. See
+[Application assembly](assembly.md).
+
+## Run Elixir from a Rust host and iterate with `dreamvm dev`
+
+To embed Elixir inside a Rust binary, start with
+[Embedded Elixir](../../examples/embedded-elixir/), which loads Elixir code,
+calls it, and reloads a module live. For a smaller call example, see
+[Calling BEAM](../../examples/calling-beam/).
+
+During daily development, run `dreamvm dev` (or `dreamvm iex -S mix`) in the
+Mix project directory without writing a `dream.toml` first. DREAM intercepts
 `:erlang.load_nif/2` for local `native/*` Rustler crates, compiles them against
 its safe Rustler compatibility shim, and hot-reloads edits to `.ex`, `.heex`,
 `native/*/src/*.rs`, `config/*.exs`, and `mix.exs` dependencies in place; see
@@ -48,16 +79,26 @@ scheduler metrics with `dreamvm top`.
 A runtime-installed Rust service factory can participate in an Elixir
 supervision tree. Its child start function calls
 `:dreamvm.spawn_native(type, arguments, name)`, which returns `{:ok, pid}`
-after initialization and readiness and links the child to its caller. The
-runtime must supply the named factory. See
-[Start a compiled Rust service](erlang-with-rust.md#start-a-compiled-rust-service-from-erlang)
+after initialization and readiness and links the child to its caller:
+
+```elixir
+children = [
+  %{
+    id: :price_engine,
+    start: {:dreamvm, :spawn_native, [:price_engine_factory, [factor: 2], :price_engine]}
+  }
+]
+```
+
+See [Start a compiled Rust service](erlang-with-rust.md#start-a-compiled-rust-service-from-erlang)
 for arguments and failure results, and [Supervision](supervision.md) for child
 lifecycle rules.
 
 ## Test compatibility
 
-Use the same Elixir input against pinned OTP and DREAM. The
-[Phoenix acceptance suite](acceptance-testing.md) checks real endpoints,
-LiveView wire behavior, distribution, and code reload. For a single BEAM
-function called from Rust, [Test from Rust](testing-from-rust.md) shows the
-fixture and oracle pattern.
+Run ExUnit on DREAM with `dreamvm mix test` and compare against the pinned OTP
+release on the same inputs. The [acceptance testing guide](acceptance-testing.md)
+covers full-stack Phoenix endpoints, LiveView wire behavior, distribution, and
+code reload. For Rust-side tests calling BEAM modules, see
+[Test from Rust](testing-from-rust.md); for BEAM-side suites, see
+[Test from BEAM](testing-from-beam.md).

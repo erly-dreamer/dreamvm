@@ -6,7 +6,7 @@ crashdumps. This page describes the current operator surface and its limits.
 
 For symptom-driven troubleshooting, start with the
 [diagnostic runbook](diagnostics.md). Configuration fields are documented
-in the [`dream.toml` reference](../dream-toml-schema.md).
+in the [unified `dream.toml` configuration reference](../configuration.md).
 
 ## Runtime logs
 
@@ -42,7 +42,7 @@ Use `DREAM_LOG` for per-target filtering. It takes precedence over `RUST_LOG`,
 which lets an embedding application keep its own Rust logging policy:
 
 ```console
-$ DREAM_LOG='dreamvm_sched=debug,dreamvm_distribution::dist_send=trace' \
+$ DREAM_LOG='dreamvm_host_runtime=debug,dreamvm_cluster=trace' \
     dreamvm daemon --config dream.toml
 ```
 
@@ -59,14 +59,14 @@ targets and the events they carry.
 
 `DREAM_LOG_FILE` or `[logging] file` sends logs to an append-only file. An
 unwritable file produces a warning and falls back to stderr. Optional
-`max_no_bytes` and `max_no_files` settings provide size-based rotation.
+`rotate_bytes` and `rotate_files` settings provide size-based rotation:
 
 ```toml
 [logging]
 format = "json"
 file = "/var/log/dream/api.log"
-max_no_bytes = 104857600
-max_no_files = 5
+rotate_bytes = "100MiB"
+rotate_files = 5
 ```
 
 `DREAM_LOG_FORMAT=json` overrides the configured text or JSON format. JSON
@@ -101,7 +101,7 @@ $ kill -USR1 "$DREAM_PID"
 ```
 
 Choose the output with `--crashdump-format text|cbor|both` or
-`[crashdump] format`. The default is `both`.
+`[observability.crashdump] format`. The default is `both`.
 
 | Format | Use |
 | --- | --- |
@@ -142,7 +142,34 @@ on:
 ```
 
 The configured crashdump path and exact side-by-side filenames are described
-in the [`dream.toml` reference](../dream-toml-schema.md#crashdump-table).
+in the [unified `dream.toml` configuration reference](../configuration.md#crashdump-table).
+
+## OS monitoring (`os_mon`)
+
+OTP's `os_mon` application runs with native service backends on Linux:
+
+- **`cpu_sup`:** Reads `/proc/loadavg` for load averages and `/proc/stat` for
+  CPU utilization, supporting `detailed` and `per_cpu` deltas tracked per
+  monitored caller (baselines are removed automatically when the calling
+  process exits).
+- **`memsup`:** Caches `/proc/meminfo` byte readings, configuration, and memory
+  alarms. `get_system_memory_data/0` maps byte keys `total_memory`,
+  `free_memory`, `available_memory`, `buffered_memory`, `cached_memory`
+  (`Cached + SReclaimable`), `total_swap`, `free_swap`, and
+  `system_total_memory`. In `get_memory_data/0`, `Worst` currently returns
+  `{<0.0.0>, Processes::live_bytes()}` (or `undefined` when
+  `memsup_system_only` is `true`); VM-wide per-process selection remains open.
+- **`disksup`:** Reads `/proc/mounts` and calls safe `statvfs(2)`, returning
+  OTP's KiB size and GNU `df` capacity percentage shapes and raising
+  `{disk_almost_full, _}` alarms. Network filesystems and `squashfs` mounts are
+  skipped, while `overlay`, `tmpfs`, and `devtmpfs` are retained.
+
+Operational caveats:
+
+- **Linux-only backend:** Non-Linux operating systems return OTP's dummy
+  fallback shapes (`0`, `[]`, `[{"none", 0, 0}]`).
+- **Unresponsive mounts:** `disksup` invokes `statvfs(2)` synchronously on
+  local mount entries, so an unresponsive local mount can stall a sample call.
 
 ## External probes
 

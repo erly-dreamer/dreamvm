@@ -25,7 +25,7 @@ function-versus-process choice, how Rust reaches the running system, and what
 BEAM callers see, before this page's authoring detail.
 
 If you are deciding between the doors rather than implementing one already,
-start with [Rustler or DREAM-native?](../../guides/rustler-vs-native.md) for the
+start with [Migrating NIFs](../../guides/migrating-nifs.md) for the
 one-minute rule, runtime guarantees, trust boundary, and migration steps.
 
 ## Current examples and evidence
@@ -184,12 +184,13 @@ take `Bytes`, `String`, or `Vec<u8>` instead.
 
 ### Keep synchronous work bounded
 
-Normal `#[bif]` callbacks run on a scheduler thread and must not block, sleep,
-or wait for another process. Use `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`
-for bounded off-scheduler function calls, an async or thread process when work
-needs its own mailbox or lifecycle, and a fiber for cooperative scheduler
-operations. See [Environment and suspension](env-and-suspend.md) for these
-boundaries.
+Untyped `#[bif]` callbacks (taking `&mut BifCtx` or `&mut CoreBifEnv`) run on
+the calling process's normal scheduler thread only and must not block, sleep, or
+wait for another process. Use `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`
+with owned parameter types for bounded off-scheduler function calls, an async or
+thread process when work needs its own mailbox or lifecycle, and a fiber for
+cooperative scheduler operations. See [Environment and suspension](env-and-suspend.md)
+for these boundaries.
 
 ## Captured Rust Funs (`Fun<Args, Out>`)
 
@@ -254,6 +255,16 @@ that process's scheduler thread and does not gain a new pid, mailbox, failure
 boundary, or supervision policy. That is why a native call fits short work but
 is not a substitute for a stateful service.
 
+### Module discovery vs. `erlang:function_exported/3`
+
+`erlang:function_exported/3` observes linked `#[bif]` functions directly,
+whereas `code:ensure_loaded/1`, `code:all_loaded/0`, module attributes, and
+`module_info/0,1` are **not** synthesized automatically for bare linked
+functions. When BEAM code relies on module-discovery metadata, list the module
+names under `[rust] companion_modules` in `dream.toml` (so `dreamvm build`
+synthesizes companion `.beam` discovery stubs) or ship an explicit companion
+`.beam` module (as `dreamvm-liveview` does for Phoenix closures).
+
 ## Account for reductions and keep normal work bounded
 
 Reductions are the scheduler's cooperative work budget. DREAM's scheduler
@@ -268,7 +279,8 @@ Choose the execution shape from the work:
 
 | Shape | Use it for |
 | --- | --- |
-| `#[bif]` | Short, bounded, non-blocking work that finishes in the current call |
+| `#[bif]` / `#[bif(typed)]` | Short, bounded, non-blocking work that finishes on the calling scheduler |
+| `#[bif(typed, schedule = "dirty_cpu" \| "dirty_io")]` | Bounded CPU-heavy or blocking I/O work with owned arguments offloaded to the blocking pool |
 | Rustler dirty NIF | Existing Rustler source whose bounded call must leave the scheduler thread |
 | Native process or typed service | Waiting, blocking, long-lived work, owned state, a mailbox, backpressure, a separate failure lifecycle, or supervision |
 

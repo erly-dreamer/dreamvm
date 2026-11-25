@@ -23,7 +23,7 @@ The runnable version is the [tokio-host example](../../examples/tokio-host/).
   distribution (`dreamvm-cluster` and `erly-dist`), compiling with Rust alone
   over TCP (`tls` and `quic` are opt-in and add a C toolchain).
 - **`beam-core`**: synchronous, Tokio-free BEAM interpreter and `ScriptSandbox`
-  (`CoreVm` isolates, `PrevalidatedBootImage`, and pure-Rust `zlib-rs`),
+  (synchronous BEAM isolates, `PrevalidatedBootImage`, and pure-Rust `zlib-rs`),
   compiling with Rust alone; pair with `aot` for ahead-of-time `.text`
   execution in locked-down environments.
 - **`full`** (default): complete OTP 29 and Elixir execution, Cranelift JIT and

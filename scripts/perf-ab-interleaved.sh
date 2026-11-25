@@ -4,8 +4,8 @@
 # Runs N interleaved rounds of two-or-more labelled commands and reports
 # per-label min + median wall time in milliseconds. Interleaving (A B A B ...)
 # is the discipline: it spreads host noise evenly across variants instead of
-# letting a load burst poison one side (the C12-C16 / instruction-shrink
-# lesson -- see docs/perf/experiments/jit-net-win.md for the method's history).
+# letting a load burst poison one side (always interleave A/B runs on a quiet
+# host to avoid drift).
 #
 # Usage:
 #   scripts/perf-ab-interleaved.sh ROUNDS 'label=command' 'label=command' [...]

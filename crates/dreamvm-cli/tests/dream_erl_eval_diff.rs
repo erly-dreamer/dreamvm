@@ -24,8 +24,8 @@
 //!
 //!    NB: atom-keyed maps are deliberately excluded from the value corpus.
 //!    Their `~p` / iteration order follows OTP's non-portable atom-table-index
-//!    order, a documented do-not-chase divergence (see `docs/process/backlog.md`
-//!    "Map iteration order ... is NOT a BEAM-compat bug"). Integer/string/binary
+//!    order, an intentional difference (see `docs/reference/otp-implementation-differences.md`
+//!    on unspecified map iteration order). Integer/string/binary
 //!    -keyed maps -- which DO match byte-for-byte -- carry the map coverage.
 //!
 //! 2. **`dream_erl_eval_reason_bif_stacktrace_matches_otp`** -- the regression

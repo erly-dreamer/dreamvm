@@ -61,9 +61,8 @@
 //! - [`TableType`], [`AccessMode`], [`WriteConcurrency`], and [`TableId`]:
 //!   table configuration and identity types.
 //!
-//! The [crate scope] documents the storage invariants and BIF boundaries.
-//!
-//! [crate scope]: ../../../docs/crates/dreamvm-ets.md
+//! See `docs/reference/otp-implementation-differences.md` for storage
+//! guarantees and ordering differences.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

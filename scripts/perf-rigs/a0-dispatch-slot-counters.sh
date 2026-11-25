@@ -7,13 +7,12 @@
 # (jit_slot_drv -> jit_slot_caller -> jit_slot_callee; every boundary a
 # real own-frame cross-module call).
 #
-# DISCIPLINE (docs/perf/quiet-host-measurement.md): instructions:u is the
+# DISCIPLINE (quiet-host measurement): instructions:u is the
 # verdict signal (hybrid PMU rows summed by the consumer; deterministic to
 # ~0.1% under load); cycles/task-clock are color; both sides pinned to one
 # core class (taskset -c 0-7 = P-cores on this box); reps interleaved
-# slot/baked/interp so drift hits every leg. Results belong in a dated
-# docs/perf/runs/ summary when kept for a maintained claim, never in
-# this file.
+# slot/baked/interp so drift hits every leg. Results belong in a sanitized
+# Markdown summary when kept for a maintained claim, never in this file.
 #
 # USAGE
 #   cargo build --release -p dreamvm-cli && cp target/release/dreamvm /tmp/dreamvm-jit

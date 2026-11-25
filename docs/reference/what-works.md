@@ -252,7 +252,7 @@ allocation retries.
   copies of retired off-heap occurrences while preserving module-literal
   aliases. Native records, empty tuples, funs, resources, and magic references
   take owning copies for the complete key/value graph (see the
-  [core-bif scope](../crates/dreamvm-core-bif.md)).
+  [BEAM compatibility matrix](beam-compat-matrix.md)).
 
 ### Heap limits and shared-binary credit
 

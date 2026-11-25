@@ -23,8 +23,8 @@ DREAM serves three public audiences:
    deploy an application. They need operational contracts rather than crate
    internals.
 
-Maintainers and contributors are a separate audience. They read the design,
-scope, process, performance, ADR, and stewardship trees.
+Maintainers and contributors are a separate audience. They read
+`CONTRIBUTING.md`, `AGENTS.md`, crate-level rustdoc, and `docs/stewardship/`.
 
 Pick one primary audience for a page or crate and lead with that reader's goal.
 Bridge the other audience's missing vocabulary where it first matters. The
@@ -112,44 +112,25 @@ moved file, so a mistake is bisectable.
 `cargo xtask check-doc-links` catches the half a markdown link checker cannot
 see: a `docs/**.md` path named in tracked source. Its ledger only shrinks.
 
-Maintainer documentation lives in:
+Repository documentation under `docs/` stays focused on long-lived reader
+surfaces:
 
-- `docs/process/` for current work, durable backlog, and runbooks;
-- `docs/crates/` for crate ownership, scope, test strategy, and budgets;
-- `docs/decisions/` for architectural decisions;
-- `docs/design/` for implementation architecture, grouped by subsystem;
-- `docs/perf/` for measurement methods and evidence; and
-- `docs/stewardship/` for durable project rules.
+- `docs/guides/` for task-oriented walkthroughs;
+- `docs/concepts/` for cross-cutting mental models;
+- `docs/reference/` for exact CLI, configuration, SDK, and compatibility
+  contracts; and
+- `docs/stewardship/` for durable project principles and engineering rules.
+
+Contributor setup and repository checks live in `CONTRIBUTING.md` and
+`AGENTS.md`, while crate-level `//!` rustdoc owns per-crate orientation.
 
 ### Numbering
 
-Number a filename only where the number is an *identifier* people cite. ADRs
-qualify: "ADR 0008" appears in prose and code over a thousand times, and the
-number is how the decision is named.
-
-Everything else takes a descriptive filename. A number that is not cited
-implies a reading order the directory does not have, leaves a permanent hole
-when a file is deleted, and costs a rename every time a page is inserted.
-
-### Status on design documents
-
-Every page under `docs/design/` states its status near the top, from a closed
-vocabulary: `Current`, `Selected` (names the owning plan), `Research` (names
-what would reopen it), `Superseded by <ref>`, or `Closed`. A directory listing
-cannot tell a live architecture doc from a finished program, so the answer has
-to be greppable. `archive/` holds `Closed` and `Superseded` pages; `future/`
-holds `Research`.
-
-### Scope docs and design docs
-
-A crate scope doc states a crate's contract: what it owns, what it refuses, how
-it is proven, what it costs. When a section explains *how the implementation
-achieves* that contract, it is design material and belongs in `docs/design/`,
-linked from the scope doc's design-evidence section.
-
-Some design documents are useful to advanced users. Public guides may link to
-them as optional internals, but public pages must remain understandable and
-actionable without them.
+Number a filename only where the number is an *identifier* people cite (such as
+an ADR number). Everything else takes a descriptive filename. A number that is
+not cited implies a reading order the directory does not have, leaves a
+permanent hole when a file is deleted, and costs a rename every time a page is
+inserted.
 
 ## Rustdoc structure
 
@@ -166,8 +147,8 @@ Item documentation explains behavior that is not obvious from the signature.
 Use the standard sections when they apply: `# Examples`, `# Errors`, `#
 Panics`, `# Safety`, and `# Cancellation`.
 
-Rustdoc must stand on its own on docs.rs. Do not require a link into
-`docs/crates/`, name an ADR instead of explaining its effect, or narrate the
+Rustdoc must stand on its own on docs.rs. Do not require external maintainer
+documents, name an ADR instead of explaining its effect, or narrate the
 implementation campaign. A public web guide may link to the repository docs,
 but it should still explain the immediate contract before sending the reader
 elsewhere.
@@ -225,11 +206,8 @@ build scaffolding:
 - **Keep teaching scope concise.** Do not turn an `examples/` directory into a
   multi-thousand-line conformance oracle or latency qualification harness.
   Conformance corpora, compatibility sweeps, and benchmark qualification belong
-  under `acceptance/` or crate integration tests. Extracting
-  `examples/ported-nif`'s multi-thousand-line compatibility corpus into
-  `acceptance/` is tracked in [`docs/process/backlog.md`](../process/backlog.md);
-  until that move lands, its `README.md` points readers directly to the small
-  entry-point files.
+  under `acceptance/` or crate integration tests; example `README.md` files
+  point readers directly to the concise entry-point modules.
 - **Register every example in `examples/README.md`.** Group examples in
   progressive tracks with their Cargo profile or language stack, what the reader
   will see, and the exact run or test command.

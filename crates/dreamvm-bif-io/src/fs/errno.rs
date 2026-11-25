@@ -14,7 +14,7 @@
 //! (`"errno_%d"`, `erl_errno_str.c:47`). C BEAM would rather hand you
 //! `errno_41` than a plausible-looking lie, and so does DREAM. Collapsing an
 //! unmapped code into `eio` fabricates a typed value from an untyped one, the
-//! shape `docs/stewardship/resilience.md` rules out at a format boundary.
+//! shape `CONTRIBUTING.md`'s resilience discipline rules out at a format boundary.
 //!
 //! **Collisions resolve to the name ERTS has always used.** On Linux
 //! `ENOTSUP == EOPNOTSUPP == 95`; `errno_name`'s explicit switch lists

@@ -104,5 +104,5 @@ or `cargo xtask install` sets up these links.
 
 When delegating compilation or analysis, DREAM integrates with canonical
 ecosystem toolchains while serving as the drop-in runtime. See
-`docs/stewardship/ecosystem-citizenship.md` for rationale and
+`docs/concepts/beam-compatibility.md` for rationale and
 `docs/guides/install.md` for the supported installation workflows.

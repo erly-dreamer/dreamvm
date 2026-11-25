@@ -10,7 +10,7 @@ Everything here comes from `dreamvm-test`, which belongs in
 
 ```toml
 [dev-dependencies]
-dreamvm-test = { path = "…" }
+dreamvm-test = { path = "..." }
 ```
 
 It uses the production VM, scheduler, mailbox, registration, and codec paths.
@@ -182,7 +182,7 @@ assert_eq!(vm.decode::<Vec<i64>>(&out)?, vec![6, 9, 12]);
 
 `LiveVm` runs a sink process you can send to, plus assertion helpers:
 
-- `stub_server::<R>(…)` starts a typed closure under a registered name and
+- `stub_server::<R>(...)` starts a typed closure under a registered name and
   returns a `ProcessHandle`, so you can stand in for a collaborator without
   writing a service.
 - `assert_received` waits a second and prints the typed failure; use
@@ -261,7 +261,7 @@ races), so the tests do not flake:
 | --- | --- |
 | `kill(node).await` / `restart(node).await` | Node failure and recovery. Peers see an ordinary `nodedown`; the restart comes back under the same node name and the mesh reconverges. |
 | `sever(a, b).await` | One link drops while both nodes stay alive. A third member bridging them stays connected to both. |
-| `partition(&[…], &[…]).await` / `heal().await` | A full split-brain and its repair. |
+| `partition(&[...], &[...]).await` / `heal().await` | A full split-brain and its repair. |
 | `drop_messages(from, to, n).await` | The next `n` application messages vanish; the link stays healthy. |
 | `reorder_messages(from, to, window).await` | Each window of messages is released reversed. |
 | `duplicate_messages(from, to, n).await` | The next `n` messages arrive twice. |
@@ -286,9 +286,9 @@ wrapper.
 
 - [Interop testing example](../../examples/interop-testing/): the live protocol
   test, the committed-fixture path, and typed setup failures.
-- [`dreamvm-test` scope document](../crates/dreamvm-test.md): the complete
-  helper inventory and current limits.
+- [Testing from BEAM](testing-from-beam.md): the same boundary from a
+  BEAM-side ExUnit, EUnit, Common Test, or Gleam suite.
+- [Deterministic simulation](deterministic-simulation.md): single-thread
+  multi-node fault injection and counterexample shrinking.
 - [Acceptance and compatibility testing](../reference/rust-sdk/acceptance.md): how
   DREAM tests itself against C BEAM, and the oracle workflow.
-- [Test across the boundary from Erlang, Elixir, or Gleam](testing-from-beam.md):
-  the same boundary from a BEAM-side suite.

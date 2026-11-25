@@ -390,7 +390,7 @@ pub fn expect_pid(t: &Term) -> Result<Pid, TermDescription> {
 ///
 /// This is the canonical "string from BIF reply" decoder for BIF
 /// codec crates. The strict validation follows the
-/// no-fabrication discipline in `docs/stewardship/resilience.md`: a
+/// no-fabrication discipline (`CONTRIBUTING.md`): a
 /// binary with invalid UTF-8 bytes, or a charlist containing an
 /// out-of-range codepoint, is a wire-shape mismatch that must surface
 /// as a typed error rather than produce silently-substituted output.
@@ -464,7 +464,7 @@ pub fn decode_string(t: &Term) -> Result<String, TermDescription> {
 //
 // On mismatch every helper builds its `TermDescription` from the term
 // *before* anything is moved out, so the diagnostic
-// `docs/stewardship/resilience.md` requires is never traded away for the
+// `CONTRIBUTING.md`'s resilience discipline requires is never traded away for the
 // allocation win.
 
 /// Expect a `Binary` term; return its bytes without copying them.

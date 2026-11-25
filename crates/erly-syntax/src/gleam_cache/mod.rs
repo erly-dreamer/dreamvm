@@ -63,7 +63,7 @@
 //! guarantee, so a future Gleam release may reshape it. A cache this crate
 //! cannot model surfaces as [`GleamCacheError::Decode`] (including when
 //! unconsumed trailing bytes remain), never as silently wrong data. See
-//! `docs/crates/erly-syntax.md` for the version-support policy.
+//! `erly-syntax` docs for the version-support policy.
 //!
 //! ## Main entry points
 //!
@@ -96,7 +96,7 @@
 //! backing slices out of the remaining input before allocating decoded
 //! strings and containers, so a corrupt length prefix fails cleanly rather
 //! than reserving the memory it claims to need. Nesting depth is not
-//! bounded -- see `docs/stewardship/resilience.md`.
+//! bounded -- see `CONTRIBUTING.md`.
 
 #![deny(clippy::unwrap_used, clippy::panic)]
 

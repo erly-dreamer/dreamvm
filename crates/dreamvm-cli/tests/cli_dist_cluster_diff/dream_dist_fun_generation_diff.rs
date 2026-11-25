@@ -2,7 +2,7 @@
 //! against OTP-29.
 //!
 //! This is the distribution control for the process contract
-//! in `docs/design/process/rust-beam-process-convergence.md`. Its in-process sibling,
+//! in `docs/reference/rust-sdk/process-homes.md` (same-pid Rust/BEAM convergence, ADR 0045). Its in-process sibling,
 //! `dream_fun_generation_lifecycle_diff`, pins generation identity, reload and
 //! purge on a single node. Three facts are only observable once a fun crosses
 //! a wire, and each one is a process-contract requirement:

@@ -39,7 +39,7 @@
 //! engine needs and orders of magnitude below what the defect produced. A
 //! regression to poll latency fails it by a factor of hundreds; ordinary
 //! throughput drift cannot. It is not a speed comparison against OTP and must
-//! not be tightened into one -- see `docs/stewardship/test-discipline.md` on
+//! not be tightened into one -- see `CONTRIBUTING.md` on
 //! wall-clock evidence.
 
 #[allow(unused_imports)]

@@ -99,7 +99,7 @@ cd dreamvm
 mise install
 ```
 
-[Getting the source](docs/guides/getting-the-source.md) covers the toolchains
+[Build from source](docs/guides/install.md#build-from-source) covers the toolchains
 and what to do when a build fails.
 
 ## Run a typed Rust service
@@ -162,7 +162,7 @@ dreamvm new --gleam my-gleam-app
 ```
 
 These starters include the language project, a typed Rust service, and the
-`dream.build.toml` used to assemble them into one executable.
+`dream.toml` used to assemble them into one executable.
 
 ### Four compilation profiles (`dreamvm`)
 
@@ -302,19 +302,17 @@ The [Guides](docs/guides/README.md) are the primary learning path.
 
 - [Documentation index](docs/README.md)
 - [Guides](docs/guides/README.md)
-- [Getting the source](docs/guides/getting-the-source.md)
 - [Glossary](docs/reference/glossary.md)
 - [Why DREAM](docs/concepts/why-dream.md)
 - [Installation](docs/guides/install.md)
 - [Known limitations](docs/reference/known-limitations.md)
 - [BEAM compatibility](docs/reference/beam-compat-matrix.md)
 - [Rust interop](docs/reference/rust-sdk/README.md)
-- [Architecture](docs/design/architecture.md)
+- [Concepts](docs/concepts/README.md)
 
 ## Contributing
 
-Read [AGENTS.md](AGENTS.md) and the
-[repository orientation](docs/process/bootstrap.md) before changing the VM. The
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before changing the VM. The
 canonical checks are:
 
 ```console

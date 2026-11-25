@@ -1196,10 +1196,9 @@ impl Default for MixWeights {
     fn default() -> Self {
         // The application-latency gating basket: the four real-application
         // classes (pingpong/fanout/presence/http) run concurrently; `saturation`
-        // is weighted 0 so it is NOT co-loaded. Per ADR 0020 + the methodology in
-        // docs/perf/experiments/meter-fix.md, saturation is a synthetic max-rate
-        // DIAGNOSTIC, and co-loading it on one +S1 scheduler starved the gating
-        // classes (it inflated fanout's measured ratio 3.9x -> 96x). The
+        // is weighted 0 so it is NOT co-loaded. Per ADR 0020, saturation is a
+        // synthetic max-rate DIAGNOSTIC, and co-loading it on one +S1 scheduler
+        // starved the gating classes (it inflated fanout's measured ratio 3.9x -> 96x). The
         // saturation diagnostic is measured in ISOLATION by the sibling rig
         // (scripts/perf-phoenix-liveview-load.sh), not as basket co-load. A
         // caller that genuinely wants saturation in the mix can still pass an
@@ -1877,9 +1876,9 @@ mod tests {
     fn default_weights_are_the_real_app_gating_basket() {
         // The application-latency gating basket: 40 pingpong / 0 saturation /
         // 15 fanout / 10 presence / 20 http, in MixClass::ALL order. Saturation
-        // is weighted 0 -- it is a synthetic max-rate DIAGNOSTIC (ADR 0020 +
-        // docs/perf/experiments/meter-fix.md) measured in isolation by the
-        // sibling rig, never co-loaded into the gating basket.
+        // is weighted 0 -- it is a synthetic max-rate DIAGNOSTIC (ADR 0020)
+        // measured in isolation by the sibling rig, never co-loaded into the
+        // gating basket.
         let w = MixWeights::default();
         assert_eq!(w.weights, [40, 0, 15, 10, 20]);
         assert_eq!(w.total(), 85);

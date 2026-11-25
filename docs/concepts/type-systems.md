@@ -12,7 +12,8 @@ codec's design.
 
 Everything crossing between Rust and BEAM code is a BEAM term: an atom, an
 integer, a binary, a list, a tuple, a map, a pid. Not a serialised copy of a
-Rust value, and not a wrapper type — the same values Erlang code manipulates.
+Rust value, and not a wrapper type: they are the same values Erlang code
+manipulates.
 
 So a Rust type that crosses the boundary has to say which term shape it
 corresponds to. That is the whole job of `Encode` and `Decode`: not
@@ -86,8 +87,8 @@ stops, which is more useful than a guarantee that quietly does not hold.
 
 ## Related
 
-- [Messages and terms](../guides/messages-and-terms.md) — the mapping in
+- [Messages and terms](../guides/messages-and-terms.md): the mapping in
   practice.
-- [Messaging](../guides/messaging.md) — `Delivery` and the receive loop.
-- [Typed imports](../guides/imports.md) — the same codec applied to calls into
+- [Messaging](../guides/messaging.md): `Delivery` and the receive loop.
+- [Typed imports](../guides/imports.md): the same codec applied to calls into
   BEAM code.

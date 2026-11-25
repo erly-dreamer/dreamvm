@@ -236,14 +236,14 @@ Available on all `grains` builds with zero `tokio` dependency:
   `drain_window`), `total_activations`, `total_passivations`,
   `stale_epoch_kills`, `active_reminders`, `activations_in_flight`,
   `activations_queued`, `fast_lane_restores` (wakes restored via
-  `DREAM_GRAIN_SNAP_V1` `[RawWord]` fast-lane slices), and
+  `DREAM_GRAIN_SNAP_V1` fast-lane binary snapshots), and
   `etf_fallback_restores` (wakes restored via portable ETF v131).
 - `top_hot_grains(&self, limit: usize) -> Vec<HotGrainSnapshot>`: returns up to
   `limit` active grains sorted by `(turns, mailbox_len, memory_bytes)`. Each
   `HotGrainSnapshot` reports `key: GrainKey`, `kind: &'static str` (`"beam"`,
-  `"rust_async"`, or `"rust_sync"`), `pid: Option<RawWord>` (`Some` for BEAM
-  grains, `None` for pure-Rust grains), `epoch: u64`, `mailbox_len: u64`,
-  `turns: u64`, `reductions: u64`, and `memory_bytes: u64`.
+  `"rust_async"`, or `"rust_sync"`), `pid: Option<dreamvm::codec::RawWord>`
+  (`Some` for BEAM grains, `None` for pure-Rust grains), `epoch: u64`,
+  `mailbox_len: u64`, `turns: u64`, `reductions: u64`, and `memory_bytes: u64`.
 - `call_dynamic_grain<K, Req, Resp>(self: &Arc<Self>, grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`, `feature = "tokio"`),
   `call_dynamic_grain_with_id<K, Req, Resp>(self: &Arc<Self>, grain_type: &str, id: &K::Ref<'_>, request_id: RequestId, req: &Req) -> Result<Resp, GrainError>` (`async`, `feature = "tokio"`),
   and `cast_dynamic_grain<K, Msg>(self: &Arc<Self>, grain_type: &str, id: &K::Ref<'_>, msg: &Msg) -> Result<(), GrainError>` (`feature = "tokio"`):

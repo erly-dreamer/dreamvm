@@ -12,8 +12,7 @@
 //! this floor; `build_stacktrace_term` (the path for every auto-generated
 //! exception -- `erlang:error/1,2,3`, `badarg`, `badmatch`, ...) did not,
 //! producing an EMPTY stacktrace at `backtrace_depth` 0 where OTP keeps one
-//! frame. See `docs/process/backlog.md` "Observability / introspection" /
-//! item 42.
+//! frame (observability/introspection parity regression).
 
 #[allow(unused_imports)]
 use crate::support;

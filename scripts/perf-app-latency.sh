@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # perf-app-latency.sh -- the application-latency AGGREGATE application perf gate
-# (ADR 0019; docs/process/backlog.md "## application-latency"). The HARD v0.6
+# (ADR 0019). The HARD v0.6
 # release-readiness perf gate.
 #
 # WHAT THIS IS
@@ -51,8 +51,8 @@
 #   GATED at +S1. +S{4,32} are MANDATORY-to-run + report but inform the R6
 #   scheduler lever, NOT the verdict.
 #
-#   `saturation` is a synthetic max-rate DIAGNOSTIC (ADR 0020 +
-#   docs/perf/experiments/meter-fix.md): it is weighted 0 here (NOT co-loaded --
+#   `saturation` is a synthetic max-rate DIAGNOSTIC (ADR 0020): it is
+#   weighted 0 here (NOT co-loaded --
 #   on one +S1 scheduler it starved the gating classes, inflating fanout 3.9x ->
 #   96x) and measured in ISOLATION by the sibling perf-phoenix-liveview-load.sh.
 #   `fib` is the analogous compute diagnostic via perf-throughput.sh. Neither
@@ -679,9 +679,8 @@ out_classes = []
 for name in ORDER:
     # A class explicitly weighted 0 is NOT in the gating basket (the
     # methodology decision: `saturation` is a synthetic diagnostic measured
-    # in isolation by the sibling rig, never co-loaded -- see
-    # docs/perf/experiments/meter-fix.md). Skip it entirely rather than
-    # emit a misleading degenerate row.
+    # in isolation by the sibling rig, never co-loaded). Skip it entirely
+    # rather than emit a misleading degenerate row.
     if weights and weights.get(name, 1) == 0:
         continue
     if name not in d or name not in c:

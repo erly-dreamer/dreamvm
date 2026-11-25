@@ -302,8 +302,7 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
             "NOTE: the pinned OTP 29.0.5 printed no `gen_sctp` verdicts, so the four \
              SCTP shapes were dropped from this comparison and the five UDP shapes \
              still ran. Full coverage requires both kernel SCTP support and a \
-             pinned OTP built with SCTP headers and libraries. See the Restore \
-             SCTP coverage entry in docs/process/backlog.md."
+             pinned OTP built with SCTP headers and libraries."
         );
     }
 

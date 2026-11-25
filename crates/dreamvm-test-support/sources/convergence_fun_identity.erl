@@ -1,6 +1,6 @@
 %% Pinned-OTP reference for the "Local fun" and "External fun" identity halves
 %% under the process contract in
-%% docs/design/process/rust-beam-process-convergence.md, and for the design's
+%% docs/reference/rust-sdk/process-homes.md (ADR 0045), and for its
 %% "Higher-order provenance" rule: a fun sent from Q to P executes as P, and
 %% its captured creator pid is ordinary data that grants no execution identity.
 %%

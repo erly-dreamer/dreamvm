@@ -100,9 +100,9 @@ pub(crate) fn discover_suites(
         let mut paths = tracked_matching(&checkout, suffix)?;
         paths.sort();
         paths.dedup();
-        // lib/compiler/test is in the pinned corpus paths for gradual qualification
-        // (docs/plans/conformance-corpus-breadth.md). Until a compiler suite has a
-        // committed baseline, it is not counted as an active coverage candidate.
+        // lib/compiler/test is in the pinned corpus paths for gradual qualification.
+        // Until a compiler suite has a committed baseline, it is not counted as an
+        // active coverage candidate.
         if !include_unbaselined_compiler {
             paths.retain(|path| {
                 !path.starts_with("lib/compiler/test")

@@ -1633,8 +1633,8 @@ struct ListCursor<'a> {
 /// error. Nested `io_lib:format` calls produce ordinarily deep iolists --
 /// each nesting level of the caller adds one to the result -- and OTP's
 /// `iolist_to_chars` / `cdata_to_chars` impose no depth limit at all, so the
-/// cap rejected input OTP accepts. See `docs/stewardship/resilience.md`,
-/// "Input depth uses heap worklists too".
+/// cap rejected input OTP accepts (resilience discipline, `CONTRIBUTING.md`:
+/// input depth uses heap worklists too).
 ///
 /// Improper tails do not consume a frame: a list's tail is visited after its
 /// frame is popped, so a right-nested `[1|[2|[3|...]]]` chain walks in

@@ -3,8 +3,7 @@
 # perf-dist-throughput.sh -- DREAM-vs-C-BEAM distribution-throughput oracle.
 #
 # WHAT THIS IS
-#   The Class-3 distribution-throughput rig specified in
-#   `docs/design/testing/remaining-perf-rigs.md` Section 1, and the 2-node companion to
+#   The Class-3 distribution-throughput rig, and the 2-node companion to
 #   the in-process codec floor (`crates/dreamvm-etf/benches/dist_codec.rs`). It
 #   answers the v0.6 "Workload class 3" question (ADR 0019) -- "is DREAM's
 #   inter-node hot path within 1.5x of C BEAM?" -- over the REAL dist wire:

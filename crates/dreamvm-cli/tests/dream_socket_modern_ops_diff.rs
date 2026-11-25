@@ -140,7 +140,7 @@ ipv6_toggles() ->
 
 %% Order control messages by their type rather than by the maps themselves:
 %% `lists:sort/1` on maps depends on map term ordering, which the two runtimes
-%% do not currently agree on (recorded in `docs/process/backlog.md`). The
+%% do not currently agree on (see `docs/reference/otp-parity-gaps.md`). The
 %% `origdstaddr` port is the receiver's own ephemeral port, so it is dropped.
 bytype(C) ->
     [norm(M) || {_, M} <- lists:sort([{maps:get(type, M), scrub(M)} || M <- C])].
@@ -515,8 +515,8 @@ fn dream_socket_modern_operations_match_otp() {
 /// against: OTP 29.0.5 dies on both inputs.
 ///
 /// DREAM returns the error `enc_ioctl_flags` built and stays up. A crashing VM
-/// is worse than a typed error, so this divergence is deliberate; it is
-/// recorded in `docs/process/upstream-issues.md`.
+/// is worse than a typed error, so this divergence is deliberate (noted
+/// upstream OTP 29 `prim_socket_nif.c` segfault).
 const SIFFLAGS_DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->

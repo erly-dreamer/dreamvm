@@ -1,0 +1,213 @@
+# Phoenix LiveView Rust SDK reference
+
+`dreamvm-liveview` lets Rust callbacks run directly on Phoenix's LiveView
+channel process. Phoenix retains the socket, assigns, change tracking,
+comprehension diffing, navigation, and transport; Rust handles bounded
+projection, typed callbacks, and contextual template rendering.
+
+For a task-oriented walkthrough, read the
+[Phoenix and LiveView guide](../../guides/phoenix-liveview.md) and inspect the
+runnable [Tokenboard example](../../../examples/tokenboard/).
+
+## Framework compatibility
+
+Workspace fixtures and acceptance coverage pin **Phoenix LiveView 1.1.30** and
+**Phoenix 1.8.9**. The shipped companion adapter
+(`dreamvm_liveview::ADAPTER_EX` / `ADAPTER_BEAM`, module
+`Elixir.DreamVM.LiveView.Adapter`) targets that framework protocol for
+`Rendered` and `Comprehension` closures, change tracking, and navigation.
+Applications pinning a newer patched Phoenix or LiveView dependency graph must
+qualify their locked graph independently against their target browser and
+transport behavior.
+
+## Default phase admission budgets
+
+Every projection and render phase is bounded by `dreamvm_liveview::Limits`
+(enforced through `ProjectionBudget`). Checked arithmetic rejects overflow, and
+breaching any ceiling returns `ViewError::LimitExceeded` before allocating or
+publishing partial output.
+
+| Limit field | Default value | Scope and accounting |
+| --- | --- | --- |
+| `depth` | `16` | Logical container nesting (maps/records, tuples, and lists). Proper list tails do not increase depth; `Component<A>` and `Option<T>` wrappers add no extra level. |
+| `nodes` | `65_536` | Aggregate scalars, containers, list cells, keys, and prepared descriptor roles visited or built. |
+| `rows` | `1_024` | Maximum rows admitted by a `KeyedRows<A>` collection. |
+| `binary_bytes` | `65_536` (`64 KiB`) | Largest visible whole-byte binary admitted before copying (and the byte ceiling for `InternalRoute`). |
+| `bytes` | `1_048_576` (`1 MiB`) | Aggregate copied, escaped, and encoded bytes per phase. |
+| `lookup_pairs` | `4_096` | Maximum candidate key/value cohort admitted by a single map lookup (`MAX_MAP_PAIRS`). |
+| `candidate_pairs` | `262_144` | Aggregate admitted map candidate cohorts across all lookups in a phase (`MapLookupBudget`). |
+
+Phase reset rules:
+
+- Each linked callback receives one fresh `ProjectionBudget` for its complete
+  input phase and one fresh budget for its complete output phase.
+- `render_dynamics` runs under a single shared `ProjectionBudget` covering all
+  selected root slots, nested `Component<A>` / `Option<Component<A>>` subtrees,
+  `KeyedRows<A>` snapshots, escaping, and prepared output together. Nested
+  fields and child components never reset or bypass the enclosing phase budget.
+- When a host exchange is requested, the initial callback and `resume_host`
+  each run with bounded input/output phases while the companion retains the
+  already-bounded original socket assigns across the wait.
+
+## Contextual `heex!` and `heex_svg!` template grammar
+
+Templates are compiled by `heex!(Assigns, "...")` (HTML outer context,
+`ContentContext::Html`) and `heex_svg!(Assigns, "...")` (SVG fragment outer
+context, `ContentContext::Svg`). Both macros parse static markup at compile
+time, reject unsupported constructs during macro expansion, and produce a
+`&'static Template<Assigns>`.
+
+### Dynamic slot rules
+
+- Every dynamic slot must have the exact form `{@field}` naming a field on the
+  declared `Assigns` struct.
+- There is no template expression language, no `if`/`for` syntax, no attribute
+  spreads, no dynamic attribute names, no dynamic `phx-*` event names, and no
+  raw-HTML escape hatch.
+- Dynamic attributes must occupy the entire unquoted attribute value
+  (`attr={@field}`), never a quoted interpolation such as `class="{@field}"`.
+- `LiveView::template()` roots must have `ContentContext::Html`. Inserting a
+  `Component<A>` or `KeyedRows<A>` whose compiled outer context does not match
+  its parent slot returns `ViewError::InvalidContext` before publication.
+- SVG `<title>` and `<desc>` elements have `TextOnly` content context: they
+  accept escaped scalars (`String`, `i64`, `bool`) and reject all structural
+  children (including empty `KeyedRows`) with `ViewError::InvalidContext`.
+
+### Dynamic attribute and content allowlists
+
+| Position / attribute context | Allowed Rust type and encoding |
+| --- | --- |
+| Text content (HTML text, SVG `<text>`, `<tspan>`, `<title>`, `<desc>`) | Escaped `String`, `i64`, or `bool` (plus matching `Component<A>`, `Option<Component<A>>`, or `KeyedRows<A>` in HTML/SVG slots, excluding `TextOnly` `<title>`/`<desc>`). |
+| Escaped double-quoted text attributes: `id`, `class`, `title`, `name`, `value`, `aria-*`, `data-*`, `phx-value-*` | Any `AttributeText` (`String`, `i64`, `bool`, or custom closed enum). Emits escaped double-quoted values (`aria-*` booleans emit textual `"true"`/`"false"`, not presence attributes). |
+| HTML presence boolean attributes (HTML context only; 25 attributes) | `bool`. `true` emits the presence attribute (` disabled`); `false` emits an empty binary. |
+| Checked local routes: `href`, `action` | `InternalRoute`, HTML-escaped in double quotes. |
+| SVG numeric geometry attributes (SVG context only): `x`, `y`, `x1`, `y1`, `x2`, `y2`, `width`, `height`, `cx`, `cy`, `r`, `rx`, `ry` | `SvgNumber` (rejects `NaN` and infinities; canonical finite numeric text). |
+| SVG `viewBox` (SVG context only) | `ViewBox { x, y, width, height }` (four finite `SvgNumber` values). |
+| SVG `transform` (SVG context only) | `Translate { x, y }` (emits `translate(x y)` only; no arbitrary transform strings). |
+
+Complete list of the 25 allowlisted HTML presence boolean attributes (rejected
+in SVG context):
+
+`disabled`, `checked`, `selected`, `required`, `multiple`, `readonly`,
+`autofocus`, `hidden`, `open`, `reversed`, `novalidate`, `formnovalidate`,
+`allowfullscreen`, `async`, `autoplay`, `controls`, `default`, `defer`,
+`inert`, `ismap`, `itemscope`, `loop`, `muted`, `nomodule`, `playsinline`.
+
+### Allowed and disallowed elements
+
+- **HTML element allowlist:** standard document-body structural, text, form,
+  table, list, and media elements (`main`, `section`, `article`, `aside`,
+  `header`, `footer`, `nav`, `div`, `span`, `p`, `a`, `button`, `input`,
+  `label`, `form`, `select`, `option`, `optgroup`, `textarea`, `fieldset`,
+  `legend`, `datalist`, `output`, `progress`, `meter`, `table`, `caption`,
+  `colgroup`, `col`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td`, `ul`, `ol`,
+  `li`, `dl`, `dt`, `dd`, `pre`, `code`, `blockquote`, `h1`..`h6`, `strong`,
+  `em`, `b`, `i`, `u`, `s`, `small`, `sub`, `sup`, `mark`, `abbr`, `cite`, `q`,
+  `samp`, `kbd`, `var`, `time`, `address`, `details`, `summary`, `dialog`,
+  `hr`, `br`, `wbr`, `img`, `figure`, `figcaption`, plus `<svg>` switching
+  descendants to SVG context).
+- **SVG element allowlist:** `svg`, `a`, `g`, `path`, `line`, `polyline`,
+  `polygon`, `rect`, `circle`, `ellipse`, `text`, `tspan`, `title`, `desc`,
+  `defs`, `marker`, `clippath`.
+- **Disallowed elements and constructs:** `script`, `style`, `xmp`, `iframe`,
+  `noembed`, `noframes`, `plaintext`, `noscript`, `math`, `foreignObject`,
+  document roots (`html`, `head`, `body`), HTML `<title>`, unknown or custom
+  elements, dynamic `style` / `srcdoc` / `on*` / arbitrary URL attributes,
+  self-closing non-void HTML elements (such as `<div/>`), markup declarations
+  (`<!...>`), processing instructions (`<?...>`), and comments outside the
+  well-formed `<!-- text -->` subset (leading `>` or `-`, nested `--`, or
+  `{@` slots inside comments are rejected). Static `<textarea>` bodies cannot
+  contain `{@` slots.
+
+## `InternalRoute` validation matrix
+
+`InternalRoute` represents a checked same-origin absolute path for `href`,
+`action`, `push_patch`, and `push_navigate`. It is a navigation syntax check,
+never an authorization capability.
+
+| Input component or syntax | Policy |
+| --- | --- |
+| Prefix and length | Must start with a single `/` and be at most `65,536` bytes. Network-path (`//...`), scheme/authority (`https://...`, `javascript:...`), and relative paths are rejected with `ViewError::InvalidRoute`. |
+| Path (before first literal `?` or `#`) | Rejects percent-encoded slash (`%2F`/`%2f`) and percent-encoded backslash (`%5C`/`%5c`). `InternalRoute::from_segments` percent-encodes each segment and still enforces path restrictions (segments containing `/` or `\` are rejected). |
+| Query (after literal `?` up to `#`) | Permits well-formed `%5C` and `%5c` as data; preserves admitted bytes verbatim without decoding or rewriting hex case. |
+| Fragment (after literal `#`, including later `?`) | Permits well-formed `%5C` and `%5c` as data without reinterpreting it as query parameters. |
+| Rejected everywhere | Raw `\`, raw ASCII control bytes, raw ASCII space (`0x20`), percent-encoded ASCII controls (`%00`..`%1F`, `%7F`), and missing or malformed `%` escapes. |
+
+Single-decode discipline: `InternalRoute::parse` validates already-encoded
+routes in one linear pass and never decodes or normalizes them. A literal
+`%5C` encoded in query data as `%255C` remains literal `%5C` after Phoenix's
+single query decode; applications must not run a second URL decode. HTML
+attribute escaping runs separately when rendering `href` or `action`.
+
+## Nested browser record decoding
+
+Derived `Assigns` records used inside `LiveEvent` payloads (for example,
+Phoenix form inputs such as `draft[label]` or `draft[limits][count]`) decode
+each declared field via `read_named_field` against the shared
+`ProjectionBudget` and `MapLookupBudget`:
+
+| Declared field presence in nested map | Result |
+| --- | --- |
+| Atom key only | Decode value with the field's `Field` implementation. |
+| UTF-8 binary key only | Decode value with the field's `Field` implementation. |
+| Both atom and binary aliases present | Reject with `ViewError::InvalidField`, even when both values are equal or `nil`. |
+| Neither alias present | Invoke `Field::missing`: `Option<T>` becomes `None`; required fields fail with `ViewError::InvalidField`. |
+
+Additional rules:
+
+- Different declared fields in the same nested record may mix atom and binary
+  keys without conflict; unknown keys are ignored (while map lookups still
+  charge their candidate cohorts to `MapLookupBudget`).
+- No implicit scalar coercion occurs: browser numbers and checkbox values arrive
+  as strings and must be decoded as `String` and parsed explicitly.
+- Root socket assigns (`Assigns::decode` / `Payload::assign`) remain strictly
+  atom-keyed, and `Payload::get` remains strictly binary-keyed.
+- Writers (`Assigns::fields` / `Field::write`) always emit compile-time
+  atom-keyed maps with explicit `nil` atoms for `Option::None` so Phoenix
+  clears prior assigns cleanly. Untrusted input keys are never interned as
+  atoms.
+
+## Host service protocol and callback contracts
+
+Views that need bounded admission or published snapshots from a VM-local Rust
+service implement `HostProtocol` (otherwise use `NoHost`):
+
+- **`HostService` and `SERVICES`:** `HostProtocol::SERVICES` declares at most
+  **8** compile-time `HostService::new(name, timeout)` capabilities. Each
+  `name` is a static registered process name resolved inside the executing VM;
+  each `timeout` must be a positive whole-millisecond duration in
+  `1..=u32::MAX` (matching OTP `gen_server:call` bounds).
+  `HostProtocol::service_index(&Request) -> usize` is a pure selector; client
+  or session data cannot supply a dynamic service address.
+- **`HostEnvelope<Q>`:** The companion invokes `GenServer.call` from the
+  original Phoenix channel process with `{self(), request}`, decoded on the
+  Rust service side as `HostEnvelope<Q> { subscriber: Pid, request: Q }`.
+  `HostEnvelope<Q>` implements `Encode`, `Decode`, and `Request` for direct use
+  with `TypedGenServer`. Validate application authorization claims inside the
+  service and monitor `subscriber` for `DOWN` cleanup; disconnected mounts must
+  not subscribe.
+- **Single host exchange per callback:** `mount`, `handle_event`,
+  `handle_info`, and `handle_params` return `Result<ViewAction<Self>, ViewError>`
+  (`ViewAction::Ready(ViewReady<A>)` or `ViewAction::Host { request, continuation }`).
+  Selecting `Host` discards temporary callback assigns and queues no effects or
+  event replies. When the call completes or fails (`HostError::Timeout`,
+  `HostError::ServerDown`, or `HostError::InvalidReply`), the companion invokes
+  `resume_host(continuation, reply, original, ctx)` at most once (zero times if
+  the caller exits or the VM stops). `resume_host` returns
+  `Result<ViewReady<Self::Assigns>, ViewError>` directly, so a callback can
+  perform at most one host exchange.
+- **Single navigation action per `ViewEffects`:** `ViewEffects` carries ordered
+  `push_event` calls and at most one navigation (`push_patch` or
+  `push_navigate` to an `InternalRoute` with `replace: bool`). Attempting to
+  queue a second navigation returns `ViewError::MultipleNavigation`.
+- **`EventOutcome::NoReply` rules:** `EventOutcome::Reply(Vec<(String, Value)>)`
+  is permitted only from `handle_event` (or its `resume_host` continuation).
+  `mount`, `handle_params`, and `handle_info` must return
+  `EventOutcome::NoReply`.
+
+## Related reading
+
+- [Phoenix and LiveView guide](../../guides/phoenix-liveview.md)
+- [Tokenboard example](../../../examples/tokenboard/)
+- [Writing native functions](native-functions.md)
+- [Building a mixed application](assembly.md)

@@ -175,7 +175,7 @@ fn extract_update_anchor_actions(msg: &DistMessage) -> Vec<Term> {
 ///
 /// The shape this replaced -- `{uncover, Module}` -> `cover:stop(Module)` --
 /// could not revert anything: `cover:stop/1` takes a node, and OTP's `cover`
-/// exports no per-module uncover at all (`docs/process/upstream-footguns.md`).
+/// exports no per-module uncover at all (OTP `cover` behaviour).
 #[test]
 fn fp_begin_registers_cover_uncover_per_module_with_original_beam() {
     let pid = make_pid();

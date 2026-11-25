@@ -11,7 +11,7 @@ description = "Erlang external term format encode, decode, streaming visitor, an
 # Layer 1: format readers and codecs (see crates/xtask/src/check_layers.rs).
 # Core wire codec is `#![no_std]` + `alloc` with default `std` feature.
 # Sans-io per ADR 0002. Identity types come from `erly-symbols` per ADR 0004.
-# Surface declared in `docs/crates/erly-etf.md`.
+# Surface documented in crate rustdoc.
 
 [features]
 default = ["std"]

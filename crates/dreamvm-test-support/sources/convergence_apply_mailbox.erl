@@ -1,6 +1,6 @@
 %% Pinned-OTP reference for the "Mailbox Rust to BEAM", "Mailbox BEAM to Rust"
 %% and "Selective receive and priority" semantics under the process contract in
-%% docs/design/process/rust-beam-process-convergence.md.
+%% docs/reference/rust-sdk/process-homes.md (ADR 0045).
 %%
 %% ADR 0045 selects ONE ordered mailbox and ONE receive cursor shared by the
 %% Rust and BEAM sides of a process. Pure BEAM already has that property by

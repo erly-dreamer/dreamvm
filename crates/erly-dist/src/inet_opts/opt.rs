@@ -125,8 +125,7 @@ pub struct Linger {
 /// The modeled set is the common gen_tcp / gen_udp option core plus the
 /// IP-level scalar flags from OTP's `prim_inet.erl::type_opt_1/1`.
 /// Exotic or rare options (raw socket opts, multicast membership, netns,
-/// bind-to-device, SCTP) are deferred -- see
-/// `docs/crates/erly-dist.md`.
+/// bind-to-device, SCTP) are deferred -- see `erly-dist` crate docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InetOpt {
     /// `{active, ...}` -- delivery mode.

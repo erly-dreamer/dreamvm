@@ -58,10 +58,17 @@ A native function runs on the calling process's scheduler thread. Keep it
 bounded; do not perform a blocking system call, wait on a condition variable,
 call `Handle::block_on`, or spin until another process replies.
 
-`#[bif]` has no dirty-scheduler option. Use an async or thread process for work
-that needs to wait or block. A fiber suits a sequence of scheduler-owned
-operations that should read like synchronous Rust. Supported Rustler dirty
-callbacks use their documented worker protocol; see
+Untyped `#[bif]` functions (taking `&mut CoreBifEnv` / `&[BifVal]`) run only on
+the calling process's normal scheduler thread and do not accept a `schedule`
+attribute. When a bounded CPU-heavy or blocking I/O function must leave the
+scheduler thread, use `#[bif(..., typed, schedule = "dirty_cpu")]` or
+`schedule = "dirty_io"` with owned parameter types (`Bytes`, `String`,
+`Vec<u8>`) so DREAM can stage arguments onto the off-scheduler blocking pool
+while parking only the calling BEAM process; see
+[Writing native functions](native-functions.md#write-a-typed-bif-with-biftyped).
+Use an async or thread process when work needs its own mailbox or lifecycle, or
+a fiber for scheduler-owned operations that read like synchronous Rust.
+Supported Rustler dirty callbacks use their documented worker protocol; see
 [Using Rustler resources](rustler-resources.md).
 
 ## Fibers resume the Rust body

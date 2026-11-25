@@ -54,8 +54,8 @@
 //!   2. **Atom-keyed `count_children` maps.** `count_children` returns
 //!      `%{active:, specs:, supervisors:, workers:}`. OTP iterates atom-keyed
 //!      flatmaps in atom-table-index order, which is non-portable and has no
-//!      deterministic oracle (see the "Map iteration order is NOT a
-//!      BEAM-compat bug" entry in `docs/process/backlog.md`). The probes sort
+//!      deterministic oracle (map iteration order is unspecified in OTP; see
+//!      `docs/reference/otp-implementation-differences.md`). The probes sort
 //!      such maps via `Map.to_list |> Enum.sort` before printing.
 //!
 //! Every other probe is byte-identical between DREAM and OTP with no

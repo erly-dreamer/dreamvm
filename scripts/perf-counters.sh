@@ -19,7 +19,7 @@
 #   more instructions per cycle, so read instructions alongside cycles,
 #   never alone. Verdicts stay with perf-throughput.sh; this rig REPORTS.
 #
-# CROSS-VM COMPARABILITY RULES (docs/perf/quiet-host-measurement.md)
+# CROSS-VM COMPARABILITY RULES (quiet host, pinned cores, frozen release binaries)
 #   - OTP runs pinned: `+S 1:1 +sbwt none`. Unpinned, the 32 scheduler
 #     threads' busy-wait inflated OTP fib cycles 2.6x on this box.
 #   - DREAM runs its default config (idle workers park; they contribute

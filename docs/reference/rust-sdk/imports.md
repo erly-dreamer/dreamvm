@@ -230,9 +230,9 @@ as `eval`. They differ only in how the caller waits:
 
 | Caller | Wrapper |
 | --- | --- |
-| Async code | `quote(&node, …, timeout).await` |
-| An ordinary OS thread, or `spawn_blocking` | `quote_blocking(&node, …, timeout)` |
-| A fiber | `quote_fiber(fiber, …, timeout)` |
+| Async code | `quote(&node, ..., timeout).await` |
+| An ordinary OS thread, or `spawn_blocking` | `quote_blocking(&node, ..., timeout)` |
+| A fiber | `quote_fiber(fiber, ..., timeout)` |
 
 ```rust
 # use dreamvm::imports::{ImportError, beam_module};

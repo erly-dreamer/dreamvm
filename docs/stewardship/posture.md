@@ -26,8 +26,9 @@ and alternative execution homes are additive.
 
 DREAM is in pre-0.1 (`0.1.0-dev`) development toward its first public release
 series; earlier internal milestones are archived in `CHANGELOG.md` and annotated
-tags. The [roadmap](../design/roadmap.md) describes the current release outcome,
-and ADR 0007 defines the later 1.0 stability commitment.
+tags. [What works today](../reference/what-works.md) and
+[Known limitations](../reference/known-limitations.md) describe current
+capabilities, and ADR 0007 defines the later 1.0 stability commitment.
 
 Before 1.0, the better API design wins and obsolete variants are removed.
 BEAM-observable behavior does not receive the same freedom: compatibility is a

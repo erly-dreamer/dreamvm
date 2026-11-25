@@ -10,8 +10,8 @@ description = "BEAM IFF container reader/writer, disassembler, .ez archive reade
 
 # Layer 1: BEAM container, chunks, disassembler, .ez archives, and companion
 # modules (see crates/xtask/src/check_layers.rs). Pure-Rust `zlib-rs` deflate
-# backend by default; zero C dependencies. Surface declared in
-# `docs/crates/erly-beam.md`.
+# backend by default; zero C dependencies. Crate surface documented in crate
+# rustdoc.
 
 [features]
 default = ["deflate"]

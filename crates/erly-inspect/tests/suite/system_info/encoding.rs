@@ -1518,7 +1518,7 @@ fn round_trip_memory_one() {
 // OTP's nodes/1 accepts a single atom or a flat list of atoms. Nesting
 // Multi(vec![Multi(...)]) has no OTP counterpart; the encoder must surface
 // a typed error rather than panic via .expect(), because NodeFilter is
-// user-constructible. Per docs/stewardship/resilience.md: "unwrap on
+// user-constructible. Per `CONTRIBUTING.md`: "unwrap on
 // user-supplied input is never."
 // ---------------------------------------------------------------------------
 

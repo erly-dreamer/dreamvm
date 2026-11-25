@@ -27,10 +27,10 @@ Mix release tree or need that layout for another deployment tool.
 
 See also:
 
-- `docs/reference/rust-sdk/assembly.md` for building a mixed Rust/BEAM executable
-- `docs/reference/operations/deployment.md` for systemd and container examples
-- `docs/reference/operations/vm-tuning.md` for supported `vm.args` settings
-- `docs/reference/dream-toml-schema.md` for DREAM-specific configuration
+- [Building a mixed application](../rust-sdk/assembly.md) for building a mixed Rust/BEAM executable
+- [Deployment](deployment.md) for systemd and container examples
+- [VM tuning](vm-tuning.md) for supported `vm.args` settings
+- [Unified `dream.toml` configuration](../configuration.md) for DREAM-specific configuration
 
 ## What release discovery supplies
 
@@ -245,10 +245,10 @@ copy it into `dream.toml`.
 | `-mode embedded|interactive` | Selects code loading mode. |
 | `+P`, `+Q`, `+S`, `+A` | Applies the corresponding supported capacity setting. |
 | `+K true` | Accepted as a no-op; DREAM uses Tokio for host I/O. |
-| `-heart` | Accepted with a warning; use the service manager's restart policy. |
+| `-heart` | Supported on Unix (runs DREAM's `{packet, 2}` watchdog and `HEART_COMMAND`); withheld with a warning on non-Unix platforms. |
 
 Unknown `+` flags warn by default. Set `DREAM_STRICT_VM_FLAGS=1` to make them a
-startup error. The complete inventory is in `docs/reference/operations/vm-tuning.md`.
+startup error. The complete inventory is in [VM tuning](vm-tuning.md).
 
 ## Runtime configuration
 
@@ -285,9 +285,26 @@ dreamvm daemon --release-root /opt/my_app
 ## Upgrades and rolling replacement
 
 DREAM runs OTP's real `release_handler` modules. Same-ERTS, single-node relup
-installation is covered by an end-to-end test, including `code_change`. A relup
-that requests an ERTS replacement returns `{error, no_erts_upgrade_path}`; the
-Rust executable must be replaced by the service manager.
+installation is covered by an end-to-end test, including `code_change`.
+
+- **`RELEASES` status lifecycle:** Releases transition through `unpacked` ->
+  in-memory `current` -> `permanent` (on `release_handler:make_permanent/1`,
+  which demotes the previous permanent entry to `old`). An uncommitted `current`
+  release serializes back to `unpacked` on disk so a restart recovers the
+  committed permanent release cleanly.
+- **`restart_emulator` vs. `restart_new_emulator`:** A relup instruction
+  requesting `restart_emulator` performs a clean orderly halt so an external
+  supervisor (such as systemd, Kubernetes, or the Unix `-heart` watchdog)
+  restarts the binary. A relup requesting `restart_new_emulator` or targeting a
+  different `erts_vsn` fails loudly with `{error, no_erts_upgrade_path}`; the
+  Rust executable must be replaced by the service manager.
+- **OTP `sync_nodes` vs. programmatic 2PC reload:** OTP relups use
+  `point_of_no_return` and `sync_nodes` as a coordination barrier rather than
+  strict two-phase commit: if a peer crashes after the barrier, the cluster is
+  left partially upgraded. For applications that need strict prepare/vote/commit
+  module reload across a cluster, DREAM provides the programmatic
+  `CoreClusterReload` API in `dreamvm-cluster` (enabled under
+  `feature = "beam-reload"`).
 
 That does not yet amount to a proven rolling cluster deployment. The current
 suite does not provide application admission control, a ready-to-draining
@@ -303,8 +320,7 @@ of long-running work still belong to the deployment controller and application.
 The tested boundary is single-node: same-ERTS relup installation including
 `code_change` is verified, and `/readyz` reports startup completion. Rolling a
 multi-node deployment, draining work across nodes, and migrating live processes
-are not yet provided. DREAM does not ship a live multi-node release driver, so
-do not treat any internal cluster state machine as a ready-made deployment
+are not yet provided. DREAM does not ship a live multi-node release driver CLI
 command.
 
 ## Current limits

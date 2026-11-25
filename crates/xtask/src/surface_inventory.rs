@@ -951,9 +951,10 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "DREAM does not apply `#[non_exhaustive]` across the API before 1.0. ADR\n\
-         0007 places compatibility hardening at the 1.0 boundary; until then, the\n\
-         stability tier states how much change to expect."
+        "DREAM does not apply `#[non_exhaustive]` across the API before 1.0.\n\
+         Pre-1.0 stability rules place compatibility hardening at the 1.0\n\
+         boundary; until then, the stability tier states how much change to\n\
+         expect."
     );
     let _ = writeln!(s);
 

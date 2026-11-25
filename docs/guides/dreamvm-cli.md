@@ -2,7 +2,7 @@
 
 `dreamvm` is a multi-call executable. It scaffolds projects, assembles them
 into standalone binaries, runs long-lived nodes, diagnoses installations, and
-stands in for the standard BEAM tools — `erl`, `iex`, `mix`, and the rest — so
+stands in for the standard BEAM tools (`erl`, `iex`, `mix`, and the rest) so
 an existing workflow keeps working.
 
 This guide covers the commands you reach for most. `dreamvm --help`, and
@@ -13,10 +13,11 @@ This guide covers the commands you reach for most. `dreamvm --help`, and
 | --- | --- |
 | Call one exported BEAM function | `dreamvm run` |
 | Create a project | `dreamvm new` |
+| Initialize or inspect `dream.toml` | `dreamvm init`, `dreamvm config` |
 | Assemble an executable | `dreamvm build` |
 | Start a long-lived node | `dreamvm daemon` |
 | Install compatibility command names | `dreamvm link` |
-| Open a shell or use a BEAM tool | `dreamvm erl`, `iex`, `mix`, … |
+| Open a shell or use a BEAM tool | `dreamvm erl`, `iex`, `mix`, ... |
 | Check an installation | `dreamvm doctor` |
 | Check native Rust code | `dreamvm lint` |
 | Inspect a BEAM file | `dreamvm inspect` |
@@ -53,23 +54,20 @@ dreamvm new --gleam  sample-service   # Gleam and Rust project
 ```
 
 The destination must not exist. Its directory name becomes the package name;
-use `--name NAME` when the two should differ.
-The runtime runs their BEAM output. BEAM callers can start runtime-installed
-compiled Rust process factories; see [Use Erlang and Rust](erlang-with-rust.md).
-This does not enable BEAM-callable Rust function or Rustler registration.
+use `--name NAME` when the two should differ. The generated BEAM starters
+include a unified `dream.toml` so they can link native Rust `#[bif]` functions,
+supported Rustler crates, or registered services and assemble into a single
+executable from the start.
 
 Because DREAM's crates are not published yet, the generated `.dreamvm/source`
 directory holds the exact SDK sources bundled with your `dreamvm` executable,
 and the manifest refers only to paths inside the project. Keep that directory
-with the project and treat it as generated code — it is what lets the project
+with the project and treat it as generated code: it is what lets the project
 build after being copied away from your checkout.
-
-The BEAM starters also include a `dream.build.toml`, so they assemble into a
-single executable from the start.
 
 ## `dreamvm build`
 
-Assemble the application described by a manifest:
+Assemble the application described by unified `dream.toml`:
 
 ```console
 dreamvm build --output build/bin/my_app
@@ -77,11 +75,13 @@ dreamvm build --output build/bin/my_app
 
 This compiles the Rust crates, drives each BEAM project's own build tool,
 resolves and caches the toolchains it needs, and packages the runtime profile
-and bytecode into one executable. `--locked` requires the existing
-`dream.build.lock`; `--eject <path>` writes out the generated Cargo workspace
-so it can be built elsewhere with plain Cargo.
+and bytecode into one executable. `--locked` enforces committed `Cargo.lock`
+and BEAM lockfiles (`mix.lock`, `rebar.lock`, `manifest.toml`); `--eject <path>`
+writes out the generated Cargo workspace so it can be built elsewhere with
+plain Cargo.
 
-See [Application assembly](assembly.md) for the manifest format.
+See [Application assembly](assembly.md) for the `dream.toml` `[project]`,
+`[rust]`, and `[build]` options.
 
 ## `dreamvm daemon`
 
@@ -133,8 +133,8 @@ dreamvm link "$HOME/.local/bin"
 This installs `erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer`,
 `elixir`, `elixirc`, `iex`, and `mix` (symlinks, or hard links and copies where
 symlinks are unavailable). Invoked under one of those names, `dreamvm` behaves
-as that tool while running inside the DREAM VM — which is what lets an existing
-Mix or rebar3 workflow run on DREAM without being rewritten.
+as that tool while running inside the DREAM VM, letting an existing Mix or
+rebar3 workflow run on DREAM without being rewritten.
 
 See the [installation guide](install.md) before putting these on `PATH`.
 
@@ -160,7 +160,7 @@ toolchain.
 ## `dreamvm lint`
 
 Check native Rust for patterns that compile but behave badly inside a DREAM
-process — blocking a scheduler thread, for instance. It complements rustc and
+process (blocking a scheduler thread, for instance). It complements `rustc` and
 Clippy rather than duplicating them, and it does not check general Rust style.
 
 ```console
@@ -178,24 +178,26 @@ and why it exists.
 
 Three commands for looking at artifacts and failures:
 
-- `dreamvm inspect` — read a `.beam` file's chunks, and inspect the native cost
+- `dreamvm inspect`: read a `.beam` file's chunks, and inspect the native cost
   declarations and Rustler compatibility linked into an executable.
-- `dreamvm crashdump` — read a DREAM or OTP crashdump, including the queryable
+- `dreamvm crashdump`: read a DREAM or OTP crashdump, including the queryable
   CBOR form. See [Observability](observability.md).
-- `dreamvm cluster ping PEER` — probe another node over distribution using a
+- `dreamvm cluster ping PEER`: probe another node over distribution using a
   transient hidden node, without needing a local daemon.
 
 ## Configuration
 
-- **`dream.toml`** — the main configuration file: application properties,
-  `[code].paths` for extra code-path directories, logging, and runtime
-  settings. See the [`dream.toml` reference](../reference/dream-toml-schema.md).
-- **`ERL_LIBS`** — honoured for OTP-style library discovery.
-- **`-pa` / `-pz`** — the usual code-path flags work when invoking the VM.
+- **`dream.toml`:** the unified configuration file for `[project]` (including
+  `code_paths`), `[rust]`, `[build]`, `[vm]`, `[limits]`, `[node]`, `[logging]`,
+  `[observability]`, profiles, and target overrides. See
+  [Configuring DREAM with `dream.toml`](configuration.md) and the
+  [unified `dream.toml` reference](../reference/configuration.md).
+- **`ERL_LIBS`:** honoured for OTP-style library discovery.
+- **`-pa` / `-pz`:** the usual code-path flags work when invoking the VM.
 
 ## What to read next
 
-- [Application assembly](assembly.md) — what `dreamvm build` consumes.
-- [Deployment](deployment.md) — running a node in production.
-- [Installation](install.md) — building the CLI and putting it on `PATH`.
-- [CLI reference](../reference/dreamvm-cli.md) — every subcommand and option.
+- [Application assembly](assembly.md): what `dreamvm build` consumes.
+- [Deployment](deployment.md): running a node in production.
+- [Installation](install.md): building the CLI and putting it on `PATH`.
+- [CLI reference](../reference/dreamvm-cli.md): every subcommand and option.

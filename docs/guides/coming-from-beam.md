@@ -144,7 +144,7 @@ You can adopt Rust incrementally depending on what your application needs:
   for both stock OTP and DREAM through the Rustler shim. Read
   [Call Rust from BEAM code](calling-rust-from-beam.md),
   [Native functions](native-functions.md), and
-  [Rustler or DREAM-native?](rustler-vs-native.md), or inspect the
+  [Migrating Rustler NIFs](migrating-nifs.md), or inspect the
   [ported-NIF example](../../examples/ported-nif/).
 - **Build Phoenix LiveViews with typed Rust callbacks:** See
   [Phoenix and LiveView](phoenix-liveview.md) and
@@ -170,6 +170,6 @@ full-stack testing workflows.
 - [Elixir with Rust](elixir-with-rust.md)
 - [Erlang with Rust](erlang-with-rust.md)
 - [Gleam with Rust](gleam-with-rust.md)
-- [Move a hot path to Rust](move-a-hot-path-to-rust.md)
+- [Move a hot BEAM path to Rust](calling-rust-from-beam.md#move-a-hot-beam-path-to-rust)
 - [Interactive development and hot reload](dev-workflow-and-hot-reload.md)
 - [Application assembly](assembly.md)

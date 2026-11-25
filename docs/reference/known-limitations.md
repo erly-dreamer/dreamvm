@@ -6,8 +6,8 @@ LiveView, distributed clusters, and Rust-driven BEAM applications, see
 [What works end-to-end](what-works.md).
 
 Compatibility statements below use the OTP version pinned in `mise.toml`
-(currently OTP 29.1.2). APIs and packaging may change before the stability
-gate; see [versioning and stability](../decisions/0007-versioning-and-stability.md).
+(currently OTP 29.1.2). Pre-1.0 releases may refine public APIs and
+configuration schemas; stability guarantees begin at 1.0.
 
 ## The five most likely to affect you
 
@@ -44,6 +44,10 @@ the most people, so check them against your plans first.
 - The source workspace includes both `erly-*` and `dreamvm-*` crates under
   `crates/` and uses `mise.toml` for the tested Rust, Erlang, Elixir, and Gleam
   toolchains.
+- **Assembly hermeticity:** `dreamvm build --locked` pins the generated Cargo
+  graph (`dream.build.lock`) and `--package-cache` redirects Hex, rebar3, and
+  Gleam caches, while each BEAM build tool retains its own native lockfile and
+  offline toolchain/cache seeding remains the build host's responsibility.
 
 See [Installing DREAM](../guides/install.md) for the current supported path.
 
@@ -80,8 +84,9 @@ and a C toolchain; `c-pcre2` compiles bundled PCRE2 source and needs a C
 compiler. `dreamvm doctor` reports which backends the running executable has.
 
 Enabling them does **not** make DREAM OTP-parity-complete: SLH-DSA, wx, and the
-other deferred rows in [OTP parity gaps](otp-parity-gaps.md) stay open. See
-[ADR 0047](../decisions/0047-cli-c-backend-forwarding.md).
+other deferred rows in [OTP parity gaps](otp-parity-gaps.md) stay open. These
+optional C-backed Cargo features are forwarded by the `dreamvm` CLI strictly as
+opt-ins.
 
 ### SSL compatibility awaits selected-runtime verification
 
@@ -99,6 +104,13 @@ through `nouse_stdio`, and fd-level `stderr_to_stdout` merging. Those options
 are not yet portable to DREAM's other targets. In particular, Elixir
 `System.cmd/3` calls using `arg0:` or `use_stdio: false` require Unix for now.
 
+### Socket introspection edges
+
+- `socket:info/1` on a closed modern socket retains a lightweight scalar
+  metadata snapshot until VM shutdown rather than releasing it on reference GC.
+- Classic `inet:info/1` omits ERTS C-port-internal `memory`, `input`, and
+  `output` fields; use `inet:getstat/1,2` for traffic counters.
+
 ### Explicit Mix partition executable
 
 DREAM puts an `elixir` compatibility link first on the VM's `PATH`, so Mix's
@@ -112,7 +124,9 @@ uses the invoked basename.
 
 DREAM does not implement the general C NIF ABI used by `erlang:load_nif/2`.
 This is a deliberate v0.x boundary, not a queued drop-in compatibility layer;
-see the [Rust-native NIF boundary decision](../decisions/0025-rust-native-nif-boundary.md).
+see [Rustler compatibility report](rustler-compatibility-report.md),
+[Rustler shim compatibility ledger](rustler-shim-ledger.md), and
+[Migrating NIFs](../guides/migrating-nifs.md).
 
 Common native packages require a DREAM-native implementation or curated Rust/C
 backend. Crypto, password hashing, JSON, regex, zlib, and zstd have first-party
@@ -138,9 +152,11 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
   `actors` + `cluster` (TCP Erlang distribution) to omit bytecode execution,
   BIF implementations, ETS, ports, code loading, and `corosensei` fibers (the
   legacy `native-processes` alias pulls `actors` + `fiber`, while `beam-core`
-  enables a minimal Tokio-free BEAM interpreter). The
-  [native-process compile boundary](../design/native/native-process-capability-boundary.md)
-  describes the exact dependency and runtime contract;
+  enables a minimal Tokio-free BEAM interpreter). See
+  [Choose what the binary can run](rust-sdk/README.md#choose-what-the-binary-can-run)
+  and [Composable Cargo features and presets](configuration.md#composable-cargo-features-and-presets)
+  for the exact dependency and runtime contract;
+- pure-Rust `actors` VMs do not expose a BEAM scheduler-topology builder;
 - named embedded VMs can configure distribution and EPMD, and `LocalCluster`
   can establish an in-process full mesh. The facade does not provide sparse or
   dynamic membership, production discovery, or an automatic reconnect loop;
@@ -162,17 +178,15 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
   callbacks before the operation resumes. A native-only runtime has no BEAM
   resolver and reports those destinations as unroutable.
 
-The maintainer-level [Rust interop issue register](../process/rust-interop-known-issues.md)
-contains the detailed evidence. The public surface remains subject to redesign
-before 1.0.
+The public Rust SDK surface remains subject to redesign before 1.0.
 
 ## Upgrades and acceptance
 
 Same-ERTS release handling and code change paths are implemented. Replacing the
 emulator across ERTS versions is not supported. Current three-node acceptance
 covers BEAM-only Phoenix and distribution behavior; see
-[Rust interop acceptance](../reference/rust-sdk/acceptance.md). Native rollout
-is not part of the selected C1 acceptance path.
+[Rust interop acceptance](rust-sdk/acceptance.md). Multi-node native rollout is
+not yet covered by the acceptance suite.
 
 `just preflight` fails before the suite when the pinned toolchains,
 `cargo-nextest`, or Unix PTY support are unavailable. Direct Cargo runs of a
@@ -182,10 +196,12 @@ that output, so a skipped scenario cannot become release evidence.
 
 ## Performance
 
-Compatibility and performance are separate questions. Current measurements,
-known bottlenecks, and benchmark commands live under [docs/perf](../perf/README.md).
-Do not use an old milestone ratio or a microbenchmark as a general workload
-claim.
+Compatibility and performance are separate questions. For performance guidance,
+boundary costs, and profiling workflows, see
+[Performance and scheduling](../guides/performance.md),
+[Rust SDK performance](rust-sdk/performance.md), and
+[Profiling](operations/profiling.md). Do not use an old milestone ratio or a
+microbenchmark as a general workload claim.
 
 ## Not currently supported
 
@@ -207,5 +223,6 @@ and `.beam` tree-shaking via `--shake=modules|deep` are supported; see
 If DREAM and the pinned OTP release behave differently on the same input, keep
 the smallest reproducer and compare both engines. A compatibility issue should
 land with a differential test whenever possible. Start with the
-[compatibility matrix](beam-compat-matrix.md) and the
-[test discipline](../stewardship/test-discipline.md).
+[compatibility matrix](beam-compat-matrix.md),
+[BEAM compatibility](../concepts/beam-compatibility.md), and
+[Acceptance testing](../guides/acceptance-testing.md).

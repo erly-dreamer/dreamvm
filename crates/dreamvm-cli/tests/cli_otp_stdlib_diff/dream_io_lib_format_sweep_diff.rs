@@ -25,7 +25,7 @@
 //! atom keys by atom-table index (a per-run, non-portable order); DREAM stores
 //! them in stable term-sorted order. Erlang documents map iteration order as
 //! undefined, so there is no deterministic oracle to match -- this is a pinned
-//! known-divergence (`docs/process/backlog.md`), not a bug. Integer- and
+//! intentional difference (`docs/reference/otp-implementation-differences.md`), not a bug. Integer- and
 //! string-keyed maps (where term order == OTP's storage order) DO match and are
 //! included.
 //!

@@ -12,8 +12,8 @@
 //!
 //! This is the primitive Elixir's `Kernel.ErrorHandler` (installed by
 //! `Kernel.ParallelCompiler` on every compiler worker process, to coordinate
-//! forward references between files compiling in parallel) depends on: see
-//! `docs/process/backlog.md` "Process model + signals" / item 39.
+//! forward references between files compiling in parallel) depends on
+//! (process-model/signals parity regression).
 //!
 //! Pre-fix, DREAM's cross-module dispatch (`op_call_ext` in
 //! `dreamvm-interp`) only consulted `process_flag(error_handler, M)` for the

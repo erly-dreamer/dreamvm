@@ -28,7 +28,7 @@
 //! specific to the ThousandIsland graceful-drain shutdown sequence. `driver.exs`
 //! therefore `System.halt/0`s directly instead of stopping the app -- the same
 //! way an OTP escript exit tears the node down -- so the request/response cycle
-//! is still exercised. Tracked in `docs/process/backlog.md`.
+//! is still exercised. Tracked in `docs/reference/otp-parity-gaps.md`.
 //!
 //! ## Gating
 //!

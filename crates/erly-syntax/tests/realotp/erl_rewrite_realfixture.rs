@@ -4,7 +4,7 @@
 //
 // Availability-gated (NOT `#[ignore]`): self-skips via `escript_available()`
 // when the BEAM toolchain (escript) is absent, and runs by default otherwise
-// per docs/stewardship/test-discipline.md.
+// per `CONTRIBUTING.md` test discipline.
 //
 // The probe is at `crates/xtask/oracles/erl-rewrite/probe.erl`.
 
