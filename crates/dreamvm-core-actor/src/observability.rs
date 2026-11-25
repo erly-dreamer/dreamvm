@@ -2,7 +2,7 @@
 //! (`65,536 × 32 B`) `FlightRing` black-box flight recorder, 4-bucket `ActorWaitProfile`,
 //! and crash-frozen `IncidentId(u64)` registry (`100%` `#![forbid(unsafe_code)]`).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use dreamvm_core_word::RawWord;
@@ -1513,65 +1513,62 @@ struct RecentCrashEntry {
 }
 
 /// Bounded 64-entry set of recently crashed worker identities (`10 minute` default window).
-pub struct RecentlyCrashedSet {
+pub(crate) struct RecentlyCrashedSet {
     entries: Mutex<Vec<RecentCrashEntry>>,
 }
 
-impl Default for RecentlyCrashedSet {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RecentlyCrashedSet {
-    pub const MAX_ENTRIES: usize = 64;
-    pub const DEFAULT_WINDOW_NS: u64 = 600_000_000_000; // 10 minutes
+    const MAX_ENTRIES: usize = 64;
+    pub(crate) const DEFAULT_WINDOW_NS: u64 = 600_000_000_000; // 10 minutes
 
     #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             entries: Mutex::new(Vec::new()),
         }
     }
 
-    pub fn record_crash(&self, key: RecentCrashKey, now_ns: u64) -> u32 {
+    pub(crate) fn record_crash(
+        &self,
+        key: RecentCrashKey,
+        now_ns: u64,
+        present: &AtomicBool,
+    ) -> u32 {
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.retain(|e| now_ns.saturating_sub(e.last_crash_ns) <= Self::DEFAULT_WINDOW_NS);
-        if let Some(existing) = guard.iter_mut().find(|e| e.key == key) {
+        let count = if let Some(existing) = guard.iter_mut().find(|e| e.key == key) {
             existing.crashes = existing.crashes.saturating_add(1);
             existing.last_crash_ns = now_ns;
-            return existing.crashes;
-        }
-        if guard.len() >= Self::MAX_ENTRIES {
-            guard.remove(0);
-        }
-        guard.push(RecentCrashEntry {
-            key,
-            crashes: 1,
-            last_crash_ns: now_ns,
-        });
-        1
+            existing.crashes
+        } else {
+            if guard.len() >= Self::MAX_ENTRIES {
+                guard.remove(0);
+            }
+            guard.push(RecentCrashEntry {
+                key,
+                crashes: 1,
+                last_crash_ns: now_ns,
+            });
+            1
+        };
+        present.store(true, Ordering::Relaxed);
+        count
     }
 
     #[must_use]
-    pub fn matches(&self, key: RecentCrashKey, now_ns: u64) -> bool {
+    pub(crate) fn matches(&self, key: RecentCrashKey, now_ns: u64, present: &AtomicBool) -> bool {
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.retain(|e| now_ns.saturating_sub(e.last_crash_ns) <= Self::DEFAULT_WINDOW_NS);
+        if guard.is_empty() {
+            present.store(false, Ordering::Relaxed);
+        }
         guard.iter().any(|e| e.key == key)
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
     }
 }
 

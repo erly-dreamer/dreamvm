@@ -12,9 +12,8 @@
 //! - **`32 B` `TimerEntry` `LocalTimerWheel`** (`O(1)` generational cancel + Rust `1.88`
 //!   `core::hint::select_unpredictable` branchless deadline min).
 //! - **`MailboxQueue`** with `O(1)` `recv_mark` / `recv_set` selective-receive cursors.
-//! - **`ActorTable`** using **Rust `1.86` `[Option<Actor>]::get_disjoint_mut`** for 100% safe
-//!   simultaneous `(&mut sender, &mut receiver)` zero-slab same-scheduler `Send`, `Link`,
-//!   and `Monitor`!
+//! - **`ActorTable`** borrows sender and receiver together through
+//!   [`PagedActorSlots::get_disjoint_mut`] for same-scheduler send, link and monitor.
 
 #[cfg(test)]
 extern crate self as dreamvm_core_actor;
@@ -329,8 +328,8 @@ pub use observability::{
     DebugFreezeTable, DebugGuardrailEvent, DescheduleReason, FlightEvent, FlightKind, FlightRing,
     FreezeLease, FreezeScope, IncidentAnnotation, IncidentId, IncidentProvenanceExtras,
     IncidentRecord, IncidentRegistry, IncidentSnapshot, RecentCrashKey, RecentSendersStatus,
-    RecentlyCrashedSet, SHADOW_HEAD_CAP, SHADOW_TAIL_CAP, STATE_LINEAGE_CAP, ShadowFrame,
-    ShadowFrameSnapshot, ShadowRing, StateLineageEntry, StateLineageRing, WaitBucket, gate_bits,
+    SHADOW_HEAD_CAP, SHADOW_TAIL_CAP, STATE_LINEAGE_CAP, ShadowFrame, ShadowFrameSnapshot,
+    ShadowRing, StateLineageEntry, StateLineageRing, WaitBucket, gate_bits,
 };
 
 // ============================================================================
@@ -1365,6 +1364,14 @@ impl MailboxQueue {
         prio_count: &mut u16,
     ) -> (Option<MessageSeqToken>, MessageCausalToken) {
         let abs = (*msg_head as usize) + (*save_cursor as usize);
+        let Some(slot) = self
+            .entries
+            .get_mut(abs)
+            .filter(|slot| **slot != MAILBOX_TOMBSTONE)
+        else {
+            return (None, MessageCausalToken::Reset);
+        };
+        *slot = MAILBOX_TOMBSTONE;
         let arrived_seq = self.take_seq_token_at(abs as u32);
         let arrived_causal = self.take_causal_token_at(abs as u32);
         if *prio_count > 0 {
@@ -1376,13 +1383,8 @@ impl MailboxQueue {
                 *prio_count = prio_count.saturating_sub(1);
             }
         }
-        if let Some(slot) = self.entries.get_mut(abs)
-            && *slot != MAILBOX_TOMBSTONE
-        {
-            *slot = MAILBOX_TOMBSTONE;
-            self.unread_count = self.unread_count.saturating_sub(1);
-            self.note_shrunk();
-        }
+        self.unread_count = self.unread_count.saturating_sub(1);
+        self.note_shrunk();
         if *save_cursor == 0 {
             let mut h = (*msg_head as usize) + 1;
             while self.entries.get(h) == Some(&MAILBOX_TOMBSTONE) {
@@ -1906,8 +1908,7 @@ pub struct SessionTracer {
 
 /// Updates one session's flags and tracer on a process — the legacy session for
 /// `session == None` — and synchronizes `actor.hot.gates` with the union of every
-/// session (`TRACE_CALLS`, `TRACE_PROCS`, `TRACE_SEND_RECV`, and `JIT_EXCLUDE` when
-/// `TF_CALL` is armed).
+/// session. `JIT_EXCLUDE` also reflects debugger gates and saved calls.
 pub fn apply_trace_flags(
     gates: &mut u32,
     cold: &mut ColdSuspendedState,
@@ -1997,7 +1998,7 @@ pub fn refresh_trace_gates(gates: &mut u32, cold: &ColdSuspendedState) {
             | gate_bits::TRACE_RUNNING
             | gate_bits::JIT_EXCLUDE);
     if (all_flags & actor_trace_flags::TF_CALL) != 0 {
-        g |= gate_bits::TRACE_CALLS | gate_bits::JIT_EXCLUDE;
+        g |= gate_bits::TRACE_CALLS;
     }
     if (all_flags & actor_trace_flags::TF_PROCS) != 0 {
         g |= gate_bits::TRACE_PROCS;
@@ -2008,7 +2009,7 @@ pub fn refresh_trace_gates(gates: &mut u32, cold: &ColdSuspendedState) {
     if (all_flags & (actor_trace_flags::TF_SCHED_MASK | actor_trace_flags::TF_EXITING)) != 0 {
         g |= gate_bits::TRACE_RUNNING;
     }
-    if (g & gate_bits::INTERP_REQUIRED_MASK) != 0 {
+    if (g & gate_bits::INTERP_REQUIRED_MASK) != 0 || cold.save_calls > 0 {
         g |= gate_bits::JIT_EXCLUDE;
     }
     *gates = g;
@@ -2253,15 +2254,15 @@ impl FlushedLargeTable {
         for i in 0..self.ring_len {
             let k = self.ring[(self.ring_head + i) & FLUSHED_RING_MASK];
             if self.contains(k) {
-                self.ring[write] = k;
+                self.ring[(self.ring_head + write) & FLUSHED_RING_MASK] = k;
                 write += 1;
             }
         }
-        self.ring_head = 0;
         self.ring_len = write;
         self.slots.fill(FLUSHED_EMPTY);
         for i in 0..self.ring_len {
-            Self::insert_slot_fresh(&mut self.slots, self.ring[i]);
+            let k = self.ring[(self.ring_head + i) & FLUSHED_RING_MASK];
+            Self::insert_slot_fresh(&mut self.slots, k);
         }
         self.occupied_or_tomb = self.ring_len;
     }
@@ -4193,7 +4194,9 @@ impl Actor {
         {
             return false;
         }
-        if let Some(cold) = self.exec.cold_suspended.as_mut() {
+        if let Some(cold) = self.exec.cold_suspended.as_mut()
+            && self.hot.status != ActorStatus::Suspended
+        {
             cold.hibernated = false;
         }
         match self.hot.status {
@@ -4323,9 +4326,8 @@ fn alloc_actor_slot_page() -> ActorSlotPage {
     }
 }
 
-/// Segmented slot storage backed by fixed `256`-actor pages (`OriginAlloc<Processes>`),
-/// giving `O(1)` `slot >> 8` / `slot & 255` lookup, safe `get_disjoint_mut`, and zero
-/// monolithic `Vec<Option<Actor>>` power-of-two doubling spikes at `65,537+` processes.
+/// Segmented slot storage backed by fixed 256-slot pages. Slot lookup is O(1)
+/// and growing the table leaves existing pages in place.
 pub struct PagedActorSlots {
     pages: Vec<ActorSlotPage, OriginAlloc<Processes>>,
     len: usize,
@@ -4362,7 +4364,7 @@ impl PagedActorSlots {
         self.pages.len() * ACTOR_SLOT_PAGE_LEN
     }
 
-    /// Ensures slots `0..need` exist without power-of-two over-provisioning.
+    /// Extends the logical length to at least `need`, allocating whole pages.
     #[inline]
     pub fn ensure_len(&mut self, need: usize) {
         if need > self.len {
@@ -4377,12 +4379,11 @@ impl PagedActorSlots {
     pub fn push(&mut self, slot: Option<Actor>) -> usize {
         let idx = self.len;
         self.ensure_len(idx + 1);
-        if let Some(page) = self.pages.get_mut(idx >> ACTOR_SLOT_PAGE_SHIFT) {
-            page[idx & ACTOR_SLOT_PAGE_MASK] = slot;
-        }
+        self.pages[idx >> ACTOR_SLOT_PAGE_SHIFT][idx & ACTOR_SLOT_PAGE_MASK] = slot;
         idx
     }
 
+    /// Drops all slot pages and retains the outer vector's capacity.
     pub fn clear(&mut self) {
         self.pages.clear();
         self.len = 0;
@@ -4478,7 +4479,10 @@ impl core::ops::IndexMut<usize> for PagedActorSlots {
 /// Paged slot-indexed actor table supporting **zero-slab same-scheduler `Send`, `Link`,
 /// and `Monitor`** via [`PagedActorSlots::get_disjoint_mut`]!
 pub struct ActorTable {
+    /// Resident actors indexed by [`Self::pid_to_slot`]. Direct mutations must
+    /// update both fields together.
     pub slots: PagedActorSlots,
+    /// Index of each resident PID in [`Self::slots`].
     pub pid_to_slot: HashMap<u64, usize>,
     next_local_id: u32,
     next_monitor_ref: u64,
@@ -4506,11 +4510,17 @@ impl ActorTable {
         RawWord::pid(id, 1)
     }
 
+    /// Inserts the actor, replacing any resident with the same PID in place.
     pub fn insert(&mut self, actor: Actor) -> RawWord {
+        use std::collections::hash_map::Entry;
+
         let pid = actor.pid();
-        let slot = self.slots.len();
-        self.slots.push(Some(actor));
-        self.pid_to_slot.insert(pid.0, slot);
+        match self.pid_to_slot.entry(pid.0) {
+            Entry::Occupied(slot) => self.slots[*slot.get()] = Some(actor),
+            Entry::Vacant(slot) => {
+                slot.insert(self.slots.push(Some(actor)));
+            }
+        }
         pid
     }
 
@@ -4702,6 +4712,245 @@ mod tests {
     use dreamvm_core_code::Insn;
 
     #[test]
+    fn saved_calls_keep_jit_excluded_when_call_tracing_stops() {
+        let mut cold = ColdSuspendedState::new_empty();
+        let tracer = RawWord::local_pid(0, 1, 1);
+        assert_eq!(cold.set_save_calls(2), Some(0));
+        let mut gates = gate_bits::JIT_EXCLUDE;
+        for enabled in [true, false] {
+            apply_trace_flags(
+                &mut gates,
+                &mut cold,
+                None,
+                enabled,
+                actor_trace_flags::TF_CALL,
+                Some(tracer),
+                tracer,
+            );
+            assert_eq!(gates & gate_bits::TRACE_CALLS != 0, enabled);
+            assert_ne!(gates & gate_bits::JIT_EXCLUDE, 0);
+        }
+        assert_eq!(cold.set_save_calls(0), Some(2));
+        refresh_trace_gates(&mut gates, &cold);
+        assert_eq!(gates & gate_bits::JIT_EXCLUDE, 0);
+    }
+
+    #[test]
+    fn saved_calls_keep_jit_excluded_when_debugger_gates_stop() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let code = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let mut actor = Actor::new_beam(pid, code, 16, 0);
+        let mut wheel = LocalTimerWheel::new(0);
+        assert_eq!(actor.cold_mut().set_save_calls(2), Some(0));
+        for (gate, arm, disarm) in [
+            (
+                gate_bits::SHADOW_STACK,
+                DebugControlOp::ArmShadow {
+                    head_cap: 2,
+                    tail_cap: 2,
+                    backtrace_depth: None,
+                    include_in_beam_stacktrace: false,
+                },
+                DebugControlOp::DisarmShadow,
+            ),
+            (
+                gate_bits::DEBUG_BREAK,
+                DebugControlOp::ArmBreak { on: true },
+                DebugControlOp::ArmBreak { on: false },
+            ),
+            (
+                gate_bits::STATE_LINEAGE,
+                DebugControlOp::ArmStateLineage { on: true },
+                DebugControlOp::ArmStateLineage { on: false },
+            ),
+        ] {
+            fold_signal_into_actor(
+                &mut actor,
+                SignalEnvelope::DebugControl(arm),
+                &dir,
+                &mut wheel,
+            );
+            assert_ne!(actor.hot.gates & gate, 0);
+            fold_signal_into_actor(
+                &mut actor,
+                SignalEnvelope::DebugControl(disarm),
+                &dir,
+                &mut wheel,
+            );
+            assert_eq!(actor.hot.gates & gate, 0);
+            assert_ne!(
+                actor.hot.gates & gate_bits::JIT_EXCLUDE,
+                0,
+                "disarmed gate {gate}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_suspend_signal_holds_only_one_reservation() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, suspender, _) = dir.reserve_pid_on(0);
+        let (_, target, _) = dir.reserve_pid_on(0);
+        let code = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let mut actor = Actor::new_beam(target, code, 16, 0);
+        let mut wheel = LocalTimerWheel::new(0);
+        for _ in 0..2 {
+            fold_signal_into_actor(
+                &mut actor,
+                SignalEnvelope::Suspend(SuspendSignal::Monitor { suspender }),
+                &dir,
+                &mut wheel,
+            );
+        }
+        assert_eq!(actor.hot.status, ActorStatus::Suspended);
+        fold_signal_into_actor(
+            &mut actor,
+            SignalEnvelope::Suspend(SuspendSignal::Demonitor { suspender }),
+            &dir,
+            &mut wheel,
+        );
+        assert_eq!(actor.hot.status, ActorStatus::Runnable);
+    }
+
+    #[test]
+    fn removing_a_stale_mailbox_cursor_preserves_positions() {
+        let mut mailbox = MailboxQueue::new();
+        let mut head = 0;
+        let mut cursor = 0;
+        let mut priority = 1;
+        assert_eq!(
+            mailbox
+                .remove_at_cursor_with_prio_seq_and_causal(&mut head, &mut cursor, &mut priority,)
+                .1,
+            MessageCausalToken::Reset
+        );
+        assert_eq!((head, cursor, priority), (0, 0, 1));
+
+        mailbox.push_back(RawWord::small(1));
+        cursor = 2;
+        mailbox.remove_at_cursor_with_prio_seq_and_causal(&mut head, &mut cursor, &mut priority);
+        assert_eq!((head, cursor, priority), (0, 2, 1));
+        assert_eq!(mailbox.unread_len(head), 1);
+    }
+
+    #[test]
+    fn flushed_monitor_compaction_keeps_wrapped_entries_in_order() {
+        let mut table = FlushedLargeTable::new_from_small(&[]);
+        let cap = FLUSHED_RING_CAP as u64;
+        for id in 1..=cap + 2 {
+            table.insert(id);
+        }
+        assert_ne!(table.ring_head, 0);
+        table.compact_tombstones();
+        let in_order =
+            (0..table.ring_len).map(|i| table.ring[(table.ring_head + i) & FLUSHED_RING_MASK]);
+        assert!(in_order.eq(3..=cap + 2));
+        assert!((3..=cap + 2).all(|id| table.contains(id)));
+        assert!(!table.contains(2));
+    }
+
+    #[test]
+    fn duplicate_actor_insert_keeps_one_resident_at_the_original_slot() {
+        let mut table = ActorTable::new();
+        let code = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let pid = table.alloc_pid();
+        table.insert(Actor::new_beam(pid, Arc::clone(&code), 16, 0));
+        let mut replacement = Actor::new_beam(pid, code, 16, 0);
+        replacement.hot.x[0] = RawWord::small(42);
+        assert_eq!(table.insert(replacement), pid);
+        assert_eq!(table.slots.len(), 1);
+        assert_eq!(table.get(pid).unwrap().hot.x[0], RawWord::small(42));
+    }
+
+    #[test]
+    fn suspended_hibernation_wakes_even_when_the_saved_pc_is_a_wait() {
+        let code = Arc::new(CodeModule::new(
+            1,
+            &[Insn::pack(Opcode::BWait, 0, 0, 0, 0)],
+            [],
+            &[],
+            0,
+        ));
+        let pid = RawWord::local_pid(0, 1, 1);
+        let mut actor = Actor::new_beam(pid, code, 16, 0);
+        actor.hot.status = ActorStatus::Suspended;
+        let mut cold = ColdSuspendedState::new_empty();
+        cold.hibernated = true;
+        cold.suspend_prior_status = ActorStatus::WaitingRecv;
+        actor.exec.cold_suspended = Some(cold);
+
+        assert!(!actor.wake_on_message(&mut LocalTimerWheel::new(0)));
+        let cold = actor.exec.cold_suspended.as_ref().unwrap();
+        assert!(!cold.hibernated);
+        assert_eq!(cold.suspend_prior_status, ActorStatus::Runnable);
+    }
+
+    #[test]
+    fn refused_alias_replies_keep_the_oneshot_and_its_monitor() {
+        use dreamvm_core_heap::quota::{
+            IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, idx) = dir.reserve_pid_on(0);
+        let (_, target, _) = dir.reserve_pid_on(0);
+        let code = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let mut actor = Actor::new_beam(pid, code, 16, 0);
+        let mut wheel = LocalTimerWheel::new(0);
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_mailbox_messages: 0,
+            ..IsolateMemoryQuota::default()
+        });
+        for causal in [false, true] {
+            let alias_ref = pack_alias_ref_id(0, idx, true);
+            actor.register_alias(alias_ref);
+            actor
+                .exec
+                .cold_suspended
+                .as_mut()
+                .unwrap()
+                .monitor_reply_demonitor
+                .push((alias_ref, target));
+            let reply = || {
+                let payload = DetachedTerm::immediate(RawWord::small(11));
+                if causal {
+                    SignalEnvelope::CausalAliasReply {
+                        from: target,
+                        alias_ref,
+                        payload,
+                        priority_send: false,
+                        seq_token: None,
+                        causal_token: Box::new(CausalToken::new_ingress(1, 0, 0, target, 0)),
+                    }
+                } else {
+                    SignalEnvelope::AliasReply {
+                        from: target,
+                        alias_ref,
+                        payload,
+                        priority_send: false,
+                        seq_token: None,
+                    }
+                }
+            };
+            with_isolate_quota(Some(&quota), || {
+                fold_signal_into_actor(&mut actor, reply(), &dir, &mut wheel);
+            });
+            let slot = dir.slot_for_pid(target).unwrap();
+            assert_eq!(slot.pending_signal_len(), 0);
+            let unread = actor.exec.mailbox.unread_len(0);
+            fold_signal_into_actor(&mut actor, reply(), &dir, &mut wheel);
+            assert_eq!(actor.exec.mailbox.unread_len(0), unread + 1);
+            let mut signals = Vec::new_in(OriginAlloc::new());
+            slot.drain_into(&mut signals);
+            assert!(
+                matches!(&signals[..], [SignalEnvelope::Demonitor { monitor_ref, .. }]
+                if *monitor_ref == alias_ref)
+            );
+        }
+    }
+
+    #[test]
     fn actor_hot_128b_layout_and_get_disjoint_mut_zero_slab_send_link_monitor() {
         assert_eq!(core::mem::size_of::<ActorHot>(), 128);
         assert_eq!(core::mem::align_of::<ActorHot>(), 64);
@@ -4843,7 +5092,7 @@ mod tests {
         // Grow shard 0 past its initial 8-slot capacity dynamically.
         let mut pids = Vec::new();
         for _ in 0..20 {
-            let (pid, _, slot) = dir.shards[0].reserve_slot();
+            let (pid, _, slot) = dir.shards[0].reserve_slot(None);
             assert_eq!(slot.pending_signal_len(), 0);
             pids.push(pid);
         }

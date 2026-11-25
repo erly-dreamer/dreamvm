@@ -15,7 +15,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_heap::cold_resources::{ColdRef, SharedColdResourceTable, cold_handle_key};
@@ -23,6 +23,7 @@ use dreamvm_core_heap::literal_pool::{ActiveLiteralArea, LiteralBinCache, Litera
 use dreamvm_core_heap::literal_release::{
     CopyTarget, LiteralSource, copy_literal_term, literal_copy_words,
 };
+use dreamvm_core_heap::quota::{IsolateQuotaAccount, with_current_isolate_quota};
 use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
 };
@@ -225,7 +226,11 @@ impl FromIterator<ColdRef> for SlabCustody {
     }
 }
 
-/// Self-contained heap-independent term packet accounted under `OriginAlloc<Processes>`.
+/// Heap-independent term packet accounted under `OriginAlloc<Processes>`.
+///
+/// Raw construction requires valid detached object layouts and in-bounds binary
+/// indices. Retained literal pointers must resolve in the custody snapshot,
+/// which must come from the receiver's literal pool.
 pub struct ProcessSlab {
     pub words: ProcWordVec,
     pub shared_bins: ProcBinVec,
@@ -268,6 +273,10 @@ impl core::fmt::Debug for ProcessSlab {
 /// - `InlineWords`: `<= 4` words (`<= 32 B`, e.g. `{Pid, Reply}`, `{:ok, Val}`, `[H | T]`,
 ///   `Float`, `LocalRef`) carried inline in the MPSC envelope with **`0` allocator calls**.
 /// - `Slab`: arbitrary compound DAG stamped with `SPACE_DETACHED` (`0b11`) in `OriginAlloc<Processes>`.
+///
+/// Raw immediate values must have no heap references. Inline packets must contain
+/// a valid detached term within the first `len` words. See [`ProcessSlab`] for slab
+/// construction requirements.
 #[derive(Clone, Debug)]
 pub enum DetachedTerm {
     Immediate(RawWord),
@@ -309,8 +318,10 @@ impl DetachedTerm {
         Self::detach(src, word, false).expect("a valid term in DetachedTerm::from_owner")
     }
 
-    /// [`Self::from_owner`], reporting a word that names no valid term in `src` instead
-    /// of panicking.
+    /// [`Self::from_owner`], returning an error for invalid coordinates, layouts
+    /// or binary indices encountered while copying. The term must be acyclic.
+    /// A failed copy leaves term bytes intact. Writable binaries visited before
+    /// the error may have been frozen into shared backing.
     pub fn try_from_owner(src: &mut RegionOwner, word: RawWord) -> Result<Self, MalformedTerm> {
         Self::detach(src, word, false)
     }
@@ -378,6 +389,7 @@ impl DetachedTerm {
 
     /// Materializes `self` onto `dst.young`, returning the relocated `RawWord` on `dst`.
     /// `dst` takes its own custody of any cold handle, as a delivered message's copy does.
+    /// Expects a valid packet as described by [`DetachedTerm`] and [`ProcessSlab`].
     pub fn materialize_into(&self, dst: &mut RegionOwner) -> RawWord {
         match self {
             Self::Immediate(w) => *w,
@@ -411,7 +423,7 @@ impl DetachedTerm {
         }
     }
 
-    /// Delivers `self` as a message onto `dst.young`.
+    /// Delivers a valid [`DetachedTerm`] as a message onto `dst.young`.
     pub fn materialize_message(self, dst: &mut RegionOwner) -> RawWord {
         self.materialize_owned(dst, |dst, copy_words| {
             dst.reserve_young(copy_words);
@@ -628,16 +640,7 @@ fn heap_ref_tag(w: RawWord) -> Option<u64> {
 
 #[inline(always)]
 fn read_owner_word(src: &RegionOwner, ptr: RawWord, off: usize) -> Option<RawWord> {
-    if !ptr.is_direct_ptr() {
-        return None;
-    }
-    let idx = ptr.ptr_index().checked_add(off)?;
-    match ptr.ptr_space() {
-        SPACE_YOUNG => src.young.get(idx).copied(),
-        SPACE_OLD => src.old.get(idx).copied(),
-        SPACE_LITERAL => src.lit.get(idx).copied(),
-        _ => None,
-    }
+    owner_ref_slice(src, ptr)?.get(off).copied()
 }
 
 #[inline(always)]
@@ -647,8 +650,8 @@ fn owner_ref_slice(src: &RegionOwner, ptr: RawWord) -> Option<&[RawWord]> {
     }
     let idx = ptr.ptr_index();
     match ptr.ptr_space() {
-        SPACE_YOUNG => src.young.get(idx..),
-        SPACE_OLD => src.old.get(idx..),
+        SPACE_YOUNG => src.young.get(idx..src.young_top),
+        SPACE_OLD => src.old.get(idx..src.old_top),
         SPACE_LITERAL => src.lit.get(idx..),
         _ => None,
     }
@@ -729,7 +732,9 @@ fn copy_owner_to_slab(src: &mut RegionOwner, root_word: RawWord, out: &mut SlabB
         SmallWorklist::new((0usize, RawWord::nil()));
 
     let root = copy_owner_node_to_slab(src, root_word, out, &mut work);
-    while let Some((patch_idx, child_word)) = work.pop() {
+    while !out.malformed
+        && let Some((patch_idx, child_word)) = work.pop()
+    {
         let copied = copy_owner_node_to_slab(src, child_word, out, &mut work);
         out.words[patch_idx] = copied;
     }
@@ -1426,6 +1431,7 @@ pub struct PendingSpawn {
 const SLOT_GEN_MASK: u32 = 0x3FFF;
 const SLOT_ALIVE_BIT: u32 = 1 << 16;
 const SLOT_KILLED_BIT: u32 = 1 << 17;
+const SLOT_RESERVED_BIT: u32 = 1 << 18;
 
 /// Generational process directory entry (`(home_sched, slot_idx, generation)`) owning the
 /// per-process inbound MPSC signal queue with an `AtomicBool` zero-lock empty fast path, plus
@@ -1529,6 +1535,11 @@ pub const fn pack_proc_flags(
     bits
 }
 
+struct SlotInbox {
+    signals: Vec<SignalEnvelope, OriginAlloc<Processes>>,
+    quota: Option<Weak<IsolateQuotaAccount>>,
+}
+
 pub struct PidSlot {
     state: AtomicU32,
     has_signals: AtomicBool,
@@ -1538,7 +1549,7 @@ pub struct PidSlot {
     /// `(scheduler << 32) | index`. A pid keeps its numbers when
     /// `process_flag(scheduler, N)` moves the process; signals follow this.
     route: AtomicU64,
-    inbox: Mutex<Vec<SignalEnvelope, OriginAlloc<Processes>>>,
+    inbox: Mutex<SlotInbox>,
     pub cur_mfa_packed: AtomicU64,
     /// Cached `(active_mod_id << 32) | pc` matching `cur_mfa_packed` so repeated
     /// turns parking at the same PC skip `CodeServer` lookup and binary search.
@@ -1607,7 +1618,10 @@ impl PidSlot {
             has_signals: AtomicBool::new(false),
             dirty_queued: AtomicU32::new(0),
             route: AtomicU64::new(0),
-            inbox: Mutex::new(Vec::new_in(OriginAlloc::new())),
+            inbox: Mutex::new(SlotInbox {
+                signals: Vec::new_in(OriginAlloc::new()),
+                quota: None,
+            }),
             cur_mfa_packed: AtomicU64::new(0),
             cur_mod_pc: AtomicU64::new(u64::MAX),
             total_heap_words: AtomicU64::new(0),
@@ -1795,12 +1809,48 @@ impl PidSlot {
         Some((kind, pending))
     }
 
-    #[inline(always)]
-    pub fn activate(&self, generation: u16) {
-        {
-            let mut q = self.inbox.lock().unwrap();
-            q.clear();
+    fn sample_native(&self, pid: RawWord, generation: u16) -> Option<NativeProcess> {
+        if self.proc_flags_bits.load(Ordering::Acquire) & PROC_FLAG_NATIVE_KIND_MASK == 0 {
+            return None;
         }
+        // Activation and release take this same lock. The fields are sampled
+        // independently within one reservation.
+        let _inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.matches_live(generation) {
+            return None;
+        }
+        let (kind, pending) = self.native_state()?;
+        Some(NativeProcess {
+            pid,
+            kind,
+            pending,
+            type_name: None,
+            origin_slot: self.native_origin_slot(),
+            vm_heap_bytes: self
+                .total_heap_words
+                .load(Ordering::Acquire)
+                .saturating_mul(8),
+            queue_depth: self
+                .msg_queue_len
+                .load(Ordering::Acquire)
+                .saturating_add(self.pending_signals.load(Ordering::Acquire)),
+        })
+    }
+
+    fn activate(
+        &self,
+        generation: u16,
+        sched_id: u16,
+        slot_idx: u32,
+        quota: Option<&Arc<IsolateQuotaAccount>>,
+    ) {
+        let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        inbox.signals.clear();
+        inbox.quota = quota.map(Arc::downgrade);
+        self.route.store(
+            (u64::from(sched_id) << 32) | u64::from(slot_idx),
+            Ordering::Relaxed,
+        );
         self.cur_mfa_packed.store(0, Ordering::Relaxed);
         self.cur_mod_pc.store(u64::MAX, Ordering::Relaxed);
         self.initial_call_mf.store(0, Ordering::Relaxed);
@@ -1831,26 +1881,38 @@ impl PidSlot {
         self.has_signals.store(false, Ordering::Release);
         self.dirty_queued.store(0, Ordering::Release);
         self.state.store(
-            ((generation as u32) & SLOT_GEN_MASK) | SLOT_ALIVE_BIT,
+            (u32::from(generation) & SLOT_GEN_MASK) | SLOT_ALIVE_BIT | SLOT_RESERVED_BIT,
             Ordering::Release,
         );
     }
 
-    #[inline(always)]
-    /// Marks the slot dead and returns the signals its owner never folded.
-    ///
-    /// Liveness flips under the inbox lock, so a concurrent [`Self::push_signal`]
-    /// either lands in the returned batch or sees the slot dead and fails.
-    #[must_use]
-    pub fn mark_dead(&self) -> Vec<SignalEnvelope, OriginAlloc<Processes>> {
-        let mut q = self.inbox.lock().unwrap();
-        let prev = self.state.load(Ordering::Acquire);
-        self.state.store(prev & SLOT_GEN_MASK, Ordering::Release);
-        let residual = core::mem::replace(&mut *q, Vec::new_in(OriginAlloc::new()));
+    /// Ends admission and drains the inbox. On final release it also consumes
+    /// the reservation, which remains held between begin-exit and final cleanup.
+    fn close_inbox(
+        &self,
+        generation: u16,
+        release: bool,
+    ) -> Option<Vec<SignalEnvelope, OriginAlloc<Processes>>> {
+        let mut q = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.load(Ordering::Acquire);
+        let reservation = u32::from(generation) | SLOT_RESERVED_BIT;
+        if state & (SLOT_GEN_MASK | SLOT_RESERVED_BIT) != reservation
+            || (!release && state & SLOT_ALIVE_BIT == 0)
+        {
+            return None;
+        }
+        self.state
+            .store(if release { 0 } else { reservation }, Ordering::Release);
+        let residual = core::mem::replace(&mut q.signals, Vec::new_in(OriginAlloc::new()));
         self.pending_signals.store(0, Ordering::Release);
         self.has_signals.store(false, Ordering::Release);
         self.dirty_queued.store(0, Ordering::Release);
-        residual
+        let quota = if release { q.quota.take() } else { None };
+        drop(q);
+        if let Some(acct) = quota.and_then(|quota| quota.upgrade()) {
+            acct.release_process();
+        }
+        Some(residual)
     }
 
     /// The owner drains the slot: whichever dirty list held it, it is queued on
@@ -1936,13 +1998,13 @@ impl PidSlot {
     }
 
     pub fn push_signal(&self, generation: u16, sig: SignalEnvelope) -> bool {
-        let mut guard = self.inbox.lock().unwrap();
+        let mut guard = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.matches_live(generation) {
             return false;
         }
-        guard.push(sig);
+        guard.signals.push(sig);
         self.pending_signals
-            .store(guard.len() as u32, Ordering::Release);
+            .store(guard.signals.len() as u32, Ordering::Release);
         self.has_signals.store(true, Ordering::SeqCst);
         drop(guard);
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -1950,13 +2012,13 @@ impl PidSlot {
     }
 
     pub fn push_alias_signal(&self, sig: SignalEnvelope) -> bool {
-        let mut guard = self.inbox.lock().unwrap();
+        let mut guard = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
         if (self.state.load(Ordering::Acquire) & SLOT_ALIVE_BIT) == 0 {
             return false;
         }
-        guard.push(sig);
+        guard.signals.push(sig);
         self.pending_signals
-            .store(guard.len() as u32, Ordering::Release);
+            .store(guard.signals.len() as u32, Ordering::Release);
         self.has_signals.store(true, Ordering::SeqCst);
         drop(guard);
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -1968,12 +2030,12 @@ impl PidSlot {
         if !self.has_signals.load(Ordering::Acquire) {
             return;
         }
-        let mut guard = self.inbox.lock().unwrap();
+        let mut guard = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
         self.pending_signals.store(0, Ordering::Release);
         self.has_signals.store(false, Ordering::Release);
-        out.append(&mut *guard);
-        if guard.capacity() > 0 {
-            *guard = Vec::new_in(OriginAlloc::new());
+        out.append(&mut guard.signals);
+        if guard.signals.capacity() > 0 {
+            guard.signals = Vec::new_in(OriginAlloc::new());
         }
     }
 
@@ -1988,10 +2050,11 @@ impl PidSlot {
         {
             return None;
         }
-        let mut guard = self.inbox.lock().unwrap();
-        if guard.is_empty()
+        let mut guard = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.signals.is_empty()
             || self.is_killed()
             || !guard
+                .signals
                 .iter()
                 .all(|s| matches!(s, SignalEnvelope::Message { .. }))
         {
@@ -2000,7 +2063,7 @@ impl PidSlot {
         self.pending_signals.store(0, Ordering::Release);
         self.has_signals.store(false, Ordering::Release);
         self.clear_dirty_queued();
-        let taken = core::mem::replace(&mut *guard, Vec::new_in(OriginAlloc::new()));
+        let taken = core::mem::replace(&mut guard.signals, Vec::new_in(OriginAlloc::new()));
         drop(guard);
         let mut out = Vec::with_capacity(taken.len());
         for sig in taken {
@@ -2078,12 +2141,13 @@ pub struct SchedulerShardDir {
     worker_started: AtomicBool,
     lazy_spawner: std::sync::OnceLock<Arc<dyn Fn(u16) + Send + Sync>>,
     pub doorbell: SchedulerDoorbell,
-    /// Counters `erlang:statistics/1` reads; only this shard's scheduler writes them.
+    /// This scheduler's counters read by `erlang:statistics/1`.
     pub stats: ShardStatistics,
 }
 
 /// Per-scheduler counters behind `erlang:statistics/1`. The owning scheduler
-/// is the only writer, so updates are plain relaxed stores at turn boundaries.
+/// records work and queue state. Timing increments are atomic because another
+/// scheduler can reset those counters.
 #[derive(Debug, Default)]
 pub struct ShardStatistics {
     reductions: AtomicU64,
@@ -2174,8 +2238,7 @@ pub const SAMPLE_WALL_TIME: u8 = 1 << 0;
 pub const SAMPLE_MSACC: u8 = 1 << 1;
 
 fn add_ns(counter: &AtomicU64, ns: u64) {
-    let total = counter.load(Ordering::Relaxed);
-    counter.store(total.saturating_add(ns), Ordering::Relaxed);
+    counter.fetch_add(ns, Ordering::Relaxed);
 }
 
 impl ShardStatistics {
@@ -2344,19 +2407,22 @@ impl VmStatistics {
     /// `{Total, SinceLastCall}` for `wall_clock`, in milliseconds since boot.
     pub fn wall_clock_ms(&self) -> (u64, u64) {
         let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let last = self.last_wall_clock_ms.swap(now, Ordering::Relaxed);
-        (now, now.saturating_sub(last))
+        Self::sample_delta(&self.last_wall_clock_ms, now)
     }
 
     /// `{Total, SinceLastCall}` for a cumulative reading `now` of `runtime`.
     pub fn runtime_ms(&self, now: u64) -> (u64, u64) {
-        let last = self.last_runtime_ms.swap(now, Ordering::Relaxed);
-        (now, now.saturating_sub(last))
+        Self::sample_delta(&self.last_runtime_ms, now)
     }
 
     /// `{Total, SinceLastCall}` for a cumulative reading `now` of `reductions`.
     pub fn reductions(&self, now: u64) -> (u64, u64) {
-        let last = self.last_reductions.swap(now, Ordering::Relaxed);
+        Self::sample_delta(&self.last_reductions, now)
+    }
+
+    fn sample_delta(baseline: &AtomicU64, now: u64) -> (u64, u64) {
+        // Concurrent callers can publish samples in a different order from sampling.
+        let last = baseline.fetch_max(now, Ordering::Relaxed);
         (now, now.saturating_sub(last))
     }
 
@@ -2445,7 +2511,8 @@ impl SchedulerShardDir {
         self.worker_started.load(Ordering::Acquire)
     }
 
-    /// Registers a lazy OS worker spawner invoked on first work routed to this shard.
+    /// Registers the first lazy worker spawner. Later registrations have no
+    /// effect. The callback must tolerate concurrent calls until it starts the worker.
     pub fn set_lazy_spawner(&self, spawner: Arc<dyn Fn(u16) + Send + Sync>) {
         let _ = self.lazy_spawner.set(spawner);
     }
@@ -2499,8 +2566,10 @@ impl SchedulerShardDir {
         self.has_dirty_signals.load(Ordering::Acquire)
     }
 
+    /// Swaps the dirty list into an empty reusable buffer owned by this scheduler.
     #[inline]
     pub fn drain_dirty_slots(&self, out: &mut Vec<u32, OriginAlloc<Processes>>) {
+        debug_assert!(out.is_empty());
         if !self.has_dirty_signals.load(Ordering::Acquire) {
             return;
         }
@@ -2522,12 +2591,14 @@ impl SchedulerShardDir {
         (slots * ENTRY, slots.saturating_sub(vacant) * ENTRY)
     }
 
-    pub fn reserve_slot(&self) -> (RawWord, u32, Arc<PidSlot>) {
+    pub(crate) fn reserve_slot(
+        &self,
+        quota: Option<&Arc<IsolateQuotaAccount>>,
+    ) -> (RawWord, u32, Arc<PidSlot>) {
         let popped = self.free_slots.lock().unwrap().pop();
         if let Some((slot_idx, generation)) = popped {
             let slot_arc = Arc::clone(&self.slots.read().unwrap()[slot_idx as usize]);
-            slot_arc.activate(generation);
-            slot_arc.set_route(self.sched_id, slot_idx);
+            slot_arc.activate(generation, self.sched_id, slot_idx, quota);
             let pid = RawWord::local_pid(self.sched_id, generation, slot_idx);
             return (pid, slot_idx, slot_arc);
         }
@@ -2535,20 +2606,20 @@ impl SchedulerShardDir {
         let slot_idx = guard.len() as u32;
         let generation = 1u16;
         let slot_arc = Arc::new(PidSlot::new_empty());
-        slot_arc.activate(generation);
-        slot_arc.set_route(self.sched_id, slot_idx);
+        slot_arc.activate(generation, self.sched_id, slot_idx, quota);
         guard.push(Arc::clone(&slot_arc));
         let pid = RawWord::local_pid(self.sched_id, generation, slot_idx);
         (pid, slot_idx, slot_arc)
     }
 
     /// Restores a resident boot-snapshot process at its exact `(slot_idx, generation)` coordinate.
-    pub fn restore_slot_exact(
+    fn restore_slot_exact(
         &self,
         slot_idx: u32,
         generation: u16,
         initial_call: Option<(u32, u32, u8)>,
-    ) -> Arc<PidSlot> {
+        quota: Option<&Arc<IsolateQuotaAccount>>,
+    ) {
         let mut slots_guard = self.slots.write().unwrap();
         let mut free_guard = self.free_slots.lock().unwrap();
         let need_len = (slot_idx as usize) + 1;
@@ -2561,12 +2632,10 @@ impl SchedulerShardDir {
         }
         free_guard.retain(|&(idx, _)| idx != slot_idx);
         let slot_arc = Arc::clone(&slots_guard[slot_idx as usize]);
-        slot_arc.activate(generation);
-        slot_arc.set_route(self.sched_id, slot_idx);
+        slot_arc.activate(generation, self.sched_id, slot_idx, quota);
         if let Some((m, f, a)) = initial_call {
             slot_arc.set_initial_call(m, f, a);
         }
-        slot_arc
     }
 
     /// Reserves an index here for a process another scheduler's pid names, which
@@ -2589,23 +2658,24 @@ impl SchedulerShardDir {
     }
 
     /// Frees `pid`'s slot and returns the signals that reached it after its owner's
-    /// last drain.
+    /// last drain. Returns `None` if `pid` has no current reservation here.
     #[must_use]
-    pub fn release_slot(&self, pid: RawWord) -> Vec<SignalEnvelope, OriginAlloc<Processes>> {
-        let Some((sched, cur_gen, slot_idx)) = pid.as_pid() else {
-            return Vec::new_in(OriginAlloc::new());
-        };
+    pub fn release_slot(
+        &self,
+        pid: RawWord,
+    ) -> Option<Vec<SignalEnvelope, OriginAlloc<Processes>>> {
+        let (sched, cur_gen, slot_idx) = pid.as_pid()?;
         if sched != self.sched_id {
-            return Vec::new_in(OriginAlloc::new());
+            return None;
         }
-        let slot = self.slots.read().unwrap().get(slot_idx as usize).cloned();
-        let residual = slot.map_or_else(|| Vec::new_in(OriginAlloc::new()), |s| s.mark_dead());
+        let slot = self.slot_arc(slot_idx)?;
+        let residual = slot.close_inbox(cur_gen, true)?;
         let mut next_gen = cur_gen.wrapping_add(1) & 0x3FFF;
         if next_gen == 0 {
             next_gen = 1;
         }
         self.free_slots.lock().unwrap().push((slot_idx, next_gen));
-        residual
+        Some(residual)
     }
 
     #[inline]
@@ -2662,7 +2732,10 @@ impl SchedulerShardDir {
         core::mem::take(&mut *self.immigrants.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// The owning worker supplies an empty reusable buffer. The wake flag also
+    /// covers control work and immigrants, so drain those lanes after this call.
     pub fn drain_spawns(&self, out: &mut Vec<PendingSpawn, OriginAlloc<Processes>>) {
+        debug_assert!(out.is_empty());
         if !self.has_spawns.load(Ordering::Acquire) {
             return;
         }
@@ -3025,9 +3098,9 @@ pub trait CoreSubsystemHooks: Send + Sync {
     /// `erlang:demonitor(Ref)` for a socket monitor.
     fn demonitor_socket(&self, sock_handle: (u32, u32), mon_ref_id: u64) {}
 
-    /// The hooks of an upper runtime layer, such as a distribution node, that
-    /// every default `dist_*` method delegates to. `None` keeps the
-    /// not-alive defaults below.
+    /// The distribution hooks to which the default methods forward. A partial
+    /// implementation can override individual methods. The delegation chain
+    /// must be acyclic. With no delegate, each method uses its documented default.
     fn dist_delegate(&self) -> Option<&dyn CoreSubsystemHooks> {
         None
     }
@@ -3144,6 +3217,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
     }
 
     /// `erlang:monitor_node/3` with `allow_passive_connect`.
+    /// Without a delegate this uses `dist_monitor_node`, ignoring the option.
     fn dist_monitor_node_opts(
         &self,
         caller_pid: RawWord,
@@ -3161,12 +3235,13 @@ pub trait CoreSubsystemHooks: Send + Sync {
                 atoms,
             );
         }
-        let _ = allow_passive_connect;
         self.dist_monitor_node(caller_pid, node_atom, flag, atoms)
     }
 
     /// Outbound send to an external remote `Pid` (`HDR_EXTERNAL_ID`).
-    /// Returns `"ok"`, `"noconnect"`, or `"nosuspend"` for `erlang:send/3`.
+    /// A distribution owner reports `"ok"`, `"noconnect"`, or `"nosuspend"`
+    /// for `erlang:send/3`. Without a delegate the default discards the message
+    /// and returns `"noconnect"` when requested, otherwise `"ok"`.
     /// `seq_token` is the sender's token for a `DOP_SEND_TT`, already advanced
     /// and traced as the send.
     #[allow(clippy::too_many_arguments)]
@@ -3193,11 +3268,11 @@ pub trait CoreSubsystemHooks: Send + Sync {
                 atoms,
             );
         }
-        Ok("ok")
+        Ok(if noconnect { "noconnect" } else { "ok" })
     }
 
     /// Outbound send to an external remote alias `Ref` (`HDR_EXTERNAL_ID` / `EXT_KIND_REF`).
-    /// Returns `"ok"`, `"noconnect"`, or `"nosuspend"` for `erlang:send/3`.
+    /// Uses the same return values and default as [`Self::dist_send_remote_pid`].
     #[allow(clippy::too_many_arguments)]
     fn dist_send_remote_alias(
         &self,
@@ -3222,21 +3297,11 @@ pub trait CoreSubsystemHooks: Send + Sync {
                 atoms,
             );
         }
-        let _ = (
-            caller_pid,
-            remote_alias_ref_word,
-            msg_word,
-            noconnect,
-            nosuspend,
-            seq_token,
-            heap,
-            atoms,
-        );
-        Ok("ok")
+        Ok(if noconnect { "noconnect" } else { "ok" })
     }
 
     /// Outbound send to `{RegName, RemoteNode}`.
-    /// Returns `"ok"`, `"noconnect"`, or `"nosuspend"` for `erlang:send/3`.
+    /// Uses the same return values and default as [`Self::dist_send_remote_pid`].
     fn dist_send_remote_reg(
         &self,
         caller_pid: RawWord,
@@ -3255,10 +3320,11 @@ pub trait CoreSubsystemHooks: Send + Sync {
                 atoms,
             );
         }
-        Ok("ok")
+        Ok(if noconnect { "noconnect" } else { "ok" })
     }
 
     /// Outbound `erlang:link(RemotePid)`.
+    /// Without a delegate the default returns `Ok(())` without creating a link.
     fn dist_link_remote(
         &self,
         caller_pid: RawWord,
@@ -3274,6 +3340,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
     }
 
     /// Outbound `erlang:unlink(RemotePid)`.
+    /// Without a delegate the default returns `Ok(())` without removing a link.
     fn dist_unlink_remote(
         &self,
         caller_pid: RawWord,
@@ -3290,6 +3357,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
     /// Outbound `erlang:monitor(process, RemotePid | {RegName, RemoteNode}, Opts)`.
     /// `tag` is `{tag, Tag}`'s term on `heap`, which replaces `'DOWN'` in the
     /// monitor's down message.
+    /// Without a delegate the default returns `Ok(())` without creating a monitor.
     fn dist_monitor_remote(
         &self,
         caller_pid: RawWord,
@@ -3320,6 +3388,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
     }
 
     /// Outbound `erlang:exit(Target, Reason)` to a pid or process alias on another node.
+    /// Without a delegate the default returns `Ok(())` without sending a signal.
     fn dist_exit_remote(
         &self,
         caller_pid: RawWord,
@@ -3632,9 +3701,8 @@ pub struct PidSlotDirectory {
     /// `true` when each scheduler shard runs on its own OS worker thread (`MultiSchedulerPool`),
     /// so cross-shard wakeups notify only the owning shard's doorbell (never `shards[0]`).
     per_shard_threads: AtomicBool,
-    online_schedulers: AtomicUsize,
-    /// `dirty_cpu_schedulers_online`, out of one dirty CPU scheduler per scheduler.
-    dirty_cpu_online: AtomicUsize,
+    /// Online dirty CPU count in the high 16 bits, online normal count in the low 16.
+    scheduler_counts: AtomicU32,
     multi_scheduling: Mutex<MultiSchedulingBlockers>,
     /// Entries in `multi_scheduling`, so a process exit skips the lock.
     multi_scheduling_blocks: AtomicUsize,
@@ -3679,10 +3747,13 @@ pub struct PidSlotDirectory {
     next_bif_timer_deadline_ms: AtomicU64,
     bif_min_lock: Mutex<()>,
     bif_timer_shards: [BifTimerShard; BIF_TIMER_SHARDS],
+    /// Published under the paused timer map lock. A clear flag skips the map
+    /// lock when arming PID timers.
+    has_paused_bif_timers: AtomicBool,
     /// BIF timers addressed by pid to a suspended process, as `(time_left_ms, message)`.
     /// OTP 29 cancels them on suspend and re-creates them with fresh references on
     /// resume (`erts_pause_bif_timers`, `erts_resume_paused_bif_timers`).
-    has_paused_bif_timers: AtomicBool,
+    /// When both locks are needed, take this one before the timer stripe.
     paused_bif_timers: Mutex<HashMap<u64, Vec<(u64, DetachedTerm)>>>,
     has_subsystems: AtomicBool,
     subsystems_epoch: AtomicU64,
@@ -3697,7 +3768,7 @@ pub struct PidSlotDirectory {
     /// post-crash `SHADOW_STACK` auto-arming on `spawn` / `register`.
     pub any_recent_crash: AtomicBool,
     /// Bounded set of recently crashed worker keys (`(registered_name | initial_mfa)`).
-    pub recently_crashed: crate::RecentlyCrashedSet,
+    recently_crashed: crate::observability::RecentlyCrashedSet,
     /// Active scoped debugger freezes (`process | tree | node`) and auto-thaw leases.
     pub debug_freezes: crate::DebugFreezeTable,
     /// Bounded registry of armed 64-bit `CausalToken` contexts and ingress MFA rules.
@@ -3725,8 +3796,7 @@ impl PidSlotDirectory {
         Arc::new(Self {
             shards,
             per_shard_threads: AtomicBool::new(false),
-            online_schedulers: AtomicUsize::new(count),
-            dirty_cpu_online: AtomicUsize::new(count),
+            scheduler_counts: AtomicU32::new(Self::pack_scheduler_counts(count, count)),
             multi_scheduling: Mutex::new(MultiSchedulingBlockers::default()),
             multi_scheduling_blocks: AtomicUsize::new(0),
             rr_cursor: AtomicUsize::new(0),
@@ -3763,7 +3833,7 @@ impl PidSlotDirectory {
             shard_flight_rings,
             incidents: crate::IncidentRegistry::new(),
             any_recent_crash: AtomicBool::new(false),
-            recently_crashed: crate::RecentlyCrashedSet::new(),
+            recently_crashed: crate::observability::RecentlyCrashedSet::new(),
             debug_freezes: crate::DebugFreezeTable::new(),
             causal_contexts: crate::CausalContextRegistry::new(),
         })
@@ -3772,24 +3842,20 @@ impl PidSlotDirectory {
     /// Records an abnormal worker crash key for automatic post-crash `SHADOW_STACK` arming
     /// on the next respawn.
     pub fn record_abnormal_crash(&self, key: crate::RecentCrashKey, now_ns: u64) -> u32 {
-        let count = self.recently_crashed.record_crash(key, now_ns);
-        self.any_recent_crash.store(true, Ordering::Relaxed);
-        count
+        self.recently_crashed
+            .record_crash(key, now_ns, &self.any_recent_crash)
     }
 
     /// Single-instruction relaxed load fast path (`false` in healthy steady state); only
-    /// consults [`crate::RecentlyCrashedSet`] when `any_recent_crash` is `true`.
+    /// consults the crash history when `any_recent_crash` is `true`.
     #[inline(always)]
     #[must_use]
     pub fn should_auto_arm_shadow(&self, key: crate::RecentCrashKey, now_ns: u64) -> bool {
         if !self.any_recent_crash.load(Ordering::Relaxed) {
             return false;
         }
-        let matched = self.recently_crashed.matches(key, now_ns);
-        if !matched && self.recently_crashed.is_empty() {
-            self.any_recent_crash.store(false, Ordering::Relaxed);
-        }
-        matched
+        self.recently_crashed
+            .matches(key, now_ns, &self.any_recent_crash)
     }
 
     /// Merges coherent events across all per-scheduler `FlightRing`s ordered by `(ts/seq)`.
@@ -3850,17 +3916,19 @@ impl PidSlotDirectory {
     /// `system_flag(scheduler_wall_time, Enabled)`: returns the previous
     /// value. Turning sampling on restarts every scheduler's measurement.
     pub fn set_scheduler_wall_time(&self, enabled: bool) -> bool {
-        let previous = self.set_sampling(SAMPLE_WALL_TIME, enabled);
+        let mut since = self
+            .statistics
+            .wall_time_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = self.statistics.scheduler_wall_time_enabled();
         if enabled && !previous {
-            *self
-                .statistics
-                .wall_time_since
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+            *since = Instant::now();
             for shard in &self.shards {
                 shard.stats.reset_busy();
             }
         }
+        self.set_sampling(SAMPLE_WALL_TIME, enabled);
         previous
     }
 
@@ -3890,7 +3958,8 @@ impl PidSlotDirectory {
     }
 
     /// `system_flag(microstate_accounting, reset)`: zeroes every counter and
-    /// returns whether accounting is on.
+    /// returns whether accounting is on. Intervals that finish concurrently
+    /// are counted if their increment follows the corresponding counter reset.
     pub fn reset_microstate_accounting(&self) -> bool {
         for shard in &self.shards {
             shard.stats.reset_msacc();
@@ -3901,14 +3970,24 @@ impl PidSlotDirectory {
     /// Installs or replaces the VM-wide [`CoreSubsystemHooks`] implementation.
     pub fn set_subsystems(&self, hooks: Option<Arc<dyn CoreSubsystemHooks>>) {
         let present = hooks.is_some();
-        *self.subsystems.write().unwrap_or_else(|e| e.into_inner()) = hooks;
-        self.has_subsystems.store(present, Ordering::Release);
-        self.bump_subsystems_epoch();
+        let old = {
+            let mut active = self.subsystems.write().unwrap_or_else(|e| e.into_inner());
+            let old = core::mem::replace(&mut *active, hooks);
+            self.has_subsystems.store(present, Ordering::Release);
+            self.subsystems_epoch.fetch_add(1, Ordering::AcqRel);
+            old
+        };
+        self.notify_subsystem_change();
+        drop(old);
     }
 
     /// Bumps the subsystem epoch and wakes scheduler worker threads so they refresh thread-local bindings.
     pub fn bump_subsystems_epoch(&self) {
         self.subsystems_epoch.fetch_add(1, Ordering::AcqRel);
+        self.notify_subsystem_change();
+    }
+
+    fn notify_subsystem_change(&self) {
         for shard in &self.shards {
             shard.doorbell.notify();
         }
@@ -4013,37 +4092,63 @@ impl PidSlotDirectory {
         } else {
             crate::timeout::pos(now, delay_ms)
         };
-        if self.has_paused_bif_timers.load(Ordering::Acquire) {
-            let mut paused = self
-                .paused_bif_timers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(list) = paused.get_mut(&dest.0) {
+        let check_paused =
+            dest.as_pid().is_some() && self.has_paused_bif_timers.load(Ordering::Acquire);
+        self.insert_bif_timer(
+            ref_id,
+            now,
+            ScheduledBifTimer {
+                dest,
+                deadline_ms,
+                payload,
+            },
+            check_paused,
+        );
+    }
+
+    fn insert_bif_timer(
+        &self,
+        ref_id: u64,
+        now: Duration,
+        timer: ScheduledBifTimer,
+        mut check_paused: bool,
+    ) {
+        let dest = timer.dest;
+        let deadline_ms = timer.deadline_ms;
+        let shard = self.bif_timer_shard(ref_id);
+        let (prev_shard_min, live_min) = loop {
+            let mut paused = check_paused.then(|| {
+                self.paused_bif_timers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            });
+            if let Some(list) = paused.as_mut().and_then(|map| map.get_mut(&dest.0)) {
                 // A timer created for a suspended pid starts paused (`setup_bif_timer`).
-                list.push((crate::timeout::left(now, deadline_ms), payload));
+                list.push((crate::timeout::left(now, deadline_ms), timer.payload));
                 return;
             }
-        }
-        let shard = self.bif_timer_shard(ref_id);
-        let shard_min_lowered = {
             let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // A pause that already scanned this stripe published its flag before
+            // releasing the stripe. Retry under the map lock before expiry can
+            // see the new entry.
+            if !check_paused
+                && dest.as_pid().is_some()
+                && self.has_paused_bif_timers.load(Ordering::Acquire)
+            {
+                check_paused = true;
+                continue;
+            }
             let prev_shard_min = shard.next_deadline_ms.load(Ordering::Relaxed);
-            guard.entries.insert(
-                ref_id,
-                ScheduledBifTimer {
-                    dest,
-                    deadline_ms,
-                    payload,
-                },
-            );
+            guard.entries.insert(ref_id, timer);
             guard.heap.push(Reverse((deadline_ms, ref_id)));
             let live_min = guard.peek_live_deadline();
             shard.next_deadline_ms.store(live_min, Ordering::Release);
-            live_min < prev_shard_min
+            break (prev_shard_min, live_min);
         };
-        if shard_min_lowered {
+        if live_min != prev_shard_min {
             let (prev_global, new_global) = self.recompute_global_bif_min();
-            if (deadline_ms < prev_global || deadline_ms <= new_global)
+            if live_min < prev_shard_min
+                && (deadline_ms < prev_global || deadline_ms <= new_global)
                 && self.use_real_time.load(Ordering::Acquire)
             {
                 let wake_idx = if self.per_shard_threads.load(Ordering::Relaxed) {
@@ -4063,15 +4168,23 @@ impl PidSlotDirectory {
         }
     }
 
-    /// Pauses every BIF timer addressed to `pid` (not to a registered name).
+    /// Pauses every BIF timer addressed to `pid`. A second pause preserves
+    /// the already parked timers and their remaining time.
     pub fn pause_bif_timers(&self, pid: RawWord) {
+        debug_assert!(pid.as_pid().is_some());
+        let mut paused = self
+            .paused_bif_timers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let std::collections::hash_map::Entry::Vacant(entry) = paused.entry(pid.0) else {
+            return;
+        };
+        let paused_list = entry.insert(Vec::new());
+        self.has_paused_bif_timers.store(true, Ordering::Release);
         let now = self.clock_now();
-        let mut paused_list = Vec::new();
         let mut removed_any = false;
         for shard in &self.bif_timer_shards {
-            if shard.next_deadline_ms.load(Ordering::Acquire) == u64::MAX {
-                continue;
-            }
+            // Also take empty stripes so a later insertion sees the pause flag.
             let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
             let before = guard.entries.len();
             guard.entries.retain(|_, t| {
@@ -4092,42 +4205,42 @@ impl PidSlotDirectory {
                 shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
             }
         }
+        drop(paused);
         if removed_any {
             self.recompute_global_bif_min();
         }
-        let mut paused = self
-            .paused_bif_timers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        paused.insert(pid.0, paused_list);
-        self.has_paused_bif_timers.store(true, Ordering::Release);
     }
 
     /// Re-arms the BIF timers paused for `pid` with their remaining time and fresh
     /// references; with `discard` (the process exited) they are dropped instead.
     pub fn resume_bif_timers(&self, pid: RawWord, discard: bool) {
-        if !self.has_paused_bif_timers.load(Ordering::Acquire) {
+        let mut paused = self
+            .paused_bif_timers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(list) = paused.remove(&pid.0) else {
             return;
+        };
+        if paused.is_empty() {
+            self.has_paused_bif_timers.store(false, Ordering::Release);
         }
-        let list = {
-            let mut paused = self
-                .paused_bif_timers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let list = paused.remove(&pid.0);
-            if paused.is_empty() {
-                self.has_paused_bif_timers.store(false, Ordering::Release);
-            }
-            list
-        };
-        let Some(list) = list else {
-            return;
-        };
+        drop(paused);
         if discard {
             return;
         }
+        let now = self.clock_now();
         for (left_ms, payload) in list {
-            self.schedule_bif_timer(alloc_kernel_ref_id(), left_ms, false, pid, payload);
+            let deadline_ms = crate::timeout::pos(now, left_ms);
+            self.insert_bif_timer(
+                alloc_kernel_ref_id(),
+                now,
+                ScheduledBifTimer {
+                    dest: pid,
+                    deadline_ms,
+                    payload,
+                },
+                self.has_paused_bif_timers.load(Ordering::Acquire),
+            );
         }
     }
 
@@ -4203,6 +4316,8 @@ impl PidSlotDirectory {
         }
     }
 
+    /// Expires due entries and attempts delivery. Returns the number of entries
+    /// removed across the timer stripes, including those with no live destination.
     pub fn advance_bif_timers_to(&self, target_ms: u64) -> usize {
         if !self.use_real_time.load(Ordering::Relaxed) {
             self.virtual_clock_ms.fetch_max(target_ms, Ordering::AcqRel);
@@ -4271,44 +4386,59 @@ impl PidSlotDirectory {
 
     #[inline(always)]
     pub fn online_schedulers(&self) -> usize {
-        self.online_schedulers
-            .load(Ordering::Acquire)
-            .clamp(1, self.shards.len())
+        Self::normal_count(self.scheduler_counts.load(Ordering::Acquire))
     }
 
     pub fn set_online_schedulers(&self, online: usize) -> usize {
-        let prev = self.online_schedulers();
-        let clamped = online.clamp(1, self.shards.len());
-        self.online_schedulers.store(clamped, Ordering::Release);
+        let online = online.clamp(1, self.shards.len());
         // `erts_set_schedulers_online` scales the dirty CPU schedulers online by
         // the same proportion, in its integer percentages, keeping at least one.
-        if clamped != prev {
-            let dirty = self.dirty_cpu_schedulers_online();
-            let scaled = (dirty * (clamped * 100 / prev) / 100).max(1);
-            self.dirty_cpu_online.store(scaled, Ordering::Release);
-        }
+        let previous = self
+            .scheduler_counts
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |counts| {
+                let normal = Self::normal_count(counts);
+                let dirty = Self::dirty_count(counts);
+                let scaled = (dirty * (online * 100 / normal) / 100).max(1);
+                Some(Self::pack_scheduler_counts(online, scaled))
+            })
+            .expect("normal scheduler changes always supply a count");
         // Schedulers coming back online resume the processes bound to them.
         for shard in &self.shards {
             shard.doorbell.notify();
         }
-        prev
+        Self::normal_count(previous)
     }
 
     /// `erlang:system_info(dirty_cpu_schedulers_online)`.
     #[inline]
     pub fn dirty_cpu_schedulers_online(&self) -> usize {
-        self.dirty_cpu_online
-            .load(Ordering::Acquire)
-            .clamp(1, self.shards.len())
+        Self::dirty_count(self.scheduler_counts.load(Ordering::Acquire))
     }
 
     /// `erlang:system_flag(dirty_cpu_schedulers_online, N)`: `None` unless `N` is
     /// between one and the normal schedulers online, else the previous count.
     pub fn set_dirty_cpu_schedulers_online(&self, online: usize) -> Option<usize> {
-        if online < 1 || online > self.online_schedulers() {
-            return None;
-        }
-        Some(self.dirty_cpu_online.swap(online, Ordering::AcqRel))
+        self.scheduler_counts
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |counts| {
+                let normal = Self::normal_count(counts);
+                (1..=normal)
+                    .contains(&online)
+                    .then(|| Self::pack_scheduler_counts(normal, online))
+            })
+            .ok()
+            .map(Self::dirty_count)
+    }
+
+    const fn pack_scheduler_counts(normal: usize, dirty: usize) -> u32 {
+        ((dirty as u32) << 16) | normal as u32
+    }
+
+    const fn normal_count(counts: u32) -> usize {
+        counts as u16 as usize
+    }
+
+    const fn dirty_count(counts: u32) -> usize {
+        (counts >> 16) as usize
     }
 
     /// `erlang:system_info(multi_scheduling)`.
@@ -4367,8 +4497,8 @@ impl PidSlotDirectory {
     }
 
     /// `erlang:system_info(multi_scheduling_blockers)` or, with `normal`,
-    /// `normal_multi_scheduling_blockers`: each blocker once, most recent first
-    /// (`erts_multi_scheduling_blockers`, `erl_process.c`).
+    /// `normal_multi_scheduling_blockers`: each blocker once, ordered by its
+    /// first outstanding block, newest first (`erts_multi_scheduling_blockers`).
     pub fn multi_scheduling_blockers(&self, normal: bool) -> Vec<RawWord> {
         let mut blockers = self
             .multi_scheduling
@@ -4441,26 +4571,7 @@ impl PidSlotDirectory {
     /// the count, then undo the increment when it exceeds the table size.
     #[inline]
     pub fn try_reserve_pid_round_robin(&self) -> Option<(u16, RawWord, u32)> {
-        if dreamvm_core_heap::quota::has_active_isolate_quota() {
-            let allowed = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                acct.try_acquire_process()
-            })
-            .unwrap_or(true);
-            if !allowed {
-                return None;
-            }
-        }
-        let limit = self.process_limit.load(Ordering::Relaxed) as usize;
-        if self.live_actors.fetch_add(1, Ordering::AcqRel) >= limit {
-            self.live_actors.fetch_sub(1, Ordering::AcqRel);
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                let _ = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.release_process();
-                });
-            }
-            return None;
-        }
-        Some(self.reserve_admitted_pid_on(self.next_round_robin_scheduler()))
+        self.try_reserve_pid(None)
     }
 
     /// [`Self::try_reserve_pid_round_robin`] with locality preference: places the
@@ -4493,26 +4604,27 @@ impl PidSlotDirectory {
     /// `sched_id` (0-based) by `{scheduler, N}`.
     #[inline]
     pub fn try_reserve_pid_on(&self, sched_id: u16) -> Option<(u16, RawWord, u32)> {
-        if dreamvm_core_heap::quota::has_active_isolate_quota() {
-            let allowed = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                acct.try_acquire_process()
-            })
-            .unwrap_or(true);
-            if !allowed {
-                return None;
-            }
+        self.try_reserve_pid(Some(sched_id))
+    }
+
+    fn try_reserve_pid(&self, sched_id: Option<u16>) -> Option<(u16, RawWord, u32)> {
+        let quota = with_current_isolate_quota(Arc::clone);
+        if quota
+            .as_ref()
+            .is_some_and(|acct| !acct.try_acquire_process())
+        {
+            return None;
         }
         let limit = self.process_limit.load(Ordering::Relaxed) as usize;
         if self.live_actors.fetch_add(1, Ordering::AcqRel) >= limit {
             self.live_actors.fetch_sub(1, Ordering::AcqRel);
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                let _ = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.release_process();
-                });
+            if let Some(acct) = quota {
+                acct.release_process();
             }
             return None;
         }
-        Some(self.reserve_admitted_pid_on(sched_id))
+        let sched_id = sched_id.unwrap_or_else(|| self.next_round_robin_scheduler());
+        Some(self.reserve_admitted_pid_on(sched_id, quota.as_ref()))
     }
 
     /// Reserves a pid without consulting the process limit.
@@ -4547,7 +4659,7 @@ impl PidSlotDirectory {
     /// Reserves a pid on `sched_id` without consulting the process limit.
     pub fn reserve_pid_on(&self, sched_id: u16) -> (u16, RawWord, u32) {
         self.live_actors.fetch_add(1, Ordering::AcqRel);
-        self.reserve_admitted_pid_on(sched_id)
+        self.reserve_admitted_pid_on(sched_id, None)
     }
 
     #[inline]
@@ -4556,9 +4668,13 @@ impl PidSlotDirectory {
         (self.rr_cursor.fetch_add(1, Ordering::Relaxed) % online) as u16
     }
 
-    fn reserve_admitted_pid_on(&self, sched_id: u16) -> (u16, RawWord, u32) {
+    fn reserve_admitted_pid_on(
+        &self,
+        sched_id: u16,
+        quota: Option<&Arc<IsolateQuotaAccount>>,
+    ) -> (u16, RawWord, u32) {
         let shard = &self.shards[(sched_id as usize) % self.shards.len()];
-        let (pid, slot_idx, _) = shard.reserve_slot();
+        let (pid, slot_idx, _) = shard.reserve_slot(quota);
         (shard.sched_id, pid, slot_idx)
     }
 
@@ -4571,30 +4687,25 @@ impl PidSlotDirectory {
         let Some((sched, generation, slot_idx)) = pid.as_pid() else {
             return;
         };
-        let Some(slot) = self
+        if let Some(residual) = self
             .shards
             .get(sched as usize)
             .and_then(|shard| shard.slot_arc(slot_idx))
-            .filter(|slot| slot.matches_live(generation))
-        else {
-            return;
-        };
-        let residual = slot.mark_dead();
-        self.answer_signals_after_exit(pid, residual);
+            .and_then(|slot| slot.close_inbox(generation, false))
+        {
+            self.answer_signals_after_exit(pid, residual);
+        }
     }
 
+    /// Releases a current reservation, including one already closed by
+    /// [`Self::begin_exit`].
     pub fn release_pid(&self, pid: RawWord) {
-        self.unregister_pid(pid);
         if let Some((sched, _, _)) = pid.as_pid()
             && let Some(shard) = self.shards.get(sched as usize)
+            && let Some(residual) = shard.release_slot(pid)
         {
-            let residual = shard.release_slot(pid);
+            self.unregister_pid(pid);
             self.live_actors.fetch_sub(1, Ordering::AcqRel);
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                let _ = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.release_process();
-                });
-            }
             self.answer_signals_after_exit(pid, residual);
         }
     }
@@ -4608,26 +4719,25 @@ impl PidSlotDirectory {
         out
     }
 
-    /// Restores resident boot-snapshot process slots and registered names into this directory.
+    /// Restores boot-snapshot slots and names before workers have access to the
+    /// fresh directory. Expects unique slot coordinates within the configured
+    /// shards and one-to-one name bindings for restored identities.
     #[allow(clippy::type_complexity)]
     pub fn restore_snapshot_directory(
         &self,
         live_slots: &[(u16, u32, u16, Option<(u32, u32, u8)>)],
         reg_names: &[(u32, RawWord)],
     ) {
+        let quota = with_current_isolate_quota(Arc::clone);
+        let mut restored = 0;
         for &(sched_id, slot_idx, generation, initial_call) in live_slots {
             if let Some(shard) = self.shards.get(sched_id as usize) {
-                let _ = shard.restore_slot_exact(slot_idx, generation, initial_call);
+                let charged = quota.as_ref().filter(|acct| acct.try_acquire_process());
+                shard.restore_slot_exact(slot_idx, generation, initial_call, charged);
+                restored += 1;
             }
         }
-        self.live_actors.store(live_slots.len(), Ordering::Release);
-        if dreamvm_core_heap::quota::has_active_isolate_quota() {
-            let _ = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                for _ in 0..live_slots.len() {
-                    let _ = acct.try_acquire_process();
-                }
-            });
-        }
+        self.live_actors.store(restored, Ordering::Release);
         let mut reg = self.reg_names.lock().unwrap();
         reg.0.clear();
         reg.1.clear();
@@ -4819,27 +4929,48 @@ impl PidSlotDirectory {
         if !self.is_alive_or_open(pid) {
             return false;
         }
-        let mut guard = self.reg_names.lock().unwrap();
-        if !self.is_alive_or_open(pid) {
-            return false;
-        }
-        if let Some(&existing_pid) = guard.0.get(&name_atom) {
-            if self.is_alive_or_open(existing_pid) {
+        loop {
+            let mut names = self
+                .reg_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if names.1.contains_key(&pid.0) {
                 return false;
             }
-            guard.0.remove(&name_atom);
-            guard.1.remove(&existing_pid.0);
-        }
-        if let Some(&existing_name) = guard.1.get(&pid.0) {
-            if self.is_alive_or_open(pid) {
-                return false;
+            if let Some(&existing) = names.0.get(&name_atom) {
+                drop(names);
+                if self.is_alive_or_open(existing) {
+                    return false;
+                }
+                names = self
+                    .reg_names
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if names.0.get(&name_atom) != Some(&existing) {
+                    continue;
+                }
+                if names.1.contains_key(&pid.0) {
+                    return false;
+                }
+                names.1.remove(&existing.0);
             }
-            guard.1.remove(&pid.0);
-            guard.0.remove(&existing_name);
+            names.0.insert(name_atom, pid);
+            names.1.insert(pid.0, name_atom);
+            break;
         }
-        guard.0.insert(name_atom, pid);
-        guard.1.insert(pid.0, name_atom);
-        true
+        if self.is_alive_or_open(pid) {
+            return true;
+        }
+        // Closure may have raced the insertion and already run its name cleanup.
+        let mut names = self
+            .reg_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if names.0.get(&name_atom) == Some(&pid) {
+            names.0.remove(&name_atom);
+            names.1.remove(&pid.0);
+        }
+        false
     }
 
     /// Removes any registered name bound to `port` upon port termination.
@@ -4853,18 +4984,21 @@ impl PidSlotDirectory {
     /// OTP `erlang:unregister/1`: removes `name_atom`, returning `true` iff it was registered
     /// to a currently live `Pid` or open `Port`.
     pub fn unregister_name(&self, name_atom: u32) -> bool {
-        let mut guard = self.reg_names.lock().unwrap();
+        let mut guard = self
+            .reg_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(pid) = guard.0.remove(&name_atom) else {
             return false;
         };
         guard.1.remove(&pid.0);
+        drop(guard);
         self.is_alive_or_open(pid)
     }
 
-    /// OTP `erlang:whereis/1`: resolves `name_atom` to a live `Pid` or open `Port` if registered.
     /// Computes a deterministic 64-bit world-state fingerprint covering all live PIDs
     /// (detecting spawns, exits, and generational slot reuse), registered `(name_atom, pid)`
-    /// bindings, `subsystems_epoch`, and active BIF timer deadlines.
+    /// bindings, `subsystems_epoch`, and the earliest active BIF timer deadline.
     #[must_use]
     pub fn world_state_fingerprint(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -4891,6 +5025,7 @@ impl PidSlotDirectory {
         h
     }
 
+    /// OTP `erlang:whereis/1`: resolves `name_atom` to a live PID or open port.
     pub fn whereis_name(&self, name_atom: u32) -> Option<RawWord> {
         let pid = {
             let guard = self.reg_names.lock().unwrap();
@@ -4900,11 +5035,16 @@ impl PidSlotDirectory {
     }
 
     pub fn registered_names(&self) -> Vec<u32> {
-        let guard = self.reg_names.lock().unwrap();
-        guard
-            .0
-            .iter()
-            .filter_map(|(&name, &pid)| self.is_alive_or_open(pid).then_some(name))
+        let pairs: Vec<_> = {
+            let names = self
+                .reg_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            names.0.iter().map(|(&name, &pid)| (name, pid)).collect()
+        };
+        pairs
+            .into_iter()
+            .filter_map(|(name, pid)| self.is_alive_or_open(pid).then_some(name))
             .collect()
     }
 
@@ -4985,8 +5125,6 @@ impl PidSlotDirectory {
         out
     }
 
-    /// Enqueues a causal `SignalEnvelope` onto `target_pid`'s `PidSlot` and rings its
-    /// home scheduler's `SchedulerDoorbell`. Returns `false` if `target_pid` is dead or stale.
     /// Wakes the scheduler `slot`'s process runs on, after a signal reached its
     /// inbox; the route is read after the signal was queued (see
     /// [`PidSlot::set_route`]).
@@ -5006,6 +5144,9 @@ impl PidSlotDirectory {
         }
     }
 
+    /// Returns whether the addressed generation accepted the queued signal or
+    /// its direct-kill mark. A marked actor can stop before inbox admission.
+    /// The owner determines the final disposition in signal order.
     pub fn send_signal(&self, target_pid: RawWord, sig: SignalEnvelope) -> bool {
         let Some((sched, generation, slot_idx)) = target_pid.as_pid() else {
             return false;
@@ -5190,38 +5331,26 @@ impl PidSlotDirectory {
             .native_type_names
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // Entries of exited children are dropped when the map outgrows its live set,
-        // which keeps it proportional to the live native children.
+        // Prune exited children at power-of-two sizes to amortize the liveness scan.
         if names.len() >= 64 && names.len().is_power_of_two() {
             names.retain(|&raw, _| self.is_alive(RawWord(raw)));
         }
         names.insert(pid.0, type_atom);
     }
 
-    /// The native view of one live process, or `None` for a BEAM or dead pid.
+    /// Samples native telemetry for this PID generation. Fields may reflect
+    /// different turns of the same process. A BEAM or dead PID has no record.
     #[must_use]
     pub fn native_process(&self, pid: RawWord) -> Option<NativeProcess> {
-        let slot = self.slot_for_pid(pid)?;
-        let (kind, pending) = slot.native_state()?;
-        Some(NativeProcess {
-            pid,
-            kind,
-            pending,
-            type_name: self.native_type_name(pid),
-            origin_slot: slot.native_origin_slot(),
-            vm_heap_bytes: slot
-                .total_heap_words
-                .load(Ordering::Acquire)
-                .saturating_mul(8),
-            queue_depth: slot
-                .msg_queue_len
-                .load(Ordering::Acquire)
-                .saturating_add(slot.pending_signals.load(Ordering::Acquire)),
-        })
+        let (sched, generation, index) = pid.as_pid()?;
+        let slot = self.shards.get(sched as usize)?.slot_arc(index)?;
+        let mut sample = slot.sample_native(pid, generation)?;
+        sample.type_name = self.native_type_name(pid);
+        Some(sample)
     }
 
-    /// Every live native process, ordered by scheduler and slot. The scan is
-    /// O(reserved slots) and reads each slot's last published state.
+    /// Samples live native processes in scheduler and slot order. The scan is
+    /// O(reserved slots) and can overlap spawns, exits and published turn data.
     #[must_use]
     pub fn native_processes(&self) -> Vec<NativeProcess> {
         let mut out = Vec::new();
@@ -5231,25 +5360,10 @@ impl PidSlotDirectory {
                 let Some(generation) = slot.live_generation() else {
                     continue;
                 };
-                let Some((kind, pending)) = slot.native_state() else {
-                    continue;
-                };
                 let pid = RawWord::local_pid(shard.sched_id, generation, slot_idx as u32);
-                out.push(NativeProcess {
-                    pid,
-                    kind,
-                    pending,
-                    type_name: None,
-                    origin_slot: slot.native_origin_slot(),
-                    vm_heap_bytes: slot
-                        .total_heap_words
-                        .load(Ordering::Acquire)
-                        .saturating_mul(8),
-                    queue_depth: slot
-                        .msg_queue_len
-                        .load(Ordering::Acquire)
-                        .saturating_add(slot.pending_signals.load(Ordering::Acquire)),
-                });
+                if let Some(sample) = slot.sample_native(pid, generation) {
+                    out.push(sample);
+                }
             }
         }
         if !out.is_empty() {
@@ -5588,6 +5702,21 @@ fn send_trace_clean_ack(dir: &PidSlotDirectory, cleaner: RawWord, pid: RawWord) 
     );
 }
 
+/// Tests quota only for a live alias, before reply admission consumes it.
+#[cold]
+fn admit_queued_alias_reply(actor: &Actor, alias_ref: u64) -> bool {
+    actor
+        .exec
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|cold| cold.active_aliases.contains(&alias_ref))
+        && dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+            let unread = actor.exec.mailbox.unread_len(actor.hot.msg_head);
+            acct.check_mailbox_enqueue(actor.hot.pid.0, unread)
+        })
+        .unwrap_or(true)
+}
+
 /// Folds one inbound `SignalEnvelope` into `actor` in exact OTP arrival order.
 pub fn fold_signal_into_actor(
     actor: &mut Actor,
@@ -5699,19 +5828,14 @@ pub fn fold_signal_into_actor(
             seq_token,
             ..
         } => {
+            if dreamvm_core_heap::quota::has_active_isolate_quota()
+                && !admit_queued_alias_reply(actor, alias_ref)
+            {
+                return SignalFoldResult::KeepRunning { woke: false };
+            }
             let (accepted, auto_demon_target) = actor.consume_or_check_alias(alias_ref);
             if !accepted {
                 return SignalFoldResult::KeepRunning { woke: false };
-            }
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                let unread = actor.exec.mailbox.unread_len(actor.hot.msg_head);
-                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.check_mailbox_enqueue(actor.hot.pid.0, unread)
-                })
-                .unwrap_or(true);
-                if !ok {
-                    return SignalFoldResult::KeepRunning { woke: false };
-                }
             }
             match auto_demon_target {
                 // A monitor of a process on another node.
@@ -5756,19 +5880,14 @@ pub fn fold_signal_into_actor(
             causal_token,
             ..
         } => {
+            if dreamvm_core_heap::quota::has_active_isolate_quota()
+                && !admit_queued_alias_reply(actor, alias_ref)
+            {
+                return SignalFoldResult::KeepRunning { woke: false };
+            }
             let (accepted, auto_demon_target) = actor.consume_or_check_alias(alias_ref);
             if !accepted {
                 return SignalFoldResult::KeepRunning { woke: false };
-            }
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                let unread = actor.exec.mailbox.unread_len(actor.hot.msg_head);
-                let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.check_mailbox_enqueue(actor.hot.pid.0, unread)
-                })
-                .unwrap_or(true);
-                if !ok {
-                    return SignalFoldResult::KeepRunning { woke: false };
-                }
             }
             match auto_demon_target {
                 Some(RawWord::NIL) => {
@@ -6139,7 +6258,9 @@ pub fn fold_signal_into_actor(
                 }
                 DebugControlOp::DisarmShadow => {
                     actor.hot.gates &= !crate::gate_bits::SHADOW_STACK;
-                    if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0 {
+                    if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0
+                        && cold.save_calls == 0
+                    {
                         actor.hot.gates &= !crate::gate_bits::JIT_EXCLUDE;
                     }
                     cold.shadow_ring = None;
@@ -6151,7 +6272,9 @@ pub fn fold_signal_into_actor(
                             crate::gate_bits::DEBUG_BREAK | crate::gate_bits::JIT_EXCLUDE;
                     } else {
                         actor.hot.gates &= !crate::gate_bits::DEBUG_BREAK;
-                        if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0 {
+                        if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0
+                            && cold.save_calls == 0
+                        {
                             actor.hot.gates &= !crate::gate_bits::JIT_EXCLUDE;
                         }
                         cold.cow_step_skip = None;
@@ -6166,7 +6289,9 @@ pub fn fold_signal_into_actor(
                         }
                     } else {
                         actor.hot.gates &= !crate::gate_bits::STATE_LINEAGE;
-                        if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0 {
+                        if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0
+                            && cold.save_calls == 0
+                        {
                             actor.hot.gates &= !crate::gate_bits::JIT_EXCLUDE;
                         }
                         cold.state_lineage = None;
@@ -6346,6 +6471,9 @@ fn fold_suspend_signal(
                 .exec
                 .cold_suspended
                 .get_or_insert_with(crate::ColdSuspendedState::new_empty);
+            if cold.suspended_by.contains(&suspender) {
+                return SignalFoldResult::KeepRunning { woke: false };
+            }
             cold.suspended_by.push(suspender);
             if cold.suspended_by.len() == 1 {
                 // `suspend_process` + `erts_pause_proc_timer` + `erts_pause_bif_timers`.
@@ -6507,6 +6635,359 @@ pub fn install_seq_token(
             sender: sender_w,
             lastcnt: token.lastcnt,
         });
+    }
+}
+
+#[cfg(test)]
+mod kernel_tests {
+    use super::*;
+
+    #[test]
+    fn pid_reuse_restores_its_home_route() {
+        let dir = PidSlotDirectory::new(2, 1, 2, 3);
+        let (_, first, index) = dir.reserve_pid_on(1);
+        let slot = dir.slot_for_pid(first).unwrap();
+        slot.set_route(0, index + 1);
+        dir.release_pid(first);
+        let (_, next, reused) = dir.reserve_pid_on(1);
+        assert_eq!(index, reused);
+        assert_eq!(dir.running_scheduler(next), Some(1));
+        assert_eq!(slot.route(), (1, index));
+    }
+
+    #[test]
+    fn native_sample_rejects_a_reused_slot_handle() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let slot = dir.slot_for_pid(pid).unwrap();
+        let (_, generation, _) = pid.as_pid().unwrap();
+        dir.release_pid(pid);
+        let (_, replacement, _) = dir.reserve_pid_on(0);
+        slot.proc_flags_bits.store(
+            pack_proc_flags(
+                false,
+                false,
+                Some((NativeKind::RustFiber, NativePending::None)),
+            ),
+            Ordering::Release,
+        );
+
+        assert!(slot.sample_native(pid, generation).is_none());
+        assert_eq!(
+            dir.native_process(replacement).unwrap().kind,
+            NativeKind::RustFiber
+        );
+    }
+
+    #[test]
+    fn crash_gate_tracks_pruning_and_recording() {
+        use crate::observability::RecentlyCrashedSet;
+
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let old = crate::RecentCrashKey::RegisteredName(10);
+        let new = crate::RecentCrashKey::RegisteredName(20);
+        dir.record_abnormal_crash(old, 1);
+        assert!(dir.should_auto_arm_shadow(old, 1));
+        let now = 2 + RecentlyCrashedSet::DEFAULT_WINDOW_NS;
+        assert!(!dir.should_auto_arm_shadow(old, now));
+        assert!(!dir.any_recent_crash.load(Ordering::Relaxed));
+        dir.record_abnormal_crash(new, now);
+        assert!(!dir.should_auto_arm_shadow(old, now));
+        assert!(dir.should_auto_arm_shadow(new, now));
+    }
+
+    #[test]
+    fn scheduler_changes_scale_and_validate_dirty_capacity() {
+        let dir = PidSlotDirectory::new(4, 1, 2, 3);
+        assert_eq!(dir.set_dirty_cpu_schedulers_online(3), Some(4));
+        assert_eq!(dir.set_online_schedulers(2), 4);
+        assert_eq!(dir.dirty_cpu_schedulers_online(), 1);
+        assert_eq!(dir.set_dirty_cpu_schedulers_online(3), None);
+        assert_eq!(dir.set_dirty_cpu_schedulers_online(2), Some(1));
+        assert_eq!(dir.set_online_schedulers(4), 2);
+        assert_eq!(dir.dirty_cpu_schedulers_online(), 4);
+    }
+
+    #[test]
+    fn accounting_reset_clears_completed_intervals() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let stats = &dir.shards[0].stats;
+        let interval = Duration::from_nanos(9);
+        assert!(!dir.set_scheduler_wall_time(true));
+        stats.end_turn(1, 0, Some(interval));
+        assert!(dir.set_scheduler_wall_time(false));
+        assert!(!dir.set_scheduler_wall_time(true));
+        assert_eq!(stats.busy_ns(), 0);
+        stats.end_turn(1, 0, Some(interval));
+        assert_eq!(stats.busy_ns(), 9);
+
+        stats.record_sleep(interval);
+        assert!(!dir.reset_microstate_accounting());
+        stats.record_sleep(interval);
+        assert_eq!(stats.msacc_ns(), (0, 0, 9));
+    }
+
+    #[test]
+    fn concurrent_accounting_increments_preserve_both_publications() {
+        let ns = AtomicU64::new(0);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..50_000 {
+                        add_ns(&ns, 1);
+                    }
+                });
+            }
+        });
+        assert_eq!(ns.load(Ordering::Relaxed), 100_000);
+    }
+
+    #[test]
+    fn detach_rejects_fields_past_the_owner_extent() {
+        let mut owner = RegionOwner::with_capacity(16, 16);
+        let idx = owner.alloc_young(1);
+        owner.young[idx] = RawWord::tuple_header(1);
+        owner.young[idx + 1] = RawWord::small(7);
+        let truncated = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+        let unallocated = RawWord::direct(TAG_CONS, SPACE_OLD, 0);
+        for word in [truncated, unallocated] {
+            assert!(matches!(
+                DetachedTerm::try_from_owner(&mut owner, word),
+                Err(MalformedTerm)
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_detach_skips_queued_binary_copy() {
+        let mut owner = RegionOwner::with_capacity(16, 0);
+        let bytes = b"writable binary";
+        let bin_id = owner
+            .bins
+            .alloc_writable(dreamvm_core_heap::region::alloc_tracked_bin_vec(bytes, 8));
+        let idx = owner.alloc_young(5);
+        let binary = RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx);
+        owner.young[idx] = RawWord::refc_bin_header(bytes.len());
+        owner.young[idx + 1] = RawWord(u64::from(bin_id));
+        owner.young[idx + 2] = RawWord::tuple_header(2);
+        owner.young[idx + 3] = binary;
+        owner.young[idx + 4] = RawWord::overflow_ref(TAG_CONS, 0);
+        let tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx + 2);
+
+        assert!(matches!(
+            DetachedTerm::try_from_owner(&mut owner, tuple),
+            Err(MalformedTerm)
+        ));
+        assert!(owner.bins.is_writable(bin_id));
+        assert_eq!(
+            owner.bins.get_slice(bin_id, bytes.len()),
+            Some(bytes.as_slice())
+        );
+    }
+
+    #[test]
+    fn old_statistics_samples_do_not_rewind_deltas() {
+        let stats = VmStatistics::new();
+        for read in [VmStatistics::runtime_ms, VmStatistics::reductions] {
+            assert_eq!(read(&stats, 10), (10, 10));
+            assert_eq!(read(&stats, 7), (7, 0));
+            assert_eq!(read(&stats, 11), (11, 1));
+        }
+    }
+
+    #[test]
+    fn pid_release_requires_the_current_reservation() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, first, index) = dir.reserve_pid_on(0);
+        dir.begin_exit(first);
+        dir.release_pid(first);
+        dir.release_pid(first);
+        assert_eq!(dir.live_actors.load(Ordering::Relaxed), 0);
+        let (_, next, reused) = dir.reserve_pid_on(0);
+        assert_eq!(index, reused);
+        assert_ne!(first, next);
+        dir.release_pid(first);
+        dir.release_pid(RawWord::local_pid(0, 1, 100));
+        assert!(dir.is_alive(next));
+        assert_eq!(dir.live_actors.load(Ordering::Relaxed), 1);
+        let (_, _, other) = dir.reserve_pid_on(0);
+        assert_ne!(other, reused);
+    }
+
+    #[test]
+    fn pid_release_returns_only_its_own_quota_charge() {
+        use dreamvm_core_heap::quota::{
+            IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_processes: 1,
+            ..IsolateMemoryQuota::default()
+        });
+        let (_, checked, _) =
+            with_isolate_quota(Some(&quota), || dir.try_reserve_pid_on(0).unwrap());
+        let (_, internal, _) = dir.reserve_pid_on(0);
+        with_isolate_quota(Some(&quota), || dir.release_pid(internal));
+        assert!(with_isolate_quota(Some(&quota), || dir.try_reserve_pid_on(0)).is_none());
+        dir.release_pid(checked);
+        assert!(with_isolate_quota(Some(&quota), || dir.try_reserve_pid_on(0)).is_some());
+    }
+
+    #[test]
+    fn repeated_timer_pause_preserves_parked_timers() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        dir.schedule_bif_timer(11, 15, false, pid, DetachedTerm::immediate(RawWord::nil()));
+        dir.pause_bif_timers(pid);
+        dir.schedule_bif_timer(12, 20, false, pid, DetachedTerm::immediate(RawWord::nil()));
+        dir.pause_bif_timers(pid);
+
+        assert_eq!(dir.advance_bif_timers_to(30), 0);
+        dir.resume_bif_timers(pid, false);
+        assert_eq!(dir.earliest_bif_timer_deadline(), Some(45));
+        assert_eq!(dir.advance_bif_timers_to(45), 1);
+        assert_eq!(dir.advance_bif_timers_to(50), 1);
+    }
+
+    #[test]
+    fn timer_insertion_rechecks_pause_after_sampling_a_clear_flag() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let check_paused = dir.has_paused_bif_timers.load(Ordering::Acquire);
+        assert!(!check_paused);
+        // Pause scans the stripe between the scheduler's initial check and insertion.
+        dir.pause_bif_timers(pid);
+        dir.insert_bif_timer(
+            11,
+            Duration::ZERO,
+            ScheduledBifTimer {
+                dest: pid,
+                deadline_ms: 10,
+                payload: DetachedTerm::immediate(RawWord::nil()),
+            },
+            check_paused,
+        );
+        assert_eq!(dir.read_bif_timer(11), None);
+        assert_eq!(dir.advance_bif_timers_to(20), 0);
+
+        dir.resume_bif_timers(pid, false);
+        assert!(!dir.has_paused_bif_timers.load(Ordering::Acquire));
+        assert_eq!(dir.earliest_bif_timer_deadline(), Some(30));
+        assert_eq!(dir.advance_bif_timers_to(30), 1);
+    }
+
+    #[test]
+    fn replacing_the_first_bif_timer_updates_the_deadline_hint() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let message = DetachedTerm::immediate(RawWord::nil());
+        dir.schedule_bif_timer(5, 10, false, pid, message.clone());
+        dir.schedule_bif_timer(5, 30, false, pid, message);
+        assert_eq!(dir.earliest_bif_timer_deadline(), Some(30));
+    }
+
+    #[test]
+    fn registry_port_liveness_runs_without_the_registry_lock() {
+        struct Hooks(std::sync::Weak<PidSlotDirectory>);
+
+        impl CoreSubsystemHooks for Hooks {
+            fn is_port_alive(&self, _port: RawWord) -> bool {
+                let dir = self.0.upgrade().unwrap();
+                assert!(dir.reg_names.try_lock().is_ok());
+                true
+            }
+        }
+
+        let dir = Arc::new(PidSlotDirectory::new(1, 1, 2, 3));
+        dir.set_subsystems(Some(Arc::new(Hooks(Arc::downgrade(&dir)))));
+        let port = RawWord::port(7, 0);
+        assert!(dir.register_name(10, port));
+        assert!(!dir.register_name(11, port));
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        assert!(!dir.register_name(10, pid));
+        assert_eq!(dir.registered_names(), vec![10]);
+        assert!(dir.unregister_name(10));
+    }
+
+    #[test]
+    fn standalone_distribution_reports_noconnect_when_requested() {
+        struct Standalone;
+        impl CoreSubsystemHooks for Standalone {}
+
+        let hooks = Standalone;
+        let atoms = AtomTable::with_bootstrap();
+        let mut heap = RegionOwner::with_capacity(8, 0);
+        let caller = RawWord::local_pid(0, 1, 0);
+        let message = RawWord::atom(ATOM_NORMAL);
+        let node = atoms.intern("other@invalid");
+        for (noconnect, nosuspend, expected) in [
+            (true, false, "noconnect"),
+            (true, true, "noconnect"),
+            (false, true, "ok"),
+        ] {
+            let mut send = |hooks: &dyn CoreSubsystemHooks| {
+                [
+                    hooks.dist_send_remote_reg(
+                        caller,
+                        ATOM_NORMAL,
+                        node,
+                        message,
+                        noconnect,
+                        nosuspend,
+                        None,
+                        &mut heap,
+                        &atoms,
+                    ),
+                    hooks.dist_send_remote_pid(
+                        caller,
+                        RawWord::nil(),
+                        message,
+                        noconnect,
+                        nosuspend,
+                        None,
+                        &mut heap,
+                        &atoms,
+                    ),
+                    hooks.dist_send_remote_alias(
+                        caller,
+                        RawWord::nil(),
+                        message,
+                        noconnect,
+                        nosuspend,
+                        None,
+                        &mut heap,
+                        &atoms,
+                    ),
+                ]
+            };
+            assert_eq!(send(&hooks), [Ok(expected); 3]);
+        }
+    }
+
+    #[test]
+    fn replaced_subsystem_drops_after_publication() {
+        struct Hooks(std::sync::Weak<PidSlotDirectory>);
+        struct Replacement;
+
+        impl CoreSubsystemHooks for Hooks {}
+        impl CoreSubsystemHooks for Replacement {}
+
+        impl Drop for Hooks {
+            fn drop(&mut self) {
+                let dir = self.0.upgrade().unwrap();
+                assert!(dir.subsystems.try_read().is_ok());
+                assert_eq!(dir.subsystems_epoch(), 2);
+                assert!(dir.subsystems().is_some());
+            }
+        }
+
+        let dir = Arc::new(PidSlotDirectory::new(1, 1, 2, 3));
+        dir.set_subsystems(Some(Arc::new(Hooks(Arc::downgrade(&dir)))));
+        dir.set_subsystems(Some(Arc::new(Replacement)));
+        assert!(dir.subsystems().is_some());
     }
 }
 
@@ -6716,7 +7197,7 @@ mod message_copy_tests {
         assert!(!slot.set_off_heap_message_queue(true));
         assert!(slot.is_off_heap_message_queue());
 
-        slot.activate(2);
+        slot.activate(2, 0, 0, None);
         assert_eq!(slot.parent_pid(), None);
         assert!(!slot.is_off_heap_message_queue());
     }
