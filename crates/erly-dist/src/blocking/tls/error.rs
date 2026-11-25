@@ -1,4 +1,4 @@
-//! Error types for `erly-erldist-tls-blocking`.
+//! Error types for the blocking TLS adapter ([`crate::blocking::tls`]).
 
 use std::fmt;
 use std::io;
@@ -128,6 +128,13 @@ pub enum ConfigError {
         /// Underlying rustls error.
         source: rustls::Error,
     },
+    /// A TLS policy combination the builder cannot honour: an empty
+    /// `allowed_versions` list, or `require_ocsp_staple` under an
+    /// unauthenticated mode where no verifier runs to enforce it.
+    InvalidPolicy {
+        /// What the configuration requested and why the builder rejected it.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -154,6 +161,9 @@ impl fmt::Display for ConfigError {
             Self::TlsConfig { source } => {
                 write!(f, "rustls configuration error: {source}")
             }
+            Self::InvalidPolicy { reason } => {
+                write!(f, "invalid TLS policy configuration: {reason}")
+            }
         }
     }
 }
@@ -173,7 +183,7 @@ impl std::error::Error for ConfigError {
 // TlsDistBlockingError
 // ---------------------------------------------------------------------------
 
-/// Errors produced by `erly-erldist-tls-blocking` entry points.
+/// Errors produced by the blocking TLS adapter's entry points.
 #[derive(Debug)]
 pub enum TlsDistBlockingError {
     /// The EPMD `port_please` call failed.
@@ -301,6 +311,19 @@ pub enum TlsDistBlockingError {
     ClosedDuringHandshake {
         /// The reason the connection closed.
         reason: CloseReason,
+    },
+    /// A dist handshake frame declared a length exceeding the correctness
+    /// bound. Raised by the acceptor adapter before the declared body is
+    /// allocated or read: the length prefix is peer-controlled and the cap
+    /// must hold before any allocation, not only inside the state machine
+    /// that receives the assembled frame. Mirrors the plaintext
+    /// `DistBlockingError::HandshakeFrameTooLarge` and the tokio TLS
+    /// sibling's variant of the same name.
+    HandshakeFrameTooLarge {
+        /// The length declared in the frame's length prefix.
+        len: usize,
+        /// The maximum the state machine accepts.
+        max: usize,
     },
     /// The acceptor reported `not_allowed`: this node is not permitted to
     /// connect (e.g. the acceptor declined a dynamic-name request, or an
@@ -457,6 +480,12 @@ impl fmt::Display for TlsDistBlockingError {
             }
             Self::ClosedDuringHandshake { reason } => {
                 write!(f, "connection closed during handshake: {reason}")
+            }
+            Self::HandshakeFrameTooLarge { len, max } => {
+                write!(
+                    f,
+                    "handshake frame declared length {len} bytes; exceeds cap of {max} bytes"
+                )
             }
             Self::PeerStatusNotAllowed => {
                 write!(f, "acceptor rejected connection with status 'not_allowed'")

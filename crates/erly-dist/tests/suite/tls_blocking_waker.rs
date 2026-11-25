@@ -59,7 +59,7 @@ fn insecure_server_config(certs: &TestCerts) -> TlsServerConfig {
 /// `TlsDistConnection::poll` returns promptly after `waker.wake()`.
 ///
 /// Mirrors the `wake_interrupts_dist_connection_poll` test in
-/// `erly-erldist-blocking` but exercises the TLS adapter path.
+/// plaintext blocking waker test but exercises the TLS adapter path.
 ///
 /// Fail-when-reverted: drop `wakeup_rx` from `driver::poll`'s `select` set and
 /// `wake()` has no effect mid-poll, so the assertion fails.

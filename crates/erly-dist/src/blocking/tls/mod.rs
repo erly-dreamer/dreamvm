@@ -1,7 +1,7 @@
 //! Blocking TLS adapter for the Erlang distribution protocol.
 //!
 //! Drives the same sans-io [`Handshake`](crate::Handshake) and
-//! [`Connection`] state machines as `erly-erldist-blocking`, but the transport
+//! [`Connection`] state machines as the plaintext adapter, but the transport
 //! is `rustls::StreamOwned<_, TcpStream>` instead of a raw `TcpStream`. The
 //! TLS handshake completes first, then the unmodified distribution handshake
 //! runs over the encrypted channel. This matches OTP's `inet_tls_dist`
@@ -62,7 +62,7 @@
 //!
 //! ## Background
 //!
-//! This crate is the TLS sibling of `erly-erldist-blocking`. The wire shapes
+//! This module is the TLS sibling of [`crate::blocking`]. The wire shapes
 //! and the [`Connection`] / `Handshake` state machines live in the sans-io
 //! [`crate`] crate; this crate adds the rustls transport, the EPMD
 //! lookup, the TLS handshake, and the steady-state read/write loop with
@@ -89,9 +89,9 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-erldist` - the sans-io distribution codec shared by both
+//! - [`crate`] - the sans-io distribution codec shared by both
 //!   transports. Use it directly to drive your own transport.
-//! - `erly-erldist-blocking` - the plaintext (raw TCP) sibling over the same
+//! - [`crate::blocking`] - the plaintext (raw TCP) sibling over the same
 //!   driver. This crate re-exports several of its types ([`TickConfig`],
 //!   [`PipeWaker`], stats and lifecycle event types).
 //! - `erly-epmd-blocking` - EPMD client used for node lookup and registration.
@@ -119,7 +119,7 @@ mod handshake;
 mod verifier;
 
 // ---------------------------------------------------------------------------
-// Re-exports from erly-erldist
+// Re-exports from the sans-io codec tier
 // ---------------------------------------------------------------------------
 
 pub use crate::{
@@ -132,7 +132,7 @@ pub use crate::{
 pub use erly_symbols::NodeName;
 
 // ---------------------------------------------------------------------------
-// Re-exports from erly-erldist-blocking (shared types, no import noise)
+// Re-exports from the plaintext blocking module (shared types, no import noise)
 // ---------------------------------------------------------------------------
 
 pub use crate::blocking::{
@@ -143,7 +143,7 @@ pub use crate::blocking::{
 // `TlsConnectOptions::epmd` nests the EPMD connect options and
 // `TlsDistBlockingError::EpmdLookup` sources the EPMD error. The options
 // type is aliased so the name says which layer's options it is, matching
-// `erly-erldist-blocking`.
+// the plaintext blocking module's naming.
 pub use erly_epmd::blocking::AddressFamily;
 pub use erly_epmd::blocking::{ConnectOptions as EpmdConnectOptions, EpmdBlockingError};
 

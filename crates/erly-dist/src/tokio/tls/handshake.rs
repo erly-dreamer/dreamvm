@@ -23,7 +23,7 @@ use tokio_rustls::TlsStream;
 
 use crate::{
     CloseReason, Connection, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
-    PeerInfo,
+    MAX_HANDSHAKE_FRAME_LEN, PeerInfo,
 };
 use erly_epmd::tokio::{EpmdClient, PortResponse, TimeoutStage as EpmdTimeoutStage};
 use erly_symbols::NodeName;
@@ -428,6 +428,16 @@ where
     let frame_len = framing
         .decode_len(&len_buf)
         .expect("read_exact filled prefix bytes; decode_len cannot fail here");
+    // Correctness-bound cap, enforced before the body allocation: the length
+    // prefix is attacker-controlled and the shared state machine only sees
+    // the frame after this adapter has assembled it. Mirrors the blocking
+    // TLS acceptor's pre-allocation guard.
+    if frame_len > MAX_HANDSHAKE_FRAME_LEN {
+        return Err(TlsDistTokioError::HandshakeFrameTooLarge {
+            len: frame_len,
+            max: MAX_HANDSHAKE_FRAME_LEN,
+        });
+    }
     let mut frame_body = vec![0u8; frame_len];
     time::timeout(hs_timeout, stream.read_exact(&mut frame_body))
         .await

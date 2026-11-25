@@ -1,4 +1,4 @@
-//! Unit tests for `erly-erldist-tls-blocking`.
+//! Unit tests for the blocking TLS adapter.
 //!
 //! Runs an in-process TLS harness: spawns a `TcpListener`, completes
 //! TLS + dist handshake on both sides using `rcgen`-generated test certs,
@@ -1981,7 +1981,7 @@ fn accept_with_timeout_times_out_when_no_peer_connects() {
 }
 
 // ---------------------------------------------------------------------------
-// Error variant display: new typed variants (F-0013 / F-0015 / F-0016)
+// Error variant display: the newer typed variants
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2048,7 +2048,7 @@ fn error_display_tls_handshake_io_distinguishes_protocol_vs_socket() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0010: Cookie-mismatch test
+// 0: Cookie-mismatch test
 // ---------------------------------------------------------------------------
 
 /// When initiator and acceptor use different cookies, the dist handshake must
@@ -2122,7 +2122,7 @@ fn cookie_mismatch_returns_auth_failed() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0011: Peer disconnect mid-TLS-handshake test
+// 1: Peer disconnect mid-TLS-handshake test
 // ---------------------------------------------------------------------------
 
 /// When the peer closes the TCP socket immediately after accepting it (before
@@ -2175,7 +2175,7 @@ fn peer_disconnect_mid_tls_handshake_returns_typed_error() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0012: try_extract_verify_error downcast regression test
+// 2: try_extract_verify_error downcast regression test
 // ---------------------------------------------------------------------------
 
 /// Drive the cert-verify path with a `RejectAllVerifier` (known-bad outcome)
@@ -2275,7 +2275,7 @@ fn try_extract_verify_error_downcast_chain_survives_rustls_wrap() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0017: OCSP staple narrow assertion
+// 7: OCSP staple narrow assertion
 // ---------------------------------------------------------------------------
 
 /// When `require_ocsp_staple = true` and the server does NOT staple an OCSP
@@ -2654,7 +2654,7 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: helper defaults for allowed_versions are TLS 1.2 only
+// 1: helper defaults for allowed_versions are TLS 1.2 only
 // ---------------------------------------------------------------------------
 
 /// All config-builder helpers must produce `allowed_versions = [TLSv1.2]`,
@@ -2692,7 +2692,7 @@ fn helper_allowed_versions_default_is_tls12_only() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: not_allowed status surfaces as PeerStatusNotAllowed
+// 1: not_allowed status surfaces as PeerStatusNotAllowed
 // ---------------------------------------------------------------------------
 
 /// When the acceptor rejects a dynamic-name (`DFLAG_NAME_ME`) initiator with a
@@ -2701,7 +2701,7 @@ fn helper_allowed_versions_default_is_tls12_only() {
 /// The initiator must surface this as the dedicated
 /// `TlsDistBlockingError::PeerStatusNotAllowed`, not the generic
 /// `ClosedDuringHandshake`. Mirrors the plaintext sibling's
-/// `dynamic_initiator_receives_not_allowed` (erly-erldist-blocking unit.rs).
+/// `dynamic_initiator_receives_not_allowed` (the plaintext blocking unit tests).
 ///
 /// OTP `dist_util.erl:1055-1057` raises `{recv_status_failed, not_allowed}`
 /// on the initiator when the acceptor sends `not_allowed`.
@@ -2754,5 +2754,163 @@ fn dynamic_initiator_not_allowed_surfaces_as_peer_status_not_allowed() {
     assert!(
         matches!(initiated, Err(TlsDistBlockingError::PeerStatusNotAllowed)),
         "dynamic initiator should receive PeerStatusNotAllowed; got {initiated:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TLS policy validation (allowed_versions / require_ocsp_staple)
+//
+// An empty `allowed_versions` names no protocols -- it must be a typed
+// configuration error, not a silent substitution of TLS 1.2. And
+// `require_ocsp_staple` is enforced by the custom cert verifier, which only
+// the authenticated modes install: combining it with Insecure mode is a
+// contradiction and must fail as a typed configuration error when the
+// rustls config is built.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bind_rejects_empty_allowed_versions() {
+    let certs = generate_test_certs();
+    let mut tls = insecure_server_config(&certs);
+    tls.allowed_versions = Vec::new();
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let err = match TlsListener::bind(
+        addr,
+        acceptor_identity("server@127.0.0.1"),
+        COOKIE.to_owned(),
+        accept_opts(tls),
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("an empty version policy must be a configuration error"),
+    };
+    assert!(
+        matches!(
+            err,
+            TlsDistBlockingError::TlsConfiguration {
+                source: ConfigError::InvalidPolicy { .. }
+            }
+        ),
+        "expected TlsConfiguration(InvalidPolicy), got {err:?}"
+    );
+}
+
+#[test]
+fn connect_at_rejects_empty_allowed_versions() {
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::Insecure,
+        server_name_override: None,
+        // Empty policy: must be rejected before the socket is opened.
+        allowed_versions: Vec::new(),
+        require_ocsp_staple: false,
+    };
+    let connect_opts = erly_dist::blocking::tls::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_dist::blocking::tls::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    // A plain TCP listener answers the port; the typed config error fires
+    // when connect_over_tcp builds the rustls client config, before any TLS
+    // bytes flow.
+    let sink = TcpListener::bind(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        free_port(),
+    ))
+    .expect("bind sink");
+    let addr = sink.local_addr().expect("sink addr");
+
+    let (local_id, _local_node) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let err = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
+        .expect_err("an empty version policy must be a configuration error");
+    assert!(
+        matches!(
+            err,
+            TlsDistBlockingError::TlsConfiguration {
+                source: ConfigError::InvalidPolicy { .. }
+            }
+        ),
+        "expected TlsConfiguration(InvalidPolicy), got {err:?}"
+    );
+}
+
+#[test]
+fn connect_at_rejects_ocsp_requirement_under_insecure_mode() {
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::Insecure,
+        server_name_override: None,
+        allowed_versions: vec![&rustls::version::TLS12],
+        // Insecure installs no server cert verifier, so the staple
+        // requirement could never be enforced: reject the combination.
+        require_ocsp_staple: true,
+    };
+    let connect_opts = erly_dist::blocking::tls::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: erly_dist::blocking::tls::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    let sink = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port()))
+        .expect("bind sink");
+    let addr = sink.local_addr().expect("sink addr");
+
+    let (local_id, _local_node) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let err = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
+        .expect_err("a staple requirement under Insecure mode must be a configuration error");
+    assert!(
+        matches!(
+            err,
+            TlsDistBlockingError::TlsConfiguration {
+                source: ConfigError::InvalidPolicy { .. }
+            }
+        ),
+        "expected TlsConfiguration(InvalidPolicy), got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Unrepresentable accept deadline
+//
+// `accept_with_timeout(Duration::MAX)` must surface through the typed
+// result: the deadline is computed with the same saturating helper the
+// plaintext listener uses, so a caller-supplied overflow duration cannot
+// panic the acceptor thread.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accept_with_timeout_survives_an_unrepresentable_deadline() {
+    let certs = generate_test_certs();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let listener_opts = TlsAcceptOptions {
+        // Short handshake timeout so the non-TLS peer below fails fast.
+        accept_timeout: Duration::from_millis(300),
+        ..accept_opts(insecure_server_config(&certs))
+    };
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), listener_opts).expect("bind");
+    let listen_addr = listener.local_addr();
+
+    // A plain TCP peer that sends nothing: accept_with_timeout proceeds past
+    // its deadline construction and fails in the typed TLS stage.
+    let connector = thread::spawn(move || {
+        let _ = std::net::TcpStream::connect(listen_addr);
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let result = listener.accept_with_timeout(Duration::MAX);
+    let _ = connector.join();
+    assert!(
+        result.is_err(),
+        "expected a typed error for the non-TLS peer; a panic here means the \
+         deadline construction still overflows"
     );
 }

@@ -247,9 +247,17 @@ pub struct TlsConfig {
     ///
     /// Default: `[TLSv1.2]` (matches OTP `inet_tls_dist` distribution
     /// default; TLS 1.3 is opt-in). Set explicitly to include
-    /// `&rustls::version::TLS13` to opt in.
+    /// `&rustls::version::TLS13` to opt in. An empty list selects no
+    /// protocols and is rejected by the config builders with
+    /// [`ConfigError::InvalidPolicy`] rather than silently substituted.
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
     /// Require the server to staple an OCSP response during the TLS handshake.
+    ///
+    /// Only the authenticated modes ([`TlsClientMode::ServerAuth`] /
+    /// [`TlsClientMode::MutualAuth`]) install a cert verifier, so this
+    /// requirement is meaningful only there: combining it with
+    /// [`TlsClientMode::Insecure`] is rejected by the config builders with
+    /// [`ConfigError::InvalidPolicy`].
     ///
     /// Default: `false`.
     pub require_ocsp_staple: bool,
@@ -281,11 +289,14 @@ pub struct TlsServerConfig {
     ///
     /// Default: `[TLSv1.2]` (matches OTP `inet_tls_dist` distribution
     /// default; TLS 1.3 is opt-in). Set explicitly to include
-    /// `&rustls::version::TLS13` to opt in.
+    /// `&rustls::version::TLS13` to opt in. An empty list selects no
+    /// protocols and is rejected by the config builders with
+    /// [`ConfigError::InvalidPolicy`] rather than silently substituted.
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
     /// DER-encoded OCSP response to staple to the server's certificate.
     ///
-    /// Default: `None` (no staple).
+    /// Default: `None` (no staple). Ignored under [`TlsServerMode::Insecure`],
+    /// where stapling is not meaningful.
     pub ocsp_response: Option<Vec<u8>>,
 }
 
@@ -445,6 +456,13 @@ pub enum ConfigError {
         /// Underlying rustls error.
         source: rustls::Error,
     },
+    /// A TLS policy combination the builder cannot honour: an empty
+    /// `allowed_versions` list, or `require_ocsp_staple` under an
+    /// unauthenticated mode where no verifier runs to enforce it.
+    InvalidPolicy {
+        /// What the configuration requested and why the builder rejected it.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -471,6 +489,9 @@ impl fmt::Display for ConfigError {
             Self::TlsConfig { source } => {
                 write!(f, "rustls configuration error: {source}")
             }
+            Self::InvalidPolicy { reason } => {
+                write!(f, "invalid TLS policy configuration: {reason}")
+            }
         }
     }
 }
@@ -490,6 +511,32 @@ impl std::error::Error for ConfigError {
 // Build rustls ClientConfig from TlsConfig
 // ---------------------------------------------------------------------------
 
+/// Validate the client TLS policy combinations the builder cannot honour.
+///
+/// Called by [`build_client_config`] as the gate that turns an empty
+/// version policy or a contradictory OCSP requirement into a typed
+/// configuration error before any rustls config is built.
+pub(crate) fn validate_client_policy(tls: &TlsConfig) -> Result<(), ConfigError> {
+    // An empty allow-list selects no protocols, which rustls cannot build
+    // against; rejecting it here keeps the policy honest instead of silently
+    // substituting a default the caller did not ask for.
+    if tls.allowed_versions.is_empty() {
+        return Err(ConfigError::InvalidPolicy {
+            reason: "allowed_versions is empty; name at least one protocol version",
+        });
+    }
+    // `require_ocsp_staple` is enforced by the custom cert verifier, which
+    // only the authenticated modes install; under Insecure there is no
+    // verifier, so the requirement could never be honoured.
+    if tls.require_ocsp_staple && matches!(tls.mode, TlsClientMode::Insecure) {
+        return Err(ConfigError::InvalidPolicy {
+            reason: "require_ocsp_staple is meaningless with TlsClientMode::Insecure, \
+                     which installs no server cert verifier",
+        });
+    }
+    Ok(())
+}
+
 /// Build a [`rustls::ClientConfig`] from a [`TlsConfig`].
 pub(crate) fn build_client_config(
     tls: &TlsConfig,
@@ -497,11 +544,10 @@ pub(crate) fn build_client_config(
 ) -> Result<rustls::ClientConfig, crate::tokio::tls::error::TlsDistTokioError> {
     use rustls::ClientConfig;
 
-    let versions = if tls.allowed_versions.is_empty() {
-        vec![&rustls::version::TLS12]
-    } else {
-        tls.allowed_versions.clone()
-    };
+    validate_client_policy(tls).map_err(|source| {
+        crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(source)
+    })?;
+    let versions = tls.allowed_versions.clone();
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let make_client_builder = || {
@@ -606,11 +652,16 @@ pub(crate) fn build_server_config(
 ) -> Result<rustls::ServerConfig, crate::tokio::tls::error::TlsDistTokioError> {
     use rustls::ServerConfig;
 
-    let versions = if tls.allowed_versions.is_empty() {
-        vec![&rustls::version::TLS12]
-    } else {
-        tls.allowed_versions.clone()
-    };
+    // Same empty-policy rejection as the client builder: an empty allow-list
+    // selects no protocols rather than a default.
+    if tls.allowed_versions.is_empty() {
+        return Err(crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration(
+            ConfigError::InvalidPolicy {
+                reason: "allowed_versions is empty; name at least one protocol version",
+            },
+        ));
+    }
+    let versions = tls.allowed_versions.clone();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let make_server_builder = || {
         ServerConfig::builder_with_provider(Arc::clone(&provider))
@@ -625,6 +676,8 @@ pub(crate) fn build_server_config(
     let config = match tls.mode {
         TlsServerMode::Insecure => {
             let client_verifier = Arc::new(crate::tokio::tls::verifier::NoOpClientVerifier);
+            // Insecure mode: OCSP stapling is not meaningful (test-only); ignore
+            // ocsp_response and always use with_single_cert.
             make_server_builder()?
                 .with_client_cert_verifier(client_verifier)
                 .with_single_cert(tls.server_cert_chain, tls.server_private_key)

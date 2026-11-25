@@ -1,7 +1,7 @@
 //! In-memory TLS certificate generation for unit tests.
 //!
 //! Generates a minimal CA + server cert + client cert chain using `rcgen`.
-//! Mirrors `erly-erldist-tls-blocking`'s test helper.
+//! Mirrors the blocking TLS adapter's test helper.
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256, SanType,

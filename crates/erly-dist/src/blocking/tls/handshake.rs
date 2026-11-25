@@ -1,7 +1,7 @@
 //! TLS-dist handshake drivers: initiator (`connect`) and acceptor
 //! (`TlsListener::accept`).
 //!
-//! The structure mirrors `erly-erldist-blocking`'s `run_handshake` and
+//! The structure mirrors [`crate::blocking::handshake`]'s `run_handshake` and
 //! `run_acceptor_handshake_inner`. The key difference: TLS handshake
 //! completes first (OTP's "TLS first, then dist" layering), then the
 //! unmodified dist handshake runs over the encrypted channel.
@@ -13,14 +13,13 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 
-use crate::blocking::{
-    TickConfig, accept_before_deadline, check_ip_for_peer_with_provider, is_timeout_error,
-};
-use crate::{DFlags, Framing, Handshake, HandshakeEvent};
+use crate::blocking::{TickConfig, accept_before_deadline, check_ip_for_peer_with_provider, is_timeout_error};
+use crate::blocking::internal::deadline_after;
+use crate::{DFlags, Framing, Handshake, HandshakeEvent, MAX_HANDSHAKE_FRAME_LEN};
 use erly_epmd::blocking::{AddressFamily, PortResponse};
 use erly_symbols::NodeName;
 
@@ -265,7 +264,7 @@ fn run_initiator_dist_handshake(
     let mut read_buf = vec![0u8; 4096];
     // Set after DynamicNameProposed is auto-accepted in response to
     // DFLAG_NAME_ME. Mirrors the plaintext and tokio initiator
-    // handling (erly-erldist-blocking/src/handshake.rs:272-278).
+    // handling (crate::blocking::handshake.rs:272-278).
     let mut assigned_identity: Option<(NodeName, u32)> = None;
 
     let (peer_info, negotiated_flags) = 'hs: loop {
@@ -316,7 +315,7 @@ fn run_initiator_dist_handshake(
                     // `ProtocolError(PeerStatusNotAllowed)`; route it to the
                     // dedicated variant so callers can match it without digging
                     // through `CloseReason`. Mirrors the plaintext sibling's
-                    // `map_close_reason` (erly-erldist-blocking handshake.rs).
+                    // `map_close_reason` (crate::blocking::handshake.rs).
                     // OTP `dist_util.erl:1055-1057` raises
                     // `{recv_status_failed, not_allowed}`.
                     if let crate::CloseReason::ProtocolError(err) = &reason
@@ -330,7 +329,7 @@ fn run_initiator_dist_handshake(
                 // Per OTP's dist_util.erl::recv_status, status "alive" means
                 // simultaneous-connect. The TLS initiator always accepts
                 // (resolve_alive(true) -> "strue" -> AwaitingChallenge).
-                // Mirrors erly-erldist-blocking/src/handshake.rs:242-270.
+                // Mirrors crate::blocking::handshake.rs:242-270.
                 HandshakeEvent::StatusAlive { .. } => {
                     let resolve_events = handshake.resolve_alive(true);
                     for rev in resolve_events {
@@ -384,7 +383,12 @@ fn run_initiator_dist_handshake(
     // Reset to steady-state timeouts.
     set_tcp_timeouts(&stream, options.tick.poll_interval)?;
 
-    let now = Instant::now();
+    // Seed the driver's keepalive arithmetic from the configured clock, not
+    // the system clock: the driver later compares the seeded deadline against
+    // `tick.clock_now()`, so an injected clock starting at a different
+    // instant would otherwise declare a live peer dead (or a dead peer live)
+    // on the first tick check. Same seeding the plaintext handoffs use.
+    let now = options.tick.clock_now();
     let (local_node_name, local_creation) =
         assigned_identity.unwrap_or_else(|| (local.node_name.clone(), local.creation()));
     let mut state = crate::blocking::BlockingDistState::new(
@@ -485,7 +489,11 @@ impl TlsListener {
         &mut self,
         timeout: Duration,
     ) -> Result<TlsDistConnection, TlsDistBlockingError> {
-        let deadline = Instant::now() + timeout;
+        // Saturating deadline: a caller-supplied duration beyond `Instant`'s
+        // representable range must surface as the method's typed result, not
+        // an `Instant + Duration` overflow panic. Same helper the plaintext
+        // listener uses.
+        let deadline = deadline_after(timeout);
 
         let (tcp, peer_addr) =
             accept_before_deadline(&self.listener, deadline).map_err(|source| {
@@ -570,15 +578,14 @@ impl TlsListener {
 
 /// Run the dist acceptor handshake over an already-established TLS stream.
 ///
-/// Mirrors `run_acceptor_handshake_inner` in `erly-erldist-blocking`.
+/// Mirrors `run_acceptor_handshake_inner` in [`crate::blocking::handshake`].
 /// Always uses `AcceptDecision::Accept` (no accept predicate in the TLS path).
 fn run_acceptor_dist_handshake(
     mut stream: TlsStream,
     local: &crate::HandshakeIdentity,
     cookie: &str,
     options: &TlsAcceptOptions,
-) -> Result<TlsDistConnection, TlsDistBlockingError> {
-    // Read the send_name frame using the Framing-aware prefix size.
+) -> Result<TlsDistConnection, TlsDistBlockingError> {    // Read the send_name frame using the Framing-aware prefix size.
     // TLS dist uses {packet, 4} per inet_tls_dist.erl:367 (acceptor) and
     // inet_tls_dist.erl:657 (initiator); unlike plaintext which uses
     // {packet, 2}. Routing through Framing avoids duplicating the
@@ -588,14 +595,26 @@ fn run_acceptor_dist_handshake(
     let mut len_buf = vec![0u8; prefix_len];
     stream
         .read_exact(&mut len_buf)
-        .map_err(|source| TlsDistBlockingError::Read { source })?;
+        .map_err(map_pre_read_err)?;
     let frame_len = framing
         .decode_len(&len_buf)
         .expect("read_exact filled prefix bytes; decode_len cannot fail here");
+    // Correctness-bound cap, enforced before the body allocation: the length
+    // prefix is attacker-controlled, and the shared state machine only sees
+    // the frame after this adapter has assembled it. A declared length beyond
+    // MAX_HANDSHAKE_FRAME_LEN is rejected here without allocating or reading
+    // a single body byte, mirroring the same guard the state machine applies
+    // to bytes it buffers itself.
+    if frame_len > MAX_HANDSHAKE_FRAME_LEN {
+        return Err(TlsDistBlockingError::HandshakeFrameTooLarge {
+            len: frame_len,
+            max: MAX_HANDSHAKE_FRAME_LEN,
+        });
+    }
     let mut frame_body = vec![0u8; frame_len];
     stream
         .read_exact(&mut frame_body)
-        .map_err(|source| TlsDistBlockingError::Read { source })?;
+        .map_err(map_pre_read_err)?;
 
     // Reconstitute the full framed bytes for Handshake::accept.
     let mut full_frame = Vec::with_capacity(prefix_len + frame_len);
@@ -744,7 +763,7 @@ fn run_acceptor_dist_handshake(
                         detail: "AcceptorUpPending/WaitPending unreachable on TLS acceptor; \
                                  up_pending is not wired into run_acceptor_dist_handshake. \
                                  If this fires, the acceptor's pending-resolution path \
-                                 needs to be implemented (see erly-erldist-blocking for the pattern).",
+                                 needs to be implemented (see the plaintext blocking handshake for the pattern).",
                     });
                 }
                 // DynamicPeerName: handled in the first event loop above
@@ -768,7 +787,10 @@ fn run_acceptor_dist_handshake(
 
     set_tcp_timeouts(&stream, options.tick.poll_interval)?;
 
-    let now = Instant::now();
+    // Seed from the configured clock so the driver's keepalive deadline and
+    // the timestamps it is later compared against share one time source; see
+    // the connect-path comment above.
+    let now = options.tick.clock_now();
     let mut state = crate::blocking::BlockingDistState::new(
         connection,
         peer_info,
@@ -792,6 +814,25 @@ fn run_acceptor_dist_handshake(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+/// Map an error from the acceptor's pre-read of the first dist frame.
+///
+/// The socket carries the configured `accept_timeout` read deadline, so a
+/// read timeout is expected here and must surface as
+/// `Timeout { AcceptHandshakeRead }` rather than a generic `Read` error --
+/// the same stage classification the later handshake read loop below makes,
+/// and the same distinction the plaintext adapter's `map_pre_read_err`
+/// draws. Without it, the caller's stage report would depend on whether the
+/// timeout happened before or after the first frame arrived.
+fn map_pre_read_err(source: std::io::Error) -> TlsDistBlockingError {
+    if is_timeout_error(&source) {
+        TlsDistBlockingError::Timeout {
+            stage: TimeoutStage::AcceptHandshakeRead,
+        }
+    } else {
+        TlsDistBlockingError::Read { source }
+    }
+}
+
 /// Assign a dynamic name to a connecting `DFLAG_NAME_ME` peer.
 ///
 /// Called from both event loops in `run_acceptor_dist_handshake` when the
@@ -804,7 +845,7 @@ fn run_acceptor_dist_handshake(
 /// function sends a `not_allowed` status frame to the peer and returns
 /// `Err(DynamicPeerNameNotAllowed)`.
 ///
-/// Mirrors `handle_dynamic_peer_name` in `erly-erldist-blocking/src/handshake.rs`
+/// Mirrors `handle_dynamic_peer_name` in [`crate::blocking::handshake`]
 /// (plaintext adapter). Key differences: uses TLS framing (Packet4 4-byte
 /// length prefix) and `TlsStream` instead of `TcpStream`.
 ///
@@ -964,6 +1005,6 @@ fn set_tcp_timeouts(stream: &TlsStream, dur: Duration) -> Result<(), TlsDistBloc
         .map_err(|source| TlsDistBlockingError::Write { source })
 }
 
-// is_same_subnet and check_ip_for_peer live in erly-erldist-blocking::check_ip
+// is_same_subnet and check_ip_for_peer live in crate::check_ip
 // (shared between plaintext and TLS adapters). check_ip_for_peer is imported
 // above; no re-export needed here.

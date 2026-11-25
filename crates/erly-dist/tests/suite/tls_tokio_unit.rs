@@ -1,4 +1,4 @@
-//! Unit tests for `erly-erldist-tls-tokio`.
+//! Unit tests for the tokio TLS adapter.
 //!
 //! Runs an in-process TLS harness: spawns a `TlsDistListenerNoEpmd`, completes
 //! TLS + dist handshake on both sides using `rcgen`-generated test certs, and
@@ -943,7 +943,7 @@ async fn enqueue_tick_rejected_when_buffer_full() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003: health_check does not consume or discard application messages
+// 3: health_check does not consume or discard application messages
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1038,7 +1038,7 @@ async fn peer_certificate_returns_server_cert_in_server_auth_mode() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0005: check_ip rejects peers outside the local subnet
+// 5: check_ip rejects peers outside the local subnet
 // ---------------------------------------------------------------------------
 
 /// A test IfaceProvider that reports a single interface: 10.0.0.1/24.
@@ -1125,7 +1125,7 @@ async fn check_ip_rejects_peer_outside_local_subnet() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: default allowed_versions is TLS 1.2 only (matches OTP inet_tls_dist)
+// 1: default allowed_versions is TLS 1.2 only (matches OTP inet_tls_dist)
 // ---------------------------------------------------------------------------
 
 /// `TlsConnectOptions::default()` must produce `allowed_versions = [TLSv1.2]`,
@@ -1168,7 +1168,7 @@ fn default_tls_accept_options_allowed_versions_is_tls12_only() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: DynamicNameProposed captured on the initiator handshake path
+// 2: DynamicNameProposed captured on the initiator handshake path
 // ---------------------------------------------------------------------------
 
 /// Verifies that the sans-io `Handshake` layer emits `DynamicNameProposed`
@@ -1186,7 +1186,7 @@ fn default_tls_accept_options_allowed_versions_is_tls12_only() {
 ///
 /// A full in-process TLS round-trip test for dynamic naming requires
 /// `dynamic_name_assigner` support in `TlsAcceptOptions`, which is not yet
-/// wired. Once that is added, mirror `erly-erldist-tokio`'s
+/// wired. Once that is added, mirror the plaintext tokio test's
 /// `listener_accept_dynamic_name_no_epmd` test here.
 #[test]
 fn dynamic_name_proposed_event_emitted_by_sans_io_handshake() {
@@ -1292,14 +1292,14 @@ fn dynamic_name_proposed_event_emitted_by_sans_io_handshake() {
 }
 
 // ---------------------------------------------------------------------------
-// send_net_tick_failed attribution (parity with erly-erldist-tokio, the
+// send_net_tick_failed attribution (parity with the plaintext tokio adapter, the
 // blocking driver, OTP `dist_util.erl:661`, and ADR 0026)
 // ---------------------------------------------------------------------------
 
 /// A failed `health_check` tick send on an idle TLS connection records a
 /// `PeerClosed { SendNetTickFailed }` lifecycle event.
 ///
-/// Mirrors `erly-erldist-tokio`'s plaintext test of the same name. The TLS
+/// Mirrors the plaintext tokio test of the same name. The TLS
 /// adapter keeps its own copy of the post-handshake state machine, so the
 /// attribution must be mirrored here rather than inherited.
 ///
@@ -1361,7 +1361,7 @@ async fn health_check_failed_tick_send_records_send_net_tick_failed() {
 /// `VerifyError::with_source` must preserve the typed cause through
 /// `Error::source()` and allow downcast back to the original error type.
 ///
-/// Mirrors the equivalent test in `erly-erldist-tls-blocking`. The fix
+/// Mirrors the equivalent test in the blocking TLS adapter. The fix
 /// widened `VerifyError` from a plain `reason: String` to carry an optional
 /// `Arc<dyn Error + Send + Sync>` source so the cert-verification cause is
 /// not silently stringified at the error boundary.
@@ -1407,7 +1407,7 @@ fn verify_error_new_has_no_source() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: DynamicPeerName wired through the tokio acceptor event loop
+// 1: DynamicPeerName wired through the tokio acceptor event loop
 // ---------------------------------------------------------------------------
 
 /// An initiator with `DFLAG_NAME_ME` connects to a tokio TLS acceptor that
@@ -1694,7 +1694,7 @@ async fn dynamic_peer_name_rejected_without_assigner() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: alive_resolution: Decline causes ConnectionAliveDeclined
+// 2: alive_resolution: Decline causes ConnectionAliveDeclined
 // ---------------------------------------------------------------------------
 
 /// When `alive_resolution` is `Decline`, the initiator calls
@@ -1780,7 +1780,7 @@ fn alive_resolution_decline_sends_false_reply() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003: send flush failure calls signal_closed
+// 3: send flush failure calls signal_closed
 // ---------------------------------------------------------------------------
 
 /// A `send` that fails during the TLS flush must call `signal_closed` so
@@ -1876,12 +1876,12 @@ async fn send_flush_failure_signals_closed() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0006: EOF in poll returns Ok([Closed]) -- adapter-level close path
+// 6: EOF in poll returns Ok([Closed]) -- adapter-level close path
 // ---------------------------------------------------------------------------
 
 /// When `poll()` observes EOF (n == 0 after a graceful peer close), it must
 /// return `Ok([DistEvent::Closed { .. }])`. This is the same `Ok`-return code
-/// path exercised by the BadFrame fix (F-0006); both EOF and BadFrame now call
+/// path exercised by the BadFrame fix; both EOF and BadFrame now call
 /// `signal_closed` and return `Ok(events)` rather than `Err(...)`.
 ///
 /// The server side calls `.close().await` (graceful TLS close with
@@ -2075,7 +2075,7 @@ async fn dns_failure_preserves_hostname_in_resolve_error() {
 /// is reached (a future refactor wiring up_pending without updating the site),
 /// the adapter must fail loud with an internal-invariant error rather than
 /// classifying a genuine simultaneous-connect race as an invalid configuration.
-/// Mirrors `erly-erldist-tls-blocking`'s `error_display_internal_invariant`.
+/// Mirrors the blocking TLS adapter's `error_display_internal_invariant`.
 #[test]
 fn up_pending_arm_surfaces_internal_invariant_not_invalid_config() {
     let err = TlsDistTokioError::InternalInvariant {
