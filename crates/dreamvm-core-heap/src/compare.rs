@@ -595,7 +595,18 @@ fn beam_eq_exact_generic<
                                 }
                             }
                         } else if !ka.is_empty() {
-                            if ka == kb {
+                            // A raw key-slice match pairs values positionally. Across
+                            // distinct sources a boxed key word only names a coordinate
+                            // in its own source, so the shortcut may only fire when
+                            // every key is an immediate; pointer-bearing keys go
+                            // through the pairwise walk below, which dereferences each
+                            // key in its own source.
+                            if ka == kb
+                                && (SAME_SRC
+                                    || ka.iter().zip(kb).all(|(&x, &y)| {
+                                        words_trivially_same::<SAME_SRC, SA, SB>(sa, x, sb, y)
+                                    }))
+                            {
                                 for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
                                     if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
                                         stack.push((xa, xb));
@@ -1931,4 +1942,85 @@ pub(crate) fn collect_map_pairs<'a, S: CompareSource<'a>>(
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use dreamvm_core_word::{ATOM_OK, SPACE_DETACHED, TAG_BOXED, TAG_TUPLE};
+
+    use crate::ets_full::{DetachedRow, EtsBinVec, EtsColdVec, EtsWordVec, term_eq_exact_cross};
+    use crate::origin_alloc::OriginAlloc;
+
+    /// Builds a detached row holding `#{Key => Value}` whose key tuple sits at
+    /// the same word coordinates in every row this helper produces
+    /// (`[hdr, keys_tuple, value]`, keys tuple and key tuple after the value).
+    fn row_with_tuple_key(key: (i64, i64), value: u32) -> DetachedRow {
+        let mut words: EtsWordVec = Vec::new_in(OriginAlloc::new());
+        words.push(RawWord::flatmap_header(1, 0));
+        words.push(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 4));
+        words.push(RawWord::atom(value));
+        words.push(RawWord::nil());
+        words.push(RawWord::tuple_header(1));
+        words.push(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 6));
+        words.push(RawWord::tuple_header(2));
+        words.push(RawWord::small(key.0));
+        words.push(RawWord::small(key.1));
+        row(words)
+    }
+
+    #[test]
+    fn detached_flatmaps_with_raw_equal_but_distinct_tuple_keys_differ() {
+        // Both rows lay their key tuple out at the same slab words, so the key
+        // words are raw-equal pointers into different sources. `=:=` must still
+        // dereference each key through its own source.
+        let a = row_with_tuple_key((1, 2), ATOM_OK);
+        let b = row_with_tuple_key((3, 4), ATOM_OK);
+        assert!(!term_eq_exact_cross(&a, a.root, &b, b.root));
+
+        // Multi-key maps take the positional walk for the non-atom keys.
+        let mixed = |key: (i64, i64)| {
+            let mut words: EtsWordVec = Vec::new_in(OriginAlloc::new());
+            words.push(RawWord::flatmap_header(2, 0));
+            words.push(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 5));
+            words.push(RawWord::atom(ATOM_OK));
+            words.push(RawWord::atom(ATOM_OK));
+            words.push(RawWord::nil());
+            words.push(RawWord::tuple_header(2));
+            words.push(RawWord::small(1));
+            words.push(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 8));
+            words.push(RawWord::tuple_header(2));
+            words.push(RawWord::small(key.0));
+            words.push(RawWord::small(key.1));
+            row(words)
+        };
+        assert!(!term_eq_exact_cross(
+            &mixed((2, 3)),
+            mixed((2, 3)).root,
+            &mixed((4, 5)),
+            mixed((4, 5)).root
+        ));
+
+        // Identical content across distinct rows still compares equal.
+        let same_a = row_with_tuple_key((1, 2), ATOM_OK);
+        let same_b = row_with_tuple_key((1, 2), ATOM_OK);
+        assert!(term_eq_exact_cross(
+            &same_a,
+            same_a.root,
+            &same_b,
+            same_b.root
+        ));
+    }
+
+    fn row(words: EtsWordVec) -> DetachedRow {
+        let bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+        let cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
+        DetachedRow::from_parts(
+            words,
+            bins,
+            cold,
+            RawWord::direct(TAG_BOXED, SPACE_DETACHED, 0),
+        )
+    }
 }
