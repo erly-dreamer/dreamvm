@@ -5,7 +5,7 @@
 resolver = "3"
 members = [
     "crates/xtask",
-    # L0-L3: 14 publishable erly foundation, format, syntax, type, forensics, wire, and inspection crates.
+    # erly foundations, formats, and tools.
     "crates/erly-symbols",
     "crates/erly-etf",
     "crates/erly-beam",
@@ -20,7 +20,8 @@ members = [
     "crates/erly-epmd",
     "crates/erly-dist",
     "crates/erly-inspect",
-    # L4-L10: DREAM runtime, BIF, execution, JIT, cluster, CLI, SDK, and test crates.
+    # DREAM runtime, SDK, and support crates. See the layer map above for
+    # their layers and exemptions.
     "crates/dreamvm",
     "crates/dreamvm-acceptance",
     "crates/dreamvm-alloc",
@@ -56,12 +57,12 @@ members = [
     "crates/dreamvm-test-support",
 ]
 
-# cargo-fuzz targets require nightly Rust; exclude them from the stable
-# workspace build so `cargo build --workspace` does not fail on stable.
-# They are run explicitly via: cargo +nightly fuzz run <target>
-# from the respective fuzz/ subdirectory.
 exclude = [
+    # cargo-fuzz requires nightly Rust. Run `cargo +nightly fuzz run <target>`
+    # from the fuzz/ subdirectory.
     "crates/dreamvm-cluster/fuzz",
+    # The Gleam cache oracle has its own workspace and pins upstream Gleam.
+    # Run it with `cargo xtask check-gleam-cache-oracle`.
     "tests/external-consumers/gleam-cache-oracle",
 ]
 
@@ -125,25 +126,21 @@ trybuild = "1"
 criterion = { version = "0.8", features = ["html_reports"] }
 # Crypto, compression, numeric, regex, and time crate dependencies.
 ring = "0.17"
-# C-backed libzstd bindings for dreamvm-bif-zstd (NIF-5). FFI isolated to that
-# crate's backend.rs per ADR 0021; no mature pure-Rust encoder exists. The
-# `experimental` feature exposes the advanced streaming/context surface
-# (`ZSTD_getFrameHeader` for `zstd:get_frame_header/1` + `get_dict_id/1` on a
-# frame); its bindings ship pregenerated, so no libclang/bindgen at build time.
+# C-backed libzstd bindings for `dreamvm-bif-crypto`: the same library OTP
+# bundles, with the streaming and context controls OTP's `zstd` module drives.
+# Direct FFI lives in
+# `src/zstd/backend.rs`. The `experimental` feature exposes `ZSTD_getFrameHeader`
+# for reading frame headers and dictionary IDs. The bindings ship pregenerated.
 zstd = { version = "0.13", features = ["experimental"] }
 num-bigint = "0.4"
 num-traits = "0.2"
-# Pure-safe-Rust port of the FreeBSD/Sun libm. Used for `math:erf`/`erfc`,
-# which OTP delegates to the host libm (`erl_math.c`). Rust std has no
-# `erf`/`erfc`; this is the algorithm family BEAM uses, so it matches OTP
-# bit-exactly in the well-conditioned region (residual deep-tail ULP differs
-# only because OTP links the host glibc -- see the dreamvm-bif-erlang note).
+# Pure-Rust libm provides error functions used by `math:erf/1` and
+# `math:erfc/1` in `dreamvm-bif-stdlib`.
 libm = "0.2"
 fancy-regex = "0.18"
-# Calendar-time conversion at BIF boundaries (e.g.
-# `prim_file:read_file_info/{1,2}` `{time, local|universal}` opt).
-# Default features OFF: pulls in `clock` (which needs `iana-time-zone`)
-# only for crates that explicitly opt into reading the system TZ.
+# The workspace disables chrono's defaults and enables `clock` for every
+# inheritor. `dreamvm-bif-stdlib` reads the system clock and the `fs` feature
+# of `dreamvm-bif-io` converts timestamps to local time.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
@@ -175,33 +172,22 @@ digest = "0.10"
 # `scrypt`; promoted so `dreamvm-bif-crypto` can use the audited RustCrypto
 # implementation directly instead of allocating one digest Vec per round.
 pbkdf2 = "0.12"
-# Symmetric AEAD, stream/block ciphers, MACs, RSA, ECDSA, and checksums: blake2, aes-gcm, chacha20poly1305, poly1305, aes (CTR mode),
-# num-bigint bignum (already present), rsa (RSA), p256/p384 (ECDSA), crc32fast,
-# adler (adler32), cmac (AES-CMAC).
-#
-# aes-gcm 0.10 / chacha20poly1305 0.10 / aes 0.9 are the stable (non-RC)
-# releases compatible with the digest 0.10 / aes-traits 0.10 ecosystem.
-# blake2 0.10 is the digest-0.10-compatible release.
-# poly1305 0.9 implements poly1305 MAC; cmac 0.7 implements AES-CMAC.
-# rsa 0.9 is the current stable; p256 0.13 / p384 0.13 / p521 0.13 for ECDSA.
-# crc32fast 1.x for crc32; adler 1.x for adler32 (both zlib-compatible values).
+# Symmetric ciphers, MACs, RSA, ECDSA, and checksums.
+# BLAKE2 0.10 uses digest 0.10.
 blake2 = "0.10"
-# ghash 0.5.x: GHASH universal hash used by AES-GCM (NIST SP 800-38D).
-# Already a transitive dep via aes-gcm 0.10; made explicit here so that
-# dreamvm-bif-crypto can implement the non-96-bit-IV J0 derivation directly
-# without going through aes-gcm's fixed-U12-nonce AeadInPlace trait.
+# `dreamvm-bif-crypto` uses GHASH directly for AES-GCM, including initial
+# counter derivation for IVs other than 96 bits (NIST SP 800-38D).
 ghash = "0.5"
 chacha20poly1305 = "0.10"
 # chacha20 0.9: the standalone ChaCha20 stream cipher (cipher 0.4 ecosystem,
 # same as ctr 0.9 / aes 0.8). Backs `crypto:crypto_one_time(chacha20, ...)`.
 chacha20 = "0.9"
-# aes 0.8.x: cipher 0.4 ecosystem (compatible with cmac 0.7, ctr 0.9, aes-gcm 0.10).
-# NOTE: aes 0.9+ uses cipher 0.5 which is incompatible with cmac/ctr/aes-gcm stable.
+# AES 0.8 uses cipher 0.4, the same trait version as CMAC 0.7 and CTR 0.9.
 aes = "0.8"
 ctr = "0.9"
 # des 0.8: the 3-key Triple-DES block cipher (cipher 0.4 ecosystem, same as
-# aes 0.8 / ctr 0.9 -- des 0.9 jumps to cipher 0.5 and would split the
-# ecosystem). Backs `crypto:crypto_one_time(des_ede3_cbc, ...)`, the cipher
+# aes 0.8 / ctr 0.9). Version 0.9 of des uses cipher 0.5 and would split the
+# ecosystem. Backs `crypto:crypto_one_time(des_ede3_cbc, ...)`, the cipher
 # beam_lib uses to encrypt/decrypt debug_info (lib/stdlib beam_lib.erl,
 # lib/compiler compile.erl encrypt path). CBC chaining is hand-rolled over its
 # 8-byte block, mirroring the AES-CBC loop.
@@ -259,15 +245,10 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-pemfile = "2"
 rcgen = "0.13"
-# socket2: cross-platform socket options (SO_NODELAY, SO_KEEPALIVE, SO_RCVBUF, SO_SNDBUF).
-# Direct dep for dreamvm-bif-inet setopts/getopts real kernel option
-# application via SockRef::from(&OwnedFd) without unsafe code.
+# `dreamvm-bif-io` uses socket2 for `prim_socket` sockets and native socket addresses.
 socket2 = { version = "0.5", features = ["all"] }
-# rustix: safe POSIX syscall wrappers. Used by dreamvm-bif-file for
-# prim_file:sendfile/8 zero-copy file-to-socket transfer on Linux via
-# rustix::fs::sendfile (safe, no unsafe_code needed). dreamvm-bif-inet also
-# uses the safe `net` address wrappers for Linux abstract Unix sockets.
-# OTP reference: prim_file.erl:434 prim_inet:sendfile/4.
+# Safe POSIX syscall wrappers for sockets, files, pipes, terminals, signals,
+# and child processes across the runtime, CLI, and tools.
 rustix = { version = "1", features = ["fs", "std", "stdio", "termios", "pty", "process", "event", "pipe", "net", "thread", "time"] }
 # Safe child file-descriptor mappings for spawned Unix ports. OTP's
 # `nouse_stdio` contract puts the command and data pipes on descriptors 3 and
@@ -285,8 +266,7 @@ cranelift-native = "0.133"
 cranelift-object = { version = "0.133", default-features = false }
 target-lexicon = "0.13"
 memmap2 = "=0.2.3"
-# Structured logging + CBOR crashdump dependencies (`dreamvm-logging`).
-# `toml` (`dream.toml` parse) is already declared above.
+# Structured logging and CBOR crashdumps in `dreamvm-host-runtime`.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ciborium = "0.2"
@@ -319,7 +299,7 @@ x509-parser = "0.18"
 # SocketDeliveryRegistry concurrent slot installs, PortTable, etc.).
 # See CONTRIBUTING.md for the loom model-checking discipline.
 loom = "0.7"
-# Password-hashing surface (`dreamvm-bif-password`).
+# Password-hashing backends for `dreamvm-bif-crypto`.
 # argon2 0.5 + scrypt 0.11 use the RustCrypto password-hash 0.5 PHC trait family.
 # bcrypt 0.16 is standalone ($2b$/$2a$ format; no password-hash dep).
 # password-hash 0.5: PHC string type + rand_core random-salt generation.
@@ -350,21 +330,14 @@ libc = "0.2"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
-# `--cfg acceptance` gates the v0.5 G1 whole-system acceptance harness
-# (`dreamvm-acceptance`) so the default `cargo test` never spawns OS processes
-# or binds the EPMD port. Register it workspace-wide so `clippy -D warnings`
-# does not flag it as an unexpected cfg.
+# `just acceptance` sets `--cfg acceptance` for suites that need a provisioned
+# runtime. Default tests can still spawn child processes and start a private
+# EPMD instance on an ephemeral port. Register the cfg for lint checking.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(acceptance_strict_perf)', 'cfg(dreamvm_dev_reload)', 'cfg(loom)'] }
 
-# The `# Errors` / `# Panics` contract, enabled at the end of the sweep that
-# paid off the backlog so it cannot silently regrow.
-#
-# Twelve crates declare their own `[lints.rust]` table and so do NOT carry
-# `[lints] workspace = true` -- Cargo gives them nothing from here. Each of
-# them mirrors these two lints in its own `[lints.clippy]` block, and between
-# them they are most of the workspace by weight (bif-erlang, interp, sched,
-# process, term, jit-cranelift, bif-inet among them). If you add a lint here,
-# add it there too, or it silently applies to a minority of the code.
+# Crates with local `[lints.rust]` tables mirror these `# Errors` and
+# `# Panics` lints in their own `[lints.clippy]` tables. Update those tables
+# when changing the workspace lint policy.
 [workspace.lints.clippy]
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
