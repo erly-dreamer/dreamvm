@@ -14,13 +14,13 @@ A source checkout needs:
   BEAM crates and `dreamvm-*` runtime crates under `crates/`);
 - the Rust toolchain pinned in `mise.toml` and `rust-toolchain.toml` (currently
   Rust 1.100.0);
-- [`mise`](https://mise.jdx.dev) for the Erlang, Elixir, and Rust versions
-  pinned in `mise.toml`;
+- [`mise`](https://mise.jdx.dev) for the toolchains pinned in `mise.toml`,
+  including Erlang/OTP 29.1.2 and Elixir 1.20.5-otp-29;
 - `just`, the command runner holding the canonical build and test recipes;
 - a C toolchain and the normal native build dependencies used by Cargo crates.
 
-The pinned Gleam toolchain is needed for Gleam examples and Gleam application
-producers, not for the default DREAM binary.
+Gleam examples and Gleam application producers use the pinned Gleam 1.19.2
+toolchain; the default DREAM binary does not need Gleam.
 
 The default CLI build includes the Erlang and Elixir standard libraries in the
 binary. Erlang/OTP and Elixir are therefore needed at build time. The resulting
@@ -28,11 +28,12 @@ binary runs without a separate Erlang or Elixir installation.
 
 ## Build from source
 
-Clone the repository and install the pinned toolchains:
+Clone the repository, review `mise.toml`, and install the pinned toolchains.
 
 ```console
 git clone https://github.com/erly-dreamer/dreamvm.git
 cd dreamvm
+mise trust
 mise install
 mise current
 ```
@@ -44,7 +45,7 @@ To verify a minimal Rust-only VM without Erlang or Elixir code, run the native
 counter example:
 
 ```console
-cargo run --manifest-path examples/native-counter/Cargo.toml
+mise exec -- cargo run --manifest-path examples/native-counter/Cargo.toml
 ```
 
 ```text
@@ -56,10 +57,13 @@ To build the full `dreamvm` multi-call executable with bundled OTP and Elixir
 standard libraries:
 
 ```console
-cargo build --release -p dreamvm-cli
+mise exec -- cargo build --release -p dreamvm-cli
 ./target/release/dreamvm --version
 ./target/release/dreamvm doctor
 ```
+
+If you configured a custom Cargo target directory, use its `release/dreamvm`
+path in place of `target/release/dreamvm`.
 
 `dreamvm doctor` inspects the runtime embedded in the executable and the local
 node prerequisites. The normal check is self-contained: it does not look for
@@ -91,8 +95,9 @@ dreamvm link "$HOME/.local/bin"
 ```
 
 It creates entries for `erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer`,
-`elixir`, `elixirc`, `iex`, and `mix`. Unix uses relative symbolic links. Other
-platforms create suffixed executable entries such as `erl.exe`, using hard
+`elixir`, `elixirc`, `iex`, `mix`, `run_erl`, `to_erl`, `heart`, and
+`erl_call`. Unix uses relative symbolic links. Other platforms create
+suffixed executable entries such as `erl.exe`, using hard
 links when possible and copies otherwise. Dispatch depends on the executable
 basename, so handwritten wrapper scripts are not equivalent.
 
@@ -107,9 +112,12 @@ Verify a few entry points:
 
 ```console
 dreamvm --version
-erl --version
+erl -version
 iex --version
 ```
+
+On Unix, you can also install the checkout with the
+[local mise plugin](../../mise-dream/README.md).
 
 ## Build a binary with native crates
 
@@ -150,8 +158,8 @@ Maintainers testing `mix release` layouts can build the versioned installation
 tree:
 
 ```console
-cargo build --release -p dreamvm-cli
-cargo xtask install
+mise exec -- cargo build --release -p dreamvm-cli
+mise exec -- cargo xtask install
 ```
 
 The command writes under `~/.local/share/dream/<version>/` by default and
@@ -257,8 +265,6 @@ With `dreamvm` on your path, try one of these:
 
 - `cargo install dreamvm-cli` and `cargo add dreamvm` do not work
   because the crates are not published.
-- The local `mise-dream` plugin is development tooling, not a public release
-  channel.
 - There is no separately published compatibility-wrapper crate; `dreamvm link`
   is the supported basename mechanism.
 
