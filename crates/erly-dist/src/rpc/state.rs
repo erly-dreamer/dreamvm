@@ -23,6 +23,11 @@ use crate::rpc::{LocalCaller, SpawnNotNegotiated};
 /// monotonically increasing and is never reused within a given `Rpc`
 /// instance, so a stale id from a previous call will always produce
 /// [`Status::Unknown`] rather than matching a later call.
+///
+/// A `PendingId` is only meaningful for the [`Rpc`] instance that issued it:
+/// two `Rpc` machines number their calls independently from the same starting
+/// value, so passing a handle across machines selects whatever entry the
+/// receiving machine holds under the same number, or [`Status::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PendingId(u64);
 
@@ -295,10 +300,14 @@ enum PendingEntry {
 /// node incarnation; two processes never share a pid and `make_ref` never
 /// repeats. Each [`Rpc`] is a distinct caller "process" on our node, so it
 /// claims a unique slice of this counter at construction: a unique
-/// `self_pid` and a per-`Rpc` reference namespace that cannot collide with
-/// any other `Rpc`'s. One process-wide counter is sufficient: references
-/// and pids also carry the node atom, so distinct nodes never collide
-/// regardless. See `Rpc::new` / `Rpc::fresh_ref`.
+/// `self_pid` and a per-`Rpc` reference namespace. One process-wide counter
+/// is sufficient: references and pids also carry the node atom, so distinct
+/// nodes never collide regardless.
+///
+/// The pid slice takes the full 64-bit counter (`id` + `serial` words), but
+/// the reference namespace is a 31-bit slice (see `Rpc::ref_instance_word`):
+/// constructions beyond 2^31 on one node incarnation wrap around and reuse
+/// earlier reference namespaces. See `Rpc::new` / `Rpc::fresh_ref`.
 static NEXT_RPC_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 /// A sans-io state machine for OTP `rpc` and `erpc` calls.
@@ -309,7 +318,7 @@ static NEXT_RPC_INSTANCE: AtomicU64 = AtomicU64::new(0);
 ///
 /// The state machine owns no sockets, no timers, and no runtime. The
 /// caller drives the underlying [`crate::Connection`] (typically
-/// via `erly-erldist-blocking` or `erly-erldist-tokio`) and feeds the
+/// via [`crate::blocking`] or [`crate::tokio`]) and feeds the
 /// resulting dist events to [`Rpc::on_event`].
 #[derive(Debug)]
 pub struct Rpc {
@@ -356,13 +365,18 @@ pub struct Rpc {
     /// Monotonic counter feeding `Reference` id words. Each call consumes
     /// one increment. Combined with `ref_instance_word` (the third id word)
     /// so references stay unique across every `Rpc` on the node, not just
-    /// within this one -- mirroring `make_ref/0`'s node-wide uniqueness.
+    /// within this one -- mirroring `make_ref/0`'s node-wide uniqueness
+    /// within the instance partition described on `ref_instance_word`.
     next_alias_counter: u64,
     /// Third `Reference` id word: this `Rpc`'s incarnation slice from
     /// [`NEXT_RPC_INSTANCE`], with the high bit set so the word is always
-    /// non-zero (keeps `Ref::new`'s zero-stripping from collapsing it).
-    /// Distinct per `Rpc`, so two `Rpc`s never emit the same reference even
-    /// though each counts its own `next_alias_counter` from 0.
+    /// non-zero. Distinct per `Rpc`, so two `Rpc`s never emit the same
+    /// reference even though each counts its own `next_alias_counter` from 0.
+    ///
+    /// The slice is the counter's low 31 bits (plus the forced high bit), so
+    /// constructions numbered 2^31 apart on the same node incarnation share
+    /// a namespace; every concurrently live set of `Rpc`s well below that
+    /// bound has disjoint namespaces.
     ref_instance_word: u32,
     /// Monotonic counter for `PendingId` values. Never reused.
     next_pending_id: u64,
@@ -392,6 +406,12 @@ pub struct Rpc {
     /// The atom `noproc`, reused for synthesised `MONITOR_P_EXIT`
     /// reasons.
     noproc_atom: Atom,
+    /// Whether `self_pid` was synthesised by [`Rpc::new`] (`true`) or bound
+    /// to a host-owned pid via [`Rpc::with_self_pid`] (`false`). Only a
+    /// synthesised pid has no real mailbox, so only it gets the automatic
+    /// `noproc` monitor-exit auto-reply; a bound pid's monitor handling
+    /// belongs to the hosting registry.
+    synthesised_self_pid: bool,
     /// Optional group-leader override used for the `Gleader` slot of
     /// `call` / `block_call` envelopes when the caller does not supply
     /// one via `_with_gleader`. When `None`, the slot falls back to
@@ -442,7 +462,7 @@ impl Rpc {
         // real node. `id`/`serial` split the 64-bit instance so the pid is
         // unique across every `Rpc`; the low 31 bits (high bit forced on)
         // become the reference's third id word so references never collide
-        // across `Rpc`s either.
+        // across `Rpc`s within that partition.
         let instance = NEXT_RPC_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let self_pid = Pid::new(
             atom_from_node_name(&local),
@@ -455,6 +475,7 @@ impl Rpc {
             spawn_negotiated,
             self_pid,
             (instance as u32) | 0x8000_0000,
+            true,
         )
     }
 
@@ -467,7 +488,15 @@ impl Rpc {
     /// and `group_leader` fields then carry a registered identity, and
     /// peer-side `process_info` / IO routing behave as if a real local
     /// process had issued the call. The reference namespace is still drawn
-    /// from the global counter, so references never collide across `Rpc`s.
+    /// from the global counter: references stay unique across `Rpc`s until
+    /// 2^31 constructions on one node incarnation, beyond which the 31-bit
+    /// instance partition wraps and namespaces repeat (see [`Rpc::new`]).
+    ///
+    /// Because the bound pid belongs to the hosting registry, this state
+    /// machine does **not** auto-reply `noproc` when a peer monitors it: the
+    /// host's own monitor routing owns that duty, and answering on the real
+    /// pid's behalf here would race it. Monitor authority stays with the
+    /// host.
     pub fn with_self_pid(local: LocalCaller, spawn_negotiated: bool, self_pid: Pid) -> Rpc {
         let instance = NEXT_RPC_INSTANCE.fetch_add(1, Ordering::Relaxed);
         Self::from_parts(
@@ -475,6 +504,7 @@ impl Rpc {
             spawn_negotiated,
             self_pid,
             (instance as u32) | 0x8000_0000,
+            false,
         )
     }
 
@@ -483,6 +513,7 @@ impl Rpc {
         spawn_negotiated: bool,
         self_pid: Pid,
         ref_instance_word: u32,
+        synthesised_self_pid: bool,
     ) -> Rpc {
         Rpc {
             self_pid,
@@ -507,6 +538,7 @@ impl Rpc {
             spawn_index: HashMap::new(),
             outbound: VecDeque::new(),
             noproc_atom: Atom::known("noproc"),
+            synthesised_self_pid,
             gleader_override: None,
             close_reason: None,
         }
@@ -719,6 +751,16 @@ impl Rpc {
     /// Reply match arm: `Send { to: self_pid, message: {reply_wrapper, Node, Reply} }`
     /// where `reply_wrapper == message[0]`.
     ///
+    /// The wrapper is the correlation key: the reply branch scans the
+    /// pending map for the first `server_call` whose stored wrapper equals
+    /// the reply's. `reply_wrapper` must therefore be unique among this
+    /// machine's in-flight server calls -- OTP's `rpc:server_call/4` makes
+    /// the same demand on `Clientname` (kernel docs: a unique client
+    /// identity, e.g. `{self(), make_ref()}`). Two in-flight calls with an
+    /// equal wrapper are indistinguishable and resolve onto whichever
+    /// pending entry the scan finds first. A `debug_assert!` guards the
+    /// precondition in test builds.
+    ///
     /// Returns `(PendingId, DistMessage)` and is polled the same way as `call`.
     pub fn server_call(
         &mut self,
@@ -726,6 +768,14 @@ impl Rpc {
         reply_wrapper: Term,
         msg: Term,
     ) -> (PendingId, DistMessage) {
+        debug_assert!(
+            !self.pending.values().any(|entry| matches!(
+                entry,
+                PendingEntry::ServerCallAwaiting { reply_wrapper: existing }
+                    if *existing == reply_wrapper
+            )),
+            "server_call reply_wrapper must be unique among in-flight server calls"
+        );
         let pending_id = PendingId(self.next_pending_id);
         self.next_pending_id += 1;
 
@@ -996,20 +1046,54 @@ impl Rpc {
         self.resolve_if_not_cancelled(pending_id, reply)
     }
 
+    /// Correlate a pid-addressed reply (`to == self_pid`) against pending
+    /// calls. Shared by every non-exit delivery variant that targets the
+    /// caller pid: `Send` (op 2 / 12), `SendSender` (op 22 / 23), and the
+    /// pid-targeted non-exit `AltactSigSend` (op 37).
+    ///
+    /// Two accepted shapes with different arities share this arm, so the
+    /// term cannot go to `into_tuple` (which consumes on an arity mismatch
+    /// and would destroy the 3-tuple candidate while testing for the
+    /// 2-tuple one). Inspect through `&mut` and pop the reply slot -- the
+    /// last element in both shapes -- out of the tuple in place. Nothing is
+    /// deep-copied either way.
+    fn correlate_pid_reply(&mut self, mut message: Term) -> Option<PendingId> {
+        if let Term::Tuple(elements) = &mut message {
+            // First, try alias-mref shape: {[alias|Mref], Reply}
+            if elements.len() == 2
+                && let Some(alias_ref) = match_alias_tag(&elements[0], &self.alias_atom)
+            {
+                let pending_id = self.alias_index.remove(alias_ref)?;
+                let reply = elements.pop().expect("2-tuple has a second element");
+                return self.resolve_if_not_cancelled(pending_id, reply);
+            }
+            // server_call shape: {reply_wrapper, Node, Reply} (3-tuple)
+            if elements.len() == 3
+                && let Some(pending_id) = self.find_server_call_pending(&elements[0])
+            {
+                let reply = elements.pop().expect("3-tuple has a third element");
+                return self.resolve_if_not_cancelled(pending_id, reply);
+            }
+        }
+        None
+    }
+
     /// Inspect an inbound distribution event.
     ///
     /// Matches reply shapes for all pending families:
     ///
     /// 1. `AliasSend { alias, message: {[alias|Mref], Reply} }`: canonical OTP path.
-    /// 2. `Send { to: self_pid, message: {[alias|Mref], Reply} }`: legacy path.
-    /// 3. `Send { to: self_pid, message: {reply_wrapper, Node, Reply} }`: server_call path.
-    /// 4. `SpawnReply { request_id, result: Error(reason) }`: erpc spawn-error.
-    /// 5. `MonitorPExit { ref_: request_id, reason }`: erpc worker exit.
-    /// 6. `PayloadMonitorPExit { ref_: request_id, reason }`: erpc worker exit (payload variant).
-    /// 7. `DistEvent::Closed`: drains all pending state internally.
+    /// 2. `Send` / `SendSender` / pid-targeted non-exit `AltactSigSend`,
+    ///    each addressed to `self_pid`: legacy alias-mref and server_call
+    ///    replies across every negotiated delivery variant.
+    /// 3. `SpawnReply { to: self_pid, request_id, result: Error(reason) }`: erpc spawn-error.
+    /// 4. `MonitorPExit { to: self_pid, ref_: request_id, reason }`: erpc worker exit.
+    /// 5. `PayloadMonitorPExit { to: self_pid, ref_: request_id, reason }`: erpc worker exit (payload variant).
+    /// 6. `DistEvent::Closed`: drains all pending state internally.
     ///
     /// Also handles one inbound shape that has no pending entry: a peer
-    /// `MONITOR_P` targeting [`Rpc::self_pid`]. The synthesised `self_pid`
+    /// `MONITOR_P` targeting a *synthesised* [`Rpc::self_pid`]. The
+    /// synthesised `self_pid`
     /// has no real mailbox or monitor table on our side, so the state
     /// machine mirrors OTP's runtime behaviour for a monitor against a
     /// non-existent local pid: it enqueues an immediate `MONITOR_P_EXIT`
@@ -1072,40 +1156,39 @@ impl Rpc {
             } => self.correlate_alias_reply(&alias, payload),
 
             // --- legacy Send reply (alias-mref) and server_call reply ---
+            //
+            // `SendSender` (op 22, DFLAG_SEND_SENDER) and the pid-targeted
+            // non-exit `AltactSigSend` (op 37, DFLAG_ALTACT_SIG) carry the
+            // same payload to the same destination as plain `Send`: when
+            // either flag is negotiated, a modern peer delivers an ordinary
+            // pid-addressed reply through them instead of op 2. OTP's
+            // `rpc:server_call` reply is exactly such a pid send
+            // (`rpc.erl:603-641`, `dist.c` DOP_SEND_SENDER emit), so the
+            // reply matcher must cover every non-exit delivery variant.
             DistMessage::Send {
-                to, mut message, ..
+                to, message, ..
+            }
+            | DistMessage::SendSender {
+                to, message, ..
             } if to == self.self_pid => {
-                // Two accepted shapes with different arities share this arm, so
-                // the term cannot go to `into_tuple` (which consumes on an
-                // arity mismatch and would destroy the 3-tuple candidate while
-                // testing for the 2-tuple one). Inspect through `&mut` and pop
-                // the reply slot -- the last element in both shapes -- out of
-                // the tuple in place. Nothing is deep-copied either way.
-                if let Term::Tuple(elements) = &mut message {
-                    // First, try alias-mref shape: {[alias|Mref], Reply}
-                    if elements.len() == 2
-                        && let Some(alias_ref) = match_alias_tag(&elements[0], &self.alias_atom)
-                    {
-                        let pending_id = self.alias_index.remove(alias_ref)?;
-                        let reply = elements.pop().expect("2-tuple has a second element");
-                        return self.resolve_if_not_cancelled(pending_id, reply);
-                    }
-                    // server_call shape: {reply_wrapper, Node, Reply} (3-tuple)
-                    if elements.len() == 3
-                        && let Some(pending_id) = self.find_server_call_pending(&elements[0])
-                    {
-                        let reply = elements.pop().expect("3-tuple has a third element");
-                        return self.resolve_if_not_cancelled(pending_id, reply);
-                    }
-                }
-                None
+                self.correlate_pid_reply(message)
             }
 
+            DistMessage::AltactSigSend {
+                to: AltactTarget::Pid(target),
+                is_exit: false,
+                payload,
+                ..
+            } if target == self.self_pid => self.correlate_pid_reply(payload),
+
             // --- erpc SpawnReply (always emitted by the peer; Spawned advances
-            //     AwaitingSpawn -> AwaitingExecute, Error resolves to Ready)
+            //     AwaitingSpawn -> AwaitingExecute, Error resolves to Ready).
+            //     The reply is routed to the request's `from` pid, so a reply
+            //     addressed elsewhere is not ours even when its reference
+            //     matches an entry in our spawn_index.
             DistMessage::SpawnReply {
-                request_id, result, ..
-            } => {
+                request_id, result, to, ..
+            } if to == self.self_pid => {
                 let pending_id = *self.spawn_index.get(&request_id)?;
                 match result {
                     SpawnResult::Error(reason) => {
@@ -1171,15 +1254,19 @@ impl Rpc {
             // --- peer monitor targeting our synthesised self_pid ---
             // OTP's runtime fires MONITOR_P_EXIT with `noproc` immediately
             // for any monitor against a non-existent local pid
-            // (`dist.c:2340-2411`). Our self_pid is synthesised and has no
-            // real mailbox; mirror that behaviour so an io:format path
+            // (`dist.c:2340-2411`). Our synthesised self_pid has no real
+            // mailbox; mirror that behaviour so an io:format path
             // (`io.erl:1667 erlang:monitor(process, GleaderPid)`) gets its
             // 'DOWN' promptly and the io_reply round trip can complete.
+            // A pid bound via `with_self_pid` belongs to the hosting
+            // registry, whose own monitor routing owns the reply; answering
+            // on its behalf here would race the host, so this arm stays
+            // scoped to synthesised identities.
             DistMessage::MonitorP {
                 from,
                 to: MonitorTarget::Pid(target),
                 ref_,
-            } if target == self.self_pid => {
+            } if self.synthesised_self_pid && target == self.self_pid => {
                 self.outbound.push_back(DistMessage::MonitorPExit {
                     from: MonitorTarget::Pid(self.self_pid.clone()),
                     to: from,
@@ -1190,13 +1277,22 @@ impl Rpc {
             }
 
             // --- erpc MonitorPExit (worker exited) ---
-            DistMessage::MonitorPExit { ref_, reason, .. } => {
-                self.handle_monitor_exit(&ref_, reason)
+            // The monitor-exit is delivered to the process that set the
+            // monitor (`to`) on behalf of the monitored pid (`from`). A
+            // signal addressed elsewhere is not ours even when its
+            // reference matches a spawn_index entry; the event consumer
+            // checks both participants at correlation.
+            DistMessage::MonitorPExit {
+                from, to, ref_, reason,
+            } if to == self.self_pid => {
+                self.handle_monitor_exit(&ref_, &from, reason)
             }
 
             // --- erpc PayloadMonitorPExit (worker exited, payload variant) ---
-            DistMessage::PayloadMonitorPExit { ref_, reason, .. } => {
-                self.handle_monitor_exit(&ref_, reason)
+            DistMessage::PayloadMonitorPExit {
+                from, to, ref_, reason,
+            } if to == self.self_pid => {
+                self.handle_monitor_exit(&ref_, &from, reason)
             }
 
             _ => None,
@@ -1540,25 +1636,56 @@ impl Rpc {
 
     /// Handle `MonitorPExit` or `PayloadMonitorPExit` events for the erpc path.
     ///
+    /// `origin` is the monitored party carried by the event (`from`); a
+    /// pending entry that has already recorded its worker pid (post
+    /// `SpawnReply::Spawned`) only accepts an exit signal from that pid.
+    /// Completion before the worker identity is known (`AwaitingSpawn`) is
+    /// preserved -- the request reference is then the only correlation the
+    /// event offers.
+    ///
     /// `reason` is the erpc worker's exit reason, which carries the caller's
     /// result term; it is taken by value and moved into the pending entry.
-    /// The result-ref validation below runs against a borrow first, so a
-    /// rejected event is dropped intact rather than half-consumed.
-    fn handle_monitor_exit(&mut self, ref_: &Ref, reason: Term) -> Option<PendingId> {
+    /// The validation below runs against a borrow first, so a rejected event
+    /// is dropped intact rather than half-consumed.
+    fn handle_monitor_exit(
+        &mut self,
+        ref_: &Ref,
+        origin: &MonitorTarget,
+        reason: Term,
+    ) -> Option<PendingId> {
         let pending_id = *self.spawn_index.get(ref_)?;
+
+        // Worker-identity check. Once the spawn reply recorded the concrete
+        // worker pid, a monitor exit claiming a different origin is not this
+        // call's completion -- drop it and leave the pending state intact.
+        if let Some(PendingEntry::AwaitingExecute { worker, .. }) = self.pending.get(&pending_id)
+            && *origin != MonitorTarget::Pid(worker.clone())
+        {
+            return None;
+        }
 
         // Result-ref validation. The spawn ref correlates the monitor event to
         // a pending; for typed erpc reply shapes (`{result_ref, Tag, V}` or
         // `{result_ref, error, R, Stack}`) the embedded ref must match what
-        // we stamped onto the SpawnRequest arg-list. A mismatched ref means
-        // the event is either malformed or carries someone else's reply --
-        // either way, drop it and leave the pending state intact so a real
-        // reply can still resolve it.
+        // we stamped onto the SpawnRequest arg-list. Reference, recipient
+        // and worker are all checked by now, so a typed-shaped reason whose
+        // first element is anything else -- a differing reference, or not a
+        // reference at all -- cannot be a genuine completion; only an
+        // outside exit signal with a forged reason shape reaches this
+        // branch. Known divergence from OTP: `erpc`'s catch-all
+        // `result(down, _, _, Reason) -> exit({signal, Reason})`
+        // (`erpc.erl:1260-1277,1373-1388`) resolves the call there, while
+        // this state machine drops the event and the call waits until its
+        // deadline. The drop is deliberate: with every correlation checked,
+        // the event carries no trustworthy result to resolve with, and the
+        // pending state stays intact for a real reply. Non-typed shapes (a
+        // bare atom like `noconnection`, an arbitrary exit tuple) are
+        // ordinary monitor-down reasons and pass through unvalidated.
         if let Some(stored) = self.stored_result_ref_for(pending_id)
             && let Term::Tuple(elems) = &reason
             && elems.len() >= 3
-            && let Term::Reference(embedded) = &elems[0]
-            && embedded != &stored
+            && ErpcShape::classify(&reason).is_some()
+            && !matches!(&elems[0], Term::Reference(embedded) if *embedded == stored)
         {
             return None;
         }
@@ -1615,7 +1742,10 @@ impl Rpc {
     ///
     /// Runs a linear scan over the pending map. `server_call` is rare and
     /// concurrent server_calls are uncommon, so the linear scan is
-    /// acceptable.
+    /// acceptable. The scan order over the hash map is unspecified, which is
+    /// exactly why `server_call` documents (and debug-asserts) the
+    /// wrapper-uniqueness precondition: with a duplicate wrapper in flight
+    /// there is no defined which-call-wins.
     fn find_server_call_pending(&self, candidate_wrapper: &Term) -> Option<PendingId> {
         for (id, entry) in &self.pending {
             if let PendingEntry::ServerCallAwaiting { reply_wrapper } = entry
@@ -1661,10 +1791,12 @@ impl Rpc {
         let lo = counter as u32;
         let hi = (counter >> 32) as u32;
         // The third word is this `Rpc`'s instance slice (high bit set, so
-        // always non-zero -- which also keeps `Ref::new`'s zero-stripping
-        // from collapsing the word when `hi == 0`). Words [0,1] make the
-        // reference unique within this `Rpc`; word [2] makes it unique
-        // across every `Rpc` on the node, mirroring node-wide `make_ref/0`.
+        // always non-zero). `Ref::new` preserves the supplied word count
+        // exactly, so the three words arrive intact on the wire. Words
+        // [0,1] make the reference unique within this `Rpc`; word [2] makes
+        // it unique across every `Rpc` on the node up to the 31-bit
+        // partition bound documented on `ref_instance_word`, mirroring
+        // node-wide `make_ref/0` within that bound.
         Ref::new(
             self.self_node_atom.clone(),
             self.self_creation,

@@ -116,7 +116,9 @@
 //!   peer that monitors it (mirroring OTP's behaviour for monitors against
 //!   non-existent pids), but it cannot receive ordinary messages. Use
 //!   [`Rpc::with_self_pid`] to bind the state machine to a real local pid
-//!   when running inside a host that owns one.
+//!   when running inside a host that owns one; the bound pid's monitor
+//!   handling then stays with the hosting registry, and this state machine
+//!   leaves those signals to it.
 
 mod envelope;
 mod error;
@@ -137,7 +139,7 @@ pub use state::{ErpcOptions, ErpcReply, GenServerTarget, GleaderSlot, PendingId,
 // hands back a `NodeDownReason`, and arguments and replies are `Term`s
 // addressed by `Atom` / `Pid` / `Ref` / `NodeName`. A caller cannot
 // drive the state machine without naming all of these, so name them
-// here rather than making every consumer depend on erly-erldist,
+// here rather than making every consumer depend on this crate,
 // erly-etf and erly-symbols directly.
 pub use crate::{DistEvent, DistMessage, NodeDownReason};
 pub use erly_etf::Term;

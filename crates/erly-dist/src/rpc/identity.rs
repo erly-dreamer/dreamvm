@@ -64,13 +64,12 @@ impl LocalCaller {
 ///
 /// [`Rpc`](crate::rpc::Rpc) rides along because the wrappers' `with_adapter` constructor
 /// takes it. Without the re-exports a consumer who matches the variant
-/// has to take `erly-rpc` as a direct dependency purely to spell a type
-/// the wrapper handed them, which `cargo xtask check-reexports` fails
-/// on. The obligation is structural, not per-crate, so it is recorded
-/// here rather than left for each wrapper to rediscover.
+/// has to depend on this crate purely to spell a type the wrapper
+/// handed them, which `cargo xtask check-reexports` fails on. The
+/// obligation is structural, not per-crate, so it is recorded here
+/// rather than left for each wrapper to rediscover.
 ///
-/// [`BlockingError::from_zero_creation`]:
-///     https://docs.rs/erly-rpc-blocking/latest/erly_rpc_blocking/trait.BlockingError.html
+/// [`BlockingError::from_zero_creation`]: crate::blocking::rpc::BlockingError::from_zero_creation
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZeroCreation;
 

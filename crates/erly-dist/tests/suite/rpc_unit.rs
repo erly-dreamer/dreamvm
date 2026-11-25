@@ -2612,3 +2612,278 @@ fn on_disconnect_drains_pending_outbound_auto_replies() {
         "on_disconnect must clear the outbound auto-reply queue"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Host-bound pid (`with_self_pid`): monitor authority stays with the host
+//
+// The bound pid belongs to the hosting registry, which owns the pid's real
+// monitor table. A `noproc` auto-reply from the state machine would race the
+// host's own router, so the synthetic-absence reply is scoped to
+// synthesised identities only.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn monitor_p_against_bound_pid_does_not_auto_reply_noproc() {
+    let bound = Pid::new(Atom::known("erly@host"), 77, 0, 7);
+    let mut r = Rpc::with_self_pid(local_caller(), false, bound.clone());
+    assert_eq!(r.self_pid(), &bound);
+
+    let monitorer = peer_pid("peer@host", 500, 0);
+    let mref = fresh_ref_for("peer@host");
+
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorP {
+        from: monitorer,
+        to: MonitorTarget::Pid(bound),
+        ref_: mref,
+    }));
+
+    assert!(r.on_event(event).is_none());
+    assert!(
+        r.take_outbound().is_none(),
+        "a peer monitor against a host-owned pid must be left to the host's \
+         monitor routing, not answered noproc by the state machine"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Typed erpc result shapes: the embedded reference must be ours
+//
+// OTP's erpc result clauses match the known reference
+// (`erpc.erl:1260-1277,1373-1388`); the parse docs promise the ref "has
+// already been verified" by the time the caller parses. A typed-shaped
+// reason whose first element is not exactly the stamped result_ref --
+// including a non-reference -- must be dropped, not classified.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn typed_erpc_result_without_a_reference_first_element_is_dropped() {
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest { request_id, .. } = &msg else {
+        panic!("expected SpawnRequest");
+    };
+
+    // Typed shape ({_, return, V}) but the first element is an atom, not
+    // the result reference: before the fix this resolved to Ready and
+    // ErpcReply::parse classified it as Return despite the unvalidated
+    // first element.
+    let worker_pid = Pid::new(Atom::known("fake_node@host"), 42, 0, 1);
+    let reason = Term::Tuple(vec![
+        Term::Atom(Atom::known("not_a_ref")),
+        Term::Atom(Atom::known("return")),
+        Term::Atom(Atom::known("fake_node@host")),
+    ]);
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+        from: MonitorTarget::Pid(worker_pid),
+        to: r.self_pid().clone(),
+        ref_: request_id.clone(),
+        reason,
+    }));
+
+    assert!(
+        r.on_event(event).is_none(),
+        "a typed-shaped reason without the stamped reference must be dropped"
+    );
+    assert_eq!(r.poll(id), Status::Pending, "the pending must survive");
+}
+
+// ---------------------------------------------------------------------------
+// Pid-addressed reply correlation across delivery variants
+//
+// With DFLAG_SEND_SENDER or DFLAG_ALTACT_SIG negotiated, a modern peer
+// delivers an ordinary pid send as `SendSender` (op 22) or a pid-targeted
+// non-exit `AltactSigSend` (op 37) instead of op 2. OTP's server_call reply
+// is exactly such a pid send (`rpc.erl:603-641`), so correlation must cover
+// every non-exit variant.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn send_sender_pid_reply_resolves_server_call() {
+    let mut r = rpc();
+    let wrapper = Term::Atom(Atom::known("call_tag"));
+    let (id, _msg) = r.server_call(Atom::known("gen_server"), wrapper.clone(), Term::Nil);
+
+    let reply = Term::Tuple(vec![
+        wrapper,
+        Term::Atom(Atom::known("peer@host")),
+        Term::Atom(Atom::known("the_reply")),
+    ]);
+    let event = DistEvent::Message(Box::new(DistMessage::SendSender {
+        from: peer_pid("peer@host", 9, 0),
+        to: r.self_pid().clone(),
+        message: reply,
+        trace_token: None,
+    }));
+
+    let matched = r.on_event(event);
+    assert_eq!(
+        matched,
+        Some(id),
+        "a SendSender pid reply must resolve the server_call like op 2 does"
+    );
+    assert!(matches!(r.poll(id), Status::Ready(_)));
+}
+
+#[test]
+fn altact_pid_reply_resolves_legacy_alias_call() {
+    let mut r = rpc();
+    let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    let alias = match &msg {
+        DistMessage::RegSend { message, .. } => {
+            let Term::Tuple(elements) = message else {
+                panic!("envelope must be a tuple");
+            };
+            let Term::Tuple(from_with_alias) = &elements[1] else {
+                panic!("from slot must be a {{From, Tag}} tuple");
+            };
+            alias_ref(&from_with_alias[1]).clone()
+        }
+        other => panic!("expected RegSend, got {other:?}"),
+    };
+
+    let tag = Term::List {
+        elements: vec![Term::Atom(Atom::known("alias"))],
+        tail: Box::new(Term::Reference(alias)),
+    };
+    let reply = Term::Tuple(vec![tag, Term::Atom(Atom::known("pong"))]);
+    let event = DistEvent::Message(Box::new(DistMessage::AltactSigSend {
+        from: peer_pid("peer@host", 10, 0),
+        to: AltactTarget::Pid(r.self_pid().clone()),
+        is_exit: false,
+        prio: false,
+        payload: reply,
+        trace_token: None,
+    }));
+
+    let matched = r.on_event(event);
+    assert_eq!(
+        matched,
+        Some(id),
+        "a pid-targeted non-exit AltactSigSend reply must correlate like Send"
+    );
+    assert!(matches!(r.poll(id), Status::Ready(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Participant identity checks on erpc completion events
+//
+// OTP routes a spawn reply to the request's parent and a monitor exit to
+// the process that set the monitor before any erpc receive sees them. The
+// state machine consumes adapter events directly, so it performs that
+// routing check itself: an event addressed elsewhere is not ours even when
+// its reference matches an entry, and once the worker pid is known, a
+// monitor exit from a different origin is not this call's completion.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spawn_reply_addressed_elsewhere_is_ignored() {
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest { request_id, .. } = &msg else {
+        panic!("expected SpawnRequest");
+    };
+
+    use erly_dist::SpawnReplyFlags;
+    let event = DistEvent::Message(Box::new(DistMessage::SpawnReply {
+        request_id: request_id.clone(),
+        to: peer_pid("peer@host", 11, 0), // not our self_pid
+        flags: SpawnReplyFlags::from_raw(0),
+        result: SpawnResult::Error(Atom::known("badarg")),
+        trace_token: None,
+    }));
+
+    assert!(r.on_event(event).is_none());
+    assert_eq!(
+        r.poll(id),
+        Status::Pending,
+        "a spawn reply addressed elsewhere must not resolve our pending"
+    );
+}
+
+#[test]
+fn monitor_p_exit_addressed_elsewhere_is_ignored() {
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest { request_id, .. } = &msg else {
+        panic!("expected SpawnRequest");
+    };
+
+    let worker_pid = Pid::new(Atom::known("fake_node@host"), 42, 0, 1);
+    let reason = Term::Atom(Atom::known("noconnection"));
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+        from: MonitorTarget::Pid(worker_pid),
+        to: peer_pid("peer@host", 12, 0), // not our self_pid
+        ref_: request_id.clone(),
+        reason,
+    }));
+
+    assert!(r.on_event(event).is_none());
+    assert_eq!(
+        r.poll(id),
+        Status::Pending,
+        "a monitor exit addressed elsewhere must not resolve our pending"
+    );
+}
+
+#[test]
+fn monitor_p_exit_from_wrong_worker_after_spawn_is_ignored() {
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(Atom::known("erlang"), Atom::known("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest { request_id, .. } = &msg else {
+        panic!("expected SpawnRequest");
+    };
+
+    // Advance to AwaitingExecute: the pending now records the worker pid.
+    let worker_pid = Pid::new(Atom::known("fake_node@host"), 42, 0, 1);
+    use erly_dist::SpawnReplyFlags;
+    let spawned = DistEvent::Message(Box::new(DistMessage::SpawnReply {
+        request_id: request_id.clone(),
+        to: r.self_pid().clone(),
+        flags: SpawnReplyFlags::from_raw(0),
+        result: SpawnResult::Spawned(worker_pid.clone()),
+        trace_token: None,
+    }));
+    let _ = r.on_event(spawned);
+    assert_eq!(r.debug_pending_variant(id), Some("AwaitingExecute"));
+
+    // A monitor exit claiming the same correlation ref but a different
+    // monitored origin is not this call's completion. A plain-atom reason
+    // keeps the typed result-ref validation out of the picture so this test
+    // isolates the worker-identity check.
+    let impostor = Pid::new(Atom::known("fake_node@host"), 43, 0, 1);
+    let reason = Term::Atom(Atom::known("killed"));
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+        from: MonitorTarget::Pid(impostor),
+        to: r.self_pid().clone(),
+        ref_: request_id.clone(),
+        reason,
+    }));
+
+    assert!(r.on_event(event).is_none());
+    assert_eq!(
+        r.poll(id),
+        Status::Pending,
+        "a monitor exit from a pid other than the recorded worker must be dropped"
+    );
+
+    // The real worker's exit still resolves the call.
+    let completion = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+        from: MonitorTarget::Pid(worker_pid),
+        to: r.self_pid().clone(),
+        ref_: request_id.clone(),
+        reason: Term::Atom(Atom::known("normal")),
+    }));
+    assert_eq!(r.on_event(completion), Some(id));
+}
