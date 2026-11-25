@@ -732,6 +732,39 @@ fn non_fast_lane_terms_and_code_hash_mismatch_use_portable_etf_fallback() {
 }
 
 #[test]
+fn grain_snapshot_rejects_noncanonical_immediates() {
+    let (atoms, nodes, local_id) = make_vm_ctx();
+    let mut target = RegionOwner::with_capacity(64, 0);
+    for canonical in [RawWord::NIL, RawWord::EMPTY_TUPLE, RawWord::atom(ATOM_OK)] {
+        let forged = RawWord(canonical.0 | (1 << 40));
+        for (root, words) in [
+            (forged, &[][..]),
+            (
+                RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0),
+                &[RawWord::tuple_header(1), forged][..],
+            ),
+        ] {
+            let frame =
+                build_crafted_fast_lane_frame(root, words, &[], &[], atoms.frozen_len() as u32);
+            let result = restore_grain_snapshot_v1(
+                &frame,
+                &mut target,
+                hash_a(),
+                &atoms,
+                &nodes,
+                &local_id,
+                EtfDecodeOpts::default(),
+            );
+            assert!(
+                matches!(result, Err(GrainSnapError::CorruptSnapshot(_))),
+                "{result:?}"
+            );
+            assert_eq!(target.young_top, 0);
+        }
+    }
+}
+
+#[test]
 fn resilience_verifier_rejects_corrupt_truncated_and_forged_snapshots() {
     let (atoms, nodes, local_id) = make_vm_ctx();
     let mut owner = RegionOwner::with_capacity(256, 0);

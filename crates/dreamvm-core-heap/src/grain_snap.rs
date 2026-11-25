@@ -751,11 +751,15 @@ fn verify_traced_word(
         match w.tag() {
             TAG_SMALL => return Ok(()),
             TAG_IMM => match w.0 & IMM_BYTE_MASK {
-                IMM_NIL_TAG | IMM_EMPTY_TUPLE_TAG => return Ok(()),
+                IMM_NIL_TAG if w == RawWord::NIL => return Ok(()),
+                IMM_EMPTY_TUPLE_TAG if w == RawWord::EMPTY_TUPLE => return Ok(()),
                 IMM_ATOM_TAG => {
                     let id = w
                         .as_atom()
                         .ok_or(GrainSnapError::CorruptSnapshot("bad atom"))?;
+                    if w != RawWord::atom(id) {
+                        return Err(GrainSnapError::CorruptSnapshot("noncanonical atom"));
+                    }
                     if id == 0 {
                         return Err(GrainSnapError::CorruptSnapshot("zero atom id"));
                     }
@@ -1711,7 +1715,8 @@ fn materialize_fast_lane(
 /// Fast-lane restore activates when `FLAG_HAS_FAST_LANE` is present and both
 /// `code_blake3_hash` and `frozen_atom_ceiling` match `expected_code_blake3_hash` and
 /// `atoms.frozen_len()`. Otherwise, if `FLAG_HAS_PORTABLE_ETF` is set, the portable ETF
-/// fallback lane is decoded into `target`.
+/// fallback lane is decoded into `target`. The fast lane rejects noncanonical
+/// immediate encodings as [`GrainSnapError::CorruptSnapshot`] before materializing.
 pub fn restore_grain_snapshot_v1(
     bytes: &[u8],
     target: &mut RegionOwner,

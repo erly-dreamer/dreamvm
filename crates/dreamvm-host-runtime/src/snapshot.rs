@@ -39,7 +39,8 @@ use dreamvm_core_heap::origin_alloc::{Ets, OriginAlloc};
 use dreamvm_core_heap::persistent_term::PersistentSnapshotEntry;
 use dreamvm_core_heap::region::{OldSpace, TrackedBinBox, validate_no_match_ctx_in_old_slice};
 use dreamvm_core_word::{
-    AtomTable, FrozenAtomBase, FunIdentity, RawWord, advance_ref_id_past, current_ref_id_watermark,
+    AtomTable, FrozenAtomBase, FunIdentity, REF_ID_LIMIT, RawWord, advance_ref_id_past,
+    current_ref_id_watermark,
 };
 #[cfg(feature = "ets")]
 use dreamvm_ets::core_rehost::{AccessMode, EtsTableSnapshot, TableType, WriteConcurrency};
@@ -619,11 +620,7 @@ impl PrevalidatedBootImage {
                     (frozen_res, batches_res)
                 });
                 for (mod_id, code_mod) in batches?.into_iter().flatten() {
-                    let idx = mod_id as usize;
-                    if idx >= modules_by_id.len() {
-                        modules_by_id.resize(idx + 1, None);
-                    }
-                    modules_by_id[idx] = Some(code_mod);
+                    modules_by_id[mod_id as usize] = Some(code_mod);
                 }
                 frozen_res?
             } else {
@@ -638,11 +635,7 @@ impl PrevalidatedBootImage {
                         lit_snap.clone(),
                     )
                     .map_err(|e| format!("decode_module_meta(mod_id={}): {e}", rec.mod_id))?;
-                    let idx = rec.mod_id as usize;
-                    if idx >= modules_by_id.len() {
-                        modules_by_id.resize(idx + 1, None);
-                    }
-                    modules_by_id[idx] = Some(Arc::new(code_mod));
+                    modules_by_id[rec.mod_id as usize] = Some(Arc::new(code_mod));
                 }
                 frozen_atoms
             };
@@ -750,9 +743,12 @@ impl PrevalidatedBootImage {
     }
 
     /// Validates and decodes a binary [`PrevalidatedBootImage`] produced by [`Self::to_bytes`].
+    /// The reference watermark must be positive and leave at least half of
+    /// the reference ID space above it.
     ///
     /// # Errors
-    /// Returns [`SnapshotDecodeError`] on bad magic, version mismatch, SHA-256 mismatch, or invalid `SPACE_OLD` words.
+    /// Returns [`SnapshotDecodeError`] on bad magic, version or SHA-256 mismatch, or invalid
+    /// payload data, including reference watermarks, module generations, and `SPACE_OLD` words.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SnapshotDecodeError> {
         if bytes.len() < 48 || &bytes[..12] != SNAPSHOT_MAGIC {
             return Err(SnapshotDecodeError::BadMagic);
@@ -1077,6 +1073,12 @@ impl PrevalidatedBootImage {
 
     fn decode_envelope_from_reader(cur: &mut SnapReader<'_>) -> Result<Self, SnapshotDecodeError> {
         let min_next_ref_id = cur.read_u64()?;
+        // Restoring a file can advance the process-wide mint for all VMs.
+        if !(1..=REF_ID_LIMIT / 2).contains(&min_next_ref_id) {
+            return Err(SnapshotDecodeError::CorruptPayload(format!(
+                "invalid reference watermark {min_next_ref_id}"
+            )));
+        }
         let kernel_io_ready = cur.read_bool()?;
         let unicode_stdio = cur.read_bool()?;
         let epoch = cur.read_u64()?;
@@ -1096,8 +1098,15 @@ impl PrevalidatedBootImage {
             )));
         }
         let mut modules = Vec::with_capacity(mod_len);
+        let mut module_generations = vec![false; max_mod_id];
         for _ in 0..mod_len {
             let mod_id = cur.read_u32()?;
+            let present = module_generations.get_mut(mod_id as usize).ok_or_else(|| {
+                SnapshotDecodeError::CorruptPayload(format!(
+                    "module generation {mod_id} exceeds the module table"
+                ))
+            })?;
+            *present = true;
             let meta_bytes = cur.read_bytes()?;
             modules.push(ModuleBootRecord {
                 mod_id,
@@ -1145,6 +1154,11 @@ impl PrevalidatedBootImage {
         let mut fun_identities = Vec::with_capacity(fi_len);
         for _ in 0..fi_len {
             let mod_id = cur.read_u32()?;
+            if module_generations.get(mod_id as usize) != Some(&true) {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "fun identity generation {mod_id} has no module record"
+                )));
+            }
             let module_atom = cur.read_u32()?;
             let l_len = cur.read_len(8)?;
             let mut lambdas = Vec::with_capacity(l_len);
@@ -2849,4 +2863,84 @@ fn write_rust_aligned_insns(out: &mut String, name: &str, insns: &[Insn]) {
         out.push('\n');
     }
     let _ = writeln!(out, "]);\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope_with_fun_generation(watermark: u64, module_id: u32, fun_id: u32) -> Vec<u8> {
+        let mut envelope = Vec::new();
+        write_u64(&mut envelope, watermark);
+        envelope.extend_from_slice(&[0, 0]); // I/O flags
+        write_u64(&mut envelope, 0); // Code epoch
+        write_u32(&mut envelope, 2); // Generation 1 may be a hole.
+        write_u32(&mut envelope, 0); // Atoms
+        write_u32(&mut envelope, 1); // Modules
+        write_u32(&mut envelope, module_id);
+        write_u32(&mut envelope, 0); // Module metadata bytes
+        for _ in 0..4 {
+            write_u32(&mut envelope, 0); // Module atoms, slots, export stubs, fun entries
+        }
+        write_u32(&mut envelope, 1); // Fun identities
+        write_u32(&mut envelope, fun_id);
+        write_u32(&mut envelope, 0); // Fun module atom
+        write_u32(&mut envelope, 0); // Lambdas
+        // Empty remaining collections, unset flags and options, and zero ETS next ID.
+        envelope.extend_from_slice(&[0; 5 * 4 + 7 + 3 * 4 + 8 + 3 * 4]);
+        envelope
+    }
+
+    #[test]
+    fn snapshot_validates_reference_watermark_range() {
+        let mut vm = CoreVm::with_config(CoreVmConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            ..CoreVmConfig::default()
+        });
+        let captured = vm.capture_snapshot_before_listen().unwrap();
+        let watermark = captured.min_next_ref_id();
+        let valid = captured.to_bytes();
+        let decoded = PrevalidatedBootImage::from_bytes(&valid).unwrap();
+        assert_eq!(decoded.min_next_ref_id(), watermark);
+        assert!(CoreVm::from_snapshot(&decoded).is_ok());
+        let decode_with_watermark = |watermark: u64| {
+            let mut bytes = valid.clone();
+            bytes[48..56].copy_from_slice(&watermark.to_le_bytes());
+            let digest = Sha256::digest(&bytes[48..]);
+            bytes[16..48].copy_from_slice(&digest);
+            PrevalidatedBootImage::from_bytes(&bytes)
+        };
+        let unaligned = decode_with_watermark(watermark + 1).unwrap();
+        assert_eq!(unaligned.min_next_ref_id(), watermark + 1);
+        assert!(CoreVm::from_snapshot(&unaligned).is_ok());
+        for watermark in [0, REF_ID_LIMIT / 2 + 1, REF_ID_LIMIT, u64::MAX] {
+            let result = decode_with_watermark(watermark);
+            assert!(
+                matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
+                    if reason.contains("reference watermark")),
+                "watermark {watermark}: {result:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_fun_identity_without_a_module_generation() {
+        let watermark = current_ref_id_watermark();
+        let valid = envelope_with_fun_generation(watermark, 0, 0);
+        assert!(PrevalidatedBootImage::decode_envelope_only(&valid).is_ok());
+        for (mod_id, fun_id, expected) in [
+            (0, 1, "fun identity generation 1"),
+            (0, u32::MAX, "has no module record"),
+            (u32::MAX, u32::MAX, "exceeds the module table"),
+        ] {
+            let envelope = envelope_with_fun_generation(watermark, mod_id, fun_id);
+            let result = PrevalidatedBootImage::decode_envelope_only(&envelope);
+            assert!(
+                matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
+                    if reason.contains(expected)),
+                "{result:?}",
+            );
+        }
+    }
 }
