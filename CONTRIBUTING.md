@@ -44,28 +44,27 @@ Add a test that would have failed before a bug fix whenever practical.
 Use these repository entry points:
 
 ```sh
-just gate       # required before each commit
-just check      # gate plus the fast unit and integration tests
+just gate       # check an integrated candidate
+just check      # gate plus workspace unit and integration tests
 just preflight  # complete local CI sweep
 ```
 
-`just gate`, `just check`, and the acceptance suite run every step even after
-one fails, list the failures together at the end, and exit non-zero. Read the
-summary rather than the first red line: one run tells you everything the tree
-needs. Test runs default to reporting every failure too, because
-`.config/nextest.toml` sets `fail-fast = false`. The recipes pass
-`--no-fail-fast` to direct `cargo test` invocations, which have no such default
-of their own.
+`just gate`, `just check`, and `just acceptance` collect failures once their
+sweeps start. The target guard and acceptance runtime preparation can fail
+before then. Nextest uses `fail-fast = false` from `.config/nextest.toml`.
+For direct `cargo test` runs, use `--no-fail-fast` to continue across failing
+test executables, as `just check` does.
 
 When invoking `cargo nextest` or `cargo test` directly on crates that drive
 BEAM execution, set `RUST_MIN_STACK=16777216` so worker threads share the
 production interpreter stack size.
 
-Run focused tests while iterating. Run `just preflight` before a change is
-integrated or pushed. It checks the pinned external tools, builds the
-workspace, runs the nextest and doctest suites, exercises external SDK
-consumers and launcher compatibility, and reruns the repository integrity
-checks. Missing release prerequisites are errors rather than skipped coverage.
+Run focused tests while iterating. Development checkpoints may be saved before
+validation. Review the combined diff and run `just gate` on the integrated
+candidate. Run one serialized `just preflight` before accepting and publishing
+that candidate. Preflight checks the pinned tools and release prerequisites,
+builds the workspace, and runs the nextest, doctest, SDK consumer, launcher
+compatibility, and repository integrity checks.
 
 The acceptance suite starts real OS processes and is intentionally separate:
 
@@ -76,18 +75,33 @@ just acceptance-test <suite> <test_name>
 ```
 
 Changes to scheduler or thread-affinity invariants must also exercise the
-relevant acceptance path with a debug binary; release builds disable some
-debug assertions.
+relevant acceptance path with a debug binary. The recipes above build release
+runtimes. For a source-backed test such as `liveview_deep_wire`, provision the
+Mix fixtures and point the harness at the debug CLI.
+
+```sh
+mise exec -- just acceptance-fixtures
+mise exec -- cargo build -p dreamvm-cli
+target_dir=$(mise exec -- bash scripts/cargo-target-dir.sh)
+DREAM_CLI_BIN="$target_dir/debug/dreamvm" DREAM_ACCEPTANCE_STRICT=1 \
+  RUSTFLAGS="--cfg acceptance" RUST_MIN_STACK=16777216 \
+  mise exec -- cargo test -p dreamvm-acceptance --test liveview_deep_wire -- --test-threads=1
+```
+
+For a test that needs an assembled runtime, set `cargo_profile = "dev"`
+in the build manifest's `[rust]` table and point `DREAM_CLI_BIN` at that build.
 
 Use `just --list` for the maintained examples and narrower checks. The
 [`justfile`](justfile) is the authority on what each recipe runs.
 
 ## Preserve BEAM behavior
 
-Changes visible to BEAM code must match the Erlang/OTP version pinned in
-[`mise.toml`](mise.toml). Verify uncertain behavior against OTP source or the
-published OTP documentation. Cite the source in the commit message when it
-informs the implementation.
+Changes visible to BEAM code must match the Erlang/OTP version installed from
+[`mise.toml`](mise.toml). To bump the pin, update `[canonical]` in
+[`otp-matrix.toml`](otp-matrix.toml), mirror it in `mise.toml`, then install the
+new toolchain and run `mise exec -- cargo xtask regen-canonical`.
+Verify uncertain behavior against OTP source or the published OTP documentation.
+Cite the source in the commit message when it informs the implementation.
 
 Apply the three-bucket rule before implementing an OTP detail or fixing a
 failing differential test:
@@ -123,8 +137,8 @@ than transcribing ERTS internals.
 - For mailbox object-identity tests, inspect the original value inside the
   receiver; `process_info(Pid, messages)` copies returned messages and cannot
   establish original mailbox identity.
-- Do not block a scheduler thread with `Handle::block_on` in a BIF. Return a
-  trap for genuinely asynchronous work.
+- Keep scheduler threads free of blocking waits such as `Handle::block_on`.
+  Use the owning runtime's operation and caller suspension path for async I/O.
 
 See [BEAM compatibility](docs/concepts/beam-compatibility.md) and
 [OTP implementation differences](docs/reference/otp-implementation-differences.md)
@@ -203,16 +217,20 @@ limitations, and optional internals. Keep crate rustdoc self-contained for
 docs.rs, and keep milestone history, internal task IDs, and commit SHAs out of
 durable docs.
 
-Every change must pass the repository documentation and hygiene checks:
+Write documentation prose in ASCII.
 
-- `cargo xtask check-doc-style`: pure 7-bit ASCII and no prose `--` separators
-  on the documentation ladder (`docs/`, `examples/`, and top-level `*.md`; use
-  commas, colons, periods, or parentheses instead).
-- `cargo xtask check-doc-links`: every `docs/**/*.md` code reference, markdown
-  link destination, and heading anchor resolves, and every page under `docs/`
-  is reachable from `docs/README.md`.
-- `cargo xtask check-parity-hygiene`: no ERTS-costume tokens, over-pinned ERTS
-  internal test assertions, retired crate names, or local machine paths.
+- `cargo xtask check-doc-style` checks for prose `--` separators in `docs/`,
+  `examples/`, and top-level Markdown, with exemptions for code, CLI flags,
+  and Markdown syntax.
+- `cargo xtask check-doc-links` checks references to `docs/` pages in
+  non-Markdown sources, local links and heading anchors from pages under
+  `docs/`, and reachability from `docs/README.md`. The Markdown pass skips
+  external links and placeholder destinations. The source scan has a
+  shrink-only baseline.
+- `cargo xtask check-parity-hygiene` scans Rust sources, tests, and active docs
+  for specific parity-drift, retired-name, and local-path tokens.
+  Test exceptions require a rationale. Active docs can name retired designs
+  as historical, and the generated conformance reference is excluded.
 
 In every change, identify whether the documentation effect is public,
 internal-only, or none; a user-visible change is incomplete until the relevant
@@ -227,7 +245,6 @@ area(scope): imperative summary
 
 Keep the subject under 72 characters. Use the body to explain why the change
 was needed, important tradeoffs, and external evidence such as OTP source.
-Before committing, review the final diff and run `just gate`.
 
 For a defect, include a reproducer and the observed and expected behavior. Do
 not publish credentials, cookies, or other sensitive material in a report.

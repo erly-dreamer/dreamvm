@@ -113,8 +113,10 @@ Layered architecture enforced by `cargo xtask check-layers` (same-layer
 DAGs allowed per the erly-equivalent rule); identity types live once
 in `erly-symbols`: DREAM wraps them in `dreamvm-core-word` for in-VM
 packing but does not fork them (ADR 0004); per-crate scope doc
-required before dependents (ADR 0005); all crates use the `dreamvm-`
-prefix (ADR 0006); the `#[bif]` macro is the canonical BIF surface
+required before dependents (ADR 0005); DREAM crates use the `dreamvm-`
+prefix (ADR 0006), with `dreamvm` as the SDK facade. The standalone
+`erly-*` family and packages such as `xtask` and `rustler` have
+their own names. The `#[bif]` macro is the canonical BIF surface
 from v0.2 onward (ADR 0003); real `.beam` fixtures for bytecode
 execution tests (mocks that pass while reality is broken are an
 explicit anti-pattern); differential testing against C BEAM for any
@@ -280,15 +282,15 @@ Record reportable findings with minimal reproducers and OTP source citations,
 and document user-visible parity differences in
 `docs/reference/otp-implementation-differences.md` or
 `docs/reference/otp-parity-gaps.md`.
-No silent OTP-version drift: the supported OTP is named in
-`mise.toml` and bumped deliberately with regenerated fixtures.
+For an OTP bump, update `[canonical]` in `otp-matrix.toml` and mirror the pin
+in `mise.toml`. Follow the regeneration steps in `CONTRIBUTING.md`.
 
 ### Common decisions
 
 - "Fork an identity type (atom / pid / ref)" -> decline; identity
   lives in `erly-symbols`. DREAM wraps in `dreamvm-core-word` (ADR 0004).
 - "Ship a crate without a scope doc" -> decline (ADR 0005).
-- "Drop the `dreamvm-` prefix" -> decline (ADR 0006).
+- "Drop the `dreamvm-` prefix from a DREAM crate" -> decline (ADR 0006).
 - "Mock the BEAM VM in a bytecode-execution test" -> decline; use a
   real `.beam` fixture (ADR 0008).
 - "Skip the differential oracle, property tests cover it" -> decline
@@ -344,9 +346,9 @@ No silent OTP-version drift: the supported OTP is named in
 - "Add sync `Handle::block_on` in a BIF body" -> decline; it blocks
   the scheduler thread, freezing every other BEAM process. For sync
   syscalls wrapped in tokio types (close, peer_addr, bind), use
-  `std::net` types directly. For genuine async (recv, send, accept,
-  pg query), return `BifReturn::Trap(future)`. See
-  `CONTRIBUTING.md` and ADR 0011's amendment in ADR 0012.
+  `std::net` types directly. For asynchronous I/O, use the owning runtime's
+  operation and caller suspension path. BIFs return `BifRet`, and the
+  `trap_to` cold outcome continues execution at a BEAM export.
 - "Add the Rust-AC back to main" -> decline; superseded by ADR 0012.
   A revival needs a fresh ADR with a concrete consumer.
 - "Keep the old runtime authority as a selector or shadow during structural
@@ -434,16 +436,14 @@ The justfile recipes are the canonical entry points:
 
 ```bash
 just gate        # integrated candidate check: fmt, clippy, and integrity
-just check       # optional gate plus workspace lib and integration tests
+just check       # gate plus workspace lib and integration tests
 just preflight   # full local CI sweep before final acceptance
 ```
 
-`just gate`, `just check`, `just integrity`, `just compat-cli`, `just
-preflight`, and the acceptance suite run EVERY step even after one fails, then
-list the failures together and exit non-zero (`scripts/sweep.sh` for the shell
-recipes; `Sweep` in `crates/xtask/src/main.rs` for preflight). A sweep is a
-diagnosis, not a tripwire: stopping at the first red used to hide the steps
-below it, so fixing one failure only revealed the next.
+`just gate`, `just check`, `just integrity`, `just compat-cli`, `just preflight`,
+and `just acceptance` collect failures across their sweep stages, then list
+them together and exit non-zero. See `scripts/sweep.sh` and `Sweep` in
+`crates/xtask/src/main.rs`.
 
 On an active development branch, save frequent recoverable checkpoint commits.
 A checkpoint may be incomplete or known-red. If it is known-red, briefly name
@@ -457,14 +457,11 @@ the coherent batch together. Checkpoints do not each require validation. Do
 not use routine stashes as the progress record; commits provide the recoverable
 history.
 
-Three steps stay abort-first, and only three. `_guard-cargo-target`: a wrong
-Cargo target dir must stop everything before the next command writes tens of
-gigabytes into the worktree. Preflight's prerequisite pair
-(`prepare_release_dependencies`, `check_release_prerequisites`): with a pinned
-toolchain missing, every downstream failure restates that one fact. And
-preflight's `build` stage: everything below it needs a workspace that compiles,
-so continuing produces ~40 cascading failures that say nothing the compiler
-error did not. Preflight's `fmt` collects, because nothing depends on it.
+`_guard-cargo-target` stops dependent recipes before they build in the wrong
+location. Preflight stops if release dependency preparation or prerequisite
+checks fail, and stops the remaining stages if the workspace build fails.
+`just acceptance` stops before its sweep if either runtime or its fixture
+preparation fails.
 
 The ADR 0048 direct-cutover arc runs focused checks plus `just gate` when a set
 of checkpoints forms an integrated production candidate. A production
@@ -474,34 +471,9 @@ the result. There is no per-commit gate or preflight-capable requirement.
 Acceptance still requires a green tip with OTP parity, one runtime
 authority, and the required ownership, resource, failure, and deletion proof.
 
-`just preflight` delegates to `cargo xtask preflight`, which runs many stages
-after its prerequisite check. `cmd_preflight` in `crates/xtask/src/main.rs` is
-the authoritative list; the groups are:
-
-```text
-build and lint      fmt, build, clippy, strict rustdoc (bins),
-                    strict rustdoc, acceptance-cfg clippy
-Rustler surface     serde clippy, serde strict rustdoc, default-feature UI,
-                    serde tests
-tests               test (nextest), doctest, native boundary benchmark smoke
-SDK consumers       default, native-only, and feature-unified Rust
-                    consumers; native SDK lints
-Rustler oracle      stock BEAM NIF differential; ported-nif assembled
-                    with `dreamvm build --locked` and compared with it
-stack regression    scheduled sieve stack regression (release)
-integrity           corpus-status, check-corpus-classification,
-                    check-ecosystem-anchors,
-                    check-layers, check-version-stamps,
-                    check-bif-duplicates, check-test-deadlines,
-                    check-toolchain-resolution, check-build-locks,
-                    check-compat-matrix,
-                    check-doc-links, check-doc-style, surface-inventory,
-                    check-fixture-provenance, check-trace-oracle,
-                    corpus-coverage
-Unix-only           pinned launcher compatibility differential, interactive
-                    IEx Ctrl+C differential (both ignored tests,
-                    single-threaded; skipped with a notice off Unix)
-```
+`just preflight` delegates to `cargo xtask preflight` for repository integrity,
+build, lint, tests, SDK consumers, and compatibility checks. See
+`cmd_preflight` in `crates/xtask/src/main.rs` for the complete stage list.
 
 The C1 composition is the ordinary product default. Its behavioral and root
 tests run in workspace nextest; the temporary selector matrix is retired.
@@ -553,12 +525,9 @@ process groups for bounded children, a signal handler, a parent-death watchdog
 `SIGKILL`. See `crates/xtask/src/main.rs`.
 
 `.config/nextest.toml` sets `fail-fast = false`, so a bare
-`cargo nextest run -p <crate>` reports every failure rather than cancelling at
-the first. That is the flag most worth not having to remember: the runs that
-need it most are the ad-hoc ones typed while chasing a bug, and this workspace
-has enough load-sensitive tests that the first red on a busy host is often the
-least interesting one. Direct `cargo test` invocations get no such default and
-still need an explicit `--no-fail-fast`; the justfile recipes carry it.
+`cargo nextest run -p <crate>` reports every failure. With `cargo test`, pass
+`--no-fail-fast` to continue to the next test executable after a failure.
+`just check`, `just test`, and `just compat-cli` pass the flag.
 
 The BEAM-side toolchain (Erlang, Elixir, Gleam) is pinned in
 `mise.toml` so differential tests, fixture regeneration, and oracle
@@ -573,14 +542,12 @@ incremental cache. Build and test scratch space lives under that target too;
 use an on-disk filesystem for assembled runtimes and copied test binaries,
 and check whether `/tmp` is RAM-backed before using it.
 
-These automatic rules apply to linked worktrees. The main checkout is an
-intentional exception: its `.git` is a directory, so both
-`scripts/init-worktree-cargo.sh` and `scripts/check-worktree-cargo-target.sh`
-exit successfully without changing or guarding anything. Its committed
-`.cargo/config.toml` is alias-only, so unqualified Cargo commands otherwise
-recreate an in-tree `target/`. Before building from the main checkout, check
-that no concurrent Cargo, rustc, or nextest process is using the warm on-disk
-cache, then set its target and scratch paths for the session:
+For the main checkout, both the linked-worktree initializer and the agent-pool
+guard exit immediately. The committed `.cargo/config.toml` is alias-only,
+so unqualified Cargo commands recreate an in-tree `target/`. Before building
+from the main checkout, check that no concurrent Cargo, rustc, or nextest
+process is using the warm on-disk cache, then set its target and scratch paths
+for the session:
 
 ```bash
 pgrep -ax 'cargo|rustc|cargo-nextest|nextest'
@@ -591,53 +558,37 @@ export TMPDIR="$CARGO_TARGET_DIR/tmp"
 If the process check finds another user of that cache, coordinate or wait
 instead of sharing it concurrently.
 
-**Mechanism:** `scripts/init-worktree-cargo.sh` overwrites
-`.cargo/config.toml` in the worktree with `[build] target-dir =
-"$HOME/dream-<worktree-name>-disk"` and `[env] TMPDIR =
-"$HOME/dream-<worktree-name>-disk/tmp"`. Both directories must live on an
-on-disk filesystem. A workspace target can
-occupy tens of gigabytes; placing it on a RAM-backed `/tmp` consumes active
-memory and can exhaust it during parallel builds. This runs
-automatically via the `SessionStart` hook in
-`.claude/settings.json`. The resulting
-`.cargo/config.toml` is marked `--skip-worktree` in git so it
-does not appear in `git status`, cannot be committed accidentally, and
-survives `git stash`, `reset --hard`, merges, and rebases. (The former
-`--assume-unchanged` flag is only a performance hint; those commands silently
-restored the committed alias-only file and sent builds into the worktree.)
+Initialize a linked worktree before building, or rerun the initializer to
+restore its local configuration.
+
+```bash
+bash scripts/init-worktree-cargo.sh
+```
+
+The script sets `[build] target-dir` to `$HOME/dream-<worktree-name>-disk`
+and `[env] TMPDIR` to its `tmp` child in `.cargo/config.toml`. The agent-pool
+initializer sets these paths when it creates new slots. Automatic
+`SessionStart` setup requires a locally configured hook.
+
+The initializer marks `.cargo/config.toml` as `--skip-worktree` in the local
+index to keep the override out of routine status and updates. Git can still
+overwrite it, for example during a merge or rebase conflict.
 
 **Invariant to maintain:** never commit a `.cargo/config.toml` that
 contains a `target-dir` entry back to `main`. The committed
 `.cargo/config.toml` carries only `[alias]`; `target-dir` is
 per-worktree only.
 
-**Pre-build guard:** every top-level `just` recipe that compiles Rust runs
-`scripts/check-worktree-cargo-target.sh` first. In an agent-pool slot it rejects
-a missing target or scratch directory, an in-worktree or RAM-backed target, or
-paths other than `$HOME/dream-slot-N-disk` and its `tmp` child. This catches a
-local config that was lost anyway (for example a worktree initialized before
-the skip-worktree flag, or a manual `git update-index` change). Repair it
-before building:
-
-```bash
-bash scripts/init-worktree-cargo.sh
-```
-
-Direct `cargo ...` commands cannot be guarded by the task runner. After a
-rebase/reset, either use the guarded `just` entrypoints or run the repair/guard
-scripts before invoking Cargo. The generated Cargo config still supplies the
-on-disk `TMPDIR` to direct Cargo commands once repaired.
-
-**Manual invocation** (if the hook did not fire):
-
-```bash
-bash scripts/init-worktree-cargo.sh
-```
+Guarded recipes such as `just gate` and `just preflight` run
+`scripts/check-worktree-cargo-target.sh`. It checks agent-pool slots for
+the expected on-disk `$HOME/dream-slot-N-disk` target and `tmp` child.
+Verify the target before running Cargo directly or building in a non-pool
+linked worktree, especially after a rebase or reset.
 
 **Verification:**
 
 ```bash
-cargo metadata --no-deps --format-version 1 | python3 -c \
+mise exec -- cargo metadata --no-deps --format-version 1 | python3 -c \
   "import json,sys; print(json.load(sys.stdin)['target_directory'])"
 # should identify the isolated on-disk target selected for this worktree
 ```
