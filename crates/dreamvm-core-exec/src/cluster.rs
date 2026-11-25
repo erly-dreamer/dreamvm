@@ -14968,6 +14968,8 @@ impl PoolWorkerSpawner {
                     );
 
                     if let Some(code) = shard.halt_status {
+                        // Consume the shard's status before a caller can clear the pool flag.
+                        shard.halt_status = None;
                         let _ = halt_c.compare_exchange(
                             NO_HALT_STATUS,
                             i64::from(code),
@@ -15225,6 +15227,7 @@ impl MultiSchedulerPool {
         (raw != NO_HALT_STATUS).then_some(raw as i32)
     }
 
+    /// Clear the last halt so workers can process another run.
     pub fn clear_halt_status(&self) {
         self.halt_status.store(NO_HALT_STATUS, Ordering::Release);
     }

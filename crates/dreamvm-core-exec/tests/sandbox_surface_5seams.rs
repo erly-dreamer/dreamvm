@@ -48,6 +48,45 @@ fn load_module(
     cs.register_module(loaded)
 }
 
+#[test]
+fn scheduler_pool_can_run_again_after_clearing_halt() {
+    use std::time::Duration;
+
+    let _ = dreamvm_bif_stdlib::core_bif_link_anchor();
+    let scratch = std::env::temp_dir().join(format!("dreamvm_pool_halt_{}", std::process::id()));
+    let bytes = compile_erl_to_bytes(
+        &scratch,
+        "pool_halt_probe",
+        "-module(pool_halt_probe).\n-export([stop/1, resume/0]).\n\
+         stop(Code) -> erlang:halt(Code).\nresume() -> erlang:yield(), 42.\n",
+    );
+    std::fs::remove_dir_all(scratch).unwrap();
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut cs = CodeServer::new();
+    load_module(&mut cs, &atoms, &bytes);
+    let pool = MultiSchedulerPool::new(1, Arc::new(cs), atoms, 4_000);
+    let timeout = Duration::from_secs(2);
+    let halt = pool.spawn_beam_mfa(
+        "pool_halt_probe",
+        "stop",
+        &[DetachedTerm::immediate(RawWord::small(23))],
+    );
+    assert!(pool.wait_for_target_or_halt(halt, timeout));
+    assert_eq!(pool.halt_status(), Some(23));
+
+    pool.clear_halt_status();
+    let resumed = pool.spawn_beam_mfa("pool_halt_probe", "resume", &[]);
+    assert!(pool.wait_for_target_or_halt(resumed, timeout));
+    assert_eq!(pool.halt_status(), None);
+    let result = pool
+        .completed_record(resumed)
+        .expect("second run must finish");
+    assert!(
+        matches!(result.normal_return, Some(DetachedTerm::Immediate(w)) if w == RawWord::small(42))
+    );
+}
+
 fn run_call(
     policy: SandboxPolicy,
     modules: &[&[u8]],
