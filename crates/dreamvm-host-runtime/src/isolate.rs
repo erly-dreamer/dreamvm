@@ -310,7 +310,10 @@ pub enum AuditEvent {
         /// Configured ceiling.
         limit: usize,
     },
-    /// Excess inbound message dropped (or isolate terminated) at `max_mailbox_messages`.
+    /// Excess inbound ordinary message dropped (or isolate terminated) at
+    /// `max_mailbox_messages`. Exit messages a trapping receiver gets and
+    /// monitor `'DOWN'` messages always deliver and do not count against this
+    /// limit.
     MailboxOverflow {
         /// Receiver raw PID word.
         target_pid_raw: u64,

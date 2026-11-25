@@ -11893,6 +11893,7 @@ impl SchedulerShard {
         if (self.dir.monitor_flags.get() & dreamvm_core_actor::trace_registry::MONITOR_TURN_MASK)
             != 0
             || self.in_progress_slot == Some(slot_idx)
+            || dreamvm_core_heap::quota::has_active_isolate_quota()
         {
             return false;
         }

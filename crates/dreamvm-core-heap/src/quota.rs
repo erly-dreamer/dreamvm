@@ -97,7 +97,9 @@ pub struct IsolateMemoryQuota {
     pub max_ets_tables: u32,
     /// Maximum concurrent processes inside the isolate.
     pub max_processes: u32,
-    /// Maximum unread messages per actor mailbox (`u32::MAX` = unlimited).
+    /// Maximum unread ordinary messages per actor mailbox (`u32::MAX` =
+    /// unlimited). Exit messages a trapping receiver gets and monitor
+    /// `'DOWN'` messages always deliver and do not count against this limit.
     pub max_mailbox_messages: u32,
     /// Policy applied when any hard limit is exceeded.
     pub on_exhaustion: ExhaustionPolicy,

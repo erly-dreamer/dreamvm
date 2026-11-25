@@ -5468,8 +5468,8 @@ pub fn enqueue_exit_tuple(
 /// priority section of the mailbox when `priority` is set (`insert_prepared_prio_msg`).
 ///
 /// An exit is a system notice and does not consult the isolate mailbox-depth quota
-/// (`check_mailbox_enqueue`), like OTP's exit signals: dropping it would leave a
-/// trapping receiver unaware that its link died. Ordinary sends admit there.
+/// (`check_mailbox_enqueue`): a trapping receiver must see every exit signal sent
+/// to it, linked or from `exit/2`. Ordinary sends admit there.
 pub fn enqueue_exit_tuple_ext(
     actor: &mut Actor,
     from_pid: RawWord,
@@ -5547,7 +5547,8 @@ pub fn enqueue_down_object_tuple_ext(
 ///
 /// A `'DOWN'` is a system notice and does not consult the isolate mailbox-depth
 /// quota (`check_mailbox_enqueue`): a monitor the observer still holds must
-/// deliver exactly one `'DOWN'`. Ordinary sends admit there.
+/// deliver exactly one `'DOWN'`, so `'DOWN'`s always deliver and are bounded
+/// by the receiver's number of monitors. Ordinary sends admit there.
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue_down_typed_tuple(
     observer: &mut Actor,
