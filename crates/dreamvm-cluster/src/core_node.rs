@@ -1529,6 +1529,23 @@ impl CoreSharedState {
         }
     }
 
+    fn take_pending_peer(
+        &self,
+        peer: &NodeName,
+        observed_connection_id: Option<u64>,
+    ) -> Result<Option<PeerPoolEntry>, CoreNodeError> {
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if peers
+            .get(peer)
+            .is_some_and(|entry| Some(entry.handle.connection_id) != observed_connection_id)
+        {
+            return Err(CoreNodeError::HandshakeFailed(format!(
+                "connection to '{peer}' changed during pending handshake"
+            )));
+        }
+        Ok(peers.remove(peer))
+    }
+
     fn topology(&self) -> TopologyPolicy {
         self.topology
             .read()
@@ -3003,7 +3020,8 @@ impl CoreDreamNode {
 
     /// Connects to `peer` (OTP `net_kernel:connect_node/1`).
     ///
-    /// Returns `Ok(true)` when connected (or connecting to self), or `Err` on failure.
+    /// Returns `Ok(true)` when connected (or connecting to self). Returns
+    /// `Ok(false)` when admission is refused and there is no live connection to `peer`.
     ///
     /// # Errors
     /// Returns [`CoreNodeError`] if address resolution, TCP/TLS connect, or handshake fails.
@@ -3082,8 +3100,9 @@ impl CoreDreamNode {
             }
             return match quic_res? {
                 QuicDialOutcome::Connected(conn) => {
-                    admit_quic_peer(&self.shared, *conn, CorePeerDirection::Outbound);
-                    Ok(true)
+                    let admitted =
+                        admit_quic_peer(&self.shared, *conn, CorePeerDirection::Outbound);
+                    Ok(admitted || self.is_connected(peer))
                 }
                 QuicDialOutcome::SimultaneousHandover => {
                     self.await_simultaneous_inbound(peer).await
@@ -3110,7 +3129,7 @@ impl CoreDreamNode {
                 negotiated_dflags,
                 remainder,
             } => {
-                admit_connected_peer(
+                let admitted = admit_connected_peer(
                     &self.shared,
                     stream,
                     peer_info,
@@ -3118,7 +3137,7 @@ impl CoreDreamNode {
                     remainder,
                     CorePeerDirection::Outbound,
                 );
-                Ok(true)
+                Ok(admitted || self.is_connected(peer))
             }
             InitiatorDialOutcome::SimultaneousHandover => {
                 self.await_simultaneous_inbound(peer).await
@@ -4730,26 +4749,18 @@ async fn accept_socket_and_admit(
     let (stream, framing) = (CoreStream::Plain(tcp), Framing::Packet2);
 
     let local_id = shared.handshake_identity(HandshakeRole::Acceptor);
-    let (stream, peer_info, negotiated_dflags, remainder) =
-        run_acceptor_handshake(stream, local_id, &shared, framing, handshake_timeout).await?;
-
-    #[cfg(feature = "tls")]
-    if let (Some(tls_cfg), CoreStream::Tls(tls_box)) = (tls, &stream)
-        && tls_cfg.mode() == CoreTlsVerifyMode::MutualAuth
-        && tls_cfg.node_name_pin()
-    {
-        let certs = match tls_box.as_ref() {
-            TlsStream::Server(s) => s.get_ref().1.peer_certificates(),
-            TlsStream::Client(c) => c.get_ref().1.peer_certificates(),
-        };
-        let leaf = certs.and_then(|c| c.first()).ok_or_else(|| {
-            CoreNodeError::HandshakeFailed(
-                "mutual TLS acceptor missing client certificate".to_owned(),
-            )
-        })?;
-        erly_dist::tokio::tls::verify_node_name_pin(leaf, &peer_info.name)
-            .map_err(|err| CoreNodeError::HandshakeFailed(err.to_string()))?;
-    }
+    let (stream, peer_info, negotiated_dflags, remainder) = run_acceptor_handshake(
+        stream,
+        local_id,
+        &shared,
+        framing,
+        handshake_timeout,
+        #[cfg(feature = "tls")]
+        tls.is_some_and(|config| {
+            config.mode() == CoreTlsVerifyMode::MutualAuth && config.node_name_pin()
+        }),
+    )
+    .await?;
 
     let peer_name = peer_info.name.clone();
     if !admit_connected_peer(
@@ -4929,6 +4940,7 @@ async fn run_acceptor_handshake(
     shared: &CoreSharedState,
     framing: Framing,
     hs_timeout: Duration,
+    #[cfg(feature = "tls")] pin_peer_name: bool,
 ) -> Result<(CoreStream, PeerInfo, DFlags, Vec<u8>), CoreNodeError> {
     let prefix_len = framing.prefix_len();
     let mut prefix_buf = [0u8; 4];
@@ -4966,14 +4978,16 @@ async fn run_acceptor_handshake(
     });
 
     let mut handshake = Handshake::accept(local, "", framing).with_deferred_accept_cookie();
+    let mut observed_connection_id = None;
     if let Some(ref peer) = parsed_static_peer {
-        let has_active = shared
+        observed_connection_id = shared
             .peers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(peer)
-            .is_some_and(|e| !e.handle.is_closed());
-        if has_active {
+            .filter(|entry| !entry.handle.is_closed())
+            .map(|entry| entry.handle.connection_id);
+        if observed_connection_id.is_some() {
             handshake.mark_up_pending();
         } else {
             let reject_nok = {
@@ -5014,15 +5028,27 @@ async fn run_acceptor_handshake(
                     write_all_stream(&mut stream, &bytes, hs_timeout).await?;
                 }
                 HandshakeEvent::CookieSelection { peer } => {
+                    // The final peer name is known here, before WaitPending can
+                    // retire an incumbent or the handshake can acknowledge it.
+                    #[cfg(feature = "tls")]
+                    if pin_peer_name && let CoreStream::Tls(tls) = &stream {
+                        let certs = match tls.as_ref() {
+                            TlsStream::Server(s) => s.get_ref().1.peer_certificates(),
+                            TlsStream::Client(c) => c.get_ref().1.peer_certificates(),
+                        };
+                        let leaf = certs.and_then(|c| c.first()).ok_or_else(|| {
+                            CoreNodeError::HandshakeFailed(
+                                "mutual TLS acceptor missing client certificate".to_owned(),
+                            )
+                        })?;
+                        erly_dist::tokio::tls::verify_node_name_pin(leaf, &peer)
+                            .map_err(|err| CoreNodeError::HandshakeFailed(err.to_string()))?;
+                    }
                     let cookie = shared.handshake_cookie(&peer, hs_timeout).await;
                     events.extend(handshake.resolve_accept_cookie(cookie.map(Some)));
                 }
                 HandshakeEvent::WaitPending { peer_name } => {
-                    let old_entry = shared
-                        .peers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&peer_name);
+                    let old_entry = shared.take_pending_peer(&peer_name, observed_connection_id)?;
                     if let Some(old) = old_entry {
                         let old_vis = old.handle.visible;
                         let old_cid = old.handle.connection_id;
@@ -7476,6 +7502,153 @@ fn build_node_lifecycle_term(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_node(name: &str) -> CoreDreamNode {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        CoreDreamNode::start(
+            NodeName::parse(name).unwrap(),
+            "test_cookie",
+            atoms,
+            Arc::new(NodeIdentityTable::new()),
+            dir,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn connect_reports_refused_publication_during_shutdown() {
+        let acceptor = test_node("acceptor@127.0.0.1").with_erl_dist_port(0);
+        let addr = acceptor
+            .listen((Ipv4Addr::LOCALHOST, 0).into())
+            .await
+            .unwrap();
+        let initiator = test_node("initiator@127.0.0.1").with_erl_dist_port(addr.port());
+        let peer = acceptor.shared.local_name();
+        initiator.shutdown().await;
+
+        let (outbound, inbound) =
+            tokio::join!(initiator.connect_node(&peer), acceptor.accept_one());
+        assert_eq!(inbound.unwrap(), initiator.shared.local_name());
+        assert!(!outbound.unwrap(), "local admission refused the connection");
+        assert!(!initiator.is_connected(&peer));
+        acceptor.shutdown().await;
+    }
+
+    #[test]
+    fn pending_retirement_requires_the_observed_connection_generation() {
+        let node = test_node("local@127.0.0.1");
+        let peer = NodeName::parse("peer@127.0.0.1").unwrap();
+        let current = 2;
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let entry = PeerPoolEntry {
+            handle: CorePeerHandle {
+                peer_name: peer.clone(),
+                connection_id: current,
+                peer_slot: NodeSlot(1),
+                peer_creation: 4,
+                direction: CorePeerDirection::Outbound,
+                visible: true,
+                negotiated_dflags: DFlags::from_bits(0),
+                max_tx_queue_bytes: 1,
+                wire_tx_bytes: Arc::default(),
+                pending_cmd_bytes: Arc::default(),
+                closed: Arc::default(),
+                cmd_tx,
+                busy_senders: Arc::default(),
+                #[cfg(feature = "quic")]
+                quic_stats: None,
+            },
+            shutdown_tx: None,
+            task: None,
+        };
+        node.shared
+            .peers
+            .lock()
+            .unwrap()
+            .insert(peer.clone(), entry);
+
+        assert!(
+            node.shared
+                .take_pending_peer(&peer, Some(current - 1))
+                .is_err()
+        );
+        assert_eq!(node.peer_connection_id(&peer), Some(current));
+        let retired = node
+            .shared
+            .take_pending_peer(&peer, Some(current))
+            .unwrap()
+            .unwrap();
+        assert_eq!(retired.handle.connection_id, current);
+        assert!(
+            node.shared
+                .take_pending_peer(&peer, Some(current))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn mutual_tls_name_pin_is_required_before_cookie_selection() {
+        struct CookieLookup(AtomicBool);
+        impl CoreCookieResolver for CookieLookup {
+            fn cookie_for(&self, _peer: &NodeName) -> erly_dist::AcceptCookieFuture {
+                self.0.store(true, Ordering::Relaxed);
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let ca_path = tmp.path().join("ca.pem");
+        let cert_path = tmp.path().join("cert.pem");
+        let key_path = tmp.path().join("key.pem");
+        std::fs::write(&ca_path, ca.pem()).unwrap();
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        let tls = CoreTlsConfig::mutual_auth(cert_path, key_path, ca_path);
+
+        let acceptor = test_node("acceptor@127.0.0.1")
+            .with_erl_dist_port(0)
+            .with_tls(tls.clone());
+        let lookup = Arc::new(CookieLookup(AtomicBool::new(false)));
+        acceptor.set_cookie_resolver(lookup.clone());
+        let addr = acceptor
+            .listen((Ipv4Addr::LOCALHOST, 0).into())
+            .await
+            .unwrap();
+        let initiator = test_node("initiator@localhost")
+            .with_erl_dist_port(addr.port())
+            .with_tls(tls);
+        let peer = acceptor.shared.local_name();
+        let (_outbound, inbound) =
+            tokio::join!(initiator.connect_node(&peer), acceptor.accept_one());
+        assert!(
+            matches!(inbound, Err(CoreNodeError::HandshakeFailed(ref reason)) if reason.contains("CN/SAN pin")),
+            "{inbound:?}"
+        );
+        assert!(
+            !lookup.0.load(Ordering::Relaxed),
+            "pin must run before cookie selection"
+        );
+        assert!(acceptor.drain_events().is_empty());
+        initiator.shutdown().await;
+        acceptor.shutdown().await;
+    }
 
     #[test]
     fn wire_frame_probe_handles_all_frame_kinds_without_panics() {
