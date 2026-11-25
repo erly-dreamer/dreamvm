@@ -363,91 +363,31 @@ fn hash_heap_bin_state(tail: &[RawWord], byte_len: usize) -> u64 {
     h
 }
 
-/// Hashes a `HDR_SUB_BIN` with zero heap allocations for byte-aligned slices (both `RefcBin` and
-/// `HeapBin` parents) and exact bit-level hashing for unaligned bitstrings.
-fn hash_sub_bin_state(src: &impl RawWordSource, tail: &[RawWord], hdr: u64) -> Option<u64> {
-    let sub = tail.first_chunk::<4>()?;
-    let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-    let orig = sub[1];
-    let byte_off = sub[2].0 as usize;
-    let byte_len = sub[3].0 as usize;
-    let orig_tail = src.read_tail(orig, TAG_BOXED)?;
-    let orig_hdr = orig_tail.first()?.0;
-
-    if bit_off_rem == 0 && bit_len_rem == 0 {
-        let end_byte = byte_off.checked_add(byte_len)?;
-        match orig_hdr & HDR_SUBTAG_MASK {
-            HDR_REFC_BIN => {
-                let total = RawWord::header_payload(orig_hdr);
-                let slice = src.read_bin_slice(orig_tail.get(1)?.0 as u32, total)?;
-                let sub_slice = slice.get(byte_off..end_byte)?;
-                return Some(hash_bytes_state(sub_slice, byte_len.checked_mul(8)?));
-            }
-            HDR_HEAP_BIN => {
-                let total = RawWord::header_payload(orig_hdr);
-                if end_byte > total || total > crate::binary::ON_HEAP_BIN_LIMIT {
-                    return None;
-                }
-                let mut stack_buf = [0u8; crate::binary::ON_HEAP_BIN_LIMIT];
-                let data_words = total.div_ceil(8);
-                let words = orig_tail.get(1..1 + data_words)?;
-                for (i, &w) in words.iter().enumerate() {
-                    let le = w.0.to_le_bytes();
-                    let start = i * 8;
-                    let take = (total - start).min(8);
-                    stack_buf[start..start + take].copy_from_slice(&le[..take]);
-                }
-                return Some(hash_bytes_state(
-                    &stack_buf[byte_off..end_byte],
-                    byte_len.checked_mul(8)?,
-                ));
-            }
-            _ => return None,
-        }
-    }
-
-    let total_bits = byte_len.checked_mul(8)?.checked_add(bit_len_rem as usize)?;
+/// Hashes the `total_bits`-bit window that starts at `base_bit` inside a
+/// parent's bytes, reading window byte `i` through `byte_at` (the parent's
+/// byte at `base_bit / 8 + i`). Aligned and shifted windows, `RefcBin` slices
+/// and packed `HDR_HEAP_BIN` words of any size all feed this one loop, which
+/// produces the same digest as [`hash_bytes_state`] over the equivalent
+/// logical bytes, with the final partial byte masked to its leading bits.
+fn hash_bit_window(
+    base_bit: usize,
+    total_bits: usize,
+    byte_at: &mut impl FnMut(usize) -> Option<u8>,
+) -> Option<u64> {
+    let bit_off = (base_bit & 7) as u32;
+    let base_byte = base_bit >> 3;
     let out_bytes = total_bits.div_ceil(8);
-    let mut stack_orig = [0u8; crate::binary::ON_HEAP_BIN_LIMIT];
-    let orig_slice: &[u8] = match orig_hdr & HDR_SUBTAG_MASK {
-        HDR_REFC_BIN => {
-            let total = RawWord::header_payload(orig_hdr);
-            src.read_bin_slice(orig_tail.get(1)?.0 as u32, total)?
-        }
-        HDR_HEAP_BIN => {
-            let total = RawWord::header_payload(orig_hdr);
-            if total > crate::binary::ON_HEAP_BIN_LIMIT {
-                return None;
-            }
-            let data_words = total.div_ceil(8);
-            let words = orig_tail.get(1..1 + data_words)?;
-            for (i, &w) in words.iter().enumerate() {
-                let le = w.0.to_le_bytes();
-                let start = i * 8;
-                let take = (total - start).min(8);
-                stack_orig[start..start + take].copy_from_slice(&le[..take]);
-            }
-            &stack_orig[..total]
-        }
-        _ => return None,
-    };
-
-    let base_bit = byte_off.checked_mul(8)?.checked_add(bit_off_rem as usize)?;
-    if base_bit.checked_add(total_bits)? > orig_slice.len().checked_mul(8)? {
-        return None;
-    }
-
+    let rem_bits = (total_bits & 7) as u32;
     let mut h = mix_step(HASH_TAG_BINARY, total_bits as u64);
     let mut chunk = [0u8; 8];
     let mut cpos = 0usize;
-    let rem_bits = total_bits & 7;
     for i in 0..out_bytes {
-        let mut byte = if bit_off_rem == 0 {
-            orig_slice.get(byte_off + i).copied().unwrap_or(0)
+        let lo = byte_at(base_byte + i)?;
+        let mut byte = if bit_off == 0 {
+            lo
         } else {
-            let b0 = orig_slice.get(byte_off + i).copied().unwrap_or(0);
-            let b1 = orig_slice.get(byte_off + i + 1).copied().unwrap_or(0);
-            (b0 << bit_off_rem) | (b1 >> (8 - bit_off_rem))
+            let hi = byte_at(base_byte + i + 1).unwrap_or(0);
+            (lo << bit_off) | (hi >> (8 - bit_off))
         };
         if i + 1 == out_bytes && rem_bits != 0 {
             byte &= 0xFFu8 << (8 - rem_bits);
@@ -464,6 +404,40 @@ fn hash_sub_bin_state(src: &impl RawWordSource, tail: &[RawWord], hdr: u64) -> O
         h = mix_step(h, u64::from_le_bytes(chunk));
     }
     Some(h)
+}
+
+/// Hashes a `HDR_SUB_BIN` with zero heap allocations for byte-aligned slices
+/// (both `RefcBin` and `HeapBin` parents) and exact bit-level hashing for
+/// unaligned bitstrings, over parents of any size.
+fn hash_sub_bin_state(src: &impl RawWordSource, tail: &[RawWord], hdr: u64) -> Option<u64> {
+    let sub = tail.first_chunk::<4>()?;
+    let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+    let orig = sub[1];
+    let byte_off = sub[2].0 as usize;
+    let byte_len = sub[3].0 as usize;
+    let orig_tail = src.read_tail(orig, TAG_BOXED)?;
+    let orig_hdr = orig_tail.first()?.0;
+    let total_bytes = RawWord::header_payload(orig_hdr);
+    let base_bit = byte_off.checked_mul(8)?.checked_add(bit_off_rem as usize)?;
+    let total_bits = byte_len.checked_mul(8)?.checked_add(bit_len_rem as usize)?;
+    if base_bit.checked_add(total_bits)? > total_bytes.checked_mul(8)? {
+        return None;
+    }
+    match orig_hdr & HDR_SUBTAG_MASK {
+        HDR_REFC_BIN => {
+            let slice = src.read_bin_slice(orig_tail.get(1)?.0 as u32, total_bytes)?;
+            hash_bit_window(base_bit, total_bits, &mut |i| slice.get(i).copied())
+        }
+        HDR_HEAP_BIN => {
+            let data_words = total_bytes.div_ceil(8);
+            let words = orig_tail.get(1..1 + data_words)?;
+            hash_bit_window(base_bit, total_bits, &mut |i| {
+                let bytes = words.get(i / 8)?.0.to_le_bytes();
+                Some(bytes[i % 8])
+            })
+        }
+        _ => None,
+    }
 }
 
 /// DREAM map hash of a byte-aligned binary key with these bytes (matches `dream_map_hash64` for
@@ -2910,6 +2884,7 @@ mod tests {
     use crate::flatmap::{alloc_flatmap_pairs_raw, flatmap_or_hamt_get_in_heap};
     use crate::region::RegionOwner;
     use crate::term_size::{TermWords, dream_term_words};
+    use dreamvm_core_word::{SPACE_LITERAL, TAG_BOXED};
 
     fn same_trie(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
         let (Some(ta), Some(tb)) = (
@@ -3060,6 +3035,95 @@ mod tests {
                 let pos0 = heap.alloc_float(0.0);
                 let neg0 = heap.alloc_float(-0.0);
                 assert_ne!(dream_map_hash64(heap, pos0), dream_map_hash64(heap, neg0));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn literal_backed_sub_bin_windows_hash_like_equivalent_binaries() {
+        let payload: Vec<u8> = (0..200u8)
+            .map(|i| i.wrapping_mul(31).wrapping_add(7))
+            .collect();
+        // A >64-byte `HDR_HEAP_BIN` packed directly into the literal space, as
+        // the literal loader and the persistent-term pool store large binaries.
+        let mut words = vec![RawWord::heap_bin_header(payload.len())];
+        for chunk in payload.as_chunks::<8>().0 {
+            words.push(RawWord(u64::from_le_bytes(*chunk)));
+        }
+        if let Some(rest) = payload.chunks(8).last()
+            && !payload.len().is_multiple_of(8)
+        {
+            let mut tail = [0u8; 8];
+            tail[..rest.len()].copy_from_slice(rest);
+            words.push(RawWord(u64::from_le_bytes(tail)));
+        }
+        let lit: &'static [RawWord] = Box::leak(words.into_boxed_slice());
+        let snapshot = crate::literal_pool::LiteralSnapshot::from_static_words(lit);
+        let mut owner = RegionOwner::with_literals(4096, 512, snapshot);
+        owner
+            .with_heap_mut(|heap| {
+                let lit_bin = RawWord::direct(TAG_BOXED, SPACE_LITERAL, 0);
+                let lit_aligned = alloc_sub_bin_raw(heap, 0, 0, lit_bin, 17, 13).unwrap();
+                let lit_shifted = alloc_sub_bin_raw(heap, 0, 3, lit_bin, 9, 30).unwrap();
+                let lit_bits = alloc_sub_bin_raw(heap, 5, 3, lit_bin, 9, 3).unwrap();
+
+                let refc = alloc_binary_raw(heap, &payload);
+                let refc_aligned = alloc_sub_bin_raw(heap, 0, 0, refc, 17, 13).unwrap();
+                let refc_shifted = alloc_sub_bin_raw(heap, 0, 3, refc, 9, 30).unwrap();
+                let refc_bits = alloc_sub_bin_raw(heap, 5, 3, refc, 9, 3).unwrap();
+
+                let aligned = &payload[17..30];
+                assert_eq!(
+                    dream_map_hash64(heap, lit_aligned),
+                    binary_key_hash(aligned)
+                );
+                assert_eq!(
+                    dream_map_hash64(heap, refc_aligned),
+                    binary_key_hash(aligned)
+                );
+                let plain_aligned = alloc_binary_raw(heap, aligned);
+                assert_eq!(
+                    dream_map_hash64(heap, plain_aligned),
+                    binary_key_hash(aligned)
+                );
+
+                let mut shifted = Vec::with_capacity(30);
+                for i in 0..30 {
+                    let lo = payload[9 + i];
+                    let hi = payload[10 + i];
+                    shifted.push((lo << 3) | (hi >> 5));
+                }
+                assert_eq!(
+                    dream_map_hash64(heap, lit_shifted),
+                    binary_key_hash(&shifted)
+                );
+                assert_eq!(
+                    dream_map_hash64(heap, refc_shifted),
+                    binary_key_hash(&shifted)
+                );
+                assert_eq!(
+                    dream_map_hash64(heap, lit_bits),
+                    dream_map_hash64(heap, refc_bits)
+                );
+
+                // A trie keyed by the literal-backed window resolves through an
+                // exact-equal plain binary key, and the reverse.
+                let mut trie = alloc_empty_hamt_raw(heap);
+                for k in 0..40i64 {
+                    trie =
+                        hamt_insert_raw(heap, trie, RawWord::small(k), RawWord::small(-k)).unwrap();
+                }
+                let with_lit = hamt_insert_raw(heap, trie, lit_aligned, RawWord::small(7)).unwrap();
+                assert_eq!(
+                    hamt_get_in_heap(heap, with_lit, plain_aligned).unwrap(),
+                    RawWord::small(7)
+                );
+                let with_plain =
+                    hamt_insert_raw(heap, trie, plain_aligned, RawWord::small(9)).unwrap();
+                assert_eq!(
+                    hamt_get_in_heap(heap, with_plain, lit_aligned).unwrap(),
+                    RawWord::small(9)
+                );
             })
             .unwrap();
     }
