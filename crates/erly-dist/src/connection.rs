@@ -41,6 +41,15 @@ const TAG_PASSTHROUGH: u8 = b'p'; // 112
 const TAG_FRAG_HEADER: u8 = b'E'; // 69
 const TAG_FRAG_CONT: u8 = b'F'; // 70
 
+/// Bytes of a bare-tag fragment frame before its payload:
+/// tag(1) + seq_id(8) + frag_id(8).
+const FRAG_TAG_EXTENT: usize = 1 + 8 + 8;
+
+/// Bytes of a version-prefixed (canonical OTP) fragment frame before its
+/// payload: VERSION_MAGIC(1) + tag(1) + seq_id(8) + frag_id(8)
+/// (`dist.h:211 ERTS_DIST_FRAGMENT_HEADER_SIZE`).
+const FRAG_TAG_EXTENT_WITH_VERSION: usize = 1 + FRAG_TAG_EXTENT;
+
 /// Maximum payload bytes per distribution fragment, matching
 /// `ERTS_DIST_FRAGMENT_SIZE` in `erts/emulator/beam/dist.h`.
 ///
@@ -48,6 +57,34 @@ const TAG_FRAG_CONT: u8 = b'F'; // 70
 /// exceeds this threshold are split into fragment frames when
 /// `DFLAG_FRAGMENTS` was negotiated during the handshake.
 pub const FRAGMENT_SIZE: usize = 64 * 1024;
+
+/// Maximum number of concurrent in-progress fragment reassembly sequences.
+///
+/// A hostile or buggy peer can announce many `DIST_FRAG_HEADER` sequences
+/// without ever completing them, and each open sequence retains its own
+/// body and atom-translation table. The count of open sequences is capped
+/// at admission alongside the aggregate byte budget. Exceeding the cap is
+/// a fatal framing error, matching how OTP treats fragment-sequence
+/// misuse (`data_error` -> `erts_kill_dist_connection`).
+///
+/// The cap is generous because valid traffic needs the headroom: OTP's
+/// receiver keeps no count cap (`dist.c` inserts every announced sequence
+/// into its sequence tree) and each sending process can yield between
+/// fragments, so sequences from concurrent senders interleave freely on
+/// one connection. 1024 matches the bound the DREAM peer streaming
+/// decoder applies to the same wire shape.
+const MAX_OPEN_FRAGMENT_SEQS: usize = 1024;
+
+/// Maximum aggregate bytes retained across all in-progress fragment
+/// reassembly buffers of one connection.
+///
+/// This bounds the codec's total reassembly custody independent of how the
+/// bytes are split across sequences, and therefore also bounds the size of
+/// a single reassembled message. Like [`MAX_FRAME_LEN`], this is a
+/// correctness bound: a peer's fragmented message must fit under it in
+/// total. Exceeding the budget at header admission or during continuation
+/// append is a fatal [`DistError::FrameLengthExceedsCap`].
+const MAX_FRAGMENT_SEQ_TOTAL_BYTES: usize = MAX_FRAME_LEN;
 
 /// In-progress fragment reassembly buffer.
 ///
@@ -99,6 +136,44 @@ enum FragOutcome {
     /// A fatal ordering violation -- surface a `BadFrame` and fail the
     /// connection, matching OTP's `data_error` path.
     Fatal(DistError),
+}
+
+/// One inbound fragment frame as resolved by the frame classifier.
+///
+/// `payload` carries the classifier's validated body extent: the bytes
+/// after the tag and the `seq_id`/`frag_id` fields, which start at a
+/// different offset for the bare-tag shape (tag(1) + 8 + 8) than for the
+/// canonical version-prefixed shape (VERSION_MAGIC(1) + tag(1) + 8 + 8).
+/// Reassembly consumes this extent instead of re-deriving it, so the two
+/// accepted wire shapes cannot drift apart.
+struct FragmentFrameParts<'a> {
+    seq_id: u64,
+    frag_id: u64,
+    is_header: bool,
+    /// Atom-cache header + terms for a header frame; raw continuation
+    /// payload for a continuation frame.
+    payload: &'a [u8],
+}
+
+/// What the frame classifier resolved one frame body to.
+///
+/// `'a` borrows from the input frame bytes; `'c` borrows from the atom
+/// cache's per-message translation table.
+enum ParsedFrame<'a, 'c> {
+    /// A `DIST_FRAG_HEADER` / `DIST_FRAG_CONT` frame. Reassembled when
+    /// `DFLAG_FRAGMENTS` is negotiated; surfaced as an informational
+    /// [`DistEvent::FragmentFrame`] otherwise.
+    Fragment(FragmentFrameParts<'a>),
+    /// A control/payload frame body ready for term decoding.
+    Control {
+        /// Bytes holding the control tuple (and optional payload term),
+        /// after any ETF version byte.
+        after_version: &'a [u8],
+        /// Per-message atom translation table (empty on the `'p'` path).
+        attab: &'c [Atom],
+        /// Whether the payload term is preceded by an ETF version byte.
+        has_version_prefix: bool,
+    },
 }
 
 /// Why an established distribution connection went down.
@@ -322,8 +397,16 @@ pub struct Connection {
     ///
     /// Populated on FRAG_HEADER arrival; cleared when `frag_id == 1`
     /// (last fragment) completes the sequence. Only active when
-    /// `DFLAG_FRAGMENTS` is negotiated.
+    /// `DFLAG_FRAGMENTS` is negotiated. Count and total retained bytes are
+    /// bounded by [`MAX_OPEN_FRAGMENT_SEQS`] and
+    /// [`MAX_FRAGMENT_SEQ_TOTAL_BYTES`]; the whole map is retired at every
+    /// terminal transition.
     fragment_bufs: HashMap<u64, FragmentBuffer>,
+    /// Total bytes currently retained across `fragment_bufs`.
+    ///
+    /// Maintained incrementally so the aggregate budget can be enforced
+    /// without walking the map.
+    fragment_bytes_total: usize,
 }
 
 impl std::fmt::Debug for Connection {
@@ -340,6 +423,7 @@ impl std::fmt::Debug for Connection {
             .field("observer", &self.observer.is_some())
             .field("seq_id_counter", &self.seq_id_counter)
             .field("fragment_bufs_len", &self.fragment_bufs.len())
+            .field("fragment_bytes_total", &self.fragment_bytes_total)
             .finish()
     }
 }
@@ -370,6 +454,7 @@ impl Connection {
             observer: None,
             seq_id_counter: 1,
             fragment_bufs: HashMap::new(),
+            fragment_bytes_total: 0,
         }
     }
 
@@ -518,6 +603,21 @@ impl Connection {
     /// a fatal `BadFrame { source: DistError::BadOp }`, matching OTP's
     /// `goto invalid_message` -> `erts_kill_dist_connection`.
     ///
+    /// # Memory contracts
+    ///
+    /// The `bytes` batch is copied into the retained accumulator before
+    /// frames are examined, so peak memory per call is the retained
+    /// incomplete-frame suffix plus the caller's batch. The retained
+    /// length never exceeds 4 bytes plus the largest accepted frame body
+    /// (64 MiB): a declared frame length above that cap is rejected before
+    /// its body is buffered, and complete frames are consumed and
+    /// compacted before returning. In-progress fragment reassembly is
+    /// bounded separately: the total retained across all in-flight
+    /// sequences cannot exceed the same 64 MiB, so a fragmented message
+    /// larger than 64 MiB in total fails with `FrameLengthExceedsCap`,
+    /// and at most 1024 sequences may be open at once. All of it is
+    /// released at the first fatal error.
+    ///
     /// EOF / socket closure is the adapter's concern, not the state
     /// machine's: an empty `bytes` slice is a no-op here.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<DistEvent> {
@@ -564,10 +664,8 @@ impl Connection {
                         declared: n,
                         cap: MAX_FRAME_LEN,
                     };
+                    self.enter_failed_state();
                     events.push(DistEvent::BadFrame { source: err });
-                    self.failed = true;
-                    buffer.clear();
-                    self.buffer = buffer;
                     return events;
                 }
                 Err(_) => {
@@ -575,10 +673,8 @@ impl Connection {
                         declared: len_u32 as usize,
                         cap: MAX_FRAME_LEN,
                     };
+                    self.enter_failed_state();
                     events.push(DistEvent::BadFrame { source: err });
-                    self.failed = true;
-                    buffer.clear();
-                    self.buffer = buffer;
                     return events;
                 }
             };
@@ -593,52 +689,81 @@ impl Connection {
             let body = &frame[4..];
 
             match parse_dist_frame(body, self.atom_cache.as_mut()) {
-                Ok(DistEvent::FragmentFrame {
-                    seq_id,
-                    frag_id,
-                    is_header,
-                }) if self.negotiated_flags.contains(DFlag::Fragments) => {
-                    // DFLAG_FRAGMENTS is negotiated: reassemble rather than skip.
-                    //
+                Ok(ParsedFrame::Fragment(parts)) => {
                     // Fragment frame body layout (after the 4-byte length prefix):
                     //   FRAG_HEADER ('E'): VERSION_MAGIC(1) + 'E'(1) + seq_id(8) + frag_id(8) + atom_cache_hdr..ctrl..payload
                     //   FRAG_CONT   ('F'): VERSION_MAGIC(1) + 'F'(1) + seq_id(8) + frag_id(8) + payload_bytes
                     //
                     // The FRAG_HEADER tag replaces the `[131, 'D']` prefix of a
-                    // non-fragmented frame: its body[18..] starts directly at
-                    // `NumberOfAtomCacheRefs` (external.c:440-460, 978-995).
-                    // body[0] = VERSION_MAGIC, body[1] = tag, body[2..10] = seq_id,
-                    // body[10..18] = frag_id, body[18..] = useful bytes
-                    // (atom-cache header + ctrl + payload for the header frame;
-                    // raw continuation payload for each cont frame).
-                    const FRAG_ID_END: usize = 18;
+                    // non-fragmented frame: its payload starts directly at
+                    // `NumberOfAtomCacheRefs` (external.c:440-460, 978-995). The
+                    // classifier resolved that extent per accepted wire shape;
+                    // reassembly consumes `parts.payload` as-is.
+                    if !self.negotiated_flags.contains(DFlag::Fragments) {
+                        // Not negotiated: skip gracefully with an informational
+                        // event rather than failing the connection (a non-standard
+                        // peer that ignores the negotiated flag set is logged,
+                        // not torn down).
+                        let evt = DistEvent::FragmentFrame {
+                            seq_id: parts.seq_id,
+                            frag_id: parts.frag_id,
+                            is_header: parts.is_header,
+                        };
+                        if let Some(obs) = &self.observer {
+                            obs.on_inbound(frame, &evt);
+                        }
+                        events.push(evt);
+                        consumed = frame_end;
+                        continue;
+                    }
 
                     // Resolve the action this fragment frame implies, surfacing
                     // OTP's fatal ordering violations as `BadFraming`. OTP routes
                     // every one of these through `data_error` ->
                     // `erts_kill_dist_connection` (dist.c:2120-2169), so each is a
-                    // fatal connection error, never a silent drop.
-                    let outcome = if is_header {
-                        let useful = if body.len() > FRAG_ID_END {
-                            &body[FRAG_ID_END..]
-                        } else {
-                            &[]
-                        };
-                        // OTP: `dist_seq_rbt_lookup_insert` returns non-NULL
-                        // for an in-flight seq_id -> data_error
-                        // (dist.c:2122). A second FRAG_HEADER while the prior
-                        // sequence is still reassembling is fatal and must not
-                        // mutate the atom cache.
-                        if self.fragment_bufs.contains_key(&seq_id) {
+                    // fatal connection error, never a silent drop. Admission
+                    // checks run before the atom cache or any fragment storage
+                    // is touched.
+                    let outcome = if parts.is_header {
+                        // OTP's fragment counter counts down N..=1; a header with
+                        // frag_id == 0 has no successor state and no wire meaning.
+                        // Reject it before any custody is taken: the successor
+                        // arithmetic below requires a positive counter.
+                        if parts.frag_id == 0 {
+                            FragOutcome::Fatal(DistError::BadFraming {
+                                reason: "DIST_FRAG_HEADER fragment counter is zero \
+                                         (must count down from N >= 1)",
+                            })
+                        } else if self.fragment_bufs.contains_key(&parts.seq_id) {
+                            // OTP: `dist_seq_rbt_lookup_insert` returns non-NULL
+                            // for an in-flight seq_id -> data_error
+                            // (dist.c:2122). A second FRAG_HEADER while the prior
+                            // sequence is still reassembling is fatal and must not
+                            // mutate the atom cache.
                             FragOutcome::Fatal(DistError::BadFraming {
                                 reason: "duplicate DIST_FRAG_HEADER for an in-flight sequence",
                             })
+                        } else if self.fragment_bufs.len() >= MAX_OPEN_FRAGMENT_SEQS {
+                            FragOutcome::Fatal(DistError::BadFraming {
+                                reason: "too many in-flight fragment sequences",
+                            })
+                        } else if self
+                            .fragment_bytes_total
+                            .checked_add(parts.payload.len())
+                            .is_none_or(|total| total > MAX_FRAGMENT_SEQ_TOTAL_BYTES)
+                        {
+                            FragOutcome::Fatal(DistError::FrameLengthExceedsCap {
+                                declared: self
+                                    .fragment_bytes_total
+                                    .saturating_add(parts.payload.len()),
+                                cap: MAX_FRAGMENT_SEQ_TOTAL_BYTES,
+                            })
                         } else {
-                            match parse_dist_header_body(useful, self.atom_cache.as_mut()) {
+                            match parse_dist_header_body(parts.payload, self.atom_cache.as_mut()) {
                                 Err(e) => FragOutcome::Fatal(e),
                                 Ok((payload_start, attab)) => {
                                     let payload = payload_start.to_vec();
-                                    if frag_id == 1 {
+                                    if parts.frag_id == 1 {
                                         // frag_id == N == 1: the header is also the only
                                         // (last) fragment. Decode the body directly,
                                         // leaving the slot vacant.
@@ -649,12 +774,13 @@ impl Connection {
                                     } else {
                                         // frag_id == N > 1: buffer and await
                                         // N-1, N-2, ... 1.
+                                        self.fragment_bytes_total += payload.len();
                                         self.fragment_bufs.insert(
-                                            seq_id,
+                                            parts.seq_id,
                                             FragmentBuffer {
                                                 body: payload,
                                                 attab: attab.to_vec(),
-                                                expected_frag_id: frag_id - 1,
+                                                expected_frag_id: parts.frag_id - 1,
                                             },
                                         );
                                         FragOutcome::Buffered
@@ -664,12 +790,7 @@ impl Connection {
                         }
                     } else {
                         // Continuation fragment.
-                        let continuation = if body.len() > FRAG_ID_END {
-                            &body[FRAG_ID_END..]
-                        } else {
-                            &[][..]
-                        };
-                        match self.fragment_bufs.get_mut(&seq_id) {
+                        match self.fragment_bufs.get_mut(&parts.seq_id) {
                             // OTP: `dist_seq_rbt_lookup` returns NULL -> data_error
                             // (dist.c:2148-2149). A FRAG_CONT with no prior
                             // FRAG_HEADER is fatal, not a silent incomplete-message
@@ -679,27 +800,43 @@ impl Connection {
                             }),
                             // OTP: `seq->cnt != ede.data->frag_id` -> data_error
                             // (dist.c:2155-2157). Out-of-order or duplicate
-                            // continuation is fatal.
-                            Some(buf) if frag_id != buf.expected_frag_id => {
+                            // continuation is fatal. The expected counter is
+                            // always >= 1 here, so a zero frag_id never matches.
+                            Some(buf) if parts.frag_id != buf.expected_frag_id => {
                                 FragOutcome::Fatal(DistError::BadFraming {
                                     reason: "DIST_FRAG_CONT out of order \
                                              (frag_id does not match expected next)",
                                 })
                             }
                             Some(buf) => {
-                                buf.body.extend_from_slice(continuation);
-                                buf.expected_frag_id -= 1;
-                                if frag_id == 1 {
-                                    // Last fragment: hand the reassembled body off
-                                    // to decode. `remove` cannot fail -- we just
-                                    // matched `Some`.
-                                    let buf = self.fragment_bufs.remove(&seq_id).unwrap();
-                                    FragOutcome::Decode {
-                                        body: buf.body,
-                                        attab: buf.attab,
-                                    }
+                                if self
+                                    .fragment_bytes_total
+                                    .checked_add(parts.payload.len())
+                                    .is_none_or(|total| total > MAX_FRAGMENT_SEQ_TOTAL_BYTES)
+                                {
+                                    FragOutcome::Fatal(DistError::FrameLengthExceedsCap {
+                                        declared: self
+                                            .fragment_bytes_total
+                                            .saturating_add(parts.payload.len()),
+                                        cap: MAX_FRAGMENT_SEQ_TOTAL_BYTES,
+                                    })
                                 } else {
-                                    FragOutcome::Buffered
+                                    buf.body.extend_from_slice(parts.payload);
+                                    self.fragment_bytes_total += parts.payload.len();
+                                    buf.expected_frag_id -= 1;
+                                    if parts.frag_id == 1 {
+                                        // Last fragment: hand the reassembled body off
+                                        // to decode. `remove` cannot fail -- we just
+                                        // matched `Some`.
+                                        let buf = self.fragment_bufs.remove(&parts.seq_id).unwrap();
+                                        self.fragment_bytes_total -= buf.body.len();
+                                        FragOutcome::Decode {
+                                            body: buf.body,
+                                            attab: buf.attab,
+                                        }
+                                    } else {
+                                        FragOutcome::Buffered
+                                    }
                                 }
                             }
                         }
@@ -721,45 +858,54 @@ impl Connection {
                                         obs.on_inbound(frame, &bad);
                                     }
                                     events.push(bad);
-                                    self.failed = true;
-                                    buffer.clear();
-                                    self.buffer = buffer;
+                                    // A fatal decode retires every in-flight
+                                    // fragment buffer: OTP tears the whole
+                                    // connection down, so no partial state
+                                    // survives the transition.
+                                    self.enter_failed_state();
                                     return events;
                                 }
                             }
                         }
                         FragOutcome::Fatal(e) => {
-                            // A fatal ordering violation also abandons any
-                            // in-flight buffer for this sequence: OTP tears the
-                            // whole connection down, so no partial state survives.
-                            self.fragment_bufs.remove(&seq_id);
                             let bad = DistEvent::BadFrame { source: e };
                             if let Some(obs) = &self.observer {
                                 obs.on_inbound(frame, &bad);
                             }
                             events.push(bad);
-                            self.failed = true;
-                            buffer.clear();
-                            self.buffer = buffer;
+                            self.enter_failed_state();
                             return events;
                         }
                     }
                 }
-                Ok(evt) => {
-                    if let Some(obs) = &self.observer {
-                        obs.on_inbound(frame, &evt);
+                Ok(ParsedFrame::Control {
+                    after_version,
+                    attab,
+                    has_version_prefix,
+                }) => match decode_control_frame(after_version, attab, has_version_prefix) {
+                    Ok(evt) => {
+                        if let Some(obs) = &self.observer {
+                            obs.on_inbound(frame, &evt);
+                        }
+                        events.push(evt);
                     }
-                    events.push(evt);
-                }
+                    Err(e) => {
+                        let bad = DistEvent::BadFrame { source: e };
+                        if let Some(obs) = &self.observer {
+                            obs.on_inbound(frame, &bad);
+                        }
+                        events.push(bad);
+                        self.enter_failed_state();
+                        return events;
+                    }
+                },
                 Err(e) => {
                     let bad = DistEvent::BadFrame { source: e };
                     if let Some(obs) = &self.observer {
                         obs.on_inbound(frame, &bad);
                     }
                     events.push(bad);
-                    self.failed = true;
-                    buffer.clear();
-                    self.buffer = buffer;
+                    self.enter_failed_state();
                     return events;
                 }
             }
@@ -1045,6 +1191,18 @@ impl Connection {
         self.failed
     }
 
+    /// Enter the terminal failed state and retire every codec-owned
+    /// in-flight resource.
+    ///
+    /// Fragment reassembly storage is bound to the connection, not to the
+    /// offending sequence: once the connection is dead, no partial state
+    /// survives until the codec owner is dropped.
+    fn enter_failed_state(&mut self) {
+        self.failed = true;
+        self.fragment_bufs.clear();
+        self.fragment_bytes_total = 0;
+    }
+
     /// Returns the capability flags negotiated during the handshake.
     pub fn negotiated_flags(&self) -> DFlags {
         self.negotiated_flags
@@ -1128,7 +1286,7 @@ fn frag_ids_from_body(after_tag: &[u8]) -> Result<(u64, u64), DistError> {
     }
 }
 
-/// Parse one distribution frame body into a [`DistEvent`].
+/// Parse one distribution frame body into a [`ParsedFrame`].
 ///
 /// `body` is the bytes after the 4-byte length prefix; the tick case
 /// (len == 0) is handled by the caller.
@@ -1160,8 +1318,15 @@ fn frag_ids_from_body(after_tag: &[u8]) -> Result<(u64, u64), DistError> {
 /// Any other first byte (including 131 not followed by `'D'`) is a protocol
 /// error and surfaces as [`DistError::UnknownTag`].
 ///
+/// Fragment frames are returned as [`ParsedFrame::Fragment`] carrying the
+/// validated `seq_id` / `frag_id` pair and the body extent that follows
+/// them, which differs between the bare-tag and version-prefixed shapes.
+///
 /// Reference: `erts/emulator/beam/dist.c`, `erts/doc/guides/erl_dist_protocol.md`.
-fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEvent, DistError> {
+fn parse_dist_frame<'a, 'c>(
+    body: &'a [u8],
+    cache: Option<&'c mut AtomCache>,
+) -> Result<ParsedFrame<'a, 'c>, DistError> {
     if body.is_empty() {
         return Err(DistError::BadFraming {
             reason: "distribution frame body is empty",
@@ -1179,114 +1344,130 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
     // follow the distribution header."  This applies to the native OTP 'D'
     // path (`ETF_VERSION + TAG_DIST_HEADER`).  The 'p' pass-through path and
     // the legacy bare-131 path both retain the version byte.
-    let (payload_start, attab, has_version_prefix): (&[u8], &[erly_symbols::Atom], bool) =
-        match body[0] {
-            TAG_PASSTHROUGH => {
-                // 'p' legacy pass-through: skip the tag; body[1] is the 131 prefix.
-                (&body[1..], &[], true)
-            }
-            ETF_VERSION if body.len() >= 2 && body[1] == TAG_DIST_HEADER => {
-                // OTP's native atom-cache format: [131, 'D', N, flags, refs, terms...].
-                // Per the OTP spec the control term is NOT preceded by a version byte.
-                let (rest, tab) = parse_dist_header_body(&body[2..], cache)?;
-                (rest, tab, false)
-            }
-            TAG_DIST_HEADER => {
-                // Legacy `'D'` at position 0 (no preceding 131).  Only valid for
-                // N = 0 in our implementation; non-zero atoms without a cache
-                // are a protocol error.
-                if body.len() < 2 {
-                    return Err(DistError::BadFraming {
-                        reason: "distribution header truncated (need at least 2 bytes)",
-                    });
-                }
-                let n = body[1] as usize;
-                if n == 0 {
-                    (&body[2..], &[], false)
-                } else {
-                    // Non-zero atoms in legacy D0 style: route through normal path.
-                    let (rest, tab) = parse_dist_header_body(&body[1..], cache)?;
-                    (rest, tab, false)
-                }
-            }
-            TAG_FRAG_HEADER | TAG_FRAG_CONT => {
-                // A bare fragment tag (no preceding VERSION_MAGIC). Non-OTP
-                // wire shape; see the ETF_VERSION + FRAG arm below for the
-                // canonical OTP shape.
-                let is_header = body[0] == TAG_FRAG_HEADER;
-                // body[0] = tag; body[1..9] = seq_id; body[9..17] = frag_id
-                let (seq_id, frag_id) = frag_ids_from_body(&body[1..])?;
-                return Ok(DistEvent::FragmentFrame {
-                    seq_id,
-                    frag_id,
-                    is_header,
+    let (after_version_body, attab, has_version_prefix) = match body[0] {
+        TAG_PASSTHROUGH => {
+            // 'p' legacy pass-through: skip the tag; body[1] is the 131 prefix.
+            (&body[1..], &[][..], true)
+        }
+        ETF_VERSION if body.len() >= 2 && body[1] == TAG_DIST_HEADER => {
+            // OTP's native atom-cache format: [131, 'D', N, flags, refs, terms...].
+            // Per the OTP spec the control term is NOT preceded by a version byte.
+            let (rest, tab) = parse_dist_header_body(&body[2..], cache)?;
+            (rest, tab, false)
+        }
+        TAG_DIST_HEADER => {
+            // Legacy `'D'` at position 0 (no preceding 131).  Only valid for
+            // N = 0 in our implementation; non-zero atoms without a cache
+            // are a protocol error.
+            if body.len() < 2 {
+                return Err(DistError::BadFraming {
+                    reason: "distribution header truncated (need at least 2 bytes)",
                 });
             }
-            ETF_VERSION
-                if body.len() >= 2 && (body[1] == TAG_FRAG_HEADER || body[1] == TAG_FRAG_CONT) =>
-            {
-                // OTP's canonical fragment frame shape:
-                //   [VERSION_MAGIC(131), tag('E'/'F'), seq_id(8BE), frag_id(8BE), ...]
-                //
-                // When DFLAG_FRAGMENTS is negotiated (the v0.1 default) the
-                // reassembly arm in feed_bytes consumes these frames and emits
-                // a Message event with the rebuilt body; control only reaches
-                // this match arm when the flag was cleared by the caller or
-                // never negotiated.  Emit FragmentFrame rather than failing
-                // the connection with UnknownTag so a non-standard peer that
-                // ignores the negotiated flag set is logged, not torn down.
-                //
-                // OTP wire format: erts/emulator/beam/external.c:465-479
-                //   erts_encode_ext_dist_header_fragment: *ep++ = VERSION_MAGIC;
-                //   *ep++ = DIST_FRAG_CONT; put_int64(from, ep) [seq_id];
-                //   put_int64(fragment, ep) [frag_id].
-                // erts/emulator/beam/dist.h:211: ERTS_DIST_FRAGMENT_HEADER_SIZE
-                //   = 1 + 1 + 8 + 8 (magic, header, seq id, frag id).
-                let is_header = body[1] == TAG_FRAG_HEADER;
-                // body[0] = VERSION_MAGIC, body[1] = tag,
-                // body[2..10] = seq_id, body[10..18] = frag_id
-                let (seq_id, frag_id) = frag_ids_from_body(&body[2..])?;
-                return Ok(DistEvent::FragmentFrame {
-                    seq_id,
-                    frag_id,
-                    is_header,
-                });
-            }
-            ETF_VERSION => {
-                // 131 at byte 0 without 'D' at byte 1 (and not a fragment tag)
-                // is not a valid OTP distribution frame.  The authoritative
-                // shapes are 'p' (PASS_THROUGH) and [131, 'D', ...] (OTP
-                // native atom-cache path); bare ETF without a distribution
-                // header has no OTP authority.
-                // Reference: erts/emulator/beam/dist.c, erl_dist_protocol.md.
-                return Err(DistError::UnknownTag { tag: body[0] });
-            }
-            other => {
-                return Err(DistError::UnknownTag { tag: other });
-            }
-        };
+            let n = body[1] as usize;
+            let (rest, tab) = if n == 0 {
+                (&body[2..], &[][..])
+            } else {
+                // Non-zero atoms in legacy D0 style: route through normal path.
+                parse_dist_header_body(&body[1..], cache)?
+            };
+            (rest, tab, false)
+        }
+        TAG_FRAG_HEADER | TAG_FRAG_CONT => {
+            // A bare fragment tag (no preceding VERSION_MAGIC). Non-OTP
+            // wire shape; see the ETF_VERSION + FRAG arm below for the
+            // canonical OTP shape.
+            // body[0] = tag; body[1..9] = seq_id; body[9..17] = frag_id;
+            // body[17..] = payload
+            let (seq_id, frag_id) = frag_ids_from_body(&body[1..])?;
+            return Ok(ParsedFrame::Fragment(FragmentFrameParts {
+                seq_id,
+                frag_id,
+                is_header: body[0] == TAG_FRAG_HEADER,
+                payload: &body[FRAG_TAG_EXTENT..],
+            }));
+        }
+        ETF_VERSION
+            if body.len() >= 2 && (body[1] == TAG_FRAG_HEADER || body[1] == TAG_FRAG_CONT) =>
+        {
+            // OTP's canonical fragment frame shape:
+            //   [VERSION_MAGIC(131), tag('E'/'F'), seq_id(8BE), frag_id(8BE), ...]
+            //
+            // When DFLAG_FRAGMENTS is negotiated (the v0.1 default) the
+            // reassembly arm in feed_bytes consumes these frames and emits
+            // a Message event with the rebuilt body; control only reaches
+            // the skip path when the flag was cleared by the caller or
+            // never negotiated.  The frame is classified here rather than
+            // failing the connection with UnknownTag so a non-standard peer
+            // that ignores the negotiated flag set is logged, not torn down.
+            //
+            // OTP wire format: erts/emulator/beam/external.c:465-479
+            //   erts_encode_ext_dist_header_fragment: *ep++ = VERSION_MAGIC;
+            //   *ep++ = DIST_FRAG_CONT; put_int64(from, ep) [seq_id];
+            //   put_int64(fragment, ep) [frag_id].
+            // erts/emulator/beam/dist.h:211: ERTS_DIST_FRAGMENT_HEADER_SIZE
+            //   = 1 + 1 + 8 + 8 (magic, header, seq id, frag id).
+            // body[0] = VERSION_MAGIC, body[1] = tag,
+            // body[2..10] = seq_id, body[10..18] = frag_id, body[18..] = payload
+            let (seq_id, frag_id) = frag_ids_from_body(&body[2..])?;
+            return Ok(ParsedFrame::Fragment(FragmentFrameParts {
+                seq_id,
+                frag_id,
+                is_header: body[1] == TAG_FRAG_HEADER,
+                payload: &body[FRAG_TAG_EXTENT_WITH_VERSION..],
+            }));
+        }
+        ETF_VERSION => {
+            // 131 at byte 0 without 'D' at byte 1 (and not a fragment tag)
+            // is not a valid OTP distribution frame.  The authoritative
+            // shapes are 'p' (PASS_THROUGH) and [131, 'D', ...] (OTP
+            // native atom-cache path); bare ETF without a distribution
+            // header has no OTP authority.
+            // Reference: erts/emulator/beam/dist.c, erl_dist_protocol.md.
+            return Err(DistError::UnknownTag { tag: body[0] });
+        }
+        other => {
+            return Err(DistError::UnknownTag { tag: other });
+        }
+    };
 
     // Strip the ETF version byte (131) when the path includes one.
     // The native 'D' atom-cache path omits this byte per the OTP ETF spec.
     let after_version: &[u8] = if has_version_prefix {
-        if payload_start.is_empty() {
+        if after_version_body.is_empty() {
             return Err(DistError::BadFraming {
                 reason: "missing ETF version byte before control tuple",
             });
         }
-        if payload_start[0] != ETF_VERSION {
+        if after_version_body[0] != ETF_VERSION {
             return Err(DistError::BadFraming {
                 reason: "expected ETF version byte (131) before control tuple",
             });
         }
-        &payload_start[1..]
+        &after_version_body[1..]
     } else {
-        payload_start
+        after_version_body
     };
 
-    // Decode the control tuple.  When an attab is present, use the
-    // resolving decoder so ATOM_CACHE_REF bytes (both top-level and inside
-    // compound terms like Pid.node) are replaced inline with concrete atoms.
+    Ok(ParsedFrame::Control {
+        after_version,
+        attab,
+        has_version_prefix,
+    })
+}
+
+/// Decode a [`ParsedFrame::Control`] body into a [`DistEvent`].
+///
+/// `after_version` holds the control tuple (and optional payload term)
+/// after any ETF version byte. When an attab is present, the resolving
+/// decoder is used so ATOM_CACHE_REF bytes (both top-level and inside
+/// compound terms like Pid.node) are replaced inline with concrete atoms.
+fn decode_control_frame(
+    after_version: &[u8],
+    attab: &[Atom],
+    has_version_prefix: bool,
+) -> Result<DistEvent, DistError> {
+    // Decode the control tuple.
     let (control_term, remainder) = if attab.is_empty() {
         decode_term(after_version).map_err(|e| DistError::EtfDecode { source: e })?
     } else {

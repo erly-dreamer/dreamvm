@@ -5692,6 +5692,183 @@ fn fragment_round_trip_identity_over_64kib() {
 }
 
 // ---------------------------------------------------------------------------
+// Tests: fragment admission bounds and custody retirement
+//
+// The reassembler owns retained memory for every in-flight fragment
+// sequence. These tests pin the admission bounds (fragment-counter domain,
+// open-sequence count, aggregate retained bytes), the per-shape payload
+// extents, and the retirement of all retained storage at a fatal error.
+// ---------------------------------------------------------------------------
+
+/// Build a bare-tag fragment frame body (no VERSION_MAGIC prefix):
+/// tag(1) + seq_id(8 BE) + frag_id(8 BE) + payload.
+fn bare_frag_frame(tag: u8, seq_id: u64, frag_id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(tag);
+    body.extend_from_slice(&seq_id.to_be_bytes());
+    body.extend_from_slice(&frag_id.to_be_bytes());
+    body.extend_from_slice(payload);
+    dist_frame(&body)
+}
+
+/// A DIST_FRAG_HEADER whose fragment counter is zero has no successor
+/// state (OTP's counter counts down N..=1) and must surface as a fatal
+/// framing error, not as counter arithmetic on an out-of-domain value.
+#[test]
+fn fragment_header_zero_counter_is_fatal() {
+    let header = frag_frame(b'E', 9, 0, &[0u8; 4]);
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&header);
+
+    assert_eq!(events.len(), 1, "expected one BadFrame, got: {events:?}");
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::BadFraming { reason },
+        } => {
+            assert!(
+                reason.contains("zero"),
+                "reason should name the zero counter, got: {reason:?}"
+            );
+        }
+        other => panic!("expected BadFrame(BadFraming), got {other:?}"),
+    }
+    assert!(
+        conn.is_failed(),
+        "a zero fragment counter must fail the connection"
+    );
+}
+
+/// Open fragment sequences are bounded: admitting one header past the cap
+/// is a fatal framing error, not unbounded retained state.
+#[test]
+fn fragment_open_sequence_count_is_capped() {
+    // Each minimal header buffers a single payload byte (the zero-atom
+    // distribution-header count byte).
+    let minimal_header = |seq: u64| frag_frame(b'E', seq, 2, &[0u8; 1]);
+
+    let mut conn = make_connection_via_handshake();
+    for seq in 0..1024u64 {
+        let events = conn.feed_bytes(&minimal_header(seq));
+        assert!(
+            events.is_empty() && !conn.is_failed(),
+            "header {seq} below the cap must buffer silently, got: {events:?}"
+        );
+    }
+
+    let events = conn.feed_bytes(&minimal_header(1024));
+    assert_eq!(events.len(), 1, "expected one BadFrame, got: {events:?}");
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::BadFraming { reason },
+        } => {
+            assert!(
+                reason.contains("too many in-flight fragment sequences"),
+                "reason should name the sequence cap, got: {reason:?}"
+            );
+        }
+        other => panic!("expected BadFrame(BadFraming), got {other:?}"),
+    }
+    assert!(conn.is_failed(), "the sequence cap must fail the connection");
+}
+
+/// Retained fragment bytes are bounded in aggregate across sequences:
+/// admitting storage past the budget is a fatal
+/// `FrameLengthExceedsCap`, independent of the per-frame cap.
+#[test]
+fn fragment_aggregate_bytes_are_capped() {
+    // 65 headers x 1 MiB payload exceeds the 64 MiB aggregate budget while
+    // every individual frame stays far below the per-frame cap.
+    const PAYLOAD: usize = 1024 * 1024;
+    let mut chunk = vec![0u8; PAYLOAD];
+    chunk[0] = 0x00; // NumberOfAtomCacheRefs = 0
+    let header = |seq: u64| frag_frame(b'E', seq, 2, &chunk);
+
+    let mut conn = make_connection_via_handshake();
+    for seq in 0..64u64 {
+        let events = conn.feed_bytes(&header(seq));
+        assert!(
+            events.is_empty() && !conn.is_failed(),
+            "header {seq} below the budget must buffer silently, got: {events:?}"
+        );
+    }
+
+    let events = conn.feed_bytes(&header(64));
+    assert_eq!(events.len(), 1, "expected one BadFrame, got: {events:?}");
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::FrameLengthExceedsCap { .. },
+        } => {}
+        other => panic!("expected FrameLengthExceedsCap, got {other:?}"),
+    }
+    assert!(conn.is_failed(), "the byte budget must fail the connection");
+}
+
+/// The bare-tag fragment shape (no VERSION_MAGIC) has a payload extent one
+/// byte shorter than the canonical shape. A negotiated connection must
+/// reassemble it using its own extent, not the canonical offset.
+#[test]
+fn bare_tag_fragment_frames_reassemble_with_own_extent() {
+    let to = make_pid("receiver@host", 2, 0, 1);
+
+    // Reassembled body layout on the 'D' path: control tuple bytes (no
+    // version byte) followed by the payload term bytes (no version byte).
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(2),
+        Term::Atom(Atom::from_utf8(b"").expect("empty atom is valid")),
+        Term::Pid(to.clone()),
+    ]);
+    let mut header_payload = vec![0u8]; // NumberOfAtomCacheRefs = 0
+    encode_term(&control, &mut header_payload);
+    let message = Term::SmallInteger(42);
+    let mut cont_payload = Vec::new();
+    encode_term(&message, &mut cont_payload);
+
+    let header = bare_frag_frame(b'E', 11, 2, &header_payload);
+    let cont = bare_frag_frame(b'F', 11, 1, &cont_payload);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&[header, cont].concat());
+
+    assert_eq!(events.len(), 1, "expected one reassembled event: {events:?}");
+    match &events[0] {
+        DistEvent::Message(m) => match m.as_ref() {
+            DistMessage::Send { to: msg_to, message: msg, .. } => {
+                assert_eq!(msg_to, &to);
+                assert_eq!(msg, &message);
+            }
+            other => panic!("expected Send, got {other:?}"),
+        },
+        other => panic!("expected Message, got {other:?}"),
+    }
+    assert!(!conn.is_failed(), "bare-tag reassembly must not fail");
+}
+
+/// A fatal error anywhere in the stream retires every in-flight fragment
+/// buffer, not just the offending sequence: nothing survives the terminal
+/// transition.
+#[test]
+fn fatal_error_retires_all_fragment_storage() {
+    // Open one sequence (header alone, frag_id 2 > 1), then feed an
+    // unrelated malformed ordinary frame.
+    let header = frag_frame(b'E', 21, 2, &[0u8; 8]);
+    let garbage = dist_frame(&[0xFF]);
+
+    let mut conn = make_connection_via_handshake();
+    let events_h = conn.feed_bytes(&header);
+    assert!(events_h.is_empty(), "header must buffer silently");
+
+    let events_g = conn.feed_bytes(&garbage);
+    assert_eq!(events_g.len(), 1, "expected one BadFrame: {events_g:?}");
+    assert!(conn.is_failed());
+
+    let debug = format!("{conn:?}");
+    assert!(
+        debug.contains("fragment_bufs_len: 0"),
+        "all fragment storage must be retired on failure, got: {debug}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Tests: under-tested DistError variants
 //
 // These exercise the connection-level error variants that the rest of the
