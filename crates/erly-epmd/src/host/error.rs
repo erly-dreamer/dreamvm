@@ -3,9 +3,10 @@
 //! The daemon trusts authenticated-peer framing (per the erly trust
 //! model: protocol crates surface decode errors as typed values, never
 //! panics). A malformed request frame produces a [`RequestError`]; the
-//! tokio driver maps that onto OTP's "silently drop and keep reading"
-//! behaviour (`epmd_srv.c:do_request` `return`s on every malformed input
-//! without replying).
+//! tokio driver answers it the way OTP answers a request it cannot
+//! serve: no reply, and the connection is closed
+//! (`epmd_srv.c::do_request` `return`s on malformed input without
+//! replying, and the caller closes the socket).
 
 use std::fmt;
 

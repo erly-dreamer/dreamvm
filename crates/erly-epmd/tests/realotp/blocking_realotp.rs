@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `erly-epmd-blocking`.
+//! Real-OTP integration tests for the blocking client.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p erly-epmd-blocking --test realotp
+//!   cargo test -p erly-epmd --test realotp --features blocking
 //!
 //! Requires `epmd` on PATH (from the `mise.toml`-pinned OTP toolchain).
 //! If the binary is absent the test prints a hint and returns without failing.

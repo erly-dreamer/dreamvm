@@ -1,4 +1,4 @@
-# cookie_oracle.toml -- committed differential oracle for erly-cookie
+# cookie_oracle.toml -- committed differential oracle for the cookie module
 #
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-cookie-oracle

@@ -16,6 +16,12 @@ pub enum EpmdHostError {
         /// The underlying I/O error.
         source: io::Error,
     },
+    /// Querying the listener's own bound address failed.
+    #[error("failed to query the bound EPMD address: {source}")]
+    LocalAddress {
+        /// The underlying I/O error.
+        source: io::Error,
+    },
     /// Accepting a connection failed.
     #[error("failed to accept EPMD connection: {source}")]
     Accept {

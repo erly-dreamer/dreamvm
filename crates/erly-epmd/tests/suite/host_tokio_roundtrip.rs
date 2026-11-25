@@ -1,5 +1,6 @@
-//! End-to-end round-trip: the real `erly-epmd-tokio` CLIENT drives our
-//! `erly-epmd-host-tokio` daemon over a real loopback TCP connection.
+//! End-to-end round-trip: the real tokio CLIENT (`erly_epmd::tokio::
+//! EpmdClient`) drives our `erly_epmd::tokio::EpmdHost` daemon over a
+//! real loopback TCP connection.
 //!
 //! This is the strongest available proof of OTP-faithfulness short of an
 //! OTP node: the client crate is independently pinned to OTP's wire bytes

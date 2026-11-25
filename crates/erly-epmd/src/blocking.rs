@@ -41,14 +41,14 @@
 //!
 //! EPMD is the Erlang Port Mapper Daemon: a small name service every BEAM
 //! node registers with on startup. Peers consult it to discover another
-//! node's distribution port by name. This crate is the blocking Rust
+//! node's distribution port by name. This module is the blocking Rust
 //! equivalent of OTP's `erl_epmd` client functions, returning typed
 //! replies ([`NamesResponse`], [`PortResponse`], an [`EpmdRegistration`]
 //! handle) rather than raw bytes.
 //!
-//! If you need async, use `erly-epmd-tokio`. If you want to drive the
-//! wire shapes yourself over a custom transport, use the [`crate`]
-//! codec directly.
+//! If you need async, use [`crate::tokio`] (`feature = "tokio"`). If
+//! you want to drive the wire shapes yourself over a custom transport,
+//! use the [`crate`] codec directly.
 //!
 //! ## Main entry points
 //!
@@ -66,9 +66,10 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-epmd` - the sans-io codec this crate drives. Use it directly
+//! - [`crate`] - the sans-io codec this module drives. Use it directly
 //!   if you own the transport.
-//! - `erly-epmd-tokio` - async tokio sibling with the same API shape.
+//! - [`crate::tokio`] (`feature = "tokio"`) - async sibling with the same
+//!   API shape.
 //!
 //! ## Runtime stance
 //!
@@ -363,7 +364,7 @@ impl fmt::Display for CloseStage {
     }
 }
 
-/// Errors returned by the `erly-epmd-blocking` adapter.
+/// Errors returned by the blocking adapter.
 #[derive(Debug)]
 pub enum EpmdBlockingError {
     /// DNS / address resolution failed for `host`.

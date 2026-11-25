@@ -4,7 +4,7 @@
 //! Bind the EPMD port, accept connections, and drive the sans-io daemon
 //! from [`crate::host`]: each connection reads length-prefixed
 //! request frames, the daemon turns them into reply bytes plus a
-//! connection directive, and this crate honours the directive. That
+//! connection directive, and this module honours the directive. That
 //! includes EPMD's defining behaviour: **a node stays registered only for
 //! as long as its registration connection stays open, and closing that
 //! connection unregisters the node.**
@@ -20,11 +20,12 @@
 //! let host = EpmdHost::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 4369))).await?;
 //! let _addr = host.local_addr()?;
 //!
-//! // Drive the accept loop on a task. `serve` returns when an honoured
-//! // KILL_REQ stops the daemon, or when the returned future is dropped.
-//! ::tokio::spawn(async move {
-//!     let _ = host.serve().await;
-//! });
+//! // Drive the accept loop on a task and keep the handle.
+//! let server = ::tokio::spawn(host.serve());
+//!
+//! // On shutdown, join the task: an accept failure surfaces here,
+//! // and an honoured KILL_REQ makes `serve` return `Ok`.
+//! server.await??;
 //! # Ok(())
 //! # }
 //! ```
@@ -36,7 +37,7 @@
 //! listen port, and protocol version. When one node wants to talk to
 //! another, it asks EPMD for the target's port, the same role DNS plays
 //! for hostnames but for Erlang node names. OTP ships an `epmd` binary
-//! that does this job; this crate is its Rust-side equivalent, so a tool
+//! that does this job; this module is its Rust-side equivalent, so a tool
 //! that embeds a BEAM node can run an EPMD in-process instead of relying
 //! on a system-installed daemon.
 //!
@@ -48,7 +49,7 @@
 //!
 //! The daemon logic (request decoding, the registration table, reply
 //! encoding) lives in [`crate::host`] and is runtime-neutral.
-//! This crate is the tokio I/O driver that frames requests, shares the
+//! This module is the tokio I/O driver that frames requests, shares the
 //! daemon across connection tasks behind a mutex, and enforces EPMD's
 //! local-peer rules: registration, stop, and kill requests are served
 //! only to loopback peers, while port-please and names are served to any
@@ -65,13 +66,15 @@
 //!   counter, matching OTP's use of the current time.
 //! - [`EpmdHostError`] - typed errors for bind and accept failures.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
-//! - `erly-epmd-host-core` - the sans-io daemon this crate drives. Use it
-//!   directly if you own the transport.
-//! - `erly-epmd-tokio` - the async EPMD *client*: register a node, look
-//!   up a peer, list the table, ask the daemon to stop.
-//! - `erly-epmd` - the sans-io EPMD client codec.
+//! - [`crate::host`] (`feature = "host"`) - the sans-io daemon this
+//!   module drives. Use it directly if you own the transport.
+//! - [`crate::tokio::EpmdClient`] (`feature = "tokio"`) - the async EPMD
+//!   *client*: register a node, look up a peer, list the table, ask the
+//!   daemon to stop.
+//! - `blocking` (`feature = "blocking"`) - the synchronous client over
+//!   `std::net` TCP.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -96,7 +99,7 @@
 //! or an error end the registration instead, as OTP's kept-socket
 //! handling does.
 //!
-//! This crate is purely the I/O driver: it adds no protocol of its own.
+//! This module is purely the I/O driver: it adds no protocol of its own.
 //! It inherits the sans-io daemon's out-of-scope set ([`crate::host`]), so
 //! it does not serve `DUMP_REQ`, does not support TLS, and does not
 //! implement OTP's brutal-kill relaxed mode.
@@ -114,8 +117,8 @@ use ::tokio::net::{TcpListener, TcpStream};
 use ::tokio::sync::{Mutex, Notify, mpsc};
 
 use crate::host::{
-    ConnDirective, ConnId, CreationClock, EPMD_PORT, EpmdDaemon, MAX_REQUEST_BODY, PACKET_TIMEOUT,
-    Request, decode_request,
+    ConnDirective, ConnId, CreationClock, EpmdDaemon, MAX_REQUEST_BODY, PACKET_TIMEOUT, Request,
+    decode_request,
 };
 
 pub use super::host_error::EpmdHostError;
@@ -229,9 +232,14 @@ impl EpmdHost {
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|source| EpmdHostError::Bind { addr, source })?;
-        // The daemon echoes its own listen port in NAMES_RESP; use the
-        // actually-bound port (matters for the ephemeral-port test case).
-        let listen_port = listener.local_addr().map(|a| a.port()).unwrap_or(EPMD_PORT);
+        // The daemon echoes its own listen port in NAMES_RESP; the
+        // actually-bound port is the only authority (matters for the
+        // ephemeral-port case). A failed address query is a failure to
+        // know what we are serving, not a fallback situation.
+        let listen_port = listener
+            .local_addr()
+            .map_err(|source| EpmdHostError::LocalAddress { source })?
+            .port();
         let shared = Arc::new(Shared {
             daemon: Mutex::new(EpmdDaemon::new(listen_port, WallClock)),
             closers: Mutex::new(HashMap::new()),
@@ -267,7 +275,7 @@ impl EpmdHost {
     pub fn local_addr(&self) -> Result<SocketAddr, EpmdHostError> {
         self.listener
             .local_addr()
-            .map_err(|source| EpmdHostError::Accept { source })
+            .map_err(|source| EpmdHostError::LocalAddress { source })
     }
 
     /// Run the accept loop until an honoured `KILL_REQ` stops the server.

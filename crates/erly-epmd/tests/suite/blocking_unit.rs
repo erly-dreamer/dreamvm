@@ -1,4 +1,4 @@
-//! Unit tests for `erly-epmd-blocking`.
+//! Unit tests for the blocking client (`erly_epmd::blocking`).
 //!
 //! Uses an in-process scripted-EPMD harness: a `TcpListener` bound to
 //! `127.0.0.1:0` that accepts one connection per test, reads the client

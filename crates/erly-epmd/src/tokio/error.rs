@@ -38,7 +38,7 @@ impl std::fmt::Display for TimeoutStage {
     }
 }
 
-/// Errors returned by the `erly-epmd-tokio` adapter.
+/// Errors returned by the tokio adapter.
 #[derive(Debug, Error)]
 pub enum EpmdTokioError {
     /// TCP connect to the EPMD daemon failed.

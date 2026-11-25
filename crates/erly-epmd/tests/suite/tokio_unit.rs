@@ -1,4 +1,4 @@
-//! Unit tests for `erly-epmd-tokio`.
+//! Unit tests for the tokio client (`erly_epmd::tokio::EpmdClient`).
 //!
 //! Uses an in-process scripted-EPMD harness: a `TcpListener` bound to
 //! `127.0.0.1:0` that accepts one connection per test, reads the client
@@ -669,7 +669,7 @@ async fn register_reply_close_after_tag_is_mid_reply() {
 
 // ---------------------------------------------------------------------------
 // ConnectionReset is mapped to typed Closed (sibling-drift parity with
-// erly-epmd-blocking)
+// the blocking adapter)
 // ---------------------------------------------------------------------------
 
 /// Force a TCP RST on drop by setting SO_LINGER to {on=1, linger=0}. This

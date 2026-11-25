@@ -1,17 +1,16 @@
-//! Real-OTP integration tests for `erly-epmd-tokio`.
+//! Real-OTP integration tests for the tokio client.
 //!
 //! Tests self-skip when `epmd` is absent on PATH. Run directly:
-//!   cargo test -p erly-epmd-tokio --test realotp
+//!   cargo test -p erly-epmd --test realotp --features tokio
 //!
 //! Requires `epmd` on PATH (from the `mise.toml`-pinned OTP toolchain).
 //! If the binary is absent the tests print a hint and return without failing.
 //!
-//! Per ADR 0016's adapter-crate carve-out: adapter crates do not commit
-//! oracle files. The live-differential surface is this test. The tokio
-//! adapter drives the same `erly-epmd` sans-io state machine as
-//! `erly-epmd-blocking`; correctness of the codec is established by
-//! `erly-epmd`'s own oracle. This file confirms that the tokio I/O wiring
-//! delivers the same lifecycle outcomes as the blocking sibling.
+//! The live-differential surface is this test. The tokio adapter drives
+//! the same sans-io state machine as the blocking adapter; correctness
+//! of the codec is established by the crate's own oracle. This file
+//! confirms that the tokio I/O wiring delivers the same lifecycle
+//! outcomes as the blocking sibling.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command};
@@ -140,8 +139,8 @@ fn epmd_available() -> bool {
 /// Full lifecycle: register -> port_please -> names -> drop -> names -> kill.
 ///
 /// Mirrors `register_port_please_names_kill_lifecycle` in
-/// `erly-epmd-blocking/tests/realotp.rs`, confirming the tokio adapter
-/// produces identical results against the same live daemon.
+/// `blocking_realotp.rs`, confirming the tokio adapter produces
+/// identical results against the same live daemon.
 #[tokio::test]
 async fn register_port_please_names_kill_lifecycle() {
     if !epmd_available() {

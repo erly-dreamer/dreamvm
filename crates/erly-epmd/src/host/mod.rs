@@ -56,7 +56,7 @@
 //! as long as its registration TCP connection stays open; closing that
 //! connection unregisters the node.
 //!
-//! **Sans-io** means this crate takes decoded requests in and gives
+//! **Sans-io** means this module takes decoded requests in and gives
 //! reply bytes out, with no socket, no runtime, and no internal
 //! threads. Your code accepts connections, reads frames, feeds the
 //! daemon, and writes replies. The benefit is runtime neutrality: the
@@ -81,10 +81,11 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-epmd` - the client-side codec. Encodes requests and decodes
+//! - [`crate`] - the client-side codec. Encodes requests and decodes
 //!   responses; this daemon is its server-side counterpart.
-//! - `erly-epmd-host-tokio` - ready-made tokio driver that accepts TCP
-//!   connections, frames requests, and drives this daemon.
+//! - [`crate::tokio::EpmdHost`] (`features = ["host", "tokio"]`) -
+//!   ready-made tokio driver that accepts TCP connections, frames
+//!   requests, and drives this daemon.
 //!
 //! ## Runtime stance
 //!

@@ -40,14 +40,14 @@
 //!
 //! EPMD is the Erlang Port Mapper Daemon: a small name service every BEAM
 //! node registers with on startup. Peers consult it to discover another
-//! node's distribution port by name. This crate is the async Rust
+//! node's distribution port by name. This module is the async Rust
 //! equivalent of OTP's `erl_epmd` client functions, returning typed replies
 //! ([`NamesResponse`], [`PortResponse`], an [`EpmdRegistration`] handle)
 //! rather than raw bytes.
 //!
-//! If you need blocking I/O, use `erly-epmd-blocking`. If you want to drive
-//! the wire shapes yourself over a custom transport, use the [`crate`]
-//! codec directly.
+//! If you need blocking I/O, use [`crate::blocking`] (`feature =
+//! "blocking"`). If you want to drive the wire shapes yourself over a
+//! custom transport, use the [`crate`] codec directly.
 //!
 //! ## Main entry points
 //!
@@ -68,10 +68,10 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-epmd` - the sans-io codec this crate drives. Use it directly if
+//! - [`crate`] - the sans-io codec this module drives. Use it directly if
 //!   you own the transport.
-//! - `erly-epmd-blocking` - blocking sibling with the same transactions over
-//!   `std::net`.
+//! - [`crate::blocking`] (`feature = "blocking"`) - blocking sibling with
+//!   the same transactions over `std::net`.
 //!
 //! ## Runtime stance
 //!

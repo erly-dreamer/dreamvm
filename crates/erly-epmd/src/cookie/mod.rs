@@ -12,7 +12,7 @@
 //! ```
 //! use std::fs;
 //!
-//! let path = std::env::temp_dir().join("erly-cookie-doctest.txt");
+//! let path = std::env::temp_dir().join("erly-epmd-cookie-doctest.txt");
 //! fs::write(&path, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ\n").unwrap();
 //!
 //! #[cfg(unix)]
@@ -82,7 +82,7 @@
 //!
 //! - [`erly_symbols`] - the [`erly_symbols::Atom`] type [`Cookie`]
 //!   wraps.
-//! - `erly-erldist` - the distribution protocol codec; consumes the
+//! - `erly-dist` - the distribution protocol codec; consumes the
 //!   cookie atom during the handshake.
 //!
 //! ## Runtime stance and limitations
