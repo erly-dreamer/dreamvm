@@ -153,6 +153,36 @@ fn sequential_tracer_decodes_port() {
 }
 
 #[test]
+fn sequential_tracer_decodes_tracer_module() {
+    // seq_trace:set_system_tracer/1 accepts `{Module, State}`; reading the
+    // flag back reports the same pair inside the sequential_tracer wrapper.
+    let reply = Term::Tuple(vec![
+        atom_term("sequential_tracer"),
+        Term::Tuple(vec![atom_term("my_tracer"), Term::Integer(7)]),
+    ]);
+    let value = parse_system_info_reply(reply, SystemInfoKey::SequentialTracer, SYSTEM_INFO)
+        .expect("tracer-module sequential_tracer");
+    assert_eq!(
+        value,
+        SystemInfoValue::SequentialTracer(SequentialTracer::TracerModule {
+            module: atom("my_tracer"),
+            state: Term::Integer(7),
+        })
+    );
+}
+
+#[test]
+fn sequential_tracer_rejects_non_atom_tracer_module() {
+    let reply = Term::Tuple(vec![
+        atom_term("sequential_tracer"),
+        Term::Tuple(vec![Term::Integer(3), Term::Integer(7)]),
+    ]);
+    let err =
+        parse_system_info_reply(reply, SystemInfoKey::SequentialTracer, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
 fn sequential_tracer_rejects_wrong_tuple_tag() {
     let reply = Term::Tuple(vec![atom_term("tracer"), atom_term("false")]);
     let err =

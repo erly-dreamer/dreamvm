@@ -249,7 +249,7 @@ fn system_flag_value_to_term(flag: &SystemFlag) -> Result<Term, SystemInfoError>
         SystemFlag::MinHeapSize(n) | SystemFlag::MinBinVHeapSize(n) => {
             Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?)
         }
-        SystemFlag::MaxHeapSize(value) => max_heap_size_to_term(value, flag.flag_name())?,
+        SystemFlag::MaxHeapSize(value) => max_heap_size_to_term(value),
         SystemFlag::SchedulerWallTime(b) => {
             Term::Atom(Atom::known(if *b { "true" } else { "false" }))
         }
@@ -268,23 +268,17 @@ fn system_flag_value_to_term(flag: &SystemFlag) -> Result<Term, SystemInfoError>
     Ok(term)
 }
 
-fn max_heap_size_to_term(
-    value: &MaxHeapSize,
-    flag_name: &'static str,
-) -> Result<Term, SystemInfoError> {
+fn max_heap_size_to_term(value: &MaxHeapSize) -> Term {
     match value {
-        MaxHeapSize::Size(size) => Ok(Term::Integer(u32_to_flag_i32(*size, flag_name)?)),
-        MaxHeapSize::Options(options) => max_heap_size_options_to_term(options, flag_name),
+        MaxHeapSize::Size(size) => u64_to_nonneg_integer_term(*size),
+        MaxHeapSize::Options(options) => max_heap_size_options_to_term(options),
     }
 }
 
-fn max_heap_size_options_to_term(
-    options: &MaxHeapSizeOptions,
-    flag_name: &'static str,
-) -> Result<Term, SystemInfoError> {
+fn max_heap_size_options_to_term(options: &MaxHeapSizeOptions) -> Term {
     let mut pairs = vec![(
         Term::Atom(Atom::known("size")),
-        Term::Integer(u32_to_flag_i32(options.size, flag_name)?),
+        u64_to_nonneg_integer_term(options.size),
     )];
     for (name, value) in [
         ("kill", options.kill),
@@ -298,37 +292,52 @@ fn max_heap_size_options_to_term(
             ));
         }
     }
-    Ok(Term::Map(pairs))
+    Term::Map(pairs)
 }
 
 /// Encode a `non_neg_integer()` u32 flag value as the most compact integer term.
 ///
-/// Values that fit in `i32` use `Term::Integer`; values above `i32::MAX`
-/// use `Term::BigInt` with little-endian base-256 digits (SMALL_BIG_EXT
-/// on the wire). OTP's `system_flag/2` BIF accepts both shapes for flags
-/// declared `non_neg_integer()` (`backtrace_depth`, `fullsweep_after`,
+/// Delegates to [`u64_to_nonneg_integer_term`]: values that fit in
+/// `i32` use `Term::Integer`; values above `i32::MAX` use `Term::BigInt`
+/// with little-endian base-256 digits (SMALL_BIG_EXT on the wire). OTP's
+/// `system_flag/2` BIF accepts both shapes for flags declared
+/// `non_neg_integer()` (`backtrace_depth`, `fullsweep_after`,
 /// `trace_control_word`).
 fn u32_to_nonneg_integer_term(n: u32) -> Term {
-    match i32::try_from(n) {
-        Ok(i) => Term::Integer(i),
-        Err(_) => {
-            // Any u32 > i32::MAX has a non-zero high byte (bit 31 is set),
-            // so the full 4-byte little-endian representation has no trailing
-            // zero bytes to strip. Use all four bytes directly.
-            Term::BigInt(BigInt {
-                sign: Sign::Positive,
-                digits: n.to_le_bytes().to_vec(),
-            })
-        }
-    }
+    u64_to_nonneg_integer_term(u64::from(n))
 }
 
 /// Guard a u32 flag value against overflow into i32.
 ///
 /// Used for flags whose OTP-level contract caps the accepted range at or
-/// below `i32::MAX` (heap sizing flags, scheduler counts, and the outstanding
-/// system request limit). Values above `i32::MAX` are
-/// rejected rather than silently wrapped to a negative integer on the wire.
+/// below `i32::MAX` (`min_heap_size`, `min_bin_vheap_size`, scheduler
+/// counts, and the outstanding system request limit). Values above
+/// `i32::MAX` are rejected rather than silently wrapped to a negative
+/// integer on the wire.
 fn u32_to_flag_i32(n: u32, flag: &'static str) -> Result<i32, SystemInfoError> {
     i32::try_from(n).map_err(|_| SystemInfoError::FlagValueOverflow { flag, value: n })
+}
+
+/// Encode a non-negative `u64` as the most compact integer term.
+///
+/// Values that fit in `i32` use `Term::Integer`; larger values use
+/// `Term::BigInt` with the minimal little-endian base-256 digit string
+/// (SMALL_BIG_EXT on the wire). OTP's external-term reader normalizes
+/// a bignum magnitude that fits a native small integer, so peers see
+/// the same value that was set. Used for `max_heap_size`, whose
+/// accepted range and reported previous policies exceed `u32`.
+fn u64_to_nonneg_integer_term(n: u64) -> Term {
+    match i32::try_from(n) {
+        Ok(i) => Term::Integer(i),
+        Err(_) => {
+            let mut digits = n.to_le_bytes().to_vec();
+            while digits.last() == Some(&0) {
+                digits.pop();
+            }
+            Term::BigInt(BigInt {
+                sign: Sign::Positive,
+                digits,
+            })
+        }
+    }
 }

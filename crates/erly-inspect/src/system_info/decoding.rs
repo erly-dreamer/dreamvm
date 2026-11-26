@@ -434,6 +434,20 @@ pub fn parse_system_info_reply(
                 Term::Atom(atom) if atom.as_str() == "false" => SequentialTracer::Disabled,
                 Term::Pid(pid) => SequentialTracer::Pid(pid.clone()),
                 Term::Port(port) => SequentialTracer::Port(port.clone()),
+                // A loaded tracer module: `{Module, State}` per
+                // `seq_trace:set_system_tracer/1`, with the state carried
+                // opaquely.
+                Term::Tuple(elements)
+                    if elements.len() == 2 && matches!(&elements[0], Term::Atom(_)) =>
+                {
+                    let Term::Atom(module) = &elements[0] else {
+                        unreachable!("checked atom above");
+                    };
+                    SequentialTracer::TracerModule {
+                        module: module.clone(),
+                        state: elements[1].clone(),
+                    }
+                }
                 other => {
                     return Err(SystemInfoError::DecodeKey {
                         call,

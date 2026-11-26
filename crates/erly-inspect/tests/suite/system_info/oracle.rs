@@ -208,6 +208,7 @@ fn assert_system_info(entry: &Entry, reply: Term) {
                         SequentialTracer::Disabled
                             | SequentialTracer::Pid(_)
                             | SequentialTracer::Port(_)
+                            | SequentialTracer::TracerModule { .. }
                     )
                 ),
                 "{}: unexpected sequential tracer: {val:?}",

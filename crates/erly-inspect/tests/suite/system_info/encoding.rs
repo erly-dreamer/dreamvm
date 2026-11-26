@@ -1338,20 +1338,14 @@ fn system_flag_time_offset_finalizes() {
 
 #[test]
 fn heap_size_flags_reject_values_that_are_not_otp_small_integers() {
+    // min_heap_size / min_bin_vheap_size are guarded at i32. max_heap_size
+    // is not: its accepted range and reported previous policies exceed
+    // i32 and encode as BigInt (see the lossless-encoding tests below).
     let values = [
         SystemFlag::MinHeapSize(i32::MAX as u32 + 1),
         SystemFlag::MinBinVHeapSize(i32::MAX as u32 + 1),
-        SystemFlag::MaxHeapSize(MaxHeapSize::Size(i32::MAX as u32 + 1)),
-        SystemFlag::MaxHeapSize(MaxHeapSize::Options(MaxHeapSizeOptions::new(
-            i32::MAX as u32 + 1,
-        ))),
     ];
-    let expected_flags = [
-        "min_heap_size",
-        "min_bin_vheap_size",
-        "max_heap_size",
-        "max_heap_size",
-    ];
+    let expected_flags = ["min_heap_size", "min_bin_vheap_size"];
     for (flag, expected_flag) in values.into_iter().zip(expected_flags) {
         let err = encode_system_flag_call(&flag).unwrap_err();
         assert!(matches!(
@@ -1362,6 +1356,44 @@ fn heap_size_flags_reject_values_that_are_not_otp_small_integers() {
             } if flag == expected_flag && value == i32::MAX as u32 + 1
         ));
     }
+}
+
+#[test]
+fn system_flag_max_heap_size_above_u32_encodes_losslessly() {
+    // A live OTP 29 peer accepts and reports sizes well above the u32
+    // range (verified up to 2^58); the setter reply must round-trip
+    // through the typed API. 2^32 encodes as SMALL_BIG_EXT little-endian.
+    let env = encode_system_flag_call(&SystemFlag::MaxHeapSize(MaxHeapSize::Size(4_294_967_296)))
+        .unwrap();
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("max_heap_size"));
+    assert_eq!(
+        val,
+        &Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0x00, 0x00, 0x00, 0x00, 0x01],
+        }),
+        "expected BigInt for 2^32, got {val:?}"
+    );
+}
+
+#[test]
+fn system_flag_max_heap_size_map_above_u32_encodes_losslessly() {
+    let env = encode_system_flag_call(&SystemFlag::MaxHeapSize(MaxHeapSize::Options(
+        MaxHeapSizeOptions::new(1_152_921_504_606_846_976),
+    )))
+    .unwrap();
+    let (_, val) = two_args(&env);
+    assert_eq!(
+        val,
+        &Term::Map(vec![(
+            atom_term("size"),
+            Term::BigInt(BigInt {
+                sign: Sign::Positive,
+                digits: 1_152_921_504_606_846_976u64.to_le_bytes().to_vec(),
+            }),
+        )])
+    );
 }
 
 #[test]

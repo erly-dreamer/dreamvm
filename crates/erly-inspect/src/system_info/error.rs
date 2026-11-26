@@ -87,10 +87,10 @@ pub enum SystemInfoError {
     /// A `SystemFlag` u32 value exceeds `i32::MAX` for a flag whose OTP
     /// contract caps the accepted range at or below `i32::MAX`.
     ///
-    /// Applies to the heap sizing flags, scheduler counts, and
-    /// `outstanding_system_requests_limit`. Values above `i32::MAX`
-    /// (2 147 483 647) are rejected rather than silently wrapped to a
-    /// negative integer on the wire.
+    /// Applies to `min_heap_size`, `min_bin_vheap_size`, scheduler
+    /// counts, and `outstanding_system_requests_limit`. Values above
+    /// `i32::MAX` (2 147 483 647) are rejected rather than silently
+    /// wrapped to a negative integer on the wire.
     ///
     /// Note: `backtrace_depth`, `fullsweep_after`, and `trace_control_word`
     /// are declared

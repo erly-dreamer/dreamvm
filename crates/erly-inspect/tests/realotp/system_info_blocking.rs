@@ -217,8 +217,14 @@ fn heap_trace_and_time_flags_round_trip_against_real_otp() {
     let previous_min_bin = live
         .system_flag(SystemFlag::MinBinVHeapSize(46422))
         .expect("set min_bin_vheap_size");
+    // A wide size above u32::MAX: valid on OTP 29.1.2 and beyond the
+    // old DTO clamp, so the typed API must carry it through set,
+    // previous-value decode, and restore.
+    const WIDE_MAX_HEAP_SIZE: u64 = 1 << 33;
     let previous_max = live
-        .system_flag(SystemFlag::MaxHeapSize(MaxHeapSize::Size(0)))
+        .system_flag(SystemFlag::MaxHeapSize(MaxHeapSize::Size(
+            WIDE_MAX_HEAP_SIZE,
+        )))
         .expect("set max_heap_size");
     let previous_trace = live
         .system_flag(SystemFlag::TraceControlWord(17))
@@ -254,16 +260,24 @@ fn heap_trace_and_time_flags_round_trip_against_real_otp() {
         .expect("restore min_heap_size");
     live.system_flag(SystemFlag::MinBinVHeapSize(previous_min_bin_value))
         .expect("restore min_bin_vheap_size");
-    live.system_flag(SystemFlag::MaxHeapSize(MaxHeapSize::Options(
-        MaxHeapSizeOptions {
-            size: u32::try_from(previous_max_settings.size)
-                .expect("previous max_heap_size fits u32"),
-            kill: Some(previous_max_settings.kill),
-            error_logger: Some(previous_max_settings.error_logger),
-            include_shared_binaries: Some(previous_max_settings.include_shared_binaries),
-        },
-    )))
-    .expect("restore max_heap_size");
+    let restored_max = live
+        .system_flag(SystemFlag::MaxHeapSize(MaxHeapSize::Options(
+            MaxHeapSizeOptions {
+                size: previous_max_settings.size,
+                kill: Some(previous_max_settings.kill),
+                error_logger: Some(previous_max_settings.error_logger),
+                include_shared_binaries: Some(previous_max_settings.include_shared_binaries),
+            },
+        )))
+        .expect("restore max_heap_size");
+    // The restore reply is the policy the wide set left in effect.
+    let SystemFlagPrevious::MaxHeapSize(restored_settings) = restored_max else {
+        panic!("expected previous max_heap_size map, got {restored_max:?}");
+    };
+    assert_eq!(
+        restored_settings.size, WIDE_MAX_HEAP_SIZE,
+        "wide previous max_heap_size must round-trip through the typed API"
+    );
     live.system_flag(SystemFlag::TraceControlWord(previous_trace_value))
         .expect("restore trace_control_word");
 

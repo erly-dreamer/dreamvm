@@ -192,6 +192,15 @@ pub enum SequentialTracer {
     Pid(Pid),
     /// A port receives sequential trace messages.
     Port(Port),
+    /// A loaded tracer module receives sequential trace messages. OTP
+    /// reports the `{Module, State}` pair that `seq_trace:set_system_tracer/1`
+    /// accepted; `state` is the opaque module state carried verbatim.
+    TracerModule {
+        /// The tracer module.
+        module: Atom,
+        /// The opaque tracer state reported alongside the module.
+        state: Term,
+    },
 }
 
 /// The dynamic-tracing backend (`dynamic_trace` key).

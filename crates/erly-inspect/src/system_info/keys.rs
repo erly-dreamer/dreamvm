@@ -260,7 +260,7 @@ pub enum SystemInfoKey {
     SchedulerBindings,
     /// `scheduler_id` -- `pos_integer()` (the calling scheduler's ID).
     SchedulerId,
-    /// `sequential_tracer` -- `{sequential_tracer, false | pid() | port()}`.
+    /// `sequential_tracer` -- `{sequential_tracer, false | pid() | port() | {module(), term()}}`.
     SequentialTracer,
     /// `snifs` -- `[{module(), atom(), arity()}]`.
     Snifs,
@@ -764,10 +764,15 @@ impl SystemFlag {
 /// OTP accepts either a bare size or a map. The map form can update the
 /// policy booleans independently; omitted booleans retain their current
 /// defaults.
+///
+/// Sizes are `u64`: the setter accepts native small integers well above
+/// the `u32` range on 64-bit peers, and the normalized previous policy
+/// the setter returns carries the same width, so restoring an observed
+/// policy must not lose it to a DTO clamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaxHeapSize {
     /// Set only the size, retaining the current policy booleans.
-    Size(u32),
+    Size(u64),
     /// Set the size and any explicitly provided policy booleans.
     Options(MaxHeapSizeOptions),
 }
@@ -776,7 +781,7 @@ pub enum MaxHeapSize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaxHeapSizeOptions {
     /// Maximum heap size in words. Zero disables the size limit.
-    pub size: u32,
+    pub size: u64,
     /// Whether exceeding the limit kills the process.
     pub kill: Option<bool>,
     /// Whether exceeding the limit logs an error.
@@ -787,7 +792,7 @@ pub struct MaxHeapSizeOptions {
 
 impl MaxHeapSizeOptions {
     /// Create map options that update the size and retain all policy booleans.
-    pub fn new(size: u32) -> Self {
+    pub fn new(size: u64) -> Self {
         Self {
             size,
             kill: None,
