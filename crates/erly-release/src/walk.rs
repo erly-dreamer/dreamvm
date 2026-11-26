@@ -51,13 +51,15 @@
 //! standard OTP toolchain should expect `script_bytes` to always be `None`.
 //!
 //! Path traversal (`..` segments or absolute paths) is always rejected.
+//! The release descriptor identifies matching application directories.
+//! Separate directories that claim the same application name are rejected.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Read;
 
 use erly_symbols::Atom;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 
 use crate::error::ReleaseError;
 use crate::rel::from_rel_term;
@@ -71,7 +73,8 @@ use crate::types::{ApplicationDir, Release};
 ///
 /// Auto-detects the gzip magic bytes (`\x1f\x8b`) and decompresses if needed.
 /// The non-gzip path returns `Cow::Borrowed(bytes)` and allocates nothing;
-/// the gzip path returns `Cow::Owned(decompressed)`.  Callers that need an
+/// the gzip path returns all members in order as `Cow::Owned(decompressed)`.
+/// Callers that need an
 /// owned `Vec<u8>` can call `.into_owned()` on the result.
 ///
 /// # Two-step pattern
@@ -125,7 +128,7 @@ pub fn decompress_if_gzip_limited(
     // Read one byte past the ceiling so overshoot is detectable rather than
     // silently truncating the archive into a `Tar` parse failure.
     let read_bound = max_output_bytes.saturating_add(1) as u64;
-    let mut decoder = GzDecoder::new(bytes).take(read_bound);
+    let mut decoder = MultiGzDecoder::new(bytes).take(read_bound);
 
     // Deflate never expands, so the compressed length is a guaranteed-useful
     // floor for the output and reserving it costs nothing: those bytes are
@@ -188,8 +191,8 @@ struct TarWalker {
     sys_config_entry: Option<(String, usize, usize)>,
     vm_args_entry: Option<(String, usize, usize)>,
 
-    // lib/ level: keyed by "AppName" -> per-app accumulator
-    app_accumulators: BTreeMap<String, AppAccumulator>,
+    // Library paths are classified once the release descriptor is available.
+    lib_entries: Vec<(String, usize, usize)>,
 
     // Catch-all extras: (path, offset, len)
     extras: Vec<(String, usize, usize)>,
@@ -270,8 +273,8 @@ impl TarWalker {
         }
 
         match &buf[..n] {
-            ["lib", app_vsn, rest @ ..] => {
-                self.classify_lib_entry(path, app_vsn, rest, offset, len)?;
+            ["lib", _, ..] => {
+                self.lib_entries.push((path.to_owned(), offset, len));
             }
             ["releases", vsn, rest @ ..] => {
                 self.classify_releases_entry(path, vsn, rest, offset, len)?;
@@ -286,26 +289,24 @@ impl TarWalker {
     }
 
     fn classify_lib_entry(
-        &mut self,
-        full_path: &str,
-        app_vsn: &str,
-        rest: &[&str],
+        applications: &mut BTreeMap<String, AppAccumulator>,
+        identities: &BTreeMap<String, (&str, &str)>,
+        full_path: String,
         offset: usize,
         len: usize,
     ) -> Result<(), ReleaseError> {
-        // app_vsn must be "<App>-<Vsn>".
-        let (app_name, app_vsn_str) =
-            parse_app_vsn_dir(app_vsn).ok_or_else(|| ReleaseError::BadLibPath {
-                path: full_path.to_owned(),
+        let mut parts = full_path.splitn(4, '/').skip(1);
+        let app_vsn = parts.next().expect("classified lib entry has a directory");
+        let (app_name, app_vsn_str) = identities
+            .get(app_vsn)
+            .copied()
+            .or_else(|| parse_app_vsn_dir(app_vsn))
+            .ok_or_else(|| ReleaseError::BadLibPath {
+                path: full_path.clone(),
                 detail: format!("directory name {app_vsn:?} does not match <App>-<Vsn> pattern"),
             })?;
 
-        // `parse_app_vsn_dir` borrows out of `app_vsn`, so the only owned
-        // strings here are the accumulator's own, built once per application
-        // rather than once per file entry. A release holds thousands of
-        // entries across a handful of applications.
-        let acc = self
-            .app_accumulators
+        let acc = applications
             .entry(app_name.to_owned())
             .or_insert_with(|| AppAccumulator {
                 name_str: app_name.to_owned(),
@@ -313,9 +314,15 @@ impl TarWalker {
                 dir_path: format!("lib/{app_vsn}"),
                 ..Default::default()
             });
+        if acc.vsn != app_vsn_str {
+            return Err(ReleaseError::DuplicatePath {
+                role: "application directory",
+                paths: vec![acc.dir_path.clone(), format!("lib/{app_vsn}")],
+            });
+        }
 
-        match rest {
-            ["ebin", filename] => {
+        match (parts.next(), parts.next()) {
+            (Some("ebin"), Some(filename)) => {
                 if let Some(module_name) = filename.strip_suffix(".beam") {
                     // Validate the module name is non-empty.
                     if module_name.is_empty() {
@@ -348,7 +355,7 @@ impl TarWalker {
                             paths: vec![prev_path.clone(), full_path.to_owned()],
                         });
                     }
-                    acc.app_file = Some((full_path.to_owned(), offset, len));
+                    acc.app_file = Some((full_path, offset, len));
                 } else if filename.strip_suffix(".appup") == Some(app_name) {
                     if let Some((ref prev_path, _, _)) = acc.appup_file {
                         return Err(ReleaseError::DuplicatePath {
@@ -356,15 +363,15 @@ impl TarWalker {
                             paths: vec![prev_path.clone(), full_path.to_owned()],
                         });
                     }
-                    acc.appup_file = Some((full_path.to_owned(), offset, len));
+                    acc.appup_file = Some((full_path, offset, len));
                 } else {
                     // ebin/<other> (e.g. .app.src, generated files)
-                    acc.extras.push((full_path.to_owned(), offset, len));
+                    acc.extras.push((full_path, offset, len));
                 }
             }
             _ => {
                 // priv/, src/, include/, doc/, etc.
-                acc.extras.push((full_path.to_owned(), offset, len));
+                acc.extras.push((full_path, offset, len));
             }
         }
 
@@ -507,9 +514,29 @@ impl TarWalker {
 
         let vsn = self.rel_vsn.unwrap_or_else(|| rel.vsn.clone());
 
+        // systools packs the exact App-Vsn pair named in the .rel file.
+        let mut identities = BTreeMap::new();
+        for app in &rel.applications {
+            let identity = (app.name.as_str(), app.vsn.as_str());
+            let dir = format!("{}-{}", identity.0, identity.1);
+            if let Some(previous) = identities.insert(dir.clone(), identity)
+                && previous != identity
+            {
+                return Err(ReleaseError::BadLibPath {
+                    path: format!("lib/{dir}"),
+                    detail: "release descriptor assigns multiple applications to this directory"
+                        .into(),
+                });
+            }
+        }
+        let mut app_accumulators = BTreeMap::new();
+        for (path, offset, len) in self.lib_entries {
+            Self::classify_lib_entry(&mut app_accumulators, &identities, path, offset, len)?;
+        }
+
         // Build per-application map.
         let mut applications: BTreeMap<Atom, ApplicationDir<'a>> = BTreeMap::new();
-        for (_, acc) in self.app_accumulators {
+        for (_, acc) in app_accumulators {
             let name_atom =
                 Atom::from_utf8(acc.name_str.as_bytes()).map_err(|_| ReleaseError::BadLibPath {
                     path: acc.dir_path.clone(),
@@ -602,7 +629,7 @@ impl TarWalker {
 
 /// Parse a `<App>-<Vsn>` directory name into `(app_name, vsn)`.
 ///
-/// OTP convention: versions start with a digit. The split point is the
+/// For directories absent from the release descriptor, the split point is the
 /// **last** `-` that is immediately followed by an ASCII digit.
 /// This correctly handles app names that contain hyphens (like a future
 /// `some-app-1.2.3`) and rejects entries where no digit-prefixed version

@@ -115,6 +115,63 @@ fn test_decompress_ceiling_ignores_non_gzip_input() {
     assert!(matches!(result, std::borrow::Cow::Borrowed(_)));
 }
 
+#[test]
+fn gzip_decodes_every_member_with_one_output_ceiling() {
+    use std::io::Write;
+    let mut bytes = Vec::new();
+    for member in [b"first".as_slice(), b"second"] {
+        let mut encoder = flate2::write::GzEncoder::new(bytes, flate2::Compression::fast());
+        encoder.write_all(member).unwrap();
+        bytes = encoder.finish().unwrap();
+    }
+    assert_eq!(
+        decompress_if_gzip_limited(&bytes, 11).unwrap().as_ref(),
+        b"firstsecond"
+    );
+    assert!(matches!(
+        decompress_if_gzip_limited(&bytes, 10),
+        Err(ReleaseError::GzipOutputTooLarge { .. })
+    ));
+}
+
+#[test]
+fn release_descriptor_identifies_application_with_hyphenated_version() {
+    let rel = br#"{release, {"myapp","1"}, {erts,"17"}, [{kernel,"1.0"},{stdlib,"1.0"},{myapp,"r1-2"}]}."#;
+    let tar = build_tar(&[
+        (
+            "lib/myapp-r1-2/ebin/myapp.app",
+            b"{application,myapp,[{vsn,\"r1-2\"}]}.",
+        ),
+        ("lib/myapp-r1-2/ebin/myapp.beam", b"beam"),
+        ("releases/1/myapp.rel", rel),
+    ]);
+    let release = from_tarball_bytes(&tar).unwrap();
+    let app = &release.applications[&erly_symbols::Atom::known("myapp")];
+    assert_eq!(app.vsn, "r1-2");
+    assert!(app.app_file_bytes.is_some());
+    assert_eq!(app.beams.len(), 1);
+}
+
+#[test]
+fn distinct_application_directories_report_both_paths() {
+    let first = "lib/myapp-1.0";
+    let second = "lib/myapp-2.0";
+    for second_file in [
+        "lib/myapp-2.0/ebin/myapp.beam",
+        "lib/myapp-2.0/ebin/other.beam",
+    ] {
+        let rel = minimal_rel_source();
+        let tar = build_tar(&[
+            ("lib/myapp-1.0/ebin/myapp.beam", b"first"),
+            (second_file, b"second"),
+            ("releases/1.0/myapp.rel", &rel),
+        ]);
+        assert!(matches!(from_tarball_bytes(&tar),
+            Err(ReleaseError::DuplicatePath { role: "application directory", paths })
+            if paths == [first, second]));
+    }
+}
+
 /// A gzip stream truncated mid-body surfaces as `Gzip` carrying an
 /// `io::Error` with kind `UnexpectedEof` -- callers can distinguish
 /// "truncated download" from "malformed header" by inspecting the kind.

@@ -181,9 +181,9 @@ impl Release<'_> {
 /// The contents of a single `lib/<App>-<Vsn>/` directory inside the tarball.
 #[derive(Debug)]
 pub struct ApplicationDir<'a> {
-    /// The application name atom (from the directory name, not the `.app` file).
+    /// The application name atom, using the `.rel` identity when available.
     pub name: Atom,
-    /// The application version string (from the directory name).
+    /// The full version string from the directory's application identity.
     pub vsn: String,
     /// The directory prefix inside the tarball (e.g. `"lib/kernel-10.5"`).
     pub path: String,
@@ -213,8 +213,7 @@ impl ApplicationDir<'_> {
     /// [`Self::app_file_bytes`] are parsed via
     /// [`crate::app_resource::from_source_bytes`] -- `.app` files are
     /// `file:consult/1` source text (`{application, Name, Properties}`).  Parse
-    /// failures surface as [`ReleaseError::AppResource`] carrying the typed
-    /// `erly-app-resource` error.
+    /// failures surface as [`ReleaseError::AppResource`].
     ///
     /// The parse runs on each call; callers that need the value repeatedly
     /// should cache the result themselves.
