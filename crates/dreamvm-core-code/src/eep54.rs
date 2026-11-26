@@ -1,20 +1,20 @@
 #![forbid(unsafe_code)]
 
-//! Zero-hot-cost cold-path EEP-54 `error_info` & argument type-mismatch diagnostics.
+//! Rust helpers for inspecting argument type mismatches and building EEP-54 metadata.
 //!
-//! Hot guard failures and caught internal `try ... catch` control flow execute with zero extra
-//! instructions. Only when an uncaught exception or explicit stack/exception formatter inspects
-//! a failed call does [`diagnose_call_type_mismatch`] consult [`crate::type_table::ModuleTypeTable`]
-//! (and built-in OTP BIF contracts) to report expected-vs-actual argument types.
+//! [`diagnose_call_type_mismatch`] consults active module type metadata and
+//! built-in OTP contracts on demand.
 
 use core::fmt::Write as _;
 
+use dreamvm_core_heap::binary::read_bits_be_u64;
+use dreamvm_core_heap::flatmap::MAX_FLATMAP_ARITY;
 use dreamvm_core_heap::region::{RegionOwner, compute_flatmap_flags, pack_bytes_le_into_slice};
-use dreamvm_core_heap::term_cmp::map_key_cmp;
+use dreamvm_core_word::erly_bridge::{EXT_ID_KIND_PID, EXT_ID_KIND_PORT, EXT_ID_KIND_REF};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP,
     HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_REFC_BIN,
-    HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    HDR_SUB_BIN, HDR_SUBTAG_MASK, HeaderWord, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 
 use crate::CodeServer;
@@ -24,8 +24,10 @@ use crate::type_table::{IntBounds, NO_STRUCT_SHAPE, ParamTypeSummary, TypeTagBit
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActualValueInfo {
     pub tags: TypeTagBits,
+    /// Inline integer value. Boxed integers are classified without reading their magnitude.
     pub int_val: Option<i64>,
     pub tuple_arity: Option<usize>,
+    /// Complete key list for a flat map whose keys are all atoms.
     pub flatmap_keys: Option<Vec<u32>>,
     pub type_name: String,
     pub preview: String,
@@ -54,7 +56,6 @@ pub struct Eep54ExceptionDiagnostic {
     pub reason_headline: String,
     pub callee_mfa: String,
     pub called_as: String,
-    pub callee_spec_text: Option<String>,
     pub mismatches: Vec<ArgTypeMismatch>,
     pub caller: Option<CallerFrameDiagnostic>,
 }
@@ -178,7 +179,7 @@ pub fn describe_actual_word(
             int_val: None,
             tuple_arity: None,
             flatmap_keys: None,
-            type_name: "nonempty_list()".to_owned(),
+            type_name: "nonempty_maybe_improper_list()".to_owned(),
             preview: "[...]".to_owned(),
         },
         TAG_TUPLE => {
@@ -245,28 +246,25 @@ pub fn describe_actual_word(
                         ));
                     }
                     if sub == HDR_FLATMAP {
-                        let kt = sl.get(idx + 1).copied().unwrap_or(RawWord::EMPTY_TUPLE);
-                        let mut keys = Vec::new();
-                        if kt.tag() == TAG_TUPLE {
-                            let kt_sl = read.space_slice(kt.0);
-                            let kt_idx = kt.ptr_index();
-                            if let Some(kt_hdr) = kt_sl.get(kt_idx) {
-                                let ar = RawWord::header_payload(kt_hdr.0).min(32);
-                                for off in 0..ar {
-                                    if let Some(aid) =
-                                        kt_sl.get(kt_idx + 1 + off).and_then(|kw| kw.as_atom())
-                                    {
-                                        keys.push(aid);
-                                    }
-                                }
-                            }
-                        }
                         let sz = RawWord::header_payload(hdr);
+                        let keys = if sz == 0 {
+                            Some(Vec::new())
+                        } else if sz <= MAX_FLATMAP_ARITY {
+                            let kt = *sl.get(idx + 1)?;
+                            let start = kt.ptr_index() + 1;
+                            read.space_slice(kt.0)
+                                .get(start..start + sz)?
+                                .iter()
+                                .map(|key| key.as_atom())
+                                .collect()
+                        } else {
+                            None
+                        };
                         return Some((
                             TypeTagBits::FLAT_MAP,
                             "map()".to_owned(),
                             format!("#{{...}}/{sz}"),
-                            Some(keys),
+                            keys,
                         ));
                     }
                     if sub == HDR_HAMT_NODE {
@@ -278,63 +276,16 @@ pub fn describe_actual_word(
                         ));
                     }
                     if sub == HDR_HEAP_BIN || sub == HDR_REFC_BIN || sub == HDR_SUB_BIN {
-                        let extract_root = |root_w: RawWord,
-                                            byte_off: usize,
-                                            take_len: usize|
-                         -> Option<Vec<u8>> {
-                            if root_w.tag() != TAG_BOXED {
-                                return None;
-                            }
-                            let r_sl = read.space_slice(root_w.0);
-                            let r_idx = root_w.ptr_index();
-                            let r_hdr = r_sl.get(r_idx)?.0;
-                            let r_sub = r_hdr & HDR_SUBTAG_MASK;
-                            let r_total = RawWord::header_payload(r_hdr);
-                            if byte_off.saturating_add(take_len) > r_total {
-                                return None;
-                            }
-                            if r_sub == HDR_HEAP_BIN {
-                                let mut out = Vec::with_capacity(take_len);
-                                for k in 0..take_len {
-                                    let pos = byte_off + k;
-                                    let w64 = r_sl.get(r_idx + 1 + (pos >> 3))?.0;
-                                    out.push(w64.to_le_bytes()[pos & 7]);
-                                }
-                                Some(out)
-                            } else if r_sub == HDR_REFC_BIN {
-                                let bin_id = r_sl.get(r_idx + 1)?.0 as u32;
-                                let backing =
-                                    read.bins().slots.get(bin_id as usize)?.backing.as_ref()?;
-                                Some(
-                                    backing
-                                        .as_slice()
-                                        .get(byte_off..byte_off + take_len)?
-                                        .to_vec(),
-                                )
-                            } else {
-                                None
-                            }
+                        let (byte_len, tail_bits) = if sub == HDR_SUB_BIN {
+                            let (tail_bits, _) = RawWord::sub_bin_rem_bits(hdr);
+                            (sl.get(idx + 3)?.0 as usize, tail_bits)
+                        } else {
+                            (RawWord::header_payload(hdr), 0)
                         };
-                        if sub == HDR_SUB_BIN {
-                            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-                            let orig = sl.get(idx + 1).copied().unwrap_or(RawWord::nil());
-                            let byte_off = sl.get(idx + 2).map_or(0, |x| x.0 as usize);
-                            let byte_len = sl.get(idx + 3).map_or(0, |x| x.0 as usize);
-                            if bit_len_rem == 0 && bit_off_rem == 0 {
-                                let take = byte_len.min(32);
-                                let preview = extract_root(orig, byte_off, take)
-                                    .map(|b| format_binary_preview(&b, byte_len > 32))
-                                    .unwrap_or_else(|| "<<...>>".to_owned());
-                                return Some((
-                                    TypeTagBits::BINARY,
-                                    "binary()".to_owned(),
-                                    preview,
-                                    None,
-                                ));
-                            }
+                        if tail_bits != 0 {
                             let bit_len = byte_len
                                 .saturating_mul(8)
-                                .saturating_add(usize::from(bit_len_rem));
+                                .saturating_add(usize::from(tail_bits));
                             return Some((
                                 TypeTagBits::BITSTRING,
                                 "bitstring()".to_owned(),
@@ -342,11 +293,13 @@ pub fn describe_actual_word(
                                 None,
                             ));
                         }
-                        let byte_len = RawWord::header_payload(hdr);
-                        let take = byte_len.min(32);
-                        let preview = extract_root(w.raw(), 0, take)
-                            .map(|b| format_binary_preview(&b, byte_len > 32))
-                            .unwrap_or_else(|| "<<...>>".to_owned());
+                        let mut preview_bytes = [0; 32];
+                        let take = byte_len.min(preview_bytes.len());
+                        for (i, byte) in preview_bytes[..take].iter_mut().enumerate() {
+                            *byte = read_bits_be_u64(read, w, i * 8, 8)? as u8;
+                        }
+                        let preview =
+                            format_binary_preview(&preview_bytes[..take], byte_len > take);
                         return Some((TypeTagBits::BINARY, "binary()".to_owned(), preview, None));
                     }
                     if hdr == HDR_MATCH_CTX {
@@ -374,12 +327,15 @@ pub fn describe_actual_word(
                         ));
                     }
                     if sub == HDR_EXTERNAL_ID {
-                        return Some((
-                            TypeTagBits::PID | TypeTagBits::PORT_OR_REF,
-                            "term()".to_owned(),
-                            "#ExtId<...>".to_owned(),
-                            None,
-                        ));
+                        let (tag, name, preview) = match HeaderWord(hdr).flags() & 0b11 {
+                            EXT_ID_KIND_PID => (TypeTagBits::PID, "pid()", "<...>"),
+                            EXT_ID_KIND_PORT => (TypeTagBits::PORT_OR_REF, "port()", "#Port<...>"),
+                            EXT_ID_KIND_REF => {
+                                (TypeTagBits::PORT_OR_REF, "reference()", "#Ref<...>")
+                            }
+                            _ => return None,
+                        };
+                        return Some((tag, name.to_owned(), preview.to_owned(), None));
                     }
                     None
                 })
@@ -435,35 +391,25 @@ pub fn diagnose_call_type_mismatch(
     let fun_name = atoms
         .resolve(callee_fun_atom)
         .unwrap_or_else(|| "<unknown>".to_owned());
-    let callee_mfa = format!("{mod_name}:{fun_name}/{arity_u8}");
-
     let actuals: Vec<ActualValueInfo> = args
         .iter()
         .map(|&w| describe_actual_word(w, heap, atoms))
         .collect();
-    let called_args: Vec<&str> = actuals.iter().map(|a| a.preview.as_str()).collect();
-    let called_as = format!("{mod_name}:{fun_name}({})", called_args.join(", "));
-
     let mut mismatches: Vec<ArgTypeMismatch> = Vec::new();
-    let mut callee_spec_text: Option<String> = None;
 
     let callee_mod_opt = code_server.and_then(|cs| cs.get_active(callee_mod_atom));
     if let Some(cm) = callee_mod_opt {
         let cm_tt = cm.type_table.get_with_atoms(atoms);
         if let Some(fn_sum) = cm_tt.find_function(callee_fun_atom, arity_u8) {
-            callee_spec_text = cm_tt
-                .spec_text_for(fn_sum)
-                .map(std::borrow::ToOwned::to_owned);
             let params = cm_tt.params_of(fn_sum);
             for (i, (param, actual)) in params.iter().zip(actuals.iter()).enumerate() {
-                let exp_str = cm_tt
-                    .arg_type_string(fn_sum, i)
-                    .map(std::borrow::ToOwned::to_owned)
-                    .unwrap_or_else(|| param.expected_type_label());
                 if !value_satisfies_param(actual, param, Some(cm_tt)) {
                     mismatches.push(ArgTypeMismatch {
                         arg_index_1based: i + 1,
-                        expected_type: exp_str,
+                        expected_type: cm_tt
+                            .arg_type_string(fn_sum, i)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| param.expected_type_label()),
                         actual_type: actual.type_name.clone(),
                         actual_preview: actual.preview.clone(),
                     });
@@ -491,6 +437,9 @@ pub fn diagnose_call_type_mismatch(
     if mismatches.is_empty() {
         return None;
     }
+    let callee_mfa = format!("{mod_name}:{fun_name}/{arity_u8}");
+    let called_args: Vec<&str> = actuals.iter().map(|a| a.preview.as_str()).collect();
+    let called_as = format!("{mod_name}:{fun_name}({})", called_args.join(", "));
 
     let caller = caller_site.and_then(|(caller_mod_id, caller_pc)| {
         let cs = code_server?;
@@ -527,21 +476,30 @@ pub fn diagnose_call_type_mismatch(
         reason_headline,
         callee_mfa,
         called_as,
-        callee_spec_text,
         mismatches,
         caller,
     })
 }
 
-/// Allocates an EEP-54 `error_info` `FlatMap` (`#{module => dreamvm_error_info, function => format_error, cause => #{ArgPos => MsgBin}}`)
-/// on `heap.young` so `erl_error:format_exception/3` and crash formatters can consume it directly.
+/// Builds an EEP-54 metadata map with binary messages keyed by argument position.
+///
+/// An embedding that passes this map to OTP's formatter must supply
+/// `dreamvm_error_info:format_error/2`. Positions must be unique and in
+/// 1..=255, and the cause map must fit in one flat map.
 pub fn materialize_eep54_error_info_map(
     diag: &Eep54ExceptionDiagnostic,
     heap: &mut RegionOwner,
     atoms: &AtomTable,
 ) -> Option<RawWord> {
-    if diag.mismatches.is_empty() {
+    if diag.mismatches.is_empty() || diag.mismatches.len() > MAX_FLATMAP_ARITY {
         return None;
+    }
+    let mut seen = [false; crate::MAX_ARG + 1];
+    for mismatch in &diag.mismatches {
+        let pos = mismatch.arg_index_1based;
+        if pos == 0 || core::mem::replace(seen.get_mut(pos)?, true) {
+            return None;
+        }
     }
     let mut cause_entries: Vec<(RawWord, RawWord)> = Vec::with_capacity(diag.mismatches.len());
     for m in &diag.mismatches {
@@ -549,10 +507,10 @@ pub fn materialize_eep54_error_info_map(
             "expected {}, got {} ({})",
             m.expected_type, m.actual_type, m.actual_preview
         );
-        let bin_w = alloc_young_heap_binary(heap, msg.as_bytes())?;
+        let bin_w = alloc_young_heap_binary(heap, msg.as_bytes());
         cause_entries.push((RawWord::small(m.arg_index_1based as i64), bin_w));
     }
-    let cause_map = alloc_young_flatmap(heap, atoms, &mut cause_entries)?;
+    let cause_map = alloc_young_flatmap(heap, &mut cause_entries);
 
     let k_module = RawWord::atom(atoms.intern("module"));
     let v_module = RawWord::atom(atoms.intern("dreamvm_error_info"));
@@ -560,69 +518,41 @@ pub fn materialize_eep54_error_info_map(
     let v_function = RawWord::atom(atoms.intern("format_error"));
     let k_cause = RawWord::atom(atoms.intern("cause"));
 
-    let mut top_entries = vec![
+    let mut top_entries = [
         (k_module, v_module),
         (k_function, v_function),
         (k_cause, cause_map),
     ];
-    alloc_young_flatmap(heap, atoms, &mut top_entries)
+    Some(alloc_young_flatmap(heap, &mut top_entries))
 }
 
-fn alloc_young_heap_binary(heap: &mut RegionOwner, bytes: &[u8]) -> Option<RawWord> {
+fn alloc_young_heap_binary(heap: &mut RegionOwner, bytes: &[u8]) -> RawWord {
     let data_words = bytes.len().div_ceil(8);
     let need = 1 + data_words;
-    if heap.young_top + need > heap.young.len() {
-        heap.grow_young(need);
-    }
-    if heap.young_top + need > heap.young.len() {
-        return None;
-    }
-    let idx = heap.young_top;
+    let idx = heap.alloc_young(need);
     heap.young[idx] = RawWord::heap_bin_header(bytes.len());
     pack_bytes_le_into_slice(&mut heap.young[idx + 1..idx + 1 + data_words], bytes);
-    heap.young_top += need;
-    Some(RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx))
+    RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
 }
 
-fn alloc_young_flatmap(
-    heap: &mut RegionOwner,
-    atoms: &AtomTable,
-    entries: &mut [(RawWord, RawWord)],
-) -> Option<RawWord> {
-    if entries.is_empty() {
-        let need = 2;
-        if heap.young_top + need > heap.young.len() {
-            heap.grow_young(need);
-        }
-        if heap.young_top + need > heap.young.len() {
-            return None;
-        }
-        let idx = heap.young_top;
-        heap.young[idx] = RawWord::flatmap_header(0, 0);
-        heap.young[idx + 1] = RawWord::EMPTY_TUPLE;
-        heap.young_top += 2;
-        return Some(RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx));
-    }
-    let _ = heap.with_turn_read(RawWord::nil(), |read, _| {
-        entries.sort_by(|(ka, _), (kb, _)| map_key_cmp(read, Some(atoms), *ka, *kb));
-    });
+fn alloc_young_flatmap(heap: &mut RegionOwner, entries: &mut [(RawWord, RawWord)]) -> RawWord {
+    debug_assert!(!entries.is_empty() && entries.len() <= MAX_FLATMAP_ARITY);
+    debug_assert!(
+        entries
+            .iter()
+            .all(|(key, _)| key.is_atom() || key.as_small().is_some())
+    );
+    entries.sort_unstable_by(|(a, _), (b, _)| a.immediate_key_cmp(*b));
     let n = entries.len();
     let kt_words = 1 + n;
     let map_words = 2 + n;
     let need = kt_words + map_words;
-    if heap.young_top + need > heap.young.len() {
-        heap.grow_young(need);
-    }
-    if heap.young_top + need > heap.young.len() {
-        return None;
-    }
-    let keys_only: Vec<RawWord> = entries.iter().map(|&(k, _)| k).collect();
-    let flags = compute_flatmap_flags(&keys_only);
-    let kt_idx = heap.young_top;
+    let kt_idx = heap.alloc_young(need);
     heap.young[kt_idx] = RawWord::tuple_header(n);
     for (i, &(k, _)) in entries.iter().enumerate() {
         heap.young[kt_idx + 1 + i] = k;
     }
+    let flags = compute_flatmap_flags(&heap.young[kt_idx + 1..kt_idx + kt_words]);
     let kt_word = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, kt_idx);
     let map_idx = kt_idx + kt_words;
     heap.young[map_idx] = RawWord::flatmap_header(n, flags);
@@ -630,8 +560,7 @@ fn alloc_young_flatmap(
     for (i, &(_, v)) in entries.iter().enumerate() {
         heap.young[map_idx + 2 + i] = v;
     }
-    heap.young_top += need;
-    Some(RawWord::direct(TAG_BOXED, SPACE_YOUNG, map_idx))
+    RawWord::direct(TAG_BOXED, SPACE_YOUNG, map_idx)
 }
 
 fn value_satisfies_param(
@@ -679,10 +608,15 @@ fn value_satisfies_param(
     if param.struct_shape_idx != NO_STRUCT_SHAPE
         && let Some(tbl) = table
         && let Some(shape) = tbl.struct_shapes.get(param.struct_shape_idx as usize)
-        && let Some(actual_keys) = &actual.flatmap_keys
-        && actual_keys.as_slice() != &*shape.sorted_key_atoms
+        && actual.tags == TypeTagBits::FLAT_MAP
     {
-        return false;
+        return actual.flatmap_keys.as_ref().is_some_and(|keys| {
+            keys.len() == shape.sorted_key_atoms.len()
+                && shape
+                    .sorted_key_atoms
+                    .iter()
+                    .all(|atom| keys.contains(atom))
+        });
     }
     true
 }
@@ -759,9 +693,8 @@ fn builtin_otp_bif_signature(
         | ("maps", "find", 2)
         | ("maps", "is_key", 2)
         | ("maps", "remove", 2) => Some(vec![p_any, p_map]),
-        ("maps", "get", 3) | ("maps", "put", 3) | ("maps", "update", 3) => {
-            Some(vec![p_any, p_any, p_map])
-        }
+        ("maps", "get", 3) => Some(vec![p_any, p_map, p_any]),
+        ("maps", "put", 3) | ("maps", "update", 3) => Some(vec![p_any, p_any, p_map]),
         ("erlang", "binary_part", 2) => {
             let mut tup2 = ParamTypeSummary::from_tags(TypeTagBits::TUPLE);
             tup2.min_tuple_arity = 2;
@@ -783,7 +716,22 @@ fn quote_atom_preview(text: &str) -> String {
     if bare {
         text.to_owned()
     } else {
-        format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+        let mut escaped = String::from("'");
+        for c in text.chars() {
+            match c {
+                '\'' => escaped.push_str("\\'"),
+                '\\' => escaped.push_str("\\\\"),
+                '\n' => escaped.push_str("\\n"),
+                '\t' => escaped.push_str("\\t"),
+                '\r' => escaped.push_str("\\r"),
+                c if c.is_control() => {
+                    let _ = write!(escaped, "\\{:03o}", u32::from(c));
+                }
+                c => escaped.push(c),
+            }
+        }
+        escaped.push('\'');
+        escaped
     }
 }
 
@@ -806,6 +754,135 @@ fn format_binary_preview(slice: &[u8], truncated: bool) -> String {
             format!("<<{}, ...>>", parts.join(","))
         } else {
             format!("<<{}>>", parts.join(","))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_heap::binary::{alloc_binary_raw, alloc_sub_bin_raw};
+    use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
+
+    #[test]
+    fn maps_get_with_default_reports_the_map_argument() {
+        let atoms = AtomTable::new();
+        let heap = RegionOwner::with_capacity(0, 0);
+        let diag = diagnose_call_type_mismatch(
+            "badmap",
+            atoms.intern("maps"),
+            atoms.intern("get"),
+            &[RawWord::nil(), RawWord::small(1), RawWord::small(2)],
+            None,
+            None,
+            &heap,
+            &atoms,
+        )
+        .unwrap();
+        assert_eq!(diag.mismatches.len(), 1);
+        assert_eq!(diag.mismatches[0].arg_index_1based, 2);
+    }
+
+    #[test]
+    fn shifted_whole_byte_window_has_a_bounded_binary_preview() {
+        let mut heap = RegionOwner::with_capacity(128, 0);
+        let (word, overflow) = heap
+            .with_heap_mut(|heap| {
+                let root = alloc_binary_raw(heap, &[0x20; 34]);
+                alloc_sub_bin_raw(heap, 0, 1, root, 0, 33).unwrap()
+            })
+            .unwrap();
+        assert!(overflow.is_none());
+        let actual = describe_actual_word(word, &heap, &AtomTable::new());
+        assert_eq!(actual.tags, TypeTagBits::BINARY);
+        assert_eq!(actual.preview, format!("<<\"{}\"...>>", "@".repeat(32)));
+    }
+
+    #[test]
+    fn struct_shape_uses_the_complete_atom_key_set() {
+        use crate::type_table::{ModuleTypeTable, NO_ROOT_LIT_IDX, StructShapeHint};
+
+        let atoms = AtomTable::new();
+        let z = atoms.intern("z");
+        let a = atoms.intern("a");
+        let mut heap = RegionOwner::with_capacity(128, 0);
+        let ((atom_map, mixed_map), overflow) = heap
+            .with_heap_mut(|heap| {
+                let mut pairs = [(RawWord::atom(z), RawWord::nil()); 3];
+                pairs[1].0 = RawWord::atom(a);
+                pairs[2].0 = RawWord::small(2);
+                (
+                    alloc_flatmap_pairs_raw(heap, &pairs[..2]).unwrap(),
+                    alloc_flatmap_pairs_raw(heap, &pairs).unwrap(),
+                )
+            })
+            .unwrap();
+        assert!(overflow.is_none());
+        let mut table = ModuleTypeTable::empty();
+        table.struct_shapes = Box::new_in(
+            [StructShapeHint {
+                name_atom: 0,
+                sorted_key_atoms: crate::alloc_code_slice(&[a, z]),
+                root_lit_idx: NO_ROOT_LIT_IDX,
+            }],
+            dreamvm_core_heap::OriginAlloc::new(),
+        );
+        let mut param = ParamTypeSummary::from_tags(TypeTagBits::FLAT_MAP);
+        param.struct_shape_idx = 0;
+        assert!(value_satisfies_param(
+            &describe_actual_word(atom_map, &heap, &atoms),
+            &param,
+            Some(&table)
+        ));
+        assert!(!value_satisfies_param(
+            &describe_actual_word(mixed_map, &heap, &atoms),
+            &param,
+            Some(&table)
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_diagnostic_argument_positions() {
+        let mut heap = RegionOwner::with_capacity(0, 0);
+        let atoms = AtomTable::new();
+        let mismatch = ArgTypeMismatch {
+            arg_index_1based: 1,
+            expected_type: "map()".into(),
+            actual_type: "integer()".into(),
+            actual_preview: "42".into(),
+        };
+        let diag = Eep54ExceptionDiagnostic {
+            reason_headline: String::new(),
+            callee_mfa: String::new(),
+            called_as: String::new(),
+            mismatches: vec![mismatch.clone(), mismatch],
+            caller: None,
+        };
+        assert!(materialize_eep54_error_info_map(&diag, &mut heap, &atoms).is_none());
+    }
+
+    #[test]
+    fn atom_preview_escapes_terminal_controls() {
+        assert_eq!(quote_atom_preview("x\ny\u{1b}"), "'x\\ny\\033'");
+    }
+
+    #[test]
+    fn external_identities_keep_their_kind_in_argument_diagnostics() {
+        use dreamvm_core_word::HeaderSubtag;
+
+        let atoms = AtomTable::new();
+        let mut heap = RegionOwner::with_capacity(2, 0);
+        let idx = heap.alloc_young(2);
+        let word = RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx);
+        for (kind, tags, name) in [
+            (EXT_ID_KIND_PID, TypeTagBits::PID, "pid()"),
+            (EXT_ID_KIND_PORT, TypeTagBits::PORT_OR_REF, "port()"),
+            (EXT_ID_KIND_REF, TypeTagBits::PORT_OR_REF, "reference()"),
+        ] {
+            heap.young[idx] = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, kind, 0).0);
+            let actual = describe_actual_word(word, &heap, &atoms);
+            assert_eq!(actual.tags, tags);
+            assert_eq!(actual.type_name, name);
         }
     }
 }
