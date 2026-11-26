@@ -422,8 +422,10 @@ pub fn load_beam_module_with(
     // module the comparator's module and code digest are constant, so the first
     // matching declaration establishes `(old_index, old_uniq)` and the last one
     // supplies the `(fun_atom, entry_pc)` code address. OTP compares the signed
-    // `arity - num_free`; the ordinary compiler emits a nonnegative callable
-    // arity (its validator asserts that for `make_fun3`), which is the domain
+    // `arity - num_free`; DREAM compacts that callable arity into the
+    // non-negative `0..=u8::MAX` range (saturating), and the ordinary compiler
+    // emits a callable arity inside that range for every valid module (its
+    // validator asserts nonnegativity for `make_fun3`), which is the domain
     // where this fold and OTP's upsert agree.
     let mut raw_lambdas: Vec<(u32, u8, u16, u32, u32, u32, u32)> =
         Vec::with_capacity(disasm.lambdas.len());
