@@ -1,4 +1,4 @@
-//! Decoding of `net_kernel` BIF RPC replies.
+//! Decoding of `net_kernel` RPC replies.
 //!
 //! Entry points:
 //! - [`parse_nodename_reply`]: decodes the `nodename/0` bare-atom reply.
@@ -15,7 +15,9 @@
 //! - [`parse_setopts_reply`]: decodes the `setopts/2` `ok` /
 //!   `{error, Reason}` / `ignored` reply.
 //!
-//! All BIFs have distinct wire shapes; no decoder aliasing.
+//! These have distinct wire shapes; no decoder aliasing. Only
+//! `dflag_unicode_io/1` is a native (emulator-implemented) BIF; the rest
+//! are ordinary Erlang functions in `net_kernel.erl` reached over RPC.
 
 use crate::deps::erly_rpc::take_badrpc_reason;
 use erly_etf::{Term, etf_map_get_atom_strict, term_to_u64};
@@ -59,6 +61,8 @@ pub fn parse_nodename_reply(
             reason: Box::new(reason),
         });
     }
+    // `Term` is a Drop type (partial moves are rejected), so the atom is
+    // cloned -- a 24-byte copy or an `Arc` refcount bump, never a text copy.
     match &term {
         Term::Atom(a) if a.as_str() == "ignored" => Ok(NodenameOutcome::Ignored),
         Term::Atom(a) => Ok(NodenameOutcome::Named(a.clone())),
@@ -302,14 +306,8 @@ pub fn parse_get_net_ticktime_reply(
         Term::Tuple(fields) if fields.len() == 2 => {
             if let Term::Atom(tag) = &fields[0]
                 && tag.as_str() == "ongoing_change_to"
+                && let Some(secs) = term_to_u64(&fields[1]).filter(|&n| n > 0)
             {
-                // Use term_to_u64 to handle SmallInteger, Integer, or BigInt.
-                let secs = term_to_u64(&fields[1]).filter(|&n| n > 0).ok_or_else(|| {
-                    NetKernelError::UnexpectedReply {
-                        call,
-                        term: Box::new(term.clone()),
-                    }
-                })?;
                 return Ok(NetTicktime::ChangingTo(secs));
             }
         }
@@ -513,13 +511,8 @@ pub fn parse_set_net_ticktime_reply(
         Term::Tuple(fields) if fields.len() == 2 => {
             if let Term::Atom(tag) = &fields[0]
                 && tag.as_str() == "ongoing_change_to"
+                && let Some(secs) = term_to_u64(&fields[1]).filter(|&n| n > 0)
             {
-                let secs = term_to_u64(&fields[1]).filter(|&n| n > 0).ok_or_else(|| {
-                    NetKernelError::UnexpectedReply {
-                        call,
-                        term: Box::new(term.clone()),
-                    }
-                })?;
                 return Ok(NetTicktimeChange::OngoingChangeTo(secs));
             }
         }

@@ -1,8 +1,8 @@
 //! Blocking client for OTP `net_kernel` queries.
 //!
 //! Connects to a BEAM node over the Erlang distribution protocol and calls
-//! `net_kernel` BIFs with typed results. Owns the dist connection; each
-//! method is a synchronous round-trip.
+//! `net_kernel` RPC operations with typed results. Owns the dist connection;
+//! each method is a synchronous round-trip.
 //!
 //! ## Quick start
 //!

@@ -61,8 +61,12 @@ pub fn encode_nodename_call() -> RpcEnvelope {
 
 /// Encode a `net_kernel:get_state/0` envelope.
 ///
-/// Returns a map `#{started => ..., name => ..., name_type => ...,
-/// name_domain => ...}`. Available since OTP 25.0.
+/// On success returns a map `#{started => ..., name => ..., name_type => ...,
+/// name_domain => ...}`. Available since OTP 25.0. When the `net_kernel`
+/// server is unavailable the reply can instead be the singleton map
+/// `#{started => no}`, or the bare atom `ignored` on the transient
+/// race path; [`crate::net_kernel::decoding::parse_get_state_reply`]
+/// documents and folds both absent shapes.
 ///
 /// Reference: `lib/kernel/src/net_kernel.erl::get_state/0` lines 328-339;
 /// spec lines 324-327; handler lines 1322-1343.
@@ -174,8 +178,8 @@ pub fn encode_set_net_ticktime_call(seconds: u64, transition_period: u64) -> Rpc
         module: Atom::known("net_kernel"),
         function: Atom::known("set_net_ticktime"),
         args: list2(
-            u64_to_pos_integer_term(seconds),
-            u64_to_pos_integer_term(transition_period),
+            u64_to_nonneg_integer_term(seconds),
+            u64_to_nonneg_integer_term(transition_period),
         ),
         label: "net_kernel:set_net_ticktime",
     }
@@ -270,8 +274,10 @@ fn atom_list(atoms: Vec<Atom>) -> Term {
 /// it: `SmallInteger` (0..=255), `Integer` (fits `i32`), or `BigInt`
 /// (positive, trailing-zero-trimmed little-endian digits). Infallible --
 /// mirrors `erly-system-info`'s `u32_to_nonneg_integer_term` pattern, widened
-/// to `u64` for the `set_net_ticktime` seconds arguments.
-fn u64_to_pos_integer_term(n: u64) -> Term {
+/// to `u64` for the `set_net_ticktime` arguments (whose `NetTicktime` field
+/// must be positive and whose `TransitionPeriod` may be zero; field-specific
+/// validation belongs at the call boundary).
+fn u64_to_nonneg_integer_term(n: u64) -> Term {
     if let Ok(b) = u8::try_from(n) {
         return Term::SmallInteger(b);
     }
