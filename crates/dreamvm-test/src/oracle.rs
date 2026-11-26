@@ -104,7 +104,9 @@ impl OtpOracle {
     }
 
     /// Create a dedicated canonical C-BEAM oracle pool with at most
-    /// `max_workers` concurrent worker OS processes.
+    /// `max_workers` concurrent worker OS processes. A `max_workers` of zero
+    /// retains one worker, so the pool always has capacity to run at least
+    /// one oracle at a time.
     ///
     /// # Errors
     ///

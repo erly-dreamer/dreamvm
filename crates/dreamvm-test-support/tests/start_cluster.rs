@@ -4,7 +4,7 @@
 //!
 //! Self-skips via `OtpFixture::start_cluster` returning `None` when
 //! `epmd` / `erl` are absent. Run directly:
-//!   cargo test -p erly-otp-harness --test start_cluster
+//!   cargo test -p dreamvm-test-support --features otp-harness --test start_cluster
 //!
 //! Test coverage:
 //!

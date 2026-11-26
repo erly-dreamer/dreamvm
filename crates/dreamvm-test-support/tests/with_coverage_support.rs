@@ -4,7 +4,8 @@
 //!
 //! Self-skips via `OtpFixture::start` returning `None` when
 //! `epmd` / `erl` are absent or when the resolved OTP build was
-//! compiled without BEAMASM (coverage probe returned empty).
+//! compiled without BEAMASM (the `code:coverage_support/0` probe
+//! returned `false`, the Boolean the OTP capability publishes).
 //! Run directly:
 //!   cargo test -p dreamvm-test-support --features otp-harness --test with_coverage_support
 //!
@@ -24,8 +25,9 @@ fn fixture_starts_when_coverage_support_is_present() {
         };
 
     // Fixture is alive; the probe accepted the build.
-    // `peer_node_name()` is a cheap liveness check that
-    // exercises no external connection.
+    // Both accessors return the values stored at startup: this
+    // asserts the peer name was parsed and retained consistently
+    // with the short name, exercising no external connection.
     let name = fixture.peer_node_name();
     assert!(
         name.to_string().starts_with("covtest_probe") && name.to_string() == fixture.node_name(),

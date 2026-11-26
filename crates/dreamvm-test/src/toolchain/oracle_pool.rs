@@ -233,6 +233,8 @@ impl OtpOraclePool {
 
     /// Create a dedicated oracle pool backed by the discovered canonical C-BEAM
     /// installation with at most `max_workers` concurrent worker processes.
+    /// A `max_workers` of zero retains one worker, so the pool always has
+    /// capacity to run at least one oracle at a time.
     ///
     /// Dropping the returned pool kills and reaps all idle worker process
     /// groups immediately.
@@ -246,7 +248,10 @@ impl OtpOraclePool {
         Self::from_installation(&otp, max_workers)
     }
 
-    /// Create a dedicated oracle pool from an explicit [`OtpInstallation`].
+    /// Create a dedicated oracle pool from an explicit [`OtpInstallation`]
+    /// with at most `max_workers` concurrent worker processes. A
+    /// `max_workers` of zero retains one worker, so the pool always has
+    /// capacity to run at least one oracle at a time.
     ///
     /// Verifies [`OtpInstallation::require_canonical_beam`] before returning.
     ///
@@ -330,6 +335,11 @@ impl OtpOraclePool {
     /// Compile inline Erlang module source through C BEAM's `erl_scan`,
     /// `erl_parse:parse_form/1`, and
     /// `compile:forms(Forms, [binary, return_errors, deterministic])`.
+    ///
+    /// This is a forms pipeline over already-supplied text: it does not run
+    /// the source-file preprocessor (`epp`), so include directives and
+    /// `-define` macro definitions are not processed. Source is compiled
+    /// exactly as scanned.
     ///
     /// Successful compilations are cached in memory by
     /// `SHA-256(PINNED_OTP_VERSION || source)`.
