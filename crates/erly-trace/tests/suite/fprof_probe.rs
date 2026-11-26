@@ -1,14 +1,16 @@
 //! Tests for `erly_trace::fprof::probe`.
 //!
 //! Coverage:
-//! - Positive: real fprof fixture bytes return `true`.
-//! - Within-family negative: a trace-events file that opens with an Op==1
-//!   drop frame must probe `false` -- fprof always starts with an Op==0 call
-//!   record, never a drop notification.
-//! - Within-family negative: Op==0 with SMALL_TUPLE_EXT arity < 4 (below
-//!   the fprof threshold).
+//! - Positive: all four committed fprof fixtures (each opens with fprof's
+//!   `{trace_ts, Pid, call, MFA, {cp, _}, TS}` call record) and a synthetic
+//!   call record.
+//! - Within-family negative: plain generic trace records (no `{cp, _}`
+//!   annotation), an Op==1 drop frame, non-tuple bodies, and truncated
+//!   bodies.
 //! - Outside-family negatives: raw ETF bytes, text, empty, all-zero.
 
+use erly_etf::{Term, encode_with_prefix};
+use erly_symbols::{Atom, Pid};
 use erly_trace::fprof::probe;
 
 // ---------------------------------------------------------------------------
@@ -36,6 +38,46 @@ fn op0_frame(tag: u8, extra: &[u8]) -> Vec<u8> {
     v
 }
 
+/// Encode a term as a complete Op==0 frame (op byte, size, ETF body).
+fn op0_frame_with_term(term: &Term) -> Vec<u8> {
+    let body = encode_with_prefix(term);
+    let mut v = vec![0x00u8];
+    v.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    v.extend_from_slice(&body);
+    v
+}
+
+fn pid() -> Term {
+    Term::Pid(Pid::new(Atom::known("nonode@nohost"), 1, 0, 1))
+}
+
+fn mfa(m: &str, f: &str, a: i64) -> Term {
+    Term::Tuple(vec![
+        Term::Atom(Atom::known(m)),
+        Term::Atom(Atom::known(f)),
+        Term::SmallInteger(a as u8),
+    ])
+}
+
+/// fprof's call record: `{trace_ts, Pid, call, MFA, {cp, Caller}, TS}`.
+fn fprof_call_record() -> Term {
+    Term::Tuple(vec![
+        Term::Atom(Atom::known("trace_ts")),
+        pid(),
+        Term::Atom(Atom::known("call")),
+        mfa("lists", "foreach_1", 2),
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("cp")),
+            mfa("fprof", "trace_on", 3),
+        ]),
+        Term::Tuple(vec![
+            Term::Integer(1779),
+            Term::Integer(663676),
+            Term::Integer(898453),
+        ]),
+    ])
+}
+
 // ---------------------------------------------------------------------------
 // Positive cases
 // ---------------------------------------------------------------------------
@@ -50,7 +92,7 @@ fn positive_prime_fold_fixture() {
 
 #[test]
 fn positive_exception_throw_fixture() {
-    // The exception-throw fixture also opens with Op==0 / SMALL_TUPLE_EXT / arity=6.
+    // The exception-throw fixture also opens with fprof's call record.
     let fixture = include_bytes!("../fixtures/fprof/exception-throw/fprof.trace");
     assert!(
         probe(fixture),
@@ -59,13 +101,20 @@ fn positive_exception_throw_fixture() {
 }
 
 #[test]
-fn positive_synthetic_arity_4() {
-    // Minimum arity that fprof accepts (a plain {trace, Pid, tag, payload}).
-    let bytes = op0_frame(104 /* SMALL_TUPLE_EXT */, &[0x04 /* arity=4 */]);
+fn positive_gc_and_spawn_fixtures() {
+    let gc = include_bytes!("../fixtures/fprof/gc-major-collection/fprof.trace");
     assert!(
-        probe(&bytes),
-        "Op==0 / SMALL_TUPLE_EXT / arity=4 should probe true for fprof"
+        probe(gc),
+        "gc-major-collection fprof fixture should probe true"
     );
+    let spawn = include_bytes!("../fixtures/fprof/spawn-events/fprof.trace");
+    assert!(probe(spawn), "spawn-events fprof fixture should probe true");
+}
+
+#[test]
+fn positive_synthetic_cp_call_record() {
+    let bytes = op0_frame_with_term(&fprof_call_record());
+    assert!(probe(&bytes), "fprof call record should probe true");
 }
 
 // ---------------------------------------------------------------------------
@@ -88,12 +137,50 @@ fn negative_within_family_op1_drop_frame() {
 
 #[test]
 fn negative_within_family_arity_3() {
-    // Op==0 with SMALL_TUPLE_EXT arity=3: below the >= 4 threshold.
-    // Not fprof-shaped (too short to be any recognised trace tuple).
+    // Op==0 with SMALL_TUPLE_EXT arity=3: too short to be a call record.
+    // The truncated body cannot decode, so this is a false negative by
+    // contract.
     let bytes = op0_frame(104, &[0x03 /* arity=3 */]);
     assert!(
         !probe(&bytes),
         "Op==0 / SMALL_TUPLE_EXT / arity=3 should probe FALSE for fprof"
+    );
+}
+
+#[test]
+fn negative_within_family_generic_trace_records() {
+    // A plain dbg call record ({trace, Pid, call, MFA}, arity 4) and a
+    // trace_ts send record (arity 6) carry no {cp, _} annotation; they
+    // belong to the generic trace reader.
+    let plain_call = Term::Tuple(vec![
+        Term::Atom(Atom::known("trace")),
+        pid(),
+        Term::Atom(Atom::known("call")),
+        mfa("lists", "reverse", 1),
+    ]);
+    let bytes = op0_frame_with_term(&plain_call);
+    assert!(!probe(&bytes), "plain call record should probe false");
+
+    let ts_send = Term::Tuple(vec![
+        Term::Atom(Atom::known("trace_ts")),
+        pid(),
+        Term::Atom(Atom::known("send")),
+        Term::Atom(Atom::known("hello")),
+        pid(),
+        Term::Tuple(vec![
+            Term::SmallInteger(0),
+            Term::SmallInteger(1),
+            Term::SmallInteger(2),
+        ]),
+    ]);
+    let bytes = op0_frame_with_term(&ts_send);
+    assert!(!probe(&bytes), "plain trace_ts send should probe false");
+
+    // The committed generic corpus is likewise not fprof's claim.
+    let fixture = include_bytes!("../fixtures/events/send-recv.trc");
+    assert!(
+        !probe(fixture),
+        "generic send-recv fixture should probe false"
     );
 }
 
@@ -196,9 +283,9 @@ fn negative_mutual_exclusion_with_trace_events() {
     // Verify the symmetry: for every byte sequence that fprof accepts,
     // erly_trace::events::probe rejects, and vice versa.
     //
-    // Case 1: fprof-shaped bytes (op=0, SMALL_TUPLE_EXT, arity=6) ->
+    // Case 1: fprof call record (op=0, {trace_ts, _, call, _, {cp, _}, _}) ->
     //   fprof=true, trace-events=false.
-    let fprof_bytes = op0_frame(104, &[0x06]);
+    let fprof_bytes = op0_frame_with_term(&fprof_call_record());
     assert!(
         probe(&fprof_bytes),
         "fprof-shaped bytes: fprof should be true"

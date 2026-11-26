@@ -1,13 +1,17 @@
 //! Tests for `erly_trace::events::probe`.
 //!
 //! Coverage:
-//! - Positive: Op==1 drop-notification frame (a valid trace-events input).
-//! - Positive: Op==0 frame whose ETF body opens with a tuple of arity < 4.
-//! - Within-family negative: fprof fixture bytes (Op==0, SMALL_TUPLE_EXT,
-//!   arity >= 4) must probe `false` -- that shape belongs to erly-fprof per
-//!   ADR 0018 mutual exclusion.
-//! - Outside-family negatives: raw ETF bytes, text, empty, all-zero.
+//! - Positive: real generic trace fixtures (the committed corpus under
+//!   `fixtures/events/`), an Op==1 drop-notification frame, arity < 4
+//!   tuples, and non-tuple bodies.
+//! - Within-family negative: fprof fixture bytes (their first record is
+//!   fprof's `{trace_ts, Pid, call, MFA, {cp, _}, TS}` call record, whose
+//!   `{cp, _}` annotation only fprof installs) must probe `false`.
+//! - Outside-family negatives: disk_log segments (whose magic shares the
+//!   Op==1 lead byte), raw ETF bytes, text, empty, all-zero.
 
+use erly_etf::{Term, encode_with_prefix};
+use erly_symbols::{Atom, Pid};
 use erly_trace::events::probe;
 
 // ---------------------------------------------------------------------------
@@ -35,6 +39,28 @@ fn op1_frame(drop_count: u32) -> Vec<u8> {
     v
 }
 
+/// Encode a term as a complete Op==0 frame (op byte, size, ETF body).
+fn op0_frame_with_term(term: &Term) -> Vec<u8> {
+    let body = encode_with_prefix(term);
+    let mut v = vec![0x00u8];
+    v.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    v.extend_from_slice(&body);
+    v
+}
+
+/// A plain generic trace event, as a `dbg` session writes it.
+fn generic_trace_event(tag: &str, arity_elements: Vec<Term>) -> Term {
+    Term::Tuple(
+        std::iter::once(Term::Atom(Atom::known(tag)))
+            .chain(arity_elements)
+            .collect(),
+    )
+}
+
+fn pid() -> Term {
+    Term::Pid(Pid::new(Atom::known("nonode@nohost"), 1, 0, 1))
+}
+
 // ---------------------------------------------------------------------------
 // Positive cases
 // ---------------------------------------------------------------------------
@@ -52,13 +78,85 @@ fn positive_op1_drop_notification() {
 
 #[test]
 fn positive_op0_small_tuple_arity_3() {
-    // Op==0 with SMALL_TUPLE_EXT (104) and arity 3: below the fprof threshold
-    // of 4. trace-events accepts it; fprof rejects it.
+    // Op==0 with SMALL_TUPLE_EXT (104) and arity 3: too short for any
+    // fprof call record. trace-events accepts it; fprof rejects it.
     let bytes = op0_frame(104 /* SMALL_TUPLE_EXT */, &[0x03 /* arity=3 */]);
     assert!(
         probe(&bytes),
         "Op==0 / SMALL_TUPLE_EXT / arity=3 should probe true for trace-events"
     );
+}
+
+#[test]
+fn positive_generic_trace_fixtures() {
+    // Every committed generic trace fixture must probe true: stock dbg
+    // output routinely opens with {trace, Pid, call, MFA} (arity 4) or
+    // {trace_ts, Pid, send, Msg, To, TS} (arity 6), shapes that the old
+    // arity-only discriminator misrouted to the fprof parser.
+    for (name, bytes) in [
+        (
+            "basic-procs",
+            include_bytes!("../fixtures/events/basic-procs.trc").as_slice(),
+        ),
+        (
+            "call-return",
+            include_bytes!("../fixtures/events/call-return.trc").as_slice(),
+        ),
+        (
+            "gc-events",
+            include_bytes!("../fixtures/events/gc-events.trc").as_slice(),
+        ),
+        (
+            "port-link",
+            include_bytes!("../fixtures/events/port-link.trc").as_slice(),
+        ),
+        (
+            "send-recv",
+            include_bytes!("../fixtures/events/send-recv.trc").as_slice(),
+        ),
+    ] {
+        assert!(probe(bytes), "generic fixture {name} should probe true");
+    }
+}
+
+#[test]
+fn positive_generic_call_event_with_arity_4() {
+    // A real {trace, Pid, call, {M, F, A}} record: arity-4 tuple with no
+    // {cp, _} annotation, so it is generic trace content.
+    let term = generic_trace_event(
+        "trace",
+        vec![
+            pid(),
+            Term::Atom(Atom::known("call")),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("lists")),
+                Term::Atom(Atom::known("reverse")),
+                Term::SmallInteger(1),
+            ]),
+        ],
+    );
+    let bytes = op0_frame_with_term(&term);
+    assert!(probe(&bytes), "generic call event should probe true");
+}
+
+#[test]
+fn positive_trace_ts_send_event_with_arity_6() {
+    let term = generic_trace_event(
+        "trace_ts",
+        vec![
+            pid(),
+            Term::Atom(Atom::known("send")),
+            Term::Atom(Atom::known("hello")),
+            pid(),
+            Term::Tuple(vec![
+                Term::SmallInteger(0),
+                Term::SmallInteger(1),
+                Term::SmallInteger(2),
+            ]),
+        ],
+    );
+    let bytes = op0_frame_with_term(&term);
+    assert!(probe(&bytes), "generic trace_ts send should probe true");
 }
 
 #[test]
@@ -77,24 +175,60 @@ fn positive_op0_non_tuple_tag() {
 
 #[test]
 fn negative_within_family_fprof_fixture() {
-    // The fprof prime-fold fixture opens with Op==0 / SMALL_TUPLE_EXT / arity=6.
-    // Per ADR 0018 that shape belongs exclusively to erly-fprof; trace-events
-    // must reject it to maintain mutual exclusion.
+    // The fprof prime-fold fixture opens with fprof's call record
+    // {trace_ts, Pid, call, MFA, {cp, Caller}, TS}; the {cp, _} annotation
+    // is installed only by fprof's match spec, so trace-events must reject
+    // it to maintain mutual exclusion.
     let fixture = include_bytes!("../fixtures/fprof/prime-fold-typical/fprof.trace");
     assert!(
         !probe(fixture),
-        "fprof fixture (op=0, SMALL_TUPLE_EXT, arity=6) should probe FALSE for trace-events"
+        "fprof fixture (call record with {{cp, _}}) should probe FALSE for trace-events"
     );
 }
 
 #[test]
-fn negative_within_family_op0_small_tuple_arity_4() {
-    // Synthetic Op==0 / SMALL_TUPLE_EXT / arity=4: the lower bound of the fprof
-    // threshold. Must probe false (fprof's territory).
-    let bytes = op0_frame(104, &[0x04 /* arity=4 */]);
+fn negative_within_family_synthetic_cp_call_record() {
+    // Synthetic fprof call record: {trace_ts, Pid, call, MFA, {cp, MFA}, TS}.
+    let cp_record = Term::Tuple(vec![
+        Term::Atom(Atom::known("trace_ts")),
+        pid(),
+        Term::Atom(Atom::known("call")),
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("lists")),
+            Term::Atom(Atom::known("foreach_1")),
+            Term::SmallInteger(2),
+        ]),
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("cp")),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("fprof")),
+                Term::Atom(Atom::known("trace_on")),
+                Term::SmallInteger(3),
+            ]),
+        ]),
+        Term::Tuple(vec![
+            Term::Integer(1779),
+            Term::Integer(663676),
+            Term::Integer(898453),
+        ]),
+    ]);
+    let bytes = op0_frame_with_term(&cp_record);
+    assert!(!probe(&bytes), "fprof call record should probe false");
+    #[cfg(feature = "profilers")]
+    assert!(
+        erly_trace::fprof::probe(&bytes),
+        "the same bytes are fprof's claim (profilers feature)"
+    );
+}
+
+#[test]
+fn negative_truncated_arity_4_body() {
+    // An arity >= 4 tuple whose body is truncated cannot run the content
+    // check; by contract that is an acceptable false negative.
+    let bytes = op0_frame(104 /* SMALL_TUPLE_EXT */, &[0x04 /* arity=4 */]);
     assert!(
         !probe(&bytes),
-        "Op==0 / SMALL_TUPLE_EXT / arity=4 should probe FALSE (fprof shape)"
+        "truncated arity-4 body should probe false for trace-events"
     );
 }
 
@@ -108,17 +242,32 @@ const DETS_BYTES: &[u8] =
 const GLEAM_BYTES: &[u8] =
     include_bytes!("../../../erly-syntax/tests/fixtures/gleam_external.cache");
 
-// NOTE: erly-disk-log bytes are NOT asserted false here. The disk_log segment
-// magic [0x01, 0x02, 0x03, 0x04] starts with Op=1, so the trace-events probe
-// returns true for disk_log bytes (the size field accepts any u32). This is a
-// known probe limitation: consumers run erly-disk-log::probe first (it fires
-// on the 4-byte magic), so disk_log files are never routed to trace-events in
-// practice. Narrowing the Op=1 check to exclude the disk_log magic is possible
-// but would require hardcoding a non-owned-format constant, which is worse.
+// disk_log halt and wrap segments share the Op==1 lead byte via the
+// ?LOGMAGIC = <<1,2,3,4>> header (kernel/src/disk_log.hrl); the probe
+// excludes the magic so a detection ladder routes them to the disk-log
+// reader instead of misclassifying them as drop-opener trace files.
+const DISK_LOG_HALT_BYTES: &[u8] =
+    include_bytes!("../../../erly-storage/tests/fixtures/disk_log/halt-typical.log");
+const DISK_LOG_WRAP_BYTES: &[u8] =
+    include_bytes!("../../../erly-storage/tests/fixtures/disk_log/wrap-typical.1");
 
 #[test]
 fn probe_false_for_dets() {
     assert!(!probe(DETS_BYTES));
+}
+
+#[test]
+fn probe_false_for_disk_log_segments() {
+    assert!(!probe(DISK_LOG_HALT_BYTES), "disk_log halt segment");
+    assert!(!probe(DISK_LOG_WRAP_BYTES), "disk_log wrap segment");
+}
+
+#[test]
+fn op1_with_non_disk_log_count_still_probes_true() {
+    // A genuine drop count is excluded only when bytes[1..4] are exactly
+    // the magic continuation 02 03 04; any other count probes true.
+    let bytes = op1_frame(0x0403_0201);
+    assert!(probe(&bytes), "drop count 0x04030201 is not the magic");
 }
 
 #[test]

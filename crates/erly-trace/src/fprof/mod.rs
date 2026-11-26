@@ -118,34 +118,41 @@ pub use crate::events::TraceError;
 /// Test whether `bytes` look like an OTP fprof binary trace file.
 ///
 /// Returns `true` when the bytes are structurally consistent with a trace
-/// file written by `fprof:trace/2`. The check is a bounded structural
-/// inspection of the first frame only; it never calls [`parse`] or [`open`].
+/// file written by `fprof:trace/2`. The check inspects the first frame only;
+/// it never calls [`parse`] or [`open`].
 ///
-/// The fprof discriminator is the shape of the first op-0 frame's ETF body:
+/// The fprof discriminator is the content of the first op-0 frame's ETF body:
 ///
-/// - Op byte must be `0x00` (fprof always opens with a call record, never
+/// - Op byte must be `0x00` (fprof always opens with a term record, never
 ///   with an op-1 drop frame).
-/// - 4-byte big-endian size field must be nonzero and at most 16 MiB.
-/// - ETF body starts at offset 5 with version byte `0x83`.
-/// - ETF tag at offset 6 must be `SMALL_TUPLE_EXT` (104,
-///   `erts/emulator/beam/external.h`).
-/// - Arity byte at offset 7 must be >= 4, consistent with
-///   `{trace, Pid, Tag, ...}` (4-arity) and `{trace_ts, Pid, Tag, ..., TS}`
-///   (5-arity or 6-arity for fprof's `{cp, CP}` call records).
+/// - 4-byte big-endian size field must be nonzero and at most 16 MiB, and
+///   the whole body must be present.
+/// - The body decodes as ETF (version byte `0x83`).
+/// - The decoded term is fprof's call record
+///   `{trace_ts, Pid, call, MFA, {cp, Caller}, TS}`. The `{cp, _}` element
+///   is fprof's own match-spec message action
+///   (`fprof.erl trace_on/3: [{'_', [], [{message, {{cp, {caller}}}}]}]`),
+///   so it is definitive producer evidence. Every fprof capture committed
+///   under `tests/fixtures/fprof/` opens with one.
 ///
 /// Any input accepted here is rejected by `crate::events::probe` and
 /// vice versa, so the two probes partition the op-framed trace family.
 ///
 /// False positives are bugs. False negatives on structurally degenerate
-/// inputs are acceptable.
+/// inputs are acceptable: a file whose first record is a non-call fprof
+/// event (`in`, `out`, spawn, GC, or a verbose-mode send) has no
+/// first-frame fprof evidence and is left to the generic trace reader,
+/// which decodes the same frames.
 ///
 /// # Byte layout
 ///
 /// ```text
-/// op-0: [0x00] [size:u32be] [0x83] [tag=104] [arity>=4] ...
+/// op-0: [0x00] [size:u32be] [0x83] [tag=104] [arity=6] ...
 /// ```
 ///
-/// This function never panics, never allocates, and never calls [`parse`].
+/// This function never panics and never calls [`parse`]. It decodes at
+/// most the first frame body (bounded by the same 16 MiB cap the resync
+/// scanner uses).
 pub fn probe(bytes: &[u8]) -> bool {
     // ETF version byte per OTP external.h:84.
     const ETF_VERSION: u8 = 0x83;
@@ -158,7 +165,7 @@ pub fn probe(bytes: &[u8]) -> bool {
     if bytes.len() < 8 {
         return false;
     }
-    // fprof always opens with an Op==0 frame (a call record); Op==1 is a drop
+    // fprof always opens with an Op==0 frame (a term record); Op==1 is a drop
     // notification, which only plain trace files ever have as their first frame.
     if bytes[0] != 0x00 {
         return false;
@@ -173,8 +180,11 @@ pub fn probe(bytes: &[u8]) -> bool {
     if bytes[6] != SMALL_TUPLE_EXT {
         return false;
     }
-    // Arity >= 4 matches {trace, Pid, Tag, ...} and {trace_ts, ...} shapes.
-    bytes[7] >= 4
+    let body = bytes.get(5..5 + size as usize).unwrap_or(&[]);
+    match erly_etf::decode_with_prefix(body) {
+        Ok(term) => crate::events::is_fprof_call_record(&term),
+        Err(_) => false,
+    }
 }
 
 /// Streaming iterator over an fprof trace byte slice.

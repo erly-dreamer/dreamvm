@@ -221,20 +221,28 @@ pub fn events(bytes: &[u8]) -> Events<'_> {
 /// - **Op==0 frame**: first byte is `0x00`; the 4-byte big-endian size
 ///   field is nonzero and at most 16 MiB (the same cap the resync
 ///   scanner uses); the ETF body begins at offset 5 with the version
-///   byte `0x83` (131, `VERSION_MAGIC`); the ETF tag byte at offset 6
-///   must not be `SMALL_TUPLE_EXT` (104) with arity (byte 7) >= 4,
-///   because that shape belongs exclusively to `erly-fprof`.
+///   byte `0x83` (131, `VERSION_MAGIC`). When the body opens with
+///   `SMALL_TUPLE_EXT` (104) at arity >= 4 -- a shape generic trace
+///   tuples share with fprof's call records -- the body is decoded and
+///   rejected only when it is fprof's `{trace_ts, Pid, call, MFA,
+///   {cp, _}, TS}` record; the `{cp, _}` annotation is fprof's own
+///   match-spec message action (`fprof.erl trace_on/3`) and never
+///   appears in a plain trace session. Ordinary `{trace, ...}` /
+///   `{trace_ts, ...}` files of any arity probe `true`.
 /// - **Op==1 frame**: first byte is `0x01`; the 4-byte size field is
-///   the drop count (no body follows). An Op==1 opener is definitively
-///   a plain trace file, since fprof always opens with a call record
-///   and never a drop frame.
+///   the drop count (no body follows). An Op==1 opener is a plain
+///   trace file -- unless the bytes are a `disk_log` segment, whose
+///   magic `<<1,2,3,4>>` (`kernel/src/disk_log.hrl ?LOGMAGIC`) shares
+///   the `0x01` lead byte; those probe `false` so a detection ladder
+///   routes them to the disk-log reader.
 ///
 /// Any input that `crate::fprof::probe` would accept is rejected here,
 /// and vice versa, so a detection ladder that runs both probes never
 /// routes the same bytes to both parsers.
 ///
 /// False positives are bugs. False negatives on structurally degenerate
-/// but technically valid inputs are acceptable.
+/// but technically valid inputs are acceptable (e.g. a truncated frame
+/// body whose fprof-vs-generic content check cannot run).
 ///
 /// # Byte layout
 ///
@@ -243,12 +251,13 @@ pub fn events(bytes: &[u8]) -> Events<'_> {
 /// Op-1: [0x01] [drop_count:u32be]
 /// ```
 ///
-/// This function never panics, never allocates, and never calls
-/// [`parse_event`] or [`frames`].
+/// This function never panics and never calls [`parse_event`] or
+/// [`frames`]. For the shared arity-4-or-wider tuple shape it decodes at
+/// most the first frame body (bounded by the same 16 MiB cap).
 pub fn probe(bytes: &[u8]) -> bool {
     // ETF version byte: 131 decimal = 0x83.
     const ETF_VERSION: u8 = 0x83;
-    // SMALL_TUPLE_EXT (104) -- the fprof discriminator.
+    // SMALL_TUPLE_EXT (104) -- the shape family shared with fprof.
     const SMALL_TUPLE_EXT: u8 = 104;
     // Size cap matching the resync scanner (16 MiB).
     const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
@@ -271,25 +280,53 @@ pub fn probe(bytes: &[u8]) -> bool {
                 return false;
             }
             let tag = bytes[6];
-            // Mutual exclusion: if the outermost term is SMALL_TUPLE_EXT with
-            // arity >= 4, this is an fprof trace, not a plain trace file.
-            // Per ADR 0018 Notes: trace-events rejects that shape so fprof can
-            // claim it exclusively.
             if tag == SMALL_TUPLE_EXT {
                 if bytes.len() < 8 {
                     return false;
                 }
-                let arity = bytes[7];
-                if arity >= 4 {
-                    return false;
+                if bytes[7] < 4 {
+                    // Too short to be an fprof call record: generic trace
+                    // tuple territory.
+                    return true;
                 }
+                // Arity >= 4 is shared with fprof call records; decide on
+                // content. A truncated or undecodable body is a false
+                // negative by contract.
+                let body = bytes.get(5..5 + size as usize).unwrap_or(&[]);
+                match erly_etf::decode_with_prefix(body) {
+                    Ok(term) => !is_fprof_call_record(&term),
+                    Err(_) => false,
+                }
+            } else {
+                true
             }
-            true
         }
         0x01 => {
             // Op==1: drop notification. The size field carries the drop count
-            // (any u32 is valid); we just need the full 5-byte header.
-            bytes.len() >= 5
+            // (any u32 is valid); we just need the full 5-byte header. The
+            // disk_log segment magic ?LOGMAGIC = <<1,2,3,4>>
+            // (kernel/src/disk_log.hrl) shares this lead byte and must not
+            // be claimed here.
+            bytes.len() >= 5 && bytes[1..4] != [0x02, 0x03, 0x04]
+        }
+        _ => false,
+    }
+}
+
+/// Whether a decoded term is fprof's call record
+/// `{trace_ts, Pid, call, MFA, {cp, Caller}, TS}`.
+///
+/// The `{cp, _}` annotation is installed by fprof's fixed match spec
+/// (`lib/tools/src/fprof.erl trace_on/3`), so a plain `dbg` session never
+/// produces it. Both [`probe`] and `crate::fprof::probe` route on this
+/// predicate, which is what keeps them mutually exclusive.
+pub(crate) fn is_fprof_call_record(term: &Term) -> bool {
+    match term {
+        Term::Tuple(elements) if elements.len() == 6 => {
+            matches!(elements.first(), Some(Term::Atom(a)) if a.as_str() == "trace_ts")
+                && matches!(elements.get(2), Some(Term::Atom(a)) if a.as_str() == "call")
+                && matches!(elements.get(4), Some(Term::Tuple(cp)) if cp.len() == 2
+                    && matches!(cp.first(), Some(Term::Atom(a)) if a.as_str() == "cp"))
         }
         _ => false,
     }
