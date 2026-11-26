@@ -59,6 +59,8 @@
 //!   source order. Matches the shape `file:consult/1` produces.
 //! - [`parse_term`] - parse exactly one period-terminated term;
 //!   rejects empty input and trailing content with a typed error.
+//! - [`parse_terms_from_binary`] - use the encoding scan OTP applies to source
+//!   binaries such as the contents of `sys.config`.
 //! - [`print_term`] / [`print_terms`] - pretty-print a [`Term`] back to
 //!   Erlang source text. Round-trips any parser-producible value.
 //! - [`probe`] - cheap byte-level check for whether the input looks
@@ -81,7 +83,8 @@
 //!
 //! The parser reads UTF-8 by default. An Erlang encoding declaration such
 //! as `%% coding: latin-1` in a comment on either of the first two lines
-//! selects Latin-1. Map literals keep the last association for each exact
+//! selects Latin-1. File-oriented parsing scans the first 512 bytes for that
+//! declaration. Map literals keep the last association for each exact
 //! key, so integer `1` and float `1.0` remain distinct keys.
 //!
 //! Binary literals support integer, float, string, and character segments.
@@ -98,7 +101,7 @@ mod probe;
 mod tokenize;
 
 pub use error::{ParseError, ParseErrorKind};
-pub use parse::{parse_term, parse_terms};
+pub use parse::{parse_term, parse_terms, parse_terms_from_binary};
 pub use print::{print_term, print_terms};
 pub use probe::probe;
 

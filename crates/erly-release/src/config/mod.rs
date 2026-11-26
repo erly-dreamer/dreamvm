@@ -43,8 +43,8 @@
 //!   and walk `sys.config` and `app.config`.
 //! - [`SysConfig::merged_env`] - apply OTP's last-wins merge across
 //!   duplicate `App` entries and return a per-app environment map.
-//! - [`SysConfig::resolved_with`] - flatten `Include` directives using
-//!   a caller-supplied resolver (the crate performs no I/O itself).
+//! - [`SysConfig::resolved_with`] - resolve `Include` directives and validate
+//!   duplicate application and environment keys before projecting the map.
 //! - [`parse_vm_args`] / [`VmArgs`] / [`VmFlag`] - parse and walk
 //!   `vm.args`.
 //! - [`VmArgs::flags_named`] - iterate every occurrence of a flag by
@@ -60,7 +60,7 @@
 //!   application names and proplist keys.
 //! - [`erly_etf`] - the [`Term`] enum carrying env
 //!   values.
-//! - `erly-erl-term` - the Erlang-term scanner behind
+//! - [`erly_etf::consult`] - the Erlang-term scanner behind
 //!   [`parse_sys_config`]; the sys.config parser is a structural
 //!   projection over its output.
 //!
@@ -79,12 +79,7 @@
 mod sys_config;
 mod vm_args;
 
-// The term vocabulary this crate parses over and hands back:
-// `SysConfigError::InvalidEntry.term` carries a `Term` and `merged_env`
-// keys by `Atom`. `ParseError` is aliased to the format it belongs to,
-// following `erly-project-lock` and the sibling release-artifact
-// crates: bare `ParseError` at this root would read as "the sys.config
-// failed to parse", when what failed is the Erlang term syntax under it.
+// Name the underlying term syntax error separately from the config errors.
 pub use erly_etf::Term;
 pub use erly_etf::consult::ParseError as ErlTermParseError;
 pub use erly_symbols::Atom;

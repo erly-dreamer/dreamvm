@@ -447,3 +447,19 @@ fn latin1_source_requires_an_encoding_comment() {
     assert!(parse_term(b"{'caf\xe9'}.").is_err());
     assert!(parse_term(b"\n\n% coding: latin-1\n{'caf\xe9'}.").is_err());
 }
+
+#[test]
+fn source_binary_encoding_scan_extends_past_file_limit() {
+    use erly_etf::consult::{parse_terms, parse_terms_from_binary, probe};
+
+    let mut source = vec![b'%'];
+    source.extend([b' '; 512]);
+    source.extend(b"coding: latin-1\n'caf\xe9'.");
+    assert!(parse_term(&source).is_err());
+    assert!(parse_terms(&source).is_err());
+    assert!(!probe(&source));
+    assert_eq!(
+        parse_terms_from_binary(&source).unwrap(),
+        parse_terms("'caf\u{e9}'.".as_bytes()).unwrap()
+    );
+}

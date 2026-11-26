@@ -7,6 +7,7 @@
 //!
 //! Entry points:
 //! - [`parse_terms`]: zero or more period-terminated terms.
+//! - [`parse_terms_from_binary`]: the same grammar with OTP's binary encoding scan.
 //! - [`parse_term`]: exactly one period-terminated term.
 //!
 //! Each top-level term is terminated by `.` (period). Whitespace between
@@ -21,7 +22,7 @@ use erly_symbols::Atom;
 use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
 
 use super::error::{ParseError, ParseErrorKind};
-use super::tokenize::{Token, TokenKind, tokenize};
+use super::tokenize::{FILE_ENCODING_SCAN_LIMIT, Token, TokenKind, tokenize};
 
 /// Maximum effective bit length of a single sized binary segment.
 ///
@@ -35,7 +36,22 @@ const MAX_SEGMENT_BITS: usize = 1 << 20;
 /// Returns a `Vec<Term>` in source order, or a typed `ParseError` on the
 /// first failure.
 pub fn parse_terms(bytes: &[u8]) -> Result<Vec<Term>, ParseError> {
-    let tokens = tokenize(bytes)?;
+    parse_terms_with_encoding_scan_limit(bytes, Some(FILE_ENCODING_SCAN_LIMIT))
+}
+
+/// Parse zero or more period-terminated terms from an Erlang source binary.
+///
+/// Like OTP's `epp:read_encoding_from_binary/1`, this accepts an encoding
+/// declaration in a comment anywhere on either of the first two lines.
+pub fn parse_terms_from_binary(bytes: &[u8]) -> Result<Vec<Term>, ParseError> {
+    parse_terms_with_encoding_scan_limit(bytes, None)
+}
+
+fn parse_terms_with_encoding_scan_limit(
+    bytes: &[u8],
+    encoding_scan_limit: Option<usize>,
+) -> Result<Vec<Term>, ParseError> {
+    let tokens = tokenize(bytes, encoding_scan_limit)?;
     let mut parser = Parser::new(&tokens);
     parser.parse_terms()
 }
@@ -44,7 +60,7 @@ pub fn parse_terms(bytes: &[u8]) -> Result<Vec<Term>, ParseError> {
 ///
 /// Returns `ParseError` for empty input or trailing content after the period.
 pub fn parse_term(bytes: &[u8]) -> Result<Term, ParseError> {
-    let tokens = tokenize(bytes)?;
+    let tokens = tokenize(bytes, Some(FILE_ENCODING_SCAN_LIMIT))?;
     let mut parser = Parser::new(&tokens);
     let terms = parser.parse_terms()?;
     match terms.len() {

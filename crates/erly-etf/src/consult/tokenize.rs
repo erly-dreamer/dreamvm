@@ -15,6 +15,8 @@ use std::borrow::Cow;
 
 use super::error::{ParseError, ParseErrorKind};
 
+pub(super) const FILE_ENCODING_SCAN_LIMIT: usize = 512;
+
 /// A single lexical token with source position.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Token {
@@ -89,8 +91,11 @@ pub(crate) enum TokenKind {
 /// Tokenise `source` into a list of tokens.
 ///
 /// Returns `Err(ParseError)` on the first unrecoverable lex error.
-pub(crate) fn tokenize(source: &[u8]) -> Result<Vec<Token>, ParseError> {
-    let text = source_text(source).map_err(|e| ParseError {
+pub(crate) fn tokenize(
+    source: &[u8],
+    encoding_scan_limit: Option<usize>,
+) -> Result<Vec<Token>, ParseError> {
+    let text = source_text(source, encoding_scan_limit).map_err(|e| ParseError {
         line: 1,
         col: 1,
         kind: ParseErrorKind::InvalidUtf8 {
@@ -100,18 +105,21 @@ pub(crate) fn tokenize(source: &[u8]) -> Result<Vec<Token>, ParseError> {
     Lexer::new(&text).run()
 }
 
-fn source_text(bytes: &[u8]) -> Result<Cow<'_, str>, std::str::Utf8Error> {
-    if declares_latin1(bytes) {
+fn source_text(
+    bytes: &[u8],
+    encoding_scan_limit: Option<usize>,
+) -> Result<Cow<'_, str>, std::str::Utf8Error> {
+    if declares_latin1(bytes, encoding_scan_limit) {
         Ok(Cow::Owned(bytes.iter().copied().map(char::from).collect()))
     } else {
         std::str::from_utf8(bytes).map(Cow::Borrowed)
     }
 }
 
-/// Like OTP's epp encoding reader, search the comments on the first two
-/// lines within the initial 512 bytes. The first encoding declaration wins.
-pub(super) fn declares_latin1(bytes: &[u8]) -> bool {
-    let head = &bytes[..bytes.len().min(512)];
+/// Search comments on the first two lines for the first encoding declaration.
+/// OTP's file reader scans at most 512 bytes. Its binary reader has no byte cap.
+pub(super) fn declares_latin1(bytes: &[u8], scan_limit: Option<usize>) -> bool {
+    let head = &bytes[..scan_limit.unwrap_or(bytes.len()).min(bytes.len())];
     for line in head.split_inclusive(|&b| b == b'\n').take(2) {
         let Some(comment) = line.iter().position(|&b| b == b'%') else {
             continue;
@@ -132,7 +140,7 @@ pub(super) fn declares_latin1(bytes: &[u8]) -> bool {
                 .iter()
                 .position(|b| !b.is_ascii_alphanumeric() && *b != b'-')
                 .unwrap_or(label.len());
-            if end == label.len() && bytes.len() >= 512 {
+            if end == label.len() && scan_limit.is_some_and(|limit| bytes.len() >= limit) {
                 return false;
             }
             let mut parts = label[..end].split(|&b| b == b'-');

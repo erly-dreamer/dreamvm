@@ -1,6 +1,6 @@
 //! `sys.config` / `app.config` parser and typed model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use erly_etf::{BigInt, Sign, Term};
@@ -56,8 +56,7 @@ pub enum SysConfigError {
     Empty,
     /// The file contained more than one term. OTP's
     /// `application_controller:scan_file/1` asserts that input
-    /// after the first term is whitespace-only, returning
-    /// `config_error()` if not. This parser matches that contract.
+    /// after the first term contains only whitespace and comments.
     #[error("sys.config file contains {count} terms; exactly 1 is required")]
     TrailingTerm {
         /// Number of terms parsed (always >= 2 when this error fires).
@@ -69,9 +68,8 @@ pub enum SysConfigError {
         /// Kind name of the offending term (`atom`, `tuple`, ...).
         kind: &'static str,
     },
-    /// A list element was neither a 2-tuple nor a proper string
-    /// include path.
-    #[error("invalid entry: must be a 2-tuple or include string")]
+    /// A malformed list element, repeated application, or repeated key.
+    #[error("invalid or duplicate config entry ({})", erly_etf::describe_term(.term))]
     InvalidEntry {
         /// The offending term, preserved for diagnostics.
         term: Term,
@@ -93,10 +91,10 @@ pub enum SysConfigError {
         kind: &'static str,
     },
     /// An include-path string element was not a valid Unicode codepoint
-    /// (UTF-16 surrogate in `0xD800..=0xDFFF`, or a value above `0x10FFFF`).
+    /// (negative, a UTF-16 surrogate, or a value above `0x10FFFF`).
     #[error("include path contains invalid Unicode codepoint: {value}")]
     InvalidIncludeCodepoint {
-        /// The offending codepoint value, rendered without truncation.
+        /// The offending value, or its sign and magnitude size for wide integers.
         value: String,
     },
 }
@@ -122,12 +120,11 @@ impl SysConfig {
     /// view sorts. Callers that need source order should fold over
     /// `self.entries` directly.
     pub fn merged_env(&self) -> BTreeMap<Atom, BTreeMap<Atom, Term>> {
-        let mut per_app: BTreeMap<Atom, Vec<(Atom, Term)>> = BTreeMap::new();
+        let mut per_app: BTreeMap<&Atom, Vec<(&Atom, &Term)>> = BTreeMap::new();
         for entry in &self.entries {
             if let SysConfigEntry::App { name, env } = entry {
-                let existing = per_app.entry(name.clone()).or_default();
-                let merged = merge_app_env(existing, env);
-                *existing = merged;
+                let existing = per_app.entry(name).or_default();
+                *existing = merge_app_env(std::mem::take(existing), env);
             }
         }
         let mut out = BTreeMap::new();
@@ -135,9 +132,9 @@ impl SysConfig {
             let mut view: BTreeMap<Atom, Term> = BTreeMap::new();
             for (k, v) in env_list {
                 // First-occurrence wins, matching proplists:get_value semantics.
-                view.entry(k).or_insert(v);
+                view.entry(k.clone()).or_insert_with(|| v.clone());
             }
-            out.insert(app, view);
+            out.insert(app.clone(), view);
         }
         out
     }
@@ -164,11 +161,11 @@ pub enum ResolveError<E> {
         /// The resolver's own error.
         source: E,
     },
-    /// The resolved include bytes did not parse as a `sys.config`.
+    /// The root or included config did not parse or validate as a `sys.config`.
     Parse {
-        /// The include path whose bytes failed to parse.
+        /// The include path or `sys.config` for the root.
         path: String,
-        /// The parse error.
+        /// The parse or validation error.
         source: Box<SysConfigError>,
     },
     /// An included file itself contained an include directive.
@@ -191,10 +188,7 @@ impl<E: std::fmt::Display> std::fmt::Display for ResolveError<E> {
                 write!(f, "resolver failed for include path {path:?}: {source}")
             }
             ResolveError::Parse { path, source } => {
-                write!(
-                    f,
-                    "included file {path:?} did not parse as sys.config: {source}"
-                )
+                write!(f, "configuration {path:?}: {source}")
             }
             ResolveError::NestedInclude { path } => {
                 write!(
@@ -224,48 +218,13 @@ impl SysConfig {
     /// Resolve all `Include` entries using a caller-supplied resolver, returning
     /// a new `SysConfig` with no `Include` entries remaining.
     ///
-    /// # OTP semantics
+    /// Root app entries are applied individually. Each included file is
+    /// applied as one group at its source position. As in OTP, an environment
+    /// group with duplicate keys, or an include group with duplicate apps, is
+    /// rejected. Nested includes are rejected.
     ///
-    /// Mirrors `application_controller:check_conf_sys/4`. The function walks
-    /// the top-level config entries **left-to-right**, folding each into an
-    /// accumulator via `merge_env`:
-    ///
-    /// - An `App` entry is appended to the output at its position.
-    /// - An `Include` entry causes the resolver to be called for its path;
-    ///   the returned bytes are parsed as a plain `sys.config` (a
-    ///   `[{App, Env}, ...]` list) and its `App` entries are spliced into
-    ///   the output **at the include's position**, preserving positional
-    ///   last-wins semantics when the caller subsequently calls
-    ///   [`SysConfig::merged_env`].
-    ///
-    /// Resolution is **one level only** (non-recursive). If an included
-    /// file itself contains an `Include` entry, OTP's `merge_env/2` would
-    /// crash with `function_clause` because it has no clause for a string
-    /// element. This implementation surfaces that shape as
-    /// [`ResolveError::NestedInclude`] rather than recursing or silently
-    /// dropping.
-    ///
-    /// # I/O responsibility
-    ///
-    /// The caller supplies the resolver; this crate performs no I/O
-    /// (it is sans-io). Relative-path resolution (typically
-    /// `filename:dirname/1` of the root config path, per OTP) is the
-    /// caller's concern and is most naturally handled in the closure.
-    ///
-    /// # Composing with `merged_env`
-    ///
-    /// The returned config's `merged_env()` reproduces the full positional
-    /// last-wins environment that OTP's `check_conf_sys/4` computes,
-    /// including values contributed by included files.
-    /// # Ownership
-    ///
-    /// Takes `self` by value. An `App` entry carries arbitrary user
-    /// `Term` values from `sys.config` -- nested tuples, maps, lists,
-    /// binaries -- and every one of them survives resolution unchanged,
-    /// so borrowing would mean deep-copying each entry into the result
-    /// for nothing. A caller that needs the unresolved config
-    /// afterwards clones it explicitly and pays for the copy where the
-    /// need is visible.
+    /// Use [`SysConfig::merged_env`] on the result for the last-wins lookup
+    /// view. The resolver owns filesystem access and relative-path handling.
     pub fn resolved_with<F, E>(self, mut resolver: F) -> Result<SysConfig, ResolveError<E>>
     where
         F: FnMut(&str) -> Result<Vec<u8>, E>,
@@ -273,7 +232,11 @@ impl SysConfig {
         let mut entries: Vec<SysConfigEntry> = Vec::with_capacity(self.entries.len());
         for entry in self.entries {
             let path = match entry {
-                SysConfigEntry::App { .. } => {
+                SysConfigEntry::App { ref env, .. } => {
+                    validate_env(env).map_err(|source| ResolveError::Parse {
+                        path: "sys.config".to_owned(),
+                        source: Box::new(source),
+                    })?;
                     entries.push(entry);
                     continue;
                 }
@@ -287,21 +250,48 @@ impl SysConfig {
                 path: path.clone(),
                 source: Box::new(source),
             })?;
-            for inc_entry in included.entries {
-                if matches!(inc_entry, SysConfigEntry::Include { .. }) {
+            // OTP pairs at most one incoming row with each existing row.
+            // The multiplicity of a duplicate can never decrease on a merge.
+            // Validate the whole include before projecting it to root entries.
+            let mut names = HashSet::new();
+            for entry in &included.entries {
+                let SysConfigEntry::App { name, env } = entry else {
                     return Err(ResolveError::NestedInclude { path });
-                }
-                entries.push(inc_entry);
+                };
+                let checked = if names.insert(name) {
+                    validate_env(env)
+                } else {
+                    Err(SysConfigError::InvalidEntry {
+                        term: Term::Atom(name.clone()),
+                    })
+                };
+                checked.map_err(|source| ResolveError::Parse {
+                    path: path.clone(),
+                    source: Box::new(source),
+                })?;
             }
+            entries.extend(included.entries);
         }
         Ok(SysConfig { entries })
     }
 }
 
+fn validate_env(env: &[(Atom, Term)]) -> Result<(), SysConfigError> {
+    let mut keys = HashSet::new();
+    for (key, _) in env {
+        if !keys.insert(key) {
+            return Err(SysConfigError::InvalidEntry {
+                term: Term::Atom(key.clone()),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Render a `SysConfig` back to bytes that [`parse_sys_config`] accepts.
 ///
 /// The rendered form is structurally equivalent for canonical,
-/// parser-producible values supported by `erly-erl-term`'s printer:
+/// parser-producible values supported by the consult printer:
 /// `parse_sys_config(render_sys_config(&cfg).as_bytes()) == Ok(cfg)`.
 /// It is not byte-for-byte equal to any specific OTP input. Whitespace
 /// and comments are not preserved. Atom quoting follows `erly-symbols`'
@@ -357,13 +347,12 @@ pub fn render_sys_config(config: &SysConfig) -> String {
 /// Total over the input shape; never panics. Errors are recoverable
 /// (typed [`SysConfigError`]).
 ///
-/// OTP's `application_controller:scan_file/1` asserts that input after
-/// the first term is whitespace-only, returning `config_error()` if
-/// not. This parser matches that contract: exactly one term is required
-/// and [`SysConfigError::TrailingTerm`] is returned when the file
-/// contains more.
+/// Source defaults to UTF-8 and can declare Latin-1 in a comment on
+/// either of the first two lines, following OTP's encoding rules.
+/// The file must contain one list followed by a period. A second valid
+/// term yields [`SysConfigError::TrailingTerm`].
 pub fn parse_sys_config(bytes: &[u8]) -> Result<SysConfig, SysConfigError> {
-    let terms = erly_etf::consult::parse_terms(bytes)?;
+    let terms = erly_etf::consult::parse_terms_from_binary(bytes)?;
     let count = terms.len();
     if count > 1 {
         return Err(SysConfigError::TrailingTerm { count });
@@ -458,15 +447,18 @@ fn parse_env_list(term: &mut Term) -> Result<Vec<(Atom, Term)>, SysConfigError> 
 /// accumulator pattern. `proplists:get_value(K, result)` returns the value of
 /// the first occurrence, which is the semantics the caller's final
 /// `view.entry(k).or_insert(v)` loop relies on.
-fn merge_app_env(env1: &[(Atom, Term)], env2: &[(Atom, Term)]) -> Vec<(Atom, Term)> {
+fn merge_app_env<'a>(
+    env1: Vec<(&'a Atom, &'a Term)>,
+    env2: &'a [(Atom, Term)],
+) -> Vec<(&'a Atom, &'a Term)> {
     let mut merged = Vec::with_capacity(env1.len() + env2.len());
-    merged.extend(env2.iter().cloned());
+    merged.extend(env2.iter().map(|(key, value)| (key, value)));
     let mut remaining_len = merged.len();
 
     for (key, val) in env1 {
         if let Some(pos) = merged[..remaining_len]
             .iter()
-            .position(|(candidate, _)| candidate == key)
+            .position(|&(candidate, _)| candidate == key)
         {
             let (_, new_val) = merged.remove(pos);
             remaining_len -= 1;
@@ -476,9 +468,9 @@ fn merge_app_env(env1: &[(Atom, Term)], env2: &[(Atom, Term)]) -> Vec<(Atom, Ter
             // in place before appending the selected value to Res.
             merged[..remaining_len].rotate_left(pos);
             merged[remaining_len - pos..remaining_len].reverse();
-            merged.push((key.clone(), new_val));
+            merged.push((key, new_val));
         } else {
-            merged.push((key.clone(), val.clone()));
+            merged.push((key, val));
         }
     }
 
@@ -515,9 +507,7 @@ fn list_elements_mut(term: &mut Term) -> Option<&mut [Term]> {
 ///   non-integer element (i.e. it is not an Erlang string at all).
 /// - `Ok(Some(s))` on successful decode.
 /// - `Err(codepoint)` if an element is an integer but is not a valid
-///   Unicode scalar value (UTF-16 surrogate in `0xD800..=0xDFFF`, or a
-///   value above `0x10FFFF`). The caller maps this to a typed error that
-///   carries the offending value.
+///   Unicode scalar value. The caller maps this to a typed error.
 ///
 /// `Nil` and the empty proper list `[]` decode to an empty string.
 /// OTP's `check_conf_sys/4` matches `is_list(File)`, so an empty
@@ -536,13 +526,8 @@ fn string_to_utf8(term: &Term) -> Result<Option<String>, String> {
     for elem in elements {
         let codepoint = match elem {
             Term::SmallInteger(b) => u32::from(*b),
-            Term::Integer(i) if *i >= 0 => u32::try_from(*i).expect("non-negative i32 fits u32"),
-            Term::BigInt(b) => {
-                if b.sign == Sign::Negative {
-                    return Ok(None);
-                }
-                positive_bigint_to_u32(b)?
-            }
+            Term::Integer(i) => u32::try_from(*i).map_err(|_| i.to_string())?,
+            Term::BigInt(b) => bigint_codepoint(b)?,
             _ => return Ok(None),
         };
         match char::from_u32(codepoint) {
@@ -553,45 +538,27 @@ fn string_to_utf8(term: &Term) -> Result<Option<String>, String> {
     Ok(Some(out))
 }
 
-fn positive_bigint_to_u32(bigint: &BigInt) -> Result<u32, String> {
-    let significant_len = bigint
-        .digits
-        .iter()
-        .rposition(|byte| *byte != 0)
-        .map_or(0, |idx| idx + 1);
-    let mut value: u32 = 0;
-    for (i, byte) in bigint.digits.iter().take(significant_len).enumerate() {
-        if i >= 4 {
-            return Err(positive_bigint_to_decimal(bigint));
-        }
-        value |= u32::from(*byte) << (i * 8);
+fn bigint_codepoint(bigint: &BigInt) -> Result<u32, String> {
+    let sign = if bigint.sign == Sign::Negative {
+        "-"
+    } else {
+        ""
+    };
+    if bigint.digits.len() > 8 {
+        return Err(format!(
+            "{sign}integer ({} magnitude bytes)",
+            bigint.digits.len()
+        ));
     }
-    Ok(value)
-}
-
-fn positive_bigint_to_decimal(bigint: &BigInt) -> String {
-    let mut bytes = bigint.digits.clone();
-    while bytes.last() == Some(&0) {
-        bytes.pop();
+    let mut bytes = [0; 8];
+    bytes[..bigint.digits.len()].copy_from_slice(&bigint.digits);
+    let magnitude = u64::from_le_bytes(bytes);
+    if sign.is_empty()
+        && let Ok(value) = u32::try_from(magnitude)
+    {
+        return Ok(value);
     }
-    if bytes.is_empty() {
-        return "0".to_string();
-    }
-
-    let mut digits = Vec::new();
-    while !bytes.is_empty() {
-        let mut rem = 0u32;
-        for byte in bytes.iter_mut().rev() {
-            let acc = rem * 256 + u32::from(*byte);
-            *byte = (acc / 10) as u8;
-            rem = acc % 10;
-        }
-        digits.push((b'0' + rem as u8) as char);
-        while bytes.last() == Some(&0) {
-            bytes.pop();
-        }
-    }
-    digits.iter().rev().collect()
+    Err(format!("{sign}{magnitude}"))
 }
 
 fn term_kind(term: &Term) -> &'static str {
@@ -626,6 +593,66 @@ mod tests {
         let cfg = parse("[].").expect("parses");
         assert!(cfg.entries.is_empty());
         assert!(cfg.merged_env().is_empty());
+    }
+
+    #[test]
+    fn declared_latin1_preserves_config_values() {
+        let cfg = parse_sys_config(
+            b"% coding = LATIN-1\n[{demo,[{value,#{label=>\"caf\xe9\",bits=><<5:3>>}}]}].",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg,
+            parse("% coding: utf-8\n[{demo,[{value,#{label=>\"café\",bits=><<5:3>>}}]}].").unwrap()
+        );
+        assert_eq!(cfg, parse(&render_sys_config(&cfg)).unwrap());
+        let valid_utf8_bytes = parse_sys_config(b"% coding: latin-1\n[\"\xc3\xa9\"].").unwrap();
+        assert_eq!(valid_utf8_bytes.includes().next(), Some("\u{c3}\u{a9}"));
+    }
+
+    #[test]
+    fn config_encoding_comment_can_extend_past_file_consult_scan() {
+        let mut bytes = vec![b'%'];
+        bytes.extend([b' '; 512]);
+        bytes.extend(b"coding: latin-1\n[\"caf\xe9\"].");
+        assert_eq!(
+            parse_sys_config(&bytes).unwrap().includes().next(),
+            Some("caf\u{e9}")
+        );
+    }
+
+    #[test]
+    fn latin1_syntax_error_keeps_its_source_line() {
+        let error = parse_sys_config(b"% coding: latin-1\nxyz @.").unwrap_err();
+        assert!(matches!(error, SysConfigError::Parse(error) if error.line == 2));
+    }
+
+    #[test]
+    fn negative_include_codepoints_are_typed_errors() {
+        for source in ["[[-1]].", "[[-18446744073709551616]]."] {
+            assert!(matches!(
+                parse(source),
+                Err(SysConfigError::InvalidIncludeCodepoint { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn resolution_rejects_repeated_keys_and_repeated_included_apps() {
+        let resolve = |root, included: &[u8]| {
+            parse(root)
+                .unwrap()
+                .resolved_with(|_| Ok::<_, std::convert::Infallible>(included.to_vec()))
+        };
+        assert!(resolve("[{demo,[{k,1},{k,2}]}].", b"[].").is_err());
+        assert!(
+            resolve(
+                "[{demo,[]}, \"extra.config\"].",
+                b"[{demo,[{k,1}]},{demo,[{k,2}]}]."
+            )
+            .is_err()
+        );
+        assert!(resolve("[{demo,[{k,1}]}, \"extra.config\"].", b"[{demo,[{k,2}]}].").is_ok());
     }
 
     #[test]
@@ -794,7 +821,7 @@ mod tests {
             matches!(
                 err,
                 SysConfigError::InvalidIncludeCodepoint { ref value }
-                    if value == "18446744073709551616"
+                    if value == "integer (9 magnitude bytes)"
             ),
             "expected InvalidIncludeCodepoint for very large BigInt, got {err:?}"
         );

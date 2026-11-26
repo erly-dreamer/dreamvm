@@ -1,4 +1,4 @@
-use super::tokenize::{declares_latin1, is_atom_start};
+use super::tokenize::{FILE_ENCODING_SCAN_LIMIT, declares_latin1, is_atom_start};
 
 /// Check whether a byte slice starts like an Erlang term file.
 ///
@@ -7,7 +7,7 @@ use super::tokenize::{declares_latin1, is_atom_start};
 /// comment-only files return false. Other text formats can share the same
 /// starters, so use this after binary format probes and confirm with the parser.
 pub fn probe(bytes: &[u8]) -> bool {
-    if declares_latin1(bytes) {
+    if declares_latin1(bytes, Some(FILE_ENCODING_SCAN_LIMIT)) {
         return probe_chars(bytes.iter().copied().map(char::from));
     }
     std::str::from_utf8(bytes).is_ok_and(|text| probe_chars(text.chars()))
