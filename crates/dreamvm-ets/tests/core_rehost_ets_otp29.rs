@@ -2850,9 +2850,7 @@ fn call_compat_with_cause(
                 .map(BifVal::from_raw_unchecked_call)
                 .collect();
             let mut env = CoreBifEnv::with_defaults(ctx, caller, atoms, stub_ets);
-            (entry.func)(&mut env, &args)
-                .into_result()
-                .map(BifVal::raw)
+            (entry.func)(&mut env, &args).into_result().map(BifVal::raw)
         })
         .expect("bif ctx");
     let cause = dreamvm_core_bif::registry::take_error_cause();
@@ -2888,26 +2886,37 @@ fn restore_boot_snapshot_invalidates_retained_tables_and_fast_cache() {
         .unwrap()
         .0;
 
-    // Warm the thread-local fast table cache with `old_named`.
+    // Warm the thread-local fast table cache under `with_active_core_ets_registry` so
+    // parallel tests bumping `BOUND_ETS_EPOCH` cannot mask a stale `alive_in_registry` flag.
     let compat_lookup = lookup_compat_bif("lookup", 2);
-    let (res, cause) =
-        call_compat_with_cause(compat_lookup, &mut owner_region, &stub, &atoms, p1, |_, _| {
-            vec![old_handle, RawWord::small(1)]
-        });
-    assert_eq!(res, Ok(RawWord::nil()));
-    assert_eq!(cause, None);
+    with_active_core_ets_registry(&reg, || {
+        let (res, cause) = call_compat_with_cause(
+            compat_lookup,
+            &mut owner_region,
+            &stub,
+            &atoms,
+            p1,
+            |_, _| vec![old_handle, RawWord::small(1)],
+        );
+        assert_eq!(res, Ok(RawWord::nil()));
+        assert_eq!(cause, None);
 
-    // Replace the directory via restore while still holding `old_arc` alive.
-    reg.restore_boot_snapshot(1, Vec::new())
-        .expect("empty restore succeeds");
+        // Replace the directory via restore while still holding `old_arc` alive.
+        reg.restore_boot_snapshot(1, Vec::new())
+            .expect("empty restore succeeds");
 
-    // Fast path must no longer resolve the retired `old_named` table.
-    let (res_after, cause_after) =
-        call_compat_with_cause(compat_lookup, &mut owner_region, &stub, &atoms, p1, |_, _| {
-            vec![old_handle, RawWord::small(1)]
-        });
-    assert_eq!(res_after, Err(BifErr::BadArg));
-    assert_eq!(cause_after, Some("id"));
+        // Fast path must no longer resolve the retired `old_named` table.
+        let (res_after, cause_after) = call_compat_with_cause(
+            compat_lookup,
+            &mut owner_region,
+            &stub,
+            &atoms,
+            p1,
+            |_, _| vec![old_handle, RawWord::small(1)],
+        );
+        assert_eq!(res_after, Err(BifErr::BadArg));
+        assert_eq!(cause_after, Some("id"));
+    });
     assert_eq!(reg.table_count(), 0);
     drop(old_arc);
 }
@@ -3082,7 +3091,10 @@ fn create_table_quota_audit_runs_outside_lock_and_estimates_lock_stripes() {
                     },
                     None,
                 );
-                assert!(matches!(err, Err(dreamvm_core_heap::region::HeapErr::SystemLimit)));
+                assert!(matches!(
+                    err,
+                    Err(dreamvm_core_heap::region::HeapErr::SystemLimit)
+                ));
             })
             .unwrap();
     });
@@ -3144,10 +3156,16 @@ fn restore_boot_snapshot_validates_inventory_limit_and_rolls_back_quota() {
             .is_err()
     );
     assert!(
-        reg.restore_boot_snapshot(3, vec![make_snap(1, "dup", true), make_snap(2, "dup", true)])
+        reg.restore_boot_snapshot(
+            3,
+            vec![make_snap(1, "dup", true), make_snap(2, "dup", true)]
+        )
+        .is_err()
+    );
+    assert!(
+        reg.restore_boot_snapshot(2, vec![make_snap(2, "a", false)])
             .is_err()
     );
-    assert!(reg.restore_boot_snapshot(2, vec![make_snap(2, "a", false)]).is_err());
 
     // 2. Destination `max_tables` ceiling.
     reg.set_max_tables(1);
@@ -3163,11 +3181,12 @@ fn restore_boot_snapshot_validates_inventory_limit_and_rolls_back_quota() {
         ..IsolateMemoryQuota::default()
     });
     with_isolate_quota(Some(&acct), || {
-        let err = reg.restore_boot_snapshot(
-            3,
-            vec![make_snap(1, "a", true), make_snap(2, "b", true)],
-        );
-        assert!(matches!(err, Err(dreamvm_core_heap::region::HeapErr::SystemLimit)));
+        let err =
+            reg.restore_boot_snapshot(3, vec![make_snap(1, "a", true), make_snap(2, "b", true)]);
+        assert!(matches!(
+            err,
+            Err(dreamvm_core_heap::region::HeapErr::SystemLimit)
+        ));
     });
     assert_eq!(acct.snapshot().ets_tables, 0);
     assert_eq!(reg.table_count(), 1);
@@ -3196,13 +3215,34 @@ fn default_registry_exceeds_8192_tables_and_batched_shutdown_preserves_order() {
     region
         .with_heap_mut(|h| {
             capped
-                .create_table(h, &atoms, p_keep, atoms.intern("c1"), Default::default(), None)
+                .create_table(
+                    h,
+                    &atoms,
+                    p_keep,
+                    atoms.intern("c1"),
+                    Default::default(),
+                    None,
+                )
                 .unwrap();
             capped
-                .create_table(h, &atoms, p_keep, atoms.intern("c2"), Default::default(), None)
+                .create_table(
+                    h,
+                    &atoms,
+                    p_keep,
+                    atoms.intern("c2"),
+                    Default::default(),
+                    None,
+                )
                 .unwrap();
             assert!(matches!(
-                capped.create_table(h, &atoms, p_keep, atoms.intern("c3"), Default::default(), None),
+                capped.create_table(
+                    h,
+                    &atoms,
+                    p_keep,
+                    atoms.intern("c3"),
+                    Default::default(),
+                    None
+                ),
                 Err(dreamvm_core_heap::region::HeapErr::SystemLimit)
             ));
         })
@@ -3212,7 +3252,14 @@ fn default_registry_exceeds_8192_tables_and_batched_shutdown_preserves_order() {
     let (k1, k2) = region
         .with_heap_mut(|h| {
             let (t_first, _) = reg
-                .create_table(h, &atoms, p_keep, atoms.intern("k1"), Default::default(), None)
+                .create_table(
+                    h,
+                    &atoms,
+                    p_keep,
+                    atoms.intern("k1"),
+                    Default::default(),
+                    None,
+                )
                 .unwrap();
             let tmp_name = atoms.intern("tmp_tab");
             for _ in 0..8_200 {
@@ -3220,7 +3267,14 @@ fn default_registry_exceeds_8192_tables_and_batched_shutdown_preserves_order() {
                     .expect("default registry must allow > 8192 tables");
             }
             let (t_last, _) = reg
-                .create_table(h, &atoms, p_keep, atoms.intern("k2"), Default::default(), None)
+                .create_table(
+                    h,
+                    &atoms,
+                    p_keep,
+                    atoms.intern("k2"),
+                    Default::default(),
+                    None,
+                )
                 .unwrap();
             (t_first.id(), t_last.id())
         })
@@ -3246,8 +3300,15 @@ fn give_away_reverts_when_recipient_dies_concurrently_without_settlement() {
 
     let (table, handle) = region
         .with_heap_mut(|h| {
-            reg.create_table(h, &atoms, p1, atoms.intern("ga_race"), Default::default(), None)
-                .unwrap()
+            reg.create_table(
+                h,
+                &atoms,
+                p1,
+                atoms.intern("ga_race"),
+                Default::default(),
+                None,
+            )
+            .unwrap()
         })
         .unwrap()
         .0;
@@ -3267,7 +3328,10 @@ fn give_away_reverts_when_recipient_dies_concurrently_without_settlement() {
         })
         .unwrap()
         .0;
-    assert!(matches!(res, Err(dreamvm_core_heap::region::HeapErr::BadArg)));
+    assert!(matches!(
+        res,
+        Err(dreamvm_core_heap::region::HeapErr::BadArg)
+    ));
     assert_eq!(table.owner_pid(), p1);
 }
 
@@ -3297,7 +3361,14 @@ fn handle_owner_exit_probes_concurrently_changed_heir() {
                 )
                 .unwrap();
             let (t2, h2) = reg
-                .create_table(h, &atoms, p_owner, atoms.intern("he2"), Default::default(), None)
+                .create_table(
+                    h,
+                    &atoms,
+                    p_owner,
+                    atoms.intern("he2"),
+                    Default::default(),
+                    None,
+                )
                 .unwrap();
             (t1, t2, h2)
         })
@@ -3358,24 +3429,30 @@ fn compat_error_causes_match_otp29_and_fast_path_does_not_retry() {
     let c_sd = lookup_compat_bif("select_delete", 2);
 
     // 1. `new/2`: duplicate name with valid options -> `already_exists`; invalid option -> `None`.
-    let (res, cause) = call_compat_with_cause(c_new, &mut region, &stub, &atoms, p_owner, |h, a| {
-        vec![atom(a, "dup_tab"), list(h, &[atom(a, "named_table"), atom(a, "public")])]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_new, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![
+                atom(a, "dup_tab"),
+                list(h, &[atom(a, "named_table"), atom(a, "public")]),
+            ]
+        });
     let t_pub = res.expect("create dup_tab");
     assert_eq!(cause, None);
 
-    let (res, cause) = call_compat_with_cause(c_new, &mut region, &stub, &atoms, p_owner, |h, a| {
-        vec![atom(a, "dup_tab"), list(h, &[atom(a, "named_table")])]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_new, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![atom(a, "dup_tab"), list(h, &[atom(a, "named_table")])]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, Some("already_exists"));
 
-    let (res, cause) = call_compat_with_cause(c_new, &mut region, &stub, &atoms, p_owner, |h, a| {
-        vec![
-            atom(a, "dup_tab"),
-            list(h, &[atom(a, "named_table"), atom(a, "bogus_opt")]),
-        ]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_new, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![
+                atom(a, "dup_tab"),
+                list(h, &[atom(a, "named_table"), atom(a, "bogus_opt")]),
+            ]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, None);
 
@@ -3408,27 +3485,35 @@ fn compat_error_causes_match_otp29_and_fast_path_does_not_retry() {
 
     // 3. `lookup_element/3`: invalid pos on missing key -> `None`; bad table + bad pos -> `id`;
     //    missing key with valid pos -> `badkey`; OOB on present key -> `None`.
-    let (res, cause) = call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
-        vec![t_pub, atom(a, "missing"), RawWord::small(0)]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
+            vec![t_pub, atom(a, "missing"), RawWord::small(0)]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, None);
 
-    let (res, cause) = call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
-        vec![atom(a, "no_such_tab"), atom(a, "missing"), RawWord::small(0)]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
+            vec![
+                atom(a, "no_such_tab"),
+                atom(a, "missing"),
+                RawWord::small(0),
+            ]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, Some("id"));
 
-    let (res, cause) = call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
-        vec![t_pub, atom(a, "missing"), RawWord::small(2)]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
+            vec![t_pub, atom(a, "missing"), RawWord::small(2)]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, Some("badkey"));
 
-    let (res, cause) = call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
-        vec![t_pub, atom(a, "k1"), RawWord::small(5)]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
+            vec![t_pub, atom(a, "k1"), RawWord::small(5)]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, None);
 
@@ -3476,42 +3561,63 @@ fn compat_error_causes_match_otp29_and_fast_path_does_not_retry() {
     assert_eq!(cause, Some("access"));
 
     // 5. `update_counter/3`: arithmetic operands validated before `keypos`/`position`; missing -> `badkey`.
-    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
-        vec![t_pub, atom(a, "k1"), h.alloc_tuple2(RawWord::small(1), atom(a, "not_int"))]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![
+                t_pub,
+                atom(a, "k1"),
+                h.alloc_tuple2(RawWord::small(1), atom(a, "not_int")),
+            ]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, None);
 
-    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
-        vec![
-            t_pub,
-            atom(a, "k1"),
-            h.alloc_tuple(&[
-                RawWord::small(1),
-                RawWord::small(1),
-                atom(a, "not_int"),
-                RawWord::small(0),
-            ]),
-        ]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![
+                t_pub,
+                atom(a, "k1"),
+                h.alloc_tuple(&[
+                    RawWord::small(1),
+                    RawWord::small(1),
+                    atom(a, "not_int"),
+                    RawWord::small(0),
+                ]),
+            ]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, None);
 
-    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
-        vec![t_pub, atom(a, "k1"), h.alloc_tuple2(RawWord::small(1), RawWord::small(1))]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![
+                t_pub,
+                atom(a, "k1"),
+                h.alloc_tuple2(RawWord::small(1), RawWord::small(1)),
+            ]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, Some("keypos"));
 
-    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
-        vec![t_pub, atom(a, "k1"), h.alloc_tuple2(RawWord::small(5), RawWord::small(1))]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![
+                t_pub,
+                atom(a, "k1"),
+                h.alloc_tuple2(RawWord::small(5), RawWord::small(1)),
+            ]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, Some("position"));
 
-    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
-        vec![t_pub, atom(a, "missing"), h.alloc_tuple2(RawWord::small(2), RawWord::small(1))]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![
+                t_pub,
+                atom(a, "missing"),
+                h.alloc_tuple2(RawWord::small(2), RawWord::small(1)),
+            ]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, Some("badkey"));
 
@@ -3519,9 +3625,10 @@ fn compat_error_causes_match_otp29_and_fast_path_does_not_retry() {
     let _ = call_compat_with_cause(c_insert, &mut region, &stub, &atoms, p_owner, |h, a| {
         vec![t_pub, h.alloc_tuple(&[atom(a, "k_short")])]
     });
-    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
-        vec![t_pub, atom(a, "k_short"), from_i128(h, 1_i128 << 80)]
-    });
+    let (res, cause) =
+        call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![t_pub, atom(a, "k_short"), from_i128(h, 1_i128 << 80)]
+        });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, Some("position"));
 
@@ -3651,7 +3758,10 @@ fn select_replace_rejects_multi_expr_body_and_keyless_head_projection() {
 
     let tab = vm
         .call(owner, "new", 2, |h, a| {
-            vec![atom(a, "sr_valid"), list(h, &[atom(a, "set"), atom(a, "public")])]
+            vec![
+                atom(a, "sr_valid"),
+                list(h, &[atom(a, "set"), atom(a, "public")]),
+            ]
         })
         .unwrap();
     vm.call(owner, "insert", 2, |h, a| {
@@ -3680,7 +3790,11 @@ fn select_replace_rejects_multi_expr_body_and_keyless_head_projection() {
             let clause = h.alloc_tuple(&[atom(a, head_name), RawWord::nil(), body]);
             vec![tab, list(h, &[clause])]
         });
-        assert_eq!(res, Err(BifErr::BadArg), "head {head_name} must be rejected");
+        assert_eq!(
+            res,
+            Err(BifErr::BadArg),
+            "head {head_name} must be rejected"
+        );
     }
 
     // 3. Key-bearing head tuple with `{element, 1, '$_'}` and whole-row `'$_'` with wildcard head still succeed.
@@ -3776,10 +3890,7 @@ fn standalone_match_spec_supports_zero_arg_ops_and_whole_row_in_maps() {
             let p_const = dreamvm_core_heap::etf_wire::collect_map_pairs_iter(h, tup[2]).unwrap();
             assert_eq!(p_val, vec![(atom(&vm.atoms, "k"), RawWord::small(42))]);
             assert_eq!(p_key, vec![(RawWord::small(42), atom(&vm.atoms, "ok"))]);
-            assert_eq!(
-                p_const,
-                vec![(atom(&vm.atoms, "c"), atom(&vm.atoms, "$_"))]
-            );
+            assert_eq!(p_const, vec![(atom(&vm.atoms, "c"), atom(&vm.atoms, "$_"))]);
             true
         })
         .unwrap()
@@ -3829,4 +3940,153 @@ fn dropping_older_binding_guard_preserves_replacement_binding() {
     let w = res.expect("whereis must succeed");
     assert_ne!(w, RawWord::atom(ATOM_UNDEFINED));
     drop(guard2);
+}
+
+#[test]
+fn safe_fixtable_uses_vm_monotonic_clock_domain() {
+    let mut vm = TestVm::new();
+    let owner = pid(1);
+
+    let tab = vm
+        .call(owner, "new", 2, |h, a| {
+            vec![
+                atom(a, "fix_clk"),
+                list(h, &[atom(a, "set"), atom(a, "public")]),
+            ]
+        })
+        .unwrap();
+
+    let t_before = dreamvm_core_heap::clock::monotonic_time_ns();
+    vm.call(owner, "safe_fixtable", 2, |_, _| {
+        vec![tab, RawWord::atom(ATOM_TRUE)]
+    })
+    .unwrap();
+    let t_after = dreamvm_core_heap::clock::monotonic_time_ns();
+
+    let info_w = vm
+        .call(owner, "info", 2, |_, a| {
+            vec![tab, atom(a, "safe_fixed_monotonic_time")]
+        })
+        .unwrap();
+    let mono_val = vm
+        .region
+        .with_heap_mut(|h| {
+            let elems = tuple_elems(h, info_w);
+            assert_eq!(elems.len(), 2);
+            to_i128_in_heap(h, elems[0]).expect("monotonic time integer") as i64
+        })
+        .unwrap()
+        .0;
+    assert!(
+        mono_val >= t_before && mono_val <= t_after,
+        "fixation monotonic timestamp {mono_val} must lie within VM monotonic range [{t_before}, {t_after}]"
+    );
+    assert!(
+        mono_val < 0,
+        "BEAM monotonic clock domain starts near MONOTONIC_START_NS (< 0), got {mono_val}"
+    );
+}
+
+#[test]
+fn update_element_4_publishes_updated_default_row_atomically() {
+    let mut vm = TestVm::new();
+    let owner = pid(1);
+
+    let tab = vm
+        .call(owner, "new", 2, |h, a| {
+            vec![
+                atom(a, "ue4_atom"),
+                list(h, &[atom(a, "set"), atom(a, "public")]),
+            ]
+        })
+        .unwrap();
+
+    // Missing key: default tuple gets key patched AND element updated atomically.
+    let res = vm
+        .call(owner, "update_element", 4, |h, a| {
+            let upd = h.alloc_tuple2(RawWord::small(2), RawWord::small(77));
+            let def = h.alloc_tuple(&[atom(a, "ignored"), RawWord::small(0), atom(a, "tail")]);
+            vec![tab, atom(a, "k_new"), upd, def]
+        })
+        .unwrap();
+    assert_eq!(res, RawWord::atom(ATOM_TRUE));
+
+    let rows = vm
+        .call(owner, "lookup", 2, |_, a| vec![tab, atom(a, "k_new")])
+        .unwrap();
+    assert_eq!(vm.decode(rows), "[{k_new,77,tail}]");
+
+    // Present key: update pos 3 even when the unused default tuple only has arity 2 (>= keypos).
+    let res2 = vm
+        .call(owner, "update_element", 4, |h, a| {
+            let upd = h.alloc_tuple2(RawWord::small(3), atom(a, "updated_tail"));
+            let short_def = h.alloc_tuple2(atom(a, "ignored"), RawWord::small(0));
+            vec![tab, atom(a, "k_new"), upd, short_def]
+        })
+        .unwrap();
+    assert_eq!(res2, RawWord::atom(ATOM_TRUE));
+
+    let rows2 = vm
+        .call(owner, "lookup", 2, |_, a| vec![tab, atom(a, "k_new")])
+        .unwrap();
+    assert_eq!(vm.decode(rows2), "[{k_new,77,updated_tail}]");
+
+    // Missing key with out-of-range pos against default tuple must fail with `position`
+    // and must NOT publish an un-updated default row into the table.
+    dreamvm_core_bif::registry::clear_bif_call_meta();
+    let res_oob = vm.call(owner, "update_element", 4, |h, a| {
+        let upd = h.alloc_tuple2(RawWord::small(5), atom(a, "boom"));
+        let short_def = h.alloc_tuple2(atom(a, "ignored"), RawWord::small(0));
+        vec![tab, atom(a, "k_missing_oob"), upd, short_def]
+    });
+    assert_eq!(res_oob, Err(BifErr::BadArg));
+    assert_eq!(
+        dreamvm_core_bif::registry::take_error_cause(),
+        Some("position")
+    );
+    let rows_oob = vm
+        .call(owner, "lookup", 2, |_, a| {
+            vec![tab, atom(a, "k_missing_oob")]
+        })
+        .unwrap();
+    assert_eq!(rows_oob, RawWord::nil());
+}
+
+#[test]
+fn duplicate_bag_select_replace_counts_committed_replacements() {
+    let mut vm = TestVm::new();
+    let owner = pid(1);
+
+    let tab = vm
+        .call(owner, "new", 2, |h, a| {
+            vec![
+                atom(a, "dbag_sr"),
+                list(h, &[atom(a, "duplicate_bag"), atom(a, "public")]),
+            ]
+        })
+        .unwrap();
+    vm.call(owner, "insert", 2, |h, a| {
+        let r1 = h.alloc_tuple2(atom(a, "k"), RawWord::small(1));
+        let r2 = h.alloc_tuple2(atom(a, "k"), RawWord::small(2));
+        let r3 = h.alloc_tuple2(atom(a, "k"), RawWord::small(2));
+        vec![tab, list(h, &[r1, r2, r3])]
+    })
+    .unwrap();
+
+    let replaced = vm
+        .call(owner, "select_replace", 2, |h, a| {
+            let head = h.alloc_tuple2(atom(a, "k"), RawWord::small(2));
+            let repl_inner = h.alloc_tuple2(atom(a, "k"), RawWord::small(20));
+            let repl = h.alloc_tuple(&[repl_inner]);
+            let body = list(h, &[repl]);
+            let clause = h.alloc_tuple(&[head, RawWord::nil(), body]);
+            vec![tab, list(h, &[clause])]
+        })
+        .unwrap();
+    assert_eq!(replaced, RawWord::small(2));
+
+    let rows = vm
+        .call(owner, "lookup", 2, |_, a| vec![tab, atom(a, "k")])
+        .unwrap();
+    assert_eq!(vm.decode(rows), "[{k,1},{k,20},{k,20}]");
 }

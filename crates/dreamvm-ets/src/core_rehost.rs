@@ -11,7 +11,6 @@ use core::sync::atomic::{
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv};
 use dreamvm_core_heap::bigint::from_u64;
@@ -396,7 +395,6 @@ pub struct CoreEtsTable {
     decentralized_counters: bool,
     node_atom: u32,
     atoms_ptr: usize,
-    boot_instant: Instant,
     base_ets_words: u64,
     alive_in_registry: AtomicBool,
     registered_name_atom: AtomicU32,
@@ -662,12 +660,10 @@ impl CoreEtsTable {
             }
             guard.total = guard.total.saturating_add(1);
             if was_empty {
-                let micros = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_micros() as u64);
+                let micros = (dreamvm_core_heap::clock::system_time_ns().max(0) as u64) / 1_000;
                 guard.first_fix_unix_micros = Some(micros);
                 guard.first_fix_monotonic_nanos =
-                    Some(self.boot_instant.elapsed().as_nanos() as i64);
+                    Some(dreamvm_core_heap::clock::monotonic_time_ns());
             }
             self.table.set_fixed(true);
         } else if let Some(idx) = guard.processes.iter().position(|(p, _)| *p == caller)
@@ -873,12 +869,9 @@ impl CoreEtsTable {
         if pos_1based == 0 {
             return Err(HeapErr::BadArg);
         }
-        let val = self.table.lookup_element_default_in_heap(
-            heap,
-            key,
-            pos_1based,
-            RawWord::NON_VALUE,
-        )?;
+        let val =
+            self.table
+                .lookup_element_default_in_heap(heap, key, pos_1based, RawWord::NON_VALUE)?;
         if val == RawWord::NON_VALUE {
             set_ets_cause("badkey");
             return Err(HeapErr::BadArg);
@@ -1488,22 +1481,28 @@ impl CoreEtsTable {
             matched.push((orig_row, new_row, false));
         }
 
+        let mut replaced = 0usize;
         for key in unique_keys {
             let all_list = self.table.take_in_heap(heap, key);
             let all_rows = collect_proper_list(heap, all_list)?;
             for orig in all_rows {
                 let mut replacement = orig;
+                let mut did_replace = false;
                 for (m_orig, m_new, used) in &mut matched {
                     if !*used && beam_eq_exact_in_heap(heap, orig, *m_orig) {
                         *used = true;
                         replacement = *m_new;
+                        did_replace = true;
                         break;
                     }
                 }
                 self.table.insert_in_heap(heap, replacement)?;
+                if did_replace {
+                    replaced += 1;
+                }
             }
         }
-        Ok(matched.len())
+        Ok(replaced)
     }
 
     /// `ets:match/2`.
@@ -1880,7 +1879,7 @@ impl CoreEtsTable {
         Ok(self.table.tab2list_in_heap(heap))
     }
 
-    /// Materializes `ets:info(T)` 15-field property list in exact OTP 29.0.5 order.
+    /// Materializes `ets:info(T)` 15-field property list in OTP order.
     pub fn info_all_in_heap(&self, heap: &mut HeapMut<'_>, atoms: &AtomTable) -> RawWord {
         const ITEMS: [&str; 15] = [
             "id",
@@ -2106,7 +2105,6 @@ pub struct CoreEtsHostHooks {
 pub struct CoreEtsRegistry {
     inner: RwLock<CoreEtsRegistryInner>,
     atoms: Arc<AtomTable>,
-    boot_instant: Instant,
     host_hooks: RwLock<CoreEtsHostHooks>,
     super_users: Arc<EtsSuperUsers>,
 }
@@ -2170,7 +2168,6 @@ impl CoreEtsRegistry {
                 max_tables: u32::MAX,
             }),
             atoms,
-            boot_instant: Instant::now(),
             host_hooks: RwLock::new(CoreEtsHostHooks::default()),
             super_users: Arc::default(),
         }
@@ -2416,7 +2413,6 @@ impl CoreEtsRegistry {
             decentralized_counters: effective_dc,
             node_atom,
             atoms_ptr,
-            boot_instant: self.boot_instant,
             base_ets_words,
             alive_in_registry: AtomicBool::new(true),
             registered_name_atom: AtomicU32::new(if opts.named_table {
@@ -2741,9 +2737,7 @@ impl CoreEtsRegistry {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if meta.owner_pid == recipient {
                     meta.owner_pid = caller;
-                    table
-                        .owner_pid_raw
-                        .store(caller.0, AtomicOrdering::Release);
+                    table.owner_pid_raw.store(caller.0, AtomicOrdering::Release);
                     return Err(HeapErr::BadArg);
                 }
             }
@@ -3737,7 +3731,6 @@ impl CoreEtsRegistry {
                 decentralized_counters: snap.decentralized_counters,
                 node_atom,
                 atoms_ptr,
-                boot_instant: self.boot_instant,
                 base_ets_words,
                 alive_in_registry: AtomicBool::new(true),
                 registered_name_atom: AtomicU32::new(if snap.named_table {
@@ -3771,8 +3764,7 @@ impl CoreEtsRegistry {
             if built.len() > guard.max_tables as usize {
                 return Err(HeapErr::SystemLimit);
             }
-            let old_tables: Vec<Arc<CoreEtsTable>> =
-                guard.tables.drain().map(|(_, t)| t).collect();
+            let old_tables: Vec<Arc<CoreEtsTable>> = guard.tables.drain().map(|(_, t)| t).collect();
             guard.named.clear();
             guard.order.clear();
             for old in &old_tables {
@@ -4995,10 +4987,8 @@ fn rewrite_expr_whole_row_iter(
                             && (i_hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
                         {
                             let i_arity = RawWord::header_payload(i_hdr.0);
-                            let inner_elems = i_tail
-                                .get(1..1 + i_arity)
-                                .ok_or(HeapErr::BadArg)?
-                                .to_vec();
+                            let inner_elems =
+                                i_tail.get(1..1 + i_arity).ok_or(HeapErr::BadArg)?.to_vec();
                             stack.push(Step::MakeEscapedTuple(inner_elems.len()));
                             for &e in inner_elems.iter().rev() {
                                 stack.push(Step::Visit(e));
@@ -5063,8 +5053,9 @@ fn rewrite_expr_whole_row_iter(
                 let count = n.checked_mul(2).ok_or(HeapErr::BadArg)?;
                 let base = vals.len().checked_sub(count).ok_or(HeapErr::BadArg)?;
                 let mut pairs = Vec::with_capacity(n);
-                for chunk in vals[base..].chunks_exact(2) {
-                    pairs.push((chunk[0], chunk[1]));
+                let (chunks, _) = vals[base..].as_chunks::<2>();
+                for &[k, v] in chunks {
+                    pairs.push((k, v));
                 }
                 vals.truncate(base);
                 let map_w = if n <= dreamvm_core_heap::flatmap::MAX_FLATMAP_ARITY {
@@ -6480,7 +6471,9 @@ thread_local! {
     static FAST_ETS_TLS: RefCell<FastEtsTls> = const { RefCell::new(FastEtsTls::const_new()) };
 }
 
-static BOUND_CORE_ETS: LazyLock<RwLock<HashMap<u64, (u64, Weak<CoreEtsRegistry>)>>> =
+type BoundCoreEtsEntry = (u64, Weak<CoreEtsRegistry>);
+
+static BOUND_CORE_ETS: LazyLock<RwLock<HashMap<u64, BoundCoreEtsEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Monotonic generation bumped on every `bind_core_ets_registry` / `CoreEtsBindingGuard::drop`
@@ -7076,8 +7069,9 @@ declare_core_ets_bifs! {
     ("ets", "match_object", 3, ets_bif_match_object_3, cbif_rehost_ets_match_object_3, cbif_rehost_ets_match_object_3_shim),
     ("ets", "match_delete", 2, ets_bif_match_delete, cbif_rehost_ets_match_delete_2, cbif_rehost_ets_match_delete_2_shim),
     ("ets", "first", 1, ets_bif_first, cbif_rehost_ets_first_1, cbif_rehost_ets_first_1_shim),
-    // `erts_internal:ets_raw_first/1` and `ets_raw_next/2` (`erl_db.c`): first
-    // and next without fixation; every table type answers as `first`/`next` do.
+    // `erts_internal:ets_raw_first/1` and `ets_raw_next/2` (`erl_db.c`):
+    // currently delegate to `ets_bif_first`/`ets_bif_next` because `ets_full`
+    // hash tombstones do not retain pseudo-deleted key identities under fixation.
     ("erts_internal", "ets_raw_first", 1, ets_bif_first, cbif_rehost_erts_internal_ets_raw_first_1, cbif_rehost_erts_internal_ets_raw_first_1_shim),
     ("erts_internal", "ets_raw_next", 2, ets_bif_next, cbif_rehost_erts_internal_ets_raw_next_2, cbif_rehost_erts_internal_ets_raw_next_2_shim),
     ("erts_internal", "ets_lookup_binary_info", 2, ets_bif_lookup_binary_info, cbif_rehost_erts_internal_ets_lookup_binary_info_2, cbif_rehost_erts_internal_ets_lookup_binary_info_2_shim),

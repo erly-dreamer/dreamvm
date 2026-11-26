@@ -7,9 +7,10 @@
 /// The logical type of an ETS table.
 ///
 /// Controls uniqueness and deduplication semantics for objects stored in the
-/// table. The backend is selected by type: `set` and `bag`/`duplicate_bag`
-/// use the term-owned persistent hash store; `ordered_set` uses a private
-/// topology-preserving AVL.
+/// table. Hash tables (`set`, `bag`, and `duplicate_bag`) use lock-striped
+/// open-addressed shards in `dreamvm-core-heap::ets_full`; `ordered_set` uses
+/// an order-statistic B-tree (or contention-adapting `DbTableCATree` when
+/// concurrent writes are enabled).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableType {
     /// Unique key; one entry per key. Unordered.
@@ -65,10 +66,11 @@ pub enum AccessMode {
 /// shape needed to reproduce `ets:info(T, write_concurrency)`.
 ///
 /// OTP records the requested form into per-table status flags at creation and
-/// derives the introspection term from the resulting flags. DREAM does not
-/// implement per-lock sharding, but it retains enough to reproduce OTP's
-/// return exactly; see [`effective_write_concurrency`] for the
-/// `(type, access, option)` derivation.
+/// derives the introspection term from the resulting flags. DREAM selects
+/// lock-striped hash shards or `DbTableCATree` storage from this policy and
+/// retains the creation-time setting to reproduce `ets:info/2` across
+/// subsequent `ets:setopts/2` calls; see [`effective_write_concurrency`] for
+/// the `(type, access, option)` derivation.
 ///
 /// The [`ExplicitLocks`](Self::ExplicitLocks) count is stored already reduced
 /// to the hash backend's actual lock count, not the raw request: the requested
