@@ -133,7 +133,7 @@ pub use types::{
     PersistentTermEntry, PortEntry, PortFlag, PortState, PortSummary, ProcessDictionary,
     ProcessEntry, ProcessHeap, ProcessMessages, ProcessStack, ProcessState, ProcessSummary, RefKey,
     SavedCall, SchedulerInfo, StackFrame, StackRegister, StackRegisters, TermValue, TimerEntry,
-    VHeapUnused, WarningTag,
+    TimerRecipient, VHeapUnused, WarningTag,
 };
 
 #[cfg(feature = "reader")]

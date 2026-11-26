@@ -35,7 +35,9 @@ pub struct CrashDump<'a> {
     pub dirty_io_run_queue: Option<DirtyRunQueue>,
     /// Allocator instances from `=allocator:Name` sections.
     pub allocators: Vec<AllocatorInfo>,
-    /// Timer entries from `=timer:Pid` sections.
+    /// Timer entries from `=timer:Id` sections. The section tag carries
+    /// the timer's recipient: a pid, or the registered name for a timer
+    /// started with a name receiver.
     pub timers: Vec<TimerEntry>,
     /// Process stacks from `=proc_stack:Pid` sections.
     pub stacks: Vec<ProcessStack>,
@@ -1314,19 +1316,37 @@ pub struct AllocatorInfo {
     pub stats: Vec<(String, String)>,
 }
 
-/// One pending timer entry from a `=timer:Pid` section.
+/// The recipient a pending timer fires at, as printed in the `=timer:`
+/// section tag. Tagged OTP prints the timer's receiver there: the pid
+/// for a process recipient, or the registered name for a timer started
+/// with a name receiver (`erts/emulator/beam/erl_hl_timer.c`).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimerRecipient {
+    /// A process recipient (`=timer:<0.x.y>`).
+    Pid(erly_symbols::Pid),
+    /// A registered-name recipient (`=timer:Name`). No pid is known
+    /// from the dump; callers that need one must resolve the name
+    /// against the dump's process table.
+    RegisteredName(erly_symbols::Atom),
+}
+
+/// One pending timer entry from a `=timer:Id` section.
 ///
-/// Emitted per-process by the emulator for each pending BIF timer
-/// (`erlang:send_after`, `erlang:start_timer`).
+/// Emitted per active timer by the emulator for each pending BIF
+/// timer (`erlang:send_after`, `erlang:start_timer`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct TimerEntry {
-    /// Process that owns the timer (the section tag id).
-    pub owner: erly_symbols::Pid,
+    /// Recipient the timer fires at, from the section tag.
+    pub recipient: TimerRecipient,
     /// Timer message verbatim. Often a bare atom
     /// (e.g. `"refresh_timeout"`) or a tuple.
     pub message: String,
-    /// Milliseconds remaining until the timer fires.
+    /// Milliseconds remaining until the timer fires. A body without a
+    /// parsable `Time left` line yields the 0 sentinel and records a
+    /// [`ParseWarning`].
     pub time_left: u64,
 }
 
