@@ -736,9 +736,11 @@ impl CodePath {
     /// Register an escript primary archive.
     ///
     /// `archive_path` is the absolute path to the escript file; `bytes` is the
-    /// raw file content (which is a valid ZIP from the first `PK` signature
-    /// onward, preceded by the escript header). The caller is responsible for
-    /// locating the ZIP start; this function stores the bytes as given.
+    /// raw file content (an escript header optionally followed by the ZIP).
+    /// The archive locates its own ZIP start inside these bytes -- the first
+    /// `PK\x03\x04` local-file-header signature, or offset 0 when none exists
+    /// -- and lazily parses and caches the central directory, shared by every
+    /// later lookup on this code path and its clones.
     ///
     /// Mirrors OTP's `erl_prim_loader:prim_set_primary_archive/5`, which stores
     /// the open `PrimZip` handle keyed by the archive file path.
@@ -989,11 +991,12 @@ impl CodePath {
     ///
     /// Mirrors OTP's heuristic: extract the app name from each existing entry
     /// by taking the last directory component (or its parent if the basename is
-    /// `ebin`) and discarding everything from the first hyphen onward. Replace
-    /// the first matching entry; if none match, append the new directory.
-    ///
-    /// Returns `true` once the call is applied (matching OTP). Callers should
-    /// validate `new_dir` exists before calling.
+    /// `ebin`) and discarding everything from the first hyphen onward. The
+    /// first matching entry is replaced; if none match, `new_dir` is appended.
+    /// The Rust helper always applies and returns unit -- OTP's
+    /// `code:replace_path/1` boolean distinguishing replace from append
+    /// belongs to that interface. Callers should validate `new_dir` exists
+    /// before calling.
     pub fn replace_path(&mut self, name: &str, new_dir: impl Into<PathBuf>) {
         let new_dir = new_dir.into();
         for entry in self.dirs.iter_mut() {
@@ -1111,12 +1114,18 @@ impl CodePath {
         None
     }
 
-    /// Identify an embedded winner without inflating its BEAM payload.
+    /// Identify the embedded archive that owns a module's winning code-path
+    /// entry.
     ///
-    /// Ordinary path precedence is checked on every call, including filesystem,
-    /// application archive and primary archive entries before the winner. The
-    /// returned archive handle identifies immutable bytes, not just a filename;
-    /// replacing an archive under the same virtual root changes that identity.
+    /// Ordinary path precedence is checked first on every call, including
+    /// filesystem, application-archive, and primary-archive entries, and
+    /// ruling those earlier sources out can read their payloads. The winning
+    /// embedded entry itself is identified from parsed central-directory
+    /// metadata without reading its payload. The returned archive handle
+    /// identifies immutable bytes, not just a filename; replacing an archive
+    /// under the same virtual root changes that identity. Use
+    /// [`CodePath::leading_embedded_module`] for a probe that never touches
+    /// the host filesystem or any payload.
     pub fn selected_embedded_module(
         &self,
         module: &Atom,
@@ -1183,6 +1192,15 @@ impl CodePath {
     /// checked successfully and the module was absent.
     /// Embedded roots own their namespace, including missing entries.
     /// Host modules must be regular files and fit [`crate::MAX_ARCHIVE_ENTRY_BYTES`].
+    ///
+    /// `module_name` names a bare module (no `/` or `\`) and resolves as
+    /// `<dir>/<module>.beam` on every entry. A name containing a path
+    /// separator is consumed as an explicit target instead: embedded and
+    /// `.ez` archives resolve it relative to each entry's archive root, while
+    /// host filesystem targets are used verbatim (an absolute name ignores
+    /// the directory it is joined to). Runner inspection and host code
+    /// resolution pass canonical atom names; the explicit-path form is for
+    /// path-oriented callers.
     ///
     /// # Errors
     ///
@@ -1819,6 +1837,9 @@ fn remember_first_error(slot: &mut Option<ModuleReadError>, error: ModuleReadErr
 /// occurrence of the magic to skip the escript preamble.
 ///
 /// Returns `None` only if the magic is not present (non-ZIP input).
+/// Locate the start of the ZIP data within a byte slice: the first
+/// `PK\x03\x04` local-file-header signature. Returns `None` when the slice
+/// has no member entry (callers then assume the ZIP starts at offset 0).
 fn find_zip_start(bytes: &[u8]) -> Option<usize> {
     // ZIP local-file header magic: PK\x03\x04
     let magic = b"PK\x03\x04";
