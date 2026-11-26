@@ -37,11 +37,22 @@
 
 main(_) ->
     Dir = filename:dirname(escript:script_name()),
-    io:format("writing fixtures to ~ts~n", [Dir]),
-    ok = constraint_cases(Dir),
-    ok = crl_case(Dir),
-    io:format("~n== done ==~n", []),
-    ok.
+    StageDir = filename:join(Dir, ".staging_" ++ os:getpid()),
+    ok = filelib:ensure_dir(filename:join(StageDir, "placeholder")),
+    io:format("staging fixtures in ~ts~n", [StageDir]),
+    try
+        ConstraintFiles = constraint_cases(StageDir),
+        CrlFiles = crl_case(StageDir),
+        AllFiles = ConstraintFiles ++ CrlFiles,
+        io:format("~npublishing ~p fixtures to ~ts~n", [length(AllFiles), Dir]),
+        lists:foreach(fun(Name) ->
+            ok = file:rename(filename:join(StageDir, Name), filename:join(Dir, Name))
+        end, AllFiles),
+        io:format("~n== done ==~n", []),
+        ok
+    after
+        cleanup_dir(StageDir)
+    end.
 
 %% Base cert options shared by every generated cert: far-future validity, an
 %% explicit P-256 key + SHA-256 digest (matches the original ECDSA-P256/SHA-256
@@ -56,37 +67,41 @@ base_opts() ->
 %% intermediate (or leaf) exactly as the original fixtures' PROVENANCE records.
 %% ---------------------------------------------------------------------------
 
-constraint_cases(Dir) ->
+constraint_cases(StageDir) ->
     io:format("~n-- constraint cases (pkix_path_validation/3) --~n", []),
     Cases = [
-        {"baseline", chain(base_opts(), [base_opts()], base_opts())},
-        {"keyusage_no_certsign",
+        {"baseline", ok, chain(base_opts(), [base_opts()], base_opts())},
+        {"keyusage_no_certsign", {bad_cert, invalid_key_usage},
             chain(base_opts(), [base_opts() ++ [{extensions, [keyusage(no_certsign)]}]],
                 base_opts())},
-        {"unknown_critical_ext",
+        {"unknown_critical_ext", {bad_cert, unknown_critical_extension},
             chain(base_opts(), [base_opts()],
                 base_opts() ++ [{extensions, [unknown_critical_ext()]}])},
-        {"ca_false_intermediate",
+        {"ca_false_intermediate", {bad_cert, missing_basic_constraint},
             chain(base_opts(), [base_opts() ++ [{extensions, [basic_constraints(false, none)]}]],
                 base_opts())},
-        {"pathlen_violation",
+        {"pathlen_violation", {bad_cert, max_path_length_reached},
             chain(base_opts(),
                 [base_opts() ++ [{extensions, [basic_constraints(true, 0)]}], base_opts()],
                 base_opts())},
-        {"nameconstraint_excluded",
+        {"nameconstraint_excluded", {bad_cert, name_not_permitted},
             chain(base_opts(), [base_opts() ++ [{extensions, [name_constraints()]}]],
                 base_opts() ++ [{extensions, [san_dns("evil.example.org")]}])},
-        {"nameconstraint_permitted",
+        {"nameconstraint_permitted", ok,
             chain(base_opts(), [base_opts() ++ [{extensions, [name_constraints()]}]],
                 base_opts() ++ [{extensions, [san_dns("host.example.com")]}])}
     ],
-    lists:foreach(fun({Name, {RootDer, ChainDers}}) ->
-        write(Dir, Name ++ "_root.der", RootDer),
-        write_chain(Dir, Name, ChainDers),
+    lists:flatmap(fun({Name, Expected, {RootDer, ChainDers}}) ->
         Verdict = pkix_path_validation(RootDer, ChainDers),
-        io:format("  ~-26s -> ~p~n", [Name, Verdict])
-    end, Cases),
-    ok.
+        io:format("  ~-26s -> ~p~n", [Name, Verdict]),
+        case Verdict =:= Expected of
+            true -> ok;
+            false -> error({constraint_verdict_mismatch, Name, Expected, Verdict})
+        end,
+        RootName = Name ++ "_root.der",
+        write(StageDir, RootName, RootDer),
+        [RootName | write_chain(StageDir, Name, ChainDers)]
+    end, Cases).
 
 %% Build a root->...->leaf chain via OTP's gen_test_certs, then return
 %% {RootDer, [ChainDers]} ordered root->leaf (root excluded from the chain list,
@@ -196,7 +211,7 @@ san_dns(Name) ->
 %% expired when its revocation status is checked.
 %% ---------------------------------------------------------------------------
 
-crl_case(Dir) ->
+crl_case(StageDir) ->
     io:format("~n-- CRL case (pkix_crl_verify/2, pkix_crls_validate/3) --~n", []),
     %% Root WITH its private key (pkix_test_root_cert returns both); gen_test_certs
     %% accepts the pre-made root map, so the leaf is issued by this exact key and
@@ -217,12 +232,7 @@ crl_case(Dir) ->
             crlEntryExtensions = asn1_NOVALUE}]),
     EmptyCrlDer = build_crl(IssuerName, RootKey, asn1_NOVALUE),
 
-    write(Dir, "crl_root.der", RootDer),
-    write(Dir, "crl_leaf.der", LeafDer),
-    write(Dir, "crl_revoked.der", RevokedCrlDer),
-    write(Dir, "crl_empty.der", EmptyCrlDer),
-
-    %% Self-check the live OTP verdicts against the probe's expectations.
+    %% Verify live OTP verdicts before staging files for publication.
     RevokedCrl = public_key:der_decode('CertificateList', RevokedCrlDer),
     EmptyCrl = public_key:der_decode('CertificateList', EmptyCrlDer),
     Leaf = public_key:pkix_decode_cert(LeafDer, otp),
@@ -230,19 +240,38 @@ crl_case(Dir) ->
     IssuerFun = {fun(_, _, _, _) -> {ok, Root, []} end, []},
     DP = #'DistributionPoint'{},
 
-    io:format("  crl_verify_correct_signer -> ~p~n",
-        [public_key:pkix_crl_verify(RevokedCrl, RootDer)]),
-    io:format("  crl_verify_wrong_signer   -> ~p~n",
-        [public_key:pkix_crl_verify(RevokedCrl, LeafDer)]),
-    io:format("  crls_validate_revoked     -> ~p~n",
-        [public_key:pkix_crls_validate(Leaf,
-            [{DP, {RevokedCrlDer, RevokedCrl}}], [{issuer_fun, IssuerFun}])]),
-    io:format("  crls_validate_not_revoked -> ~p~n",
-        [public_key:pkix_crls_validate(Leaf,
-            [{DP, {EmptyCrlDer, EmptyCrl}}], [{issuer_fun, IssuerFun}])]),
-    io:format("  crls_validate_no_crls     -> ~p~n",
-        [public_key:pkix_crls_validate(Leaf, [], [{issuer_fun, IssuerFun}])]),
-    ok.
+    Checks = [
+        {"crl_verify_correct_signer", true,
+            public_key:pkix_crl_verify(RevokedCrl, RootDer)},
+        {"crl_verify_wrong_signer", false,
+            public_key:pkix_crl_verify(RevokedCrl, LeafDer)},
+        {"crls_validate_revoked", {bad_cert, {revoked, unspecified}},
+            public_key:pkix_crls_validate(Leaf,
+                [{DP, {RevokedCrlDer, RevokedCrl}}], [{issuer_fun, IssuerFun}])},
+        {"crls_validate_not_revoked", valid,
+            public_key:pkix_crls_validate(Leaf,
+                [{DP, {EmptyCrlDer, EmptyCrl}}], [{issuer_fun, IssuerFun}])},
+        {"crls_validate_no_crls", {bad_cert, revocation_status_undetermined},
+            public_key:pkix_crls_validate(Leaf, [], [{issuer_fun, IssuerFun}])}
+    ],
+    lists:foreach(fun({Label, Expected, Actual}) ->
+        io:format("  ~-26s -> ~p~n", [Label, Actual]),
+        case Actual =:= Expected of
+            true -> ok;
+            false -> error({crl_verdict_mismatch, Label, Expected, Actual})
+        end
+    end, Checks),
+
+    Files = [
+        {"crl_root.der", RootDer},
+        {"crl_leaf.der", LeafDer},
+        {"crl_revoked.der", RevokedCrlDer},
+        {"crl_empty.der", EmptyCrlDer}
+    ],
+    lists:map(fun({Name, Der}) ->
+        write(StageDir, Name, Der),
+        Name
+    end, Files).
 
 build_crl(IssuerName, RootKey, Revoked) ->
     TBS = #'TBSCertList'{
@@ -279,11 +308,21 @@ plain_subject(Der) ->
 %% ---------------------------------------------------------------------------
 
 write_chain(Dir, Name, ChainDers) ->
-    lists:foldl(fun(Der, I) ->
-        write(Dir, Name ++ "_chain" ++ integer_to_list(I) ++ ".der", Der),
-        I + 1
+    {Files, _} = lists:mapfoldl(fun(Der, I) ->
+        Filename = Name ++ "_chain" ++ integer_to_list(I) ++ ".der",
+        write(Dir, Filename, Der),
+        {Filename, I + 1}
     end, 0, ChainDers),
-    ok.
+    Files.
 
 write(Dir, Name, Der) ->
     ok = file:write_file(filename:join(Dir, Name), Der).
+
+cleanup_dir(Dir) ->
+    case file:list_dir(Dir) of
+        {ok, Names} ->
+            lists:foreach(fun(N) -> _ = file:delete(filename:join(Dir, N)) end, Names),
+            _ = file:del_dir(Dir);
+        {error, _} ->
+            ok
+    end.

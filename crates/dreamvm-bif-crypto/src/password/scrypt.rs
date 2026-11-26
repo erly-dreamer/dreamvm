@@ -106,15 +106,16 @@ pub fn verify_scrypt(password: &[u8], hash_str: &str) -> Result<bool, PasswordEr
     }
 }
 
-/// The two work buffers `scrypt::scrypt` allocates: `N * r * 128` bytes of
-/// mixing state and `p * r * 128` bytes of block data.
+/// The three heap work buffers `scrypt::scrypt` allocates simultaneously:
+/// `N * r * 128` bytes of mixing state, `p * r * 128` bytes of block data,
+/// and `r * 128` bytes of ROMix scratch.
 fn scrypt_memory_bytes(params: &Params) -> Option<usize> {
     let block = usize::try_from(params.r()).ok()?.checked_mul(128)?;
     let mixing = 1_usize
         .checked_shl(u32::from(params.log_n()))?
         .checked_mul(block)?;
     let blocks = usize::try_from(params.p()).ok()?.checked_mul(block)?;
-    mixing.checked_add(blocks)
+    mixing.checked_add(blocks)?.checked_add(block)
 }
 
 #[cfg(test)]
@@ -140,6 +141,13 @@ mod tests {
             hash_scrypt(b"pw", &params),
             Err(PasswordError::HashFailed(_))
         ));
+    }
+
+    #[test]
+    fn scrypt_memory_estimate_includes_block_scratch_vector() {
+        let params = Params::new(1, 8, 1, 32).unwrap();
+        // mixing: 2 * 8 * 128 = 2048; blocks: 1 * 8 * 128 = 1024; scratch: 8 * 128 = 1024.
+        assert_eq!(scrypt_memory_bytes(&params), Some(4096));
     }
 
     // -------------------------------------------------------------------------
