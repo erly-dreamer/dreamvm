@@ -2011,7 +2011,7 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
         let guard_b = bind_core_ets_registry(&stub_b, Arc::clone(&reg_b));
 
         let mut region = RegionOwner::with_capacity(4096, 1024);
-        region
+        let tab_a = region
             .with_bif_ctx(|ctx| {
                 // Create table in VM A via compat BIF (populates lazy TLS cache for stub_a).
                 let mut env_a = CoreBifEnv::with_defaults(ctx, owner, &atoms, &stub_a);
@@ -2073,15 +2073,33 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                     .expect("all in B")
                     .raw();
                 assert!(all_b.is_nil(), "VM B must not see VM A's tables");
+                // The identity-sensitive fast route must refuse A's table handle
+                // too: the TLS slot carries the creating registry's identity, so
+                // B must fail the lookup instead of answering from A.
+                let stale_b = (compat_lookup.func)(
+                    &mut env_b,
+                    &[
+                        BifVal::from_raw_unchecked_call(tab_a),
+                        BifVal::from_raw_unchecked_call(RawWord::small(1)),
+                    ],
+                )
+                .into_result();
+                assert!(
+                    stale_b.is_err(),
+                    "VM B must not resolve VM A's table handle"
+                );
+                tab_a
             })
-            .unwrap();
+            .unwrap()
+            .0;
 
         assert_eq!(*transfers.lock().unwrap(), vec![recipient]);
 
-        // Drop VM A and VM B; Weak in TLS must not keep either registry alive!
+        // Unbind VM A and VM B, keeping `reg_a` alive across VM C's lookup so
+        // the cached `Weak<CoreEtsTable>` can still upgrade and only the
+        // epoch/registry-id check rejects `tab_a`.
         drop(guard_a);
         drop(guard_b);
-        drop(reg_a);
         drop(reg_b);
 
         // Rebind a fresh VM C onto stub_a's exact address: epoch bump must invalidate stale TLS!
@@ -2095,8 +2113,24 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                     .expect("all in C")
                     .raw();
                 assert!(all_c.is_nil(), "rebound VM C must start empty");
+                // Even while `reg_a`'s table remains allocated, the rebound
+                // registry's identity/epoch must reject `tab_a` on the fast route.
+                let stale_c = (compat_lookup.func)(
+                    &mut env_c,
+                    &[
+                        BifVal::from_raw_unchecked_call(tab_a),
+                        BifVal::from_raw_unchecked_call(RawWord::small(1)),
+                    ],
+                )
+                .into_result();
+                assert!(
+                    stale_c.is_err(),
+                    "rebound VM C must not resolve A's live-but-unbound table handle"
+                );
             })
             .unwrap();
+        // Now drop `reg_a`; TLS `Weak` entries must not retain its ETS bytes.
+        drop(reg_a);
     })
     .join()
     .expect("worker thread");
