@@ -96,9 +96,9 @@
 //!
 //! - [`crate`] - the sans-io distribution codec. Use it directly to
 //!   drive your own transport.
-//! - [`crate::blocking`] - the blocking sibling with the same surface
+//! - `crate::blocking` - the blocking sibling with the same surface
 //!   over `std::net::TcpStream`.
-//! - [`crate::tokio::tls`] - TLS sibling over tokio-rustls.
+//! - `crate::tokio::tls` - TLS sibling over tokio-rustls.
 //! - `erly_epmd::tokio` - the EPMD client used for node lookup and
 //!   registration.
 //!
@@ -110,7 +110,7 @@
 //! `Send` but not `Sync`; share it via `tokio::sync::Mutex<DistConnection>`
 //! when more than one task needs access.
 //!
-//! For TLS distribution, use [`crate::tokio::tls`], the rustls sibling.
+//! For TLS distribution, use `crate::tokio::tls`, the rustls sibling.
 
 mod connection;
 mod error;

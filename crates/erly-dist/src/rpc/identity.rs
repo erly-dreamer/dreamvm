@@ -54,7 +54,7 @@ impl LocalCaller {
 ///
 /// Every `-blocking` and `-tokio` client wrapper ends up carrying this
 /// in a variant of its own error enum -- the blocking side through
-/// [`BlockingError::from_zero_creation`], the tokio side by calling
+/// `crate::blocking::rpc::BlockingError::from_zero_creation`, the tokio side by calling
 /// `LocalCaller::try_from` in its constructor -- so every one of them
 /// owes a root re-export:
 ///
@@ -68,8 +68,6 @@ impl LocalCaller {
 /// handed them, which `cargo xtask check-reexports` fails on. The
 /// obligation is structural, not per-crate, so it is recorded here
 /// rather than left for each wrapper to rediscover.
-///
-/// [`BlockingError::from_zero_creation`]: crate::blocking::rpc::BlockingError::from_zero_creation
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZeroCreation;
 

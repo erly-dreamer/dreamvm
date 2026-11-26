@@ -97,7 +97,7 @@
 //!
 //! - [`crate::rpc`] - the sans-io codec this module drives. Use it directly
 //!   with your own runtime if you are not on tokio.
-//! - [`crate::blocking::rpc`] - the blocking sibling, for std-only callers.
+//! - `crate::blocking::rpc` - the blocking sibling, for std-only callers.
 //! - [`crate::tokio`] - the default [`AsyncAdapter`] (`DistConnection`)
 //!   this module drives over.
 //!

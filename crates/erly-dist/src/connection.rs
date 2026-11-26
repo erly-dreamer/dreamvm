@@ -2875,9 +2875,9 @@ pub trait AdapterWaker: Send + Sync {
 ///
 /// Wraps a live transport (TCP socket, TLS stream, test mock, etc.) and
 /// drives the post-handshake [`Connection`] state machine. Concrete
-/// implementations live in the I/O adapter crates:
-/// [`crate::blocking::DistConnection`] (plaintext TCP) and
-/// [`crate::blocking::tls::TlsDistConnection`] (rustls). Test mocks
+/// implementations live in the optional I/O adapter modules:
+/// `crate::blocking::DistConnection` (plaintext TCP) and
+/// `crate::blocking::tls::TlsDistConnection` (rustls). Test mocks
 /// (e.g. `dreamvm_test_support::otp_harness::mock::MockAdapter`) implement the trait
 /// directly so unit tests do not need real sockets.
 ///

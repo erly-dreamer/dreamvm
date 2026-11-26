@@ -92,7 +92,7 @@
 //! - [`crate`] - the sans-io handshake and connection state machines
 //!   this crate drives.
 //! - [`crate::tokio`] - the plaintext tokio sibling (no TLS).
-//! - [`crate::blocking::tls`] - the blocking TLS sibling with the same
+//! - `crate::blocking::tls` - the blocking TLS sibling with the same
 //!   configuration surface.
 //!
 //! ## Runtime stance and limitations

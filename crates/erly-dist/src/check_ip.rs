@@ -22,10 +22,10 @@
 //! rejecting the peer.  We mirror both: scan all interfaces; permit on any
 //! subnet match; reject when no interface matches.
 //!
-//! Both the plaintext adapter ([`crate::blocking`]) and the TLS adapter
-//! ([`crate::blocking::tls`]) implement the same filter.  The helpers live
-//! here (the plaintext crate) so the TLS crate can re-export them rather than
-//! duplicate the logic.
+//! Both the plaintext adapter (`crate::blocking`) and the TLS adapter
+//! (`crate::blocking::tls`) implement the same filter.  The helpers live
+//! here so the blocking and TLS modules share one implementation rather than
+//! duplicating the logic.
 //!
 //! OTP's plaintext and TLS dist adapters share this check; the TLS dist path
 //! eventually delegates to the same netmask comparison (`inet_tcp_dist.erl`

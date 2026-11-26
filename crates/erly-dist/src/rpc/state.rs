@@ -318,7 +318,7 @@ static NEXT_RPC_INSTANCE: AtomicU64 = AtomicU64::new(0);
 ///
 /// The state machine owns no sockets, no timers, and no runtime. The
 /// caller drives the underlying [`crate::Connection`] (typically
-/// via [`crate::blocking`] or [`crate::tokio`]) and feeds the
+/// via `crate::blocking` or `crate::tokio`) and feeds the
 /// resulting dist events to [`Rpc::on_event`].
 #[derive(Debug)]
 pub struct Rpc {
