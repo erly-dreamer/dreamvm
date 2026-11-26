@@ -1,8 +1,9 @@
 //! Link-time declarations for Rustler-compatible native resource types.
 //!
 //! DREAM-native code uses [`crate::Resource<T>`] and [`crate::NifResource`].
-//! This module retains the static declaration metadata inspected by
-//! `dreamvm doctor` compatibility checks and submitted by Rustler proc-macros.
+//! Rustler proc-macros submit a [`NativeResourceDeclaration`] carrying the
+//! type's [`NativeResourceRegistration`]; module loading consumes the
+//! registration from the linked resource-init entries.
 
 use std::any::TypeId;
 

@@ -412,8 +412,8 @@ pub(crate) fn thread_has_caches() -> bool {
     TABLE.with(|table| table.get().is_some())
 }
 
-/// Returns the calling thread's cached blocks to their arenas, for a
-/// scheduler that is about to park.
+/// Returns the calling thread's cached blocks to their arenas. Nothing
+/// calls this automatically; the park-time caller must invoke it itself.
 pub(crate) fn flush_thread_caches() {
     let Some(entries) = TABLE.with(Cell::get) else {
         return;

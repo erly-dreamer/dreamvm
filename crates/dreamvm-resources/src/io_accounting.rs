@@ -9,7 +9,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Monotonic host-I/O byte totals belonging to one VM.
+/// Host-I/O byte totals belonging to one VM.
+///
+/// Each total wraps at the `u64` bound, and [`IoAccounting::totals`] samples
+/// the two counters independently.
 #[derive(Debug, Default)]
 pub struct IoAccounting {
     bytes_in: AtomicU64,

@@ -103,6 +103,9 @@ pub fn use_thread_caches() {
 }
 
 /// Returns the calling thread's cached blocks to their origin arenas.
+///
+/// Nothing calls this automatically: a scheduler or worker thread calls it
+/// itself when its cached blocks should return before it parks.
 pub fn flush_thread_caches() {
     #[cfg(all(feature = "jemalloc", unix, target_pointer_width = "64"))]
     arena::flush_thread_caches();
