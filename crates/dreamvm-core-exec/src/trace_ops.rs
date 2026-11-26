@@ -4258,6 +4258,28 @@ fn session_weak_ref(
     alloc_tuple_gc(env, &[RawWord::atom(name), id])
 }
 
+/// Builds the BEAM list of weak-reference tuples from an already-snapshotted
+/// slice of `(name_atom, weak_id)` pairs (preserving order).
+fn render_session_list(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    sessions: &[(Option<u32>, Option<i64>)],
+) -> RawWord {
+    let mut list = RawWord::nil();
+    for &(name, session) in sessions.iter().rev() {
+        if session.is_some() && name.is_none() {
+            // A session destroyed since the id snapshot no longer renders:
+            // without a live name its row would encode an invalid atom.
+            continue;
+        }
+        env.saved_words.push(list);
+        let weak = session_weak_ref(env, atoms, name, session);
+        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, weak, tail);
+    }
+    list
+}
+
 /// The list of `sessions`' weak references, in order.
 fn session_list(
     env: &mut InterpTurnEnv<'_, '_>,
@@ -4265,29 +4287,23 @@ fn session_list(
     atoms: &AtomTable,
     sessions: &[Option<i64>],
 ) -> RawWord {
-    let names: Vec<Option<u32>> = {
+    let pairs: Vec<(Option<u32>, Option<i64>)> = {
         let registry = dir.trace_registry.lock().unwrap_or_else(|e| e.into_inner());
         sessions
             .iter()
-            .map(|s| {
-                s.and_then(|id| {
+            .map(|&s| {
+                let name = s.and_then(|id| {
                     registry
                         .sessions
                         .iter()
                         .find(|t| t.weak_id == id)
                         .map(|t| t.name_atom)
-                })
+                });
+                (name, s)
             })
             .collect()
     };
-    let mut list = RawWord::nil();
-    for (&session, &name) in sessions.iter().zip(&names).rev() {
-        env.saved_words.push(list);
-        let weak = session_weak_ref(env, atoms, name, session);
-        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
-        list = alloc_cons_gc(env, weak, tail);
-    }
-    list
+    render_session_list(env, atoms, &pairs)
 }
 
 /// The sessions tracing the running process, oldest tracer entry first
@@ -4358,8 +4374,12 @@ fn eval_session_info(
             Some(n) => crate::beam_ops::alloc_i64_gc(env, i64::try_from(n).unwrap_or(i64::MAX)),
             None => RawWord::atom(atoms.intern("infinity")),
         };
+        // A general integer may come back boxed: rooted across the dropped
+        // readback allocation, which can collect.
+        env.saved_words.push(max_q_w);
         let dropped_w =
             crate::beam_ops::alloc_i64_gc(env, i64::try_from(dropped).unwrap_or(i64::MAX));
+        let max_q_w = env.saved_words.pop().unwrap_or(max_q_w);
         let info_list = alloc_keyed_list(
             env,
             atoms,
@@ -4372,8 +4392,10 @@ fn eval_session_info(
             return badarg(env);
         }
         // The legacy session first, then the newest down to the oldest, consed
-        // into a list that reads oldest first, legacy last.
-        let sessions: Option<Vec<Option<i64>>> = {
+        // into a list that reads oldest first, legacy last. Capture `(name_atom,
+        // weak_id)` together under one registry lock so concurrent session
+        // churn cannot drop a live entry before allocation.
+        let sessions: Option<Vec<(Option<u32>, Option<i64>)>> = {
             let registry = kctx
                 .dir
                 .trace_registry
@@ -4382,8 +4404,8 @@ fn eval_session_info(
             let all = registry
                 .sessions
                 .iter()
-                .map(|s| Some(s.weak_id))
-                .chain(core::iter::once(None));
+                .map(|s| (Some(s.name_atom), Some(s.weak_id)))
+                .chain(core::iter::once((None, None)));
             let on_load = |s: Option<i64>| {
                 env.code_server
                     .is_some_and(|cs| cs.on_load_request(s).is_on)
@@ -4396,15 +4418,15 @@ fn eval_session_info(
             };
             match name.as_str() {
                 "any" => Some(all.collect()),
-                "on_load" => Some(all.filter(|&s| on_load(s)).collect()),
-                "send" => Some(all.filter(|&s| registry.send_tracing_on(s)).collect()),
+                "on_load" => Some(all.filter(|&(_, s)| on_load(s)).collect()),
+                "send" => Some(all.filter(|&(_, s)| registry.send_tracing_on(s)).collect()),
                 "receive" => Some(
-                    all.filter(|&s| registry.event_pattern(s, true).is_on())
+                    all.filter(|&(_, s)| registry.event_pattern(s, true).is_on())
                         .collect(),
                 ),
-                "new" | "new_processes" => Some(all.filter(|&s| new_procs(s)).collect()),
+                "new" | "new_processes" => Some(all.filter(|&(_, s)| new_procs(s)).collect()),
                 "new_ports" => Some(
-                    all.filter(|&s| registry.new_ports_of(s).is_some_and(|t| t.flags != 0))
+                    all.filter(|&(_, s)| registry.new_ports_of(s).is_some_and(|t| t.flags != 0))
                         .collect(),
                 ),
                 _ => None,
@@ -4419,7 +4441,7 @@ fn eval_session_info(
                 Some("badopt"),
             ));
         };
-        let list = session_list(env, kctx.dir, atoms, &sessions);
+        let list = render_session_list(env, atoms, &sessions);
         return answer(env, list);
     }
     if what.as_pid().is_some() {
@@ -4430,10 +4452,9 @@ fn eval_session_info(
             let list = own_sessions(env, kctx.dir, atoms);
             return answer(env, list);
         }
-        if !kctx.dir.is_alive(what) {
-            return Ok(RawWord::atom(ATOM_UNDEFINED));
-        }
-        // The process answers from its own state (`trace_info_tracee`).
+        // The outstanding readback's completion settles first: a stored
+        // answer leaves the shared slot only with its own request, even
+        // when the target has since exited.
         if let Some(reply) = env
             .cold_suspended
             .as_mut()
@@ -4445,6 +4466,9 @@ fn eval_session_info(
                 None if reply_w == RawWord::atom(ATOM_UNDEFINED) => Ok(reply_w),
                 None => answer(env, RawWord::nil()),
             };
+        }
+        if !kctx.dir.is_alive(what) {
+            return Ok(RawWord::atom(ATOM_UNDEFINED));
         }
         let ask = alloc_tuple_gc(env, &[key, RawWord::atom(atoms.intern("any"))]);
         let items = DetachedTerm::from_owner(env.heap, ask);
@@ -4612,6 +4636,7 @@ fn profile_term(
 /// `call_time` and `call_memory`.
 fn on_load_trace_info(
     env: &mut InterpTurnEnv<'_, '_>,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
     atoms: &AtomTable,
     request: &dreamvm_core_code::breakpoints::OnLoadRequest,
     item: &str,
@@ -4633,17 +4658,23 @@ fn on_load_trace_info(
         Some(spec) => match_spec_term(env, spec),
         None => RawWord::nil(),
     };
-    let meta = if classes.meta && !request.meta_tracer.is_nil() {
-        request.meta_tracer
-    } else {
-        false_w
+    // A custom module tracer rides as a registry handle; `trace_info` reads
+    // the `{Module, State}` pair back (`erts_tracer_to_term`) only for items
+    // that return it, keeping other items allocation-free and keeping `all`'s
+    // earlier allocations rooted across the readback.
+    let meta_term = |env: &mut InterpTurnEnv<'_, '_>| {
+        if classes.meta && !request.meta_tracer.is_nil() {
+            tracer_term(env, dir, request.meta_tracer)
+        } else {
+            false_w
+        }
     };
     let flag = |on: bool| bool_word(on);
     Some(match item {
         "traced" => traced,
         "match_spec" if !breakpoint || classes.local => source(env, &request.spec),
         "match_spec" => false_w,
-        "meta" => meta,
+        "meta" => meta_term(env),
         "meta_match_spec" if classes.meta => source(env, &request.meta_spec),
         "meta_match_spec" => false_w,
         "call_count" => flag(classes.call_count),
@@ -4662,7 +4693,10 @@ fn on_load_trace_info(
                 None if classes.meta => RawWord::nil(),
                 None => false_w,
             };
+            env.saved_words.push(meta_ms);
+            let meta = meta_term(env);
             let match_spec = env.saved_words[base];
+            let meta_ms = env.saved_words[base + 1];
             env.saved_words.truncate(base);
             alloc_keyed_list(
                 env,
@@ -4854,16 +4888,34 @@ fn eval_trace_info(
                 .session_budget(id)
                 .unwrap_or((None, 0)),
         };
-        let max_q_w = match max_queue {
-            Some(n) => crate::beam_ops::alloc_i64_gc(env, i64::try_from(n).unwrap_or(i64::MAX)),
-            None => RawWord::atom(atoms.intern("infinity")),
-        };
-        let dropped_w =
-            crate::beam_ops::alloc_i64_gc(env, i64::try_from(dropped).unwrap_or(i64::MAX));
         return match item_name.as_str() {
-            "dropped" => Ok(alloc_tuple_gc(env, &[item, dropped_w])),
-            "max_queue" => Ok(alloc_tuple_gc(env, &[item, max_q_w])),
+            "dropped" => {
+                let dropped_w =
+                    crate::beam_ops::alloc_i64_gc(env, i64::try_from(dropped).unwrap_or(i64::MAX));
+                Ok(alloc_tuple_gc(env, &[item, dropped_w]))
+            }
+            "max_queue" => {
+                let max_q_w = match max_queue {
+                    Some(n) => {
+                        crate::beam_ops::alloc_i64_gc(env, i64::try_from(n).unwrap_or(i64::MAX))
+                    }
+                    None => RawWord::atom(atoms.intern("infinity")),
+                };
+                Ok(alloc_tuple_gc(env, &[item, max_q_w]))
+            }
             "all" => {
+                let max_q_w = match max_queue {
+                    Some(n) => {
+                        crate::beam_ops::alloc_i64_gc(env, i64::try_from(n).unwrap_or(i64::MAX))
+                    }
+                    None => RawWord::atom(atoms.intern("infinity")),
+                };
+                // A general integer may come back boxed: rooted across the dropped
+                // readback allocation, which can collect.
+                env.saved_words.push(max_q_w);
+                let dropped_w =
+                    crate::beam_ops::alloc_i64_gc(env, i64::try_from(dropped).unwrap_or(i64::MAX));
+                let max_q_w = env.saved_words.pop().unwrap_or(max_q_w);
                 let all_list = alloc_keyed_list(
                     env,
                     atoms,
@@ -4884,7 +4936,7 @@ fn eval_trace_info(
         && let Some(cs) = env.code_server
     {
         let request = cs.on_load_request(session);
-        let Some(value) = on_load_trace_info(env, atoms, &request, &item_name) else {
+        let Some(value) = on_load_trace_info(env, kctx.dir, atoms, &request, &item_name) else {
             return Err(raise_beam_error(
                 env,
                 pc,
@@ -4914,7 +4966,7 @@ fn eval_trace_info(
                 Ok(alloc_tuple_gc(env, &[item, list]))
             }
             "tracer" => {
-                let tracer = entry.map_or(RawWord::nil(), |t| t.tracer);
+                let tracer = entry.map_or(RawWord::nil(), |t| tracer_term(env, kctx.dir, t.tracer));
                 Ok(alloc_tuple_gc(env, &[item, tracer]))
             }
             _ => Err(raise_bif_cause(
@@ -4957,7 +5009,7 @@ fn eval_trace_info(
                 }
                 list
             }
-            "tracer" => entry.map_or(RawWord::nil(), |t| t.tracer),
+            "tracer" => entry.map_or(RawWord::nil(), |t| tracer_term(env, kctx.dir, t.tracer)),
             _ => {
                 return Err(raise_beam_error(
                     env,
@@ -4986,11 +5038,11 @@ fn eval_trace_info(
             let value = own_trace_info(env, kctx.dir, atoms, session, &item_name);
             return Ok(alloc_tuple_gc(env, &[item, value]));
         }
-        if !kctx.dir.is_alive(subj) {
-            return Ok(RawWord::atom(ATOM_UNDEFINED));
-        }
         // Another process answers from its own state, in order after this
-        // process's earlier signals to it (`ErtsTraceInfoProcReq`).
+        // process's earlier signals to it (`ErtsTraceInfoProcReq`). The
+        // outstanding readback's completion settles before the liveness
+        // fallback, so a stored answer is not left in the shared slot when
+        // the target has since exited.
         if let Some(reply) = env
             .cold_suspended
             .as_mut()
@@ -5005,6 +5057,9 @@ fn eval_trace_info(
                 None => RawWord::nil(),
             };
             return Ok(alloc_tuple_gc(env, &[item, value]));
+        }
+        if !kctx.dir.is_alive(subj) {
+            return Ok(RawWord::atom(ATOM_UNDEFINED));
         }
         let session_w = session.map_or(RawWord::atom(ATOM_UNDEFINED), RawWord::small);
         let ask = alloc_tuple_gc(env, &[item, session_w]);
@@ -5082,7 +5137,7 @@ fn eval_seq_trace(
     reds: u32,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
     let what_w = env.regs[0];
-    let val_w = env.regs[1];
+    let mut val_w = env.regs[1];
     let Some(atoms) = env.atoms else {
         return Err(raise_beam_error(
             env,
@@ -5108,6 +5163,10 @@ fn eval_seq_trace(
         let prev_word = match prev_tok {
             None => RawWord::nil(),
             Some(t) => {
+                // Building the previous-token tuple can collect: the tuple
+                // builder roots the incoming value through its saved slot,
+                // so the replacement below must read the relocated word,
+                // not this local's pre-call copy.
                 env.saved_words.push(val_w);
                 let tup = alloc_tuple_gc(
                     env,
@@ -5119,7 +5178,7 @@ fn eval_seq_trace(
                         seq_counter_word(t.lastcnt),
                     ],
                 );
-                let _ = env.saved_words.pop();
+                val_w = env.saved_words.pop().unwrap_or(val_w);
                 tup
             }
         };
