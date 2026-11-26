@@ -912,27 +912,47 @@ fn count_children_parses_counters() {
 }
 
 #[test]
-fn count_children_missing_counter_returns_error() {
+fn count_children_missing_counter_names_the_field() {
     let mut rpc = test_rpc();
     let root = SupervisorRef::Name(Atom::known("kernel_sup"));
-    let (_, _, parser) =
-        erly_inspect::cluster::app::count_children(&mut rpc, root).expect("count_children");
-    // workers key is absent -- must fail.
+
+    let make_parser = |rpc: &mut _| {
+        let (_, _, parser) =
+            erly_inspect::cluster::app::count_children(rpc, root.clone()).expect("count_children");
+        parser
+    };
+
+    // workers key is absent -- must fail naming the missing counter.
     let reply = make_list(vec![
         tuple2(Term::Atom(Atom::known("specs")), int(4)),
         tuple2(Term::Atom(Atom::known("active")), int(3)),
         tuple2(Term::Atom(Atom::known("supervisors")), int(1)),
     ]);
-    let err = parser
+    let err = make_parser(&mut rpc)
         .parse(reply)
         .expect_err("missing workers counter should fail");
-    assert!(matches!(
+    assert_eq!(
         err,
-        ReplyParseError::UnexpectedShape {
+        ReplyParseError::MissingField {
             context: "count_children reply",
-            ..
+            field: "workers",
+        },
+        "the missing counter must be named"
+    );
+
+    // Multiple absent counters: the first missing one in check order
+    // (specs, active, supervisors, workers) is named.
+    let reply = make_list(vec![tuple2(Term::Atom(Atom::known("workers")), int(2))]);
+    let err = make_parser(&mut rpc)
+        .parse(reply)
+        .expect_err("missing specs/active/supervisors should fail");
+    assert_eq!(
+        err,
+        ReplyParseError::MissingField {
+            context: "count_children reply",
+            field: "specs",
         }
-    ));
+    );
 }
 
 #[test]

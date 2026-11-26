@@ -439,9 +439,21 @@ fn parse_count_children(t: Term) -> Result<ChildCounts, ReplyParseError> {
     if seen_specs && seen_active && seen_supervisors && seen_workers {
         Ok(counts)
     } else {
-        Err(ReplyParseError::UnexpectedShape {
+        // The reply was a well-formed list of counter pairs but omitted a
+        // required one; name the first missing counter in check order so
+        // the caller sees which key the peer never sent.
+        let field = if !seen_specs {
+            "specs"
+        } else if !seen_active {
+            "active"
+        } else if !seen_supervisors {
+            "supervisors"
+        } else {
+            "workers"
+        };
+        Err(ReplyParseError::MissingField {
             context: "count_children reply",
-            got: crate::cluster::error::describe_term(&t),
+            field,
         })
     }
 }
