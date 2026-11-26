@@ -288,20 +288,6 @@ pub enum LocalClusterStartError {
         #[source]
         source: std::io::Error,
     },
-    /// Tokio cancelled the startup task.
-    #[error("Tokio cancelled DREAM's local-cluster startup task")]
-    StartTaskCancelled {
-        /// The original Tokio task failure.
-        #[source]
-        source: tokio::task::JoinError,
-    },
-    /// The startup task panicked.
-    #[error("DREAM's local-cluster startup task panicked")]
-    StartTaskPanicked {
-        /// The original Tokio task failure.
-        #[source]
-        source: tokio::task::JoinError,
-    },
     /// The shared EPMD service could not be acquired.
     #[error("could not acquire local-cluster EPMD: {source}")]
     Epmd {
@@ -383,20 +369,6 @@ pub enum LocalClusterMemberError {
         /// Underlying dial or convergence failure.
         #[source]
         source: Box<LocalClusterStartError>,
-    },
-    /// Tokio cancelled a blocking cluster task.
-    #[error("Tokio cancelled DREAM's cluster member task")]
-    TaskCancelled {
-        /// Original Tokio task failure.
-        #[source]
-        source: tokio::task::JoinError,
-    },
-    /// A blocking cluster task panicked.
-    #[error("DREAM's cluster member task panicked")]
-    TaskPanicked {
-        /// Original Tokio task failure.
-        #[source]
-        source: tokio::task::JoinError,
     },
 }
 
@@ -1162,8 +1134,6 @@ fn link_key(a: &NodeName, b: &NodeName) -> (NodeName, NodeName) {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
-
     use super::*;
 
     #[test]
@@ -1227,36 +1197,11 @@ mod tests {
         assert!(cluster.severed_links().is_empty());
     }
 
-    fn classify_start_task_error(source: tokio::task::JoinError) -> LocalClusterStartError {
-        if source.is_cancelled() {
-            LocalClusterStartError::StartTaskCancelled { source }
-        } else {
-            LocalClusterStartError::StartTaskPanicked { source }
-        }
-    }
-
     #[test]
     fn config_debug_redacts_cookie() {
         let cfg = LocalClusterConfig::new("super-secret-cookie");
         let debug = format!("{cfg:?}");
         assert!(!debug.contains("super-secret-cookie"));
         assert!(debug.contains("[REDACTED]"));
-    }
-
-    #[tokio::test]
-    async fn start_task_error_preserves_cancelled_and_panicked_sources() {
-        let cancelled = tokio::spawn(std::future::pending::<()>());
-        cancelled.abort();
-        let cancelled = classify_start_task_error(cancelled.await.unwrap_err());
-        assert!(matches!(
-            &cancelled,
-            LocalClusterStartError::StartTaskCancelled { source } if source.is_cancelled()
-        ));
-        assert!(
-            cancelled
-                .source()
-                .and_then(|s| s.downcast_ref::<tokio::task::JoinError>())
-                .is_some_and(tokio::task::JoinError::is_cancelled)
-        );
     }
 }
