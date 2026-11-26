@@ -30,7 +30,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::fiber_types::{FiberDest, FiberTimerProvider};
+use crate::fiber_types::FiberDest;
 pub use dreamvm_core_actor::genserver::{SysReply, SystemMessage, Timeout};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, BoundaryOutcome, DetachedTerm, SentTo, ServiceHomeObj, ServiceTurnStep,
@@ -84,6 +84,9 @@ pub enum EffectError {
     /// The message could not be placed on a process heap.
     #[error(transparent)]
     TermConversion(#[from] TermConversionError),
+    /// The host could not start the timer worker thread.
+    #[error("timer worker thread failed to start: {0}")]
+    TimerWorkerSpawn(String),
 }
 
 /// Failure replying through a consumed [`ReplyTo`].
@@ -577,6 +580,12 @@ impl Context<'_> {
             CoreDest::Named(name) => FiberDest::Named(name),
             CoreDest::Pid(pid) if pid.node() == &inner.node_atom => FiberDest::Pid(pid),
             CoreDest::Pid(_) => return Err(EffectError::RemoteUnsupported),
+            CoreDest::Handle(handle) => {
+                if !Arc::ptr_eq(&handle.node.inner, &inner) {
+                    return Err(EffectError::RemoteUnsupported);
+                }
+                FiberDest::RawPid(handle.raw_pid())
+            }
             CoreDest::RawPid(raw) => FiberDest::RawPid(raw),
         };
         let payload = term_to_slab(&inner, message)?;
@@ -588,7 +597,12 @@ impl Context<'_> {
                 payload,
                 wrap_timeout_tuple,
             )
-            .map_err(|_| EffectError::VmStopped)
+            .map_err(|err| match err {
+                crate::core_host::homes::HostTimerError::Stopped => EffectError::VmStopped,
+                crate::core_host::homes::HostTimerError::WorkerSpawn(io) => {
+                    EffectError::TimerWorkerSpawn(io.to_string())
+                }
+            })
     }
 
     /// `erlang:send_after(Time, Destination, Message)`.

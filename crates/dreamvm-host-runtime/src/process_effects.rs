@@ -22,8 +22,8 @@ use dreamvm_nif::core_codec::BeamEncode;
 use erly_symbols::{Pid, Ref};
 
 use crate::core_host::CoreDest;
-use crate::core_host::homes::{CoreNodeInner, detached_term_to_slab};
-use crate::fiber_types::{FiberDest, FiberTimerProvider};
+use crate::core_host::homes::{CoreNodeInner, HostTimerError, detached_term_to_slab};
+use crate::fiber_types::FiberDest;
 pub use crate::fiber_types::{IntoStopReason, ProcessEffectError, ProcessMonitor};
 
 /// A Rust process context that can queue process effects.
@@ -284,6 +284,12 @@ pub(crate) fn arm_timer<H: EffectHost, M: BeamEncode>(
             local_raw(inner, &pid)?;
             FiberDest::Pid(pid)
         }
+        CoreDest::Handle(handle) => {
+            if !Arc::ptr_eq(&handle.node.inner, inner) {
+                return Err(ProcessEffectError::RemoteUnsupported { pid: handle.pid() });
+            }
+            FiberDest::RawPid(handle.raw_pid())
+        }
         CoreDest::RawPid(raw) => FiberDest::RawPid(raw),
     };
     let det = inner
@@ -293,7 +299,12 @@ pub(crate) fn arm_timer<H: EffectHost, M: BeamEncode>(
     inner
         .timers
         .arm_for_host(dest, delay, slab, wrap_timeout_tuple)
-        .map_err(|_| ProcessEffectError::VmStopped)
+        .map_err(|err| match err {
+            HostTimerError::Stopped => ProcessEffectError::VmStopped,
+            HostTimerError::WorkerSpawn(_) => {
+                ProcessEffectError::Encode(dreamvm_nif::core_codec::CoreEncodeError::SystemLimit)
+            }
+        })
 }
 
 fn own_timer<'h, H: EffectHost>(

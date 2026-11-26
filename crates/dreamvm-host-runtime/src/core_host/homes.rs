@@ -19,9 +19,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::fiber_types::FiberDest;
 #[cfg(feature = "fiber")]
-use crate::fiber_types::{FiberCallError, FiberExit, ProcessEffectError};
-use crate::fiber_types::{FiberDest, FiberSendError, FiberTimerProvider};
+use crate::fiber_types::FiberTimerProvider;
+#[cfg(feature = "fiber")]
+use crate::fiber_types::{FiberCallError, FiberExit, FiberSendError, ProcessEffectError};
 #[cfg(feature = "fiber")]
 use crate::process_effects::{
     EffectTarget, effect_target, exit_remote, link_remote, monitor_remote, unlink_remote,
@@ -344,10 +346,17 @@ fn resolve_local_dest(
     atoms: &AtomTable,
     local_node: &Atom,
     creation: u32,
+    owner: Option<&CoreNodeInner>,
     dest: &CoreDest,
 ) -> Option<RawWord> {
     match dest {
         CoreDest::RawPid(raw) => dir.is_alive(*raw).then_some(*raw),
+        CoreDest::Handle(handle) => {
+            if !owner.is_some_and(|o| core::ptr::eq(o, Arc::as_ptr(&handle.node.inner))) {
+                return None;
+            }
+            dir.is_alive(handle.raw_pid).then_some(handle.raw_pid)
+        }
         CoreDest::Pid(epid) => {
             let raw = erly_pid_to_local_raw_word(epid, local_node.as_str(), creation)?;
             dir.is_alive(raw).then_some(raw)
@@ -394,6 +403,8 @@ pub(crate) enum RemoteDest {
 pub enum CoreDest {
     /// Direct immediate local PID `RawWord`.
     RawPid(RawWord),
+    /// VM-bound process handle whose originating VM is checked at resolution.
+    Handle(CoreProcessHandle),
     /// Canonical `erly_symbols::Pid`.
     Pid(ErlPid),
     /// Locally registered process name.
@@ -430,13 +441,13 @@ impl From<&ErlPid> for CoreDest {
 
 impl From<&CoreProcessHandle> for CoreDest {
     fn from(h: &CoreProcessHandle) -> Self {
-        Self::RawPid(h.raw_pid)
+        Self::Handle(h.clone())
     }
 }
 
 impl From<CoreProcessHandle> for CoreDest {
     fn from(h: CoreProcessHandle) -> Self {
-        Self::RawPid(h.raw_pid)
+        Self::Handle(h)
     }
 }
 
@@ -467,9 +478,17 @@ impl From<&Atom> for CoreDest {
 /// Cloneable non-owning handle addressing a spawned process in a [`CoreVm`].
 #[derive(Clone)]
 pub struct CoreProcessHandle {
-    raw_pid: RawWord,
-    node: CoreNode,
+    pub(crate) raw_pid: RawWord,
+    pub(crate) node: CoreNode,
 }
+
+impl PartialEq for CoreProcessHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.node.inner, &other.node.inner) && self.raw_pid == other.raw_pid
+    }
+}
+
+impl Eq for CoreProcessHandle {}
 
 impl std::fmt::Debug for CoreProcessHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -544,6 +563,8 @@ pub(crate) enum CorePoolBackend {
 #[cfg(feature = "fiber")]
 struct FiberWakeInner {
     stopped: bool,
+    worker: Option<JoinHandle<()>>,
+    active: HashMap<u64, (Instant, u64)>,
     deadlines: BinaryHeap<Reverse<(Instant, u64, u64)>>,
 }
 
@@ -552,7 +573,6 @@ pub(crate) struct FiberWakeQueue {
     seq: AtomicU64,
     state: Mutex<FiberWakeInner>,
     cvar: Condvar,
-    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[cfg(feature = "fiber")]
@@ -562,11 +582,19 @@ impl FiberWakeQueue {
             seq: AtomicU64::new(1),
             state: Mutex::new(FiberWakeInner {
                 stopped: false,
+                worker: None,
+                active: HashMap::new(),
                 deadlines: BinaryHeap::new(),
             }),
             cvar: Condvar::new(),
-            worker: Mutex::new(None),
         })
+    }
+
+    fn compact_deadlines(g: &mut FiberWakeInner) {
+        if g.deadlines.len() > g.active.len().saturating_mul(2).saturating_add(64) {
+            g.deadlines
+                .retain(|Reverse((when, id, pid))| g.active.get(pid) == Some(&(*when, *id)));
+        }
     }
 
     pub(crate) fn schedule(
@@ -574,30 +602,46 @@ impl FiberWakeQueue {
         deadline: Instant,
         pid: RawWord,
         dir: &Arc<PidSlotDirectory>,
-    ) {
-        let mut w_guard = self
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if w_guard.is_none() {
-            let q = Arc::clone(self);
-            let d = Arc::clone(dir);
-            let join = std::thread::Builder::new()
-                .name("dream-fiber-timer".to_owned())
-                .spawn(move || q.run_loop(&d))
-                .expect("spawn dream-fiber-timer thread");
-            *w_guard = Some(join);
-        }
-        drop(w_guard);
-
-        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+    ) -> Result<(), std::io::Error> {
         let mut g = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !g.stopped {
-            g.deadlines.push(Reverse((deadline, id, pid.0)));
-            self.cvar.notify_one();
+        if g.stopped {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "fiber wake queue stopped",
+            ));
+        }
+        if g.active
+            .get(&pid.0)
+            .is_some_and(|&(existing, _)| existing == deadline)
+        {
+            return Ok(());
+        }
+        if g.worker.is_none() {
+            let q = Arc::clone(self);
+            let d = Arc::clone(dir);
+            let join = std::thread::Builder::new()
+                .name("dream-fiber-timer".to_owned())
+                .spawn(move || q.run_loop(&d))?;
+            g.worker = Some(join);
+        }
+        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+        g.active.insert(pid.0, (deadline, id));
+        g.deadlines.push(Reverse((deadline, id, pid.0)));
+        Self::compact_deadlines(&mut g);
+        self.cvar.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn cancel(&self, pid: RawWord) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.active.remove(&pid.0).is_some() {
+            Self::compact_deadlines(&mut g);
         }
     }
 
@@ -607,19 +651,28 @@ impl FiberWakeQueue {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !g.stopped {
+            while let Some(&Reverse((when, id, pid_raw))) = g.deadlines.peek() {
+                if g.active.get(&pid_raw) == Some(&(when, id)) {
+                    break;
+                }
+                g.deadlines.pop();
+            }
             let now = Instant::now();
-            if let Some(&Reverse((when, _, pid_raw))) = g.deadlines.peek() {
+            if let Some(&Reverse((when, id, pid_raw))) = g.deadlines.peek() {
                 if when <= now {
                     g.deadlines.pop();
-                    drop(g);
-                    let _ = dir.send_signal(
-                        RawWord(pid_raw),
-                        dreamvm_core_actor::SignalEnvelope::PollHome,
-                    );
-                    g = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.active.get(&pid_raw) == Some(&(when, id)) {
+                        g.active.remove(&pid_raw);
+                        drop(g);
+                        let _ = dir.send_signal(
+                            RawWord(pid_raw),
+                            dreamvm_core_actor::SignalEnvelope::PollHome,
+                        );
+                        g = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
                 } else {
                     let wait = when.saturating_duration_since(now);
                     let (ng, _) = self
@@ -638,21 +691,18 @@ impl FiberWakeQueue {
     }
 
     fn shutdown_and_join(&self) {
-        {
+        let join = {
             let mut g = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             g.stopped = true;
             g.deadlines.clear();
+            g.active.clear();
             self.cvar.notify_all();
-        }
-        if let Some(join) = self
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+            g.worker.take()
+        };
+        if let Some(join) = join {
             let _ = join.join();
         }
     }
@@ -668,8 +718,17 @@ struct ActiveHostTimer {
 
 struct HostTimerInner {
     stopped: bool,
+    worker: Option<JoinHandle<()>>,
     deadlines: BinaryHeap<Reverse<(Instant, u64)>>,
     active: HashMap<u64, ActiveHostTimer>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HostTimerError {
+    #[error("host timer service is stopped")]
+    Stopped,
+    #[error("host timer worker thread failed to start: {0}")]
+    WorkerSpawn(#[source] std::io::Error),
 }
 
 pub(crate) struct HostTimerService {
@@ -679,8 +738,10 @@ pub(crate) struct HostTimerService {
     creation: Arc<AtomicU32>,
     state: Mutex<HostTimerInner>,
     cvar: Condvar,
-    worker: Mutex<Option<JoinHandle<()>>>,
 }
+
+#[cfg(feature = "fiber")]
+struct ArcHostTimerProvider(Arc<HostTimerService>);
 
 impl HostTimerService {
     fn new(
@@ -696,12 +757,25 @@ impl HostTimerService {
             creation,
             state: Mutex::new(HostTimerInner {
                 stopped: false,
+                worker: None,
                 deadlines: BinaryHeap::new(),
                 active: HashMap::new(),
             }),
             cvar: Condvar::new(),
-            worker: Mutex::new(None),
         })
+    }
+
+    fn compact_deadlines(g: &mut HostTimerInner) {
+        while let Some(&Reverse((_, id))) = g.deadlines.peek() {
+            if g.active.contains_key(&id) {
+                break;
+            }
+            g.deadlines.pop();
+        }
+        if g.deadlines.len() > g.active.len().saturating_mul(2).saturating_add(64) {
+            g.deadlines
+                .retain(|Reverse((_, id))| g.active.contains_key(id));
+        }
     }
 
     fn resolve_dest(&self, dest: &FiberDest) -> Option<RawWord> {
@@ -710,6 +784,7 @@ impl HostTimerService {
             &self.atoms,
             &self.local_node,
             self.creation.load(Ordering::Acquire),
+            None,
             &CoreDest::from(dest.clone()),
         )
     }
@@ -731,19 +806,20 @@ impl HostTimerService {
         low | (mid << 32)
     }
 
-    fn ensure_worker(self: &Arc<Self>) {
-        let mut w_guard = self
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if w_guard.is_none() {
+    fn ensure_worker_locked_with<F>(
+        self: &Arc<Self>,
+        g: &mut HostTimerInner,
+        spawn_worker: F,
+    ) -> Result<(), std::io::Error>
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> Result<JoinHandle<()>, std::io::Error>,
+    {
+        if g.worker.is_none() {
             let svc = Arc::clone(self);
-            let join = std::thread::Builder::new()
-                .name("dream-host-timers".to_owned())
-                .spawn(move || svc.run_loop())
-                .expect("spawn dream-host-timers thread");
-            *w_guard = Some(join);
+            let join = spawn_worker(Box::new(move || svc.run_loop()))?;
+            g.worker = Some(join);
         }
+        Ok(())
     }
 
     fn deliver_fired(&self, entry: ActiveHostTimer) {
@@ -785,6 +861,12 @@ impl HostTimerService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !g.stopped {
+            while let Some(&Reverse((_, ref_id))) = g.deadlines.peek() {
+                if g.active.contains_key(&ref_id) {
+                    break;
+                }
+                g.deadlines.pop();
+            }
             let now = Instant::now();
             if let Some(&Reverse((when, ref_id))) = g.deadlines.peek() {
                 if when <= now {
@@ -820,74 +902,25 @@ impl HostTimerService {
         delay: Duration,
         payload: DetachedTermSlab,
         wrap_timeout_tuple: bool,
-    ) -> Result<ErlRef, FiberSendError> {
-        let ref_id = alloc_kernel_ref_id();
-        let low = ref_id as u32;
-        let mid = (ref_id >> 32) as u32;
-        let timer_ref = ErlRef::new(
-            self.local_node.clone(),
-            self.creation.load(Ordering::Acquire),
-            &[low, mid, 0],
-        )
-        .expect("3-word ErlRef");
-        let ms = duration_to_ms_ceil(delay);
-        let deadline = dreamvm_core_actor::instant_after(Duration::from_millis(ms));
-
-        self.ensure_worker();
-        let mut g = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.stopped {
-            return Err(FiberSendError::VmStopped);
-        }
-        g.active.insert(
-            ref_id,
-            ActiveHostTimer {
-                deadline,
-                dest,
-                payload,
-                wrap_timeout_tuple,
-                timer_ref: timer_ref.clone(),
-            },
-        );
-        g.deadlines.push(Reverse((deadline, ref_id)));
-        self.cvar.notify_one();
-        Ok(timer_ref)
+    ) -> Result<ErlRef, HostTimerError> {
+        self.arm_for_host_with_spawner(dest, delay, payload, wrap_timeout_tuple, |entry| {
+            std::thread::Builder::new()
+                .name("dream-host-timers".to_owned())
+                .spawn(entry)
+        })
     }
 
-    fn shutdown_and_join(&self) {
-        {
-            let mut g = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.stopped = true;
-            g.deadlines.clear();
-            g.active.clear();
-            self.cvar.notify_all();
-        }
-        if let Some(join) = self
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = join.join();
-        }
-    }
-}
-
-impl FiberTimerProvider for HostTimerService {
-    fn arm_timer(
-        &self,
+    fn arm_for_host_with_spawner<F>(
+        self: &Arc<Self>,
         dest: FiberDest,
         delay: Duration,
         payload: DetachedTermSlab,
         wrap_timeout_tuple: bool,
-    ) -> Result<ErlRef, FiberSendError> {
-        // Re-wrap in temporary Arc-equivalent call path using `state` directly;
-        // worker is guaranteed started before first fiber timer or lazily here.
+        spawn_worker: F,
+    ) -> Result<ErlRef, HostTimerError>
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> Result<JoinHandle<()>, std::io::Error>,
+    {
         let ref_id = alloc_kernel_ref_id();
         let low = ref_id as u32;
         let mid = (ref_id >> 32) as u32;
@@ -899,13 +932,16 @@ impl FiberTimerProvider for HostTimerService {
         .expect("3-word ErlRef");
         let ms = duration_to_ms_ceil(delay);
         let deadline = dreamvm_core_actor::instant_after(Duration::from_millis(ms));
+
         let mut g = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if g.stopped {
-            return Err(FiberSendError::VmStopped);
+            return Err(HostTimerError::Stopped);
         }
+        self.ensure_worker_locked_with(&mut g, spawn_worker)
+            .map_err(HostTimerError::WorkerSpawn)?;
         g.active.insert(
             ref_id,
             ActiveHostTimer {
@@ -921,13 +957,16 @@ impl FiberTimerProvider for HostTimerService {
         Ok(timer_ref)
     }
 
-    fn read_timer(&self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
+    pub(crate) fn read_timer_entry(
+        &self,
+        timer_ref: &ErlRef,
+    ) -> Result<Option<Duration>, HostTimerError> {
         let mut g = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if g.stopped {
-            return Err(FiberSendError::VmStopped);
+            return Err(HostTimerError::Stopped);
         }
         let key = Self::ref_key(timer_ref);
         let Some(entry) = g.active.get(&key) else {
@@ -938,6 +977,7 @@ impl FiberTimerProvider for HostTimerService {
         }
         if self.dest_exited(entry) {
             g.active.remove(&key);
+            Self::compact_deadlines(&mut g);
             return Ok(None);
         }
         Ok(Some(
@@ -945,13 +985,16 @@ impl FiberTimerProvider for HostTimerService {
         ))
     }
 
-    fn cancel_timer(&self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
+    pub(crate) fn cancel_timer_entry(
+        &self,
+        timer_ref: &ErlRef,
+    ) -> Result<Option<Duration>, HostTimerError> {
         let mut g = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if g.stopped {
-            return Err(FiberSendError::VmStopped);
+            return Err(HostTimerError::Stopped);
         }
         let key = Self::ref_key(timer_ref);
         if !g
@@ -964,6 +1007,7 @@ impl FiberTimerProvider for HostTimerService {
         let Some(entry) = g.active.remove(&key) else {
             return Ok(None);
         };
+        Self::compact_deadlines(&mut g);
         if self.dest_exited(&entry) {
             return Ok(None);
         }
@@ -971,6 +1015,78 @@ impl FiberTimerProvider for HostTimerService {
             entry.deadline.saturating_duration_since(Instant::now()),
         ))
     }
+
+    fn shutdown_and_join(&self) {
+        let join = {
+            let mut g = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.stopped = true;
+            g.deadlines.clear();
+            g.active.clear();
+            self.cvar.notify_all();
+            g.worker.take()
+        };
+        if let Some(join) = join {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(feature = "fiber")]
+impl FiberTimerProvider for ArcHostTimerProvider {
+    fn arm_timer(
+        &self,
+        dest: FiberDest,
+        delay: Duration,
+        payload: DetachedTermSlab,
+        wrap_timeout_tuple: bool,
+    ) -> Result<ErlRef, FiberSendError> {
+        self.0
+            .arm_for_host(dest, delay, payload, wrap_timeout_tuple)
+            .map_err(|err| match err {
+                HostTimerError::Stopped => FiberSendError::VmStopped,
+                HostTimerError::WorkerSpawn(_) => {
+                    FiberSendError::Encode(CoreEncodeError::SystemLimit)
+                }
+            })
+    }
+
+    fn read_timer(&self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
+        self.0
+            .read_timer_entry(timer_ref)
+            .map_err(|_| FiberSendError::VmStopped)
+    }
+
+    fn cancel_timer(&self, timer_ref: &ErlRef) -> Result<Option<Duration>, FiberSendError> {
+        self.0
+            .cancel_timer_entry(timer_ref)
+            .map_err(|_| FiberSendError::VmStopped)
+    }
+}
+
+impl HostTimerService {
+    pub(crate) fn read_timer(
+        &self,
+        timer_ref: &ErlRef,
+    ) -> Result<Option<Duration>, HostTimerError> {
+        self.read_timer_entry(timer_ref)
+    }
+
+    pub(crate) fn cancel_timer(
+        &self,
+        timer_ref: &ErlRef,
+    ) -> Result<Option<Duration>, HostTimerError> {
+        self.cancel_timer_entry(timer_ref)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownPhase {
+    Running,
+    InProgress(std::thread::ThreadId),
+    Completed(CoreShutdownOutcome),
 }
 
 pub(crate) struct CoreNodeInner {
@@ -1013,7 +1129,9 @@ pub(crate) struct CoreNodeInner {
     pub(crate) subsystems: Option<Arc<HostBeamSubsystems>>,
     pub(crate) external_native_hooks: std::sync::OnceLock<()>,
     pub(crate) boot_reports: Mutex<Vec<Box<dyn std::any::Any + Send + Sync>>>,
-    pub(crate) on_stop_hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    pub(crate) on_stop_hooks: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    shutdown_state: Mutex<ShutdownPhase>,
+    shutdown_cvar: Condvar,
     pub(crate) backend: CorePoolBackend,
     pub(crate) slice_budget: CoreSliceBudgetHandle,
     #[cfg_attr(not(feature = "beam-core"), allow(dead_code))]
@@ -1125,18 +1243,29 @@ impl CoreNodeInner {
         Ok(DetachedTerm::from_owner(&mut temp, root))
     }
 
+    pub(crate) fn check_dest_owner(&self, dst: &CoreDest) -> Result<(), NodeDestError> {
+        if let CoreDest::Handle(handle) = dst
+            && !core::ptr::eq(self, Arc::as_ptr(&handle.node.inner))
+        {
+            return Err(NodeDestError::ForeignProcessHandle { pid: handle.pid() });
+        }
+        Ok(())
+    }
+
     pub(crate) fn resolve_dest(&self, dest: &CoreDest) -> Option<RawWord> {
         resolve_local_dest(
             &self.dir,
             &self.atoms,
             &self.node_atom,
             self.creation(),
+            Some(self),
             dest,
         )
     }
 
     /// Where a send to `dst` goes: a pid of another node needs distribution.
     pub(crate) fn send_route(&self, dst: &CoreDest) -> Result<SendRoute, SendError> {
+        self.check_dest_owner(dst).map_err(SendError::Destination)?;
         if let CoreDest::Pid(pid) = dst
             && pid.node() != &self.node_atom
         {
@@ -1292,12 +1421,43 @@ impl CoreNodeInner {
     where
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        if let Ok(val) = self.decode_detached::<Resp>(reply) {
-            return Ok(val);
+        let mut temp = RegionOwner::with_capacity(16, 8);
+        let root = reply.materialize_into(&mut temp);
+        let outcome = temp.with_turn_read(root, |read, bw| {
+            let scratch = dreamvm_nif::core_codec::TurnByteScratch::new();
+            let dec = dreamvm_nif::core_codec::TurnDecoder::new(read, &self.atoms, &scratch)
+                .with_shared_cold_table(&self.resources)
+                .with_local_node(&self.node_atom, self.creation())
+                .with_node_table(&self.nodes)
+                .with_vm_arcs(&self.atoms, Some(&self.resources), Some(&self.nodes));
+            match Resp::decode_beam(&dec, bw) {
+                Ok(val) => Ok(val),
+                Err(error) => {
+                    let (path, observed) = dec.take_err_summary(bw, &error);
+                    Err((path, observed, error))
+                }
+            }
+        });
+        match outcome {
+            Some(Ok(val)) => Ok(val),
+            Some(Err((path, observed, error))) => {
+                Err(EvalError::ResultDecode(dreamvm_nif::DecodeFailure {
+                    raw_term: self.owned_term(reply),
+                    path,
+                    observed,
+                    error,
+                }))
+            }
+            None => Err(EvalError::ResultDecode(dreamvm_nif::DecodeFailure {
+                raw_term: self.owned_term(reply),
+                path: String::new(),
+                observed: "invalid pointer".to_owned(),
+                error: CoreDecodeError::WrongType {
+                    expected: "valid turn term",
+                    actual: "invalid pointer",
+                },
+            })),
         }
-        self.owned_term(reply)
-            .decode_detailed::<Resp>()
-            .map_err(EvalError::ResultDecode)
     }
 
     /// Encode a heterogeneous [`BeamCohortEncode`] argument tuple onto a temporary
@@ -1514,12 +1674,88 @@ impl CoreNodeInner {
         false
     }
 
-    /// Stops the VM: waits up to `drain` for processes to finish, then joins
-    /// every scheduler and host thread. Only the first call does the work.
-    pub(crate) fn shutdown(&self, drain: Option<Duration>) -> CoreShutdownOutcome {
-        if self.stopped.swap(true, Ordering::AcqRel) {
-            return CoreShutdownOutcome::Drained;
+    pub(crate) fn register_on_stop_hook(&self, callback: impl FnOnce() + Send + 'static) {
+        let immediate = {
+            let mut guard = self
+                .on_stop_hooks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hooks) = guard.as_mut() {
+                hooks.push(Box::new(callback));
+                None
+            } else {
+                Some(callback)
+            }
+        };
+        if let Some(cb) = immediate {
+            cb();
         }
+    }
+
+    /// Stops the VM: waits up to `drain` for processes to finish, then joins
+    /// every scheduler and host thread. When `wait_if_in_progress` is `true`,
+    /// concurrent callers await the first retirement owner and observe its
+    /// terminal outcome; destructors pass `false` so a `ThreadHome` dropping a
+    /// VM handle during shutdown never deadlocks with the owner joining it.
+    pub(crate) fn shutdown(
+        &self,
+        drain: Option<Duration>,
+        wait_if_in_progress: bool,
+    ) -> CoreShutdownOutcome {
+        let me = std::thread::current().id();
+        {
+            let mut phase = self
+                .shutdown_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                match *phase {
+                    ShutdownPhase::Running => {
+                        *phase = ShutdownPhase::InProgress(me);
+                        self.stopped.store(true, Ordering::Release);
+                        break;
+                    }
+                    ShutdownPhase::InProgress(owner) if owner == me || !wait_if_in_progress => {
+                        return CoreShutdownOutcome::Drained;
+                    }
+                    ShutdownPhase::InProgress(_) => {
+                        phase = self
+                            .shutdown_cvar
+                            .wait(phase)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    ShutdownPhase::Completed(outcome) => {
+                        return outcome;
+                    }
+                }
+            }
+        }
+
+        struct PublishShutdownGuard<'a> {
+            state: &'a Mutex<ShutdownPhase>,
+            cvar: &'a Condvar,
+            outcome: CoreShutdownOutcome,
+            published: bool,
+        }
+        impl Drop for PublishShutdownGuard<'_> {
+            fn drop(&mut self) {
+                if !self.published {
+                    *self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        ShutdownPhase::Completed(self.outcome);
+                    self.cvar.notify_all();
+                }
+            }
+        }
+        let mut publish = PublishShutdownGuard {
+            state: &self.shutdown_state,
+            cvar: &self.shutdown_cvar,
+            outcome: CoreShutdownOutcome::TimedOut,
+            published: false,
+        };
+
         let drained = match &self.backend {
             #[cfg(feature = "beam-core")]
             CorePoolBackend::Beam(mtx) => {
@@ -1549,14 +1785,24 @@ impl CoreNodeInner {
                 }
             }
         };
-        let stop_hooks: Vec<Box<dyn FnOnce() + Send>> = core::mem::take(
-            &mut *self
-                .on_stop_hooks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let outcome = if drained {
+            CoreShutdownOutcome::Drained
+        } else {
+            CoreShutdownOutcome::TimedOut
+        };
+        publish.outcome = outcome;
+
+        let stop_hooks: Vec<Box<dyn FnOnce() + Send>> = self
+            .on_stop_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
+        let mut hook_panics: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
         for hook in stop_hooks {
-            hook();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(hook)) {
+                hook_panics.push(payload);
+            }
         }
         // Only a VM that installed its subsystems clears them; an attached
         // host leaves the owning runtime's subsystems in place.
@@ -1606,11 +1852,28 @@ impl CoreNodeInner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take(),
         );
-        if drained {
-            CoreShutdownOutcome::Drained
-        } else {
-            CoreShutdownOutcome::TimedOut
+        {
+            *self
+                .shutdown_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                ShutdownPhase::Completed(outcome);
+            self.shutdown_cvar.notify_all();
         }
+        publish.published = true;
+        let mut hook_panics = hook_panics.into_iter();
+        let first_hook_panic = hook_panics.next();
+        for extra in hook_panics {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(extra)));
+        }
+        if let Some(payload) = first_hook_panic {
+            if !std::thread::panicking() {
+                resume_unwind(payload);
+            } else {
+                let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
+            }
+        }
+        outcome
     }
 
     /// `halt(Status)` for an embedded VM: stops every process at once, as OTP's
@@ -1624,7 +1887,7 @@ impl CoreNodeInner {
             Ordering::AcqRel,
             Ordering::Relaxed,
         );
-        let _ = self.shutdown(None);
+        let _ = self.shutdown(None, true);
     }
 
     /// The status `init:stop/1` or `halt/1` stopped the VM with, if it did.
@@ -1715,6 +1978,19 @@ impl CoreNodeInner {
                 seq_token: None,
             },
         );
+    }
+
+    #[cfg(feature = "beam-core")]
+    #[cfg(feature = "fiber")]
+    fn discard_eval_runner(&self, runner_pid: RawWord) {
+        if let CorePoolBackend::Beam(mtx) = &self.backend
+            && let Some(pool) = mtx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+        {
+            pool.discard_completed_record(runner_pid);
+        }
     }
 
     pub(crate) fn send_detached(
@@ -2192,6 +2468,13 @@ impl CoreAsyncCtx {
                 _marker: core::marker::PhantomData,
             };
         }
+        if let Err(err) = self.inner.check_dest_owner(&dst) {
+            return CoreCallFuture {
+                ctx: self,
+                state: CallFutureState::ImmediateErr(Some(CallError::Destination(err))),
+                _marker: core::marker::PhantomData,
+            };
+        }
         let Some(target_raw) = self.inner.resolve_dest(&dst) else {
             return CoreCallFuture {
                 ctx: self,
@@ -2389,6 +2672,7 @@ pub struct CoreThreadCtx<'a> {
     inner: Arc<CoreNodeInner>,
     owner: CoreResourceOwner,
     unread_stash: VecDeque<DetachedTerm>,
+    flushed_call_monitors: VecDeque<u64>,
 }
 
 impl CoreThreadCtx<'_> {
@@ -2429,11 +2713,66 @@ impl CoreThreadCtx<'_> {
         }
     }
 
+    fn is_down_for_ref(&mut self, msg: &DetachedTerm, mon_ref: u64) -> bool {
+        let mark = self.raw_ctx.local_heap.young_mark();
+        let matched = matches!(
+            match_sync_call_msg(&mut self.raw_ctx.local_heap, msg, u64::MAX, mon_ref),
+            Some(SyncCallMatch::Down(_))
+        );
+        self.raw_ctx.local_heap.rewind_young(mark);
+        matched
+    }
+
+    fn take_flushed_down(&mut self, msg: &DetachedTerm) -> bool {
+        if self.flushed_call_monitors.is_empty() {
+            return false;
+        }
+        let len = self.flushed_call_monitors.len();
+        for idx in 0..len {
+            let mon_ref = self.flushed_call_monitors[idx];
+            if self.is_down_for_ref(msg, mon_ref) {
+                self.flushed_call_monitors.remove(idx);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn drain_filtered_inbox(&mut self) {
+        while let Some(m) = self.raw_ctx.recv_timeout(Duration::ZERO) {
+            if !self.take_flushed_down(&m) {
+                self.unread_stash.push_back(m);
+            }
+        }
+    }
+
+    fn finish_call_demonitor(&mut self, target_raw: RawWord, mon_ref: u64) {
+        self.raw_ctx.effect(ProcessEffect::Demonitor {
+            target: target_raw,
+            monitor_ref: mon_ref,
+        });
+        // Flush any already-forwarded private `DOWN` for `mon_ref` (matching OTP
+        // `demonitor(Mref, [flush])`) and remember `mon_ref` if a racing `DOWN`
+        // is still in flight ahead of the demonitor effect.
+        let mut flushed = false;
+        while let Some(m) = self.raw_ctx.recv_timeout(Duration::ZERO) {
+            if !flushed && self.is_down_for_ref(&m, mon_ref) {
+                flushed = true;
+            } else if !self.take_flushed_down(&m) {
+                self.unread_stash.push_back(m);
+            }
+        }
+        if !flushed {
+            if self.flushed_call_monitors.len() >= 256 {
+                self.flushed_call_monitors.pop_front();
+            }
+            self.flushed_call_monitors.push_back(mon_ref);
+        }
+    }
+
     /// Explicitly named blocking round-trip probe returning buffered message count.
     pub fn probe(&mut self) -> usize {
-        while let Some(m) = self.raw_ctx.recv_timeout(Duration::ZERO) {
-            self.unread_stash.push_back(m);
-        }
+        self.drain_filtered_inbox();
         self.unread_stash.len()
     }
 
@@ -2493,7 +2832,20 @@ impl CoreThreadCtx<'_> {
         if let Some(stashed) = self.unread_stash.pop_front() {
             return Some(stashed);
         }
-        self.raw_ctx.recv_timeout(timeout)
+        if self.flushed_call_monitors.is_empty() {
+            return self.raw_ctx.recv_timeout(timeout);
+        }
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let msg = self.raw_ctx.recv_timeout(rem)?;
+            if !self.take_flushed_down(&msg) {
+                return Some(msg);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+        }
     }
 
     /// Blocks up to `timeout` waiting for a typed `BeamDecode` message.
@@ -2531,13 +2883,15 @@ impl CoreThreadCtx<'_> {
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let dst = target.into();
+        self.inner
+            .check_dest_owner(&dst)
+            .map_err(CallError::Destination)?;
         let Some(target_raw) = self.inner.resolve_dest(&dst) else {
             return Err(CallError::noproc());
         };
         if target_raw == self.raw_ctx.self_pid() {
             return Err(CallError::CallingSelf);
         }
-        let mon_ref = self.raw_ctx.monitor(target_raw);
         let tag_ref_id = alloc_kernel_ref_id();
         let req_w = self
             .inner
@@ -2559,21 +2913,25 @@ impl CoreThreadCtx<'_> {
         self.raw_ctx.local_heap.young_top = call_idx + 4;
         let env_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, call_idx);
         let env_det = DetachedTerm::from_owner(&mut self.raw_ctx.local_heap, env_tup);
+        let mon_ref = self.raw_ctx.monitor(target_raw);
         self.raw_ctx.send(SentTo::Process(target_raw), env_det);
 
         let deadline = dreamvm_core_actor::instant_after(timeout);
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
+                self.finish_call_demonitor(target_raw, mon_ref);
                 return Err(CallError::Timeout);
             }
             let Some(msg_det) = self.raw_ctx.recv_timeout(rem) else {
+                self.finish_call_demonitor(target_raw, mon_ref);
                 return Err(CallError::Timeout);
             };
             let matched =
                 match_sync_call_msg(&mut self.raw_ctx.local_heap, &msg_det, tag_ref_id, mon_ref);
             match matched {
                 Some(SyncCallMatch::Reply(reply_det)) => {
+                    self.finish_call_demonitor(target_raw, mon_ref);
                     return self
                         .inner
                         .decode_detached(&reply_det)
@@ -2582,7 +2940,11 @@ impl CoreThreadCtx<'_> {
                 Some(SyncCallMatch::Down(reason_det)) => {
                     return Err(CallError::ServerDown(self.inner.owned_term(&reason_det)));
                 }
-                None => self.unread_stash.push_back(msg_det),
+                None => {
+                    if !self.take_flushed_down(&msg_det) {
+                        self.unread_stash.push_back(msg_det);
+                    }
+                }
             }
         }
     }
@@ -2640,6 +3002,7 @@ impl CoreThreadCtx<'_> {
         for arg in args {
             det_args.push(self.inner.encode_detached(arg).map_err(EvalError::Encode)?);
         }
+        self.drain_filtered_inbox();
         let outcome = self
             .raw_ctx
             .apply_beam(
@@ -2677,6 +3040,7 @@ impl CoreThreadCtx<'_> {
             return Err(EvalError::Unavailable);
         }
         let det_args = import_pack_to_detached_terms(args).ok_or(EvalError::VmStopped)?;
+        self.drain_filtered_inbox();
         let outcome = self
             .raw_ctx
             .apply_beam(
@@ -2726,6 +3090,7 @@ impl CoreThreadCtx<'_> {
             .encode_cohort_detached(&cohort)
             .map_err(EvalError::Encode)?;
         drop(cohort);
+        self.drain_filtered_inbox();
         let outcome = self
             .raw_ctx
             .apply_beam(
@@ -3086,6 +3451,7 @@ struct StackfulFiberDriver {
     cached_owner: Option<(CoreResourceOwner, OwnerDownOnDrop)>,
     coro: PinnedCoroutine,
     inner: Arc<CoreNodeInner>,
+    self_pid: Option<RawWord>,
     on_init: Option<FiberInitCallback>,
     unread_stash: VecDeque<DetachedTermSlab>,
     monitored_targets: HashMap<u64, RawWord>,
@@ -3095,6 +3461,14 @@ struct StackfulFiberDriver {
 #[cfg(feature = "fiber")]
 impl Drop for StackfulFiberDriver {
     fn drop(&mut self) {
+        if let Some(pid) = self.self_pid {
+            self.inner.wake_queue.cancel(pid);
+        }
+        #[cfg(feature = "beam-core")]
+        if let StackfulWaitState::WaitingEvalIsolated { runner_pid, .. } = self.wait_state {
+            self.inner.kill_raw(runner_pid);
+            self.inner.discard_eval_runner(runner_pid);
+        }
         if let Some(cb) = self.on_init.take() {
             cb(Err(FiberExit::stop("killed")));
         }
@@ -3262,9 +3636,13 @@ impl StackfulFiberDriver {
                 }
                 let tag = RawWord::atom(self.inner.atoms.intern("rust_panic"));
                 let msg_bytes = msg.into_bytes();
-                let (bin_w, _) = heap
+                let from = heap.young_top;
+                let (mut bin_w, overflow) = heap
                     .with_heap_mut(|h| alloc_binary_raw(h, &msg_bytes))
                     .unwrap_or((RawWord::nil(), None));
+                if let Some(ov) = overflow {
+                    heap.absorb_overflow(ov, from, core::slice::from_mut(&mut bin_w));
+                }
                 heap.reserve_young(3);
                 let idx = heap.young_top;
                 heap.young[idx] = RawWord::tuple_header(2);
@@ -3473,6 +3851,7 @@ impl FiberCoroutine for StackfulFiberDriver {
         }
 
         if self.cached_owner.is_none() {
+            self.self_pid = Some(raw_ctx.self_pid);
             let cpid = CorePid::from_raw(raw_ctx.self_pid).unwrap_or_else(|| CorePid::new(0, 1));
             let owner = self.inner.owners.owner_for(cpid);
             let beam_enabled = {
@@ -3485,7 +3864,6 @@ impl FiberCoroutine for StackfulFiberDriver {
                     false
                 }
             };
-            self.inner.timers.ensure_worker();
             self.coro.set_host_context(FiberHostContext {
                 raw_pid: raw_ctx.self_pid,
                 resource_owner: owner.clone(),
@@ -3495,7 +3873,10 @@ impl FiberCoroutine for StackfulFiberDriver {
                 local_node: self.inner.node_atom.clone(),
                 creation: Arc::clone(&self.inner.creation_cell),
                 beam_enabled,
-                timers: Some(Arc::clone(&self.inner.timers) as Arc<dyn FiberTimerProvider>),
+                timers: Some(
+                    Arc::new(ArcHostTimerProvider(Arc::clone(&self.inner.timers)))
+                        as Arc<dyn FiberTimerProvider>,
+                ),
                 signals: Some(Arc::new(FiberSignals(Arc::clone(&self.inner)))),
             });
             let guard = OwnerDownOnDrop {
@@ -3518,6 +3899,8 @@ impl FiberCoroutine for StackfulFiberDriver {
             {
                 match match_sync_call_msg(raw_ctx.heap, &msg_det, tag_ref_id, mon_ref) {
                     Some(SyncCallMatch::Reply(reply_det)) => {
+                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
+                        raw_ctx.flush_monitor(mon_ref);
                         let _ = self.inner.dir.send_signal(
                             target_raw,
                             dreamvm_core_actor::SignalEnvelope::Demonitor {
@@ -3536,6 +3919,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         }
                     }
                     Some(SyncCallMatch::Down(reason_det)) => {
+                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
                         self.wait_state = StackfulWaitState::Ready(FiberResume::CallResult(Err(
                             FiberCallError::ServerDown(self.inner.owned_term(&reason_det)),
                         )));
@@ -3557,19 +3941,37 @@ impl FiberCoroutine for StackfulFiberDriver {
                 StackfulWaitState::Initial => FiberResume::Start,
                 StackfulWaitState::Ready(res) => res,
                 StackfulWaitState::PendingTrapExit { next_resume } => {
-                    let _ = raw_ctx.apply_outcome.take();
-                    next_resume
+                    match raw_ctx.apply_outcome.take() {
+                        Some(dreamvm_core_actor::BoundaryOutcome::Returned(_)) => next_resume,
+                        Some(dreamvm_core_actor::BoundaryOutcome::Caught { reason, .. }) => {
+                            return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                        }
+                        None => {
+                            let reason = RawWord::atom(self.inner.atoms.intern("badarg"));
+                            return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                        }
+                    }
                 }
                 StackfulWaitState::WaitingRecv { deadline } => {
                     if let Some(slab) = self.unread_stash.pop_front() {
+                        if deadline.is_some() {
+                            self.inner.wake_queue.cancel(raw_ctx.self_pid);
+                        }
                         FiberResume::Message(Box::new(slab))
                     } else if let Some(dl) = deadline {
                         if Instant::now() >= dl {
+                            self.inner.wake_queue.cancel(raw_ctx.self_pid);
                             FiberResume::TimedOut
                         } else {
-                            self.inner
+                            if self
+                                .inner
                                 .wake_queue
-                                .schedule(dl, raw_ctx.self_pid, &self.inner.dir);
+                                .schedule(dl, raw_ctx.self_pid, &self.inner.dir)
+                                .is_err()
+                            {
+                                let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
+                                return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                            }
                             self.wait_state = StackfulWaitState::WaitingRecv { deadline };
                             return FiberStep::WaitRecv;
                         }
@@ -3580,11 +3982,18 @@ impl FiberCoroutine for StackfulFiberDriver {
                 }
                 StackfulWaitState::Sleeping { deadline } => {
                     if Instant::now() >= deadline {
+                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
                         FiberResume::Slept
                     } else {
-                        self.inner
+                        if self
+                            .inner
                             .wake_queue
-                            .schedule(deadline, raw_ctx.self_pid, &self.inner.dir);
+                            .schedule(deadline, raw_ctx.self_pid, &self.inner.dir)
+                            .is_err()
+                        {
+                            let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
+                            return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                        }
                         self.wait_state = StackfulWaitState::Sleeping { deadline };
                         return FiberStep::WaitRecv;
                     }
@@ -3596,6 +4005,8 @@ impl FiberCoroutine for StackfulFiberDriver {
                     deadline,
                 } => {
                     if Instant::now() >= deadline {
+                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
+                        raw_ctx.flush_monitor(mon_ref);
                         let _ = self.inner.dir.send_signal(
                             target_raw,
                             dreamvm_core_actor::SignalEnvelope::Demonitor {
@@ -3605,9 +4016,23 @@ impl FiberCoroutine for StackfulFiberDriver {
                         );
                         FiberResume::CallResult(Err(FiberCallError::Timeout))
                     } else {
-                        self.inner
+                        if self
+                            .inner
                             .wake_queue
-                            .schedule(deadline, raw_ctx.self_pid, &self.inner.dir);
+                            .schedule(deadline, raw_ctx.self_pid, &self.inner.dir)
+                            .is_err()
+                        {
+                            raw_ctx.flush_monitor(mon_ref);
+                            let _ = self.inner.dir.send_signal(
+                                target_raw,
+                                dreamvm_core_actor::SignalEnvelope::Demonitor {
+                                    observer: raw_ctx.self_pid,
+                                    monitor_ref: mon_ref,
+                                },
+                            );
+                            let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
+                            return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                        }
                         self.wait_state = StackfulWaitState::WaitingCall {
                             target_raw,
                             tag_ref_id,
@@ -3695,6 +4120,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         CorePoolBackend::Native(_) => None,
                     };
                     if let Some(done) = rec {
+                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
                         if let Some(ret_det) = done.normal_return {
                             match detached_term_to_slab(&ret_det) {
                                 Some(slab) => FiberResume::ApplyResult(Ok(Box::new(slab))),
@@ -3734,15 +4160,23 @@ impl FiberCoroutine for StackfulFiberDriver {
                             }
                         }
                     } else if Instant::now() >= deadline {
+                        self.inner.wake_queue.cancel(raw_ctx.self_pid);
                         self.inner.kill_raw(runner_pid);
+                        self.inner.discard_eval_runner(runner_pid);
                         FiberResume::ApplyResult(Err(dreamvm_fiber::FiberApplyError::Timeout))
                     } else {
                         let next_poll = (Instant::now() + Duration::from_micros(250)).min(deadline);
-                        self.inner.wake_queue.schedule(
-                            next_poll,
-                            raw_ctx.self_pid,
-                            &self.inner.dir,
-                        );
+                        if self
+                            .inner
+                            .wake_queue
+                            .schedule(next_poll, raw_ctx.self_pid, &self.inner.dir)
+                            .is_err()
+                        {
+                            self.inner.kill_raw(runner_pid);
+                            self.inner.discard_eval_runner(runner_pid);
+                            let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
+                            return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                        }
                         self.wait_state = StackfulWaitState::WaitingEvalIsolated {
                             runner_pid,
                             module,
@@ -3777,11 +4211,16 @@ impl FiberCoroutine for StackfulFiberDriver {
                             if Instant::now() >= dl {
                                 next_resume = FiberResume::TimedOut;
                             } else {
-                                self.inner.wake_queue.schedule(
-                                    dl,
-                                    raw_ctx.self_pid,
-                                    &self.inner.dir,
-                                );
+                                if self
+                                    .inner
+                                    .wake_queue
+                                    .schedule(dl, raw_ctx.self_pid, &self.inner.dir)
+                                    .is_err()
+                                {
+                                    let reason =
+                                        RawWord::atom(self.inner.atoms.intern("system_limit"));
+                                    return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                                }
                                 self.wait_state = StackfulWaitState::WaitingRecv { deadline };
                                 return FiberStep::WaitRecv;
                             }
@@ -3795,11 +4234,16 @@ impl FiberCoroutine for StackfulFiberDriver {
                         if Instant::now() >= deadline {
                             next_resume = FiberResume::Slept;
                         } else {
-                            self.inner.wake_queue.schedule(
-                                deadline,
-                                raw_ctx.self_pid,
-                                &self.inner.dir,
-                            );
+                            if self
+                                .inner
+                                .wake_queue
+                                .schedule(deadline, raw_ctx.self_pid, &self.inner.dir)
+                                .is_err()
+                            {
+                                let reason =
+                                    RawWord::atom(self.inner.atoms.intern("system_limit"));
+                                return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                            }
                             self.wait_state = StackfulWaitState::Sleeping { deadline };
                             return FiberStep::WaitRecv;
                         }
@@ -3850,20 +4294,6 @@ impl FiberCoroutine for StackfulFiberDriver {
                             next_resume = FiberResume::CallResult(Err(FiberCallError::CallingSelf));
                             continue;
                         }
-                        let mon_ref = alloc_kernel_ref_id();
-                        if !self.inner.dir.send_signal(
-                            target_raw,
-                            dreamvm_core_actor::SignalEnvelope::Monitor {
-                                observer: raw_ctx.self_pid,
-                                monitor_ref: mon_ref,
-                                named_target_atom: 0,
-                            },
-                        ) {
-                            next_resume = FiberResume::CallResult(Err(FiberCallError::ServerDown(
-                                OwnedTerm::from_atom(Atom::known("noproc")),
-                            )));
-                            continue;
-                        }
                         let tag_ref_id = alloc_kernel_ref_id();
                         let mut temp = RegionOwner::with_capacity(32, 8);
                         let Some(req_w) = slab_to_raw_word_on_owner(&mut temp, &req) else {
@@ -3886,15 +4316,43 @@ impl FiberCoroutine for StackfulFiberDriver {
                         temp.young_top = call_idx + 4;
                         let env_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, call_idx);
                         let env_det = DetachedTerm::from_owner(&mut temp, env_tup);
+                        let mon_ref = alloc_kernel_ref_id();
+                        if !self.inner.dir.send_signal(
+                            target_raw,
+                            dreamvm_core_actor::SignalEnvelope::Monitor {
+                                observer: raw_ctx.self_pid,
+                                monitor_ref: mon_ref,
+                                named_target_atom: 0,
+                            },
+                        ) {
+                            next_resume = FiberResume::CallResult(Err(FiberCallError::ServerDown(
+                                OwnedTerm::from_atom(Atom::known("noproc")),
+                            )));
+                            continue;
+                        }
+                        let deadline = dreamvm_core_actor::instant_after(timeout);
+                        if self
+                            .inner
+                            .wake_queue
+                            .schedule(deadline, raw_ctx.self_pid, &self.inner.dir)
+                            .is_err()
+                        {
+                            raw_ctx.flush_monitor(mon_ref);
+                            let _ = self.inner.dir.send_signal(
+                                target_raw,
+                                dreamvm_core_actor::SignalEnvelope::Demonitor {
+                                    observer: raw_ctx.self_pid,
+                                    monitor_ref: mon_ref,
+                                },
+                            );
+                            let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
+                            return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                        }
                         if let Some(traced) = raw_ctx.traced_sends.as_deref_mut() {
                             traced.push((SentTo::Process(target_raw), env_det.clone()));
                         }
                         let _ = self.inner.send_detached(target_raw, env_det);
 
-                        let deadline = dreamvm_core_actor::instant_after(timeout);
-                        self.inner
-                            .wake_queue
-                            .schedule(deadline, raw_ctx.self_pid, &self.inner.dir);
                         self.wait_state = StackfulWaitState::WaitingCall {
                             target_raw,
                             tag_ref_id,
@@ -4032,11 +4490,18 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 let deadline = dreamvm_core_actor::instant_after(timeout);
                                 let next_poll =
                                     (Instant::now() + Duration::from_micros(250)).min(deadline);
-                                self.inner.wake_queue.schedule(
-                                    next_poll,
-                                    raw_ctx.self_pid,
-                                    &self.inner.dir,
-                                );
+                                if self
+                                    .inner
+                                    .wake_queue
+                                    .schedule(next_poll, raw_ctx.self_pid, &self.inner.dir)
+                                    .is_err()
+                                {
+                                    self.inner.kill_raw(runner_pid);
+                                    self.inner.discard_eval_runner(runner_pid);
+                                    let reason =
+                                        RawWord::atom(self.inner.atoms.intern("system_limit"));
+                                    return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                                }
                                 self.wait_state = StackfulWaitState::WaitingEvalIsolated {
                                     runner_pid,
                                     module,
@@ -4287,6 +4752,7 @@ impl CoreProcessSpec {
                     cached_owner: None,
                     coro,
                     inner,
+                    self_pid: None,
                     on_init,
                     unread_stash: VecDeque::new(),
                     monitored_targets: HashMap::new(),
@@ -5273,6 +5739,7 @@ impl CoreNode {
                     inner: Arc::clone(&inner),
                     owner: owner_handle.clone(),
                     unread_stash: VecDeque::new(),
+                    flushed_call_monitors: VecDeque::new(),
                 };
                 let ran = catch_unwind(AssertUnwindSafe(|| {
                     let _caught = CaughtDispatch::new();
@@ -5632,6 +6099,9 @@ impl CoreNode {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(CallError::VmStopped);
         }
+        self.inner
+            .check_dest_owner(&dst)
+            .map_err(CallError::Destination)?;
         let Some(target_raw) = self.inner.resolve_dest(&dst) else {
             return Err(CallError::noproc());
         };
@@ -7706,7 +8176,9 @@ impl CoreVm {
             subsystems: subsystems_opt,
             external_native_hooks: std::sync::OnceLock::new(),
             boot_reports: Mutex::new(Vec::new()),
-            on_stop_hooks: Mutex::new(Vec::new()),
+            on_stop_hooks: Mutex::new(Some(Vec::new())),
+            shutdown_state: Mutex::new(ShutdownPhase::Running),
+            shutdown_cvar: Condvar::new(),
             backend,
             slice_budget: CoreSliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
@@ -7803,7 +8275,9 @@ impl CoreVm {
             subsystems: None,
             external_native_hooks: std::sync::OnceLock::new(),
             boot_reports: Mutex::new(Vec::new()),
-            on_stop_hooks: Mutex::new(Vec::new()),
+            on_stop_hooks: Mutex::new(Some(Vec::new())),
+            shutdown_state: Mutex::new(ShutdownPhase::Running),
+            shutdown_cvar: Condvar::new(),
             backend: CorePoolBackend::Native(Mutex::new(Some(pool))),
             slice_budget: CoreSliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
@@ -7875,7 +8349,9 @@ impl CoreVm {
             subsystems: None,
             external_native_hooks: std::sync::OnceLock::new(),
             boot_reports: Mutex::new(Vec::new()),
-            on_stop_hooks: Mutex::new(Vec::new()),
+            on_stop_hooks: Mutex::new(Some(Vec::new())),
+            shutdown_state: Mutex::new(ShutdownPhase::Running),
+            shutdown_cvar: Condvar::new(),
             backend: CorePoolBackend::Beam(Mutex::new(None)),
             slice_budget: CoreSliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
@@ -8102,18 +8578,16 @@ impl CoreVm {
     }
 
     /// Registers a teardown hook executed once when this VM stops or drops.
+    ///
+    /// If the VM has already drained its stop hooks, `callback` runs immediately
+    /// on the caller's thread so no registered teardown callback is silently dropped.
     pub fn on_vm_stop(&self, callback: impl FnOnce() + Send + 'static) {
-        self.node
-            .inner
-            .on_stop_hooks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Box::new(callback));
+        self.node.inner.register_on_stop_hook(callback);
     }
 
     /// Performs a bounded graceful drain and joins all scheduler and `ThreadHome` threads.
     pub fn stop(mut self) -> CoreShutdownOutcome {
-        self.shutdown_inner(true)
+        self.shutdown_inner(true, true)
     }
 
     /// Verifies every link-time `#[beam_module]` import declaration against this VM's
@@ -8188,7 +8662,11 @@ impl CoreVm {
         Ok((out, shutdown))
     }
 
-    fn shutdown_inner(&mut self, wait_idle: bool) -> CoreShutdownOutcome {
+    fn shutdown_inner(
+        &mut self,
+        wait_idle: bool,
+        wait_if_in_progress: bool,
+    ) -> CoreShutdownOutcome {
         #[cfg(feature = "grains")]
         if !self.node.inner.stopped.load(Ordering::Acquire) {
             crate::grain_host::GrainHost::shutdown_grains_if_present(
@@ -8198,13 +8676,13 @@ impl CoreVm {
             );
         }
         let drain = wait_idle.then_some(self.drain_timeout);
-        self.node.inner.shutdown(drain)
+        self.node.inner.shutdown(drain, wait_if_in_progress)
     }
 }
 
 impl Drop for CoreVm {
     fn drop(&mut self) {
-        let _ = self.shutdown_inner(false);
+        let _ = self.shutdown_inner(false, false);
         #[cfg(feature = "tokio")]
         // A runtime cannot be dropped inside another runtime's context.
         if let Some(runtime) = self.tokio_runtime.take() {
@@ -8340,5 +8818,640 @@ mod custody_unit_tests {
         assert!(svc.cancel_timer(&tref).unwrap().is_some());
         assert_eq!(svc.read_timer(&tref).unwrap(), None);
         svc.shutdown_and_join();
+    }
+
+    #[test]
+    fn host_timer_service_compacts_cancelled_deadlines_and_stays_closed_after_shutdown() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let local_node = Atom::known("nonode@nohost");
+        let creation = Arc::new(AtomicU32::new(0));
+        let svc = HostTimerService::new(
+            Arc::clone(&atoms),
+            Arc::clone(&dir),
+            local_node,
+            Arc::clone(&creation),
+        );
+        for _ in 0..200 {
+            let slab = encode_to_detached_slab(&1_u64, Arc::clone(&atoms), None).unwrap();
+            let tref = svc
+                .arm_for_host(
+                    FiberDest::Named("nobody".to_owned()),
+                    Duration::from_secs(600),
+                    slab,
+                    false,
+                )
+                .unwrap();
+            assert!(svc.cancel_timer(&tref).unwrap().is_some());
+        }
+        {
+            let g = svc.state.lock().unwrap();
+            assert!(g.active.is_empty());
+            assert!(
+                g.deadlines.len() <= 64,
+                "cancelled deadline heap must stay bounded, got {}",
+                g.deadlines.len()
+            );
+        }
+        svc.shutdown_and_join();
+        let late_slab = encode_to_detached_slab(&1_u64, Arc::clone(&atoms), None).unwrap();
+        assert!(matches!(
+            svc.arm_for_host(
+                FiberDest::Named("nobody".to_owned()),
+                Duration::from_secs(10),
+                late_slab,
+                false,
+            ),
+            Err(HostTimerError::Stopped)
+        ));
+        assert!(svc.state.lock().unwrap().worker.is_none());
+    }
+
+    #[test]
+    fn host_timer_service_preserves_worker_spawn_io_error() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let svc = HostTimerService::new(
+            Arc::clone(&atoms),
+            Arc::clone(&dir),
+            Atom::known("nonode@nohost"),
+            Arc::new(AtomicU32::new(0)),
+        );
+        let slab = encode_to_detached_slab(&1_u64, Arc::clone(&atoms), None).unwrap();
+        let err = svc
+            .arm_for_host_with_spawner(
+                FiberDest::Named("nobody".to_owned()),
+                Duration::from_secs(10),
+                slab,
+                false,
+                |_entry| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "EAGAIN",
+                    ))
+                },
+            )
+            .expect_err("live worker spawn refusal must not be collapsed to Stopped");
+        assert!(
+            matches!(err, HostTimerError::WorkerSpawn(ref io) if io.kind() == std::io::ErrorKind::WouldBlock),
+            "expected HostTimerError::WorkerSpawn(WouldBlock), got {err:?}"
+        );
+        assert!(svc.state.lock().unwrap().worker.is_none());
+        assert!(svc.state.lock().unwrap().active.is_empty());
+        svc.shutdown_and_join();
+    }
+
+    #[cfg(feature = "fiber")]
+    #[test]
+    fn fiber_wake_queue_deduplicates_deadline_and_stays_closed_after_shutdown() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let q = FiberWakeQueue::new();
+        let pid = RawWord::local_pid(0, 7, 1);
+        let dl = Instant::now() + Duration::from_secs(60);
+        for _ in 0..10 {
+            q.schedule(dl, pid, &dir).unwrap();
+        }
+        {
+            let g = q.state.lock().unwrap();
+            assert_eq!(g.active.len(), 1);
+            assert_eq!(g.deadlines.len(), 1);
+        }
+        q.cancel(pid);
+        assert!(q.state.lock().unwrap().active.is_empty());
+        q.shutdown_and_join();
+        let err = q
+            .schedule(dl, pid, &dir)
+            .expect_err("stopped wake queue must refuse new deadlines");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(q.state.lock().unwrap().worker.is_none());
+    }
+
+    #[test]
+    fn foreign_process_handle_as_core_dest_is_rejected_by_other_vm() {
+        let vm_a = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let vm_b = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let handle_a = vm_a
+            .node()
+            .spawn_process(CoreProcessSpec::async_fn(|ctx| async move {
+                let _ = ctx.recv_raw().await;
+            }))
+            .unwrap();
+        let _handle_b = vm_b
+            .node()
+            .spawn_process(CoreProcessSpec::async_fn(|ctx| async move {
+                let _ = ctx.recv_raw().await;
+            }))
+            .unwrap();
+
+        let send_err = vm_b.node().send(&handle_a, &42_i64).unwrap_err();
+        assert!(
+            matches!(
+                send_err,
+                SendError::Destination(NodeDestError::ForeignProcessHandle { .. })
+            ),
+            "expected ForeignProcessHandle on send, got {send_err:?}"
+        );
+        let call_err = vm_b
+            .node()
+            .call_blocking::<i64, i64>(&handle_a, &42_i64, Duration::from_millis(200))
+            .unwrap_err();
+        assert!(
+            matches!(
+                call_err,
+                CallError::Destination(NodeDestError::ForeignProcessHandle { .. })
+            ),
+            "expected ForeignProcessHandle on call, got {call_err:?}"
+        );
+        let _ = vm_a.stop();
+        let _ = vm_b.stop();
+    }
+
+    #[test]
+    fn decode_reply_detailed_invokes_custom_decoder_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::SeqCst);
+
+        struct FailOnceThenOk;
+        impl<'a> NifBeamDecode<'a> for FailOnceThenOk {
+            fn decode_beam<'turn>(
+                _dec: &dreamvm_nif::core_codec::TurnDecoder<'a, 'turn>,
+                _word: dreamvm_core_word::BrandWord<'turn>,
+            ) -> Result<Self, CoreDecodeError> {
+                if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(CoreDecodeError::WrongType {
+                        expected: "first_attempt",
+                        actual: "integer",
+                    })
+                } else {
+                    Ok(Self)
+                }
+            }
+        }
+
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let det = vm.node().inner.encode_detached(&42_i64).unwrap();
+        let err = vm
+            .node()
+            .inner
+            .decode_reply_detailed::<FailOnceThenOk>(&det)
+            .err()
+            .expect("first decode error must not be retried");
+        assert!(matches!(err, EvalError::ResultDecode(_)), "{err:?}");
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn shutdown_completes_retirement_after_hook_panic_and_runs_late_hooks() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let second_hook_ran = Arc::new(AtomicBool::new(false));
+        let late_hook_ran = Arc::new(AtomicBool::new(false));
+        let second_clone = Arc::clone(&second_hook_ran);
+        vm.on_vm_stop(|| panic!("boom from stop hook"));
+        vm.on_vm_stop(move || {
+            second_clone.store(true, Ordering::SeqCst);
+        });
+
+        let inner = Arc::clone(&vm.node().inner);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            inner.shutdown(Some(Duration::from_secs(1)), true)
+        }));
+        assert!(panicked.is_err(), "hook panic should propagate to caller");
+        assert!(
+            second_hook_ran.load(Ordering::SeqCst),
+            "subsequent stop hook must still run after earlier hook panics"
+        );
+        assert!(
+            inner.timers.state.lock().unwrap().stopped,
+            "host timers must still shut down after hook panic"
+        );
+        assert_eq!(
+            inner.shutdown(Some(Duration::from_secs(1)), true),
+            CoreShutdownOutcome::Drained
+        );
+        let late_clone = Arc::clone(&late_hook_ran);
+        vm.on_vm_stop(move || {
+            late_clone.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            late_hook_ran.load(Ordering::SeqCst),
+            "late on_vm_stop registration must execute immediately after drain"
+        );
+    }
+
+    #[test]
+    fn secondary_shutdown_observes_first_owner_timed_out_outcome() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let blocker_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_blocker = Arc::new((Mutex::new(false), Condvar::new()));
+        let bs = Arc::clone(&blocker_started);
+        let rb = Arc::clone(&release_blocker);
+        let _blocker = vm
+            .node()
+            .spawn_process(CoreProcessSpec::async_fn(|ctx| async move {
+                let _ = ctx.recv_raw().await;
+            }))
+            .unwrap();
+        vm.on_vm_stop(move || {
+            {
+                let (m, cv) = &*bs;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (m, cv) = &*rb;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        });
+
+        let inner1 = Arc::clone(&vm.node().inner);
+        let inner2 = Arc::clone(&vm.node().inner);
+        let t1 = std::thread::spawn(move || inner1.shutdown(Some(Duration::from_millis(20)), true));
+        {
+            let (m, cv) = &*blocker_started;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        let t2 = std::thread::spawn(move || inner2.shutdown(Some(Duration::from_secs(1)), true));
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !t2.is_finished(),
+            "secondary shutdown must wait for the first retirement owner to finish"
+        );
+        {
+            let (m, cv) = &*release_blocker;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let o1 = t1.join().unwrap();
+        let o2 = t2.join().unwrap();
+        assert_eq!(o1, CoreShutdownOutcome::TimedOut);
+        assert_eq!(o2, CoreShutdownOutcome::TimedOut);
+    }
+
+    #[test]
+    fn thread_home_dropping_core_vm_during_shutdown_does_not_deadlock() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let vm_clone_for_thread = CoreVm {
+            node: vm.node().clone(),
+            drain_timeout: vm.drain_timeout,
+            #[cfg(feature = "tokio")]
+            tokio_runtime: None,
+        };
+        let (in_shutdown_tx, in_shutdown_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+
+        vm.on_vm_stop(move || {
+            let _ = in_shutdown_tx.send(());
+        });
+
+        let _thread_actor = vm
+            .node()
+            .spawn_process(CoreProcessSpec::thread(move |_ctx| {
+                let _ = started_tx.send(());
+                let _ = in_shutdown_rx.recv_timeout(Duration::from_secs(5));
+                drop(vm_clone_for_thread);
+                let _ = dropped_tx.send(());
+                Ok(())
+            }))
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let stop_thread = std::thread::spawn(move || {
+            let outcome = vm.stop();
+            let _ = done_tx.send(outcome);
+        });
+        dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ThreadHome drop of CoreVm must not deadlock during shutdown");
+        let _outcome = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("vm.stop() must finish joining ThreadHome");
+        stop_thread.join().unwrap();
+    }
+
+    #[test]
+    fn secondary_stop_hook_panicking_drop_payload_runs_after_retirement() {
+        struct PanickingDropPayload {
+            timers: Arc<HostTimerService>,
+            thread_exited: Arc<AtomicBool>,
+            observed_retired: Arc<AtomicBool>,
+        }
+        impl Drop for PanickingDropPayload {
+            fn drop(&mut self) {
+                let timers_stopped = self.timers.state.lock().unwrap().stopped;
+                let thread_done = self.thread_exited.load(Ordering::Acquire);
+                self.observed_retired
+                    .store(timers_stopped && thread_done, Ordering::Release);
+                panic!("secondary payload drop panic");
+            }
+        }
+
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let thread_exited = Arc::new(AtomicBool::new(false));
+        let observed_retired = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let te = Arc::clone(&thread_exited);
+        let _th = vm
+            .node()
+            .spawn_process(CoreProcessSpec::thread(move |_ctx| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                te.store(true, Ordering::Release);
+                Ok(())
+            }))
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let timers = Arc::clone(&vm.node().inner.timers);
+        let obs = Arc::clone(&observed_retired);
+        let te2 = Arc::clone(&thread_exited);
+        vm.on_vm_stop(|| panic!("first stop hook panic"));
+        vm.on_vm_stop(move || {
+            let _ = release_tx.send(());
+            std::panic::panic_any(PanickingDropPayload {
+                timers,
+                thread_exited: te2,
+                observed_retired: obs,
+            });
+        });
+
+        let inner = Arc::clone(&vm.node().inner);
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            inner.shutdown(Some(Duration::from_secs(1)), true)
+        }))
+        .expect_err("first stop hook panic should propagate");
+        assert_eq!(
+            err.downcast_ref::<&str>().copied(),
+            Some("first stop hook panic")
+        );
+        assert!(
+            observed_retired.load(Ordering::Acquire),
+            "secondary hook panic payload must drop only after timers and ThreadHomes retire"
+        );
+    }
+
+    #[test]
+    fn thread_call_flushes_private_down_after_server_replies_and_exits() {
+        struct ReplyAndStopSvc;
+        impl CoreTypedService for ReplyAndStopSvc {
+            type CallReq = i64;
+            type CallReply = i64;
+            type CastMsg = i64;
+
+            fn handle_call(
+                &mut self,
+                _from: GenCallFrom,
+                req: i64,
+                _ctx: &mut CoreServiceCtx<'_>,
+            ) -> CoreCallReply<i64> {
+                CoreCallReply::Stop {
+                    reason: "normal".to_owned(),
+                    reply: Some(req + 1),
+                }
+            }
+        }
+
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(2)).unwrap();
+        let node = vm.node().clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let node_for_thread = node.clone();
+
+        let caller = node
+            .spawn_process(CoreProcessSpec::thread(move |ctx| {
+                let mut results = Vec::new();
+                for round in 0..8_i64 {
+                    let svc = node_for_thread
+                        .spawn_service(ReplyAndStopSvc, None)
+                        .expect("spawn reply-and-stop service");
+                    let reply: i64 = ctx
+                        .call(&svc, &round, Duration::from_secs(2))
+                        .expect("call succeeds before server exits");
+                    assert_eq!(reply, round + 1);
+                    // Wait briefly so any racing private DOWN reaches the thread bridge
+                    // before the next receive, then confirm only the real user message arrives.
+                    std::thread::sleep(Duration::from_millis(5));
+                    let _ = ready_tx.send(round);
+                    let next: i64 = ctx
+                        .recv(Duration::from_secs(2))
+                        .expect("private call DOWN must not leak into subsequent recv");
+                    results.push(next);
+                }
+                let _ = done_tx.send(results);
+                Ok(())
+            }))
+            .unwrap();
+
+        for round in 0..8_i64 {
+            let r = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(r, round);
+            node.send(&caller, &(100 + round)).unwrap();
+        }
+        let received = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(received, (100..108).collect::<Vec<_>>());
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn thread_call_retires_monitors_and_skips_monitor_on_encode_error() {
+        struct FailEncode;
+        impl NifBeamEncode for FailEncode {
+            fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
+                &self,
+                _sink: &mut S,
+            ) -> Result<RawWord, CoreEncodeError> {
+                Err(CoreEncodeError::SystemLimit)
+            }
+        }
+
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(2)).unwrap();
+        let target = vm
+            .node()
+            .spawn_process(CoreProcessSpec::async_fn(|ctx| async move {
+                // First call gets replied; second call times out (no reply).
+                let first = ctx.recv_raw().await;
+                let mut heap = RegionOwner::with_capacity(32, 8);
+                let msg_w = first.materialize_into(&mut heap);
+                let reply_parts = heap.with_turn_read(msg_w, |read, bw| {
+                    let from_bw = read.tuple_element_1based(bw, 2)?;
+                    let client_bw = read.tuple_element_1based(from_bw, 1)?;
+                    let tag_bw = read.tuple_element_1based(from_bw, 2)?;
+                    Some((client_bw.raw(), tag_bw.raw()))
+                });
+                if let Some(Some((client_w, tag_w))) = reply_parts {
+                    heap.reserve_young(3);
+                    let idx = heap.young_top;
+                    heap.young[idx] = RawWord::tuple_header(2);
+                    heap.young[idx + 1] = tag_w;
+                    heap.young[idx + 2] = RawWord::small(99);
+                    heap.young_top = idx + 3;
+                    let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+                    let det = DetachedTerm::from_owner(&mut heap, tup);
+                    ctx.handle.send(SentTo::Process(client_w), det);
+                }
+                let _second = ctx.recv_raw().await;
+                let _hold = ctx.recv_raw().await;
+            }))
+            .unwrap();
+        let target_pid = target.raw_pid();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (post_tx, post_rx) = std::sync::mpsc::channel();
+        let caller = vm
+            .node()
+            .spawn_process(CoreProcessSpec::thread(move |ctx| {
+                let enc_err = ctx.call::<FailEncode, i64>(
+                    target_pid,
+                    &FailEncode,
+                    Duration::from_secs(1),
+                );
+                assert!(matches!(enc_err, Err(CallError::Encode(_))));
+                let ok_reply = ctx
+                    .call::<i64, i64>(target_pid, &1_i64, Duration::from_secs(2))
+                    .expect("first call succeeds");
+                assert_eq!(ok_reply, 99);
+                let to_err = ctx.call::<i64, i64>(target_pid, &2_i64, Duration::from_millis(40));
+                assert!(matches!(to_err, Err(CallError::Timeout)));
+                let _ = done_tx.send(());
+                // After target exits, any leaked monitor would deliver a {'DOWN',...}
+                // message ahead of the integer sentinel.
+                let sentinel = ctx.recv::<i64>(Duration::from_secs(5));
+                let _ = post_tx.send(sentinel);
+                Ok(())
+            }))
+            .unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Give the scheduler a moment to deliver the Demonitor signals.
+        std::thread::sleep(Duration::from_millis(50));
+        // Kill target, wait briefly for any leaked DOWN to arrive, then send sentinel.
+        let _ = target.exit("kill");
+        std::thread::sleep(Duration::from_millis(50));
+        vm.node().send(&caller, &12_345_i64).unwrap();
+        let got = post_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            got,
+            Ok(12_345),
+            "leaked monitor delivered a spurious DOWN ahead of sentinel: {got:?}"
+        );
+        let _ = vm.stop();
+    }
+
+    #[cfg(feature = "fiber")]
+    #[test]
+    fn fiber_panic_terminal_absorbs_binary_overflow_storage() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let coro = PinnedCoroutine::from_body(
+            FiberBuild {
+                label: "overflow-panic".to_owned(),
+                stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+            },
+            |_fiber| Ok(()),
+        )
+        .unwrap();
+        let mut driver = StackfulFiberDriver {
+            cached_owner: None,
+            coro,
+            inner: Arc::clone(&vm.node().inner),
+            self_pid: None,
+            on_init: None,
+            unread_stash: VecDeque::new(),
+            monitored_targets: HashMap::new(),
+            wait_state: StackfulWaitState::Initial,
+        };
+        // A 2-word young heap forces a 48-byte inline binary to spill into OverflowScratch.
+        let mut tiny_heap = RegionOwner::with_capacity(2, 0);
+        let msg = "P".repeat(48);
+        let step = driver.finish_terminal(&mut tiny_heap, FiberTerminal::Panicked(msg.clone()));
+        let reason_w = match step {
+            FiberStep::ApplyBeam { args, .. } => args[0],
+            _ => panic!("expected ApplyBeam raise_exit"),
+        };
+        let (tag, payload) = vm
+            .node()
+            .inner
+            .decode_on::<(Atom, String)>(&tiny_heap, reason_w)
+            .expect("binary overflow must be absorbed into heap before building exit tuple");
+        assert_eq!(tag, Atom::known("rust_panic"));
+        assert_eq!(payload, msg);
+        let _ = vm.stop();
+    }
+
+    #[cfg(feature = "fiber")]
+    #[test]
+    fn fiber_trap_exit_propagates_caught_apply_failure_instead_of_acking() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let coro = PinnedCoroutine::from_body(
+            FiberBuild {
+                label: "trap-exit-err".to_owned(),
+                stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+            },
+            |_fiber| Ok(()),
+        )
+        .unwrap();
+        let mut driver = StackfulFiberDriver {
+            cached_owner: None,
+            coro,
+            inner: Arc::clone(&vm.node().inner),
+            self_pid: None,
+            on_init: None,
+            unread_stash: VecDeque::new(),
+            monitored_targets: HashMap::new(),
+            wait_state: StackfulWaitState::PendingTrapExit {
+                next_resume: FiberResume::EffectDone,
+            },
+        };
+        let mut heap = RegionOwner::with_capacity(32, 8);
+        let mut cold = None;
+        let mut outbound = Vec::new();
+        let mut fctx = FiberCtx {
+            self_pid: RawWord::local_pid(0, 1, 0),
+            heap: &mut heap,
+            cold: &mut cold,
+            next_message: None,
+            apply_outcome: Some(dreamvm_core_actor::BoundaryOutcome::Caught {
+                class: RawWord::atom(dreamvm_core_word::ATOM_ERROR),
+                reason: RawWord::atom(dreamvm_core_word::ATOM_UNDEF),
+            }),
+            outbound: &mut outbound,
+            traced_sends: None,
+        };
+        let step = driver.resume(&mut fctx);
+        assert!(
+            matches!(
+                step,
+                FiberStep::ApplyBeam {
+                    ref mod_name,
+                    ref fun_name,
+                    catch_exceptions: false,
+                    ..
+                } if mod_name == "__dreamvm_host" && fun_name == "raise_exit"
+            ),
+            "caught trap_exit apply failure must raise_exit instead of acking"
+        );
+        let _ = vm.stop();
     }
 }

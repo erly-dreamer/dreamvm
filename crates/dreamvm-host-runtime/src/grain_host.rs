@@ -5180,15 +5180,11 @@ impl GrainHost {
         host.beam.bind_atoms(&core.inner.atoms);
 
         let stop_ref = Arc::downgrade(&host);
-        core.inner
-            .on_stop_hooks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Box::new(move || {
-                if let Some(host) = stop_ref.upgrade() {
-                    host.shutdown_and_release(None, false, Duration::from_secs(2));
-                }
-            }));
+        core.inner.register_on_stop_hook(move || {
+            if let Some(host) = stop_ref.upgrade() {
+                host.shutdown_and_release(None, false, Duration::from_secs(2));
+            }
+        });
 
         reports.push(Box::new(Arc::clone(&host)));
         host

@@ -7139,13 +7139,13 @@ impl std::hash::Hash for ProcessHandle {
 
 impl From<&ProcessHandle> for CoreDest {
     fn from(h: &ProcessHandle) -> Self {
-        Self::RawPid(h.core.raw_pid())
+        Self::Handle(h.core.clone())
     }
 }
 
 impl From<ProcessHandle> for CoreDest {
     fn from(h: ProcessHandle) -> Self {
-        Self::RawPid(h.core.raw_pid())
+        Self::Handle(h.core)
     }
 }
 
