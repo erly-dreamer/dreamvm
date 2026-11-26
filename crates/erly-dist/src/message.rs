@@ -120,7 +120,10 @@ impl SpawnOptList {
         loop {
             match cur {
                 Term::Nil => return SpawnOptList::proper(options),
-                Term::List { elements, tail: next } => {
+                Term::List {
+                    elements,
+                    tail: next,
+                } => {
                     options.extend(elements.iter().map(decode_one_spawn_opt));
                     cur = next.as_ref();
                 }
@@ -743,9 +746,7 @@ impl DistMessage {
             // among its mandatory peer flags, and a connection established
             // from externally negotiated flags without the bit must refuse
             // these encodes the same way.
-            DistMessage::UnlinkId { .. } | DistMessage::UnlinkIdAck { .. } => {
-                Some(DFlag::UnlinkId)
-            }
+            DistMessage::UnlinkId { .. } | DistMessage::UnlinkIdAck { .. } => Some(DFlag::UnlinkId),
             _ => None,
         }
     }

@@ -5,6 +5,15 @@
 //! Commands flow via a per-peer crossbeam_channel cmd channel; lifecycle events
 //! flow back via a shared unbounded event channel.
 //!
+//! The worker -> coordinator ingress channel is deliberately unbounded: a
+//! retrying worker publishes attempt, failure, and snapshot records
+//! independently of any coordinator call, and a blocking publish would stall
+//! the worker. The bound the caller configured
+//! (`PoolConfig::max_pending_events`) applies at publication into the
+//! logical [`PoolEvent`] queue that `poll_events` drains -- so a caller that
+//! never drains keeps the ingress alive but caps only what it observes.
+//! Draining regularly is what keeps the ingress itself short-lived.
+//!
 //! ## Waker bootstrap
 //!
 //! The adapter (and its waker) are created inside the worker thread. The
@@ -293,7 +302,15 @@ where
                     at: now,
                 });
                 let new_state = make_reconnect_state(config, attempt, PeerFailure::Connect(e), now);
-                emit_state_transition(event_tx, node, generation, &new_state, *failure_count, now, attempt);
+                emit_state_transition(
+                    event_tx,
+                    node,
+                    generation,
+                    &new_state,
+                    *failure_count,
+                    now,
+                    attempt,
+                );
                 return new_state;
             }
 
@@ -343,7 +360,15 @@ where
                 at: now,
             });
             let new_state = make_reconnect_state(config, attempt, PeerFailure::Connect(e), now);
-            emit_state_transition(event_tx, node, generation, &new_state, *failure_count, now, attempt);
+            emit_state_transition(
+                event_tx,
+                node,
+                generation,
+                &new_state,
+                *failure_count,
+                now,
+                attempt,
+            );
             new_state
         }
     }
@@ -374,6 +399,7 @@ fn emit_state_transition(
 /// Main poll loop. Returns the next `WorkerState` after the connection drops
 /// or a shutdown command arrives. [`WorkerState::Shutdown`] tells the outer
 /// loop to exit.
+#[allow(clippy::too_many_arguments)] // The worker context is explicit at this boundary, as in `do_connect`.
 fn poll_loop<A>(
     node: &NodeName,
     adapter: &mut A,
@@ -674,6 +700,15 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     /// the connector has established it. A probe that returns `Err` is treated
     /// as a connection failure and routed through the configured
     /// [`ReconnectPolicy`].
+    ///
+    /// # Scope
+    ///
+    /// A worker captures the probe that is set when the worker spawns, and
+    /// reuses it for its initial connection and every reconnect. Attaching
+    /// (or replacing) the probe affects only workers spawned afterwards --
+    /// peers registered earlier keep the probe they were spawned with until
+    /// they are re-armed via `add_peer`. Attach the probe before adding
+    /// peers to have it apply to every connection a peer makes.
     pub fn with_liveness_probe<P>(mut self, probe: P) -> Self
     where
         P: Fn(&mut A) -> Result<(), ConnectError> + Send + Sync + 'static,
@@ -742,7 +777,12 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         self.peer_order.retain(|n| n != node);
     }
 
-    fn spawn_peer_worker(&mut self, node: NodeName, reconnect: ReconnectPolicy, start: WorkerStart) {
+    fn spawn_peer_worker(
+        &mut self,
+        node: NodeName,
+        reconnect: ReconnectPolicy,
+        start: WorkerStart,
+    ) {
         let (cmd_tx, cmd_rx) = bounded::<PeerCmd<A>>(64);
         let waker = WakerSlot::new();
         let worker_waker = waker.clone();
@@ -762,9 +802,10 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         };
         let start_for_thread = start;
 
-        let worker = thread::Builder::new()
-            .name(format!("pool-{}", node))
-            .spawn(move || {
+        let worker =
+            thread::Builder::new()
+                .name(format!("pool-{}", node))
+                .spawn(move || {
                     // `AssertUnwindSafe` is justified here: the captured state
                     // (Arc'd connector/probe, LocalCaller, crossbeam Sender/Receiver,
                     // PoolConfig) is logically safe to use after a panic in another
@@ -1111,7 +1152,8 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         }
 
         // Dispatch to each Up peer's worker.
-        let mut reply_rxs: Vec<(NodeName, Receiver<(Instant, R)>)> = Vec::with_capacity(up_peers.len());
+        let mut reply_rxs: Vec<(NodeName, Receiver<(Instant, R)>)> =
+            Vec::with_capacity(up_peers.len());
         let mut failures: Vec<(NodeName, FanOutError)> = Vec::new();
 
         for node in up_peers {
@@ -1470,10 +1512,10 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                 node,
                 snapshot,
             } => {
-                if self.event_generation_is_current(&node, generation) {
-                    if let Some(handle) = self.peers.get_mut(&node) {
-                        handle.snapshot = snapshot;
-                    }
+                if self.event_generation_is_current(&node, generation)
+                    && let Some(handle) = self.peers.get_mut(&node)
+                {
+                    handle.snapshot = snapshot;
                 }
             }
         }
@@ -1795,10 +1837,9 @@ mod tests {
             max_pending_events: 0,
             ..PoolConfig::default()
         };
-        let mut pool: Pool<UnitTestAdapter> =
-            Pool::with_connector(config, local, |_| {
-                Err(ConnectError::message("unused connector"))
-            });
+        let mut pool: Pool<UnitTestAdapter> = Pool::with_connector(config, local, |_| {
+            Err(ConnectError::message("unused connector"))
+        });
 
         pool.push_event(PoolEvent::PeerUp {
             node: node.clone(),

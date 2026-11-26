@@ -3471,11 +3471,7 @@ fn unlink_id_encode_rejected_without_dflag_unlink_id() {
 
     let from = make_pid("a@localhost", 1, 0, 1);
     let to = make_pid("b@localhost", 2, 0, 1);
-    let msg = DistMessage::UnlinkId {
-        id: 1,
-        from,
-        to,
-    };
+    let msg = DistMessage::UnlinkId { id: 1, from, to };
     let result = conn.send(msg);
     match result {
         Err(DistError::FeatureNotNegotiated {
@@ -3494,11 +3490,7 @@ fn unlink_id_ack_encode_rejected_without_dflag_unlink_id() {
 
     let from = make_pid("a@localhost", 1, 0, 1);
     let to = make_pid("b@localhost", 2, 0, 1);
-    let msg = DistMessage::UnlinkIdAck {
-        id: 1,
-        from,
-        to,
-    };
+    let msg = DistMessage::UnlinkIdAck { id: 1, from, to };
     let result = conn.send(msg);
     match result {
         Err(DistError::FeatureNotNegotiated {
@@ -3525,12 +3517,8 @@ fn unlink_messages_encode_when_dflag_unlink_id_negotiated() {
         to: to.clone(),
     })
     .expect("UnlinkId encodes with the flag negotiated");
-    conn.send(DistMessage::UnlinkIdAck {
-        id: 1,
-        from,
-        to,
-    })
-    .expect("UnlinkIdAck encodes with the flag negotiated");
+    conn.send(DistMessage::UnlinkIdAck { id: 1, from, to })
+        .expect("UnlinkIdAck encodes with the flag negotiated");
 }
 
 /// Native-record payloads are rejected when DFLAG_NATIVE_RECORDS is absent.
@@ -3538,7 +3526,8 @@ fn unlink_messages_encode_when_dflag_unlink_id_negotiated() {
 /// OTP has no downgrade shape for `RECORD_EXT`; sending one without the
 /// negotiated capability would hand the peer an unknown ETF tag.
 #[test]
-fn native_record_payload_rejected_without_dflag_native_records() {    use erly_dist::DFlag;
+fn native_record_payload_rejected_without_dflag_native_records() {
+    use erly_dist::DFlag;
     let mut conn = make_connection_without_flag(DFlag::NativeRecords);
     assert!(!conn.negotiated_flags().contains(DFlag::NativeRecords));
 

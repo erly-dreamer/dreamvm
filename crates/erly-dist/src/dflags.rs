@@ -403,7 +403,7 @@ impl Default for DFlags {
     /// priority signals as `ALTACT_SIG_SEND` (op 37) rather than `ALIAS_SEND`
     /// (op 33) -- in particular every `rpc:call` / `gen_server:call` reply
     /// (which is sent to an alias). Callers that decode replies must handle
-    /// [`crate::DistMessage::AltactSigSend`] accordingly (`erly-rpc` does).
+    /// [`crate::DistMessage::AltactSigSend`] accordingly ([`crate::rpc::Rpc`] does).
     ///
     /// The individual mandatory-25 flag bits (`EXTENDED_REFERENCES`,
     /// `FUN_TAGS`, etc.) are ORed in alongside `MANDATORY_25_DIGEST` so that

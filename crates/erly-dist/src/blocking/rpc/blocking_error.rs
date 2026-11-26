@@ -28,7 +28,7 @@ use crate::rpc::ZeroCreation;
 ///
 /// # Re-exports the implementor owes
 ///
-/// Implementing this trait puts two `erly-rpc` types into the wrapper's
+/// Implementing this trait puts two [`crate::rpc`] types into the wrapper's
 /// own public surface, so the wrapper has to make them nameable from its
 /// root:
 ///
@@ -40,7 +40,7 @@ use crate::rpc::ZeroCreation;
 /// the error enum's own variant; [`Rpc`](crate::rpc::Rpc) arrives through
 /// the `with_adapter` constructor every wrapper offers. Without the
 /// re-exports a consumer who matches the variant, or calls
-/// `with_adapter`, has to take `erly-rpc` as a direct dependency purely
+/// `with_adapter`, has to take `erly-dist` as a direct dependency purely
 /// to spell a type this crate handed them -- which
 /// `cargo xtask check-reexports` fails on. The obligation is structural
 /// rather than per-crate, which is why it is written here and not left

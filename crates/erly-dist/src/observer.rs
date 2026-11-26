@@ -20,24 +20,47 @@ use crate::{DistEvent, DistMessage, PreparedDistFrame};
 ///
 /// Register an observer on a [`crate::Connection`] via
 /// [`crate::Connection::set_traffic_observer`]. Both methods are called
-/// synchronously from `feed_bytes` / `send`, once per complete wire frame,
-/// in wire order. `bytes` is the full length-prefixed frame as it appears on
-/// the wire (the 4-byte length prefix included), so a recorder can replay it
-/// verbatim.
+/// synchronously from `feed_bytes` / `send`, in wire order. For unfragmented
+/// frames, `bytes` is the full length-prefixed frame as it appears on the
+/// wire (the 4-byte length prefix included); see `# Observation unit` below
+/// for how fragmented messages and prepared output are delivered.
+///
+/// # Observation unit
+///
+/// The unit is the *complete* wire frame, with two fragmentation edges a
+/// recorder must know about:
+///
+/// - Inbound fragmented messages are observed once, at reassembly
+///   completion: the callback carries the final physical fragment frame's
+///   bytes and the reassembled logical event. The earlier fragment frames
+///   buffered during reassembly are not observed individually, so a
+///   verbatim recording of a fragmented inbound conversation is missing
+///   those intermediate frames; a recorder that needs every physical
+///   inbound frame captures them at the transport layer instead.
+/// - Outbound fragmented sends deliver all physical fragment frames in one
+///   [`Self::on_outbound`] call, `bytes` being the concatenated frames in
+///   order. Writing that blob verbatim replays the conversation faithfully.
+///
+/// Prepared output is separately documented on
+/// [`Self::on_outbound_prepared`] and remains segmented there.
 ///
 /// `Send + Sync` because a `Connection` may be moved across threads and a
 /// recorder typically shares its buffer with a reader elsewhere; wrap an
 /// observer in `Arc` to share it.
 pub trait TrafficObserver: Send + Sync {
-    /// An inbound frame was decoded. `bytes` is the complete wire frame
-    /// (length prefix included); `event` is what it decoded to -- a control
-    /// [`DistMessage`] (via [`DistEvent::Message`]), a tick, an unsupported
-    /// opcode, or a decode error.
+    /// An inbound event was decoded. For unfragmented frames (and decode
+    /// errors with a body), `bytes` is the complete wire frame (4-byte length
+    /// prefix included); for fragmented messages, `bytes` is the final
+    /// physical fragment frame that completed reassembly (see the trait-level
+    /// `# Observation unit` section). `event` is what it decoded to -- a
+    /// control [`DistMessage`] (via [`DistEvent::Message`]), a tick, an
+    /// unsupported opcode, or a decode error.
     fn on_inbound(&self, bytes: &[u8], event: &DistEvent);
 
-    /// An outbound frame was encoded. `bytes` is the complete wire frame
-    /// (length prefix included); `message` is the control message that was
-    /// encoded.
+    /// An outbound message was encoded. `bytes` is the complete wire frame
+    /// (4-byte length prefix included), or the concatenated physical fragment
+    /// frames in order when the message was fragmented; `message` is the
+    /// control message that was encoded.
     fn on_outbound(&self, bytes: &[u8], message: &DistMessage);
 
     /// A prepared, already encoded outbound frame was admitted.

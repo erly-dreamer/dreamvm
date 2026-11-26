@@ -10,14 +10,14 @@
 //! ## Quick start
 //!
 //! ```no_run
-//! use std::time::Duration;
+//! use std::time::{Duration, Instant};
 //!
 //! use erly_dist::pool::blocking::{
-//!     ConnectError, LocalCaller, Pool, PoolConfig, ReconnectPolicy,
+//!     ConnectError, LocalCaller, Pool, PoolConfig, PoolEvent, ReconnectPolicy,
 //! };
+//! use erly_dist::pool::blocking::NodeName;
 //! use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
 //! use erly_dist::blocking::{ConnectOptions, connect};
-//! use erly_symbols::NodeName;
 //!
 //! let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
 //! let local_identity = HandshakeIdentity::new(
@@ -43,6 +43,19 @@
 //!
 //! let target = NodeName::parse("target@127.0.0.1").unwrap();
 //! pool.add_peer(target.clone());
+//!
+//! // Wait, bounded, for the peer's worker to report `Up`; every pool method
+//! // refreshes its snapshot from the drained events first.
+//! let deadline = Instant::now() + Duration::from_secs(5);
+//! let up = loop {
+//!     assert!(Instant::now() < deadline, "peer did not come up in time");
+//!     if pool.poll_events(Duration::from_millis(100)).iter().any(
+//!         |event| matches!(event, PoolEvent::PeerUp { node, .. } if *node == target),
+//!     ) {
+//!         break true;
+//!     }
+//! };
+//! assert!(up);
 //!
 //! // `with_peer` runs a closure on the peer's adapter and `Rpc`; it only
 //! // succeeds once the worker has reported the peer `Up`.

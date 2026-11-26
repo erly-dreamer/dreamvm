@@ -898,7 +898,12 @@ mod refusal_write_tests {
     async fn refusal_write_is_bounded_by_the_handshake_timeout() {
         let started = Instant::now();
         let frame = encode_status_frame(b"nok");
-        write_refusal_bounded(&mut StalledWriter, &frame, std::time::Duration::from_millis(50)).await;
+        write_refusal_bounded(
+            &mut StalledWriter,
+            &frame,
+            std::time::Duration::from_millis(50),
+        )
+        .await;
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the refusal write must return at the handshake bound, not park forever"

@@ -586,8 +586,8 @@ fn callback_output_is_flushed_before_the_next_idle_poll() {
 
     pool.with_peer(&n, |_adapter, rpc| {
         let monitorer = Pid::new(Atom::known("peer@host"), 1, 0, 1);
-        let mref = Ref::new(Atom::known("peer@host"), 1, &[42, 0, 1])
-            .expect("ids slice has length 3");
+        let mref =
+            Ref::new(Atom::known("peer@host"), 1, &[42, 0, 1]).expect("ids slice has length 3");
         rpc.on_event(DistEvent::Message(Box::new(DistMessage::MonitorP {
             from: monitorer,
             to: erly_dist::MonitorTarget::Pid(rpc.self_pid().clone()),
@@ -1061,7 +1061,10 @@ fn panic_replacement_waits_for_reconnect_deadline_and_keeps_history() {
         )),
         "expected the scripted panic as PeerDown(Panicked); got {events:?}"
     );
-    assert!(events.iter().any(is_peer_up), "expected recovery; got {events:?}");
+    assert!(
+        events.iter().any(is_peer_up),
+        "expected recovery; got {events:?}"
+    );
 
     let times = connect_times.lock().unwrap().clone();
     assert!(

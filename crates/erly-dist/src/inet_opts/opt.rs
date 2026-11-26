@@ -1,8 +1,6 @@
 //! The typed inet socket-option model and its `Term` codec.
 
-use erly_etf::{
-    BigInt, Sign, Term, describe_term, expect_bool, expect_tuple_ref, term_to_i64,
-};
+use erly_etf::{BigInt, Sign, Term, describe_term, expect_bool, expect_tuple_ref, term_to_i64};
 use erly_symbols::Atom;
 
 use crate::inet_opts::error::InetOptError;
@@ -530,7 +528,10 @@ fn integer_value(t: &Term) -> Option<i64> {
 /// [`InetOptError::ValueOutOfRange`] rather than truncating or reporting a
 /// wrong value shape.
 fn decode_u32(option: &'static str, t: &Term) -> Result<u32, InetOptError> {
-    let v = integer_value(t).ok_or_else(|| InetOptError::BadValue { option, got: describe_term(t) })?;
+    let v = integer_value(t).ok_or_else(|| InetOptError::BadValue {
+        option,
+        got: describe_term(t),
+    })?;
     u32::try_from(v).map_err(|_| InetOptError::ValueOutOfRange { option, value: v })
 }
 
