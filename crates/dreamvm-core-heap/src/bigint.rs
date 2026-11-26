@@ -94,6 +94,15 @@ pub fn read_bigint_view<'a, 'turn>(
     view_bigint_tail(read.space_slice(w).get(idx..)?)
 }
 
+/// Reads a `BigIntView<'a>` from `HeapMut` if `raw` points to a canonical `HDR_BIG_INT`.
+#[inline]
+pub(crate) fn view_bigint_in_heap<'a>(
+    heap: &'a HeapMut<'_>,
+    raw: RawWord,
+) -> Option<BigIntView<'a>> {
+    heap.object_tail(raw, TAG_BOXED).and_then(view_bigint_tail)
+}
+
 #[inline(always)]
 fn view_bigint_tail(tail: &[RawWord]) -> Option<BigIntView<'_>> {
     let hdr = tail.first()?.0;

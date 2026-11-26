@@ -1,16 +1,15 @@
 //! Complete OTP 29 `BsCreateBin` Bit-Syntax Construction Engine (`#[forbid(unsafe_code)]`)
-//! with exact `EEP-54` 1-based failing segment reporting (`BsCreateErr`), single-register
-//! `BsCreateRet` (`8 B` in `rax`, `0` `sret` spills), IEEE-754 binary16 round-to-nearest-even
-//! float encoding, arbitrary-width `HDR_BIG_INT` two's-complement packing, UTF-8/16/32 scalar
-//! validation, unaligned bit-stream copying, and amortized `O(1)` in-place `WritableBin`
-//! (`Append` / `PrivateAppend`) growth.
+//! with exact `EEP-54` 1-based failing segment reporting (`Result<RawWord, BsCreateErr>`),
+//! IEEE-754 binary16 round-to-nearest-even float encoding, arbitrary-width `HDR_BIG_INT`
+//! two's-complement packing, UTF-8/16/32 scalar validation, unaligned bit-stream copying,
+//! and amortized `O(1)` in-place `WritableBin` (`Append` / `PrivateAppend`) growth.
 
 use core::hint::cold_path;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
-    HDR_BIG_INT, HDR_FLOAT, HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord,
-    SPACE_YOUNG, TAG_BOXED,
+    HDR_FLOAT, HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG,
+    TAG_BOXED,
 };
 
 use crate::binary::{
@@ -124,12 +123,12 @@ impl From<BsCreateErr> for HeapErr {
     }
 }
 
-/// `ERL_BITS_PER_REDUCTION` (`erl_bits.h`): copying this many bits costs one
-/// reduction (`BUMP_REDS`).
+/// Internal bit-copy work rate: copying this many bits charges one reduction so
+/// large binary constructions yield proportionally to copied payload size.
 const BITS_PER_REDUCTION: usize = 8 * 1024;
 
-/// `GROW_PROC_BIN_SIZE` (`erl_bits.c`): the allocation a writable binary that
-/// must hold `size` bytes grows to.
+/// Internal amortized growth policy for writable append buffers: doubles up to
+/// 16 MiB and adds 20% above that to keep repeated appends amortized `O(1)`.
 fn grow_proc_bin_size(size: usize) -> usize {
     if size > 1 << 24 {
         (size as f64 * 1.2) as usize
@@ -173,6 +172,8 @@ pub enum BsCreateSeg<'a> {
     /// Constant literal byte sequence (`"abc"`, `<<"xyz">>`).
     String { seg: u32, bytes: &'a [u8] },
     /// `Append` (`private: false`) or `PrivateAppend` (`private: true`) as Segment 1.
+    /// Must appear only as the first segment; any later `Append` segment is rejected as
+    /// a `BsFailInfo::Type` error during value planning.
     Append {
         seg: u32,
         unit: u16,
@@ -213,7 +214,8 @@ enum SegPlan<'a> {
 const INLINE_PLAN_CAP: usize = 8;
 
 /// Pure-Rust IEEE-754 binary16 (`f64 -> f16`) conversion using round-to-nearest-even
-/// directly from `f64::to_bits()` (zero double-rounding).
+/// directly from `f64::to_bits()` (zero double-rounding), preserving signed infinities
+/// (`sign | 0x7C00`) and mapping NaNs to canonical quiet NaNs (`sign | 0x7E00`).
 #[inline]
 pub fn f64_to_f16_bits(val: f64) -> u16 {
     let bits = val.to_bits();
@@ -288,6 +290,9 @@ fn validate_root_bin_byte_len(heap: &HeapMut<'_>, raw: RawWord) -> Option<usize>
     }
 }
 
+/// Validates that `raw` is a readable `HeapBin`, `RefcBin`, or `SubBin` (excluding
+/// `HDR_MATCH_CTX`, unlike `binary::unwrap_bit_window_in_heap`) and that its bit range
+/// lies within readable root storage.
 fn inspect_bin_source(heap: &HeapMut<'_>, raw: RawWord) -> Option<BinSourceInfo> {
     let tail = heap.object_tail(raw, TAG_BOXED)?;
     let hdr = tail.first()?.0;
@@ -332,75 +337,6 @@ fn read_heap_float(heap: &HeapMut<'_>, raw: RawWord) -> Option<f64> {
     Some(f64::from_bits(pair[1].0))
 }
 
-fn read_heap_bigint<'a>(heap: &'a HeapMut<'_>, raw: RawWord) -> Option<(bool, &'a [RawWord])> {
-    let tail = heap.object_tail(raw, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
-        return None;
-    }
-    let limb_count = RawWord::header_payload(hdr);
-    if limb_count == 0 {
-        return None;
-    }
-    let is_neg = ((hdr >> 7) & 1) != 0;
-    let limbs = tail.get(1..1 + limb_count)?;
-    Some((is_neg, limbs))
-}
-
-/// Lossless IEEE-754 round-to-nearest-even conversion of `HDR_BIG_INT` magnitude limbs to `f64`,
-/// returning `None` when the rounded result overflows `f64::MAX` (`>= 2^1024`).
-fn bigint_limbs_to_f64(is_neg: bool, limbs: &[RawWord]) -> Option<f64> {
-    let mut n = limbs.len();
-    while n > 0 && limbs.get(n - 1).is_some_and(|w| w.0 == 0) {
-        n -= 1;
-    }
-    let Some(top_w) = limbs.get(n.wrapping_sub(1)) else {
-        return Some(if is_neg { -0.0 } else { 0.0 });
-    };
-    let top = top_w.0;
-    let lz = top.leading_zeros();
-    let bit_len = ((n - 1) as u64)
-        .saturating_mul(64)
-        .saturating_add(64 - u64::from(lz));
-    if bit_len > 1024 {
-        return None;
-    }
-    if bit_len <= 53 {
-        let mag = top as f64;
-        return Some(if is_neg { -mag } else { mag });
-    }
-    let lo_limb = if n >= 2 {
-        limbs.get(n - 2).map_or(0, |w| w.0)
-    } else {
-        0
-    };
-    let hi128 = ((top as u128) << 64) | (lo_limb as u128);
-    let norm = hi128 << lz;
-    let mut sig53 = (norm >> 75) as u64;
-    let round_bit = ((norm >> 74) & 1) != 0;
-    let tail_nonzero = n > 2
-        && limbs
-            .get(..n - 2)
-            .is_some_and(|s| s.iter().any(|w| w.0 != 0));
-    let sticky = ((norm & ((1u128 << 74) - 1)) != 0) || tail_nonzero;
-    let mut unbiased_exp = (bit_len - 1) as i32;
-    if round_bit && (sticky || (sig53 & 1) != 0) {
-        sig53 += 1;
-        if sig53 == (1u64 << 53) {
-            sig53 >>= 1;
-            unbiased_exp += 1;
-        }
-    }
-    if unbiased_exp > 1023 {
-        return None;
-    }
-    let biased_exp = (unbiased_exp + 1023) as u64;
-    let sign_bit = if is_neg { 1u64 << 63 } else { 0 };
-    Some(f64::from_bits(
-        sign_bit | (biased_exp << 52) | (sig53 & ((1u64 << 52) - 1)),
-    ))
-}
-
 fn refc_bin_id(heap: &HeapMut<'_>, raw: RawWord) -> Option<(usize, u32)> {
     let tail = heap.object_tail(raw, TAG_BOXED)?;
     let pair = tail.first_chunk::<2>()?;
@@ -410,9 +346,9 @@ fn refc_bin_id(heap: &HeapMut<'_>, raw: RawWord) -> Option<(usize, u32)> {
     Some((RawWord::header_payload(pair[0].0), pair[1].0 as u32))
 }
 
-/// A dynamic segment size times its unit, in bits (`i_bs_create_bin`'s size
-/// pass): `badarg` for a negative or non-integer size, `system_limit` when the
-/// signed result does not fit a word.
+/// A dynamic segment size times its unit, in bits (`i_bs_create_bin`'s size pass):
+/// `badarg` for a negative or non-integer size, `system_limit` when the product
+/// exceeds a signed 64-bit word (`0..=i64::MAX`, also bounded to `usize`).
 fn dynamic_size_bits(
     heap: &HeapMut<'_>,
     size: RawWord,
@@ -428,13 +364,13 @@ fn dynamic_size_bits(
             ));
         }
         let bits = (sz as u128) * u128::from(unit);
-        return usize::try_from(bits)
+        return i64::try_from(bits)
             .ok()
-            .filter(|&b| b >> 63 == 0)
+            .and_then(|b| usize::try_from(b).ok())
             .ok_or(BsCreateErr::system_limit(seg, BsFailValue::Size));
     }
-    match read_heap_bigint(heap, size) {
-        Some((false, _)) => Err(BsCreateErr::system_limit(seg, BsFailValue::Size)),
+    match crate::bigint::view_bigint_in_heap(heap, size) {
+        Some(view) if !view.is_negative => Err(BsCreateErr::system_limit(seg, BsFailValue::Size)),
         _ => Err(BsCreateErr::badarg(
             seg,
             BsFailInfo::Size,
@@ -553,7 +489,7 @@ fn plan_value<'a>(
             let little = is_little_endian(flags);
             if let Some(val) = value.as_small() {
                 Ok(SegPlan::Integer { val, bits, little })
-            } else if read_heap_bigint(heap, value).is_some() {
+            } else if crate::bigint::view_bigint_in_heap(heap, value).is_some() {
                 Ok(SegPlan::BigInt {
                     raw: value,
                     bits,
@@ -578,18 +514,20 @@ fn plan_value<'a>(
                     ));
                 }
             };
-            let val = if let Some(i) = value.as_small() {
-                i as f64
-            } else if let Some(f) = read_heap_float(heap, value) {
+            let val = if let Some(f) = read_heap_float(heap, value) {
                 f
-            } else if let Some((is_neg, limbs)) = read_heap_bigint(heap, value) {
-                bigint_limbs_to_f64(is_neg, limbs).ok_or(BsCreateErr::badarg(
-                    seg,
-                    BsFailInfo::NoFloat,
-                    BsFailValue::Source,
-                ))?
             } else {
-                return Err(type_error(seg));
+                match crate::bigint::bigint_to_f64_in_heap(heap, value) {
+                    Ok(Some(f)) => f,
+                    Ok(None) => {
+                        return Err(BsCreateErr::badarg(
+                            seg,
+                            BsFailInfo::NoFloat,
+                            BsFailValue::Source,
+                        ));
+                    }
+                    Err(_) => return Err(type_error(seg)),
+                }
             };
             Ok(SegPlan::Float {
                 val,
@@ -683,12 +621,17 @@ fn plan_bits(plan: &SegPlan<'_>) -> usize {
 
 /// Executes an OTP 29 `bs_create_bin` segment list against `heap`
 /// (`i_bs_create_bin`, `bs_instrs.tab`, and the JIT's `emit_i_bs_create_bin`):
-/// a size pass over every segment, then the `append`/`private_append` step,
-/// then a construction pass that checks each value in order. Returns the
-/// bitstring (`HeapBin`, `RefcBin`, `WritableBin`, or `SubBin`) or the failure
-/// OTP reports, and adds the reductions its copying costs to `reductions`
-/// either way: an append copies or grows its source before a later segment
-/// can fail.
+/// a size pass over every segment, then `append`/`private_append` validation on
+/// Segment 1, then a value-planning pass over the remaining segments, and finally
+/// placement, isolate quota admission, and materialization.
+///
+/// Attribution and accounting:
+/// - Crossing [`MAX_BS_CREATE_BITS`] attributes `SystemLimit` to the segment that crosses it.
+/// - Aggregate off-heap binary quota refusal attributes `SystemLimit` to Segment 1 (`Size` on
+///   non-append construction, `Source` on `Append`), leaving any existing writable frontier
+///   unmodified so a full-GC retry can re-run cleanly.
+/// - `reductions` accrues proportional copy work for binary segments and for append prefix
+///   reallocation or forking when that backing work actually occurs.
 pub fn bs_create_bin_raw<'a>(
     heap: &mut HeapMut<'_>,
     segs: &[BsCreateSeg<'a>],
@@ -724,9 +667,7 @@ pub fn bs_create_bin_raw<'a>(
             unit,
             private,
             value,
-        }) => Some(prepare_append(
-            heap, seg, unit, private, value, build_bits, reductions,
-        )?),
+        }) => Some(prepare_append(heap, seg, unit, private, value, build_bits)?),
         _ => None,
     };
 
@@ -748,39 +689,36 @@ pub fn bs_create_bin_raw<'a>(
     let plans = &plans[first_built..];
 
     match append {
-        Some(target) => append_plans(heap, target, plans, total_bits),
+        Some(target) => append_plans(heap, target, plans, total_bits, reductions),
         None => materialize_plans(heap, plans, total_bits),
     }
 }
 
-/// Where an append writes.
+/// Validated append source ready for final placement in [`append_plans`].
 #[derive(Clone, Copy)]
 enum AppendTarget {
     /// Nothing is appended: the source is the result.
     Unchanged(RawWord),
-    /// The source is the writable binary `bin_id`'s frontier, with room
-    /// already made for the construction.
-    InPlace { info: BinSourceInfo, bin_id: u32 },
-    /// A new writable binary of `capacity` bytes, the source copied first.
-    Fork {
+    /// Validated append source; in-place vs fork placement, quota admission, and
+    /// copy-work billing happen together once all segments have been planned.
+    Prepared {
+        seg: u32,
+        private: bool,
+        value: RawWord,
         info: BinSourceInfo,
-        capacity: usize,
     },
 }
 
-/// The append step between the passes (`erts_bs_append_checked`,
-/// `erts_bs_private_append_checked`): checks the source's type and unit, and
-/// makes room for `build_bits` more bits. A writable source grows in place by
-/// `GROW_PROC_BIN_SIZE` and claims the bytes; any other source is copied into a
-/// new writable binary, of at least 256 bytes for an `append`.
+/// Validates Segment 1's append source (`type`, `unit`, and `MAX_BS_CREATE_BITS`)
+/// before value-planning subsequent segments so Segment 1 errors retain OTP precedence
+/// without mutating backing capacity or charging copy work before placement is decided.
 fn prepare_append(
-    heap: &mut HeapMut<'_>,
+    heap: &HeapMut<'_>,
     seg: u32,
     unit: u16,
     private: bool,
     value: RawWord,
     build_bits: usize,
-    reductions: &mut u64,
 ) -> Result<AppendTarget, BsCreateErr> {
     let info = inspect_bin_source(heap, value).ok_or(BsCreateErr::badarg(
         seg,
@@ -798,42 +736,24 @@ fn prepare_append(
     if used_bits > MAX_BS_CREATE_BITS {
         return Err(BsCreateErr::system_limit(seg, BsFailValue::Source));
     }
-    let frontier = refc_bin_id(heap, value).and_then(|(hdr_byte_len, bin_id)| {
-        let slot = heap.bins.slots.get(bin_id as usize)?;
-        let Some(BinBacking::Writable(vec)) = slot.backing.as_ref() else {
-            return None;
-        };
-        (hdr_byte_len == vec.len()).then_some(bin_id)
-    });
     if build_bits == 0 {
         return Ok(AppendTarget::Unchanged(value));
     }
-    let used_bytes = used_bits.div_ceil(8);
-    if let Some(bin_id) = frontier
-        && let Some(slot) = heap.bins.slots.get_mut(bin_id as usize)
-        && let Some(BinBacking::Writable(vec)) = slot.backing.as_mut()
-    {
-        if vec.capacity() < used_bytes {
-            let grown = grow_proc_bin_size(used_bytes);
-            check_offheap_binary_quota(grown.saturating_sub(vec.capacity()))
-                .map_err(|_| BsCreateErr::system_limit(seg, BsFailValue::Source))?;
-            vec.reserve_exact(grown - vec.len());
-            *reductions += (info.total_bits / BITS_PER_REDUCTION) as u64;
-        }
-        return Ok(AppendTarget::InPlace { info, bin_id });
-    }
-    *reductions += (info.total_bits / BITS_PER_REDUCTION) as u64;
-    let grown = grow_proc_bin_size(used_bytes);
-    let fork_cap = if private { grown } else { grown.max(256) };
-    check_offheap_binary_quota(fork_cap)
-        .map_err(|_| BsCreateErr::system_limit(seg, BsFailValue::Source))?;
-    Ok(AppendTarget::Fork {
+    Ok(AppendTarget::Prepared {
+        seg,
+        private,
+        value,
         info,
-        capacity: fork_cap,
     })
 }
 
-/// Writes `plans` (`added_bits` bits) after the append source.
+/// Chooses the final append backing (in-place frontier vs forked `WritableBin`),
+/// enforces the active isolate binary quota before mutating or allocating backing,
+/// charges actual prefix-copy/reallocation reductions, and writes `plans`.
+///
+/// Ownership invariant: no GC runs between [`prepare_append`], `plan_value`, and
+/// `append_plans`, so `bin_id` identifies the same slot throughout; `self_aliased`
+/// ensures no `SegPlan::Binary` reads the temporarily detached writable buffer.
 #[inline(never)]
 #[cold]
 fn append_plans(
@@ -841,54 +761,77 @@ fn append_plans(
     target: AppendTarget,
     plans: &[SegPlan<'_>],
     added_bits: usize,
+    reductions: &mut u64,
 ) -> Result<RawWord, BsCreateErr> {
-    let (info, fork_capacity) = match target {
-        AppendTarget::Unchanged(source) => return Ok(source),
-        AppendTarget::InPlace { info, bin_id } => {
-            // A segment reading the source itself is copied out first.
-            let self_aliased = plans.iter().any(|p| {
-                matches!(
-                    p,
-                    SegPlan::Binary { root_bin, .. }
-                        if refc_bin_id(heap, *root_bin).map(|(_, id)| id) == Some(bin_id)
-                )
-            });
-            if !self_aliased
-                && let Some(slot) = heap.bins.slots.get_mut(bin_id as usize)
-                && let Some(BinBacking::Writable(mut vec)) = slot.backing.take()
-            {
-                let total_bits = info.total_bits + added_bits;
-                let total_bytes = total_bits.div_ceil(8);
+    let AppendTarget::Prepared {
+        seg,
+        private,
+        value,
+        info,
+    } = target
+    else {
+        let AppendTarget::Unchanged(source) = target else {
+            unreachable!();
+        };
+        return Ok(source);
+    };
+
+    let total_bits = info.total_bits.saturating_add(added_bits);
+    if total_bits > MAX_BS_CREATE_BITS {
+        return Err(BsCreateErr::system_limit(seg, BsFailValue::Source));
+    }
+    let total_bytes = total_bits.div_ceil(8);
+
+    let frontier_bin_id = refc_bin_id(heap, value).and_then(|(hdr_byte_len, bin_id)| {
+        let slot = heap.bins.slots.get(bin_id as usize)?;
+        let Some(BinBacking::Writable(vec)) = slot.backing.as_ref() else {
+            return None;
+        };
+        (hdr_byte_len == vec.len()).then_some(bin_id)
+    });
+
+    if let Some(bin_id) = frontier_bin_id {
+        let self_aliased = plans.iter().any(|p| {
+            matches!(
+                p,
+                SegPlan::Binary { root_bin, .. }
+                    if refc_bin_id(heap, *root_bin).map(|(_, id)| id) == Some(bin_id)
+            )
+        });
+        if !self_aliased
+            && let Some(slot) = heap.bins.slots.get_mut(bin_id as usize)
+            && let Some(BinBacking::Writable(vec)) = slot.backing.as_mut()
+        {
+            if vec.capacity() < total_bytes {
+                let grown = grow_proc_bin_size(total_bytes);
+                check_offheap_binary_quota(grown.saturating_sub(vec.capacity()))
+                    .map_err(|_| BsCreateErr::system_limit(seg, BsFailValue::Source))?;
+                vec.reserve_exact(grown - vec.len());
+                *reductions += (info.total_bits / BITS_PER_REDUCTION) as u64;
+            }
+            if let Some(BinBacking::Writable(mut vec)) = slot.backing.take() {
                 let prefix_bytes = vec.len();
-                if vec.capacity() < total_bytes {
-                    vec.reserve_exact(grow_proc_bin_size(total_bytes) - prefix_bytes);
-                }
                 vec.resize(total_bytes, 0);
                 let mut bit_pos = info.total_bits;
                 for &plan in plans {
                     write_plan(heap, &mut vec, &mut bit_pos, plan);
                 }
+                debug_assert_eq!(bit_pos, total_bits);
                 if let Some(restore) = heap.bins.slots.get_mut(bin_id as usize) {
                     restore.backing = Some(BinBacking::Writable(vec));
                 }
                 heap.note_refc_bin_young(total_bytes.saturating_sub(prefix_bytes));
                 return Ok(finish_refc_result(heap, total_bits, total_bytes, bin_id));
             }
-            let capacity = heap
-                .bins
-                .slots
-                .get(bin_id as usize)
-                .and_then(|s| s.backing.as_ref())
-                .map_or(0, BinBacking::byte_capacity);
-            (info, capacity)
         }
-        AppendTarget::Fork { info, capacity } => (info, capacity),
-    };
+    }
 
-    let total_bits = info.total_bits + added_bits;
-    let total_bytes = total_bits.div_ceil(8);
-    let mut vec: TrackedBinVec =
-        Vec::with_capacity_in(fork_capacity.max(total_bytes), OriginAlloc::new());
+    let grown = grow_proc_bin_size(total_bytes);
+    let fork_cap = if private { grown } else { grown.max(256) }.max(total_bytes);
+    check_offheap_binary_quota(fork_cap)
+        .map_err(|_| BsCreateErr::system_limit(seg, BsFailValue::Source))?;
+    *reductions += (info.total_bits / BITS_PER_REDUCTION) as u64;
+    let mut vec: TrackedBinVec = Vec::with_capacity_in(fork_cap, OriginAlloc::new());
     vec.resize(total_bytes, 0);
     let mut bit_pos = 0usize;
     write_binary_bits(
@@ -902,6 +845,7 @@ fn append_plans(
     for &plan in plans {
         write_plan(heap, &mut vec, &mut bit_pos, plan);
     }
+    debug_assert_eq!(bit_pos, total_bits);
     let bin_id = heap.bins.alloc_writable(vec);
     heap.note_refc_bin_young(total_bytes);
     Ok(finish_refc_result(heap, total_bits, total_bytes, bin_id))
@@ -925,6 +869,7 @@ fn materialize_plans(
             for &plan in plans {
                 write_plan(heap, dst, &mut bit_pos, plan);
             }
+            debug_assert_eq!(bit_pos, total_bits);
             let base_bin = alloc_binary_raw(heap, dst);
             return finish_bits(heap, base_bin, total_bits);
         }
@@ -949,6 +894,7 @@ fn materialize_offheap_plans(
     for &plan in plans {
         write_plan(heap, &mut vec, &mut bit_pos, plan);
     }
+    debug_assert_eq!(bit_pos, total_bits);
     let shared = Arc::new(TrackedBinBox::from(vec));
     let base_bin = alloc_shared_refc_bin_raw(heap, shared);
     finish_bits(heap, base_bin, total_bits)
@@ -1009,15 +955,28 @@ fn finish_refc_result(
     }
 }
 
+/// Writes one validated [`SegPlan`] into `dst` starting at `*bit_pos`, advancing
+/// `*bit_pos` by `plan_bits(&plan)`. Callers must have validated source terms and
+/// allocated `dst` large enough for all planned bits.
 fn write_plan(heap: &HeapMut<'_>, dst: &mut [u8], bit_pos: &mut usize, plan: SegPlan<'_>) {
+    let expected_end = *bit_pos + plan_bits(&plan);
     match plan {
         SegPlan::Integer { val, bits, little } => {
             write_int_segment(dst, bit_pos, val, bits, little);
         }
         SegPlan::BigInt { raw, bits, little } => {
-            if let Some((is_neg, limbs)) = read_heap_bigint(heap, raw) {
-                write_bigint_segment(dst, bit_pos, is_neg, limbs, bits, little);
-            }
+            let Some(view) = crate::bigint::view_bigint_in_heap(heap, raw) else {
+                debug_assert!(false, "validated BigInt segment missing during write_plan");
+                return;
+            };
+            write_bigint_segment(
+                dst,
+                bit_pos,
+                view.is_negative,
+                view.raw_limbs(),
+                bits,
+                little,
+            );
         }
         SegPlan::Float { val, bits, little } => match bits {
             16 => {
@@ -1049,9 +1008,11 @@ fn write_plan(heap: &HeapMut<'_>, dst: &mut [u8], bit_pos: &mut usize, plan: Seg
             }
         },
         SegPlan::Bytes4 { buf, len } => {
-            if let Some(slice) = buf.get(..len as usize) {
-                write_bytes_unaligned(dst, bit_pos, slice);
-            }
+            let Some(slice) = buf.get(..len as usize) else {
+                debug_assert!(false, "Bytes4 len exceeds 4 bytes");
+                return;
+            };
+            write_bytes_unaligned(dst, bit_pos, slice);
         }
         SegPlan::String(bytes) => {
             write_bytes_unaligned(dst, bit_pos, bytes);
@@ -1064,6 +1025,7 @@ fn write_plan(heap: &HeapMut<'_>, dst: &mut [u8], bit_pos: &mut usize, plan: Seg
             write_binary_bits(heap, dst, bit_pos, root_bin, base_bit_off, copy_bits);
         }
     }
+    debug_assert_eq!(*bit_pos, expected_end);
 }
 
 #[inline(always)]
@@ -1071,6 +1033,7 @@ fn write_bytes_unaligned(dst: &mut [u8], bit_pos: &mut usize, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
+    debug_assert!((*bit_pos + bytes.len() * 8).div_ceil(8) <= dst.len());
     let shift = *bit_pos & 7;
     let byte_pos = *bit_pos >> 3;
     if shift == 0 {
@@ -1299,9 +1262,17 @@ fn write_binary_bits(
         return;
     }
     let Some(tail) = heap.object_tail(root_bin, TAG_BOXED) else {
+        debug_assert!(
+            false,
+            "validated binary root missing during write_binary_bits"
+        );
         return;
     };
     let Some(&hdr_w) = tail.first() else {
+        debug_assert!(
+            false,
+            "validated binary header missing during write_binary_bits"
+        );
         return;
     };
     let hdr = hdr_w.0;
@@ -1309,9 +1280,11 @@ fn write_binary_bits(
         HDR_REFC_BIN => {
             let total_len = RawWord::header_payload(hdr);
             let Some(&id_w) = tail.get(1) else {
+                debug_assert!(false, "validated RefcBin slot id missing");
                 return;
             };
             let Some(src) = heap.bins.get_slice(id_w.0 as u32, total_len) else {
+                debug_assert!(false, "validated RefcBin backing missing");
                 return;
             };
             copy_slice_bits(src, base_bit_off, dst, bit_pos, copy_bits);
@@ -1320,6 +1293,7 @@ fn write_binary_bits(
             let total_len = RawWord::header_payload(hdr);
             let data_words = total_len.div_ceil(8);
             let Some(words) = tail.get(1..1 + data_words) else {
+                debug_assert!(false, "validated HeapBin payload words missing");
                 return;
             };
             if let Some(stack_dst_slice_len) = (total_len <= ON_HEAP_BIN_LIMIT).then_some(total_len)
@@ -1448,5 +1422,209 @@ fn copy_le_words_bits(
         write_bits_be_u64(dst, dst_bit_pos, acc, chunk);
         cur += chunk;
         rem -= chunk;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::{alloc_writable_bin_raw, read_binary};
+    use crate::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
+    use crate::region::RegionOwner;
+
+    #[test]
+    fn self_aliased_append_enforces_binary_quota_and_preserves_frontier() {
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_binary_bytes: 512,
+            ..IsolateMemoryQuota::default()
+        });
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        let (acc, initial_len) = with_isolate_quota(Some(&quota), || {
+            let (acc, _) = owner
+                .with_heap_mut(|heap| alloc_writable_bin_raw(heap, &[0xAB; 120], 300))
+                .unwrap();
+            let mut reds = 0u64;
+            let (err, _) = owner
+                .with_heap_mut(|heap| {
+                    // Self-aliased append (`<<Acc/binary, Acc/binary>>`) must fork to a new
+                    // backing (~480 B), which together with the live 300 B frontier exceeds 512 B.
+                    let segs = [
+                        BsCreateSeg::Append {
+                            seg: 1,
+                            unit: 8,
+                            private: true,
+                            value: acc,
+                        },
+                        BsCreateSeg::Binary {
+                            seg: 2,
+                            unit: 8,
+                            size: None,
+                            value: acc,
+                        },
+                    ];
+                    bs_create_bin_raw(heap, &segs, &mut reds)
+                })
+                .unwrap();
+            assert_eq!(
+                err,
+                Err(BsCreateErr {
+                    segment_1based: 1,
+                    kind: BsCreateErrKind::SystemLimit,
+                    info: BsFailInfo::Size,
+                    value: BsFailValue::Source,
+                })
+            );
+            assert_eq!(reds, 0);
+            (acc, 120usize)
+        });
+        assert_eq!(owner.offheap_bin_count(), 1);
+        owner
+            .with_turn_read(acc, |read, bw| {
+                assert_eq!(
+                    read_binary(read, bw).unwrap().as_slice(),
+                    &[0xAB; 120][..initial_len]
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn self_aliased_append_charges_prefix_copy_and_failed_plan_charges_no_fork_copy() {
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        let payload = vec![0x5Au8; 4096];
+        let (acc, _) = owner
+            .with_heap_mut(|heap| alloc_writable_bin_raw(heap, &payload, 10_000))
+            .unwrap();
+
+        // A self-aliased append with a spacious frontier still forks and copies the 4096 B prefix
+        // (32,768 bits / 8,192 = 4 reductions for prefix + 4 reductions for binary segment = 8).
+        let mut alias_reds = 0u64;
+        let (aliased, _) = owner
+            .with_heap_mut(|heap| {
+                let segs = [
+                    BsCreateSeg::Append {
+                        seg: 1,
+                        unit: 8,
+                        private: true,
+                        value: acc,
+                    },
+                    BsCreateSeg::Binary {
+                        seg: 2,
+                        unit: 8,
+                        size: None,
+                        value: acc,
+                    },
+                ];
+                bs_create_bin_raw(heap, &segs, &mut alias_reds).unwrap()
+            })
+            .unwrap();
+        assert_eq!(alias_reds, 8);
+        owner
+            .with_turn_read(aliased, |read, bw| {
+                let bytes = read_binary(read, bw).unwrap();
+                assert_eq!(bytes.as_slice().len(), 8192);
+                assert!(bytes.as_slice().iter().all(|&b| b == 0x5A));
+            })
+            .unwrap();
+
+        // When a later segment fails value planning, no fork copy happens so prefix copy work is 0.
+        let mut fail_reds = 0u64;
+        let (fail_res, _) = owner
+            .with_heap_mut(|heap| {
+                let segs = [
+                    BsCreateSeg::Append {
+                        seg: 1,
+                        unit: 8,
+                        private: true,
+                        value: acc,
+                    },
+                    BsCreateSeg::Integer {
+                        seg: 2,
+                        flags: 0,
+                        unit: 1,
+                        size: RawWord::small(8),
+                        value: RawWord::nil(),
+                    },
+                ];
+                bs_create_bin_raw(heap, &segs, &mut fail_reds)
+            })
+            .unwrap();
+        assert!(fail_res.is_err());
+        assert_eq!(fail_reds, 0);
+    }
+
+    #[test]
+    fn float_segment_uses_shared_bigint_rounding_and_overflow_rejection() {
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        let (res, _) = owner
+            .with_heap_mut(|heap| {
+                // 2^1024 overflows f64 -> NoFloat on segment 1.
+                let mut limbs = [0u64; 17];
+                limbs[16] = 1;
+                let huge = crate::bigint::from_sign_and_limbs(heap, false, &limbs);
+                let segs = [BsCreateSeg::Float {
+                    seg: 1,
+                    flags: 0,
+                    unit: 1,
+                    size: RawWord::small(64),
+                    value: huge,
+                }];
+                bs_create_bin_raw(heap, &segs, &mut 0)
+            })
+            .unwrap();
+        assert_eq!(
+            res,
+            Err(BsCreateErr {
+                segment_1based: 1,
+                kind: BsCreateErrKind::BadArg,
+                info: BsFailInfo::NoFloat,
+                value: BsFailValue::Source,
+            })
+        );
+
+        // Hand-built non-canonical `HDR_BIG_INT` with a zero top limb must be rejected as
+        // `BsFailInfo::Type` by the shared `bigint` validator (both float and integer segments).
+        let ((float_noncanon, int_noncanon), _) = owner
+            .with_heap_mut(|heap| {
+                let top = heap.young_top;
+                heap.young[top] = RawWord::big_int_header(false, 2);
+                heap.young[top + 1] = RawWord(1);
+                heap.young[top + 2] = RawWord(0);
+                heap.young_top = top + 3;
+                let noncanon = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+
+                let f_res = bs_create_bin_raw(
+                    heap,
+                    &[BsCreateSeg::Float {
+                        seg: 1,
+                        flags: 0,
+                        unit: 1,
+                        size: RawWord::small(64),
+                        value: noncanon,
+                    }],
+                    &mut 0,
+                );
+                let i_res = bs_create_bin_raw(
+                    heap,
+                    &[BsCreateSeg::Integer {
+                        seg: 1,
+                        flags: 0,
+                        unit: 1,
+                        size: RawWord::small(64),
+                        value: noncanon,
+                    }],
+                    &mut 0,
+                );
+                (f_res, i_res)
+            })
+            .unwrap();
+        let expected_type_err = Err(BsCreateErr {
+            segment_1based: 1,
+            kind: BsCreateErrKind::BadArg,
+            info: BsFailInfo::Type,
+            value: BsFailValue::Source,
+        });
+        assert_eq!(float_noncanon, expected_type_err);
+        assert_eq!(int_noncanon, expected_type_err);
     }
 }
