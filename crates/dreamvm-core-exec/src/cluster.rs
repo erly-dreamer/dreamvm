@@ -13962,7 +13962,7 @@ impl SimCluster {
 
     /// Migrates `pid` onto `dest_sched` now, with the same eligibility rule the
     /// run loop applies when it hands a process to its bound scheduler
-    /// ([`SchedulerShard::bound_elsewhere`]): a runnable (non-code-parked) BEAM
+    /// (`SchedulerShard::bound_elsewhere`): a runnable (non-code-parked) BEAM
     /// process between turns with no timeout armed on this scheduler's timer
     /// wheel. The pid keeps naming its first scheduler; the source scheduler's
     /// run queue is scrubbed of the slot before handoff, signals follow the

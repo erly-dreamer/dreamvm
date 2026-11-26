@@ -124,6 +124,8 @@ pub fn classify_process_effect_error(error: &ProcessEffectError) -> &'static str
         ProcessEffectError::NoProcess { .. } => "no_process",
         ProcessEffectError::RemoteUnsupported { .. } => "remote_unsupported",
         ProcessEffectError::ForeignTimer(_) => "foreign_timer",
+        ProcessEffectError::ForeignProcessHandle { .. } => "foreign_process_handle",
+        ProcessEffectError::TimerWorkerSpawn(_) => "timer_worker_spawn",
         ProcessEffectError::Encode(_) => "encode",
     }
 }
@@ -206,6 +208,7 @@ pub fn classify_spawn_error(error: &SpawnError) -> &'static str {
         SpawnError::InitFailed { .. } => "init_failed",
         SpawnError::InitTimeout { .. } => "init_timeout",
         SpawnError::ThreadPoolSaturated { .. } => "thread_pool_saturated",
+        SpawnError::ThreadSpawnFailed { .. } => "thread_spawn_failed",
         SpawnError::ProcessLimitReached => "process_limit_reached",
         SpawnError::FactoryPanicked { .. } => "factory_panicked",
     }

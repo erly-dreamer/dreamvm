@@ -662,7 +662,9 @@ class PerfProcessDensityTest(unittest.TestCase):
             line for line in source.splitlines() if not line.lstrip().startswith("%%")
         )
         self.assertIn(
-            "receive dreamvm_process_density_worker_ready -> ok end", executable
+            "receive dreamvm_process_density_worker_ready -> ok\n"
+            "            after 2000 -> erlang:error(worker_ready_timeout) end",
+            executable,
         )
         self.assertNotIn("{dreamvm_process_density_worker_ready, self()}", executable)
         self.assertIn("erlang:process_info(Pid, status)", executable)
