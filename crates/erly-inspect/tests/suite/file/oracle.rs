@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use erly_etf::{Term, decode_with_prefix};
 use erly_inspect::file::{
     FileError, FileTime, FileType, PosixError, parse_file_info_reply, parse_list_dir_reply,
@@ -5,6 +7,33 @@ use erly_inspect::file::{
 };
 
 const ORACLE: &str = include_str!("../../fixtures/file_oracle.toml");
+
+const EXPECTED_SCENARIOS: [&str; 24] = [
+    "read_file_present",
+    "read_file_absent",
+    "list_dir_present",
+    "list_dir_absent",
+    "file_info_local",
+    "file_info_posix",
+    "file_info_raw",
+    "file_info_absent",
+    "write_file_ok",
+    "write_file_append",
+    "write_file_exclusive",
+    "make_dir_ok",
+    "make_dir_exists",
+    "rename_ok",
+    "make_link_ok",
+    "make_symlink_ok",
+    "read_link_ok",
+    "read_link_not_link",
+    "read_link_info",
+    "change_mode_ok",
+    "change_time_ok",
+    "delete_ok",
+    "delete_absent",
+    "del_dir_nonempty",
+];
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +75,16 @@ fn assert_posix(result: Result<(), FileError>, expected: PosixError, description
 #[test]
 fn file_decoders_match_otp() {
     let oracle: Oracle = toml::from_str(ORACLE).expect("file oracle parses");
-    assert_eq!(oracle.entry.len(), 24);
+    let mut seen = BTreeSet::new();
+    for entry in &oracle.entry {
+        assert!(
+            seen.insert(entry.scenario.as_str()),
+            "duplicate file oracle scenario {:?}",
+            entry.scenario
+        );
+    }
+    let expected: BTreeSet<&str> = EXPECTED_SCENARIOS.into_iter().collect();
+    assert_eq!(seen, expected, "file oracle scenario roster mismatch");
     for entry in &oracle.entry {
         let term = reply(entry);
         match entry.scenario.as_str() {
@@ -101,6 +139,9 @@ fn file_decoders_match_otp() {
                 );
             }
             "file_info_posix" | "file_info_raw" => {
+                // Note: the committed OTP probe normalized all three time fields
+                // to the same timestamp (`1_577_934_245`). Distinct atime/mtime/ctime
+                // slot projection is verified directly in `file/decoding.rs`.
                 let info = parse_file_info_reply(term, "file:read_file_info/2").expect("file info");
                 assert_eq!(info.file_type, Some(FileType::Regular));
                 assert_eq!(

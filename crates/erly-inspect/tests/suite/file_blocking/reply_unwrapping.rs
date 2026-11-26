@@ -1,6 +1,9 @@
+use std::sync::{Arc, Mutex};
+
 use dreamvm_test_support::otp_harness::mock::{
     MockAdapter, atom_term, charlist, mock_peer_info, mock_rpc, ok_reply, proper_list,
 };
+use erly_dist::DistMessage;
 use erly_etf::Term;
 
 use erly_inspect::file::blocking::{
@@ -9,8 +12,46 @@ use erly_inspect::file::blocking::{
 use erly_inspect::file::{FileError, FileTime, FileType, PosixError};
 
 fn build_live(replies: Vec<Term>) -> FileClient<MockAdapter> {
-    let (adapter, _sent) = MockAdapter::new(replies);
-    FileClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    build_live_with_sent(replies).0
+}
+
+fn build_live_with_sent(
+    replies: Vec<Term>,
+) -> (FileClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
+    let (adapter, sent) = MockAdapter::new(replies);
+    (
+        FileClient::with_adapter(adapter, mock_rpc(), mock_peer_info()),
+        sent,
+    )
+}
+
+fn extract_call(msg: &DistMessage) -> (&str, &str, &Term) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 4);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (m.as_str(), f.as_str(), &request[3])
+}
+
+fn wire_charlist(value: &str) -> Term {
+    proper_list(value.chars().map(|c| Term::Integer(c as i32)).collect())
 }
 
 fn build_failing_live() -> FileClient<MockAdapter> {
@@ -140,10 +181,24 @@ fn read_file_info_with_opts_posix_time_surfaces_posix_variant() {
         Term::Integer(1000),
         Term::Integer(1000),
     ]));
-    let mut live = build_live(vec![reply]);
+    let (mut live, sent) = build_live_with_sent(vec![reply]);
     let info = live
         .read_file_info_with_opts("/etc/hostname", FileTimeFormat::Posix)
         .expect("posix time info");
+    {
+        let messages = sent.lock().unwrap();
+        assert_eq!(messages.len(), 1);
+        let (m, f, args) = extract_call(&messages[0]);
+        assert_eq!((m, f), ("file", "read_file_info"));
+        let expected_opts = proper_list(vec![Term::Tuple(vec![
+            atom_term("time"),
+            atom_term("posix"),
+        ])]);
+        assert_eq!(
+            args,
+            &proper_list(vec![wire_charlist("/etc/hostname"), expected_opts])
+        );
+    }
     match info.atime {
         Some(FileTime::Posix { seconds }) => {
             assert_eq!(seconds, i64::from(epoch_seconds));
@@ -391,7 +446,7 @@ fn node_down_error_displays_call_name() {
 #[test]
 fn mutation_methods_accept_ok_replies_in_order() {
     let replies = vec![atom_term("ok"); 11];
-    let mut live = build_live(replies);
+    let (mut live, sent) = build_live_with_sent(replies);
     live.write_file("/tmp/a", b"a").unwrap();
     live.write_file_with_options("/tmp/a", b"b", &[WriteFileOption::Append])
         .unwrap();
@@ -408,6 +463,81 @@ fn mutation_methods_accept_ok_replies_in_order() {
     live.make_symlink("/tmp/b", "/tmp/sym").unwrap();
     live.delete("/tmp/b").unwrap();
     live.del_dir("/tmp/d").unwrap();
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 11);
+    let actual: Vec<(&str, &str, &Term)> = messages.iter().map(extract_call).collect();
+    let expected = [
+        (
+            "file",
+            "write_file",
+            proper_list(vec![wire_charlist("/tmp/a"), Term::Binary(b"a".to_vec())]),
+        ),
+        (
+            "file",
+            "write_file",
+            proper_list(vec![
+                wire_charlist("/tmp/a"),
+                Term::Binary(b"b".to_vec()),
+                proper_list(vec![atom_term("append")]),
+            ]),
+        ),
+        (
+            "file",
+            "rename",
+            proper_list(vec![wire_charlist("/tmp/a"), wire_charlist("/tmp/b")]),
+        ),
+        (
+            "file",
+            "make_dir",
+            proper_list(vec![wire_charlist("/tmp/d")]),
+        ),
+        (
+            "file",
+            "change_mode",
+            proper_list(vec![wire_charlist("/tmp/b"), Term::Integer(0o600)]),
+        ),
+        (
+            "file",
+            "change_owner",
+            proper_list(vec![wire_charlist("/tmp/b"), Term::Integer(1000)]),
+        ),
+        (
+            "file",
+            "change_time",
+            proper_list(vec![
+                wire_charlist("/tmp/b"),
+                Term::Tuple(vec![
+                    Term::Tuple(vec![
+                        Term::Integer(2026),
+                        Term::Integer(7),
+                        Term::Integer(30),
+                    ]),
+                    Term::Tuple(vec![Term::Integer(12), Term::Integer(0), Term::Integer(0)]),
+                ]),
+            ]),
+        ),
+        (
+            "file",
+            "make_link",
+            proper_list(vec![wire_charlist("/tmp/b"), wire_charlist("/tmp/hard")]),
+        ),
+        (
+            "file",
+            "make_symlink",
+            proper_list(vec![wire_charlist("/tmp/b"), wire_charlist("/tmp/sym")]),
+        ),
+        ("file", "delete", proper_list(vec![wire_charlist("/tmp/b")])),
+        (
+            "file",
+            "del_dir",
+            proper_list(vec![wire_charlist("/tmp/d")]),
+        ),
+    ];
+    for ((am, af, aa), (em, ef, ea)) in actual.iter().zip(expected.iter()) {
+        assert_eq!((*am, *af), (*em, *ef));
+        assert_eq!(*aa, ea);
+    }
 }
 
 #[test]
@@ -426,7 +556,7 @@ fn mutation_error_preserves_operation_label() {
 
 #[test]
 fn link_queries_decode_target_and_symlink_metadata() {
-    let mut live = build_live(vec![
+    let (mut live, sent) = build_live_with_sent(vec![
         ok_reply(charlist("../target")),
         make_file_info_reply(9, "symlink"),
         make_file_info_reply(9, "symlink"),
@@ -447,5 +577,26 @@ fn link_queries_decode_target_and_symlink_metadata() {
         .unwrap()
         .file_type,
         Some(FileType::Symlink)
+    );
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 3);
+    let (m0, f0, a0) = extract_call(&messages[0]);
+    assert_eq!((m0, f0), ("file", "read_link"));
+    assert_eq!(a0, &proper_list(vec![wire_charlist("/tmp/sym")]));
+
+    let (m1, f1, a1) = extract_call(&messages[1]);
+    assert_eq!((m1, f1), ("file", "read_link_info"));
+    assert_eq!(a1, &proper_list(vec![wire_charlist("/tmp/sym")]));
+
+    let (m2, f2, a2) = extract_call(&messages[2]);
+    assert_eq!((m2, f2), ("file", "read_link_info"));
+    let expected_opts = proper_list(vec![
+        Term::Tuple(vec![atom_term("time"), atom_term("local")]),
+        atom_term("raw"),
+    ]);
+    assert_eq!(
+        a2,
+        &proper_list(vec![wire_charlist("/tmp/sym"), expected_opts])
     );
 }

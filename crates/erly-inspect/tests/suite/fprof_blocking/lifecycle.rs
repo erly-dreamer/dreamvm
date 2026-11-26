@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use dreamvm_test_support::otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use dreamvm_test_support::otp_harness::mock::{
+    MockAdapter, atom_term, mock_peer_info, mock_rpc, proper_list,
+};
 use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_inspect::fprof::blocking::{FprofClient, FprofClientError, FprofProcs};
@@ -13,8 +15,12 @@ fn build_live(replies: Vec<Term>) -> (FprofClient<MockAdapter>, Arc<Mutex<Vec<Di
     (live, sent)
 }
 
-/// Extract the `(module, function)` pair from a RegSend RPC envelope.
-fn extract_call_target(msg: &DistMessage) -> (String, String) {
+fn wire_charlist(s: &str) -> Term {
+    proper_list(s.bytes().map(Term::SmallInteger).collect())
+}
+
+/// Extract `(module, function, args)` from a RegSend RPC envelope.
+fn extract_call(msg: &DistMessage) -> (&str, &str, &Term) {
     let DistMessage::RegSend {
         to_name, message, ..
     } = msg
@@ -29,14 +35,14 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
     let Term::Tuple(request) = &envelope[2] else {
         panic!("request is a tuple");
     };
-    assert!(request.len() >= 3);
+    assert!(request.len() >= 4);
     let Term::Atom(m) = &request[1] else {
         panic!("M is atom");
     };
     let Term::Atom(f) = &request[2] else {
         panic!("F is atom");
     };
-    (m.as_str().to_string(), f.as_str().to_string())
+    (m.as_str(), f.as_str(), &request[3])
 }
 
 // ---------------------------------------------------------------------------
@@ -67,17 +73,29 @@ fn trace_start_stop_profile_sends_three_envelopes_in_order() {
         messages.len()
     );
 
-    let (m0, f0) = extract_call_target(&messages[0]);
-    assert_eq!(m0, "fprof");
-    assert_eq!(f0, "trace");
+    let (m0, f0, a0) = extract_call(&messages[0]);
+    assert_eq!((m0, f0), ("fprof", "trace"));
+    assert_eq!(
+        a0,
+        &proper_list(vec![proper_list(vec![
+            atom_term("start"),
+            Term::Tuple(vec![atom_term("file"), wire_charlist("test.trace")]),
+        ])])
+    );
 
-    let (m1, f1) = extract_call_target(&messages[1]);
-    assert_eq!(m1, "fprof");
-    assert_eq!(f1, "trace");
+    let (m1, f1, a1) = extract_call(&messages[1]);
+    assert_eq!((m1, f1), ("fprof", "trace"));
+    assert_eq!(a1, &proper_list(vec![atom_term("stop")]));
 
-    let (m2, f2) = extract_call_target(&messages[2]);
-    assert_eq!(m2, "fprof");
-    assert_eq!(f2, "profile");
+    let (m2, f2, a2) = extract_call(&messages[2]);
+    assert_eq!((m2, f2), ("fprof", "profile"));
+    assert_eq!(
+        a2,
+        &proper_list(vec![proper_list(vec![Term::Tuple(vec![
+            atom_term("file"),
+            wire_charlist("test.trace"),
+        ])])])
+    );
 }
 
 /// `sample` records four envelopes: trace_start, sleep, trace_stop, profile.
@@ -106,21 +124,33 @@ fn sample_sends_four_envelopes_in_order() {
         messages.len()
     );
 
-    let (m0, f0) = extract_call_target(&messages[0]);
-    assert_eq!(m0, "fprof");
-    assert_eq!(f0, "trace");
+    let (m0, f0, a0) = extract_call(&messages[0]);
+    assert_eq!((m0, f0), ("fprof", "trace"));
+    assert_eq!(
+        a0,
+        &proper_list(vec![proper_list(vec![
+            atom_term("start"),
+            Term::Tuple(vec![atom_term("file"), wire_charlist("test.trace")]),
+        ])])
+    );
 
-    let (m1, f1) = extract_call_target(&messages[1]);
-    assert_eq!(m1, "timer");
-    assert_eq!(f1, "sleep");
+    let (m1, f1, a1) = extract_call(&messages[1]);
+    assert_eq!((m1, f1), ("timer", "sleep"));
+    assert_eq!(a1, &proper_list(vec![Term::SmallInteger(1)]));
 
-    let (m2, f2) = extract_call_target(&messages[2]);
-    assert_eq!(m2, "fprof");
-    assert_eq!(f2, "trace");
+    let (m2, f2, a2) = extract_call(&messages[2]);
+    assert_eq!((m2, f2), ("fprof", "trace"));
+    assert_eq!(a2, &proper_list(vec![atom_term("stop")]));
 
-    let (m3, f3) = extract_call_target(&messages[3]);
-    assert_eq!(m3, "fprof");
-    assert_eq!(f3, "profile");
+    let (m3, f3, a3) = extract_call(&messages[3]);
+    assert_eq!((m3, f3), ("fprof", "profile"));
+    assert_eq!(
+        a3,
+        &proper_list(vec![proper_list(vec![Term::Tuple(vec![
+            atom_term("file"),
+            wire_charlist("test.trace"),
+        ])])])
+    );
 }
 
 /// Drop does not send any cleanup RPC.
@@ -254,9 +284,9 @@ fn profile0_sends_profile_with_nil_args() {
     live.profile().expect("profile");
     let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 1);
-    let (m, f) = extract_call_target(&messages[0]);
-    assert_eq!(m, "fprof");
-    assert_eq!(f, "profile");
+    let (m, f, args) = extract_call(&messages[0]);
+    assert_eq!((m, f), ("fprof", "profile"));
+    assert_eq!(args, &Term::Nil);
 }
 
 /// `trace_start` with `FprofProcs::Listed` sends the correct envelope shape.
@@ -275,14 +305,21 @@ fn trace_start_listed_sends_one_envelope() {
     let replies = vec![atom_term("ok")];
     let (mut live, sent) = build_live(replies);
 
-    live.trace_start("test.trace", &FprofProcs::Listed(vec![pid]), false)
+    live.trace_start("test.trace", &FprofProcs::Listed(vec![pid.clone()]), false)
         .expect("trace_start");
 
     let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 1, "expected 1 envelope");
-    let (m, f) = extract_call_target(&messages[0]);
-    assert_eq!(m, "fprof");
-    assert_eq!(f, "trace");
+    let (m, f, args) = extract_call(&messages[0]);
+    assert_eq!((m, f), ("fprof", "trace"));
+    assert_eq!(
+        args,
+        &proper_list(vec![proper_list(vec![
+            atom_term("start"),
+            Term::Tuple(vec![atom_term("file"), wire_charlist("test.trace")]),
+            Term::Tuple(vec![atom_term("procs"), proper_list(vec![Term::Pid(pid)])]),
+        ])])
+    );
 }
 
 /// When trace_stop fails during sample, the error is returned without sending profile.
@@ -344,9 +381,11 @@ fn sample_step1_decode_failure_still_attempts_trace_stop() {
         2,
         "expected 2 envelopes: trace_start + cleanup trace_stop"
     );
-    let (m1, f1) = extract_call_target(&sent.lock().unwrap()[1]);
+    let messages = sent.lock().unwrap();
+    let (m1, f1, a1) = extract_call(&messages[1]);
     assert_eq!(m1, "fprof");
     assert_eq!(f1, "trace", "second envelope must be trace_stop cleanup");
+    assert_eq!(a1, &proper_list(vec![atom_term("stop")]));
 }
 
 /// When the sleep RPC fails (channel closes mid-window), `sample`
@@ -397,10 +436,10 @@ fn sample_sleep_failure_does_not_reach_profile_step() {
          despite the sleep failure",
         messages.len()
     );
-    let (m0, f0) = extract_call_target(&messages[0]);
+    let (m0, f0, _a0) = extract_call(&messages[0]);
     assert_eq!(m0, "fprof");
     assert_eq!(f0, "trace");
-    let (m1, f1) = extract_call_target(&messages[1]);
+    let (m1, f1, _a1) = extract_call(&messages[1]);
     assert_eq!(m1, "timer");
     assert_eq!(f1, "sleep");
 }

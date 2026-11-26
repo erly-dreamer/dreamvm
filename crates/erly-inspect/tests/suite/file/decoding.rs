@@ -862,6 +862,120 @@ fn calendar_tuple_decodes_to_calendar_variant() {
     );
 }
 
+#[test]
+fn posix_timestamps_preserve_distinct_atime_mtime_ctime_slots() {
+    let reply = ok_reply(Term::Tuple(vec![
+        atom_term("file_info"),
+        Term::Integer(512),
+        atom_term("regular"),
+        atom_term("read"),
+        Term::Integer(1_700_000_001),
+        Term::Integer(1_700_000_002),
+        Term::Integer(1_700_000_003),
+        Term::Integer(0o644),
+        Term::Integer(1),
+        Term::Integer(1),
+        Term::Integer(0),
+        Term::Integer(100),
+        Term::Integer(1000),
+        Term::Integer(1000),
+    ]));
+    let info = parse_read_file_info_reply(reply).expect("distinct posix times decode");
+    assert_eq!(
+        info.atime,
+        Some(FileTime::Posix {
+            seconds: 1_700_000_001
+        })
+    );
+    assert_eq!(
+        info.mtime,
+        Some(FileTime::Posix {
+            seconds: 1_700_000_002
+        })
+    );
+    assert_eq!(
+        info.ctime,
+        Some(FileTime::Posix {
+            seconds: 1_700_000_003
+        })
+    );
+}
+
+#[test]
+fn calendar_timestamps_preserve_distinct_atime_mtime_ctime_slots() {
+    let reply = ok_reply(Term::Tuple(vec![
+        atom_term("file_info"),
+        Term::Integer(512),
+        atom_term("regular"),
+        atom_term("read"),
+        raw_time_tuple(
+            Term::Integer(2024),
+            Term::SmallInteger(1),
+            Term::SmallInteger(2),
+            Term::SmallInteger(3),
+            Term::SmallInteger(4),
+            Term::SmallInteger(5),
+        ),
+        raw_time_tuple(
+            Term::Integer(2025),
+            Term::SmallInteger(6),
+            Term::SmallInteger(7),
+            Term::SmallInteger(8),
+            Term::SmallInteger(9),
+            Term::SmallInteger(10),
+        ),
+        raw_time_tuple(
+            Term::Integer(2026),
+            Term::SmallInteger(11),
+            Term::SmallInteger(12),
+            Term::SmallInteger(13),
+            Term::SmallInteger(14),
+            Term::SmallInteger(15),
+        ),
+        Term::Integer(0o644),
+        Term::Integer(1),
+        Term::Integer(1),
+        Term::Integer(0),
+        Term::Integer(100),
+        Term::Integer(1000),
+        Term::Integer(1000),
+    ]));
+    let info = parse_read_file_info_reply(reply).expect("distinct calendar times decode");
+    assert_eq!(
+        info.atime,
+        Some(FileTime::Calendar {
+            year: 2024,
+            month: 1,
+            day: 2,
+            hour: 3,
+            minute: 4,
+            second: 5,
+        })
+    );
+    assert_eq!(
+        info.mtime,
+        Some(FileTime::Calendar {
+            year: 2025,
+            month: 6,
+            day: 7,
+            hour: 8,
+            minute: 9,
+            second: 10,
+        })
+    );
+    assert_eq!(
+        info.ctime,
+        Some(FileTime::Calendar {
+            year: 2026,
+            month: 11,
+            day: 12,
+            hour: 13,
+            minute: 14,
+            second: 15,
+        })
+    );
+}
+
 // ---------------------------------------------------------------------------
 // BigInt POSIX timestamps -- post-2038 range
 //

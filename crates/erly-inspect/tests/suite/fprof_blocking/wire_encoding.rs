@@ -24,7 +24,13 @@ fn trace_start_options(env: &erly_inspect::fprof::blocking::_internals::RpcEnvel
         other => panic!("expected outer List, got {other:?}"),
     };
     match outer {
-        Term::List { elements, .. } => elements,
+        Term::List { elements, tail } => {
+            assert!(
+                matches!(tail.as_ref(), Term::Nil),
+                "expected proper options list with Nil tail, got {tail:?}"
+            );
+            elements
+        }
         other => panic!("expected options List, got {other:?}"),
     }
 }

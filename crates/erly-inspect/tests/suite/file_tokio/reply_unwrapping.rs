@@ -1,4 +1,7 @@
+use std::sync::{Arc, Mutex};
+
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_inspect::file::tokio::{
     ClosedReason, FileDateTime, FileError, FileInfoOptions, FileTimeFormat, FileTokioClient,
@@ -62,13 +65,54 @@ fn file_info(file_type: &str) -> Term {
 }
 
 fn client(replies: Vec<Term>) -> FileTokioClient<MockAsyncAdapter> {
-    let (adapter, _) = MockAsyncAdapter::new(replies);
-    FileTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    client_with_sent(replies).0
+}
+
+fn client_with_sent(
+    replies: Vec<Term>,
+) -> (
+    FileTokioClient<MockAsyncAdapter>,
+    Arc<Mutex<Vec<DistMessage>>>,
+) {
+    let (adapter, sent) = MockAsyncAdapter::new(replies);
+    (
+        FileTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info()),
+        sent,
+    )
+}
+
+fn wire_charlist(value: &str) -> Term {
+    list(value.chars().map(|c| Term::Integer(c as i32)).collect())
+}
+
+fn extract_call(msg: &DistMessage) -> (&str, &str, &Term) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 4);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (m.as_str(), f.as_str(), &request[3])
 }
 
 #[tokio::test]
 async fn query_methods_decode_typed_results_and_options() {
-    let live = client(vec![
+    let (live, sent) = client_with_sent(vec![
         ok(Term::Binary(b"abc".to_vec())),
         ok(list(vec![charlist("a"), charlist("b")])),
         file_info("regular"),
@@ -100,8 +144,45 @@ async fn query_methods_decode_typed_results_and_options() {
         .file_type,
         Some(FileType::Symlink)
     );
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 6);
+    let expected = [
+        ("file", "read_file", list(vec![wire_charlist("/tmp/a")])),
+        ("file", "list_dir", list(vec![wire_charlist("/tmp")])),
+        (
+            "file",
+            "read_file_info",
+            list(vec![wire_charlist("/tmp/a")]),
+        ),
+        ("file", "read_link", list(vec![wire_charlist("/tmp/sym")])),
+        (
+            "file",
+            "read_link_info",
+            list(vec![wire_charlist("/tmp/sym")]),
+        ),
+        (
+            "file",
+            "read_link_info",
+            list(vec![
+                wire_charlist("/tmp/sym"),
+                list(vec![
+                    Term::Tuple(vec![atom("time"), atom("local")]),
+                    atom("raw"),
+                ]),
+            ]),
+        ),
+    ];
+    for (msg, (em, ef, ea)) in messages.iter().zip(expected.iter()) {
+        let (am, af, aa) = extract_call(msg);
+        assert_eq!((am, af), (*em, *ef));
+        assert_eq!(aa, ea);
+    }
 }
 
+/// Acknowledgement-only smoke check for the async mutation methods (verifies each
+/// method accepts `ok` without inspecting the outbound send trace; ordered send
+/// traces for all 11 mutations are verified in `file_blocking`).
 #[tokio::test]
 async fn mutation_methods_accept_ok_replies() {
     let live = client(vec![atom("ok"); 11]);
