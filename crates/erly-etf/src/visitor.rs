@@ -32,7 +32,7 @@ use crate::{EncodeOpts, MinorVersion};
 /// captured free variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewFunHeader {
-    /// Total encoded byte size from the `Size` field through the end of `FreeVars`.
+    /// Advertised wire size, including the `Size` field itself.
     pub size: u32,
     /// Closure arity excluding captured free variables.
     pub arity: u8,
@@ -57,6 +57,10 @@ pub struct NewFunHeader {
 /// duplicate-key detection inside `MAP_EXT` is not performed here; use
 /// [`crate::decode_with_prefix`] / [`crate::decode_term`] when full duplicate-key
 /// validation is required.
+///
+/// Visits are incremental. A failed decode or callback can leave earlier
+/// callbacks visible and compound begin callbacks unmatched. Discard or reset
+/// any partial visitor state before starting another visit.
 pub trait EtfVisitor {
     /// Error type returned by visitor callbacks (must accept [`DecodeError`]).
     type Error: From<DecodeError>;
@@ -112,13 +116,13 @@ pub trait EtfVisitor {
     /// Finish the current closure after all captured variables complete.
     fn end_new_fun(&mut self) -> Result<(), Self::Error>;
 
-    /// Begin an OTP 29 `RECORD_EXT` (tag 67) native record with `field_count` fields.
+    /// Begin a `RECORD_EXT` with all field names in wire order.
     fn begin_native_record(
         &mut self,
         module: Atom,
         name: Atom,
         is_exported: bool,
-        field_count: usize,
+        field_names: &[Atom],
     ) -> Result<(), Self::Error>;
     /// Begin the next field value inside the current native record.
     fn begin_native_record_field(&mut self, name: Atom) -> Result<(), Self::Error>;
@@ -148,6 +152,10 @@ enum VisitFrame {
 
 /// Stream a complete standalone ETF payload (leading `131` byte, including
 /// optional outer `COMPRESSED` tag 80) into `visitor`.
+///
+/// Trailing bytes in the term body are checked after that term's callbacks
+/// run. For compressed input, bytes after the zlib stream are checked before
+/// any callbacks run.
 ///
 /// # Errors
 ///
@@ -477,7 +485,7 @@ fn visit_decoder_tagged<V: EtfVisitor>(
                     for _ in 0..field_count {
                         field_names.push(dec.read_atom_term()?);
                     }
-                    visitor.begin_native_record(module, name, is_exported, field_count)?;
+                    visitor.begin_native_record(module, name, is_exported, &field_names)?;
                     if field_count == 0 {
                         visitor.end_native_record()?;
                     } else {
@@ -595,6 +603,10 @@ fn visit_bigint<V: EtfVisitor>(
 /// Implements [`EtfVisitor`] so any ETF byte stream can be filtered or
 /// canonicalized through `visit_term(bytes, &mut EtfSink::new(&mut out))`
 /// without allocating a [`Term`](crate::Term) AST.
+///
+/// To recover after a failed visit, drop the sink, truncate the output to the
+/// length saved before the visit, and construct a fresh sink. Dropping an
+/// interrupted sink discards unfinished closure size patches.
 pub struct EtfSink<'a> {
     enc: Encoder<'a>,
     new_fun_starts: Vec<usize>,
@@ -898,26 +910,17 @@ impl EtfVisitor for EtfSink<'_> {
         module: Atom,
         name: Atom,
         is_exported: bool,
-        field_count: usize,
+        field_names: &[Atom],
     ) -> Result<(), Self::Error> {
-        self.enc.push_u8(TAG_RECORD_EXT);
-        self.enc.push_u32_be(field_count as u32);
-        self.enc.push_u8(u8::from(is_exported));
-        self.enc.write_atom(&module);
-        self.enc.write_atom(&name);
+        self.write_native_record_header(&module, &name, is_exported, field_names);
         Ok(())
     }
 
-    fn begin_native_record_field(&mut self, name: Atom) -> Result<(), Self::Error> {
-        self.enc.write_atom(&name);
+    fn begin_native_record_field(&mut self, _name: Atom) -> Result<(), Self::Error> {
         Ok(())
     }
 
     fn end_native_record(&mut self) -> Result<(), Self::Error> {
-        // Note: on the ETF wire, RECORD_EXT puts all field names before all
-        // field values, whereas EtfVisitor yields each field name paired with
-        // its value as it arrives. Callers requiring RECORD_EXT wire emission
-        // should use `write_native_record_header` or `Term::NativeRecord`.
         Ok(())
     }
 }
@@ -926,6 +929,7 @@ impl EtfVisitor for EtfSink<'_> {
 mod tests {
     use super::*;
     use crate::{decode_with_prefix, encode_with_prefix};
+    use alloc::vec;
 
     struct CountVisitor {
         leaves: usize,
@@ -1026,7 +1030,7 @@ mod tests {
             _: Atom,
             _: Atom,
             _: bool,
-            _: usize,
+            _: &[Atom],
         ) -> Result<(), Self::Error> {
             self.compounds += 1;
             Ok(())
@@ -1037,6 +1041,66 @@ mod tests {
         fn end_native_record(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn visitor_and_sink_preserve_the_native_record_field_name_block() {
+        use crate::{NativeRecord, Term};
+        let record = Term::native_record(NativeRecord {
+            module: Atom::known("sample"),
+            name: Atom::known("record"),
+            is_exported: true,
+            fields: vec![
+                (Atom::known("alpha"), Term::SmallInteger(1)),
+                (Atom::known("beta"), Term::Binary(vec![2])),
+            ],
+        });
+        let encoded = encode_with_prefix(&record);
+        let mut out = Vec::new();
+        let mut sink = EtfSink::new(&mut out);
+        sink.write_version();
+        visit_with_prefix(&encoded, &mut sink).unwrap();
+        assert_eq!(out, encoded);
+        assert_eq!(decode_with_prefix(&out).unwrap(), record);
+    }
+
+    #[test]
+    fn failed_visits_can_discard_partial_sink_output_and_resume_with_a_new_sink() {
+        use crate::{NewFun, Term};
+        let closure = Term::new_fun(NewFun {
+            size: 0,
+            arity: 0,
+            uniq: [0; 16],
+            index: 0,
+            module: Atom::known("sample"),
+            old_index: 0,
+            old_uniq: 0,
+            pid: Pid::new(Atom::known("nonode@nohost"), 1, 0, 0),
+            free_vars: vec![Term::Nil],
+        });
+        let mut truncated = encode_with_prefix(&closure);
+        truncated.pop();
+        let mut out = vec![131];
+        let checkpoint = out.len();
+
+        let mut sink = EtfSink::new(&mut out);
+        assert_eq!(
+            visit_with_prefix(&truncated, &mut sink),
+            Err(DecodeError::Truncated)
+        );
+        assert_eq!(sink.new_fun_starts.len(), 1);
+        out.truncate(checkpoint);
+
+        let mut sink = EtfSink::new(&mut out);
+        assert_eq!(
+            visit_with_prefix(&[131, 106, 0], &mut sink),
+            Err(DecodeError::TrailingBytes(1))
+        );
+        assert_eq!(out, [131, 106]);
+        out.truncate(checkpoint);
+
+        visit_with_prefix(&[131, 97, 42], &mut EtfSink::new(&mut out)).unwrap();
+        assert_eq!(decode_with_prefix(&out), Ok(Term::SmallInteger(42)));
     }
 
     #[test]
