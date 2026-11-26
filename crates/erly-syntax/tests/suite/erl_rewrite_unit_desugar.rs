@@ -307,7 +307,7 @@ fn guards_are_not_desugared() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0008: generated=true only on clause anno, not sub-expression nodes
+// generated=true belongs on the clause annotation
 // ---------------------------------------------------------------------------
 
 /// OTP's sys_coverage.erl:207 applies `erl_anno:set_generated(true, Anno)`
@@ -423,7 +423,7 @@ fn filter_qualifier_andalso_not_desugared() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: guard-test-aware filter skip
+// Guard-test-aware filter skip
 //
 // OTP `sys_coverage.erl::expand_qualifiers` (lines 166-187) skips a filter
 // only when `erl_lint:is_guard_test/1` returns true. A filter that is NOT a

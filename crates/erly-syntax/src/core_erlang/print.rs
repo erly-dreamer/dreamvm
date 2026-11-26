@@ -8,14 +8,16 @@
 //! The tokens are held to OTP acceptance: a rendered module scans,
 //! parses and compiles through `core_scan` / `core_parse` /
 //! `compile:forms(_, [from_core, binary])`, which is what
-//! `tests/round_trip_realotp.rs` asserts over the oracle corpus. Atom
+//! `tests/realotp/core_erlang_round_trip_realotp.rs` asserts over the corpus. Atom
 //! quoting (`core_atom/1`) and float literals (`float_to_list/1`) are
 //! byte-exact for that reason.
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 
 use erly_etf::Term;
 
+use crate::core_erlang::CoreErlangError;
 use crate::core_erlang::types::{
     Anno, CAlias, CApply, CBinary, CBitstr, CCall, CCase, CCatch, CClause, CCons, CFun, CLet,
     CLetrec, CLiteral, CMap, CMapPair, COpaque, CPrimop, CReceive, CRecord, CRecordPair, CSeq,
@@ -27,18 +29,41 @@ use crate::core_erlang::types::{
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct Ctxt {
+struct Ctxt<'a> {
+    error: &'a Cell<Option<(&'static str, &'static str)>>,
+    constant: Option<&'static str>,
+    pattern: bool,
     indent: usize,
     body_indent: usize, // = 4
     item_indent: usize, // = 2
 }
 
-impl Ctxt {
-    fn new() -> Self {
+impl<'a> Ctxt<'a> {
+    fn new(error: &'a Cell<Option<(&'static str, &'static str)>>) -> Self {
         Ctxt {
+            error,
+            constant: None,
+            pattern: false,
             indent: 0,
             body_indent: 4,
             item_indent: 2,
+        }
+    }
+
+    fn constant(self, node: &'static str) -> Self {
+        Ctxt {
+            constant: Some(node),
+            ..self
+        }
+    }
+
+    fn pattern(self, pattern: bool) -> Self {
+        Ctxt { pattern, ..self }
+    }
+
+    fn reject(self, node: &'static str, detail: &'static str) {
+        if self.error.get().is_none() {
+            self.error.set(Some((node, detail)));
         }
     }
 
@@ -80,12 +105,27 @@ fn nl_indent(out: &mut String, ctxt: Ctxt) {
 /// `core_parse:parse/1` and `compile:forms(_, [from_core, binary])`,
 /// compiles. Atom quoting and float literals are byte-exact against
 /// `core_atom/1` and `float_to_list/1`. See
-/// `tests/round_trip_realotp.rs`.
-pub fn render(module: &Module) -> String {
+/// `tests/realotp/core_erlang_round_trip_realotp.rs`.
+///
+/// # Errors
+///
+/// Returns [`CoreErlangError::BadShape`] when a value has no supported Core
+/// text spelling in its position, such as a map in an attribute, or an
+/// update with a map base and no pairs. Variable names follow
+/// `core_pp`'s prefix convention. A digit-start atom, an atom containing
+/// a character outside Core's variable alphabet, or a negative
+/// integer variable name is rejected.
+pub fn render(module: &Module) -> Result<String, CoreErlangError> {
     let mut out = String::new();
-    let ctxt = Ctxt::new();
-    format_module(module, &mut out, ctxt);
-    out
+    let error = Cell::default();
+    format_module(module, &mut out, Ctxt::new(&error));
+    match error.get() {
+        Some((node, detail)) => Err(CoreErlangError::BadShape {
+            node,
+            detail: detail.into(),
+        }),
+        None => Ok(out),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -95,12 +135,11 @@ pub fn render(module: &Module) -> String {
 fn format_module(module: &Module, out: &mut String, ctxt: Ctxt) {
     // Maybe wrap in annotation.
     if !module.anno.is_empty() {
-        let anno = module.anno.clone();
         out.push_str("( ");
         format_module_inner(module, out, ctxt.add(2));
         nl_indent(out, ctxt.add(2));
         out.push_str("-| ");
-        format_anno_list(&anno, out, ctxt.add(5));
+        format_anno_list(&module.anno, out, ctxt.add(5));
         out.push_str(" )");
     } else {
         format_module_inner(module, out, ctxt);
@@ -162,7 +201,11 @@ fn format_vseq_attrs(attrs: &[(erly_symbols::Atom, Cerl)], out: &mut String, ctx
         first = false;
         push_atom_name(out, key.as_str());
         out.push_str(" = ");
-        format_cerl(val, out, ctxt);
+        if !matches!(val, Cerl::Literal(_)) {
+            ctxt.reject("c_module", "attribute value must be a literal");
+            return;
+        }
+        format_cerl(val, out, ctxt.constant("attribute"));
     }
 }
 
@@ -266,7 +309,7 @@ fn format_cerl_1(node: &Cerl, out: &mut String, ctxt: Ctxt) {
         Cerl::Try(n) => format_try(n, out, ctxt),
         Cerl::Tuple(n) => format_tuple(n, out, ctxt),
         Cerl::Values(n) => format_values(n, out, ctxt),
-        Cerl::Var(n) => format_var(n, out),
+        Cerl::Var(n) => format_var(n, out, ctxt),
     }
 }
 
@@ -326,7 +369,7 @@ fn do_format_bitstr(n: &CBitstr, out: &mut String, ctxt: Ctxt) {
     out.push_str("#<");
     format_cerl(&n.val, out, inner);
     out.push_str(">(");
-    // format_hseq([S, U, T, Fs], ",", ...)
+    let inner = inner.pattern(false);
     format_cerl(&n.size, out, inner);
     out.push(',');
     format_cerl(&n.unit, out, inner);
@@ -379,7 +422,7 @@ fn format_clause(n: &CClause, out: &mut String, ctxt: Ctxt) {
 fn format_clause_inner(n: &CClause, out: &mut String, ctxt: Ctxt) {
     // <Pats> when Guard ->\n    Body
     let body_ctxt = ctxt.add(ctxt.body_indent);
-    format_values_seq(&n.pats, out, ctxt);
+    format_values_seq(&n.pats, out, ctxt.pattern(true));
     // Check if guard is trivial (a literal atom).
     if is_trivial_guard(&n.guard) {
         out.push_str(" when ");
@@ -486,6 +529,13 @@ fn format_literal(n: &CLiteral, out: &mut String, ctxt: Ctxt) {
 }
 
 fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
+    let mut val = val;
+    while let Term::List { elements, tail } = val {
+        if !elements.is_empty() {
+            break;
+        }
+        val = tail;
+    }
     match val {
         Term::Nil => out.push_str("[]"),
         Term::SmallInteger(i) => out.push_str(&i.to_string()),
@@ -494,18 +544,19 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
         Term::Float(f) => push_core_float(out, f.value()),
         Term::Atom(a) => push_atom_name(out, a.as_str()),
         Term::List { elements, tail } => {
-            // Render as c_cons chain (core_pp expands literal lists this way).
-            if elements.is_empty() {
-                // This shouldn't happen (would be Nil), but handle defensively.
-                out.push_str("[]");
-                return;
-            }
             out.push('[');
-            // elements[0] is hd; recurse for tail.
-            format_term_as_literal(&elements[0], out, ctxt.add(1));
-            // Build the tail from remaining elements + original tail.
-            let tail_elems = &elements[1..];
-            format_literal_list_tail(tail_elems, tail, out, ctxt.add(1));
+            let inner = ctxt.add(1);
+            for (i, element) in elements.iter().enumerate() {
+                if i != 0 {
+                    out.push(',');
+                }
+                format_term_as_literal(element, out, inner);
+            }
+            if !matches!(tail.as_ref(), Term::Nil) {
+                out.push('|');
+                format_term_as_literal(tail, out, inner);
+            }
+            out.push(']');
         }
         Term::Tuple(elems) => {
             out.push('{');
@@ -519,7 +570,7 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
             }
             out.push('}');
         }
-        Term::Binary(bytes) => {
+        Term::Binary(bytes) if ctxt.constant.is_none() => {
             // Per OTP `core_pp:segs_from_bitstring/1`
             // (`lib/compiler/src/core_pp.erl` lines 580-595): each byte
             // emits as a segment with size=8, unit=1, type=integer,
@@ -538,7 +589,7 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
             }
             out.push_str("}#");
         }
-        Term::BitBinary(bb) => {
+        Term::BitBinary(bb) if ctxt.constant.is_none() => {
             // Bitstring literal: render every complete byte as an 8-bit
             // segment, then the trailing partial byte as a segment whose
             // size equals `bits_in_last_byte`. Mirrors OTP's
@@ -580,7 +631,7 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
             }
             out.push_str("}#");
         }
-        Term::Map(pairs) => {
+        Term::Map(pairs) if ctxt.constant.is_none() => {
             // Map literals: ~{K => V, ...}~ (empty map: ~{}~)
             out.push_str("~{");
             let mut first = true;
@@ -595,47 +646,39 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
             }
             out.push_str("}~");
         }
-        // Non-printable in literal position: emit opaque comment.
-        other => {
-            let _ = other;
-            out.push_str("'$non_literal'");
+        Term::Export(export) if ctxt.constant.is_none() && !ctxt.pattern => {
+            out.push_str("fun ");
+            push_atom_name(out, export.module.as_str());
+            out.push(':');
+            push_atom_name(out, export.function.as_str());
+            write!(out, "/{}", export.arity).expect("String writes are infallible");
+        }
+        _ => {
+            ctxt.reject(
+                ctxt.constant.unwrap_or("c_literal"),
+                "term has no Core text spelling here",
+            );
         }
     }
-}
-
-fn format_literal_list_tail(elems: &[Term], tail: &Term, out: &mut String, ctxt: Ctxt) {
-    if elems.is_empty() {
-        match tail {
-            Term::Nil => {
-                out.push(']');
-            }
-            other => {
-                out.push('|');
-                format_term_as_literal(other, out, ctxt);
-                out.push(']');
-            }
-        }
-        return;
-    }
-    out.push(',');
-    format_term_as_literal(&elems[0], out, ctxt);
-    format_literal_list_tail(&elems[1..], tail, out, ctxt);
 }
 
 fn format_map(n: &CMap, out: &mut String, ctxt: Ctxt) {
     // ~{Pairs}~  (construction, arg is empty literal map)
-    // ~{Pairs|Var}~  (update, arg is a variable)
-    out.push_str("~{");
-    let inner = ctxt.add(1);
-    format_hseq(&n.es, ",", inner, out);
-    // Check if arg is c_literal{val=#{}}
+    // ~{Pairs|Base}~  (update, base is a variable or map expression)
     let is_empty_map = matches!(
         n.arg.as_ref(),
         Cerl::Literal(CLiteral { val: Term::Map(pairs), .. }) if pairs.is_empty()
     );
+    if n.es.is_empty() && !is_empty_map {
+        ctxt.reject("c_map", "map update with a base needs at least one pair");
+        return;
+    }
+    out.push_str("~{");
+    let inner = ctxt.add(1);
+    format_hseq(&n.es, ",", inner, out);
     if !is_empty_map {
         out.push('|');
-        format_cerl(&n.arg, out, inner);
+        format_cerl(&n.arg, out, inner.pattern(false));
     }
     out.push_str("}~");
 }
@@ -645,13 +688,19 @@ fn format_map_pair(n: &CMapPair, out: &mut String, ctxt: Ctxt) {
     let op_str = match n.op.as_ref() {
         Cerl::Literal(CLiteral {
             val: Term::Atom(a), ..
-        }) if a.as_str() == "assoc" => "=>",
+        }) if a.as_str() == "assoc" && !ctxt.pattern => "=>",
         Cerl::Literal(CLiteral {
             val: Term::Atom(a), ..
         }) if a.as_str() == "exact" => ":=",
-        _ => "=>",
+        _ => {
+            ctxt.reject(
+                "c_map_pair",
+                "operation needs assoc or exact in an expression, exact in a pattern",
+            );
+            return;
+        }
     };
-    format_cerl(&n.key, out, ctxt);
+    format_cerl(&n.key, out, ctxt.pattern(false));
     out.push_str(op_str);
     format_cerl(&n.val, out, ctxt);
 }
@@ -702,7 +751,7 @@ fn format_record(n: &CRecord, out: &mut String, ctxt: Ctxt) {
 
     if is_pat_or_new {
         out.push_str("~#");
-        format_record_id(&n.id, out);
+        format_record_id(&n.id, out, ctxt);
         out.push('{');
         format_hseq(&n.es, ",", ctxt.add(1), out);
         out.push('}');
@@ -710,14 +759,14 @@ fn format_record(n: &CRecord, out: &mut String, ctxt: Ctxt) {
         out.push('~');
         format_cerl(&n.arg, out, ctxt.add(1));
         out.push('#');
-        format_record_id(&n.id, out);
+        format_record_id(&n.id, out, ctxt);
         out.push('{');
         format_hseq(&n.es, ",", ctxt.add(1), out);
         out.push('}');
     }
 }
 
-fn format_record_id(id: &Cerl, out: &mut String) {
+fn format_record_id(id: &Cerl, out: &mut String, ctxt: Ctxt) {
     // core_pp format_record_id:
     //   {M, N} -> atom(M) ++ ":" ++ atom(N)
     //   []     -> "/"
@@ -747,12 +796,12 @@ fn format_record_id(id: &Cerl, out: &mut String) {
         _ => {}
     }
     // Fallback: render as cerl.
-    format_cerl(id, out, Ctxt::new());
+    format_cerl(id, out, ctxt);
 }
 
 fn format_record_pair(n: &CRecordPair, out: &mut String, ctxt: Ctxt) {
     // Key = Val
-    format_cerl(&n.key, out, ctxt);
+    format_cerl(&n.key, out, ctxt.pattern(false));
     out.push('=');
     format_cerl(&n.val, out, ctxt);
 }
@@ -796,7 +845,7 @@ fn format_values(n: &CValues, out: &mut String, ctxt: Ctxt) {
     format_values_seq(&n.es, out, ctxt);
 }
 
-fn format_var(n: &CVar, out: &mut String) {
+fn format_var(n: &CVar, out: &mut String, ctxt: Ctxt) {
     match &n.name {
         VarName::FunctionName(fname) => {
             // core_pp: "core_atom(I) ++ "/" ++ integer_to_list(A)"
@@ -805,33 +854,40 @@ fn format_var(n: &CVar, out: &mut String) {
             out.push_str(&fname.arity.to_string());
         }
         VarName::Atom(a) => {
-            let s = a.as_str();
-            // core_pp logic:
-            // - starts with A-Z: print as-is
-            // - starts with '_': prefix with "_X"
-            // - else: prefix with "_"
-            let first_char = s.chars().next();
-            match first_char {
-                Some(c) if c.is_ascii_uppercase() => out.push_str(s),
-                Some('_') => {
-                    out.push_str("_X");
-                    out.push_str(s);
-                }
-                _ => {
-                    out.push('_');
-                    out.push_str(s);
-                }
+            let name = a.as_str();
+            let first = name.as_bytes().first();
+            if first.is_some_and(u8::is_ascii_digit) {
+                ctxt.reject("c_var", "atom variable name starts with a digit");
+                return;
             }
+            // core_scan accepts ASCII and Latin-1 letters, digits, _ and @.
+            if !name.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '_' | '@' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{ff}')
+            }) {
+                ctxt.reject("c_var", "atom variable name contains an invalid character");
+                return;
+            }
+            let prefix = match first {
+                Some(b'A'..=b'Z') => "",
+                Some(b'_') => "_X",
+                _ => "_",
+            };
+            out.push_str(prefix);
+            out.push_str(name);
+        }
+        VarName::Integer(i) if *i < 0 => {
+            ctxt.reject("c_var", "negative integer variable name");
         }
         VarName::Integer(i) => {
-            // core_pp: "_" ++ integer_to_list(V)
-            out.push('_');
-            out.push_str(&i.to_string());
+            write!(out, "_{i}").expect("String writes are infallible");
+        }
+        VarName::BigInt(b)
+            if b.sign == erly_etf::Sign::Negative && b.digits.iter().any(|&byte| byte != 0) =>
+        {
+            ctxt.reject("c_var", "negative integer variable name");
         }
         VarName::BigInt(b) => {
-            // core_pp: "_" ++ integer_to_list(V). Render the BigInt as a
-            // signed decimal string. Compiler-generated ids that overflow
-            // i64 are rare in practice but `var_name()` permits them.
             out.push('_');
             push_bigint_decimal(out, b);
         }
@@ -855,21 +911,9 @@ fn format_var(n: &CVar, out: &mut String) {
 /// writes the exponent bare and unpadded (`e2`, `e-324`), so the
 /// exponent is the only part that needs patching.
 ///
-/// Both shapes re-scan: `core_scan.erl`'s `scan_exponent/5` treats the
-/// exponent sign as optional and imposes no digit count, so the older
-/// `{:.17e}` rendering parsed too. Matching `float_to_list/1` exactly is
-/// a parity choice, not a correctness fix -- it makes `render` output
-/// diffable against `erlc +to_core` output. The round trip through
-/// OTP's own scanner, parser, and `from_core` compiler is pinned by
-/// `tests/round_trip_realotp.rs`, which also asserts the text equals
-/// `float_to_list/1` for every value in its curated set.
-///
-/// `erly_etf::push_float_literal` is deliberately not reused here: it
-/// renders *Erlang* source, where the parity target is `erl_pp`'s
-/// shortest round-tripping decimal (`1.0`, `10000000000000000.0`).
-/// Core Erlang's parity target is a different string for the same
-/// value, so sharing a helper would mean a mode flag whose two arms
-/// have no code in common.
+/// Matching `float_to_list/1` keeps the text comparable with
+/// `erlc +to_core` output. The OTP oracle tests compare that text
+/// directly and round-trip it through the compiler.
 fn push_core_float(out: &mut String, value: f64) {
     let rendered = format!("{value:.20e}");
     let (mantissa, exponent) = rendered
@@ -1032,90 +1076,21 @@ fn is_simple_term(node: &Cerl) -> bool {
 // Annotation formatter
 // ---------------------------------------------------------------------------
 
-/// Format an annotation list (owned/borrowed slice).
 fn format_anno_list(anno: &Anno, out: &mut String, ctxt: Ctxt) {
-    out.push('[');
-    let mut first = true;
-    for item in anno {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        format_anno_item(item, out, ctxt);
-    }
-    out.push(']');
+    format_anno_list_refs(anno.iter(), out, ctxt);
 }
 
 /// Format annotation references streamed from `strip_line_annos`.
 fn format_anno_list_refs<'a>(anno: impl Iterator<Item = &'a Term>, out: &mut String, ctxt: Ctxt) {
     out.push('[');
-    let mut first = true;
-    for item in anno {
-        if !first {
+    let constant = ctxt.constant("annotation");
+    for (i, item) in anno.enumerate() {
+        if i != 0 {
             out.push(',');
         }
-        first = false;
-        format_anno_item(item, out, ctxt);
+        format_term_as_literal(item, out, constant);
     }
     out.push(']');
-}
-
-fn format_anno_item(term: &Term, out: &mut String, ctxt: Ctxt) {
-    match term {
-        Term::List { .. } | Term::Nil => {
-            // Lists render as annotation lists.
-            format_anno_list_term(term, out, ctxt);
-        }
-        Term::Tuple(elems) => {
-            // Special case: {file, Name} -> "{'file',~p}"
-            if elems.len() == 2 && matches!(&elems[0], Term::Atom(a) if a.as_str() == "file") {
-                out.push_str("{'file',");
-                format_anno_item(&elems[1], out, ctxt);
-                out.push('}');
-                return;
-            }
-            out.push('{');
-            let mut first = true;
-            for e in elems {
-                if !first {
-                    out.push(',');
-                }
-                first = false;
-                format_anno_item(e, out, ctxt);
-            }
-            out.push('}');
-        }
-        Term::Atom(a) => push_atom_name(out, a.as_str()),
-        Term::SmallInteger(i) => out.push_str(&i.to_string()),
-        Term::Integer(i) => out.push_str(&i.to_string()),
-        other => {
-            // Fallback: render as a literal.
-            format_term_as_literal(other, out, ctxt);
-        }
-    }
-}
-
-fn format_anno_list_term(term: &Term, out: &mut String, ctxt: Ctxt) {
-    match term {
-        Term::Nil => out.push_str("[]"),
-        Term::List { elements, tail } => {
-            out.push('[');
-            let mut first = true;
-            for e in elements {
-                if !first {
-                    out.push(',');
-                }
-                first = false;
-                format_anno_item(e, out, ctxt);
-            }
-            if !matches!(tail.as_ref(), Term::Nil) {
-                out.push('|');
-                format_anno_item(tail, out, ctxt);
-            }
-            out.push(']');
-        }
-        other => format_anno_item(other, out, ctxt),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,7 +1158,9 @@ mod tests {
 
     fn render_literal(term: &Term) -> String {
         let mut out = String::new();
-        format_term_as_literal(term, &mut out, Ctxt::new());
+        let error = Cell::default();
+        format_term_as_literal(term, &mut out, Ctxt::new(&error));
+        assert!(error.get().is_none());
         out
     }
 
@@ -1194,7 +1171,7 @@ mod tests {
             &mut out,
             Ctxt {
                 indent: INDENT_CHUNK.len() * 2 + 3,
-                ..Ctxt::new()
+                ..Ctxt::new(&Cell::default())
             },
         );
 
@@ -1203,11 +1180,7 @@ mod tests {
         assert!(out["prefix\n".len()..].bytes().all(|byte| byte == b' '));
     }
 
-    /// Pins the exact text `float_to_list/1` produces for each value, so
-    /// a change to the renderer has to be a deliberate one. The values
-    /// on the right are `float_to_list/1` output from the mise-pinned
-    /// OTP; `tests/round_trip_realotp.rs` re-derives them from a live
-    /// node rather than trusting this table.
+    /// The expected strings are `float_to_list/1` output from pinned OTP.
     #[test]
     fn float_literals_match_float_to_list() {
         let render = |v: f64| {
@@ -1216,8 +1189,7 @@ mod tests {
         };
 
         assert_eq!(render(123.45), "1.23450000000000002842e+02");
-        // Integer-valued and zero: the shapes that lost their float-ness
-        // in the sibling crates' renderings.
+        // Integer-valued floats still need a decimal point.
         assert_eq!(render(1.0), "1.00000000000000000000e+00");
         assert_eq!(render(-2.0), "-2.00000000000000000000e+00");
         assert_eq!(render(0.0), "0.00000000000000000000e+00");
@@ -1230,10 +1202,8 @@ mod tests {
         assert_eq!(render(f64::MIN), "-1.79769313486231570815e+308");
     }
 
-    /// Every rendering parses back to the identical bit pattern. OTP's
-    /// scanner is the authority (`tests/round_trip_realotp.rs`); this is
-    /// the cheap always-on half, and Rust's `f64::from_str` and erts'
-    /// `sys_chars_to_double` are both correctly rounded, so they agree.
+    /// Check the bit pattern after parsing in Rust. The OTP tests
+    /// separately run the Core scanner and compiler.
     #[test]
     fn float_literals_round_trip_bit_exactly() {
         for v in [
@@ -1345,17 +1315,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Smoke tests for format_cerl across all Cerl variants (F-0003).
+    // Smoke tests for format_cerl.
     //
-    // These tests confirm:
-    //   - format_cerl does not panic on any variant.
-    //   - The output is non-empty for non-trivial nodes.
-    //   - Key structural delimiters appear in the output.
-    //
-    // They do NOT assert byte-for-byte identity with core_pp.erl output.
-    // The scope doc (render is best-effort human-inspection at v0.1) makes
-    // a golden comparison inappropriate here; add it when the text parser
-    // lands and round-trip is contractual.
+    // Check the structural tokens of individual nodes. Full module
+    // round trips run in the OTP oracle tests.
     // -----------------------------------------------------------------------
 
     fn atom_lit(name: &str) -> Cerl {
@@ -1383,7 +1346,9 @@ mod tests {
 
     fn fmt(node: &Cerl) -> String {
         let mut out = String::new();
-        format_cerl(node, &mut out, Ctxt::new());
+        let error = Cell::default();
+        format_cerl(node, &mut out, Ctxt::new(&error));
+        assert!(error.get().is_none());
         out
     }
 
@@ -1397,9 +1362,7 @@ mod tests {
     #[test]
     fn smoke_literal_atom_renders_quoted() {
         // Core Erlang atoms are always quoted, including the ones Erlang
-        // would leave bare. An unquoted `ok` scans as a keyword token and
-        // the module stops parsing; `tests/round_trip_realotp.rs` is the
-        // end-to-end proof.
+        // would leave bare. An unquoted `ok` scans as a keyword token.
         assert_eq!(fmt(&atom_lit("ok")), "'ok'");
     }
 

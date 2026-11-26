@@ -289,7 +289,7 @@ fn gleam_term_atom_erlang_form() {
 
 #[test]
 fn gleam_term_bit_binary() {
-    // F-0008: BitBinary renders as "<<N bits>>" in Gleam dialect (same as
+    // BitBinary renders as "<<N bits>>" in Gleam dialect (same as
     // Erlang; no dialect-specific shape in v0.1).
     let bb = BitBinary::new(vec![0b11100000], 3).unwrap();
     assert_eq!(gleam().term(&Term::BitBinary(bb)).to_string(), "<<3 bits>>");

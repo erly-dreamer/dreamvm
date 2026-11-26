@@ -685,7 +685,7 @@ mod tests {
         }
     }
 
-    // F-0002: OTP's erl_lint does not check for unbound type variables.
+    // OTP's erl_lint does not check for unbound type variables.
     // Variables that appear in the body but not in the parameter list are
     // accepted without error. Only singleton_typevar (a variable that appears
     // exactly once and does not start with `_`) is flagged by OTP, and that
@@ -762,7 +762,7 @@ mod tests {
         assert_eq!(db.types.len(), 1);
     }
 
-    // F-0001: OTP allows redefinition of builtin types with a warning
+    // OTP allows redefinition of builtin types with a warning
     // (warn_redefined_builtin_type). erly-spec accepts the redefinition
     // silently; the second declaration wins.
 

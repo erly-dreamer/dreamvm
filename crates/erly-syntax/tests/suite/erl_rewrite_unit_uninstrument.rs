@@ -213,7 +213,7 @@ fn uninstrument_inside_case_clauses() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: Uninstrument descends into Maybe / MaybeMatch
+// Uninstrument descends into Maybe / MaybeMatch
 // ---------------------------------------------------------------------------
 
 /// Round-trip for a module containing a `maybe ... else ... end` expression.
@@ -269,7 +269,7 @@ fn round_trip_instrument_uninstrument_maybe_expr() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: Uninstrument descends into comprehension qualifiers (Lc/Bc/Mc)
+// Uninstrument descends into comprehension qualifiers (Lc/Bc/Mc)
 // ---------------------------------------------------------------------------
 
 /// A list comprehension whose filter qualifier is a `begin ... end` block

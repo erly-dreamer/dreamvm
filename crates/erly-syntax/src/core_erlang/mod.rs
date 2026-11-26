@@ -4,7 +4,7 @@
 //! ## Quick start
 //!
 //! ```
-//! use erly_syntax::core_erlang::from_term;
+//! use erly_syntax::core_erlang::{from_term, render};
 //! use erly_etf::Term;
 //! use erly_symbols::Atom;
 //!
@@ -26,7 +26,7 @@
 //! ]);
 //!
 //! let module = from_term(&module_term).unwrap();
-//! assert_eq!(module.name.as_str(), "my_mod");
+//! assert!(render(&module).unwrap().starts_with("module 'my_mod'"));
 //! ```
 //!
 //! ## Background
@@ -47,6 +47,9 @@
 //!
 //! - [`from_term`] - decode a `&erly_etf::Term` into a typed [`Module`].
 //! - [`render`] - pretty-print a [`Module`] as Core Erlang source text.
+//!   Returns an error for values that cannot be represented in their text
+//!   position. For example, a map is an expression but an attribute
+//!   requires a constant.
 //! - [`Module`], [`Cerl`], and the `C*` structs in [`types`] - the
 //!   typed tree. Every node mirrors a record in OTP's
 //!   `core_parse.hrl`.
@@ -61,16 +64,15 @@
 //!
 //! ## Runtime stance and limitations
 //!
-//! Sans-io: no sockets, no runtime, no threads, no `unsafe`, no panics
-//! on user input. Every malformed input surfaces as a typed
-//! [`CoreErlangError`].
+//! Decoding and rendering run in memory and return [`CoreErlangError`]
+//! for unsupported shapes they encounter.
 //!
 //! The crate decodes the ETF representation of Core Erlang; it does
 //! not parse Core Erlang source text. [`render`]'s layout matches
 //! `core_pp.erl`'s clean-mode formatting best-effort; byte-for-byte
-//! identity across OTP versions is not guaranteed. Its tokens are
-//! held to a stricter bar: a rendered module compiles through OTP's
-//! own `core_scan` / `core_parse` / `from_core` path.
+//! identity across OTP versions is not guaranteed. The crate's oracle
+//! tests compile the rendered fixtures through OTP's own
+//! `core_scan` / `core_parse` / `from_core` path.
 
 #![deny(clippy::unwrap_used, clippy::panic)]
 

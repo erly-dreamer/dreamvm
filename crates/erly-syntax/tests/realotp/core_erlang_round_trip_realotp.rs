@@ -39,7 +39,9 @@ use super::core_erlang_common as common;
 
 use erly_etf::{EtfFloat, Term, decode_with_prefix};
 use erly_symbols::Atom;
-use erly_syntax::core_erlang::{CFun, CLiteral, Cerl, FunctionName, Module, from_term, render};
+use erly_syntax::core_erlang::{
+    CFun, CLiteral, CTuple, CVar, Cerl, FunctionName, Module, VarName, from_term, render,
+};
 
 /// Path to oracle outputs, relative to workspace root.
 const ORACLE_OUTPUTS: &str = "crates/xtask/oracles/core-erlang/outputs";
@@ -96,7 +98,7 @@ fn rendered_oracle_modules_compile_via_from_core() {
 
     let sources: Vec<(String, String)> = FIXTURE_NAMES
         .iter()
-        .map(|name| ((*name).to_owned(), render(&fixture_module(name))))
+        .map(|name| ((*name).to_owned(), render(&fixture_module(name)).unwrap()))
         .collect();
     let blocks: Vec<(&str, &str)> = sources
         .iter()
@@ -119,12 +121,72 @@ fn rendered_oracle_modules_compile_via_from_core() {
 }
 
 #[test]
+fn literal_and_variable_spellings_compile_via_from_core() {
+    if !escript_available() {
+        return;
+    }
+
+    let fname = FunctionName {
+        name: Atom::known("f"),
+        arity: 6,
+    };
+    let vars: Vec<_> = [
+        VarName::Atom(Atom::known("Value")),
+        VarName::Atom(Atom::known("_tmp")),
+        VarName::Atom(Atom::known("@r0")),
+        VarName::Atom(Atom::known("plain")),
+        VarName::Atom(Atom::known("\u{c9}tat")),
+        VarName::Integer(12),
+    ]
+    .into_iter()
+    .map(|name| Cerl::Var(CVar { anno: vec![], name }))
+    .collect();
+    let empty_segment = |tail| Term::List {
+        elements: vec![],
+        tail: Box::new(tail),
+    };
+    let mut es = vars.clone();
+    es.push(Cerl::Literal(CLiteral {
+        anno: vec![],
+        val: empty_segment(Term::Export(erly_etf::Export {
+            module: Atom::known("erlang"),
+            function: Atom::known("length"),
+            arity: 1,
+        })),
+    }));
+    let module = Module {
+        anno: vec![empty_segment(Term::Atom(Atom::known("tag")))],
+        name: Atom::known("core_literal_round_trip"),
+        exports: vec![fname.clone()],
+        attrs: vec![],
+        defs: vec![(
+            fname,
+            Cerl::Fun(CFun {
+                anno: vec![],
+                vars,
+                body: Box::new(Cerl::Tuple(CTuple { anno: vec![], es })),
+            }),
+        )],
+    };
+    let source = render(&module).unwrap();
+    let results = probe(&[("literals", &source)], false);
+    assert_eq!(
+        results,
+        [(
+            "literals".into(),
+            vec!["ok".into(), "core_literal_round_trip".into()]
+        )],
+        "{source}"
+    );
+}
+
+#[test]
 fn float_literals_round_trip_through_otp() {
     if !escript_available() {
         return;
     }
 
-    let source = render(&float_module());
+    let source = render(&float_module()).unwrap();
     let results = probe(&[("floats", &source)], true);
 
     let mut seen = Vec::new();

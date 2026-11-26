@@ -464,7 +464,7 @@ fn oracle_records() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: sup_significant oracle test
+// Significant child supervisor oracle
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -513,8 +513,8 @@ fn oracle_sup_significant() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: field-level structural sentinels for the 10 previously unsentinelled
-// variants (Apply, Bitstr, Call, Clause, Let, Literal, MapPair, Seq, Values, Var)
+// Field-level assertions for Apply, Bitstr, Call, Clause, Let, Literal,
+// MapPair, Seq, Values, and Var.
 // ---------------------------------------------------------------------------
 
 /// c_apply: assert the op is a c_var and args list is non-empty.

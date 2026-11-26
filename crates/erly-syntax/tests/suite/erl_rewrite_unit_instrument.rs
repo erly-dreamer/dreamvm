@@ -456,7 +456,7 @@ fn every_line_bump_has_remote_call_shape() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: CounterAdd embeds persistent_term:get instead of free Cref var
+// CounterAdd looks up the counter with persistent_term:get
 // ---------------------------------------------------------------------------
 
 /// When a function parameter is named `Cref`, the `CounterAdd` bump must NOT
@@ -519,7 +519,7 @@ fn counter_add_embeds_persistent_term_get_not_free_cref_var() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003: EveryLine and EveryBranch compose instead of short-circuit
+// EveryLine and EveryBranch compose
 // ---------------------------------------------------------------------------
 
 /// When both `EveryLine` and `EveryBranch` are active, instrumentation must
@@ -610,7 +610,7 @@ fn every_line_and_every_branch_compose() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0009: EveryBranch instruments Maybe else-clause arms
+// EveryBranch instruments Maybe else-clause arms
 // ---------------------------------------------------------------------------
 
 /// OTP's sys_coverage.erl:557-560 calls munge_clauses on the else-clauses of
@@ -721,7 +721,7 @@ fn every_line_existing_sites_unaffected() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0007: EveryLine descends into comprehension qualifier source expressions
+// EveryLine descends into comprehension qualifier source expressions
 // ---------------------------------------------------------------------------
 
 /// Build a module whose single function body is `body`.
@@ -1170,7 +1170,7 @@ fn every_line_lc_filter_case_is_instrumented() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003: EveryBranch descends into comprehension filter qualifier expressions
+// EveryBranch descends into comprehension filter qualifier expressions
 // ---------------------------------------------------------------------------
 
 /// f() -> [X || X <- some_list, (case X of 0 -> false; _ -> true end)].

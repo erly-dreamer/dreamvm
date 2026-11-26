@@ -1,13 +1,9 @@
-//! Error type for `erly-core-erlang`.
-//!
-//! All variants surface structural problems discovered in the input term.
-//! No variant panics; every decode failure is an `Err` value.
+//! Structural errors while decoding or rendering Core Erlang.
 
 use thiserror::Error;
 
-/// Errors returned by [`crate::core_erlang::from_term`].
-///
-/// One variant per distinct failure mode the decoder can encounter.
+/// Errors returned by [`crate::core_erlang::from_term`] and
+/// [`crate::core_erlang::render`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CoreErlangError {
     /// The top-level term is not the canonical `c_module` 6-tuple
@@ -15,12 +11,11 @@ pub enum CoreErlangError {
     #[error("top-level term is not a c_module 6-tuple")]
     NotCoreModule,
 
-    /// A cerl tree node has the wrong tag, wrong arity, or an unexpected
-    /// shape. The `node` field names the record (e.g. `"c_apply"`); `detail`
-    /// describes what was wrong.
+    /// A node has an unexpected shape or a value has no supported Core
+    /// text spelling in its position.
     #[error("bad cerl node shape for {node}: {detail}")]
     BadShape {
-        /// The name of the cerl record that was malformed (e.g. `"c_apply"`).
+        /// The cerl record or text position where the error occurred.
         node: &'static str,
         /// Human-readable description of what was wrong.
         detail: String,

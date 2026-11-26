@@ -3,7 +3,7 @@
 //! Per-error-variant tests verify that each `CoreErlangError` variant is
 //! reachable via `from_term`. Happy-path in-memory `from_term` tests verify
 //! that correctly-shaped c_module terms decode without error. Round-trip
-//! tests are deferred with the text parser (`erly-syntax`).
+//! tests against the Core text grammar live in the OTP test suite.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -74,6 +74,167 @@ fn module_with_body(mod_name: &str, fn_name: &str, body: Term) -> Term {
         nil(), // attrs
         proper_list(vec![def_pair(fn_name, 0, c_fun_0(body))]),
     ])
+}
+
+#[test]
+fn render_preserves_external_fun_identity() {
+    let export = Term::Export(erly_etf::Export {
+        module: Atom::known("erlang"),
+        function: Atom::known("length"),
+        arity: 1,
+    });
+    let literal = Term::Tuple(vec![atom_term("c_literal"), nil(), export]);
+    let module = from_term(&module_with_body("m", "f", literal)).unwrap();
+    let source = render(&module).unwrap();
+    assert!(source.contains("fun 'erlang':'length'/1"), "{source}");
+}
+
+#[test]
+fn render_resolves_empty_list_segments_in_literals_and_annotations() {
+    let list = Term::List {
+        elements: vec![],
+        tail: Box::new(atom_term("tail")),
+    };
+    let literal = Term::Tuple(vec![atom_term("c_literal"), nil(), list.clone()]);
+    let mut module = from_term(&module_with_body("m", "f", literal)).unwrap();
+    module.anno.push(list);
+    let source = render(&module).unwrap();
+    assert_eq!(source.matches("'tail'").count(), 2, "{source}");
+    assert!(!source.contains("[|"), "{source}");
+}
+
+#[test]
+fn render_tallies_a_wide_literal_list_on_a_small_stack() {
+    let literal = Term::Tuple(vec![
+        atom_term("c_literal"),
+        nil(),
+        proper_list(vec![Term::SmallInteger(1); 8192]),
+    ]);
+    let module = from_term(&module_with_body("m", "f", literal)).unwrap();
+    let source = std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || render(&module).unwrap())
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(source.matches("1,").count(), 8191);
+}
+
+#[test]
+fn render_spells_variables_like_core_pp() {
+    let tuple = Term::Tuple(vec![
+        atom_term("c_tuple"),
+        nil(),
+        proper_list(vec![
+            c_var_atom("Value"),
+            c_var_atom("_tmp"),
+            c_var_atom("@r0"),
+            c_var_atom("plain"),
+            c_var_atom("\u{c9}tat"),
+            Term::Tuple(vec![atom_term("c_var"), nil(), Term::SmallInteger(12)]),
+        ]),
+    ]);
+    let module = from_term(&module_with_body("m", "f", tuple)).unwrap();
+    let source = render(&module).unwrap();
+    assert!(
+        source.contains("{Value,_X_tmp,_@r0,_plain,_\u{c9}tat,_12}"),
+        "{source}"
+    );
+}
+
+#[test]
+fn render_rejects_unspellable_variable_names() {
+    for name in [
+        atom_term("12"),
+        atom_term("name-with-hyphen"),
+        atom_term("\u{100}"),
+        Term::Integer(-12),
+        Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Negative,
+            digits: vec![0, 0, 1],
+        }),
+    ] {
+        let var = Term::Tuple(vec![atom_term("c_var"), nil(), name]);
+        let module = from_term(&module_with_body("m", "f", var)).unwrap();
+        assert!(matches!(
+            render(&module),
+            Err(CoreErlangError::BadShape { node: "c_var", .. })
+        ));
+    }
+}
+
+#[test]
+fn render_rejects_unspellable_map_forms() {
+    let pair = Term::Tuple(vec![
+        atom_term("c_map_pair"),
+        nil(),
+        c_literal_atom("unknown"),
+        c_literal_atom("key"),
+        c_literal_atom("value"),
+    ]);
+    let map = |base, pairs| {
+        Term::Tuple(vec![
+            atom_term("c_map"),
+            nil(),
+            base,
+            pairs,
+            atom_term("false"),
+        ])
+    };
+    for (body, expected) in [
+        (
+            map(c_var_atom("Base"), proper_list(vec![pair])),
+            "c_map_pair",
+        ),
+        (map(c_var_atom("Base"), nil()), "c_map"),
+    ] {
+        let module = from_term(&module_with_body("m", "f", body)).unwrap();
+        assert!(matches!(
+            render(&module), Err(CoreErlangError::BadShape { node, .. }) if node == expected
+        ));
+    }
+}
+
+#[test]
+fn render_rejects_expressions_in_constant_positions() {
+    use erly_syntax::core_erlang::CLiteral;
+
+    let mut module = from_term(&module_with_body("m", "f", c_literal_atom("ok"))).unwrap();
+    for value in [
+        Term::Map(vec![]),
+        Term::Binary(vec![1]),
+        Term::Export(erly_etf::Export {
+            module: Atom::known("erlang"),
+            function: Atom::known("length"),
+            arity: 1,
+        }),
+    ] {
+        let nested = Term::Tuple(vec![value]);
+        module.attrs = vec![(
+            Atom::known("value"),
+            Cerl::Literal(CLiteral {
+                anno: vec![],
+                val: nested.clone(),
+            }),
+        )];
+        assert!(matches!(
+            render(&module),
+            Err(CoreErlangError::BadShape {
+                node: "attribute",
+                ..
+            })
+        ));
+        module.attrs.clear();
+        module.anno = vec![nested];
+        assert!(matches!(
+            render(&module),
+            Err(CoreErlangError::BadShape {
+                node: "annotation",
+                ..
+            })
+        ));
+        module.anno.clear();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -358,7 +519,7 @@ fn render_handles_large_integers() {
     let module = from_term(&term).expect("module with BigInt literal should decode");
 
     // render must not panic and must produce the correct decimal string.
-    let output = render(&module);
+    let output = render(&module).unwrap();
     assert!(
         output.contains(expected_decimal),
         "render output does not contain expected decimal {expected_decimal}; got: {output}"
@@ -377,7 +538,7 @@ fn render_handles_large_integers() {
     let literal_neg = Term::Tuple(vec![atom_term("c_literal"), nil(), Term::BigInt(big_neg)]);
     let term_neg = module_with_body("m", "g", literal_neg);
     let module_neg = from_term(&term_neg).expect("module with negative BigInt should decode");
-    let output_neg = render(&module_neg);
+    let output_neg = render(&module_neg).unwrap();
     let expected_neg = format!("-{expected_decimal}");
     assert!(
         output_neg.contains(&expected_neg),
@@ -530,7 +691,7 @@ fn from_term_c_var_bigint_name_decodes() {
     );
 
     // Render must produce the canonical decimal underscore form.
-    let output = render(&module);
+    let output = render(&module).unwrap();
     assert!(
         output.contains("_340282366920938463463374607431768211456"),
         "render output should contain the BigInt decimal; got: {output}"
@@ -587,7 +748,7 @@ fn error_bad_shape_arity_negative_integer() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: clean-mode annotation stripping
+// Clean-mode annotation stripping
 // ---------------------------------------------------------------------------
 
 /// A node carrying only a line-number annotation renders WITHOUT the
@@ -606,7 +767,7 @@ fn anno_line_only_no_wrapper() {
     ]);
     let term = module_with_body("m", "f", lit_with_line_anno);
     let module = from_term(&term).expect("module with line-anno literal should decode");
-    let output = render(&module);
+    let output = render(&module).unwrap();
     // The literal 'ok' should appear without a `(ok -| [...])` wrapper.
     assert!(
         output.contains("ok"),
@@ -633,7 +794,7 @@ fn anno_line_plus_other_keeps_wrapper_strips_line() {
     ]);
     let term = module_with_body("m", "f", lit_with_mixed_anno);
     let module = from_term(&term).expect("module with mixed anno should decode");
-    let output = render(&module);
+    let output = render(&module).unwrap();
     // The wrapper must appear because 'foo' survives stripping.
     assert!(
         output.contains("-|"),
@@ -653,7 +814,7 @@ fn anno_line_plus_other_keeps_wrapper_strips_line() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003: binary flag tail rendering
+// Binary flag tail rendering
 // ---------------------------------------------------------------------------
 
 /// Binary literals render binary-segment flags as ['unsigned'|['big']] (no
@@ -668,7 +829,7 @@ fn binary_flag_tail_no_extra_nil() {
     ]);
     let term = module_with_body("m", "f", lit);
     let module = from_term(&term).expect("binary literal module should decode");
-    let output = render(&module);
+    let output = render(&module).unwrap();
     // Must contain the correct flag tail.
     assert!(
         output.contains("['unsigned'|['big']]"),
@@ -682,7 +843,7 @@ fn binary_flag_tail_no_extra_nil() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0005: atom-quoting escape sequences
+// Atom-quoting escape sequences
 // ---------------------------------------------------------------------------
 
 /// Atoms containing \b (0x08 backspace) render as 'foo\\bbar'.
@@ -692,7 +853,7 @@ fn atom_quoting_backspace_escape() {
     let lit = Term::Tuple(vec![atom_term("c_literal"), nil(), Term::Atom(a)]);
     let term = module_with_body("m", "f", lit);
     let module = from_term(&term).expect("module with backspace atom should decode");
-    let output = render(&module);
+    let output = render(&module).unwrap();
     // The atom should be rendered with \\b escape sequence.
     assert!(
         output.contains(r"'foo\bbar'"),
@@ -707,7 +868,7 @@ fn atom_quoting_unnamed_control_octal() {
     let lit = Term::Tuple(vec![atom_term("c_literal"), nil(), Term::Atom(a)]);
     let term = module_with_body("m", "f", lit);
     let module = from_term(&term).expect("module with control atom should decode");
-    let output = render(&module);
+    let output = render(&module).unwrap();
     // 0x01 octal is \001.
     assert!(
         output.contains(r"'\001'"),
@@ -733,7 +894,7 @@ fn render_format_module_anno_wrapper() {
         attrs: vec![],
         defs: vec![],
     };
-    let output = render(&module);
+    let output = render(&module).unwrap();
     // Wrapped form must start with `(` and contain the annotation separator.
     assert!(
         output.starts_with("( "),
@@ -792,7 +953,7 @@ fn render_format_record_id_fallback() {
             def_body,
         )],
     };
-    let output = render(&module);
+    let output = render(&module).unwrap();
     // The fallback renders the id via format_cerl, so some output is produced.
     assert!(
         !output.is_empty(),
@@ -806,15 +967,12 @@ fn render_format_record_id_fallback() {
     );
 }
 
-/// format_anno_item tuple rendering: a module with a Tuple annotation item
-/// that is NOT `{file, _}` renders it as `{key,val}`.
-/// A module with a `{file, atom}` annotation item renders it as `{'file',atom}`.
 #[test]
-fn render_format_anno_item_tuple() {
+fn render_module_annotation_tuple_constant() {
     use erly_symbols::Atom;
     use erly_syntax::core_erlang::Module;
 
-    // Non-file tuple: {user_tag, info} -- hits the general tuple branch.
+    // Tuple constants use the ordinary literal spelling in annotations.
     let module = Module {
         anno: vec![Term::Tuple(vec![atom_term("user_tag"), atom_term("info")])],
         name: Atom::known("m"),
@@ -822,28 +980,16 @@ fn render_format_anno_item_tuple() {
         attrs: vec![],
         defs: vec![],
     };
-    let output = render(&module);
-    // Atoms inside an annotation are core_atom'd like any other:
-    // core_pp's `format_anno(Val) when is_atom(Val)` routes through
-    // `format_1(#c_literal{val=Val})`.
-    assert!(
-        output.contains("{'user_tag',"),
-        "tuple anno item must render as {{key,val}} with quoted atoms; got: {output}"
-    );
-    assert!(
-        output.contains('}'),
-        "tuple anno item must close with '}}'; got: {output}"
-    );
+    let output = render(&module).unwrap();
+    assert!(output.contains("-| [{'user_tag','info'}]"), "{output}");
 }
 
-/// format_anno_item list rendering: a module with a List annotation item
-/// renders it as an annotation list `[...]`.
 #[test]
-fn render_format_anno_item_list() {
+fn render_module_annotation_list_constant() {
     use erly_symbols::Atom;
     use erly_syntax::core_erlang::Module;
 
-    // Anno item is itself a list: [tag] -- hits the List/Nil branch.
+    // The annotation list contains a list constant with one quoted atom.
     let list_item = Term::List {
         elements: vec![atom_term("tag")],
         tail: Box::new(Term::Nil),
@@ -855,13 +1001,8 @@ fn render_format_anno_item_list() {
         attrs: vec![],
         defs: vec![],
     };
-    let output = render(&module);
-    // The list item renders via format_anno_list_term which produces
-    // "['tag']" -- annotation atoms are quoted like every other atom.
-    assert!(
-        output.contains("['tag']"),
-        "list anno item must render as ['tag']; got: {output}"
-    );
+    let output = render(&module).unwrap();
+    assert!(output.contains("-| [['tag']]"), "{output}");
 }
 
 /// format_list_tail non-empty-cons-with-anno: when the tail of a cons is
@@ -916,7 +1057,7 @@ fn render_format_list_tail_cons_with_anno_uses_pipe() {
             def_body,
         )],
     };
-    let output = render(&module);
+    let output = render(&module).unwrap();
     // The tail cons has a non-empty anno, so format_list_tail falls to the
     // `|Tail]` branch: output must contain `|`.
     assert!(
@@ -932,7 +1073,7 @@ fn render_format_list_tail_cons_with_anno_uses_pipe() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0008: c_record.id and c_record_pair.key must be c_literal
+// c_record.id and c_record_pair.key must be c_literal
 // ---------------------------------------------------------------------------
 
 /// Decoding a c_record whose id slot is a c_var (not c_literal) must fail

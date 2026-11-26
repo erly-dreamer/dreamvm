@@ -334,7 +334,7 @@ fn continuation_body_preserves_double_percent_leading_spaces() {
 fn empty_double_percent_line_in_body_contributes_two_spaces() {
     // An empty `%%` continuation line: `remove_percent_chars` converts `%%`
     // into two spaces and there is nothing after, so OTP appends "  " (two
-    // spaces) as a body line. F-0003: erly previously contributed "".
+    // spaces) as a body line.
     let src = "%% @doc first\n%%\n%% third\nfoo() -> ok.\n";
     let sections = extract_docs(src);
     assert_eq!(sections.sections.len(), 1);

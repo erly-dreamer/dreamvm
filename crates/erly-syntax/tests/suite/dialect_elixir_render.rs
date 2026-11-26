@@ -98,7 +98,7 @@ fn elixir_gleam_module_is_atom_with_at() {
 
 #[test]
 fn elixir_gleam_module_uppercase_parts_are_single_quoted() {
-    // F-0003: ModuleRef::Gleam with uppercase parts. The BEAM atom is
+    // ModuleRef::Gleam with uppercase parts. The BEAM atom is
     // `Mod@Sub` (uppercase first char), which `push_atom_name` must
     // single-quote. Elixir prefix `:` then wraps the quoted atom:
     // `:'Mod@Sub'`.
@@ -499,7 +499,7 @@ fn elixir_term_nested() {
 
 #[test]
 fn elixir_term_bit_binary() {
-    // F-0008: BitBinary renders as "<<N bits>>" in Elixir dialect (same as
+    // BitBinary renders as "<<N bits>>" in Elixir dialect (same as
     // Erlang; no dialect-specific shape in v0.1).
     let bb = BitBinary::new(vec![0b11100000], 3).unwrap();
     assert_eq!(elx().term(&Term::BitBinary(bb)).to_string(), "<<3 bits>>");

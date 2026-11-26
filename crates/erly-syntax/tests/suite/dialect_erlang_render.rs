@@ -343,7 +343,6 @@ fn erlang_term_integer() {
 
 #[test]
 fn erlang_term_float() {
-    // F-0005: Rust `{:?}` for 1.5f64 produces exactly "1.5".
     let f = EtfFloat::try_from(1.5f64).unwrap();
     assert_eq!(erl().term(&Term::Float(f)).to_string(), "1.5");
 }
@@ -468,8 +467,8 @@ fn erlang_term_bigint_negative() {
 
 #[test]
 fn erlang_term_bigint_large_decimal() {
-    // F-0004: value wider than 16 bytes triggers the arbitrary-precision
-    // decimal path (previously hex fallback). 17-byte little-endian value:
+    // A value wider than 16 bytes uses arbitrary-precision decimal.
+    // This 17-byte little-endian value represents 2^128:
     // bytes [0]*16 ++ [1] encodes 256^16 = 2^128 = 340282366920938463463374607431768211456.
     // Verified: `math:pow(2, 128)` in Erlang shell.
     let mut digits = vec![0u8; 16];
