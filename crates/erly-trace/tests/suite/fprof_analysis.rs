@@ -35,6 +35,7 @@
 //!   - foo/0: cnt=1, own=30µs, acc=30µs
 //!   - bar/0: cnt=1, own=50µs, acc=50µs
 
+use erly_etf::Term;
 use erly_symbols::{Atom, Mfa, Pid};
 use erly_trace::events::Timestamp;
 use erly_trace::fprof::{FprofAnalysis, FprofEvent, FprofMfaArgs};
@@ -1112,4 +1113,450 @@ proptest! {
             prop_assert_eq!(timing.own, expected_own);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp unit policy: monotonic events advance state but contribute no
+// OWN/ACC time (module doc; native monotonic units are not microseconds)
+// ---------------------------------------------------------------------------
+
+fn mono(t: i64) -> Timestamp {
+    Timestamp::Monotonic(t)
+}
+
+#[test]
+fn monotonic_timestamps_contribute_no_own_or_acc() {
+    let foo = mfa("m", "foo", 0);
+    let events = vec![
+        FprofEvent::Call {
+            pid: pid(),
+            callee: foo.clone(),
+            caller: None,
+            timestamp: mono(0),
+        },
+        FprofEvent::Call {
+            pid: pid(),
+            callee: mfa("m", "bar", 0),
+            caller: Some(foo.clone()),
+            timestamp: mono(1_000_000),
+        },
+        FprofEvent::ReturnTo {
+            pid: pid(),
+            target: None,
+            timestamp: mono(2_000_000),
+        },
+    ];
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
+    let foo_t = analysis.mfa(&foo).expect("foo must appear");
+    assert_eq!(foo_t.cnt, 1, "cnt must still advance");
+    assert_eq!(foo_t.own, 0, "no OWN from native-unit deltas");
+    assert_eq!(foo_t.acc, 0, "no ACC from native-unit deltas");
+    let bar = mfa("m", "bar", 0);
+    let bar_t = analysis.mfa(&bar).expect("bar must appear");
+    assert_eq!(bar_t.own, 0);
+    assert_eq!(bar_t.acc, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Cumulative clock overflow policy: saturate at i64 bounds
+// ---------------------------------------------------------------------------
+
+fn now(mega: u32, micro: u32) -> Timestamp {
+    Timestamp::NowStyle {
+        mega_seconds: mega,
+        seconds: 0,
+        micro_seconds: micro,
+    }
+}
+
+#[test]
+fn cumulative_own_saturates_instead_of_overflowing() {
+    // One interval whose delta saturates delta_to at i64::MAX (the full
+    // u32 component range exceeds i64 microseconds), then a further
+    // positive charge on the same clock: the aggregate must saturate,
+    // not panic (overflow checks are on in the test profile) or wrap.
+    let foo = mfa("m", "foo", 0);
+    let bar = mfa("m", "bar", 0);
+    let far = Timestamp::NowStyle {
+        mega_seconds: u32::MAX,
+        seconds: u32::MAX,
+        micro_seconds: 999_999,
+    };
+    let events = vec![
+        FprofEvent::Call {
+            pid: pid(),
+            callee: foo.clone(),
+            caller: None,
+            timestamp: now(0, 0),
+        },
+        // own(foo) = i64::MAX after the saturating delta.
+        FprofEvent::ReturnTo {
+            pid: pid(),
+            target: None,
+            timestamp: far,
+        },
+        // Re-enter foo and displace it again: one more positive charge
+        // lands on the already-maximal clock.
+        FprofEvent::Call {
+            pid: pid(),
+            callee: foo.clone(),
+            caller: None,
+            timestamp: now(1, 0),
+        },
+        FprofEvent::Call {
+            pid: pid(),
+            callee: bar.clone(),
+            caller: Some(foo.clone()),
+            timestamp: now(1, 1),
+        },
+    ];
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
+    assert_eq!(analysis.mfa(&foo).expect("foo").own, i64::MAX);
+    assert_eq!(
+        analysis.mfa(&bar).expect("bar").own,
+        0,
+        "running at trace end"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Spawned: seed the child's initial MFA stack and counted suspend level
+// (fprof.erl trace_spawn/5 at lib/tools/src/fprof.erl:2864-2879)
+// ---------------------------------------------------------------------------
+
+fn spawned(pid: Pid, init: Mfa, t: u32) -> FprofEvent {
+    FprofEvent::Spawned {
+        pid,
+        parent: pid2(),
+        init: FprofMfaArgs::Arity(init),
+        timestamp: ts(t),
+    }
+}
+
+fn in_ev(pid: Pid, mfa: Option<Mfa>, t: u32) -> FprofEvent {
+    FprofEvent::In {
+        pid,
+        mfa,
+        timestamp: ts(t),
+    }
+}
+
+#[test]
+fn spawned_seeds_initial_stack_and_first_in_charges_the_interval() {
+    // OTP trace_spawn puts [[{init, TS}]] and pushes a counted suspend
+    // level; the child's first scheduling-in then unwinds from suspension
+    // and charges the elapsed interval as ACC to the init function.
+    let child = Pid::new(Atom::known("nonode@nohost"), 9, 0, 1);
+    let init = mfa("m", "worker", 0);
+    let events = vec![
+        spawned(child.clone(), init.clone(), 100),
+        in_ev(child.clone(), Some(init.clone()), 150),
+        FprofEvent::Call {
+            pid: child.clone(),
+            callee: init.clone(),
+            caller: None,
+            timestamp: ts(200),
+        },
+        FprofEvent::Exit {
+            pid: child,
+            reason: Term::Atom(Atom::known("normal")),
+            timestamp: ts(300),
+        },
+    ];
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
+    let init_t = analysis.mfa(&init).expect("init must appear");
+    assert_eq!(init_t.cnt, 1, "the first call counts the callee once");
+    // The first call re-pushes with FirstInTS (150), so the entry keeps
+    // its scheduling-in timestamp and own runs 150 -> 300.
+    assert_eq!(init_t.own, 150);
+    assert_eq!(init_t.acc, 200, "(0->150) + (150->300)");
+    let suspend = analysis.pseudo("suspend").expect("suspend must appear");
+    assert_eq!(suspend.cnt, 1, "trace_spawn pushes a counted suspend level");
+}
+
+#[test]
+fn second_spawn_notification_for_tracked_pid_is_ignored() {
+    // fprof.erl trace_spawn: "we do not know the order so we just ignore
+    // the second event that comes". A duplicate notification must not
+    // double-count the suspend level.
+    let child = Pid::new(Atom::known("nonode@nohost"), 9, 0, 1);
+    let init = mfa("m", "worker", 0);
+    let events = vec![
+        spawned(child.clone(), init.clone(), 100),
+        spawned(child.clone(), init.clone(), 101),
+        in_ev(child.clone(), Some(init.clone()), 150),
+        FprofEvent::Call {
+            pid: child.clone(),
+            callee: init.clone(),
+            caller: None,
+            timestamp: ts(200),
+        },
+        FprofEvent::Exit {
+            pid: child,
+            reason: Term::Atom(Atom::known("normal")),
+            timestamp: ts(300),
+        },
+    ];
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
+    let suspend = analysis.pseudo("suspend").expect("suspend must appear");
+    assert_eq!(suspend.cnt, 1, "the second notification is ignored");
+    let init_t = analysis.mfa(&init).expect("init must appear");
+    assert_eq!(
+        init_t.acc, 200,
+        "interval charged once, from the first spawn"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// trace_call multi-level residual: a defined CP is introduced into the
+// current level and the callee is always pushed
+// (fprof.erl:2676-2696, `[_ | _]` arm)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn residual_multilevel_call_introduces_cp_and_pushes_callee() {
+    // Setup: a three-level stack whose front is `b`, second `a`, and CP =
+    // `deep` present only on the third level. None of the specific
+    // patterns match (CP is not at the front or second level, and the
+    // Func0/Func0/CP triple does not apply), so the `[_ | _]` residual
+    // arm fires: OTP shoves CP into the current level and THEN pushes
+    // the callee as a new top level.
+    let b = mfa("m", "b", 0);
+    let a = mfa("m", "a", 0);
+    let deep = mfa("m", "deep", 0);
+    let callee = mfa("m", "callee", 0);
+    let events = vec![
+        FprofEvent::Call {
+            pid: pid(),
+            callee: deep.clone(),
+            caller: None,
+            timestamp: ts(0),
+        },
+        FprofEvent::Call {
+            pid: pid(),
+            callee: a.clone(),
+            caller: Some(deep.clone()),
+            timestamp: ts(10),
+        },
+        FprofEvent::Call {
+            pid: pid(),
+            callee: b.clone(),
+            caller: Some(a.clone()),
+            timestamp: ts(20),
+        },
+        // CP = deep sits on the third level only: residual arm.
+        FprofEvent::Call {
+            pid: pid(),
+            callee: callee.clone(),
+            caller: Some(deep.clone()),
+            timestamp: ts(30),
+        },
+    ];
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
+    // OTP introduces CP into the current level (trace_call_shove charges
+    // CNT for it) and then pushes the callee as a new top level
+    // (trace_call_push charges CNT for it).
+    let callee_t = analysis.mfa(&callee).expect("callee must appear");
+    assert_eq!(callee_t.cnt, 1, "callee pushed with CNT");
+    let deep_t = analysis.mfa(&deep).expect("deep must appear");
+    assert_eq!(
+        deep_t.cnt, 2,
+        "CP introduced into the current level with CNT"
+    );
+    // `b` was displaced by the callee level, so it charged OWN up to T=30.
+    let b_t = analysis.mfa(&b).expect("b must appear");
+    assert_eq!(b_t.own, 10, "b own from ts(20) to ts(30)");
+}
+
+// ---------------------------------------------------------------------------
+// exception_from heuristic: an exception naming a function that is not on
+// the stack must not clear the stack
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exception_from_unknown_frame_leaves_stack_intact() {
+    let foo = mfa("m", "foo", 0);
+    let ghost = mfa("m", "ghost", 0);
+    let events = vec![
+        FprofEvent::Call {
+            pid: pid(),
+            callee: foo.clone(),
+            caller: None,
+            timestamp: ts(0),
+        },
+        FprofEvent::ExceptionFrom {
+            pid: pid(),
+            mfa: ghost,
+            class: erly_trace::events::ExceptionClass::Throw,
+            value: Term::Atom(Atom::known("stop")),
+            timestamp: ts(10),
+        },
+        // foo keeps running: the next event must charge the full interval.
+        FprofEvent::ReturnTo {
+            pid: pid(),
+            target: None,
+            timestamp: ts(50),
+        },
+    ];
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
+    let foo_t = analysis.mfa(&foo).expect("foo must appear");
+    assert_eq!(foo_t.cnt, 1);
+    assert_eq!(
+        foo_t.own, 50,
+        "the stack was not cleared by the ghost exception"
+    );
+    assert_eq!(foo_t.acc, 50);
+}
+
+// ---------------------------------------------------------------------------
+// Re-spawn after exit re-seeds spawn initialization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn respawn_after_exit_reseeds_spawn_initialization() {
+    // After an exit retires the pid's stack and spawn-initialization
+    // counter, a NEW spawn notification for the same pid re-seeds both
+    // (init_cnt back to 2 and a fresh counted suspend level), so the
+    // spawned-first-call arm fires again for the second lifetime exactly
+    // as it did for the first.
+    let child = Pid::new(Atom::known("nonode@nohost"), 9, 0, 1);
+    let init = mfa("m", "worker", 0);
+    let events = vec![
+        spawned(child.clone(), init.clone(), 0),
+        in_ev(child.clone(), Some(init.clone()), 10),
+        FprofEvent::Call {
+            pid: child.clone(),
+            callee: init.clone(),
+            caller: None,
+            timestamp: ts(20),
+        },
+        FprofEvent::Exit {
+            pid: child.clone(),
+            reason: Term::Atom(Atom::known("normal")),
+            timestamp: ts(30),
+        },
+        spawned(child.clone(), init.clone(), 40),
+        in_ev(child.clone(), Some(init.clone()), 50),
+        FprofEvent::Call {
+            pid: child.clone(),
+            callee: init.clone(),
+            caller: None,
+            timestamp: ts(60),
+        },
+        FprofEvent::Exit {
+            pid: child,
+            reason: Term::Atom(Atom::known("normal")),
+            timestamp: ts(70),
+        },
+    ];
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
+    let init_t = analysis.mfa(&init).expect("init must appear");
+    assert_eq!(init_t.cnt, 2);
+    // Per lifetime: ACC (0->10)=10 + (10->30)=20 + (40->50)=10 + (50->70)=20.
+    assert_eq!(init_t.acc, 60);
+    assert_eq!(init_t.own, 40);
+    let suspend = analysis.pseudo("suspend").expect("suspend must appear");
+    assert_eq!(suspend.cnt, 2, "one counted suspend push per spawn");
+}
+
+// ---------------------------------------------------------------------------
+// Differential oracle: the spawn fixture aggregate must match what OTP's
+// own fprof analyzer reports for the same bytes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spawn_fixture_aggregate_matches_otp_fprof_analyse() {
+    // Oracle produced with pinned OTP 29.1.2:
+    //   ok = fprof:profile([{file, "spawn-events/fprof.trace"}]),
+    //   ok = fprof:analyse([{dest, Out}, {totals, true}, {callers, true},
+    //                       no_details]).
+    // Its totals row is `[{totals, 109, 0.244, 0.201}]` (CNT, trace span
+    // in ms, OWN in ms; the docs define totals ACC as the span from first
+    // to last timestamp), and the suspend row is
+    // `{ suspend, 8, 0.475, 0.000}`. Before the spawn seeding fix the
+    // suspend count missed one counted push per spawned child.
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fprof/spawn-events/fprof.trace");
+    let bytes = std::fs::read(&path).expect("reading spawn fixture");
+    let events = erly_trace::fprof::parse(&bytes).expect("decoding spawn fixture");
+
+    // Trace span (totals ACC): first to last event timestamp.
+    let span_us = span_microseconds(&events);
+    assert_eq!(span_us, 244, "totals ACC: 0.244 ms");
+
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
+
+    let suspend = analysis.pseudo("suspend").expect("suspend must appear");
+    assert_eq!(
+        suspend.cnt, 8,
+        "suspend CNT: one counted push per spawn and out"
+    );
+    assert_eq!(suspend.acc, 475, "suspend ACC: 0.475 ms");
+    assert_eq!(suspend.own, 0, "suspend OWN: 0.000 ms");
+
+    let mut mfa_cnt = 0u64;
+    let mut own_us = 0i64;
+    for (_, timing) in analysis.iter_mfa() {
+        mfa_cnt += timing.cnt;
+        own_us += timing.own;
+    }
+    assert_eq!(
+        mfa_cnt, 101,
+        "totals CNT 109 = 101 function calls + 8 suspend"
+    );
+    assert_eq!(own_us, 201, "totals OWN: 0.201 ms");
+}
+
+fn span_microseconds(events: &[FprofEvent]) -> i64 {
+    fn ts_of(e: &FprofEvent) -> Option<&Timestamp> {
+        match e {
+            FprofEvent::Call { timestamp, .. }
+            | FprofEvent::ReturnTo { timestamp, .. }
+            | FprofEvent::In { timestamp, .. }
+            | FprofEvent::Out { timestamp, .. }
+            | FprofEvent::GcStart { timestamp, .. }
+            | FprofEvent::GcEnd { timestamp, .. }
+            | FprofEvent::ExceptionFrom { timestamp, .. }
+            | FprofEvent::Exit { timestamp, .. }
+            | FprofEvent::Spawned { timestamp, .. } => Some(timestamp),
+            FprofEvent::Drop { .. } | FprofEvent::Unknown { .. } => None,
+        }
+    }
+    let first = events.iter().find_map(ts_of);
+    let last = events.iter().rev().find_map(ts_of);
+    match (first, last) {
+        (Some(a), Some(b)) => a.delta_to(b).unwrap_or(0).max(0),
+        _ => 0,
+    }
+}
+
+#[test]
+fn unknown_first_in_charges_the_scheduling_interval() {
+    // A process first seen as an `In` with an unknown running function
+    // (zero payload) seeds the undefined frame at the event timestamp
+    // (fprof.erl trace_handler maps `0` to `undefined`; trace_in seeds
+    // `[{undefined, TS}]`). The exit then charges the elapsed interval
+    // as that frame's OWN; without the seed the interval is lost.
+    let events = vec![
+        in_ev(pid(), None, 0),
+        FprofEvent::Exit {
+            pid: pid(),
+            reason: Term::Atom(Atom::known("normal")),
+            timestamp: ts(10),
+        },
+    ];
+    let analysis = FprofAnalysis::compute(&events)
+        .expect("well-formed trace events must not produce inconsistent state");
+    let undefined = analysis
+        .pseudo("undefined")
+        .expect("the undefined frame must appear");
+    assert_eq!(undefined.own, 10, "0 -> 10 charged to the seeded frame");
 }

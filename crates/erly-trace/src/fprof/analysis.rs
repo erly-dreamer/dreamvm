@@ -27,15 +27,19 @@
 //!
 //! ## Pseudo-functions
 //!
-//! fprof inserts two pseudo-functions into the table:
+//! fprof inserts pseudo-function entries into the table:
 //! - **`suspend`** represents time a process spent descheduled
-//!   (`out`/`in` pairs). OWN is always zero because the process was
+//!   (`out`/`in` pairs, plus the initial level `trace_spawn` pushes for
+//!   a spawned child). OWN is always zero because the process was
 //!   not running.
 //! - **`garbage_collect`** represents time spent in GC (`gc_*_start` /
 //!   `gc_*_end` pairs). OWN equals ACC.
+//! - **`undefined`** represents intervals a process ran in a function
+//!   the tracer could not identify (`trace_in` with a zero payload;
+//!   fprof seeds `[{undefined, TS}]` the same way).
 //!
 //! Access pseudo-function entries with [`FprofAnalysis::pseudo`] using
-//! the names `"suspend"` and `"garbage_collect"`.
+//! the names `"suspend"`, `"garbage_collect"`, and `"undefined"`.
 //!
 //! ## Scope
 //!
@@ -58,7 +62,7 @@ use crate::events::Timestamp;
 use erly_symbols::{Mfa, Pid};
 
 use crate::fprof::error::FprofAnalysisError;
-use crate::fprof::event::FprofEvent;
+use crate::fprof::event::{FprofEvent, FprofMfaArgs};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -99,7 +103,8 @@ impl FprofAnalysis {
     }
 
     /// Return the timing for a pseudo-function by name
-    /// (`"suspend"` or `"garbage_collect"`), if it appeared.
+    /// (`"suspend"`, `"garbage_collect"`, or `"undefined"`), if it
+    /// appeared.
     pub fn pseudo(&self, name: &str) -> Option<&MfaTiming> {
         self.pseudo.get(name)
     }
@@ -122,7 +127,9 @@ impl FprofAnalysis {
     ///
     /// Events that cannot contribute timing (non-NowStyle timestamps,
     /// `Drop`, `Unknown`) are skipped gracefully; CNT is still updated
-    /// where appropriate.
+    /// where appropriate. Intervals spanning a `Drop` are charged as if
+    /// uninterrupted, so timing is approximate when the input contains
+    /// [`FprofEvent::Drop`].
     ///
     /// # Errors
     ///
@@ -145,12 +152,18 @@ impl FprofAnalysis {
 // Internal state machine
 // ---------------------------------------------------------------------------
 
-/// A stack entry: either a real MFA or one of the two pseudo-functions.
+/// A stack entry: either a real MFA, one of the two pseudo-functions, or
+/// the unknown running function (`trace_in` with a zero payload).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum StackEntry {
     Mfa(Mfa),
     Suspend,
     GarbageCollect,
+    /// OTP seeds `[{undefined, TS}]` when a process's first scheduling-in
+    /// carries a zero payload (fprof.erl trace_handler maps `0` to
+    /// `undefined` and trace_in seeds the stack with it). Clocks charged
+    /// to it are published as the `"undefined"` pseudo-function.
+    Undefined,
 }
 
 impl StackEntry {
@@ -198,6 +211,46 @@ struct RawClocks {
     cnt: u64,
     own: i64,
     acc: i64,
+}
+
+/// The initial-call MFA of a spawn record, in arity form as OTP's
+/// `trace_spawn` builds it (`{M, F, length(Args)}`).
+fn init_mfa_of(init: &FprofMfaArgs) -> Mfa {
+    match init {
+        FprofMfaArgs::Arity(mfa) => mfa.clone(),
+        FprofMfaArgs::Args {
+            module,
+            function,
+            args,
+        } => Mfa {
+            module: module.clone(),
+            function: function.clone(),
+            arity: args.len() as u32,
+        },
+    }
+}
+
+/// Elapsed microseconds between two timestamps under the module's unit
+/// policy: only `NowStyle` pairs carry microseconds (OTP fprof always
+/// records with the `timestamp` flag), and a single interval saturates
+/// at the `i64` bounds rather than overflowing.
+fn timed_delta_us(from: &Timestamp, to: &Timestamp) -> i64 {
+    match (from, to) {
+        (Timestamp::NowStyle { .. }, Timestamp::NowStyle { .. }) => {
+            from.delta_to(to).unwrap_or(0).max(0)
+        }
+        _ => 0,
+    }
+}
+
+/// A stack entry name for typed error diagnostics.
+fn stack_entry_name(entry: &StackEntry) -> &'static str {
+    match entry {
+        StackEntry::Suspend => "suspend",
+        StackEntry::GarbageCollect => "garbage_collect",
+        StackEntry::Undefined => "undefined",
+        StackEntry::Mfa(_) => "mfa",
+    }
 }
 
 impl AnalysisState {
@@ -302,13 +355,30 @@ impl AnalysisState {
                 self.record_ts(timestamp);
                 self.trace_exit(pid, timestamp);
             }
-            FprofEvent::Spawned { pid, .. } => {
-                // Initialise init_cnt=2 for the spawned process
-                // (fprof.erl:1427, 2864-2874).  The init_cnt=2 arm in
-                // trace_call (fprof.erl:2617-2627) uses the FirstInTS
-                // from the spawn-created stack entry rather than the
-                // call event's own timestamp.
-                self.proc_init_cnt.insert(pid.clone(), 2);
+            FprofEvent::Spawned {
+                pid,
+                init,
+                timestamp,
+                ..
+            } => {
+                // OTP trace_spawn (fprof.erl:2864-2879): the first spawn
+                // notification seeds the child's initial MFA stack
+                // `[[{init, TS}]]` and pushes a counted suspend level on
+                // top (trace_call_push), so the child's first
+                // scheduling-in unwinds from suspension and charges the
+                // initial elapsed interval. The proc record it inserts
+                // carries init_cnt = 2 (fprof.erl:1427), consumed by the
+                // spawned-first-call arm in trace_call. A second
+                // spawn/spawned notification for a pid that already has a
+                // stack is ignored ("we do not know the order so we just
+                // ignore the second event that comes").
+                if !self.stacks.contains_key(pid) {
+                    self.proc_init_cnt.insert(pid.clone(), 2);
+                    let init_mfa = init_mfa_of(init);
+                    let mut stack = vec![vec![(StackEntry::Mfa(init_mfa), timestamp.clone())]];
+                    self.call_push(StackEntry::Suspend, timestamp, &mut stack);
+                    self.stacks.insert(pid.clone(), stack);
+                }
             }
             // Drop, Unknown: no timing contribution.
             _ => {}
@@ -352,8 +422,9 @@ impl AnalysisState {
         // For all other cases (normal function or gc), charge the elapsed delta
         // as OWN to the front entry. The gc-OWN=ACC finalization happens in
         // `into_analysis` by overwriting own with acc for GarbageCollect.
-        let delta = ts0.delta_to(ts_now).unwrap_or(0).max(0);
-        self.clocks.entry(entry.clone()).or_default().own += delta;
+        let delta = timed_delta_us(ts0, ts_now);
+        let clocks = self.clocks.entry(entry.clone()).or_default();
+        clocks.own = clocks.own.saturating_add(delta);
     }
 
     // ------------------------------------------------------------------
@@ -567,25 +638,17 @@ impl AnalysisState {
                     self.call_shove(new_entry, ts, &mut s);
                     s
                 } else {
-                    // Multi-level case (fprof.erl:2676-2696).
-                    let cp_in_stack = cp
-                        .as_ref()
-                        .map(|c| s.iter().any(|level| level.iter().any(|(e, _)| e == c)))
-                        .unwrap_or(false);
-
-                    if cp_in_stack {
-                        // CP found deep in stack: tail recursive, shove.
-                        self.call_shove(new_entry, ts, &mut s);
-                        s
-                    } else if let Some(cp_entry) = &cp {
-                        // CP not found anywhere; shove CP into current level
-                        // first (fprof.erl:2689-2692), then push callee.
-                        //
-                        // OTP calls init_log(Table, Proc, CP) at fprof.erl:2689
-                        // BEFORE calling init_log(Table, Proc, Func) at 2691.
-                        // This is the only branch in trace_call that calls init_log
-                        // twice.  Apply the second decrement here to mirror OTP's
-                        // fprof.erl:2688-2696 exactly.
+                    // Multi-level case (fprof.erl:2676-2696). OTP's
+                    // residual arm does not search the stack at all: a
+                    // defined CP is introduced into the current level
+                    // (trace_call_shove, charging CNT for the caller) and
+                    // the callee is ALWAYS pushed as a new top level; an
+                    // undefined CP means the whole call stack is invalid
+                    // and is wasted before the callee push.
+                    if let Some(cp_entry) = &cp {
+                        // OTP calls init_log(Table, Proc, CP) at
+                        // fprof.erl:2689 BEFORE init_log(Table, Func) at
+                        // 2691 -- the only arm that decrements twice.
                         if let Some(n) = self.proc_init_cnt.get_mut(pid)
                             && *n > 0
                         {
@@ -889,8 +952,9 @@ impl AnalysisState {
 
             let (entry, started_at) = &stack[target_level][target_entry];
             if charged.insert(entry) {
-                let delta = started_at.delta_to(ts).unwrap_or(0).max(0);
-                self.clocks.entry(entry.clone()).or_default().acc += delta;
+                let delta = timed_delta_us(started_at, ts);
+                let clocks = self.clocks.entry(entry.clone()).or_default();
+                clocks.acc = clocks.acc.saturating_add(delta);
             }
 
             for level_index in (0..=target_level).rev() {
@@ -901,8 +965,9 @@ impl AnalysisState {
                 };
                 for (entry, started_at) in stack[level_index][..end].iter().rev() {
                     if charged.insert(entry) {
-                        let delta = started_at.delta_to(ts).unwrap_or(0).max(0);
-                        self.clocks.entry(entry.clone()).or_default().acc += delta;
+                        let delta = timed_delta_us(started_at, ts);
+                        let clocks = self.clocks.entry(entry.clone()).or_default();
+                        clocks.acc = clocks.acc.saturating_add(delta);
                     }
                 }
             }
@@ -911,8 +976,9 @@ impl AnalysisState {
             for level in stack.iter().rev() {
                 for (entry, started_at) in level.iter().rev() {
                     if charged.insert(entry) {
-                        let delta = started_at.delta_to(ts).unwrap_or(0).max(0);
-                        self.clocks.entry(entry.clone()).or_default().acc += delta;
+                        let delta = timed_delta_us(started_at, ts);
+                        let clocks = self.clocks.entry(entry.clone()).or_default();
+                        clocks.acc = clocks.acc.saturating_add(delta);
                     }
                 }
             }
@@ -991,13 +1057,18 @@ impl AnalysisState {
         // the `In` and the first `Call`.
         let mut slot = self.take_stack(pid);
         if slot.stack.is_empty() {
-            if let Some(m) = mfa {
-                let entry = StackEntry::Mfa(m.clone());
-                slot.stack = vec![vec![(entry, ts.clone())]];
-                self.put_stack(slot);
-            } else if slot.was_present {
-                self.put_stack(slot);
-            }
+            // OTP seeds the stack with the `in` payload function even when
+            // it cannot identify one: fprof.erl trace_handler maps a zero
+            // payload to `undefined` and trace_in seeds `[{undefined, TS}]`
+            // (fprof.erl:2920-2929). Without a seed the scheduling-in
+            // timestamp is lost and a later call takes the different
+            // empty-stack branch, charging the interval to nothing.
+            let entry = match mfa {
+                Some(m) => StackEntry::Mfa(m.clone()),
+                None => StackEntry::Undefined,
+            };
+            slot.stack = vec![vec![(entry, ts.clone())]];
+            self.put_stack(slot);
             return Ok(());
         }
 
@@ -1014,11 +1085,7 @@ impl AnalysisState {
         if !top_is_suspend {
             let top_name = slot.stack[0]
                 .first()
-                .map(|(e, _)| match e {
-                    StackEntry::Suspend => "suspend",
-                    StackEntry::GarbageCollect => "garbage_collect",
-                    StackEntry::Mfa(_) => "mfa",
-                })
+                .map(|(e, _)| stack_entry_name(e))
                 .unwrap_or("empty");
             return Err(FprofAnalysisError::InconsistentTrace {
                 pid: pid.clone(),
@@ -1115,11 +1182,7 @@ impl AnalysisState {
         if !top_is_gc {
             let top_name = slot.stack[0]
                 .first()
-                .map(|(e, _)| match e {
-                    StackEntry::Suspend => "suspend",
-                    StackEntry::GarbageCollect => "garbage_collect",
-                    StackEntry::Mfa(_) => "mfa",
-                })
+                .map(|(e, _)| stack_entry_name(e))
                 .unwrap_or("empty");
             return Err(FprofAnalysisError::InconsistentTrace {
                 pid: pid.clone(),
@@ -1166,12 +1229,19 @@ impl AnalysisState {
             return Ok(());
         }
 
-        // Find `mfa` in the stack and determine what's below it.
+        // Find `mfa` in the stack and determine what's below it. When the
+        // exception names a function that is not on the stack, leave the
+        // stack untouched: unwinding "to nowhere" would clear an otherwise
+        // active stack and charge every frame to the wrong interval. A
+        // matched bottom frame (no lower function) still unwinds the whole
+        // stack, mirroring "return to nowhere" for a frame that did run.
         let mfa_entry = StackEntry::Mfa(mfa.clone());
+        let mut matched = false;
         let mut below: Option<Mfa> = None;
         'outer: for (level_idx, level) in stack.iter().enumerate() {
             for (entry, _) in level.iter() {
                 if entry == &mfa_entry {
+                    matched = true;
                     // Look for the function in the level below.
                     if let Some(next_level) = stack.get(level_idx + 1) {
                         below = next_level.first().and_then(|(e, _)| match e {
@@ -1183,12 +1253,22 @@ impl AnalysisState {
                 }
             }
         }
+        if !matched {
+            return Ok(());
+        }
 
         // Return to whatever was below mfa (or to nowhere if mfa was the bottom).
         self.trace_return_to(pid, below.as_ref(), ts)
     }
 
     fn trace_exit(&mut self, pid: &Pid, ts: &Timestamp) {
+        // The spawn-initialization counter is initialization-only state:
+        // a missing entry and a zero entry behave identically in call
+        // processing, so retire it with the process — unconditionally,
+        // before the stack lookup, so an exit without a stack still
+        // retires stale state and per-exit memory stays bounded by the
+        // live population.
+        self.proc_init_cnt.remove(pid);
         let Some((_key, stack)) = self.stacks.remove_entry(pid) else {
             return;
         };
@@ -1249,8 +1329,8 @@ impl AnalysisState {
                         own: 0,
                     });
                     e.cnt += timing.cnt;
-                    e.acc += timing.acc;
-                    e.own += timing.own;
+                    e.acc = e.acc.saturating_add(timing.acc);
+                    e.own = e.own.saturating_add(timing.own);
                 }
                 StackEntry::Suspend => {
                     let e = out.pseudo.entry("suspend").or_insert(MfaTiming {
@@ -1259,7 +1339,7 @@ impl AnalysisState {
                         own: 0,
                     });
                     e.cnt += timing.cnt;
-                    e.acc += timing.acc;
+                    e.acc = e.acc.saturating_add(timing.acc);
                     // suspend OWN = 0 (fprof.erl:3036-3037): already 0.
                     e.own += 0;
                 }
@@ -1270,9 +1350,22 @@ impl AnalysisState {
                         own: 0,
                     });
                     e.cnt += timing.cnt;
-                    e.acc += timing.acc;
+                    e.acc = e.acc.saturating_add(timing.acc);
                     // gc OWN = ACC (fprof.erl:302-304).
                     e.own = e.acc;
+                }
+                StackEntry::Undefined => {
+                    // OTP's report carries the unknown running function as
+                    // an `undefined` entry; publish its clocks the same way
+                    // so reported time stays complete.
+                    let e = out.pseudo.entry("undefined").or_insert(MfaTiming {
+                        cnt: 0,
+                        acc: 0,
+                        own: 0,
+                    });
+                    e.cnt += timing.cnt;
+                    e.acc = e.acc.saturating_add(timing.acc);
+                    e.own = e.own.saturating_add(timing.own);
                 }
             }
         }
