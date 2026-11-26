@@ -44,6 +44,21 @@ use crate::{DistEvent, DistMessage, PreparedDistFrame};
 /// Prepared output is separately documented on
 /// [`Self::on_outbound_prepared`] and remains segmented there.
 ///
+/// # Length-cap exclusion
+///
+/// A frame rejected for exceeding `MAX_FRAME_LEN` is *not* delivered to the
+/// observer: its declared frame length is rejected at the header check before
+/// the body is parsed. A recorder reasoning "I see every BadFrame" should know
+/// this one decode-error shape is the exception.
+///
+/// # Callback panic policy
+///
+/// `on_inbound`, `on_outbound`, and `on_outbound_tick` run directly in the
+/// `feed_bytes` / `send` call stack, so a panic from them propagates to that
+/// caller. `on_outbound_prepared` runs at the adapter's frame-admission
+/// boundary instead, and its unwinding is contained there: the frame and the
+/// connection are unaffected, and later callbacks still fire.
+///
 /// `Send + Sync` because a `Connection` may be moved across threads and a
 /// recorder typically shares its buffer with a reader elsewhere; wrap an
 /// observer in `Arc` to share it.
@@ -84,8 +99,3 @@ pub trait TrafficObserver: Send + Sync {
         let _ = bytes;
     }
 }
-
-// NB: a frame rejected for exceeding `MAX_FRAME_LEN` is *not* delivered to the
-// observer -- only the 4-byte length prefix has been read at that point, so
-// there is no frame body to hand over. A recorder reasoning "I see every
-// BadFrame" should know this one decode-error shape is the exception.

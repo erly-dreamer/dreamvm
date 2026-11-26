@@ -1351,11 +1351,12 @@ impl Rpc {
     /// becomes `NodeDown`. **`Ready` entries are preserved**, however: a
     /// reply that has already arrived is still delivered to its caller
     /// even though the connection then closed in the same event batch.
-    /// This mirrors OTP's `gen:call`: the `do_call` receive selects the
-    /// reply arm before the `{'DOWN', _, _, _, noconnection}` arm, and
-    /// `demonitor(Mref, [flush])` purges the latent DOWN, so a reply the
-    /// remote computed and sent is never lost to a simultaneous nodedown.
-    /// Draining a `Ready` entry here would silently discard such a reply.
+    /// This mirrors OTP's `gen:call`: a `receive` matches mailbox messages
+    /// in arrival order, so a reply that landed before the
+    /// `{'DOWN', _, _, _, noconnection}` message is selected first, and the
+    /// reply arm's `demonitor(Mref, [flush])` then purges the latent DOWN
+    /// (OTP 29.1.2 `gen.erl` `do_call`). Draining a `Ready` entry here
+    /// would silently discard that already observed reply.
     ///
     /// Cancelled calls are not present in the map (cancel removes the entry
     /// entirely), so they do not appear in the returned ids.

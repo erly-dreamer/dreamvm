@@ -566,8 +566,9 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// resolves the `Rpc` state machine via `Rpc::on_disconnect` and notifies
     /// all still-pending wakers with [`CallOutcome::Closed`] carrying the
     /// resolved nodedown reason. A reply that already arrived and raced the
-    /// close is still delivered as [`CallOutcome::Reply`] (reply-wins, as in
-    /// OTP `gen:call`'s reply arm selected before a `noconnection` DOWN).
+    /// close is still delivered as [`CallOutcome::Reply`] (reply-wins: OTP
+    /// `gen:call` matches mailbox messages in arrival order, so a reply that
+    /// landed before the `noconnection` DOWN is observed first).
     /// The driver then returns [`StepResult::Closed`] or
     /// [`StepResult::AdapterError`].
     ///

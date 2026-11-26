@@ -103,8 +103,8 @@ fn drive_inner<A: Adapter>(
             // A reply may have landed in the adapter's inbound buffer
             // during the previous iteration's send drain; drain it once
             // more before declaring Timeout. Mirrors gen.erl do_call,
-            // which selects the reply arm in the same receive that
-            // observes the timeout.
+            // whose timeout branch performs one final reply-only
+            // receive before exiting.
             return finalize_on_deadline(adapter, rpc, pending_id);
         }
         let events = adapter
@@ -114,12 +114,12 @@ fn drive_inner<A: Adapter>(
             rpc.on_event(ev);
         }
         // A reply that arrived wins over a connection close in the same event
-        // batch. OTP's `gen:call` selects the reply arm before the
-        // `noconnection` DOWN and `demonitor(flush)` purges the DOWN
-        // (`gen.erl` do_call), so a reply the remote computed and sent is
-        // delivered even when the link drops simultaneously. `on_disconnect`
-        // preserves `Ready` entries for exactly this reason, so poll our
-        // pending id BEFORE the close short-circuit below.
+        // batch. OTP's `gen:call` matches mailbox messages in arrival order,
+        // so a reply that landed before the `noconnection` DOWN is selected
+        // first and its arm's `demonitor(flush)` purges the DOWN
+        // (`gen.erl` do_call). `on_disconnect` preserves `Ready` entries for
+        // exactly this reason, so poll our pending id BEFORE the close
+        // short-circuit below.
         match rpc.poll(pending_id) {
             Status::Ready(reply) => return Ok(reply),
             // Drained by `on_event(Closed) -> on_disconnect`: no reply arrived.
@@ -141,8 +141,8 @@ fn drive_inner<A: Adapter>(
             // Same race as the top-of-loop branch: the peer's reply may
             // have arrived in the OS receive buffer while the auto-reply
             // drain was running. Drain it before declaring Timeout, the
-            // same way gen.erl do_call selects the reply arm in the same
-            // receive that observes the timeout.
+            // same way gen.erl do_call's timeout branch performs one
+            // final reply-only receive.
             return finalize_on_deadline(adapter, rpc, pending_id);
         }
     }
@@ -153,9 +153,9 @@ fn drive_inner<A: Adapter>(
 /// A reply the peer already sent may be sitting in the OS receive buffer when
 /// the deadline fires: between the previous `poll` and the deadline check, the
 /// peer's reply can land while the loop is inside `take_outbound` /
-/// `adapter.send`. OTP's `gen:call` (gen.erl `do_call/4`) avoids this race by
-/// selecting the reply arm in the same `receive` that observes the timeout, so
-/// a reply the remote already computed is never lost to a coincident deadline.
+/// `adapter.send`. OTP's `gen:call` (gen.erl `do_call/4`) avoids this race
+/// with a final reply-only `receive` in its timeout branch, so a reply that
+/// raced the deadline is still returned.
 ///
 /// One non-blocking `poll(ZERO)` performs a single non-blocking transport
 /// read, feeds whatever it and the adapter's decoded-event queue held to the

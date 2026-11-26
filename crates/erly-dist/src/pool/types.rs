@@ -405,7 +405,11 @@ pub struct PeerSnapshot {
     pub node: NodeName,
     /// Current lifecycle state.
     pub state: PeerState,
-    /// When the peer last reached `Up` state, if ever.
+    /// When the peer's current connection reached `Up` state.
+    ///
+    /// `Some` only while the snapshot reports [`PeerState::Up`]; the
+    /// connecting, reconnecting, and failed states carry no stored
+    /// connection timestamp, so this is not a last-ever `Up` time.
     pub connected_at: Option<Instant>,
     /// Per-peer connection generation: the number of teardowns plus failed
     /// (re)connect attempts observed since `add_peer`.
