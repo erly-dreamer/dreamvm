@@ -326,7 +326,10 @@ impl<A: Adapter> TraceClient<A> {
             label,
         } = env;
         let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
+        if let Err(error) = send_msg(&mut self.adapter, msg) {
+            self.rpc.cancel(pending_id);
+            return Err(error);
+        }
         drive_pending(
             &mut self.adapter,
             &mut self.rpc,
@@ -341,7 +344,9 @@ impl<A: Adapter> TraceClient<A> {
     ///
     /// Sends the envelope, polls until the reply lands, and returns
     /// the reply term. Maps adapter / RPC errors into
-    /// [`TraceClientError`].
+    /// [`TraceClientError`]. A failed initial send retires the
+    /// provisional correlation before propagating: this client owns
+    /// the entry and nothing else will drive or cancel it.
     fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, TraceClientError> {
         let RpcEnvelope {
             module,
@@ -350,7 +355,10 @@ impl<A: Adapter> TraceClient<A> {
             label,
         } = env;
         let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
+        if let Err(error) = send_msg(&mut self.adapter, msg) {
+            self.rpc.cancel(pending_id);
+            return Err(error);
+        }
         drive_pending(
             &mut self.adapter,
             &mut self.rpc,
@@ -558,7 +566,10 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
             label,
         } = env;
         let (pending_id, msg) = self.parent.rpc.call(module, function, args);
-        send_msg(&mut self.parent.adapter, msg)?;
+        if let Err(error) = send_msg(&mut self.parent.adapter, msg) {
+            self.parent.rpc.cancel(pending_id);
+            return Err(error);
+        }
         Ok((pending_id, label))
     }
 }
@@ -597,7 +608,13 @@ impl<'a, A: Adapter> Drop for TraceSession<'a, A> {
         // destructor cannot block the caller's exit path on a
         // potentially-unhealthy peer. See scope doc *Behavioural
         // guarantee #1*.
-        let _ = self.send_cleanup_rpc();
+        // The correlation is retired either way: the destructor
+        // cannot consume a reply, and an abandoned pending entry
+        // would retain one in the parent's RPC state after the
+        // borrow ends.
+        if let Ok((pending_id, _)) = self.send_cleanup_rpc() {
+            self.parent.rpc.cancel(pending_id);
+        }
         self.cleanup_done = true;
     }
 }
@@ -864,6 +881,69 @@ mod tests {
     /// Placeholder dbg-server pid for sessions built outside `trace()`.
     fn mock_dbg_server_pid() -> Pid {
         Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1)
+    }
+
+    // --- provisional correlation retirement ---
+
+    #[test]
+    fn failed_initial_send_retires_the_provisional_correlation() {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        let (adapter, _sent) = MockAdapter::failing();
+        let mut live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let recipe = Recipe {
+            patterns: vec![],
+            processes: crate::trace::blocking::ProcessSelector::All,
+            flags: crate::trace::blocking::ProcessFlags::default(),
+            limits: crate::trace::blocking::Limits::default(),
+        };
+        let err = live.trace(&recipe).err().expect("expected error");
+        assert!(
+            matches!(err, TraceClientError::Adapter(_)),
+            "expected Adapter error on send failure, got {err:?}"
+        );
+        assert_eq!(
+            live.rpc._test_pending_count(),
+            0,
+            "send failure must cancel the provisional pending entry"
+        );
+    }
+
+    #[test]
+    fn failed_probe_send_retires_the_provisional_correlation() {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        let (adapter, _sent) = MockAdapter::failing();
+        let mut live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let err = live.probe().unwrap_err();
+        assert!(matches!(err, TraceClientError::Adapter(_)));
+        assert_eq!(live.rpc._test_pending_count(), 0);
+    }
+
+    #[test]
+    fn drop_session_retires_its_cleanup_correlation() {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let session = live._test_session(crate::trace::blocking::Limits::default());
+        drop(session);
+        assert_eq!(
+            live.rpc._test_pending_count(),
+            0,
+            "Drop must cancel the cleanup correlation it registered"
+        );
+    }
+
+    #[test]
+    fn drop_with_failing_adapter_retires_its_cleanup_correlation() {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        let (adapter, _sent) = MockAdapter::failing();
+        let mut live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let session = live._test_session(crate::trace::blocking::Limits::default());
+        drop(session);
+        assert_eq!(live.rpc._test_pending_count(), 0);
     }
 
     fn connected_tracer_stream(read_timeout: Option<Duration>) -> TraceStream {
