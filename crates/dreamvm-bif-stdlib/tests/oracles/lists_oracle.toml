@@ -12,16 +12,23 @@
 # DREAM, not the value. On an OTP bump, re-run the command above and bump
 # [provenance].generated_at deliberately. See ADR 0008.
 #
-# The 10 ho_only = true entries are the curated carve-out: their fun argument
-# is not stored here, so the generic apply path cannot drive them -- their
-# values are read through verbatim here, while the runtime replay in
-# crates/dreamvm-test/tests/suite/lists_ho_oracle.rs executes each ho_only
-# export through the committed lists_ho_oracle fixture against the values
-# below.
+# Replay scope: the 10 ho_only = true entries are the curated carve-out --
+# their fun argument is not stored here, so no apply path can drive them from
+# this file. Their values are read through verbatim here, while the runtime
+# replay in crates/dreamvm-test/tests/suite/lists_ho_oracle.rs executes each
+# ho_only export through the committed lists_ho_oracle fixture against the
+# values below. The remaining entries are the OTP-side reference: the xtask
+# oracle verify (`cargo xtask gen-all-oracles`) re-drives them against the
+# pinned OTP and compares this file byte-for-byte, but no DREAM test replays
+# them directly today.
 #
-# Each entry carries a `function` field (arity is inferred from args.len()).
-# Args are serialised in term notation (integers, floats, atoms, lists,
-# tuples). A few `name`s repeat with different args; captures key positionally.
+# Each entry carries a `function` field. Direct entries are driven as
+# apply(lists, 'F', [Args]), so their arity is inferred from args.len();
+# ho_only entries instead dispatch the named zero-arg exports of the
+# lists_ho_oracle fixture (the fixture body supplies the real argument
+# lists, e.g. sort/2's comparator and foldl/3's accumulator). Args are
+# serialised in term notation (integers, floats, atoms, lists, tuples). A
+# few `name`s repeat with different args; captures key positionally.
 
 [provenance]
 otp_version = "29.1.2"

@@ -592,6 +592,10 @@ expected_value = "2"
 # Verified against OTP 29.0.5:
 #   1> I = maps:iterator(#{1 => 10}). -> improper list [0 | #{1=>10}]
 #   2> maps:iterator(42). -> ** exception error: {badmap,42}
+#
+# The empty-map row observes only that the returned carrier is a cons (its
+# fields are ignored and the empty-map iterator is not advanced here; the
+# maps:next rows below cover the literal none sentinel and nonempty traversal).
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -622,6 +626,12 @@ otp_expr = "case maps:iterator(#{}) of [_|_] -> 1; _ -> 0 end"
 #      every iterator/2 clause guards on is_map(M), so a non-map falls to the
 #      final badarg clause).
 #   4> maps:iterator(#{}, unknown_order). -> ** exception error: badarg
+#
+# The two ordered shape rows project only the head key list of the carrier
+# ([] for the empty map, [1,2,3] for the three-key map) with a wildcard tail,
+# and do not advance the iterator. A full ordered pair-list comparison on
+# other inputs lives in the CLI map semantics differential
+# (crates/dreamvm-cli/tests/cli_erl_core_diff/dream_map_semantics_diff.rs).
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -670,6 +680,10 @@ otp_expr = "maps:iterator(#{}, unknown_order)"
 #   2> maps:to_list(maps:iterator(#{1=>10,2=>20}, ordered)). -> [{1,10},{2,20}]
 #   3> maps:to_list(none). -> []
 #   4> maps:to_list(99).   -> ** exception error: {badmap,99}
+#
+# The three driveable rows assert only cardinality (length/1); full pair
+# lists on separate inputs are compared by the CLI map semantics differential
+# (crates/dreamvm-cli/tests/cli_erl_core_diff/dream_map_semantics_diff.rs).
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -748,14 +762,13 @@ otp_expr = "(fun() -> C = fun C(I, N) -> case maps:next(I) of none -> N; {_,_,I2
 # maps:merge_with/3 -- HO merge with combiner (v0.6)
 # maps:intersect_with/3 -- HO intersection with combiner (v0.6)
 #
-# Oracle entries require Fun arguments. Documented here for completeness.
-# Unit tests in src/higher_order.rs cover the logic.
+# Oracle entries require Fun arguments. Documented here for completeness; no
+# oracle row drives them. The combiner logic runs end-to-end on the committed
+# ho_bif_oracle fixture (crates/dreamvm-test-support/sources/ho_bif_oracle.erl),
+# replayed by crates/dreamvm-host-runtime/tests/ho_bif_oracle.rs:
 #
-# maps:merge_with(fun(_, V1, V2) -> V1+V2 end, #{1=>10,2=>20}, #{2=>5,3=>30})
-#   = #{1=>10, 2=>25, 3=>30}
-#
-# maps:intersect_with(fun(_, V1, V2) -> V1*V2 end, #{1=>10,2=>20}, #{2=>3,3=>4})
-#   = #{2 => 60}
-#
-# NOTE: HO oracle entries pending .beam fixture + oracle driver support.
+#   maps_merge_with3_collide: merge_with(fun(_, V1, V2) -> V1+V2 end,
+#     #{1=>10,2=>20}, #{2=>5,3=>30}) -> checks keys 1,2,3 = {10, 25, 30}
+#   maps_intersect_with3_shared: intersect_with(fun(_, V1, V2) -> V1*V2 end,
+#     #{1=>10,2=>20,3=>30}, #{2=>3,3=>4}) -> checks {60, 120} and map_size 2
 # ---------------------------------------------------------------------------

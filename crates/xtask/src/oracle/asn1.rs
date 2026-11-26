@@ -679,6 +679,13 @@ fn render_toml(
          #\n\
          # OTP source: lib/asn1/c_src/asn1_erl_nif.c.\n\
          # See ADR 0008 for the oracle curation policy.\n\
+         #\n\
+         # Replay scope: this file is the committed OTP-side reference. The xtask\n\
+         # oracle verify (`cargo xtask gen-all-oracles`) re-drives every entry through\n\
+         # the pinned OTP NIF and compares byte-for-byte; no DREAM test replays these\n\
+         # rows directly today. DREAM's BER behaviour is asserted separately by the\n\
+         # in-crate tests in crates/dreamvm-bif-stdlib/src/asn1/ber_document.rs, and\n\
+         # PER interoperability by crates/dreamvm-cli/tests/cli_net_crypto_diff/dream_asn1_per_runtime_diff.rs.\n\
          \n\
          [provenance]\n\
          otp_version = \"{otp}\"\n\
