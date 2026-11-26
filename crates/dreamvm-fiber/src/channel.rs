@@ -9,7 +9,8 @@ use dreamvm_nif::imports::ImportArgPack;
 
 use crate::handle::{FiberApplyError, FiberCallError, FiberDest, FiberSendError, ReplyTo};
 
-/// Maximum number of fiber verbs permitted during a teardown unwind if user
+/// Maximum number of checked fiber operations (parked verbs and timer calls)
+/// permitted while no channel is installed during a teardown unwind if user
 /// code catches cancellation in a loop.
 pub const MAX_TEARDOWN_VERBS: usize = 32;
 
@@ -87,7 +88,7 @@ pub enum FiberDesire {
     },
     /// Enable or disable `trap_exit` on this fiber's own process.
     TrapExit {
-        /// Whether linked exit signals arrive as `Delivery::Exit` messages.
+        /// Whether linked and non-`kill` direct exit signals arrive as `Delivery::Exit` messages.
         enabled: bool,
     },
     /// Register a local process name for this fiber's own PID.
@@ -199,7 +200,7 @@ pub enum FiberResume {
     CallResult(Result<Box<DetachedTermSlab>, FiberCallError>),
     /// Completion of `Monitor`.
     Monitored(Result<crate::effects::ProcessMonitor, crate::effects::ProcessEffectError>),
-    /// Completion of a unit effect (`Demonitor`, `TrapExit`).
+    /// Completion of a unit effect (`TrapExit`).
     EffectDone,
     /// Completion of `Register`.
     Registered(Result<(), String>),

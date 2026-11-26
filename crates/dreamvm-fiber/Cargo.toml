@@ -23,7 +23,7 @@ thiserror = { workspace = true }
 # scheduler-pinned corosensei coroutine + wrong-thread drop containment), so it
 # inlines the workspace rust lints and sets `unsafe_code = "deny"`, allowing
 # that single module (`#[allow(unsafe_code)] pub mod coroutine;` in `lib.rs`)
-# and forbidding unsafe everywhere else.
+# and denying unsafe everywhere else.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

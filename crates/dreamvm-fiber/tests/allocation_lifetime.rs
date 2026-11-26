@@ -86,8 +86,252 @@ fn completed_fibers_release_original_vm_allocations() {
 }
 
 #[test]
-fn cancelled_pending_fibers_release_original_vm_allocations() {
+fn unstarted_fibers_release_original_vm_allocations() {
     assert_fiber_allocation_lifetime(false);
+}
+
+#[test]
+fn cancelled_parked_fibers_release_original_vm_allocations() {
+    for _ in 0..2 {
+        let (host_ctx, _owners) = make_host_ctx();
+        let accounting = VmAccounting::new();
+        accounting.certify_complete_contexts(GLOBAL.observe_global().unwrap());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        struct DropCounter(Arc<AtomicUsize>, #[expect(dead_code)] Rc<()>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        accounting
+            .context(AllocationCategory::Processes)
+            .with_scope(|| {
+                let mut fibers = Vec::new();
+                for _ in 0..12 {
+                    let dropped_clone = Arc::clone(&dropped);
+                    let mut coro = PinnedCoroutine::from_body(
+                        FiberBuild {
+                            label: "parked-allocation-lifetime".to_owned(),
+                            stack_bytes: DEFAULT_STACK_BYTES,
+                        },
+                        move |fiber| {
+                            let _guard = DropCounter(dropped_clone, Rc::new(()));
+                            let _ = fiber.recv_raw();
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    coro.set_host_context(host_ctx.clone());
+                    assert!(matches!(
+                        coro.step(FiberResume::Start),
+                        FiberStepOutcome::Yielded(ref d)
+                            if matches!(**d, FiberDesire::Recv { deadline: None })
+                    ));
+                    fibers.push(coro);
+                }
+                drop(fibers);
+            });
+        drop(host_ctx);
+        assert_eq!(dropped.load(Ordering::SeqCst), 12);
+        let released = accounting.snapshot().unwrap();
+        assert_eq!(
+            released.total, 0,
+            "cancelled parked fiber VM fully retires: {released:?}"
+        );
+    }
+}
+
+#[test]
+fn default_stack_is_recycled_on_same_thread() {
+    std::thread::spawn(|| {
+        let (host_ctx, _owners) = make_host_ctx();
+        let run_and_sample_sp = |stack_bytes: usize| -> usize {
+            let sp = Arc::new(AtomicUsize::new(0));
+            let sp_clone = Arc::clone(&sp);
+            let mut coro = PinnedCoroutine::from_body(
+                FiberBuild {
+                    label: "stack-reuse".to_owned(),
+                    stack_bytes,
+                },
+                move |_fiber| {
+                    let local = 0_u64;
+                    let addr = std::hint::black_box(&local as *const u64 as usize);
+                    sp_clone.store(addr, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            coro.set_host_context(host_ctx.clone());
+            assert!(matches!(
+                coro.step(FiberResume::Start),
+                FiberStepOutcome::Completed(FiberTerminal::Normal)
+            ));
+            drop(coro);
+            sp.load(Ordering::SeqCst)
+        };
+
+        let first = run_and_sample_sp(DEFAULT_STACK_BYTES);
+        let second = run_and_sample_sp(DEFAULT_STACK_BYTES);
+        assert_ne!(first, 0);
+        assert_eq!(
+            first, second,
+            "sequential default-stack fibers on the same thread should reuse the pooled stack"
+        );
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn completed_fiber_dropped_on_foreign_thread_recycles_stack_on_owning_thread() {
+    std::thread::spawn(|| {
+        let (host_ctx, _owners) = make_host_ctx();
+        let first_sp = Arc::new(AtomicUsize::new(0));
+        let first_sp_clone = Arc::clone(&first_sp);
+        let mut coro = PinnedCoroutine::from_body(FiberBuild::default(), move |_fiber| {
+            let local = 0_u64;
+            first_sp_clone.store(
+                std::hint::black_box(&local as *const u64 as usize),
+                Ordering::SeqCst,
+            );
+            Ok(())
+        })
+        .unwrap();
+        coro.set_host_context(host_ctx.clone());
+        assert!(matches!(
+            coro.step(FiberResume::Start),
+            FiberStepOutcome::Completed(FiberTerminal::Normal)
+        ));
+
+        // Move the already-completed coroutine to another thread and drop it there.
+        std::thread::spawn(move || drop(coro)).join().unwrap();
+
+        // The owning thread should already have recycled the completed stack.
+        let second_sp = Arc::new(AtomicUsize::new(0));
+        let second_sp_clone = Arc::clone(&second_sp);
+        let mut coro2 = PinnedCoroutine::from_body(FiberBuild::default(), move |_fiber| {
+            let local = 0_u64;
+            second_sp_clone.store(
+                std::hint::black_box(&local as *const u64 as usize),
+                Ordering::SeqCst,
+            );
+            Ok(())
+        })
+        .unwrap();
+        coro2.set_host_context(host_ctx);
+        assert!(matches!(
+            coro2.step(FiberResume::Start),
+            FiberStepOutcome::Completed(FiberTerminal::Normal)
+        ));
+        assert_eq!(
+            first_sp.load(Ordering::SeqCst),
+            second_sp.load(Ordering::SeqCst),
+            "completed stack should be recycled on owning thread before foreign-thread drop"
+        );
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn oversized_stack_request_returns_invalid_input_error() {
+    let err = match PinnedCoroutine::from_body(
+        FiberBuild {
+            label: "oversized".to_owned(),
+            stack_bytes: usize::MAX,
+        },
+        |_fiber| Ok(()),
+    ) {
+        Ok(_) => panic!("usize::MAX stack size must return a typed io::Error"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn overlong_fiber_exit_reason_does_not_publish_invalid_atom() {
+    let (host_ctx, _owners) = make_host_ctx();
+
+    // Exact 255-char atom name is valid and publishes as Stopped.
+    let valid_255 = "a".repeat(255);
+    let mut ok_coro = PinnedCoroutine::from_body(FiberBuild::default(), {
+        let valid = valid_255.clone();
+        move |_fiber| Err(FiberExit::stop(valid))
+    })
+    .unwrap();
+    ok_coro.set_host_context(host_ctx.clone());
+    assert_eq!(
+        match ok_coro.step(FiberResume::Start) {
+            FiberStepOutcome::Completed(t) => t,
+            other => panic!("expected Completed, got {other:?}"),
+        },
+        FiberTerminal::Stopped(valid_255),
+    );
+
+    // 256-char reason exceeds OTP's atom cap and must not publish as Stopped.
+    let invalid_256 = "b".repeat(256);
+    let mut bad_coro = PinnedCoroutine::from_body(FiberBuild::default(), move |_fiber| {
+        Err(FiberExit::stop(invalid_256))
+    })
+    .unwrap();
+    bad_coro.set_host_context(host_ctx);
+    match bad_coro.step(FiberResume::Start) {
+        FiberStepOutcome::Completed(FiberTerminal::Panicked(msg)) => {
+            assert!(msg.len() <= dreamvm_resources::native_panic::MAX_PANIC_MSG_BYTES);
+            assert!(msg.contains("atom"));
+        }
+        other => panic!("expected Panicked for >255-char exit reason, got {other:?}"),
+    }
+}
+
+#[test]
+#[should_panic(expected = "FiberResume::Start")]
+fn first_step_rejects_non_start_resume_payload() {
+    let (host_ctx, _owners) = make_host_ctx();
+    let mut coro = PinnedCoroutine::from_body(FiberBuild::default(), |_fiber| Ok(())).unwrap();
+    coro.set_host_context(host_ctx);
+    let _ = coro.step(FiberResume::Slept);
+}
+
+#[test]
+fn missing_park_desire_finalizes_coroutine_on_pinned_thread() {
+    let (host_ctx, _owners) = make_host_ctx();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped_clone = Arc::clone(&dropped);
+    struct Guard(Arc<AtomicUsize>, #[expect(dead_code)] Rc<()>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut coro = PinnedCoroutine::from_body(FiberBuild::default(), move |fiber| {
+        let _guard = Guard(dropped_clone, Rc::new(()));
+        // Clear the ambient channel from inside the body, then trip the
+        // teardown verb limit so the coroutine suspends without recording a desire.
+        let _ = dreamvm_fiber::channel::take_down();
+        for _ in 0..=dreamvm_fiber::MAX_TEARDOWN_VERBS {
+            let _ = fiber.send(fiber.raw_pid(), 1_u64);
+        }
+        Ok(())
+    })
+    .unwrap();
+    coro.set_host_context(host_ctx);
+    match coro.step(FiberResume::Start) {
+        FiberStepOutcome::Completed(FiberTerminal::Panicked(msg)) => {
+            assert!(msg.contains("without a park desire"));
+        }
+        other => panic!("expected Panicked terminal, got {other:?}"),
+    }
+    // The coroutine must already be finalized before `step` returns `Completed`.
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    let step_again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coro.step(FiberResume::Slept)
+    }));
+    assert!(
+        step_again.is_err(),
+        "completed coroutine must not remain resumable after missing-desire termination"
+    );
 }
 
 #[test]
@@ -152,7 +396,7 @@ fn stackful_non_send_rc_across_yield_and_same_thread_cancellation_drop() {
 fn panic_containment_and_wrong_thread_drop_containment() {
     let (host_ctx, _owners) = make_host_ctx();
 
-    // 1. Panic inside coroutine is caught and truncated cleanly.
+    // 1. Panic inside coroutine is caught and over-limit UTF-8 messages are truncated cleanly.
     let mut panicking = PinnedCoroutine::from_body(FiberBuild::default(), |_fiber| {
         panic!("deliberate stackful fiber panic")
     })
@@ -165,7 +409,28 @@ fn panic_containment_and_wrong_thread_drop_containment() {
         other => panic!("expected Panicked terminal, got {other:?}"),
     }
 
+    let long_utf8 = "é".repeat(200);
+    let mut long_panicking =
+        PinnedCoroutine::from_body(FiberBuild::default(), move |_fiber| panic!("{long_utf8}"))
+            .unwrap();
+    long_panicking.set_host_context(host_ctx.clone());
+    match long_panicking.step(FiberResume::Start) {
+        FiberStepOutcome::Completed(FiberTerminal::Panicked(msg)) => {
+            assert!(
+                msg.len() <= dreamvm_resources::native_panic::MAX_PANIC_MSG_BYTES,
+                "panic message must be capped at {} bytes, got {}",
+                dreamvm_resources::native_panic::MAX_PANIC_MSG_BYTES,
+                msg.len()
+            );
+            assert_eq!(msg.len(), 256);
+            assert!(msg.chars().all(|c| c == 'é'));
+        }
+        other => panic!("expected Panicked terminal, got {other:?}"),
+    }
+
     // 2. Wrong-thread drop leaks stack rather than running thread-affine `!Send` destructors!
+    let entered = Arc::new(AtomicUsize::new(0));
+    let entered_clone = Arc::clone(&entered);
     let foreign_drop_ran = Arc::new(AtomicUsize::new(0));
     let foreign_drop_clone = Arc::clone(&foreign_drop_ran);
     struct NonSendGuard(Arc<AtomicUsize>, #[expect(dead_code)] Rc<()>);
@@ -177,12 +442,17 @@ fn panic_containment_and_wrong_thread_drop_containment() {
 
     let mut started = PinnedCoroutine::from_body(FiberBuild::default(), move |fiber| {
         let _g = NonSendGuard(foreign_drop_clone, Rc::new(()));
+        entered_clone.fetch_add(1, Ordering::SeqCst);
         let _ = fiber.recv_raw();
         Ok(())
     })
     .unwrap();
     started.set_host_context(host_ctx);
-    let _ = started.step(FiberResume::Start);
+    assert!(matches!(
+        started.step(FiberResume::Start),
+        FiberStepOutcome::Yielded(ref d) if matches!(**d, FiberDesire::Recv { deadline: None })
+    ));
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
 
     std::thread::spawn(move || {
         drop(started);
