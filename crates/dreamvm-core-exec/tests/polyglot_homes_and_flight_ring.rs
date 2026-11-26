@@ -311,6 +311,59 @@ crash_receiver_loop(Rem) ->
             "scheduler-pinned FiberHome must reject migration with PinnedFiberSystemLimit"
         );
 
+        // Migration moves a runnable between-turns BEAM actor onto the destination
+        // shard (route, residency, and run queues), reports a Rust home that keeps
+        // its scheduler, and rejects unknown pids.
+        let migrant = sim.spawn_beam_mfa("c12_poly_peer", "slow_gen_server_loop", &[]);
+        let (src_sched, _, src_slot_idx) = migrant.as_pid().expect("migrant pid");
+        assert_eq!(
+            sim.try_migrate_actor(migrant, 2),
+            Ok(true),
+            "runnable BEAM actor must move onto scheduler 2"
+        );
+        let (route_sched, route_idx) = sim
+            .dir
+            .slot_for_pid(migrant)
+            .map(|slot| slot.route())
+            .expect("migrated pid stays routed");
+        assert_eq!(route_sched, 2, "migration must republish the pid route");
+        assert!(
+            sim.shards[2].slots[route_idx as usize].is_some(),
+            "migrated actor must reside on the destination shard"
+        );
+        assert!(
+            sim.shards[2].run_queue.contains(&route_idx),
+            "migrated runnable actor must join the destination run queue"
+        );
+        assert!(
+            !sim.shards[src_sched as usize]
+                .run_queue
+                .contains(&src_slot_idx),
+            "migrated actor must be scrubbed from the source run queue"
+        );
+        assert!(
+            sim.shards[src_sched as usize]
+                .slots
+                .iter()
+                .all(|s| s.as_ref().is_none_or(|a| a.hot.pid != migrant)),
+            "migrated actor must no longer reside on the source shard"
+        );
+        assert_eq!(
+            sim.try_migrate_actor(migrant, 2),
+            Ok(true),
+            "migrating onto the resident scheduler is already satisfied"
+        );
+        assert_eq!(
+            sim.try_migrate_actor(svc_pid, 2),
+            Ok(false),
+            "a Rust ServiceHome keeps its scheduler and cannot move now"
+        );
+        assert_eq!(
+            sim.try_migrate_actor(RawWord::small(0xF00D), 2),
+            Err(MigrationError::ActorNotFound),
+            "an unknown pid must reject migration with ActorNotFound"
+        );
+
         // Home 1: Spawn `AsyncFutureHome` testing:
         //  (a) Drop-cancelled `PendingRequest` retiring alias/monitor BEFORE mailbox reuse!
         //  (b) Successful `PendingRequest` `$gen_call`!
@@ -606,6 +659,78 @@ crash_receiver_loop(Rem) ->
         Processes::live_bytes(),
         baseline_proc_bytes,
         "MultiSchedulerPool leaked OriginAlloc<Processes> bytes after ThreadHome + external home"
+    );
+
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+}
+
+#[test]
+fn sim_try_migrate_actor_requires_runnable_and_scrubs_source_run_queue() {
+    let scratch_dir = std::env::temp_dir().join(format!(
+        "dreamvm_c12_migrate_runnable_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+    let erl_path = scratch_dir.join("sim_migrate_probe.erl");
+    std::fs::write(
+        &erl_path,
+        "-module(sim_migrate_probe).\n-export([wait/0]).\nwait() -> receive stop -> ok end.\n",
+    )
+    .unwrap();
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+        .expect("pinned OTP installation required");
+    let erlc = otp.executable("erlc").expect("erlc executable");
+    let status = Command::new(erlc)
+        .args([
+            "-o",
+            scratch_dir.to_str().unwrap(),
+            erl_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "erlc must compile sim_migrate_probe.erl");
+    let beam_bytes = std::fs::read(scratch_dir.join("sim_migrate_probe.beam")).unwrap();
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut cs = CodeServer::new();
+    let code_mod = load_beam_module(&beam_bytes, &atoms).expect("load sim_migrate_probe.beam");
+    cs.register_module(code_mod);
+    let cs = Arc::new(cs);
+
+    let mut sim =
+        SimCluster::with_code_and_atoms(3, 0xCAFE_BABE, Arc::clone(&cs), Arc::clone(&atoms));
+
+    // 1. A waiting (non-runnable) actor must be declined with `Ok(false)`.
+    let waiting = sim.spawn_beam_mfa("sim_migrate_probe", "wait", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    let (wait_sched, wait_idx) = sim.dir.slot_for_pid(waiting).unwrap().route();
+    let dest = (wait_sched + 1) % 3;
+    assert_eq!(
+        sim.try_migrate_actor(waiting, dest),
+        Ok(false),
+        "non-runnable WaitingRecv actor must not migrate"
+    );
+    assert_eq!(
+        sim.dir.slot_for_pid(waiting).unwrap().route(),
+        (wait_sched, wait_idx),
+        "declined migration must keep route and residency on source shard"
+    );
+
+    // 2. A fresh runnable actor migrates cleanly, leaving the source run queue empty of it.
+    let runner = sim.spawn_beam_mfa("sim_migrate_probe", "wait", &[]);
+    let (src_sched, _, src_idx) = runner.as_pid().unwrap();
+    let dst_sched = (src_sched + 1) % 3;
+    assert_eq!(sim.try_migrate_actor(runner, dst_sched), Ok(true));
+    let (new_sched, new_idx) = sim.dir.slot_for_pid(runner).unwrap().route();
+    assert_eq!(new_sched, dst_sched);
+    assert!(
+        !sim.shards[src_sched as usize].run_queue.contains(&src_idx),
+        "source scheduler run queue must be scrubbed of the migrated slot"
+    );
+    assert!(
+        sim.shards[dst_sched as usize].run_queue.contains(&new_idx),
+        "destination scheduler run queue must contain the migrated slot"
     );
 
     let _ = std::fs::remove_dir_all(&scratch_dir);

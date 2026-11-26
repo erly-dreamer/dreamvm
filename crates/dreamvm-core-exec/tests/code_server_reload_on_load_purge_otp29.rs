@@ -663,3 +663,73 @@ compute(X) ->
     );
     let _ = std::fs::remove_dir_all(&scratch_dir);
 }
+
+#[test]
+fn sim_autoload_name_mismatch_marks_failed_without_staging() {
+    let _guard = SERIAL_CODE_TEST.lock().unwrap();
+    let scratch_dir = std::env::temp_dir().join(format!(
+        "dreamvm_micro_exec_autoload_mismatch_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+
+    // The autoload source answers the requested name `sim_stage_alias` with
+    // the bytes of another module, `sim_stage_real`: a name mismatch at the
+    // post-decode boundary.
+    let real_src = r#"-module(sim_stage_real).
+-export([val/0]).
+val() -> 41.
+"#;
+    let caller_src = r#"-module(sim_stage_caller).
+-export([go/0]).
+go() ->
+    try sim_stage_alias:val() of
+        V -> {ok, V}
+    catch
+        error:undef -> undef_caught
+    end.
+"#;
+    let real_bytes = compile_erl_to_bytes(&scratch_dir, "real", real_src);
+    let caller_bytes = compile_erl_to_bytes(&scratch_dir, "caller", caller_src);
+
+    let baseline_proc_bytes = Processes::live_bytes();
+    {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut cs = CodeServer::new();
+        cs.register_module(load_beam_module(&caller_bytes, &atoms).unwrap());
+        cs.set_autoloader(Arc::new(move |name: &str, _: &[String]| {
+            (name == "sim_stage_alias")
+                .then(|| (real_bytes.clone(), "sim_stage_real.beam".to_string()))
+        }));
+        let mut sim = SimCluster::with_code_and_atoms(2, 21, Arc::new(cs), Arc::clone(&atoms));
+
+        let caller = sim.spawn_beam_mfa("sim_stage_caller", "go", &[]);
+        sim.run_until_quiescent(2000, 20_000);
+
+        let undef_caught_atom = atoms.intern("undef_caught");
+        assert_eq!(
+            det_imm(&sim.completed_record(caller).unwrap().normal_return.unwrap()),
+            RawWord::atom(undef_caught_atom),
+            "the mismatched autoload must fail as undef, never run the other module"
+        );
+
+        let alias_atom = atoms.intern("sim_stage_alias");
+        assert!(
+            !sim.code_server.may_have_code(alias_atom),
+            "the requested name must stay a failed autoload"
+        );
+        let real_atom = atoms.intern("sim_stage_real");
+        assert!(
+            sim.code_server.get_active(real_atom).is_none(),
+            "the rejected module bytes must not be staged or committed"
+        );
+        sim.clear_completed_records();
+    }
+    assert_eq!(
+        Processes::live_bytes(),
+        baseline_proc_bytes,
+        "OriginAlloc<Processes> must return to exact baseline after SimCluster drop"
+    );
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+}

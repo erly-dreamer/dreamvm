@@ -13964,13 +13964,27 @@ impl SimCluster {
         pid
     }
 
-    /// Attempts to migrate `pid` onto `dest_sched`. Rejects scheduler-pinned `FiberHome`
-    /// actors with `Err(MigrationError::PinnedFiberSystemLimit)`.
+    /// Migrates `pid` onto `dest_sched` now, with the same eligibility rule the
+    /// run loop applies when it hands a process to its bound scheduler
+    /// ([`SchedulerShard::bound_elsewhere`]): a runnable (non-code-parked) BEAM
+    /// process between turns with no timeout armed on this scheduler's timer
+    /// wheel. The pid keeps naming its first scheduler; the source scheduler's
+    /// run queue is scrubbed of the slot before handoff, signals follow the
+    /// route `dest_sched` adopts when it takes the process in, and the runnable
+    /// actor joins `dest_sched`'s run queue. Returns `Ok(true)` when the actor
+    /// resides on `dest_sched` after the call (including when it was already
+    /// there) and `Ok(false)` when the actor exists but the move cannot be
+    /// taken now (`dest_sched` names no configured scheduler, the actor is not
+    /// runnable or is code-parked, it is a Rust home attached to its scheduler,
+    /// a timeout is armed, or a continuation is suspended). Rejects
+    /// scheduler-pinned `FiberHome` actors with
+    /// `Err(MigrationError::PinnedFiberSystemLimit)` and unknown or vacant
+    /// pids with `Err(MigrationError::ActorNotFound)`.
     pub fn try_migrate_actor(
         &mut self,
         pid: RawWord,
         dest_sched: u16,
-    ) -> Result<(), MigrationError> {
+    ) -> Result<bool, MigrationError> {
         for shard in &mut self.shards {
             shard.drain_spawns_and_signals();
         }
@@ -13989,8 +14003,29 @@ impl SimCluster {
         if actor.is_scheduler_pinned() {
             return Err(MigrationError::PinnedFiberSystemLimit);
         }
-        let _ = dest_sched;
-        Ok(())
+        if dest_sched == src_sched {
+            return Ok(true);
+        }
+        let is_runnable = actor.hot.status == ActorStatus::Runnable
+            && !actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .is_some_and(|c| c.parked_on_code_op);
+        if dest_sched as usize >= self.shards.len()
+            || !is_runnable
+            || !SchedulerShard::can_emigrate_actor(actor)
+        {
+            return Ok(false);
+        }
+        self.shards[src_sched as usize]
+            .run_queue
+            .retain(|&queued_slot| queued_slot != slot_idx);
+        self.shards[src_sched as usize].emigrate(slot_idx, dest_sched);
+        for actor in self.dir.shards[dest_sched as usize].take_immigrants() {
+            self.shards[dest_sched as usize].adopt_immigrant(actor);
+        }
+        Ok(true)
     }
 
     pub fn send_external(&self, target_pid: RawWord, payload: DetachedTerm) -> bool {
@@ -14240,20 +14275,25 @@ impl SimCluster {
                 match decoded {
                     Ok(code_mod) => {
                         if code_mod.name_atom != mod_atom {
+                            // The loaded bytes name another module: the requested
+                            // identity is a failed autoload, and nothing stages
+                            // under either name (the worker pool resolves the
+                            // same boundary exclusively).
                             self.code_server.mark_autoload_failed(mod_atom);
-                        }
-                        match self.stage_beam_on_load(code_mod) {
-                            Ok(Some(owner_pid)) => {
-                                self.active_on_loads.push(ActiveOnLoad {
-                                    module: mod_atom,
-                                    owner: owner_pid,
-                                    requester: OnLoadRequester::Autoload,
-                                });
-                                moved_to_on_load = true;
-                            }
-                            Ok(None) => {}
-                            Err(_) => {
-                                self.code_server.mark_autoload_failed(mod_atom);
+                        } else {
+                            match self.stage_beam_on_load(code_mod) {
+                                Ok(Some(owner_pid)) => {
+                                    self.active_on_loads.push(ActiveOnLoad {
+                                        module: mod_atom,
+                                        owner: owner_pid,
+                                        requester: OnLoadRequester::Autoload,
+                                    });
+                                    moved_to_on_load = true;
+                                }
+                                Ok(None) => {}
+                                Err(_) => {
+                                    self.code_server.mark_autoload_failed(mod_atom);
+                                }
                             }
                         }
                     }
@@ -15591,11 +15631,13 @@ impl MultiSchedulerPool {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(SpawnRefusal::ProcessLimit)?;
-        self.watch_result(pid);
         let Some(mut permit) = tier_pool.acquire_timeout(acquire_timeout) else {
             self.dir.release_pid(pid);
             return Err(SpawnRefusal::ThreadPoolExhausted);
         };
+        // The exit record only watches a published actor: a refused spawn
+        // never exits, so its pid rolls back without a stale watch entry.
+        self.watch_result(pid);
         let bridge = Arc::new(ThreadBridge::new());
         let dir_wake = Arc::clone(&self.dir);
         let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -16994,5 +17036,41 @@ impl Drop for SchedulerShard {
         if self.sched_id == 0 {
             clear_foreign_monitor_snapshots_for_dir(&self.dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod spawn_thread_refusal_tests {
+    use super::*;
+
+    /// A thread-spawn the tier pool refuses never publishes an actor or an
+    /// exit, so its pid rolls back without leaving an exit-result watch.
+    #[test]
+    fn refused_thread_spawn_leaves_no_exit_result_watch() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let pool = MultiSchedulerPool::new(
+            1,
+            Arc::new(CodeServer::new()),
+            Arc::clone(&atoms),
+            4000,
+        );
+        let tier = ThreadTierPool::new(1);
+        let _held = tier.try_acquire().expect("hold the tier pool's only permit");
+
+        let watched_before = pool.results.lock().unwrap().watched.len();
+        let refusal = pool.spawn_thread(
+            &tier,
+            Duration::ZERO,
+            |_tctx: &mut ThreadCtx| Ok(DetachedTerm::immediate(RawWord::nil())),
+        );
+        assert!(
+            matches!(refusal, Err(SpawnRefusal::ThreadPoolExhausted)),
+            "an exhausted tier pool must refuse the spawn"
+        );
+        assert_eq!(
+            pool.results.lock().unwrap().watched.len(),
+            watched_before,
+            "a refused spawn must not leave a stale exit-result watch"
+        );
     }
 }
