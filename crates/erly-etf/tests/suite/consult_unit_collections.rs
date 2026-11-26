@@ -1,6 +1,6 @@
 //! Unit tests for tuples, lists (proper/improper/nested), and maps.
 
-use erly_etf::consult::{ParseErrorKind, Term, parse_term, print_term};
+use erly_etf::consult::{Term, parse_term, print_term};
 use erly_symbols::Atom;
 
 fn atom(s: &str) -> Term {
@@ -217,11 +217,16 @@ fn map_nested_value() {
 }
 
 #[test]
-fn map_duplicate_key_rejected() {
-    let err = parse_term(b"#{a => 1, a => 2}.").unwrap_err();
-    assert!(
-        matches!(err.kind, ParseErrorKind::BadMapKeyDuplicate { .. }),
-        "expected BadMapKeyDuplicate, got {err:?}"
+fn map_duplicate_exact_keys_keep_the_last_value() {
+    let source = b"#{a => first, a => last, #{b => 1, c => 2} => first, \
+                    #{c => 2, b => 1} => last, 1 => integer, 1.0 => float}.";
+    let term = parse_term(source).unwrap();
+    let expected =
+        parse_term(b"#{a => last, #{b => 1, c => 2} => last, 1 => integer, 1.0 => float}.")
+            .unwrap();
+    assert_eq!(
+        erly_etf::compare_terms_exact(&term, &expected),
+        std::cmp::Ordering::Equal
     );
 }
 

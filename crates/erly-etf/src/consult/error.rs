@@ -112,10 +112,6 @@ pub enum ParseErrorKind {
     #[error("binary segment of {bits} bits exceeds the supported limit of {limit}")]
     BinarySegmentTooLarge { bits: u128, limit: usize },
 
-    /// A map literal with duplicate keys.
-    #[error("duplicate map key: {detail}")]
-    BadMapKeyDuplicate { detail: String },
-
     /// Syntax that is valid Erlang but outside the `file:consult/1` surface
     /// (records, variables, expressions, function calls).
     #[error("unsupported syntax: {shape}")]
@@ -125,7 +121,7 @@ pub enum ParseErrorKind {
     #[error("trailing content after period")]
     TrailingContent,
 
-    /// The input bytes are not valid UTF-8.
+    /// A source file using UTF-8 contains an invalid byte sequence.
     #[error("invalid UTF-8: {detail}")]
     InvalidUtf8 { detail: String },
 

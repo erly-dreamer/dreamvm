@@ -434,3 +434,16 @@ fn string_ctrl_question_is_del() {
     // "\^?" = [127] -- same OTP special case in string context
     assert_eq!(parse_term(b"\"\\^?\"."), Ok(list_of_bytes(&[127u8])));
 }
+
+#[test]
+fn latin1_source_requires_an_encoding_comment() {
+    let latin1 = b"%% -*- coding: Latin-1 -*-\n{caf\xe9, \"\xc3\xa9\"}.";
+    let utf8 = "{caf\u{e9}, \"\u{c3}\u{a9}\"}.";
+    assert_eq!(
+        parse_term(latin1).unwrap(),
+        parse_term(utf8.as_bytes()).unwrap()
+    );
+    assert!(erly_etf::consult::probe(latin1));
+    assert!(parse_term(b"{'caf\xe9'}.").is_err());
+    assert!(parse_term(b"\n\n% coding: latin-1\n{'caf\xe9'}.").is_err());
+}

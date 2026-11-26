@@ -5,18 +5,7 @@
 //! and returns the unread tail (used by the distribution layer).
 
 use alloc::boxed::Box;
-#[cfg(not(feature = "std"))]
-use alloc::collections::BTreeMap;
-use alloc::vec;
 use alloc::vec::Vec;
-#[cfg(not(feature = "std"))]
-use core::hash::{Hash as _, Hasher as _};
-#[cfg(feature = "std")]
-use std::collections::HashMap;
-#[cfg(feature = "std")]
-use std::collections::hash_map::{Entry, RandomState};
-#[cfg(feature = "std")]
-use std::hash::BuildHasher as _;
 #[cfg(feature = "std")]
 use std::io::Read as _;
 
@@ -25,6 +14,7 @@ use smallvec::SmallVec;
 
 use crate::Term;
 use crate::error::DecodeError;
+use crate::order::{compare_terms_exact, map_key_indices};
 use crate::term::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign};
 
 // ETF version prefix byte.
@@ -184,7 +174,6 @@ enum BuildFrame {
     },
     Map {
         pairs: Vec<(Term, Term)>,
-        seen_keys: SeenMapKeys,
         pending_key: Option<Term>,
         remaining_pairs: usize,
     },
@@ -208,146 +197,6 @@ enum BuildFrame {
         free_vars: Vec<Term>,
         remaining_free_vars: usize,
     },
-}
-
-enum SeenKeyIndices {
-    One(usize),
-    Collisions(Vec<usize>),
-}
-
-#[cfg(not(feature = "std"))]
-struct Fnv1aHasher(u64);
-
-#[cfg(not(feature = "std"))]
-impl core::hash::Hasher for Fnv1aHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-}
-
-/// Duplicate-key index for a map while its pairs are decoded.
-///
-/// Buckets retain indices into the already-owned `pairs` vector instead of
-/// cloning each key into a temporary set. Hash collisions still compare the
-/// complete terms, so they cannot cause a false duplicate.
-#[cfg(feature = "std")]
-struct SeenMapKeys {
-    buckets: HashMap<u64, SeenKeyIndices>,
-    hash_state: RandomState,
-}
-
-#[cfg(not(feature = "std"))]
-struct SeenMapKeys {
-    buckets: BTreeMap<u64, SeenKeyIndices>,
-}
-
-impl SeenMapKeys {
-    fn with_capacity(capacity: usize) -> Self {
-        #[cfg(feature = "std")]
-        {
-            Self {
-                buckets: HashMap::with_capacity(capacity),
-                hash_state: RandomState::new(),
-            }
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            let _ = capacity;
-            Self {
-                buckets: BTreeMap::new(),
-            }
-        }
-    }
-
-    /// Return `true` and record `key_index` when `key` has not appeared.
-    fn insert(&mut self, key: &Term, pairs: &[(Term, Term)], key_index: usize) -> bool {
-        #[cfg(feature = "std")]
-        let hash = self.hash_state.hash_one(key);
-        #[cfg(not(feature = "std"))]
-        let hash = {
-            let mut h = Fnv1aHasher(0xcbf2_9ce4_8422_2325);
-            key.hash(&mut h);
-            h.finish()
-        };
-        self.insert_hashed(hash, key, pairs, key_index)
-    }
-
-    fn insert_hashed(
-        &mut self,
-        hash: u64,
-        key: &Term,
-        pairs: &[(Term, Term)],
-        key_index: usize,
-    ) -> bool {
-        #[cfg(feature = "std")]
-        {
-            match self.buckets.entry(hash) {
-                Entry::Vacant(entry) => {
-                    entry.insert(SeenKeyIndices::One(key_index));
-                    true
-                }
-                Entry::Occupied(mut entry) => match entry.get_mut() {
-                    SeenKeyIndices::One(existing_index) => {
-                        if pairs[*existing_index].0 == *key {
-                            return false;
-                        }
-                        let existing_index = *existing_index;
-                        *entry.get_mut() =
-                            SeenKeyIndices::Collisions(vec![existing_index, key_index]);
-                        true
-                    }
-                    SeenKeyIndices::Collisions(indices) => {
-                        if indices
-                            .iter()
-                            .any(|&existing_index| pairs[existing_index].0 == *key)
-                        {
-                            return false;
-                        }
-                        indices.push(key_index);
-                        true
-                    }
-                },
-            }
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            use alloc::collections::btree_map::Entry as BTreeEntry;
-            match self.buckets.entry(hash) {
-                BTreeEntry::Vacant(entry) => {
-                    entry.insert(SeenKeyIndices::One(key_index));
-                    true
-                }
-                BTreeEntry::Occupied(mut entry) => match entry.get_mut() {
-                    SeenKeyIndices::One(existing_index) => {
-                        if pairs[*existing_index].0 == *key {
-                            return false;
-                        }
-                        let existing_index = *existing_index;
-                        *entry.get_mut() =
-                            SeenKeyIndices::Collisions(vec![existing_index, key_index]);
-                        true
-                    }
-                    SeenKeyIndices::Collisions(indices) => {
-                        if indices
-                            .iter()
-                            .any(|&existing_index| pairs[existing_index].0 == *key)
-                        {
-                            return false;
-                        }
-                        indices.push(key_index);
-                        true
-                    }
-                },
-            }
-        }
-    }
 }
 
 impl<'a, 'b> Decoder<'a, 'b> {
@@ -881,7 +730,6 @@ impl<'a, 'b> Decoder<'a, 'b> {
         Ok(DecodeStep::Descend {
             frame: BuildFrame::Map {
                 pairs: Vec::with_capacity(arity.min(16)),
-                seen_keys: SeenMapKeys::with_capacity(arity.min(16)),
                 pending_key: None,
                 remaining_pairs: arity,
             },
@@ -1293,7 +1141,6 @@ impl BuildFrame {
             }
             Self::Map {
                 pairs,
-                seen_keys,
                 pending_key,
                 remaining_pairs,
             } => {
@@ -1301,14 +1148,14 @@ impl BuildFrame {
                     pairs.push((key, term));
                     *remaining_pairs -= 1;
                     if *remaining_pairs == 0 {
+                        if has_duplicate_map_key(pairs) {
+                            return Err(DecodeError::DuplicateMapKey);
+                        }
                         Ok(FrameStep::Complete(Term::Map(core::mem::take(pairs))))
                     } else {
                         Ok(FrameStep::Descend(Request::Term))
                     }
                 } else {
-                    if !seen_keys.insert(&term, pairs, pairs.len()) {
-                        return Err(DecodeError::DuplicateMapKey);
-                    }
                     *pending_key = Some(term);
                     Ok(FrameStep::Descend(Request::Term))
                 }
@@ -1395,33 +1242,17 @@ impl BuildFrame {
     }
 }
 
+fn has_duplicate_map_key(pairs: &[(Term, Term)]) -> bool {
+    let order = map_key_indices(pairs);
+    order
+        .windows(2)
+        .any(|adjacent| compare_terms_exact(&pairs[adjacent[0]].0, &pairs[adjacent[1]].0).is_eq())
+}
+
 // Map ConstructionError from erly-symbols to DecodeError. Only
-// `Ref::new` can fail (`InvalidRefLen`); `Pid::new` and
-// `Port::new` are total per ADR 0012.
+// `Ref::new` returns a construction error. Pid and port constructors are total.
 pub(crate) fn map_construction<T>(r: Result<T, ConstructionError>) -> Result<T, DecodeError> {
     r.map_err(|e| match e {
         ConstructionError::InvalidRefLen => DecodeError::RefTooManyIds,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn seen_map_keys_resolves_hash_collisions_by_exact_term() {
-        let mut seen = SeenMapKeys::with_capacity(2);
-        let mut pairs = Vec::new();
-
-        let first = Term::Binary(vec![1, 2, 3]);
-        assert!(seen.insert_hashed(7, &first, &pairs, pairs.len()));
-        pairs.push((first, Term::Nil));
-
-        let second = Term::Binary(vec![4, 5, 6]);
-        assert!(seen.insert_hashed(7, &second, &pairs, pairs.len()));
-        pairs.push((second, Term::Nil));
-
-        let duplicate = Term::Binary(vec![1, 2, 3]);
-        assert!(!seen.insert_hashed(7, &duplicate, &pairs, pairs.len()));
-    }
 }

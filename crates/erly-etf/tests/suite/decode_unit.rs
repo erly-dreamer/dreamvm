@@ -2071,12 +2071,11 @@ fn compound_children_resolve_cache_refs_in_wire_order() {
 }
 
 #[test]
-fn duplicate_map_key_precedes_its_malformed_value() {
-    let mut map = vec![116];
-    map.extend_from_slice(&2u32.to_be_bytes());
-    map.extend_from_slice(&[97, 1, 97, 10]);
-    map.extend_from_slice(&[97, 1, 0]);
-    assert_eq!(decode_term(&map).unwrap_err(), DecodeError::DuplicateMapKey);
+fn decode_term_rejects_duplicate_keys_in_complete_map() {
+    for duplicate in [&[97, 1][..], &[98, 0, 0, 0, 1]] {
+        let map = [&[116, 0, 0, 0, 2, 97, 1, 97, 10][..], duplicate, &[97, 20]].concat();
+        assert_eq!(decode_term(&map).unwrap_err(), DecodeError::DuplicateMapKey);
+    }
 }
 
 #[test]
@@ -2122,4 +2121,57 @@ fn new_fun_creator_node_precedes_free_variables() {
         decode_term_resolving_cache_refs(&new_fun, &attab).unwrap_err(),
         DecodeError::InvalidAtomCacheRef { tix: 1 }
     );
+}
+
+#[test]
+fn map_ext_rejects_duplicate_exact_keys_with_different_wire_storage() {
+    let fun = new_fun_ext_with_free_vars(1, true);
+    let mut different_size = fun.clone();
+    different_size[1..5].copy_from_slice(&0u32.to_be_bytes());
+    let one_byte = vec![97, 1];
+    let two_byte = vec![97, 2];
+    let nested = |first: &[u8], second: &[u8]| {
+        [
+            vec![116, 0, 0, 0, 2],
+            first.to_vec(),
+            vec![106],
+            second.to_vec(),
+            vec![106],
+        ]
+        .concat()
+    };
+    for (label, first, second) in [
+        ("integer tag", one_byte.clone(), vec![98, 0, 0, 0, 1]),
+        ("bignum padding", one_byte.clone(), vec![110, 2, 0, 1, 0]),
+        (
+            "aligned bitstring",
+            vec![109, 0, 0, 0, 1, 0xd0],
+            vec![77, 0, 0, 0, 1, 8, 0xd0],
+        ),
+        (
+            "unused tail bits",
+            vec![77, 0, 0, 0, 1, 4, 0xd0],
+            vec![77, 0, 0, 0, 1, 4, 0xdf],
+        ),
+        (
+            "map pair order",
+            nested(&one_byte, &two_byte),
+            nested(&two_byte, &one_byte),
+        ),
+        ("closure size", fun, different_size),
+    ] {
+        let input = [
+            vec![131, 116, 0, 0, 0, 2],
+            first,
+            vec![106],
+            second,
+            vec![106],
+        ]
+        .concat();
+        assert_eq!(
+            decode_with_prefix(&input),
+            Err(DecodeError::DuplicateMapKey),
+            "{label}"
+        );
+    }
 }

@@ -36,12 +36,8 @@
 //! value types because they are first-class in Erlang.
 //!
 //! If you are coming from the BEAM side: this crate is
-//! `binary_to_term` and `term_to_binary` in Rust. The [`Term`] enum
-//! covers the OTP-29 tag set. Legacy tags (pre-OTP-26 identity types,
-//! latin-1 atoms, ASCII-string-encoded floats) are widened to
-//! canonical modern shapes during decode, so the type you receive is
-//! always the canonical form regardless of which OTP version or
-//! `minor_version` produced the bytes.
+//! `binary_to_term` and `term_to_binary` in Rust for portable ETF. Legacy
+//! identity, atom, and float tags decode into their modern [`Term`] shapes.
 //!
 //! ## Main entry points
 //!
@@ -152,29 +148,36 @@
 //! proportion to input depth. Encoding likewise retains compound parents in
 //! an explicit continuation stack.
 //!
-//! `flate2` is a default dependency for compressed-term decoding (tag
-//! 80). As in OTP, a compressed wrapper is accepted only directly after the
-//! standalone version byte, so use [`decode_with_prefix`] for compressed ETF.
-//! Erly applies a 32 MiB declared-output cap as a format-layer resource
-//! policy. The `serde` feature (off by default) adds `Serialize` and
-//! `Deserialize` derives on public types; types with construction invariants
-//! deserialize through their validating constructors.
+//! The tree decoder checks byte extents before copying payloads and limits
+//! initial tuple and map reserves to small allocations. With `std`, the
+//! tree and streaming decoders accept a compressed wrapper directly after the
+//! version byte and cap its declared decompressed output at 32 MiB. Traversal
+//! and term storage grow with the input. There is no per-call heap or work
+//! budget.
 //!
-//! The decoder rejects distribution-only tags (`ATOM_CACHE_REF`,
-//! `LOCAL_EXT`, removed `FUN_EXT`) with typed errors rather than
-//! fabricating values. The encoder always emits canonical OTP-26+
-//! shapes; use [`EncodeOpts`] with [`MinorVersion::V0`] or
-//! [`MinorVersion::V1`] to produce legacy-compatible bytes that match
-//! `erlang:term_to_binary/2`'s `{minor_version, 0 | 1}` option.
+//! Runtime-local `LOCAL_EXT` and obsolete `FUN_EXT` return typed errors.
+//! Resolve `ATOM_CACHE_REF` with a per-message atom table via
+//! [`decode_term_resolving_cache_refs`] or [`visit_term_resolving_cache_refs`].
+//! [`EncodeOpts`] with [`MinorVersion::V0`] or [`MinorVersion::V1`] selects
+//! legacy wire tags comparable to OTP's `{minor_version, 0 | 1}` option.
+//!
+//! [`compare_terms`] provides standard BEAM term order.
+//! [`compare_terms_exact`] uses exact key order, which distinguishes integers
+//! from floats and distinguishes signed float zeros. Tree decoding checks
+//! map keys for duplicates in exact order while preserving their wire shapes.
+//!
+//! The `serde` feature adds serialization and deserialization on public
+//! types. Types with construction invariants deserialize through validating
+//! constructors.
 //!
 //! ## Portable term hashes
 //!
 //! [`portable_hash`] computes OTP-exact `phash2` and legacy `phash` values
 //! directly over a borrowed [`Term`]. The traversal is iterative and does not
 //! clone the term graph. Multi-field OTP 29 native records return a typed
-//! error because `RECORD_EXT` does not preserve the VM atom-table order that
-//! OTP includes in their value hash; empty and single-field records remain
-//! portable.
+//! order error for `phash2` because `RECORD_EXT` carries no VM atom-table
+//! order for their field values. Empty and single-field records support
+//! `phash2`. Legacy hashing rejects native records of any size.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]

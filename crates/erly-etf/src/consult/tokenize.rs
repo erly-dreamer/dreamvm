@@ -11,6 +11,8 @@
 //!
 //! Reference: `lib/stdlib/src/erl_scan.erl` in the OTP source tree.
 
+use std::borrow::Cow;
+
 use super::error::{ParseError, ParseErrorKind};
 
 /// A single lexical token with source position.
@@ -24,7 +26,7 @@ pub(crate) struct Token {
 /// The shape of a token.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TokenKind {
-    /// An unquoted atom or keyword (lowercase start, `[a-zA-Z0-9_@]*`).
+    /// An unquoted atom or keyword starting with a lowercase Latin-1 letter.
     Atom(String),
     /// A single-quoted atom (already unescaped).
     QuotedAtom(String),
@@ -88,16 +90,71 @@ pub(crate) enum TokenKind {
 ///
 /// Returns `Err(ParseError)` on the first unrecoverable lex error.
 pub(crate) fn tokenize(source: &[u8]) -> Result<Vec<Token>, ParseError> {
-    let text = core::str::from_utf8(source).map_err(|e| ParseError {
+    let text = source_text(source).map_err(|e| ParseError {
         line: 1,
         col: 1,
         kind: ParseErrorKind::InvalidUtf8 {
             detail: e.to_string(),
         },
     })?;
+    Lexer::new(&text).run()
+}
 
-    let mut lex = Lexer::new(text);
-    lex.run()
+fn source_text(bytes: &[u8]) -> Result<Cow<'_, str>, std::str::Utf8Error> {
+    if declares_latin1(bytes) {
+        Ok(Cow::Owned(bytes.iter().copied().map(char::from).collect()))
+    } else {
+        std::str::from_utf8(bytes).map(Cow::Borrowed)
+    }
+}
+
+/// Like OTP's epp encoding reader, search the comments on the first two
+/// lines within the initial 512 bytes. The first encoding declaration wins.
+pub(super) fn declares_latin1(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(512)];
+    for line in head.split_inclusive(|&b| b == b'\n').take(2) {
+        let Some(comment) = line.iter().position(|&b| b == b'%') else {
+            continue;
+        };
+        let comment = &line[comment + 1..];
+        for (start, word) in comment.windows(b"coding".len()).enumerate() {
+            if word != b"coding" {
+                continue;
+            }
+            let mut rest = comment[start + word.len()..].iter();
+            if !matches!(rest.find(|&&b| b != b' '), Some(b':' | b'=')) {
+                continue;
+            }
+            let label = rest.as_slice();
+            let start = label.iter().position(|&b| b != b' ').unwrap_or(label.len());
+            let label = &label[start..];
+            let end = label
+                .iter()
+                .position(|b| !b.is_ascii_alphanumeric() && *b != b'-')
+                .unwrap_or(label.len());
+            if end == label.len() && bytes.len() >= 512 {
+                return false;
+            }
+            let mut parts = label[..end].split(|&b| b == b'-');
+            return parts
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case(b"latin"))
+                && parts.next() == Some(b"1");
+        }
+    }
+    false
+}
+
+pub(super) fn is_atom_start(c: char) -> bool {
+    matches!(c, 'a'..='z' | '\u{df}'..='\u{f6}' | '\u{f8}'..='\u{ff}')
+}
+
+fn is_variable_start(c: char) -> bool {
+    matches!(c, 'A'..='Z' | '_' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{de}')
+}
+
+fn is_identifier_char(c: char) -> bool {
+    is_atom_start(c) || is_variable_start(c) || c.is_ascii_digit() || c == '@'
 }
 
 // ---------------------------------------------------------------------------
@@ -315,8 +372,8 @@ impl<'a> Lexer<'a> {
             '\'' => self.lex_quoted_atom(),
             '$' => self.lex_char(),
             '0'..='9' => self.lex_number(),
-            c if c.is_ascii_lowercase() => self.lex_atom(),
-            c if c.is_ascii_uppercase() || c == '_' => {
+            c if is_atom_start(c) => self.lex_atom(),
+            c if is_variable_start(c) => {
                 // Variable or _ -- surface as UnsupportedSyntax, reported at
                 // the variable's first character. The position is captured
                 // before the identifier is consumed: reporting it afterwards
@@ -329,7 +386,7 @@ impl<'a> Lexer<'a> {
                 self.advance();
                 // consume rest of ident
                 while let Some(c) = self.peek() {
-                    if c.is_alphanumeric() || c == '_' || c == '@' {
+                    if is_identifier_char(c) {
                         self.advance();
                     } else {
                         break;
@@ -540,7 +597,7 @@ impl<'a> Lexer<'a> {
     fn lex_atom(&mut self) -> Result<TokenKind, ParseError> {
         let mut s = String::new();
         while let Some(c) = self.peek() {
-            if c.is_alphanumeric() || c == '_' || c == '@' {
+            if is_identifier_char(c) {
                 s.push(c);
                 self.advance();
             } else {
@@ -910,9 +967,7 @@ fn is_float_literal(raw: &str) -> bool {
 /// the atom `ß`, which is the behaviour we match (noted upstream OTP tokenize
 /// behaviour).
 ///
-/// Distinct from the atom / variable continuation set, which really is
-/// Unicode-wide (`aé` is one atom in OTP), and is why this is not shared with
-/// the atom lexer.
+/// The identifier scanner also admits Latin-1 letters.
 fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '@'
 }

@@ -79,23 +79,17 @@
 //!
 //! ## Runtime stance and limitations
 //!
-//! Sans-io: no sockets, no runtime, no threads, no logging. The parser
-//! is a single linear pass over the input bytes; callers typically
-//! parse one source file per artefact per analysis pass.
+//! The parser reads UTF-8 by default. An Erlang encoding declaration such
+//! as `%% coding: latin-1` in a comment on either of the first two lines
+//! selects Latin-1. Map literals keep the last association for each exact
+//! key, so integer `1` and float `1.0` remain distinct keys.
 //!
-//! Input must be valid UTF-8; latin-1 source bytes are rejected. The
-//! accepted surface is exactly what `file:consult/1` accepts: records
-//! (`#name{...}`), variables, and expression-level syntax (`1 + 2`,
-//! function calls) are rejected with
-//! [`ParseErrorKind::UnsupportedSyntax`]. The full binary-segment
-//! specifier set is supported: the `integer`, `float`, `binary`,
-//! `bytes`, `bitstring`, `bits`, `utf8`, `utf16`, and `utf32` types;
-//! `signed` / `unsigned` signedness; `big` / `little` / `native`
-//! endianness; `unit:N`; and non-byte-aligned sizes (which produce a
-//! [`BitBinary`](crate::BitBinary)). The one deferred
-//! corner is `little` / `native` endianness combined with a size that
-//! is greater than eight bits and not a multiple of eight; it surfaces
-//! [`ParseErrorKind::BadBinarySegment`].
+//! Binary literals support integer, float, string, and character segments.
+//! Float values require `/float` and accept 16-, 32-, and 64-bit sizes. The
+//! 1,048,576-bit cap on each explicitly sized segment is stricter than OTP's
+//! limit. Little-endian integers wider than eight bits must be byte-aligned.
+//! Explicit sizing or units on string segments are unsupported. Unsupported
+//! segment forms return [`ParseErrorKind::BadBinarySegment`].
 
 mod error;
 mod parse;

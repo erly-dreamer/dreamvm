@@ -15,10 +15,7 @@
 //!
 //! Reference grammar: `lib/stdlib/src/erl_parse.yrl` term/atomic productions.
 
-use std::collections::HashSet;
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher as _;
-
+use crate::order::{compare_terms_exact, map_key_indices};
 use crate::{BigInt, BitBinary, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
 use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
@@ -28,27 +25,9 @@ use super::tokenize::{Token, TokenKind, tokenize};
 
 /// Maximum effective bit length of a single sized binary segment.
 ///
-/// `<<Value:Size/unit:Unit>>` states its own output size in source, so a
-/// short literal can name an arbitrarily large binary. `<<1:100000000>>`
-/// is eighteen bytes of source and 12.5 MB of output; `<<1:99999999999999999>>`
-/// is twenty-three bytes and aborts the process on the allocation. The
-/// `Size * Unit` `checked_mul` catches arithmetic overflow but says nothing
-/// about magnitude, so it was not a bound.
-///
-/// One megabit -- 128 KiB of output -- is a hard cap as a correctness bound
-/// (resilience discipline, `CONTRIBUTING.md`), not a security limit and not a
-/// performance target. It is far beyond any binary literal that appears in
-/// a `.app`, `.appup`, `.rel`, `sys.config`, or `rebar.lock`; a payload
-/// that size is written as a string literal, whose output is bounded by the
-/// source length rather than by a number the source chose. Reaching it
-/// means something upstream has gone wrong.
-///
-/// Deliberately stricter than OTP, which grows the binary until the VM runs
-/// out of heap. The same call `erly-etf` makes with its 32 MiB
-/// compressed-payload cap, and for the same reason: this crate's consumers
-/// (`erly-config`, `erly-appup`, `erly-app-resource`, `erly-project-lock`,
-/// `erly-relup`, `erly-release`) parse files that arrive alongside
-/// third-party code.
+/// Sized segments can expand a short literal into a large binary. Check the
+/// effective size before allocating output. The per-segment cap is 128 KiB
+/// of packed bits.
 const MAX_SEGMENT_BITS: usize = 1 << 20;
 
 /// Parse zero or more period-terminated Erlang terms from `bytes`.
@@ -109,10 +88,7 @@ pub fn parse_term(bytes: &[u8]) -> Result<Term, ParseError> {
 enum Frame {
     Tuple(Vec<Term>),
     List(ListFrame),
-    /// Boxed: the map frame carries a duplicate-key fingerprint set, which is
-    /// several times the width of the other two variants and would otherwise
-    /// set the size of every entry in the frame stack.
-    Map(Box<MapFrame>),
+    Map(MapFrame),
 }
 
 /// `parse_list`'s state across its two `parse_term_expr` calls.
@@ -132,10 +108,6 @@ struct ListFrame {
 #[derive(Default)]
 struct MapFrame {
     pairs: Vec<(Term, Term)>,
-    /// Fingerprints of the keys seen so far, for duplicate detection. A hit
-    /// is only a candidate; [`map_key_is_duplicate`] confirms it against
-    /// `pairs` by exact equality.
-    seen_key_hashes: HashSet<u64>,
     pending_key: Option<Term>,
 }
 
@@ -159,8 +131,6 @@ struct Parser<'a> {
     /// reuses one allocation across every term in a multi-term file.
     /// [`Parser::parse_term_expr`] moves it out for the duration of a term.
     frames: Vec<Frame>,
-    /// Hash seed for map duplicate-key fingerprints, one per parser.
-    key_hash_state: RandomState,
 }
 
 impl<'a> Parser<'a> {
@@ -169,7 +139,6 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             frames: Vec::new(),
-            key_hash_state: RandomState::new(),
         }
     }
 
@@ -263,20 +232,8 @@ impl<'a> Parser<'a> {
     /// Parse one term without putting its compound children on the native
     /// call stack.
     ///
-    /// OTP's `erl_parse` is a yecc LALR parser whose stack lives on the
-    /// process heap, so it accepts nesting up to the limit of memory. A
-    /// recursive-descent transcription cannot: it puts the *input's* nesting
-    /// on the native stack, which is why this parser used to carry a
-    /// `MAX_NESTING_DEPTH` cap -- and so reject terms OTP produces and
-    /// accepts. The grammar is unchanged (each production is still here,
-    /// split at the point where it recursed), but the parent state lives in
-    /// `frames` on the heap. Nesting is then bounded by memory, alongside the
-    /// size, count, and allocation bounds the parser already enforces
-    /// (resilience discipline, `CONTRIBUTING.md`).
-    ///
-    /// Same shape as `erly_etf::decode` and `erly_ei_term::scan`: an outer
-    /// loop that parses one term, and an inner loop that hands finished terms
-    /// to parent frames until one asks for another child.
+    /// Parse a term by handing each finished child back to its parent frame.
+    /// Nesting grows the heap frame stack and leaves the native stack flat.
     fn drive(&mut self, frames: &mut Vec<Frame>) -> Result<Term, ParseError> {
         'parse: loop {
             let mut term = match self.parse_one()? {
@@ -869,6 +826,36 @@ impl<'a> Parser<'a> {
                 let value = parse_integer_value_i128(raw, line, col)?;
                 SegValue::Int { value, line, col }
             }
+            Some(TokenKind::Float(_) | TokenKind::NegativeFloat(_)) => {
+                let t = self.advance().unwrap();
+                let (TokenKind::Float(raw) | TokenKind::NegativeFloat(raw)) = &t.kind else {
+                    unreachable!();
+                };
+                let value = parse_float_value(raw, t.line, t.col)?.value();
+                SegValue::Float {
+                    value,
+                    line: t.line,
+                    col: t.col,
+                }
+            }
+            Some(TokenKind::Plus | TokenKind::Minus)
+                if matches!(
+                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                    Some(TokenKind::Float(_))
+                ) =>
+            {
+                let negative = matches!(self.advance().unwrap().kind, TokenKind::Minus);
+                let t = self.advance().unwrap();
+                let TokenKind::Float(raw) = &t.kind else {
+                    unreachable!()
+                };
+                let value = parse_float_value(raw, t.line, t.col)?.value();
+                SegValue::Float {
+                    value: if negative { -value } else { value },
+                    line: t.line,
+                    col: t.col,
+                }
+            }
             Some(TokenKind::CharLit(_)) => {
                 // `$A` in a binary is the character's codepoint as an integer
                 // value, e.g. `<<$A/utf16>>` == `<<65/utf16>>`.
@@ -1094,12 +1081,7 @@ impl<'a> Parser<'a> {
             break;
         }
 
-        Ok(SegSpecs {
-            ty,
-            endian,
-            unit,
-            sign,
-        })
+        Ok(SegSpecs { ty, endian, unit })
     }
 
     // -----------------------------------------------------------------------
@@ -1117,7 +1099,7 @@ impl<'a> Parser<'a> {
             return Ok(ParseStep::Complete(Term::Map(Vec::new())));
         }
 
-        Ok(ParseStep::Descend(Frame::Map(Box::default())))
+        Ok(ParseStep::Descend(Frame::Map(MapFrame::default())))
     }
 
     /// The map loop's body, split at its two recursion points. `pending_key`
@@ -1125,26 +1107,6 @@ impl<'a> Parser<'a> {
     /// parsed, `Some` means it is the value.
     fn map_accept(&mut self, f: &mut MapFrame, term: Term) -> Result<FrameStep, ParseError> {
         if f.pending_key.is_none() {
-            // Detect duplicate keys.
-            if map_key_is_duplicate(
-                &mut f.seen_key_hashes,
-                &self.key_hash_state,
-                &f.pairs,
-                &term,
-            ) {
-                let (line, col) = match self.peek() {
-                    Some(t) => (t.line, t.col),
-                    None => (self.last_line(), self.last_col()),
-                };
-                return Err(ParseError {
-                    line,
-                    col,
-                    kind: ParseErrorKind::BadMapKeyDuplicate {
-                        detail: format!("duplicate key {term:?}"),
-                    },
-                });
-            }
-
             // Expect `=>` (assoc arrow, not `:=` update).
             match self.peek() {
                 Some(t) if matches!(t.kind, TokenKind::FatArrow) => {
@@ -1195,7 +1157,9 @@ impl<'a> Parser<'a> {
             }
             Some(t) if matches!(t.kind, TokenKind::RBrace) => {
                 self.advance();
-                Ok(FrameStep::Complete(Term::Map(std::mem::take(&mut f.pairs))))
+                let mut pairs = std::mem::take(&mut f.pairs);
+                keep_last_map_values(&mut pairs);
+                Ok(FrameStep::Complete(Term::Map(pairs)))
             }
             Some(t) => {
                 let (l, c) = (t.line, t.col);
@@ -1220,22 +1184,21 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn map_key_is_duplicate(
-    seen_hashes: &mut HashSet<u64>,
-    hash_state: &RandomState,
-    pairs: &[(Term, Term)],
-    key: &Term,
-) -> bool {
-    map_key_is_duplicate_with_hash(seen_hashes, pairs, key, hash_state.hash_one(key))
-}
-
-fn map_key_is_duplicate_with_hash(
-    seen_hashes: &mut HashSet<u64>,
-    pairs: &[(Term, Term)],
-    key: &Term,
-    hash: u64,
-) -> bool {
-    !seen_hashes.insert(hash) && pairs.iter().any(|(existing, _)| existing == key)
+/// Keep the last association for each exact key, in source order.
+fn keep_last_map_values(pairs: &mut Vec<(Term, Term)>) {
+    if pairs.len() < 2 {
+        return;
+    }
+    let order = map_key_indices(pairs);
+    let mut keep = vec![true; pairs.len()];
+    for adjacent in order.windows(2) {
+        let (earlier, later) = (adjacent[0], adjacent[1]);
+        if compare_terms_exact(&pairs[earlier].0, &pairs[later].0).is_eq() {
+            keep[earlier] = false;
+        }
+    }
+    let mut keep = keep.into_iter();
+    pairs.retain(|_| keep.next().expect("one flag per source pair"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1438,15 +1401,12 @@ struct SegSpecs {
     ty: Option<SegType>,
     endian: Option<Endian>,
     unit: Option<usize>,
-    /// `Some(true)` for `signed`, `Some(false)` for `unsigned`. Parsed for
-    /// validation and conflict detection only; construction emits the
-    /// two's-complement bit pattern regardless of this flag.
-    sign: Option<bool>,
 }
 
 /// A binary segment's value, before size/type resolution.
 enum SegValue<'a> {
     Int { value: i128, line: u32, col: u32 },
+    Float { value: f64, line: u32, col: u32 },
     Str { cps: &'a [u32], line: u32, col: u32 },
 }
 
@@ -1596,14 +1556,7 @@ fn emit_segment(
     size: Option<usize>,
     specs: SegSpecs,
 ) -> Result<(), ParseError> {
-    let SegSpecs {
-        ty,
-        endian,
-        unit,
-        sign,
-    } = specs;
-    // Signedness is accepted but never changes the constructed bytes.
-    let _ = sign;
+    let SegSpecs { ty, endian, unit } = specs;
     match value {
         SegValue::Str { cps, line, col } => {
             emit_string_segment(buf, cps, size, ty, unit, endian, line, col)
@@ -1611,23 +1564,23 @@ fn emit_segment(
         SegValue::Int { value, line, col } => {
             emit_int_segment(buf, value, size, ty, unit, endian, line, col)
         }
+        SegValue::Float { value, line, col } => {
+            if ty != Some(SegType::Float) {
+                return Err(bad_seg(
+                    line,
+                    col,
+                    "a float value requires the /float type".to_string(),
+                ));
+            }
+            emit_float_segment(buf, value, size, unit, endian, line, col)
+        }
     }
 }
 
 /// Resolve `Size * Unit` into the segment's effective bit length, bounded by
 /// [`MAX_SEGMENT_BITS`].
 ///
-/// The product is taken in `u128`, where two `usize` factors always fit
-/// exactly, so there is no arithmetic-overflow case to report separately.
-/// That matters for the error's shape as much as for the arithmetic: a
-/// request large enough to overflow `usize` is a *bigger* version of the
-/// failure `BinarySegmentTooLarge` names, and used to surface as the vaguer
-/// `BadBinarySegment`, so a caller separating "your source is wrong" from
-/// "this exceeds our resource policy" missed exactly the largest requests.
-///
-/// Magnitude, not overflow, is the failure that matters:
-/// `<<1:99999999999999999>>` multiplies cleanly and then asks for 12.5
-/// petabytes. The bound runs before any caller materialises bits.
+/// Use a wide product so oversized requests report their effective bit count.
 fn effective_bits(sz: usize, unit: usize, line: u32, col: u32) -> Result<usize, ParseError> {
     let effective = sz as u128 * unit as u128;
     if effective > MAX_SEGMENT_BITS as u128 {
@@ -1674,26 +1627,7 @@ fn emit_int_segment(
             let effective = effective_bits(sz, unit, line, col)?;
             emit_int_bits(buf, value, effective, resolve_little(endian), line, col)
         }
-        SegType::Float => {
-            if unit.is_some() && size.is_none() {
-                return Err(bad_seg(
-                    line,
-                    col,
-                    "unit specifier requires an explicit size for a float segment".to_string(),
-                ));
-            }
-            let sz = size.unwrap_or(64); // OTP default float size: 64 bits.
-            let unit = unit.unwrap_or(1);
-            let effective = effective_bits(sz, unit, line, col)?;
-            emit_float_bits(
-                buf,
-                value as f64,
-                effective,
-                resolve_little(endian),
-                line,
-                col,
-            )
-        }
+        SegType::Float => emit_float_segment(buf, value as f64, size, unit, endian, line, col),
         SegType::Binary | SegType::Bitstring => {
             // OTP eval_bits.erl: `bit_size(Val)` on an integer raises badarg.
             // Emitting anything here would fabricate a value from bad input.
@@ -1719,6 +1653,26 @@ fn emit_int_segment(
             emit_utf(buf, value, ty, resolve_little(endian), line, col)
         }
     }
+}
+
+fn emit_float_segment(
+    buf: &mut BitBuf,
+    value: f64,
+    size: Option<usize>,
+    unit: Option<usize>,
+    endian: Option<Endian>,
+    line: u32,
+    col: u32,
+) -> Result<(), ParseError> {
+    if unit.is_some() && size.is_none() {
+        return Err(bad_seg(
+            line,
+            col,
+            "unit specifier requires an explicit size for a float segment".to_string(),
+        ));
+    }
+    let bits = effective_bits(size.unwrap_or(64), unit.unwrap_or(1), line, col)?;
+    emit_float_bits(buf, value, bits, resolve_little(endian), line, col)
 }
 
 /// Emit the low `nbits` bits of an integer value in the requested byte order.
@@ -2073,6 +2027,10 @@ fn integer_from_u32(cp: u32) -> Term {
 // ---------------------------------------------------------------------------
 
 fn parse_float_str(raw: &str, line: u32, col: u32) -> Result<Term, ParseError> {
+    parse_float_value(raw, line, col).map(Term::Float)
+}
+
+fn parse_float_value(raw: &str, line: u32, col: u32) -> Result<EtfFloat, ParseError> {
     let f: f64 = raw.parse().map_err(|_| ParseError {
         line,
         col,
@@ -2080,19 +2038,13 @@ fn parse_float_str(raw: &str, line: u32, col: u32) -> Result<Term, ParseError> {
             detail: format!("cannot parse float '{raw}'"),
         },
     })?;
-    if !f.is_finite() {
-        return Err(ParseError {
-            line,
-            col,
-            kind: ParseErrorKind::BadFloat {
-                detail: format!("non-finite float '{raw}'"),
-            },
-        });
-    }
-    // `EtfFloat::try_from` rejects only non-finite values, which the guard
-    // above has already filtered, so this conversion cannot fail here.
-    let etf_float = EtfFloat::try_from(f).expect("f is finite (checked above)");
-    Ok(Term::Float(etf_float))
+    EtfFloat::try_from(f).map_err(|_| ParseError {
+        line,
+        col,
+        kind: ParseErrorKind::BadFloat {
+            detail: format!("non-finite float '{raw}'"),
+        },
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2118,47 +2070,6 @@ pub(crate) fn codepoints_to_term(codepoints: &[u32]) -> Term {
     Term::List {
         elements,
         tail: Box::new(Term::Nil),
-    }
-}
-
-#[cfg(test)]
-mod map_key_tests {
-    use std::collections::HashSet;
-
-    use crate::Term;
-
-    use super::map_key_is_duplicate_with_hash;
-
-    #[test]
-    fn exact_terms_decide_duplicate_keys_after_a_hash_collision() {
-        let mut hashes = HashSet::new();
-        let mut pairs = Vec::new();
-
-        let first = Term::Binary(vec![1, 2, 3]);
-        assert!(!map_key_is_duplicate_with_hash(
-            &mut hashes,
-            &pairs,
-            &first,
-            7
-        ));
-        pairs.push((first, Term::Nil));
-
-        let second = Term::Binary(vec![4, 5, 6]);
-        assert!(!map_key_is_duplicate_with_hash(
-            &mut hashes,
-            &pairs,
-            &second,
-            7
-        ));
-        pairs.push((second, Term::Nil));
-
-        let duplicate = Term::Binary(vec![1, 2, 3]);
-        assert!(map_key_is_duplicate_with_hash(
-            &mut hashes,
-            &pairs,
-            &duplicate,
-            7
-        ));
     }
 }
 

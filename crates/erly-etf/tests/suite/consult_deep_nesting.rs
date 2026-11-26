@@ -95,10 +95,7 @@ fn deeply_nested_lists_fit_on_a_small_stack() {
 
 #[test]
 fn deeply_nested_maps_fit_on_a_small_stack() {
-    // Maps have two recursion points (key and value) and carry the widest
-    // frame, so they get their own run. Nesting goes through the *value*
-    // position; the key stays a leaf so duplicate-key fingerprinting hashes
-    // a shallow term at every level.
+    // Nest through the map value position.
     let source = format!("{}ok{}.", "#{k => ".repeat(DEPTH), "}".repeat(DEPTH));
 
     on_a_small_stack(move || {
@@ -127,9 +124,7 @@ fn deeply_nested_maps_fit_on_a_small_stack() {
 
 #[test]
 fn deeply_nested_keys_fit_on_a_small_stack() {
-    // The map's other recursion point: nesting through the *key* position,
-    // which also drives `erly-etf`'s `Hash` for the duplicate-key
-    // fingerprint at every level.
+    // Nest through the map key position.
     let source = format!("#{{{}ok{} => v}}.", "{".repeat(DEPTH), "}".repeat(DEPTH));
 
     on_a_small_stack(move || {

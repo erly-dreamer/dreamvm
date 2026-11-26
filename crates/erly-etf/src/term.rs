@@ -1538,11 +1538,9 @@ pub struct Export {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NewFun {
-    /// Total byte size of the encoded fun, including the size field
-    /// itself. Populated on decode; **the encoder ignores this value
-    /// and recomputes it** so callers constructing a `NewFun` can
-    /// leave it at `0` without affecting wire output. Useful for
-    /// skip-decode in chained payloads.
+    /// Size advertised by the encoded fun, including the size field itself.
+    /// The decoder preserves it for inspection. The encoder computes the
+    /// actual size from the emitted fields and captures.
     pub size: u32,
     /// Arity of the fun.
     pub arity: u8,

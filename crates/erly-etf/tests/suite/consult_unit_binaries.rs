@@ -67,16 +67,6 @@ fn binary_byte_wraps_mod_256() {
     assert_eq!(parse_term(b"<<256>>."), Ok(Term::Binary(vec![0])));
 }
 
-#[test]
-fn binary_unsupported_float_spec_rejected() {
-    // 1.0 is a float literal (not an integer), so the segment is unsupported.
-    let err = parse_term(b"<<1.0/float>>.").unwrap_err();
-    assert!(
-        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
-        "expected BadBinarySegment, got {err:?}"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Default-size typed segments (F-0006a)
 // OTP default sizes: integer -> 8 bits, float -> 64 bits.
@@ -102,13 +92,7 @@ fn binary_integer_no_size_slash_unsigned() {
 
 #[test]
 fn binary_float_no_size_slash_float() {
-    // <<0.0/float>> -> 8 bytes of IEEE 754 big-endian zero
-    let result = parse_term(b"<<0.0/float>>.");
-    // 0.0 as f64 bits = 0x0000000000000000
-    assert!(
-        result.is_err(),
-        "0.0 is a float token, not integer -- should fail at segment parse"
-    );
+    assert_eq!(parse_term(b"<<0.0/float>>."), Ok(Term::Binary(vec![0; 8])));
 }
 
 #[test]
@@ -249,7 +233,7 @@ fn binary_float_explicit_bad_size_rejected() {
 // F-0003b: <<V:16/float>> -- IEEE 754 half-precision (binary16).
 // OTP encodes 16-bit float segments through `f32_to_f16`
 // (erts/emulator/beam/erl_bits.c), NOT a numeric truncation of the value.
-// This parser only accepts INTEGER-valued segments (coerced to float), so the
+// These tests use integer values (coerced to float). The
 // end-to-end tests here use integer literals; the fractional / subnormal /
 // rounding cases live in the `f64_to_f16_bits` unit tests inside parse.rs.
 // Every expected byte pair below was confirmed against live `erl`:
@@ -652,4 +636,28 @@ fn binary_segment_at_the_cap_is_accepted() {
             limit: 1 << 20,
         }
     );
+}
+
+#[test]
+fn binary_float_literals_use_the_requested_size_and_endianness() {
+    assert_eq!(
+        parse_term(b"<<1.5/float,-2.5:32/float-little,-0.0:16/float>>."),
+        Ok(Term::Binary(vec![
+            0x3f, 0xf8, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0xc0, 0x80, 0,
+        ]))
+    );
+    assert_eq!(
+        parse_term(b"<<+ 1.5:16/float,- 3.0:16/float>>."),
+        Ok(Term::Binary(vec![0x3e, 0, 0xc2, 0]))
+    );
+    for source in [
+        b"<<1.5>>.".as_slice(),
+        b"<<1.5/utf8>>.",
+        b"<<1.5:24/float>>.",
+    ] {
+        assert!(matches!(
+            parse_term(source).unwrap_err().kind,
+            ParseErrorKind::BadBinarySegment { .. }
+        ));
+    }
 }

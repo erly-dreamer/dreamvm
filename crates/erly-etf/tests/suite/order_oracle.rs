@@ -21,6 +21,7 @@
 // skip notice and returns, mirroring how the other oracle tests degrade
 // when their fixture has not yet been generated.
 
+use std::cmp::Ordering;
 use std::path::Path;
 
 use erly_etf::{EtfFloat, Term, compare_terms};
@@ -524,5 +525,31 @@ fn term_order_matches_oracle() {
     assert_eq!(
         failures, 0,
         "{failures} term-order oracle entries failed (see output above)"
+    );
+}
+
+#[test]
+fn exact_float_order_distinguishes_signed_zero_even_inside_map_keys() {
+    let minus = Term::Float(EtfFloat::try_from(-0.0).unwrap());
+    let plus = Term::Float(EtfFloat::try_from(0.0).unwrap());
+    assert_eq!(compare_terms(&minus, &plus), Ordering::Equal);
+    assert_eq!(erly_etf::compare_terms_exact(&minus, &plus), Ordering::Less);
+    let minus_key = Term::Map(vec![(minus, Term::Nil)]);
+    let plus_key = Term::Map(vec![(plus, Term::Nil)]);
+    assert_eq!(compare_terms(&minus_key, &plus_key), Ordering::Less);
+}
+
+#[test]
+fn reference_order_uses_significant_words_from_high_to_low() {
+    let reference = |ids: &[u32]| {
+        Term::Reference(erly_etf::Ref::new(Atom::known("nonode@nohost"), 42, ids).unwrap())
+    };
+    assert_eq!(
+        compare_terms(&reference(&[1]), &reference(&[1, 0])),
+        Ordering::Equal
+    );
+    assert_eq!(
+        compare_terms(&reference(&[2, 0]), &reference(&[1, 1])),
+        Ordering::Less
     );
 }

@@ -1,20 +1,8 @@
-//! Erlang standard term ordering for [`Term`].
+//! Erlang standard and exact term ordering for ETF terms.
 //!
-//! [`compare_terms`] implements the total order that `erlang:'<'/2`,
-//! `lists:sort/1`, and `ordered_set` ETS / Mnesia tables use. It is the
-//! canonical comparator for the workspace: callers that need
-//! Erlang-order sorting (`erly-io-lib`'s `~k` map printing --- `~K`,
-//! the custom-ordering-fun form, is out of scope there and is not
-//! backed by this comparator; `erly-mnesia`'s `ordered_set` key
-//! order) call it rather than re-deriving the rules.
-//!
-//! # Why a free function and not `impl Ord`
-//!
-//! [`Term`] carries an `f64` (via [`crate::EtfFloat`]), and committing
-//! `Term: Ord` is a pre-1.0 public-API decision (ADR 0007) that belongs
-//! to the 1.0 review, not here. A free function gives callers the
-//! Erlang order without freezing a blanket `Ord` impl whose semantics
-//! (NaN, int/float equality) would be surprising for a general `Ord`.
+//! Use standard order for Erlang numeric comparisons and ordered-set keys.
+//! Use exact order for map keys. Both are independent of wire storage; they
+//! can compare equal where structural [`Term`] equality distinguishes tags.
 //!
 //! # Cross-type order
 //!
@@ -63,30 +51,18 @@
 //! When comparing two maps, OTP compares their keys with an internal
 //! `exact` flag set (`utils.c`, the flatmap `FLATMAP_*`/`SWITCH_EXACT_OFF_OP`
 //! machinery): keys are compared exactly, values with the ambient flag.
-//! In exact mode an integer and a float *never* compare equal -- an
-//! integer always sorts before a float regardless of value
-//! (`utils.c`'s `exact_fall_through: j = b_tag - a_tag`, and
-//! `SMALL_DEF`/`BIG_DEF` > `FLOAT_DEF`). Every other type's ordering is
-//! identical in the two modes, so `exact` only changes integer-vs-float
-//! comparisons. The flag threads through the whole recursion because a
-//! map key can be a compound term containing numbers.
+//! In exact mode all integers sort before floats and `-0.0` sorts before
+//! `0.0`. The flag threads through compound values.
 //!
-//! # Not oracle-verified (runtime-state / non-source-expressible)
-//!
-//! Pids, ports, references, funs (`Export` / `NewFun`), and native
-//! records cannot be written as stable Erlang source, so the
-//! differential oracle (`tests/order_oracle.rs`) cannot cover their
-//! ordering -- mirroring the exclusion the ETF encode oracle already
-//! makes. Their ordering here is implemented structurally from the OTP
-//! `utils.c` field order and is a genuine total order, but it is
-//! exercised only by the in-crate unit tests, not against a live BEAM:
+//! # Identities and native records
 //!
 //! - **Pid / Port** use `erly_symbols`' derived `Ord` (node atom, then
 //!   the numeric id fields). OTP's runtime pid/port order additionally
 //!   folds in node creation in ways that depend on distribution state;
 //!   the structural order here is stable and total but is not claimed
 //!   to be byte-identical to a specific running node.
-//! - **Reference** compares node, then creation, then the id words.
+//! - **Reference** compares node, then creation, then significant ID words
+//!   from highest to lowest.
 //! - **Fun**: external funs (`Export`) compare by module, function,
 //!   arity; local funs (`NewFun`) by module, index, `old_uniq`, then
 //!   free-variable count and the free variables; an external fun sorts
@@ -96,9 +72,12 @@
 //!   (`false < true`), field arity, then field keys, then field values
 //!   (`utils.c` `RECORD` branch).
 
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+
+use smallvec::SmallVec;
 
 use crate::term::{BigInt, Export, Sign, Term};
 
@@ -137,7 +116,7 @@ use crate::term::{BigInt, Export, Sign, Term};
 ///
 /// # Limitation: atom-keyed map ordering
 ///
-/// Map keys here are compared in standard term order, so atom keys sort
+/// Map keys use exact order here, so atom keys sort
 /// by their *name* (Unicode code-point order). A live BEAM node orders
 /// the keys of a *flatmap* (a small map, `map_size =< 32`) by the atom
 /// *table index* --- a runtime-assigned value that is not recoverable
@@ -157,11 +136,9 @@ pub fn compare_terms(a: &Term, b: &Term) -> Ordering {
 
 /// Compare two [`Term`]s in OTP's exact-mode term order (map-key order).
 ///
-/// This is identical to [`compare_terms`] except that integers and floats
-/// never compare equal: an integer always sorts before a float of equal
-/// numeric value (`1 < 1.0`), recursively through compound subterms. Map
-/// values inside nested maps still switch back to standard order, matching
-/// OTP `erts_cmp_compound(..., exact = 1)`.
+/// Integers sort before floats, regardless of numeric value. Float order
+/// distinguishes `-0.0 < 0.0`. Exactness extends through compound subterms,
+/// including map values. Map keys use exact order in both comparators.
 ///
 /// # Examples
 ///
@@ -177,6 +154,15 @@ pub fn compare_terms(a: &Term, b: &Term) -> Ordering {
 /// ```
 pub fn compare_terms_exact(a: &Term, b: &Term) -> Ordering {
     cmp(a, b, true)
+}
+
+/// Indices sorted by exact key, then by source position for equal keys.
+pub(crate) fn map_key_indices(pairs: &[(Term, Term)]) -> SmallVec<[usize; 8]> {
+    let mut indices: SmallVec<[usize; 8]> = (0..pairs.len()).collect();
+    indices.sort_unstable_by(|&a, &b| {
+        compare_terms_exact(&pairs[a].0, &pairs[b].0).then_with(|| a.cmp(&b))
+    });
+    indices
 }
 
 /// Cross-type rank: ascending Erlang standard order. Terms of different
@@ -202,7 +188,8 @@ fn type_rank(t: &Term) -> u8 {
 /// The full comparator. `exact` selects OTP's exact number ordering
 /// (used for map keys); see the module docs.
 fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
-    let mut frames = vec![CompareFrame::Terms { a, b, exact }];
+    let mut frames: SmallVec<[CompareFrame<'_>; 1]> =
+        smallvec::smallvec![CompareFrame::Terms { a, b, exact }];
     let mut maps = Vec::new();
     let mut result = Ordering::Equal;
 
@@ -219,13 +206,7 @@ fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
                 match (a, b) {
                     _ if rank == 0 => result = cmp_numbers(a, b, exact),
                     (Term::Atom(x), Term::Atom(y)) => result = x.cmp(y),
-                    (Term::Reference(x), Term::Reference(y)) => {
-                        result = x
-                            .node()
-                            .cmp(y.node())
-                            .then_with(|| x.creation().cmp(&y.creation()))
-                            .then_with(|| x.ids().cmp(y.ids()));
-                    }
+                    (Term::Reference(x), Term::Reference(y)) => result = x.cmp(y),
                     (Term::Export(x), Term::Export(y)) => result = cmp_export(x, y),
                     (Term::NewFun(x), Term::NewFun(y)) => {
                         result = x
@@ -412,6 +393,7 @@ fn float_value(t: &Term) -> Option<f64> {
 
 fn cmp_numbers(a: &Term, b: &Term, exact: bool) -> Ordering {
     match (float_value(a), float_value(b)) {
+        (Some(x), Some(y)) if exact => x.total_cmp(&y),
         (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
         (None, None) => {
             let (an, am) = int_sign_mag(a);
@@ -833,7 +815,7 @@ enum MapPhase {
 fn drive_map_comparison<'a>(
     map: usize,
     maps: &mut Vec<MapCompare<'a>>,
-    frames: &mut Vec<CompareFrame<'a>>,
+    frames: &mut SmallVec<[CompareFrame<'a>; 1]>,
     result: &mut Ordering,
 ) {
     let phase = maps[map].phase;

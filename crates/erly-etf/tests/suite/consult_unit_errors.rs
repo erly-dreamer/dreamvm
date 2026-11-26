@@ -249,19 +249,6 @@ fn error_bad_binary_segment_little_sub_byte() {
 }
 
 // ---------------------------------------------------------------------------
-// BadMapKeyDuplicate
-// ---------------------------------------------------------------------------
-
-#[test]
-fn error_bad_map_key_duplicate() {
-    let err = parse_term(b"#{a => 1, a => 2}.").unwrap_err();
-    assert!(
-        matches!(err.kind, ParseErrorKind::BadMapKeyDuplicate { .. }),
-        "expected BadMapKeyDuplicate, got {err:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // UnsupportedSyntax: variables
 // ---------------------------------------------------------------------------
 
