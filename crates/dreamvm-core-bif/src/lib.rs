@@ -287,28 +287,21 @@ pub struct BifCtx<'call> {
 
 /// Extension trait opening a `'call`-branded `BifCtx` on `RegionOwner`.
 pub trait RegionOwnerBifExt {
+    /// Opens a `'call`-branded [`BifCtx`] over the region's whole young slice.
+    /// Writes that do not fit spill into [`OverflowScratch`] instead of
+    /// failing the turn. Returns `None` when the region's watermarks are
+    /// already inconsistent with their storage: `old_top > old.len()` or
+    /// `young_top > young.len()`.
     fn with_bif_ctx<R>(
         &mut self,
-        f: impl for<'call> FnOnce(&mut BifCtx<'call>) -> R,
-    ) -> Option<(R, Option<OverflowScratch>)> {
-        self.with_bif_ctx_below(0, f)
-    }
-
-    /// [`Self::with_bif_ctx`] whose heap allocations stay below the last
-    /// `reserved` words of the heap block, the stack and redzone in OTP's layout
-    /// (`HEAP_LIMIT`, erl_process.h); the rest spill.
-    fn with_bif_ctx_below<R>(
-        &mut self,
-        reserved: usize,
         f: impl for<'call> FnOnce(&mut BifCtx<'call>) -> R,
     ) -> Option<(R, Option<OverflowScratch>)>;
 }
 
 impl RegionOwnerBifExt for RegionOwner {
     #[inline(always)]
-    fn with_bif_ctx_below<R>(
+    fn with_bif_ctx<R>(
         &mut self,
-        reserved: usize,
         f: impl for<'call> FnOnce(&mut BifCtx<'call>) -> R,
     ) -> Option<(R, Option<OverflowScratch>)> {
         let old = self.old.get(..self.old_top)?;
@@ -316,10 +309,9 @@ impl RegionOwnerBifExt for RegionOwner {
         if young_top > self.young.len() {
             return None;
         }
-        let limit = self.young.len().saturating_sub(reserved).max(young_top);
         let mut ctx = BifCtx {
             heap: HeapMut {
-                young: &mut self.young[..limit],
+                young: &mut self.young[..],
                 young_top,
                 old,
                 lit: &self.lit,
@@ -416,6 +408,11 @@ impl<'call> BifCtx<'call> {
         Some((read, young_free, top))
     }
 
+    /// Publishes the initialized young watermark after writes into the
+    /// `young_free` slice handed out by [`Self::split_young_for_write`]:
+    /// with that split's `top`, `top <= new_top <= top + young_free.len()`,
+    /// and every word in `[top, new_top)` must already hold a complete
+    /// object, so the owner reads a fully initialized extent on return.
     #[inline(always)]
     pub fn advance_young_top(&mut self, new_top: usize) {
         self.heap.young_top = new_top;
@@ -784,7 +781,7 @@ fn bif_ws_mask_xor4_slow<'call>(
 }
 
 // ============================================================================
-// Static Zero-`dyn` BIF Selectors & Direct Function-Pointer `BifTable`
+// Static Zero-`dyn` BIF Selectors
 // ============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -839,58 +836,6 @@ impl Bif3Id {
             0 => Some(Self::BinaryPart),
             1 => Some(Self::MapPut),
             _ => None,
-        }
-    }
-}
-
-pub type Bif1Fn = for<'call> fn(&mut BifCtx<'call>, BifVal<'call>) -> BifRet<'call>;
-pub type Bif2Fn = for<'call> fn(&mut BifCtx<'call>, BifVal<'call>, BifVal<'call>) -> BifRet<'call>;
-pub type Bif3Fn =
-    for<'call> fn(&mut BifCtx<'call>, BifVal<'call>, BifVal<'call>, BifVal<'call>) -> BifRet<'call>;
-
-fn bif_hd_mut<'call>(ctx: &mut BifCtx<'call>, a: BifVal<'call>) -> BifRet<'call> {
-    bif_hd(ctx, a)
-}
-fn bif_tl_mut<'call>(ctx: &mut BifCtx<'call>, a: BifVal<'call>) -> BifRet<'call> {
-    bif_tl(ctx, a)
-}
-fn bif_byte_size_mut<'call>(ctx: &mut BifCtx<'call>, a: BifVal<'call>) -> BifRet<'call> {
-    bif_byte_size(ctx, a)
-}
-fn bif_element_mut<'call>(
-    ctx: &mut BifCtx<'call>,
-    a: BifVal<'call>,
-    b: BifVal<'call>,
-) -> BifRet<'call> {
-    bif_element(ctx, a, b)
-}
-fn bif_map_get_mut<'call>(
-    ctx: &mut BifCtx<'call>,
-    a: BifVal<'call>,
-    b: BifVal<'call>,
-) -> BifRet<'call> {
-    bif_map_get(ctx, a, b)
-}
-
-/// Static function-pointer BIF table (`0` `dyn` trait objects) backing `BifIC` inline caches.
-pub struct BifTable {
-    pub bif1: Vec<Bif1Fn>,
-    pub bif2: Vec<Bif2Fn>,
-    pub bif3: Vec<Bif3Fn>,
-}
-
-impl Default for BifTable {
-    fn default() -> Self {
-        Self::with_core_bifs()
-    }
-}
-
-impl BifTable {
-    pub fn with_core_bifs() -> Self {
-        Self {
-            bif1: vec![bif_hd_mut, bif_tl_mut, bif_byte_size_mut],
-            bif2: vec![bif_element_mut, bif_map_get_mut],
-            bif3: vec![bif_binary_part, bif_map_put],
         }
     }
 }

@@ -860,6 +860,11 @@ mod tests {
         assert!(!m0.is_slot_allowed(ets_slot));
         assert!(!m1.is_slot_allowed(ets_slot));
         assert!(m2.is_slot_allowed(ets_slot));
+        // Scope: this assertion covers only the static slots this crate
+        // links, and none of them classify in the VirtualNode band, so the
+        // StatefulIsolate and VirtualNode masks are identical here. The
+        // interpreter's VirtualNode seam (`node/0` is handler dispatch, not
+        // a static slot) is separate coverage in dreamvm-core-exec.
 
         // Dynamic/external slot bit 1023 disabled below TrustedNode.
         assert!(!m0.is_slot_allowed(1023));
