@@ -4,12 +4,12 @@
 //!
 //! Standard PHC string: `$scrypt$ln=<ln>,r=<r>,p=<p>$<salt-b64>$<hash-b64>`
 //!
-//! The salt and hash are encoded in standard base64url (no-pad), per the PHC
-//! string format specification.
+//! The salt and hash use the PHC format's `B64` encoding: standard Base64
+//! without padding, per the PHC string format specification.
 //!
 //! ## Default parameters
 //!
-//! `scrypt::Params::recommended()` defaults:
+//! DREAM defaults (`ScryptParams::default()`):
 //! - `ln` = 17 (N = 2^17 = 131072)
 //! - `r` = 8
 //! - `p` = 1
@@ -29,18 +29,18 @@ use super::{PasswordError, ensure_reservable, generate_salt};
 /// Parameters for scrypt hashing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScryptParams {
-    /// log2 of the work factor N (memory + CPU cost). Recommended: 17.
+    /// log2 of the work factor N (memory + CPU cost). Default: 17.
     pub ln: u8,
-    /// Block size parameter. Recommended: 8.
+    /// Block size parameter. Default: 8.
     pub r: u32,
-    /// Parallelism factor. Recommended: 1.
+    /// Parallelism factor. Default: 1.
     pub p: u32,
     /// Output hash length in bytes. Default: 64.
     pub output_len: usize,
 }
 
 impl Default for ScryptParams {
-    /// Recommended scrypt defaults (Colin Percival 2016 guidance):
+    /// DREAM's scrypt defaults:
     /// ln=17 (N=131072), r=8, p=1, 64-byte output.
     fn default() -> Self {
         ScryptParams {

@@ -29,10 +29,10 @@
 //! Truncated to `Length` bytes.
 //!
 //! OTP keeps only small requests (`Iterations =< 100` and `Length =< 64`) on
-//! the ordinary scheduler. Larger requests run as dirty CPU work. DREAM uses
-//! the same threshold: larger derivations park the BEAM process and run on the
-//! VM's bounded blocking-worker pool. The worker returns plain bytes and the
-//! resumed process constructs the binary term.
+//! the ordinary scheduler and hands larger ones to a dirty CPU scheduler
+//! (`pbkdf2_hmac.c`). DREAM's selected callback runs every derivation
+//! synchronously on the calling scheduler thread inside the NIF leaf, with no
+//! worker handoff, and constructs the result binary on return.
 //!
 //! ## Digest eligibility (OTP-29 contract)
 //!
@@ -44,7 +44,7 @@
 //! reason "Not eligible digest type". The `sha1` alias is also rejected:
 //! OTP's C digest decoder only registers the atom `sha`, so `sha1` raises
 //! "Bad digest type". DREAM is restricted to OTP's eligible set, probed
-//! live against OTP 29.0.5.
+//! live against the pinned OTP 29.1.2.
 //!
 //! ## Pass and Salt are binaries, not iodata
 //!
@@ -59,8 +59,9 @@
 //! - `error:badarg` for a non-eligible or unknown `HashAlgo` (including `sha1`),
 //!   a non-`binary()` `Password` or `Salt`, non-positive `Iterations`, or
 //!   zero/negative `Length`. There is no `notsup` path in `pbkdf2_hmac`.
-//! - `error:error` when a positive `uint64` cannot be executed by OpenSSL's
-//!   narrower iteration parameter or the output binary cannot be allocated.
+//! - `error:error` when the low-32-bit signed narrowing of `Iterations` is
+//!   non-positive (the C parameter OpenSSL accepts is a signed `int` on the
+//!   pinned build) or the output binary cannot be allocated.
 //!
 //! OTP validates `Iterations` and `Length` before the digest, password, and
 //! salt. DREAM preserves that order. Its RustCrypto backend fills one output
@@ -120,13 +121,13 @@ impl Digest {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WorkError {
-    /// OpenSSL reports a low-level failure when its signed iteration parameter
-    /// cannot represent the validated `uint64`.
+    /// The validated iteration count, narrowed to the signed `int` OpenSSL
+    /// accepts on the pinned build, is non-positive.
     LowLevel,
     /// The requested output binary cannot be allocated on this host.
     Allocation,
-    /// The parked caller disappeared before or during the uninterruptible
-    /// cryptographic primitive.
+    /// The supplied cancellation token read as cancelled at one of the two
+    /// polling points around the uninterruptible primitive.
     Cancelled,
 }
 

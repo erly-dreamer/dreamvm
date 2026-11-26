@@ -58,7 +58,8 @@ impl Default for Argon2idParams {
 ///
 /// Generates a random 16-byte salt via `OsRng`. The returned string is in
 /// the standard PHC format: `$argon2id$v=19$m=<M>,t=<T>,p=<P>$<salt>$<hash>`
-/// where salt and hash are base64url-no-pad encoded (PHC standard encoding).
+/// where salt and hash use the PHC `B64` encoding: standard Base64 without
+/// padding.
 ///
 /// This format is identical to what `:argon2_elixir` produces on C BEAM.
 ///
@@ -242,9 +243,9 @@ mod tests {
     // PHC string:
     //   $argon2id$v=19$m=32,t=3,p=4$c29tZXNhbHQ$uwzICj5nEUlSaRVBjG7v52G7GdXS1WegF3A+DOpqsFw
     //
-    // Note: "c29tZXNhbHQ" is base64url("somesalt"); the PHC format
-    // encodes the salt as base64url-no-pad. The hash field "uwzICj5nEUlS..."
-    // is base64url encoding of the 32-byte hash above.
+    // Note: "c29tZXNhbHQ" is PHC B64 ("somesalt"); the PHC format
+    // encodes fields in standard Base64 without padding. The hash field
+    // "uwzICj5nEUlS..." is the same encoding of the 32-byte hash above.
     //
     // Cross-verified against: argon2 0.5 crate, P-H-C reference implementation.
     // -------------------------------------------------------------------------
@@ -278,8 +279,8 @@ mod tests {
     #[test]
     fn argon2id_kat_phc_string_verifies() {
         // The PHC string produced by the above vector.
-        // salt "somesalt" in PHC base64url-no-pad is "c29tZXNhbHQ".
-        // The hash bytes above in base64url-no-pad are "uwzICj5nEUlSaRVBjG7v52G7GdXS1WegF3A+DOpqsFw".
+        // salt "somesalt" in PHC B64 (standard Base64, no padding) is "c29tZXNhbHQ".
+        // The hash bytes above in the same encoding are "uwzICj5nEUlSaRVBjG7v52G7GdXS1WegF3A+DOpqsFw".
         // NOTE: PHC uses standard base64 (with + and /) not URL-safe base64; the "+" is correct.
         let phc =
             "$argon2id$v=19$m=32,t=3,p=4$c29tZXNhbHQ$uwzICj5nEUlSaRVBjG7v52G7GdXS1WegF3A+DOpqsFw";

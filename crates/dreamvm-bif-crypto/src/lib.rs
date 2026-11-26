@@ -50,14 +50,15 @@
 //! ## Runtime stance and features
 //!
 //! Most bounded work here is synchronous CPU computation charged through
-//! reduction costs. PBKDF2 follows OTP's own scheduling threshold, and RSA key
-//! generation always uses the shared bounded blocking-trap seam just as OTP
-//! always schedules it as dirty CPU work. Both build result terms only after
-//! resume. OTP keeps modular exponentiation, RSA encrypt/decrypt, ordinary
-//! signing, verification, and every ML-KEM/ML-DSA operation direct; DREAM does
-//! the same instead of adding worker handoff to calls OTP leaves on an ordinary
-//! scheduler. ML-DSA is not OTP's heavy signing case: that separate entry is
-//! selected only for SLH-DSA. The crate owns no async runtime of its own.
+//! reduction costs. PBKDF2 and RSA key generation run synchronously on the
+//! calling scheduler thread inside their NIF leaves and build their result
+//! terms on return; OTP hands large PBKDF2 requests to a dirty CPU scheduler
+//! (`pbkdf2_hmac.c`) and registers `rsa_generate_key_nif` on the ordinary
+//! scheduler, and DREAM adds no worker handoff to either. OTP keeps modular
+//! exponentiation, RSA encrypt/decrypt, ordinary signing, verification, and
+//! every ML-KEM/ML-DSA operation direct; DREAM does the same. ML-DSA is not
+//! OTP's heavy signing case: that separate entry is selected only for
+//! SLH-DSA. The crate owns no async runtime of its own.
 //!
 //! The crate forbids unsafe Rust. The default build links no C and needs no C
 //! toolchain: every algorithm it advertises is backed by `ring` or a
