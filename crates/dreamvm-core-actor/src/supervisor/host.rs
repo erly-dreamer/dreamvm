@@ -270,18 +270,26 @@ impl<M> SupervisorHost<M> {
 
     /// Set the automatic-shutdown policy (OTP 24+'s `auto_shutdown` flag).
     ///
-    /// Rejects `AnySignificant` / `AllSignificant` on a `SimpleOneForOne`
-    /// supervisor with [`SupervisorHostError::InvalidChildSpec`], mirroring
-    /// OTP's `validAutoShutdownForStrategy/2` throw
-    /// (`supervisor.erl:2080-2083`).
+    /// Rejects changes while a termination sequence is in flight, rejects
+    /// `AnySignificant` / `AllSignificant` on a `SimpleOneForOne` supervisor
+    /// (OTP's `validAutoShutdownForStrategy/2`, `supervisor.erl:2080-2083`),
+    /// and rejects switching to `AutoShutdown::Never` while any registered
+    /// child spec has `significant == true`.
     pub fn set_auto_shutdown<E>(
         &mut self,
         policy: AutoShutdown,
     ) -> Result<(), SupervisorHostError<E>> {
+        self.ensure_idle()?;
         if policy != AutoShutdown::Never && self.strategy == RestartStrategy::SimpleOneForOne {
             return Err(SupervisorHostError::InvalidChildSpec {
                 reason: "auto_shutdown any_significant/all_significant is invalid for \
                          simple_one_for_one",
+            });
+        }
+        if policy == AutoShutdown::Never && self.children.iter().any(|e| e.spec.significant) {
+            return Err(SupervisorHostError::InvalidChildSpec {
+                reason: "cannot set auto_shutdown to never while significant children are \
+                         registered",
             });
         }
         self.auto_shutdown = policy;
@@ -345,19 +353,55 @@ impl<M> SupervisorHost<M> {
     ) -> Result<(), SupervisorHostError<E>> {
         self.ensure_idle()?;
         if self.strategy != RestartStrategy::SimpleOneForOne {
-            return Err(SupervisorHostError::SimpleOneForOneRequiresDynamic);
+            return Err(SupervisorHostError::InvalidChildSpec {
+                reason: "start_dynamic_child is only valid for simple_one_for_one",
+            });
         }
         self.validate_significant(spec)?;
         Ok(())
     }
 
     /// Register a successfully-started child (bridge invoked the closure and
-    /// got `Ok(pid)`). Installs the monitor and emits `ChildStarted`.
+    /// got `Ok(pid)`). Validates `spec` under [`validate_for_start`](Self::validate_for_start),
+    /// installs the monitor, and emits `ChildStarted`.
     ///
-    /// For the named `start_child` path; precede with
-    /// [`validate_for_start`](Self::validate_for_start). For dynamic children
-    /// use [`register_dynamic_started_child`](Self::register_dynamic_started_child).
+    /// If validation or `substrate.monitor` fails, host state is unchanged and
+    /// the caller remains responsible for retiring the already-spawned `pid`.
+    /// For dynamic children use
+    /// [`register_dynamic_started_child`](Self::register_dynamic_started_child).
     pub fn register_started_child<S>(
+        &mut self,
+        substrate: &mut S,
+        spec: ChildSpec,
+        pid: Pid,
+    ) -> Result<usize, SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        self.validate_for_start(&spec)?;
+        self.register_started_child_validated(substrate, spec, pid)
+    }
+
+    /// Register a dynamic child under a `SimpleOneForOne` supervisor. Validates
+    /// `spec` under [`validate_for_dynamic_start`](Self::validate_for_dynamic_start)
+    /// before installing the monitor.
+    ///
+    /// If validation or `substrate.monitor` fails, host state is unchanged and
+    /// the caller remains responsible for retiring the already-spawned `pid`.
+    pub fn register_dynamic_started_child<S>(
+        &mut self,
+        substrate: &mut S,
+        spec: ChildSpec,
+        pid: Pid,
+    ) -> Result<usize, SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        self.validate_for_dynamic_start(&spec)?;
+        self.register_started_child_validated(substrate, spec, pid)
+    }
+
+    fn register_started_child_validated<S>(
         &mut self,
         substrate: &mut S,
         spec: ChildSpec,
@@ -387,22 +431,6 @@ impl<M> SupervisorHost<M> {
         Ok(idx)
     }
 
-    /// Register a dynamic child under a `SimpleOneForOne` supervisor. Same
-    /// shape as [`register_started_child`](Self::register_started_child); kept
-    /// as a distinct method for symmetry with OTP's two entry points and to
-    /// make call sites readable.
-    pub fn register_dynamic_started_child<S>(
-        &mut self,
-        substrate: &mut S,
-        spec: ChildSpec,
-        pid: Pid,
-    ) -> Result<usize, SubErr<S>>
-    where
-        S: NodeSubstrate<Mailbox = M>,
-    {
-        self.register_started_child(substrate, spec, pid)
-    }
-
     // ---- Termination ----
 
     /// Request termination of a child by id, returning once the exit signal has
@@ -417,7 +445,10 @@ impl<M> SupervisorHost<M> {
     /// reports `false`.
     ///
     /// OTP rejects `terminate_child` by id on a `simple_one_for_one` supervisor
-    /// (`supervisor.erl:1098-1101`); dynamic children are terminated by pid.
+    /// (`supervisor.erl:1098-1101`). `SupervisorHost` currently only exposes
+    /// id-based child termination; its `SimpleOneForOne` support covers dynamic
+    /// child registration, crash restarts, `which_children`, `count_children`,
+    /// and whole-supervisor shutdown, not per-pid `terminate_child`.
     pub fn request_terminate_child<S>(
         &mut self,
         substrate: &mut S,
@@ -584,7 +615,12 @@ impl<M> SupervisorHost<M> {
             .collect()
     }
 
-    /// Return child counts. Mirrors OTP `supervisor:count_children/1`.
+    /// Return child counts across registered [`ChildSpec`] entries.
+    ///
+    /// `SupervisorHost` stores per-child [`ChildSpec`] entries directly (including
+    /// dynamic children under [`RestartStrategy::SimpleOneForOne`], without OTP's
+    /// single shared child template), so `specs`, `workers`, and `supervisors`
+    /// report the actual registered entries rather than forcing `specs == 1`.
     pub fn count_children(&self) -> ChildCounts {
         let mut counts = ChildCounts::default();
         for entry in &self.children {
@@ -806,7 +842,7 @@ impl<M> SupervisorHost<M> {
     where
         S: NodeSubstrate<Mailbox = M>,
     {
-        self.ensure_idle()?;
+        self.validate_for_start(&spec)?;
         match spec.restart_type {
             RestartType::Temporary => {
                 // Temporary + ignore: drop the spec.
@@ -1749,5 +1785,109 @@ mod clean_shutdown_tests {
             .expect("late DOWN is ignored");
         assert!(supervisor.monitor_index_is_consistent());
         assert_eq!(supervisor.count_children().active, 0);
+    }
+
+    #[test]
+    fn register_started_and_ignored_children_enforce_validation() {
+        let mut substrate = StubSubstrate::new("sup@stub");
+        let mut sup =
+            SupervisorHost::with_substrate(&mut substrate, RestartStrategy::OneForOne, 10, 60)
+                .expect("supervisor");
+        let id = Atom::known("dup");
+        let p1 = live_pid(&mut substrate);
+        let p2 = live_pid(&mut substrate);
+        sup.register_started_child(&mut substrate, child_spec(id.clone(), RestartType::Permanent), p1)
+            .expect("first register");
+        // Duplicate id must be rejected at publication without installing a monitor.
+        assert!(matches!(
+            sup.register_started_child(
+                &mut substrate,
+                child_spec(id.clone(), RestartType::Permanent),
+                p2.clone(),
+            ),
+            Err(SupervisorHostError::ChildAlreadyRegistered { .. })
+        ));
+        assert!(substrate.monitor_ref(&p2).is_none());
+        // Ignored child also rejects duplicate id and invalid significant policy.
+        assert!(matches!(
+            sup.register_ignored_child(&mut substrate, child_spec(id, RestartType::Permanent)),
+            Err(SupervisorHostError::ChildAlreadyRegistered { .. })
+        ));
+        let mut sig = child_spec(Atom::known("sig"), RestartType::Transient);
+        sig.significant = true;
+        assert!(matches!(
+            sup.register_ignored_child(&mut substrate, sig.clone()),
+            Err(SupervisorHostError::InvalidChildSpec { .. })
+        ));
+        // Dynamic start on a non-SimpleOneForOne supervisor returns InvalidChildSpec.
+        let p3 = live_pid(&mut substrate);
+        assert!(matches!(
+            sup.register_dynamic_started_child(
+                &mut substrate,
+                child_spec(Atom::known("dyn"), RestartType::Temporary),
+                p3.clone(),
+            ),
+            Err(SupervisorHostError::InvalidChildSpec { .. })
+        ));
+        assert!(substrate.monitor_ref(&p3).is_none());
+    }
+
+    #[test]
+    fn simple_one_for_one_counts_registered_entries() {
+        let mut substrate = StubSubstrate::new("sup@stub");
+        let mut sup = SupervisorHost::with_substrate(
+            &mut substrate,
+            RestartStrategy::SimpleOneForOne,
+            10,
+            60,
+        )
+        .expect("simple_one_for_one supervisor");
+        assert_eq!(sup.count_children().specs, 0);
+        assert_eq!(sup.count_children().active, 0);
+
+        let p1 = live_pid(&mut substrate);
+        let p2 = live_pid(&mut substrate);
+        sup.register_dynamic_started_child(
+            &mut substrate,
+            child_spec(Atom::known("w"), RestartType::Temporary),
+            p1,
+        )
+        .expect("dynamic child 1");
+        sup.register_dynamic_started_child(
+            &mut substrate,
+            child_spec(Atom::known("w"), RestartType::Temporary),
+            p2,
+        )
+        .expect("dynamic child 2");
+        let counts = sup.count_children();
+        assert_eq!(counts.specs, 2);
+        assert_eq!(counts.active, 2);
+        assert_eq!(counts.workers, 2);
+    }
+
+    #[test]
+    fn set_auto_shutdown_rejects_never_with_registered_significant_child_and_in_flight_termination() {
+        let mut substrate = StubSubstrate::new("sup@stub");
+        let mut sup =
+            SupervisorHost::with_substrate(&mut substrate, RestartStrategy::OneForOne, 10, 60)
+                .expect("supervisor");
+        sup.set_auto_shutdown::<()>(AutoShutdown::AnySignificant)
+            .expect("enable auto_shutdown");
+        let mut sig = child_spec(Atom::known("sig"), RestartType::Transient);
+        sig.significant = true;
+        let pid = live_pid(&mut substrate);
+        sup.register_started_child(&mut substrate, sig, pid)
+            .expect("register significant child");
+        assert!(matches!(
+            sup.set_auto_shutdown::<()>(AutoShutdown::Never),
+            Err(SupervisorHostError::InvalidChildSpec { .. })
+        ));
+        // Also rejected while a termination is in flight.
+        sup.request_terminate_child(&mut substrate, &Atom::known("sig"))
+            .expect("start termination");
+        assert!(matches!(
+            sup.set_auto_shutdown::<()>(AutoShutdown::AllSignificant),
+            Err(SupervisorHostError::TerminationInProgress)
+        ));
     }
 }

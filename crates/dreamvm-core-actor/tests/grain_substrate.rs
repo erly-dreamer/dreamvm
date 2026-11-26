@@ -83,13 +83,15 @@ fn repeated_live_handoff_completion_preserves_the_stub_queue_and_route() {
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir();
+        fs::create_dir_all(&base).expect("ensure temp dir root exists");
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "dreamvm_grain_test_{prefix}_{}_{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = base.join(format!("dreamvm_grain_test_{prefix}_{pid}_{nanos}_{id}"));
+        fs::create_dir(&dir).expect("create temp dir exclusively");
         Self(dir)
     }
 }

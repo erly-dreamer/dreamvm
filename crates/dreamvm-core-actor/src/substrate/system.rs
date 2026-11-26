@@ -94,7 +94,8 @@ pub enum DebugCmd {
 pub enum LogCmd {
     /// `true`: enable logging at the default depth.
     True,
-    /// `{true, N}`: enable logging at depth `N` (`1 <= N`).
+    /// `{true, N}`: enable logging at depth `N` (`1 <= N <= u64::MAX`,
+    /// accepting `SmallInteger`, `Integer`, and `BigInt` values in range).
     TrueN(u64),
     /// `false`: disable logging.
     False,
@@ -209,15 +210,11 @@ pub fn classify_system_message(request: Term) -> SystemMessage {
         _ => return SystemMessage::Other(request),
     };
     match tag {
-        "terminate" => {
-            let reason = els.get(1).cloned().unwrap_or(Term::Nil);
-            SystemMessage::Terminate { reason }
-        }
-        "replace_state" => {
-            let state = els.get(1).cloned().unwrap_or(Term::Nil);
-            SystemMessage::ReplaceState(state)
-        }
-        "change_code" if els.len() >= 4 => {
+        "terminate" if els.len() == 2 => SystemMessage::Terminate {
+            reason: els[1].clone(),
+        },
+        "replace_state" if els.len() == 2 => SystemMessage::ReplaceState(els[1].clone()),
+        "change_code" if els.len() == 4 => {
             let module = match &els[1] {
                 Term::Atom(a) => a.clone(),
                 _ => return SystemMessage::Other(request),
@@ -329,11 +326,7 @@ fn decode_stats_cmd(term: &Term) -> Option<StatsCmd> {
 }
 
 fn decode_positive_integer(term: &Term) -> Option<u64> {
-    match term {
-        Term::SmallInteger(n) if *n >= 1 => Some(*n as u64),
-        Term::Integer(n) if *n >= 1 => Some(*n as u64),
-        _ => None,
-    }
+    erly_etf::term_to_u64(term).filter(|&n| n >= 1)
 }
 
 #[cfg(test)]
@@ -665,5 +658,68 @@ mod decoder_tests {
             SystemMessage::Other(t) => assert_eq!(t, bad),
             other => panic!("expected Other, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn malformed_system_command_arities_preserved_as_other() {
+        let cases = [
+            tup(vec![atom("terminate")]),
+            tup(vec![atom("terminate"), atom("normal"), atom("extra")]),
+            tup(vec![atom("replace_state")]),
+            tup(vec![atom("replace_state"), atom("s"), atom("extra")]),
+            tup(vec![
+                atom("change_code"),
+                atom("m"),
+                atom("v1"),
+                atom("e"),
+                atom("extra"),
+            ]),
+        ];
+        for bad in cases {
+            match classify_system_message(bad.clone()) {
+                SystemMessage::Other(t) => assert_eq!(t, bad),
+                other => panic!("expected Other for {bad:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn log_depth_accepts_positive_bigint_in_u64_range() {
+        use erly_etf::{BigInt, Sign};
+        let big_ok = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: (u64::from(u32::MAX) + 7).to_le_bytes().to_vec(),
+        });
+        assert!(matches!(
+            classify_debug_cmd(tup(vec![atom("log"), tup(vec![atom("true"), big_ok])])),
+            DebugCmd::Log(LogCmd::TrueN(n)) if n == u64::from(u32::MAX) + 7
+        ));
+        let big_zero = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![],
+        });
+        assert!(matches!(
+            classify_debug_cmd(tup(vec![atom("log"), tup(vec![atom("true"), big_zero])])),
+            DebugCmd::Other(_)
+        ));
+        let big_neg = Term::BigInt(BigInt {
+            sign: Sign::Negative,
+            digits: vec![1],
+        });
+        assert!(matches!(
+            classify_debug_cmd(tup(vec![atom("log"), tup(vec![atom("true"), big_neg])])),
+            DebugCmd::Other(_)
+        ));
+        let big_overflow = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
+        });
+        assert!(matches!(
+            classify_debug_cmd(tup(vec![
+                atom("log"),
+                tup(vec![atom("true"), big_overflow])
+            ])),
+            DebugCmd::Other(_)
+        ));
     }
 }
