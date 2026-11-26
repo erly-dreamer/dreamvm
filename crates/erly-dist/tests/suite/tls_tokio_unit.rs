@@ -2421,3 +2421,121 @@ async fn enqueue_after_retirement_is_fatal_even_under_backpressure() {
          retained buffered bytes, got {enq:?}"
     );
 }
+
+/// When a single TLS read contains `[ValidMessage, BadFrame]`, `poll` returns
+/// the earlier valid message followed by `DistEvent::Closed { ConnectionClosed }`
+/// in wire order, counting the message once, and subsequent `poll` returns
+/// `Err(TlsDistTokioError::Closed)`.
+#[tokio::test]
+async fn tls_bad_frame_preserves_prior_events_ahead_of_close() {
+    use erly_dist::{DistEvent, NodeDownReason};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let certs = generate_test_certs();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(certs.server_cert_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certs.server_key_der.clone())),
+        )
+        .expect("server tls config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_id = acceptor_identity("tls_badframe_server@127.0.0.1");
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept tcp");
+        let mut tls = acceptor.accept(tcp).await.expect("tls accept");
+        let mut hs = Handshake::accept(server_id, COOKIE, Framing::Packet4);
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = tls.read(&mut buf).await.expect("tls read");
+            assert!(n > 0, "unexpected EOF during TLS dist handshake");
+            let mut complete = false;
+            for ev in hs.feed_bytes(&buf[..n]) {
+                match ev {
+                    HandshakeEvent::WriteBytes(bytes) => {
+                        tls.write_all(&bytes).await.expect("tls write");
+                    }
+                    HandshakeEvent::HandshakeComplete { .. } => complete = true,
+                    HandshakeEvent::Closed { reason } => panic!("handshake closed: {reason:?}"),
+                    _ => {}
+                }
+            }
+            if complete {
+                break;
+            }
+        }
+        ready_rx.await.expect("client ready");
+        let (mut conn, _) = hs
+            .into_connection_with_remainder()
+            .expect("handshake complete");
+        let valid_frame = conn
+            .send(DistMessage::RegSend {
+                from: Pid::new(Atom::known("tls_badframe_server@127.0.0.1"), 1, 0, 1),
+                to_name: Atom::known("rex"),
+                message: Term::Atom(Atom::known("ok")),
+                trace_token: None,
+            })
+            .expect("encode valid RegSend");
+        let mut combined = valid_frame;
+        combined.extend_from_slice(&5u32.to_be_bytes());
+        combined.extend_from_slice(&[0xFF, 0, 0, 0, 0]);
+        tls.write_all(&combined).await.expect("write combined");
+        tls.flush().await.expect("flush combined");
+        tls
+    });
+
+    let local_id = local_identity("tls_badframe_client@127.0.0.1");
+    let peer = NodeName::parse("tls_badframe_server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_dist::tokio::tls::TlsConnectOptions {
+        epmd_address: addr,
+        connect_timeout: Duration::from_secs(10),
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        tick_intensity: 4,
+        max_pending_writes_bytes: 16 * 1024 * 1024,
+        backpressure_warn_pct: 50,
+        backpressure_recover_pct: 25,
+        tls: insecure_tls_config(),
+        alive_resolution: erly_dist::tokio::tls::AliveResolution::Decline,
+        dynamic_name_admission: None,
+    };
+    let mut client = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
+        .await
+        .expect("connect_at");
+    ready_tx.send(()).expect("signal server");
+    let _server_tls = server_task.await.expect("server task");
+
+    let events = client
+        .poll()
+        .await
+        .expect("TLS poll must return prior message followed by Closed");
+    assert_eq!(
+        events.len(),
+        2,
+        "expected [Message, Closed]; got {events:?}"
+    );
+    assert!(matches!(events[0], DistEvent::Message(_)));
+    assert!(matches!(
+        events[1],
+        DistEvent::Closed {
+            reason: NodeDownReason::ConnectionClosed
+        }
+    ));
+    assert_eq!(client.stats().inner.messages_received, 1);
+
+    let err = client
+        .poll()
+        .await
+        .expect_err("subsequent poll must return Closed");
+    assert!(matches!(err, TlsDistTokioError::Closed), "got {err:?}");
+}

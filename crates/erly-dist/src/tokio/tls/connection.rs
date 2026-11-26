@@ -1046,8 +1046,18 @@ where
     /// Check that the connection is still alive by sending a tick frame.
     ///
     /// Enqueues a tick and flushes the write buffer to the TLS stream.
-    /// A live connection accepts the write without error; a dead or
-    /// half-closed connection surfaces a write error.
+    /// Returns `Ok(())` when every queued byte lands. On flush failure,
+    /// captures the typed write error into the close reason
+    /// (`NodeDownReason::SendNetTickFailed` when the buffer held only the
+    /// tick; `NodeDownReason::ConnectionClosed` when user data was also
+    /// queued), signals the connection closed, and returns
+    /// `Err(TlsDistTokioError::Closed)`. The typed close reason is delivered
+    /// via `DistEvent::Closed` on the next [`AsyncAdapter::poll`] call (which
+    /// drains queued protocol events ahead of the terminal closed state) and
+    /// is also observable on [`Self::lifecycle_events`].
+    ///
+    /// Returns [`TlsDistTokioError::WriteBufferFull`] without sending when the
+    /// write buffer has already reached `max_pending_writes_bytes`.
     ///
     /// This method does NOT read inbound data and therefore does NOT
     /// consume or discard application messages (monitor DOWN, RPC
@@ -1104,15 +1114,26 @@ where
                 };
                 // Record the attributed close on the lifecycle stream (a
                 // `PeerClosed { reason }` then `Closed`, observable via
-                // `lifecycle_events()`). The connection is now closed;
-                // Err(Closed) is correct since subsequent calls also return it.
-                let _ = self.state.signal_closed(reason, vec![]);
+                // `lifecycle_events()`), and queue the typed close event so
+                // the next poll delivers it -- the shared close owner must
+                // leave one terminal delivery, not a bare `Err(Closed)`.
+                let events = self.state.signal_closed(reason, vec![]);
+                self.state.event_queue.extend(events);
                 Err(TlsDistTokioError::Closed)
             }
         }
     }
 
     /// Flush pending writes and close the TLS connection gracefully.
+    ///
+    /// Close is best-effort and never fails: the return is always
+    /// `Ok(())`. A pending write buffer gets one non-blocking flush pass
+    /// (residual bytes against a stalled peer are dropped; the socket close
+    /// below tears the connection down regardless), and the `close_notify`
+    /// exchange is bounded at two seconds -- past that bound the socket is
+    /// closed synchronously in [`Drop`] without waiting for the peer. A
+    /// caller that must know whether every byte reached the peer drives
+    /// [`Self::try_flush`] to `0` pending bytes before calling this.
     pub async fn close(mut self) -> Result<(), TlsDistTokioError> {
         self.close_in_place().await
     }
@@ -1234,12 +1255,16 @@ where
     /// Drives the connection loop: sends pending ticks, reads inbound bytes,
     /// feeds the codec, and returns any decoded events.
     async fn poll(&mut self) -> Result<Vec<DistEvent>, TlsDistTokioError> {
-        if self.state.closed_signaled {
-            return Err(TlsDistTokioError::Closed);
-        }
-
+        // Queued protocol events are delivered before the terminal close
+        // check, so events decoded before a close -- including a close
+        // signalled outside `poll` -- reach the caller ahead of the
+        // terminal state, matching the plaintext sibling.
         if !self.state.event_queue.is_empty() {
             return Ok(self.state.drain_event_queue_counted());
+        }
+
+        if self.state.closed_signaled {
+            return Err(TlsDistTokioError::Closed);
         }
 
         let stream = self.tls_stream.as_mut().ok_or(TlsDistTokioError::Closed)?;
@@ -1374,17 +1399,17 @@ where
             let mut out = Vec::with_capacity(raw_events.len());
             for event in raw_events {
                 match event {
-                    // BadFrame must surface DistEvent::Closed (via
-                    // signal_closed) in the Ok return, mirroring the EOF and
-                    // NetTickTimeout paths. OTP's dist_util.erl:con_loop surfaces
-                    // all disconnection reasons as nodedown signals regardless of
-                    // cause (connection_closed reason per NodeDownReason docs).
-                    // Callers matching Ok(events) for DistEvent::Closed missed
-                    // BadFrame-originated closures before this fix.
                     DistEvent::BadFrame { .. } => {
+                        // BadFrame must surface DistEvent::Closed (via
+                        // signal_closed) in the Ok return, mirroring the EOF and
+                        // NetTickTimeout paths. OTP's dist_util.erl:con_loop surfaces
+                        // all disconnection reasons as nodedown signals regardless of
+                        // cause (connection_closed reason per NodeDownReason docs).
+                        // Earlier decoded events in the same read are preserved
+                        // ahead of the close, in wire order.
                         let events = self
                             .state
-                            .signal_closed(NodeDownReason::ConnectionClosed, vec![]);
+                            .signal_closed(NodeDownReason::ConnectionClosed, out);
                         return Ok(events);
                     }
                     DistEvent::Tick => {

@@ -214,6 +214,11 @@ where
 /// Companion to [`connect_with_stream`]: the listener side, taking an
 /// already-accepted stream. The caller is responsible for any
 /// transport-specific setup on the stream before handing it over.
+///
+/// Like [`connect_with_stream`], the options are validated before the
+/// stream is transferred to the handshake: the shared connection state is
+/// built from these fields on completion, and an invalid divisor there
+/// would reach unchecked arithmetic instead of this typed error.
 #[doc(hidden)]
 pub async fn accept_with_stream<S>(
     stream: S,
@@ -225,6 +230,7 @@ pub async fn accept_with_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    options.validate()?;
     run_acceptor_handshake(stream, local, cookie, options, accept_predicate).await
 }
 
@@ -514,7 +520,7 @@ where
         }
         AcceptDecision::Refuse => {
             let status_frame = encode_status_frame(b"nok");
-            stream.write_all(&status_frame).await.ok();
+            write_refusal_bounded(&mut stream, &status_frame, hs_timeout).await;
             Err(DistTokioError::AcceptRefused {
                 peer: peer_name_parsed,
                 decision: AcceptDecision::Refuse,
@@ -522,7 +528,7 @@ where
         }
         AcceptDecision::NotAllowed => {
             let status_frame = encode_status_frame(b"not_allowed");
-            stream.write_all(&status_frame).await.ok();
+            write_refusal_bounded(&mut stream, &status_frame, hs_timeout).await;
             Err(DistTokioError::AcceptRefused {
                 peer: peer_name_parsed,
                 decision: AcceptDecision::NotAllowed,
@@ -629,6 +635,23 @@ where
     .await
 }
 
+/// Write a best-effort refusal status frame, bounded by the handshake
+/// timeout.
+///
+/// A refused connection is being torn down; the write must never hold the
+/// acceptor hostage on a transport that never completes it, so unlike the
+/// ordinary handshake writes above there is no typed failure to report --
+/// past the bound the refusal simply proceeds without the notification.
+async fn write_refusal_bounded<S>(
+    stream: &mut S,
+    status_frame: &[u8],
+    hs_timeout: std::time::Duration,
+) where
+    S: AsyncWrite + Unpin,
+{
+    let _ = time::timeout(hs_timeout, stream.write_all(status_frame)).await;
+}
+
 async fn dispatch_acceptor_events<S>(
     stream: &mut S,
     handshake: &mut Handshake,
@@ -685,18 +708,18 @@ where
             HandshakeEvent::DynamicPeerName { host, .. } => {
                 let Some(assigner) = options.dynamic_name_assigner.as_ref() else {
                     let status_frame = encode_status_frame(b"not_allowed");
-                    stream.write_all(&status_frame).await.ok();
+                    write_refusal_bounded(stream, &status_frame, hs_timeout).await;
                     return Err(DistTokioError::PeerStatusNotAllowed);
                 };
                 let Some((name, creation)) = assigner(&host) else {
                     let status_frame = encode_status_frame(b"not_allowed");
-                    stream.write_all(&status_frame).await.ok();
+                    write_refusal_bounded(stream, &status_frame, hs_timeout).await;
                     return Err(DistTokioError::PeerStatusNotAllowed);
                 };
                 let decision = accept_predicate(&name);
                 if !matches!(decision, AcceptDecision::Accept) {
                     let status_frame = encode_status_frame(b"not_allowed");
-                    stream.write_all(&status_frame).await.ok();
+                    write_refusal_bounded(stream, &status_frame, hs_timeout).await;
                     return Err(DistTokioError::AcceptRefused {
                         peer: Some(name),
                         decision,
@@ -836,5 +859,49 @@ impl AcceptOptions {
             alive_resolution: AliveResolution::Decline,
             dynamic_name_admission: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod refusal_write_tests {
+    //! The refusal status write is best-effort but bounded: a transport that
+    //! never completes the write must not hold the acceptor past its
+    //! handshake budget.
+
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    /// A writer whose futures never resolve.
+    struct StalledWriter;
+
+    impl AsyncWrite for StalledWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_write_is_bounded_by_the_handshake_timeout() {
+        let started = Instant::now();
+        let frame = encode_status_frame(b"nok");
+        write_refusal_bounded(&mut StalledWriter, &frame, std::time::Duration::from_millis(50)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the refusal write must return at the handshake bound, not park forever"
+        );
     }
 }

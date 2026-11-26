@@ -1620,3 +1620,234 @@ async fn dropping_cookie_selection_drops_its_original_pending_future() {
     assert_eq!(retired.load(Ordering::SeqCst), 1);
     assert!(client.await.unwrap().is_err());
 }
+
+// ---------------------------------------------------------------------------
+// health_check owns one terminal delivery
+// ---------------------------------------------------------------------------
+
+/// A failed `health_check` delivers its typed close through `poll`.
+///
+/// `signal_closed` returns the protocol close event, and the health check
+/// owns exactly one terminal delivery: the `Closed` event carrying the
+/// attributed reason must arrive on the next `poll` (which drains queued
+/// protocol events ahead of the terminal closed state), and the poll after
+/// that returns `Err(Closed)`.
+///
+/// Fail-when-reverted: before the fix the health helper dropped the close
+/// event and `poll_inner` checked the closed flag before the event queue,
+/// so the next `poll` returned a bare `Err(Closed)` and the promised event
+/// never surfaced.
+#[tokio::test]
+async fn health_check_failure_delivers_the_typed_close_on_the_next_poll() {
+    use erly_dist::{DistEvent, NodeDownReason};
+
+    let (mut client_conn, server_conn) = connect_and_accept_with(Duration::from_secs(60), 4).await;
+
+    // Close the peer, then elicit the RST with one buffered write so the
+    // second health_check's tick send genuinely fails.
+    drop(server_conn);
+    client_conn
+        .health_check()
+        .await
+        .expect("first tick write should buffer successfully");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let err = client_conn
+        .health_check()
+        .await
+        .expect_err("second tick write should fail on the reset connection");
+    assert!(
+        matches!(err, DistTokioError::Write(_) | DistTokioError::Closed),
+        "expected a transport Write or Closed error, got {err:?}"
+    );
+
+    let events = client_conn
+        .poll()
+        .await
+        .expect("poll must deliver the typed close event");
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            DistEvent::Closed {
+                reason: NodeDownReason::SendNetTickFailed { .. }
+            }
+        )),
+        "the typed close must arrive via poll; got {events:?}"
+    );
+
+    let err = client_conn
+        .poll()
+        .await
+        .expect_err("the poll after the close is terminal");
+    assert!(matches!(err, DistTokioError::Closed), "got {err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// accept_with_stream validates its options
+// ---------------------------------------------------------------------------
+
+/// `accept_with_stream` validates its options before transferring the
+/// stream to the handshake, exactly like `connect_with_stream` does.
+///
+/// Fail-when-reverted: without the validation an invalid tick divisor
+/// reached the shared connection-state construction after the handshake
+/// completed; here the call must fail typed before any handshake work
+/// (the duplex peer never speaks, so reaching the handshake would hang to
+/// the outer bound).
+#[tokio::test]
+async fn accept_with_stream_validates_options_before_the_handshake() {
+    use erly_dist::tokio::{AcceptDecision, accept_with_stream};
+
+    let local_id = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid node name"),
+        2,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let options = AcceptOptions {
+        handshake_timeout: Duration::from_secs(1),
+        tick_intensity: 0,
+        ..Default::default()
+    };
+    let (_client, server) = tokio::io::duplex(64);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        accept_with_stream(server, &local_id, "cookie", &options, &|_| {
+            AcceptDecision::Accept
+        }),
+    )
+    .await
+    .expect("validation must return without attempting the handshake");
+
+    match result {
+        Err(DistTokioError::InvalidConfig { .. }) => {}
+        other => panic!("expected InvalidConfig before any handshake work; got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BadFrame preserves earlier events decoded in the same read
+// ---------------------------------------------------------------------------
+
+/// When a single read contains `[ValidMessage, BadFrame]`, `poll` returns
+/// `Ok([ValidMessage])` first with `messages_received == 1`, then surfaces
+/// `Err(DecodeAfterHandshake)` on the next `poll` without double-counting
+/// `messages_received`, and `Err(Closed)` thereafter.
+#[tokio::test]
+async fn bad_frame_preserves_prior_events_without_double_counting() {
+    use erly_dist::tokio::connect_with_stream;
+    use erly_dist::{DistEvent, DistMessage, Framing, Handshake, HandshakeEvent};
+    use erly_etf::Term;
+    use erly_symbols::{Atom, Pid};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+    let client_id = HandshakeIdentity::new(
+        NodeName::parse("badframe_client@127.0.0.1").expect("valid node name"),
+        1,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    );
+    let server_name = NodeName::parse("badframe_server@127.0.0.1").expect("valid node name");
+    let server_id = HandshakeIdentity::new(
+        server_name.clone(),
+        1,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let mut hs = Handshake::accept(server_id, COOKIE, Framing::Packet2);
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = server_stream.read(&mut buf).await.expect("server read");
+            assert!(n > 0, "unexpected EOF during handshake");
+            let mut complete = false;
+            for ev in hs.feed_bytes(&buf[..n]) {
+                match ev {
+                    HandshakeEvent::WriteBytes(bytes) => {
+                        server_stream.write_all(&bytes).await.expect("server write");
+                    }
+                    HandshakeEvent::HandshakeComplete { .. } => complete = true,
+                    HandshakeEvent::Closed { reason } => panic!("handshake closed: {reason:?}"),
+                    _ => {}
+                }
+            }
+            if complete {
+                break;
+            }
+        }
+        // Wait until the client has completed its handshake and entered
+        // steady-state polling so both frames arrive in `poll_inner` rather
+        // than as handshake remainder.
+        ready_rx.await.expect("client ready");
+        let (mut conn, _) = hs
+            .into_connection_with_remainder()
+            .expect("handshake complete");
+        let valid_frame = conn
+            .send(DistMessage::RegSend {
+                from: Pid::new(Atom::known("badframe_server@127.0.0.1"), 1, 0, 1),
+                to_name: Atom::known("rex"),
+                message: Term::Atom(Atom::known("ok")),
+                trace_token: None,
+            })
+            .expect("encode valid RegSend");
+        // Append a malformed post-handshake frame (invalid tag `0xFF`) in the
+        // exact same write so both decode in one read.
+        let mut combined = valid_frame;
+        combined.extend_from_slice(&5u32.to_be_bytes());
+        combined.extend_from_slice(&[0xFF, 0, 0, 0, 0]);
+        server_stream
+            .write_all(&combined)
+            .await
+            .expect("write combined frames");
+        // Keep the duplex half alive until the client finishes polling.
+        server_stream
+    });
+
+    let mut client_conn = connect_with_stream(
+        client_stream,
+        &client_id,
+        &server_name,
+        COOKIE,
+        &ConnectOptions::default(),
+    )
+    .await
+    .expect("client handshake");
+    ready_tx.send(()).expect("signal server");
+    let _server_stream = server_task.await.expect("server task");
+
+    // Poll 1: earlier valid message arrives in causal order, counted once.
+    let events = client_conn
+        .poll()
+        .await
+        .expect("first poll must return earlier decoded message");
+    assert_eq!(events.len(), 1, "expected 1 message event; got {events:?}");
+    assert!(matches!(events[0], DistEvent::Message(_)));
+    assert_eq!(client_conn.stats().messages_received, 1);
+
+    // Poll 2: deferred terminal decode error surfaces, still counted once.
+    let err = client_conn
+        .poll()
+        .await
+        .expect_err("second poll must surface DecodeAfterHandshake");
+    assert!(
+        matches!(err, DistTokioError::DecodeAfterHandshake(_)),
+        "expected DecodeAfterHandshake; got {err:?}"
+    );
+    assert_eq!(
+        client_conn.stats().messages_received,
+        1,
+        "prior message must not be double-counted"
+    );
+
+    // Poll 3: terminal Closed.
+    let err = client_conn
+        .poll()
+        .await
+        .expect_err("third poll must return Closed");
+    assert!(matches!(err, DistTokioError::Closed), "got {err:?}");
+}

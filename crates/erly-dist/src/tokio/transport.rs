@@ -71,6 +71,9 @@ pub(crate) struct AsyncDistState {
     /// live ticktime change; see `set_net_ticktime` for why they must.
     pub(crate) not_responding_at: Instant,
     pub(crate) event_queue: VecDeque<DistEvent>,
+    /// Terminal decode error deferred until after earlier events decoded in the
+    /// same read have been returned to the caller.
+    pub(crate) pending_bad_frame: Option<DistTokioError>,
     pub(crate) lifecycle_queue: VecDeque<DistConnectionEvent>,
     pub(crate) closed_signaled: bool,
     pub(crate) bytes_sent: u64,
@@ -142,6 +145,7 @@ impl AsyncDistState {
             last_read_at: now,
             not_responding_at: now + options.net_ticktime,
             event_queue: VecDeque::new(),
+            pending_bad_frame: None,
             lifecycle_queue,
             closed_signaled: false,
             bytes_sent: 0,

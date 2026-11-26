@@ -535,6 +535,7 @@ where
                         &mut handshake,
                         dynamic_name_assigner,
                         host,
+                        hs_timeout,
                     )
                     .await?,
                 );
@@ -633,6 +634,7 @@ where
                             &mut handshake,
                             dynamic_name_assigner,
                             host,
+                            hs_timeout,
                         )
                         .await?,
                     );
@@ -849,19 +851,21 @@ async fn handle_dynamic_peer_name_tls<S>(
     handshake: &mut crate::Handshake,
     assigner: Option<&DynamicNameAssigner>,
     host: String,
+    hs_timeout: std::time::Duration,
 ) -> Result<Vec<HandshakeEvent>, TlsDistTokioError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let Some(assigner) = assigner else {
-        // No assigner: reject with not_allowed status (Packet4 framing).
+        // No assigner: reject with not_allowed status (Packet4 framing),
+        // bounded so a stalled peer cannot hold the acceptor open.
         let frame = encode_not_allowed_frame();
-        stream.write_all(&frame).await.ok();
+        let _ = time::timeout(hs_timeout, stream.write_all(&frame)).await;
         return Err(TlsDistTokioError::DynamicPeerNameNotAllowed);
     };
     let Some((name, creation)) = assigner(&host) else {
         let frame = encode_not_allowed_frame();
-        stream.write_all(&frame).await.ok();
+        let _ = time::timeout(hs_timeout, stream.write_all(&frame)).await;
         return Err(TlsDistTokioError::DynamicPeerNameNotAllowed);
     };
 

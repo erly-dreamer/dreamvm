@@ -906,8 +906,6 @@ fn worker_panic_emits_peer_down_panicked() {
 
 /// One scripted `poll` step for [`ScriptedAdapter`].
 enum ScriptedPoll {
-    /// Sleep, then report a quiet peer.
-    Idle(Duration),
     /// Sleep, then panic. A panic unwinding out of `poll` is caught by the
     /// worker's `catch_unwind`, so this is a deterministic connection
     /// teardown with a `Panicked` reason.
@@ -967,10 +965,6 @@ impl Adapter for ScriptedAdapter {
 
     fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, Self::Error> {
         match self.script.lock().unwrap().pop_front() {
-            Some(ScriptedPoll::Idle(d)) => {
-                std::thread::sleep(d);
-                Ok(vec![])
-            }
             Some(ScriptedPoll::ParkThenPanic(d)) => {
                 std::thread::sleep(d);
                 panic!("scripted poll panic");

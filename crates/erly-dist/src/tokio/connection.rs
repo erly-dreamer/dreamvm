@@ -432,8 +432,10 @@ where
     /// tick; `NodeDownReason::ConnectionClosed` when user data was also
     /// queued), signals the connection closed, and returns
     /// `Err(DistTokioError::Closed)`. The typed write error is delivered
-    /// to the caller via the subsequent `NodeDown` event on the next
-    /// `poll` call.
+    /// to the caller via the subsequent `DistEvent::Closed` carrying that
+    /// reason on the next `poll` call, which drains queued protocol events
+    /// ahead of the terminal closed state; the same record is observable on
+    /// the lifecycle channel via [`Self::lifecycle_events`].
     ///
     /// Returns [`DistTokioError::WriteBufferFull`] without sending when the
     /// write buffer has already reached `max_pending_writes_bytes`. Unlike
@@ -515,7 +517,13 @@ where
                     drop(source);
                     NodeDownReason::ConnectionClosed
                 };
-                let _ = self.state.signal_closed(reason, vec![]);
+                // Deliver the typed close through the protocol queue: the
+                // next poll drains queued events before the closed check, so
+                // the caller sees the `Closed` event carrying this reason,
+                // exactly as the doc promises, instead of a bare `Err(Closed)`
+                // that loses it.
+                let events = self.state.signal_closed(reason, vec![]);
+                self.state.event_queue.extend(events);
                 Err(DistTokioError::Closed)
             }
         }
@@ -557,17 +565,26 @@ where
     /// schedule and dead-peer deadline are independent of it (a short window
     /// just means the call returns sooner with no events when the peer is
     /// quiet).
+    ///
+    /// Queued protocol events are delivered before the terminal close check,
+    /// so events decoded before a close -- including a close signalled outside
+    /// `poll` -- reach the caller ahead of the terminal `Err(Closed)`.
     async fn poll_inner(
         &mut self,
         read_timeout: std::time::Duration,
     ) -> Result<Vec<DistEvent>, DistTokioError> {
-        if self.state.closed_signaled {
-            return Err(DistTokioError::Closed);
-        }
-
-        // Return any already-buffered events.
+        // Return any already-buffered events, ahead of the terminal check:
+        // they were decoded before the close and keep their causal order.
         if !self.state.event_queue.is_empty() {
             return Ok(self.state.drain_event_queue_counted());
+        }
+
+        if let Some(err) = self.state.pending_bad_frame.take() {
+            return Err(err);
+        }
+
+        if self.state.closed_signaled {
+            return Err(DistTokioError::Closed);
         }
 
         let stream = self.socket.as_mut().ok_or(DistTokioError::Closed)?;
@@ -713,7 +730,16 @@ where
             for event in raw_events {
                 match event {
                     DistEvent::BadFrame { source } => {
-                        return Err(self.state.signal_bad_frame(source));
+                        let err = self.state.signal_bad_frame(source);
+                        if out.is_empty() {
+                            return Err(err);
+                        }
+                        // Earlier decoded events in this read keep their causal
+                        // order and were already counted above: return them now
+                        // and surface the terminal decode error on the next
+                        // poll without double-counting `messages_received`.
+                        self.state.pending_bad_frame = Some(err);
+                        return Ok(out);
                     }
                     DistEvent::Tick => {
                         self.state.ticks_received += 1;
@@ -738,6 +764,15 @@ where
     }
 
     /// Flush pending writes and close the connection gracefully.
+    ///
+    /// Close is best-effort and never fails: the return is always
+    /// `Ok(())`. A pending write buffer gets one non-blocking flush pass
+    /// (residual bytes against a stalled peer are dropped; the socket close
+    /// below tears the connection down regardless), and the graceful
+    /// half-close is bounded at two seconds -- past that bound the socket
+    /// is closed synchronously in [`Drop`] without waiting for the peer's
+    /// FIN. A caller that must know whether every byte reached the peer
+    /// drives [`Self::try_flush`] to `0` pending bytes before calling this.
     pub async fn close(mut self) -> Result<(), DistTokioError> {
         self.close_in_place().await
     }
