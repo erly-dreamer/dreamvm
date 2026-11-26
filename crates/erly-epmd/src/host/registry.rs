@@ -52,9 +52,11 @@ pub struct NodeRecord {
 /// deterministic one.
 pub trait CreationClock {
     /// Return a seed value. The registry increments it and floors the
-    /// counter at 4 before projecting it to the reply version. OTP seeds
-    /// freshly allocated records from Unix time in seconds. Equal seeds
-    /// can repeat a creation after history eviction or daemon restart.
+    /// raw counter at 4; a version-6+ registration observes that raw
+    /// counter, a pre-6 legacy registration observes
+    /// `counter % 3 + 1` (1..=3). OTP seeds freshly allocated records
+    /// from Unix time in seconds. Equal seeds can repeat a creation
+    /// after history eviction or daemon restart.
     fn seed(&mut self) -> u32;
 }
 
@@ -209,12 +211,41 @@ impl<C: CreationClock> Registry<C> {
         dropped
     }
 
+    /// Drop every registration bound to `conn`, retiring their creation
+    /// history like [`Registry::drop_connection`] without building the
+    /// dropped-name list. For the crate's own cleanup paths that discard
+    /// that list (the daemon and the tokio driver); callers outside the
+    /// crate use [`Registry::drop_connection`].
+    pub(crate) fn retire_connection(&mut self, conn: ConnId) {
+        let Registry {
+            nodes,
+            last_creation,
+            departed,
+            ..
+        } = self;
+        nodes
+            .extract_if(|_, rec| rec.conn == conn)
+            .for_each(|(name, _)| {
+                evict_oldest_departed(departed, last_creation);
+                departed.push_back(name);
+            });
+    }
+
     fn make_room_in_departed(&mut self) {
-        if self.departed.len() == MAX_DEPARTED_NAMES
-            && let Some(oldest) = self.departed.pop_front()
-        {
-            self.last_creation.remove(&oldest);
-        }
+        evict_oldest_departed(&mut self.departed, &mut self.last_creation);
+    }
+}
+
+/// Steal the oldest departed name's history slot once the FIFO is at
+/// capacity, so a retirement appends into a bounded queue.
+fn evict_oldest_departed(
+    departed: &mut VecDeque<String>,
+    last_creation: &mut HashMap<String, u32>,
+) {
+    if departed.len() == MAX_DEPARTED_NAMES
+        && let Some(oldest) = departed.pop_front()
+    {
+        last_creation.remove(&oldest);
     }
 }
 

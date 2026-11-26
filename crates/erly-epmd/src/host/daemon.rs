@@ -104,10 +104,11 @@ impl<C: CreationClock> EpmdDaemon<C> {
     }
 
     /// Notify the daemon that connection `conn` closed. Drops any node
-    /// bound to it (the connection-liveness model) and returns the names
-    /// that were unregistered.
-    pub fn connection_closed(&mut self, conn: ConnId) -> Vec<String> {
-        self.registry.drop_connection(conn)
+    /// bound to it (the connection-liveness model) and retires its
+    /// creation history. The dropped names are not reported; inspect
+    /// [`EpmdDaemon::registry`] to observe the table.
+    pub fn connection_closed(&mut self, conn: ConnId) {
+        self.registry.retire_connection(conn)
     }
 
     fn handle_alive2(&mut self, conn: ConnId, req: Alive2Req) -> RequestOutcome {

@@ -32,7 +32,9 @@ impl fmt::Display for NameLimitKind {
 pub enum EpmdError {
     /// The decode input was shorter than the message body required.
     Truncated {
-        /// Number of bytes required to complete the parse.
+        /// Minimum total input length the message body requires. The
+        /// total, not the remainder: compare it against the buffer's
+        /// full length (`got`), as the `Display` output does.
         needed: usize,
         /// Number of bytes actually present in the buffer.
         got: usize,

@@ -42,8 +42,8 @@
 //! assert_eq!(outcome.directive, ConnDirective::Close);
 //!
 //! // Closing connection 1 unregisters the node.
-//! let dropped = daemon.connection_closed(ConnId(1));
-//! assert_eq!(dropped, vec!["alice".to_owned()]);
+//! daemon.connection_closed(ConnId(1));
+//! assert!(daemon.registry().lookup("alice").is_none());
 //! ```
 //!
 //! ## Background
@@ -220,8 +220,8 @@ mod tests {
         assert_eq!(names.entries[0].port, 9100);
 
         // --- CONNECTION CLOSE: the registration is bound to `conn`. ---
-        let dropped = daemon.connection_closed(conn);
-        assert_eq!(dropped, vec!["alice".to_owned()]);
+        daemon.connection_closed(conn);
+        assert!(daemon.registry().lookup("alice").is_none());
 
         // Now a lookup misses.
         let port_frame = encode_port_please("alice").unwrap();
@@ -447,6 +447,41 @@ mod tests {
         assert!(registry.drop_connection(ConnId(99)).is_empty());
     }
 
+    #[test]
+    fn retire_connection_matches_drop_connection_without_the_name_list() {
+        let mut registry = Registry::new(FixedClock(10));
+        for (name, conn) in [("a", 1u64), ("b", 1), ("c", 2)] {
+            registry.register(
+                name,
+                1,
+                NodeType::Normal,
+                Protocol::TcpIpv4,
+                6,
+                6,
+                Vec::new(),
+                ConnId(conn),
+            );
+        }
+        registry.retire_connection(ConnId(1));
+        assert!(registry.lookup("a").is_none());
+        assert!(registry.lookup("b").is_none());
+        assert!(registry.lookup("c").is_some());
+        // The retired names keep their creation history for re-registration.
+        assert_eq!(
+            registry.register(
+                "a",
+                1,
+                NodeType::Normal,
+                Protocol::TcpIpv4,
+                6,
+                6,
+                Vec::new(),
+                ConnId(3)
+            ),
+            RegisterOutcome::Accepted { creation: 12 }
+        );
+    }
+
     /// Creation clock that advances on every seed, so distinct fresh names get
     /// distinct counters (unlike `FixedClock`, which always returns the same).
     struct AdvancingClock(u32);
@@ -461,7 +496,7 @@ mod tests {
     #[test]
     fn retirement_evicts_oldest_departed_history_at_capacity() {
         const DEPARTED_CAPACITY: usize = 1000;
-        for by_name in [false, true] {
+        for mode in 0..3u8 {
             let mut registry = Registry::new(AdvancingClock(1000));
             let admit = |registry: &mut Registry<AdvancingClock>, name: &str, conn| {
                 registry.register(
@@ -481,10 +516,16 @@ mod tests {
                 admit(&mut registry, &format!("n{i}"), ConnId(i as u64));
             }
             for i in 0..=DEPARTED_CAPACITY {
-                if by_name {
-                    registry.unregister_by_name(&format!("n{i}"));
-                } else {
-                    registry.drop_connection(ConnId(i as u64));
+                match mode {
+                    0 => {
+                        registry.unregister_by_name(&format!("n{i}"));
+                    }
+                    1 => {
+                        registry.drop_connection(ConnId(i as u64));
+                    }
+                    _ => {
+                        registry.retire_connection(ConnId(i as u64));
+                    }
                 }
             }
             assert_eq!(
