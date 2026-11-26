@@ -1611,9 +1611,38 @@ pub(crate) enum CipherPadding {
     Random,
 }
 
+/// Direction option carried by a streaming cipher context (`crypto_init/3,4`).
+///
+/// OTP treats `undefined` as decrypt during updates while reporting `encrypt => true`
+/// from `crypto_get_data/1` until direction is explicitly reset with a boolean.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CipherDirection {
+    Encrypt,
+    Decrypt,
+    Undefined,
+}
+
+impl CipherDirection {
+    pub(crate) const fn from_bool(encrypt: bool) -> Self {
+        if encrypt {
+            Self::Encrypt
+        } else {
+            Self::Decrypt
+        }
+    }
+
+    pub(crate) const fn is_encrypt(self) -> bool {
+        matches!(self, Self::Encrypt)
+    }
+
+    pub(crate) const fn metadata_encrypt(self) -> bool {
+        !matches!(self, Self::Decrypt)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CipherOptions {
-    pub(crate) encrypt: bool,
+    pub(crate) direction: CipherDirection,
     pub(crate) padding: CipherPadding,
 }
 
@@ -1646,8 +1675,8 @@ impl StreamState {
         match self.inner.residual_block_size() {
             None => self.inner.update(data),
             Some(block_size) => {
-                let hold_last_block =
-                    !self.options.encrypt && self.options.padding == CipherPadding::Pkcs;
+                let hold_last_block = !self.options.direction.is_encrypt()
+                    && self.options.padding == CipherPadding::Pkcs;
                 if !hold_last_block
                     && self.residual.is_empty()
                     && data.len().is_multiple_of(block_size)
@@ -1680,7 +1709,8 @@ impl StreamState {
             self.padded_size = 0;
             return Ok(Vec::new());
         };
-        if self.options.encrypt {
+        let is_encrypt = self.options.direction.is_encrypt();
+        if is_encrypt {
             let remainder = self.size as usize % block_size;
             let padding_size = if remainder == 0 {
                 0
@@ -1695,7 +1725,7 @@ impl StreamState {
         if self.otp_padding_applied {
             return Err(crypto_api_error("error", 612, "Padding failed"));
         }
-        match (self.options.encrypt, self.options.padding) {
+        match (is_encrypt, self.options.padding) {
             (_, CipherPadding::Undefined) => Ok(Vec::new()),
             (true, CipherPadding::None) if !self.residual.is_empty() => Err(crypto_api_error(
                 "error",
@@ -1762,12 +1792,12 @@ impl StreamState {
             size: (self.size as i32) as i64,
             padding_size: self.padded_size,
             padding: self.options.padding,
-            encrypt: self.options.encrypt,
+            encrypt: self.options.direction.metadata_encrypt(),
         }
     }
 
     pub(crate) fn reset_direction(&mut self, encrypt: bool) {
-        self.options.encrypt = encrypt;
+        self.options.direction = CipherDirection::from_bool(encrypt);
         match &mut self.inner {
             CipherStateInner::Cbc(state) => state.encrypt = encrypt,
             CipherStateInner::Ecb(state) => state.encrypt = encrypt,
@@ -1832,7 +1862,7 @@ pub(crate) fn init_stream_state_raw(
             None => return Err(api_badarg(303, 2, "Bad iv type")),
         }
     };
-    let inner = match build_cipher_state(kind, key, iv_slice, options.encrypt) {
+    let inner = match build_cipher_state(kind, key, iv_slice, options.direction.is_encrypt()) {
         Ok(inner) => inner,
         Err(_) => {
             return Err(crypto_api_error(
@@ -3414,7 +3444,7 @@ mod des3_cbc_tests {
         let mut enc_state = StreamState::new(
             enc_inner,
             CipherOptions {
-                encrypt: true,
+                direction: CipherDirection::Encrypt,
                 padding: CipherPadding::None,
             },
         );
@@ -3431,7 +3461,7 @@ mod des3_cbc_tests {
         let mut dec_state = StreamState::new(
             dec_inner,
             CipherOptions {
-                encrypt: false,
+                direction: CipherDirection::Decrypt,
                 padding: CipherPadding::None,
             },
         );
@@ -3451,7 +3481,7 @@ mod des3_cbc_tests {
         let mut enc_state = StreamState::new(
             enc_inner,
             CipherOptions {
-                encrypt: true,
+                direction: CipherDirection::Encrypt,
                 padding: CipherPadding::None,
             },
         );
@@ -3476,7 +3506,7 @@ mod des3_cbc_tests {
         let mut state = StreamState::new(
             enc_inner,
             CipherOptions {
-                encrypt: true,
+                direction: CipherDirection::Encrypt,
                 padding: CipherPadding::None,
             },
         );
@@ -3496,7 +3526,7 @@ mod des3_cbc_tests {
         let mut state2 = StreamState::new(
             enc_inner2,
             CipherOptions {
-                encrypt: true,
+                direction: CipherDirection::Encrypt,
                 padding: CipherPadding::None,
             },
         );

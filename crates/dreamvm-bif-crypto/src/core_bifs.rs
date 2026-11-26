@@ -5,10 +5,11 @@
 use std::sync::Mutex;
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::term_ops::ListItem;
+use dreamvm_core_bif::term_ops::{ListItem, MAX_BINARY_BYTES};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw, raise_nif_error_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_core_heap::binary::read_binary;
+use dreamvm_core_heap::binary::{read_binary, try_alloc_binary_raw};
+use dreamvm_core_heap::cold_resources::read_cold_handle_in_heap;
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_TUPLE,
 };
@@ -19,8 +20,8 @@ use num_traits::Zero as _;
 
 use crate::cipher_selected::{
     AeadAlgorithm, AeadAppendedDirectOutput, AeadAppendedOutput, AeadDirectOutput, AeadOutput,
-    AeadState, AeadTag, CipherFailure, CipherOptions, CipherPadding, StreamState, aead_badarg,
-    aead_cipher_valid, aead_error, aead_run_direct, aead_run_resolved, api_badarg,
+    AeadState, AeadTag, CipherDirection, CipherFailure, CipherOptions, CipherPadding, StreamState,
+    aead_badarg, aead_cipher_valid, aead_error, aead_run_direct, aead_run_resolved, api_badarg,
     init_stream_state_raw, run_one_time_cipher, run_one_time_cipher_direct,
 };
 use crate::generate_key::{
@@ -212,13 +213,23 @@ fn raise_crypto_nif_error<'call>(
     file: &str,
     kind: &str,
     line: i64,
+    argument: i64,
     message: &str,
 ) -> BifRet<'call> {
     let kind_atom = RawWord::atom(env.atoms.intern(kind));
     let Ok(file_list) = env.alloc_charlist(file) else {
         return BifRet::err(BifErr::SystemLimit);
     };
-    let loc = alloc_tuple2_on_heap(&mut env.ctx.heap, file_list, RawWord::small(line));
+    let k_file = RawWord::atom(env.atoms.intern("c_file_name"));
+    let k_line = RawWord::atom(env.atoms.intern("c_file_line_num"));
+    let k_arg = RawWord::atom(env.atoms.intern("c_function_arg_num"));
+    let Ok(loc) = env.alloc_map_from_pairs(&[
+        (k_file, file_list),
+        (k_line, RawWord::small(line)),
+        (k_arg, RawWord::small(argument)),
+    ]) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
     let Ok(msg_list) = env.alloc_charlist(message) else {
         return BifRet::err(BifErr::SystemLimit);
     };
@@ -233,12 +244,12 @@ fn raise_hash_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     kind: CryptoHashNifErrorKind,
 ) -> BifRet<'call> {
-    let _ = kind.c_argument();
     raise_crypto_nif_error(
         env,
         "hash.c",
         kind.reason_id(),
         kind.c_line(),
+        kind.c_argument(),
         kind.message(),
     )
 }
@@ -254,9 +265,9 @@ fn raise_cipher<'call>(
             file,
             kind,
             line,
-            argument: _,
+            argument,
             message,
-        } => raise_crypto_nif_error(env, file, kind, line, message),
+        } => raise_crypto_nif_error(env, file, kind, line, argument, message),
     }
 }
 
@@ -379,14 +390,18 @@ fn parse_cipher_options(
     option_index: i64,
 ) -> Result<CipherOptions, CipherFailure> {
     let mut options = CipherOptions {
-        encrypt: true,
+        direction: CipherDirection::Encrypt,
         padding: CipherPadding::Undefined,
     };
     if let Some(atom) = env.atom_str(root) {
         return match atom.as_str() {
             "true" => Ok(options),
-            "false" | "undefined" => {
-                options.encrypt = false;
+            "false" => {
+                options.direction = CipherDirection::Decrypt;
+                Ok(options)
+            }
+            "undefined" => {
+                options.direction = CipherDirection::Undefined;
                 Ok(options)
             }
             _ => Err(api_badarg(
@@ -437,9 +452,10 @@ fn parse_cipher_options(
                     ));
                 }
                 saw_encrypt = true;
-                options.encrypt = match v_atom.as_deref() {
-                    Some("true") => true,
-                    Some("false" | "undefined") => false,
+                options.direction = match v_atom.as_deref() {
+                    Some("true") => CipherDirection::Encrypt,
+                    Some("false") => CipherDirection::Decrypt,
+                    Some("undefined") => CipherDirection::Undefined,
                     _ => {
                         return Err(api_badarg(
                             154,
@@ -557,6 +573,51 @@ fn impl_ng_crypto_init_nif<'call>(
     }
 }
 
+fn run_cipher_state_and_publish<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    state_raw: RawWord,
+    bad_state_line: i64,
+    op: impl FnOnce(&mut StreamState) -> Result<Vec<u8>, CipherFailure>,
+) -> BifRet<'call> {
+    let Some(id) = read_cold_handle_in_heap(&env.ctx.heap, state_raw) else {
+        return raise_cipher(env, api_badarg(bad_state_line, 0, "Bad State"));
+    };
+    enum PublishOutcome {
+        Ok(RawWord),
+        Cipher(CipherFailure),
+        Alloc(BifErr),
+    }
+    let Some(outcome) =
+        env.resources
+            .with_resource::<CoreCipherRes, _>(id.slot_idx, id.generation, |res| {
+                let mut guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(current) = guard.as_ref() else {
+                    return PublishOutcome::Cipher(api_badarg(bad_state_line, 0, "Bad State"));
+                };
+                let mut next = current.clone();
+                let output = match op(&mut next) {
+                    Ok(bytes) => bytes,
+                    Err(f) => return PublishOutcome::Cipher(f),
+                };
+                if output.len() > MAX_BINARY_BYTES {
+                    return PublishOutcome::Alloc(BifErr::SystemLimit);
+                }
+                let Ok(word) = try_alloc_binary_raw(&mut env.ctx.heap, &output) else {
+                    return PublishOutcome::Alloc(BifErr::SystemLimit);
+                };
+                *guard = Some(next);
+                PublishOutcome::Ok(word)
+            })
+    else {
+        return raise_cipher(env, api_badarg(bad_state_line, 0, "Bad State"));
+    };
+    match outcome {
+        PublishOutcome::Ok(word) => env.ret_raw(word),
+        PublishOutcome::Cipher(f) => raise_cipher(env, f),
+        PublishOutcome::Alloc(e) => BifRet::err(e),
+    }
+}
+
 fn impl_ng_crypto_update_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -567,48 +628,20 @@ fn impl_ng_crypto_update_nif<'call>(
     if data.len() > i32::MAX as usize {
         return raise_cipher(env, api_badarg(745, 1, "too long data"));
     }
-    let Some(res_out) = args.first().and_then(|v| {
-        env.with_resource::<CoreCipherRes, _>(v.raw(), |res| {
-            let mut guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(current) = guard.as_ref() else {
-                return Err(api_badarg(729, 0, "Bad State"));
-            };
-            let mut next = current.clone();
-            let output = next.update(&data)?;
-            *guard = Some(next);
-            Ok(output)
-        })
-    }) else {
+    let Some(state_v) = args.first() else {
         return raise_cipher(env, api_badarg(729, 0, "Bad State"));
     };
-    match res_out {
-        Ok(bytes) => env.ret_bytes(&bytes),
-        Err(f) => raise_cipher(env, f),
-    }
+    run_cipher_state_and_publish(env, state_v.raw(), 729, |next| next.update(&data))
 }
 
 fn impl_ng_crypto_final_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(res_out) = args.first().and_then(|v| {
-        env.with_resource::<CoreCipherRes, _>(v.raw(), |res| {
-            let mut guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(current) = guard.as_ref() else {
-                return Err(api_badarg(771, 0, "Bad State"));
-            };
-            let mut next = current.clone();
-            let output = next.finalize()?;
-            *guard = Some(next);
-            Ok(output)
-        })
-    }) else {
+    let Some(state_v) = args.first() else {
         return raise_cipher(env, api_badarg(771, 0, "Bad State"));
     };
-    match res_out {
-        Ok(bytes) => env.ret_bytes(&bytes),
-        Err(f) => raise_cipher(env, f),
-    }
+    run_cipher_state_and_publish(env, state_v.raw(), 771, StreamState::finalize)
 }
 
 fn impl_ng_crypto_get_data_nif<'call>(
@@ -1181,16 +1214,16 @@ fn impl_pbkdf2_hmac_nif<'call>(
     let iter_count = match args.get(3).map(|v| read_u64_positive(env, v.raw())) {
         Some(Ok(v)) => v,
         Some(Err(true)) => {
-            return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 79, "Must be > 0");
+            return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 79, 3, "Must be > 0");
         }
-        _ => return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 77, "Not integer"),
+        _ => return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 77, 3, "Not integer"),
     };
     let out_len = match args.get(4).map(|v| read_u64_positive(env, v.raw())) {
         Some(Ok(v)) => v,
         Some(Err(true)) => {
-            return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 84, "Must be > 0");
+            return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 84, 4, "Must be > 0");
         }
-        _ => return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 82, "Not integer"),
+        _ => return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 82, 4, "Not integer"),
     };
     let digest = match args.first().and_then(|v| env.atom_str(v.raw())) {
         Some(name) => match Pbkdf2Digest::public(&name) {
@@ -1201,6 +1234,7 @@ fn impl_pbkdf2_hmac_nif<'call>(
                     "pbkdf2_hmac.c",
                     "badarg",
                     40,
+                    0,
                     "Not eligible digest type",
                 );
             }
@@ -1210,19 +1244,27 @@ fn impl_pbkdf2_hmac_nif<'call>(
                     "pbkdf2_hmac.c",
                     "badarg",
                     36,
+                    0,
                     "Bad digest type",
                 );
             }
         },
         None => {
-            return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 36, "Bad digest type");
+            return raise_crypto_nif_error(
+                env,
+                "pbkdf2_hmac.c",
+                "badarg",
+                36,
+                0,
+                "Bad digest type",
+            );
         }
     };
     let Some(pw) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
-        return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 43, "Not binary");
+        return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 43, 1, "Not binary");
     };
     let Some(salt) = args.get(2).and_then(|v| env.as_aligned_bytes(v.raw())) else {
-        return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 46, "Not binary");
+        return raise_crypto_nif_error(env, "pbkdf2_hmac.c", "badarg", 46, 2, "Not binary");
     };
     match derive_key(
         digest,
@@ -1233,12 +1275,22 @@ fn impl_pbkdf2_hmac_nif<'call>(
         &CancelToken::never(),
     ) {
         Ok(bytes) => env.ret_bytes(&bytes),
-        Err(Pbkdf2WorkError::LowLevel) => {
-            raise_crypto_nif_error(env, "pbkdf2_hmac.c", "error", 63, "Low-level call failed")
-        }
-        Err(Pbkdf2WorkError::Allocation) => {
-            raise_crypto_nif_error(env, "pbkdf2_hmac.c", "error", 56, "Can't allocate binary")
-        }
+        Err(Pbkdf2WorkError::LowLevel) => raise_crypto_nif_error(
+            env,
+            "pbkdf2_hmac.c",
+            "error",
+            63,
+            -1,
+            "Low-level call failed",
+        ),
+        Err(Pbkdf2WorkError::Allocation) => raise_crypto_nif_error(
+            env,
+            "pbkdf2_hmac.c",
+            "error",
+            56,
+            -1,
+            "Can't allocate binary",
+        ),
         Err(Pbkdf2WorkError::Cancelled) => {
             raise_cold_raw(ExcClass::Error, RawWord::atom(ATOM_BADARG))
         }
@@ -1258,14 +1310,24 @@ fn raise_key_failure<'call>(
         KeyFailure::Notsup => raise_error_name(env, "notsup"),
         KeyFailure::Error => raise_error_name(env, "error"),
         KeyFailure::UnknownKeyType => {
-            raise_crypto_nif_error(env, "evp.c", "badarg", 259, "Bad key type")
+            raise_crypto_nif_error(env, "evp.c", "badarg", 259, 0, "Bad key type")
         }
-        KeyFailure::GenerateCurveDefinition => {
-            raise_crypto_nif_error(env, "ec.c", "badarg", 391, "Couldn't get Curve definition")
-        }
-        KeyFailure::ComputeCurveDefinition => {
-            raise_crypto_nif_error(env, "ec.c", "error", 84, "Bad curve def. Expect 5-tuple.")
-        }
+        KeyFailure::GenerateCurveDefinition => raise_crypto_nif_error(
+            env,
+            "ec.c",
+            "badarg",
+            391,
+            0,
+            "Couldn't get Curve definition",
+        ),
+        KeyFailure::ComputeCurveDefinition => raise_crypto_nif_error(
+            env,
+            "ec.c",
+            "error",
+            84,
+            1,
+            "Bad curve def. Expect 5-tuple.",
+        ),
     }
 }
 
@@ -1597,23 +1659,24 @@ fn impl_decapsulate_key_nif<'call>(
 fn raise_pkey<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, failure: PkeyFailure) -> BifRet<'call> {
     match failure {
         PkeyFailure::Badarg => BifRet::err(BifErr::BadArg),
-        PkeyFailure::BadDigestType(_argument) => {
-            raise_crypto_nif_error(env, "pkey.c", "badarg", 278, "Bad digest type")
+        PkeyFailure::BadDigestType(argument) => {
+            raise_crypto_nif_error(env, "pkey.c", "badarg", 278, argument, "Bad digest type")
         }
         PkeyFailure::BadDigestList => {
-            raise_crypto_nif_error(env, "pkey.c", "badarg", 329, "Bad list")
+            raise_crypto_nif_error(env, "pkey.c", "badarg", 329, 2, "Bad list")
         }
         PkeyFailure::ExpectedDigestHead => {
-            raise_crypto_nif_error(env, "pkey.c", "badarg", 331, "Expected 'digest' as head")
+            raise_crypto_nif_error(env, "pkey.c", "badarg", 331, 2, "Expected 'digest' as head")
         }
         PkeyFailure::BadDigestElement => {
-            raise_crypto_nif_error(env, "pkey.c", "badarg", 333, "Bad 2nd element in list")
+            raise_crypto_nif_error(env, "pkey.c", "badarg", 333, 2, "Bad 2nd element in list")
         }
         PkeyFailure::BadDigestSize => raise_crypto_nif_error(
             env,
             "pkey.c",
             "badarg",
             338,
+            2,
             "Bad binary size for the algorithm",
         ),
         PkeyFailure::UnknownAlgorithm => raise_crypto_nif_error(
@@ -1621,6 +1684,7 @@ fn raise_pkey<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, failure: PkeyFailure) 
             "pkey.c",
             "error",
             616,
+            -1,
             "Can't create PKEY_CTX from name",
         ),
         PkeyFailure::Notsup => raise_error_name(env, "notsup"),
@@ -2058,9 +2122,9 @@ fn raise_crypt<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, failure: CryptFailure
         CryptFailure::Nif {
             kind,
             line,
-            argument: _,
+            argument,
             message,
-        } => raise_crypto_nif_error(env, "pkey.c", kind, line, message),
+        } => raise_crypto_nif_error(env, "pkey.c", kind, line, argument, message),
         CryptFailure::Notsup => raise_error_name(env, "notsup"),
     }
 }
@@ -2500,7 +2564,7 @@ fn try_ng_crypto_one_time_nif_5_fast<'call>(
             out
         } else {
             let options = CipherOptions {
-                encrypt,
+                direction: CipherDirection::from_bool(encrypt),
                 padding: CipherPadding::Undefined,
             };
             let state = env
@@ -3440,6 +3504,344 @@ mod zero_copy_aead_tests {
                 .unwrap()
                 .raw();
                 assert_eq!(auth_fail.as_atom(), Some(atoms.intern("error")));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn crypto_nif_errors_include_c_location_and_arg_num_map() {
+        use dreamvm_core_bif::RegionOwnerBifExt as _;
+        use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
+        use dreamvm_core_heap::binary::alloc_binary_raw;
+        use dreamvm_core_heap::ets::EtsRegistry;
+        use dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap;
+        use dreamvm_core_heap::region::RegionOwner;
+        use dreamvm_core_word::{AtomTable, TAG_TUPLE};
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(4096, 256);
+
+        let _ = take_pending_cold_outcome();
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let bad_algo = RawWord::atom(atoms.intern("blake3"));
+                let data_w = alloc_binary_raw(&mut env.ctx.heap, b"abc");
+                let ret = cbif_hash_nif_2(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(bad_algo),
+                        BifVal::from_raw_unchecked_call(data_w),
+                    ],
+                );
+                assert!(ret.is_cold_outcome());
+                let Some(outcome) = take_pending_cold_outcome() else {
+                    panic!("expected cold exception outcome");
+                };
+                let BifColdOutcome::Exception {
+                    reason_raw,
+                    is_nif_error,
+                    ..
+                } = *outcome
+                else {
+                    panic!("expected Exception outcome");
+                };
+                assert!(is_nif_error);
+                let tup = env.ctx.heap.object_tail(reason_raw, TAG_TUPLE).unwrap();
+                assert_eq!(tup.len(), 4);
+                assert_eq!(tup[1], RawWord::atom(atoms.intern("badarg")));
+                let meta_w = tup[2];
+                let k_file = RawWord::atom(atoms.intern("c_file_name"));
+                let k_line = RawWord::atom(atoms.intern("c_file_line_num"));
+                let k_arg = RawWord::atom(atoms.intern("c_function_arg_num"));
+                assert!(
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, meta_w, k_file).is_ok(),
+                    "error meta must be a map with c_file_name"
+                );
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, meta_w, k_line),
+                    Ok(RawWord::small(111))
+                );
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, meta_w, k_arg),
+                    Ok(RawWord::small(0))
+                );
+
+                // Verify pbkdf2_hmac_nif preserves 0-indexed argument attribution (iter = arg 3).
+                let sha256_atom = RawWord::atom(atoms.intern("sha256"));
+                let pw_w = alloc_binary_raw(&mut env.ctx.heap, b"pw");
+                let salt_w = alloc_binary_raw(&mut env.ctx.heap, b"salt");
+                let ret_pbkdf2 = cbif_pbkdf2_hmac_nif_5(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(sha256_atom),
+                        BifVal::from_raw_unchecked_call(pw_w),
+                        BifVal::from_raw_unchecked_call(salt_w),
+                        BifVal::from_raw_unchecked_call(RawWord::small(0)),
+                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
+                    ],
+                );
+                assert!(ret_pbkdf2.is_cold_outcome());
+                let BifColdOutcome::Exception {
+                    reason_raw: pbkdf2_reason,
+                    ..
+                } = *take_pending_cold_outcome().expect("pbkdf2 cold outcome")
+                else {
+                    panic!("expected pbkdf2 Exception");
+                };
+                let ptup = env.ctx.heap.object_tail(pbkdf2_reason, TAG_TUPLE).unwrap();
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, ptup[2], k_arg),
+                    Ok(RawWord::small(3))
+                );
+
+                // Verify ecdh_compute_key_nif preserves 0-indexed argument attribution (Curve = arg 1).
+                let other_w = alloc_binary_raw(&mut env.ctx.heap, &[1u8; 32]);
+                let my_w = alloc_binary_raw(&mut env.ctx.heap, &[2u8; 32]);
+                let bad_curve = env
+                    .alloc_tuple(&[RawWord::atom(atoms.intern("bad_curve"))])
+                    .unwrap();
+                let ret_ecdh = cbif_ecdh_compute_key_nif_3(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(other_w),
+                        BifVal::from_raw_unchecked_call(bad_curve),
+                        BifVal::from_raw_unchecked_call(my_w),
+                    ],
+                );
+                assert!(ret_ecdh.is_cold_outcome());
+                let BifColdOutcome::Exception {
+                    reason_raw: ecdh_reason,
+                    ..
+                } = *take_pending_cold_outcome().expect("ecdh cold outcome")
+                else {
+                    panic!("expected ecdh Exception");
+                };
+                let etup = env.ctx.heap.object_tail(ecdh_reason, TAG_TUPLE).unwrap();
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, etup[2], k_arg),
+                    Ok(RawWord::small(1))
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn ng_crypto_init_undefined_decrypts_while_reporting_encrypt_true() {
+        use dreamvm_core_bif::RegionOwnerBifExt as _;
+        use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+        use dreamvm_core_heap::ets::EtsRegistry;
+        use dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap;
+        use dreamvm_core_heap::region::RegionOwner;
+        use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, AtomTable};
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(8192, 256);
+
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let cipher = RawWord::atom(atoms.intern("aes_128_cbc"));
+                let key = alloc_binary_raw(&mut env.ctx.heap, &[0u8; 16]);
+                let iv = alloc_binary_raw(&mut env.ctx.heap, &[0u8; 16]);
+                let data = alloc_binary_raw(&mut env.ctx.heap, &[0u8; 16]);
+
+                let st_false = cbif_ng_crypto_init_nif_4(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(cipher),
+                        BifVal::from_raw_unchecked_call(key),
+                        BifVal::from_raw_unchecked_call(iv),
+                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                let dec_expected = cbif_ng_crypto_update_nif_2(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(st_false),
+                        BifVal::from_raw_unchecked_call(data),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+
+                let st_undef = cbif_ng_crypto_init_nif_4(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(cipher),
+                        BifVal::from_raw_unchecked_call(key),
+                        BifVal::from_raw_unchecked_call(iv),
+                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_UNDEFINED)),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                let info = cbif_ng_crypto_get_data_nif_1(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(st_undef)],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                let k_enc = RawWord::atom(atoms.intern("encrypt"));
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, info, k_enc),
+                    Ok(RawWord::atom(ATOM_TRUE)),
+                    "OTP crypto_get_data reports encrypt => true for undefined"
+                );
+
+                let undef_out = cbif_ng_crypto_update_nif_2(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(st_undef),
+                        BifVal::from_raw_unchecked_call(data),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                {
+                    let read = env.turn_read();
+                    assert_eq!(
+                        read_binary(&read, read.brand(undef_out))
+                            .unwrap()
+                            .as_slice(),
+                        read_binary(&read, read.brand(dec_expected))
+                            .unwrap()
+                            .as_slice()
+                    );
+                }
+
+                // Resetting direction with a concrete boolean updates metadata to `false`.
+                let empty_bin = alloc_binary_raw(&mut env.ctx.heap, &[]);
+                let _ = cbif_ng_crypto_init_nif_4(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(st_undef),
+                        BifVal::from_raw_unchecked_call(empty_bin),
+                        BifVal::from_raw_unchecked_call(empty_bin),
+                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                    ],
+                )
+                .into_result()
+                .unwrap();
+                let info_after_reset = cbif_ng_crypto_get_data_nif_1(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(st_undef)],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, info_after_reset, k_enc),
+                    Ok(RawWord::atom(ATOM_FALSE))
+                );
+
+                // Property-list form `[{encrypt, undefined}]` behaves identically.
+                let opt_pair =
+                    alloc_tuple2_on_heap(&mut env.ctx.heap, k_enc, RawWord::atom(ATOM_UNDEFINED));
+                let opt_list = env.ctx.heap.alloc_cons(opt_pair, RawWord::nil());
+                let st_prop_undef = cbif_ng_crypto_init_nif_4(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(cipher),
+                        BifVal::from_raw_unchecked_call(key),
+                        BifVal::from_raw_unchecked_call(iv),
+                        BifVal::from_raw_unchecked_call(opt_list),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                let info_prop = cbif_ng_crypto_get_data_nif_1(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(st_prop_undef)],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, info_prop, k_enc),
+                    Ok(RawWord::atom(ATOM_TRUE))
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn ng_crypto_update_does_not_commit_state_when_binary_publication_fails() {
+        use std::sync::Arc;
+
+        use dreamvm_core_bif::RegionOwnerBifExt as _;
+        use dreamvm_core_heap::binary::alloc_binary_raw;
+        use dreamvm_core_heap::ets::EtsRegistry;
+        use dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap;
+        use dreamvm_core_heap::quota::{
+            IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+        use dreamvm_core_heap::region::RegionOwner;
+        use dreamvm_core_word::{ATOM_TRUE, AtomTable};
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(8192, 256);
+
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let cipher = RawWord::atom(atoms.intern("aes_128_cbc"));
+                let key = alloc_binary_raw(&mut env.ctx.heap, &[0x11u8; 16]);
+                let iv = alloc_binary_raw(&mut env.ctx.heap, &[0x22u8; 16]);
+                let payload = alloc_binary_raw(&mut env.ctx.heap, &[0x33u8; 128]);
+                let st = cbif_ng_crypto_init_nif_4(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(cipher),
+                        BifVal::from_raw_unchecked_call(key),
+                        BifVal::from_raw_unchecked_call(iv),
+                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+
+                let tight = Arc::new(IsolateQuotaAccount::new(IsolateMemoryQuota {
+                    max_binary_bytes: 32,
+                    ..IsolateMemoryQuota::default()
+                }));
+                let err = with_isolate_quota(Some(&tight), || {
+                    cbif_ng_crypto_update_nif_2(
+                        &mut env,
+                        &[
+                            BifVal::from_raw_unchecked_call(st),
+                            BifVal::from_raw_unchecked_call(payload),
+                        ],
+                    )
+                    .into_result()
+                });
+                assert_eq!(err, Err(BifErr::SystemLimit));
+
+                let info =
+                    cbif_ng_crypto_get_data_nif_1(&mut env, &[BifVal::from_raw_unchecked_call(st)])
+                        .into_result()
+                        .unwrap()
+                        .raw();
+                let k_size = RawWord::atom(atoms.intern("size"));
+                assert_eq!(
+                    flatmap_or_hamt_get_in_heap(&env.ctx.heap, info, k_size),
+                    Ok(RawWord::small(0))
+                );
             })
             .unwrap();
     }

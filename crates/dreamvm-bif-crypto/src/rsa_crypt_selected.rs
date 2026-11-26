@@ -10,10 +10,6 @@ pub(crate) enum CryptFailure {
     Nif {
         kind: &'static str,
         line: i64,
-        #[expect(
-            dead_code,
-            reason = "argument index carried by diagnostic constructors for NIF location context"
-        )]
         argument: i64,
         message: &'static str,
     },
