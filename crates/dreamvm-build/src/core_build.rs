@@ -393,9 +393,11 @@ pub fn pack_core_archive_with_compression(
     shell_sort_by(&mut sorted_files, |a, b| a.0.cmp(&b.0));
 
     let mut seen_modules = HashMap::<String, String>::new();
+    let mut beam_digests = HashMap::<String, String>::new();
     for (path, bytes) in &sorted_files {
         if is_beam_path(path) {
             let validation = validate_beam_for_archive_path(path, bytes)?;
+            beam_digests.insert(path.clone(), hex_digest(&validation.sha256));
             if let Some(existing_path) =
                 seen_modules.insert(validation.module_name.clone(), path.clone())
             {
@@ -412,7 +414,12 @@ pub fn pack_core_archive_with_compression(
 
     let mut index = format!("{CORE_APPLICATION_INDEX_HEADER}\nname={name}\nversion={version}\n");
     for (path, bytes) in &sorted_files {
-        let digest = sha256_hex(bytes);
+        // Reuse the digest computed by BEAM validation for the same immutable buffer.
+        let digest = if let Some(digest) = beam_digests.get(path) {
+            digest.clone()
+        } else {
+            sha256_hex(bytes)
+        };
         writeln!(
             index,
             "file={path}\t{}\t{CORE_APPLICATION_FILE_MODE:o}\t{digest}",
@@ -432,8 +439,10 @@ pub fn pack_core_archive_with_compression(
             "application payload is {total_bytes} uncompressed bytes; limit is {MAX_CORE_APPLICATION_TOTAL_BYTES} bytes"
         )));
     }
-    sorted_files.push((".dreamvm/index".to_owned(), index_bytes));
-    shell_sort_by(&mut sorted_files, |a, b| a.0.cmp(&b.0));
+    // Every payload path lives under `ebin/` or `priv/`, so `.dreamvm/index` sorts strictly
+    // first and inserting at the front preserves the canonical order without a re-sort.
+    sorted_files.insert(0, (".dreamvm/index".to_owned(), index_bytes));
+    debug_assert!(sorted_files.windows(2).all(|pair| pair[0].0 < pair[1].0));
 
     let mut output = Vec::new();
     {
@@ -587,8 +596,10 @@ pub fn pack_application(
             "application payload is {total_bytes} uncompressed bytes; limit is {MAX_CORE_APPLICATION_TOTAL_BYTES} bytes"
         )));
     }
-    sorted_files.push((".dreamvm/index".to_owned(), index));
-    shell_sort_by(&mut sorted_files, |a, b| a.0.cmp(&b.0));
+    // Every payload path lives under `ebin/` or `priv/`, so `.dreamvm/index` sorts strictly
+    // first and inserting at the front preserves the canonical order without a re-sort.
+    sorted_files.insert(0, (".dreamvm/index".to_owned(), index));
+    debug_assert!(sorted_files.windows(2).all(|pair| pair[0].0 < pair[1].0));
 
     let mut output = Vec::new();
     {
@@ -1359,13 +1370,16 @@ fn valid_identity_part(value: &str) -> bool {
         && value != ".."
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
+fn hex_digest(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_digest(&Sha256::digest(bytes))
 }
 
 /// Checks whether a set of application manifests has duplicate application names

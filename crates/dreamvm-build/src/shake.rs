@@ -10,7 +10,10 @@
 //! - [`ShakeMode::Deep`]: everything in [`ShakeMode::Modules`] plus stripping non-runtime debug
 //!   and documentation chunks (`Abst`, `Docs`, `ExDc`, and Erlang / non-macro `Dbgi`) and
 //!   compacting unreferenced `LitT` literals while verifying every rewritten `FOR1...BEAM` IFF
-//!   container through both [`ParsedBeam::parse_executable`] and [`load_beam_module`].
+//!   container through both [`ParsedBeam::parse_executable`] and [`load_beam_module`]. Elixir
+//!   macro `Dbgi` is additionally retained when the reachable set contains `elixir_compiler` or
+//!   `Elixir.Mix` and the module itself defines a macro; when neither gate name is reachable,
+//!   every `Dbgi` chunk is stripped.
 
 #![forbid(unsafe_code)]
 
@@ -652,7 +655,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn repack_application_zip(
     app_name: &str,
     app_version: &str,
-    entries: Vec<(String, u32, zip::CompressionMethod, Vec<u8>)>,
+    entries: Vec<(String, zip::CompressionMethod, Vec<u8>)>,
 ) -> Result<Vec<u8>, ShakeError> {
     let mut sorted = entries;
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
@@ -661,7 +664,7 @@ fn repack_application_zip(
     let _ = writeln!(index, "{APPLICATION_INDEX_HEADER}");
     let _ = writeln!(index, "name={app_name}");
     let _ = writeln!(index, "version={app_version}");
-    for (path, _, _, bytes) in &sorted {
+    for (path, _, bytes) in &sorted {
         let digest = sha256_hex(bytes);
         let _ = writeln!(
             index,
@@ -692,7 +695,7 @@ fn repack_application_zip(
             detail: e.to_string(),
         })?;
 
-    for (path, _, method, bytes) in &sorted {
+    for (path, method, bytes) in &sorted {
         let opts = zip::write::FileOptions::default()
             .compression_method(*method)
             .unix_permissions(APPLICATION_FILE_MODE)
@@ -1130,15 +1133,15 @@ pub fn shake_bundle_archives(
         let mut app_mods_before = 0usize;
         let mut app_mods_after = 0usize;
         let mut surviving_mod_names: BTreeSet<String> = BTreeSet::new();
-        let mut new_entries: Vec<(String, u32, zip::CompressionMethod, Vec<u8>)> = Vec::new();
-        let mut orig_app_entry: Option<(u32, zip::CompressionMethod, Vec<u8>)> = None;
+        let mut new_entries: Vec<(String, zip::CompressionMethod, Vec<u8>)> = Vec::new();
+        let mut orig_app_entry: Option<(zip::CompressionMethod, Vec<u8>)> = None;
 
         for entry in &app_entries_vec[app_idx] {
             if entry.name == ".dreamvm/index" {
                 continue;
             }
             if entry.name == app_res_path {
-                orig_app_entry = Some((entry.mode, entry.compression, entry.bytes.clone()));
+                orig_app_entry = Some((entry.compression, entry.bytes.clone()));
                 continue;
             }
             if entry.name.starts_with("ebin/")
@@ -1165,18 +1168,13 @@ pub fn shake_bundle_archives(
                 } else {
                     entry.bytes.clone()
                 };
-                new_entries.push((entry.name.clone(), entry.mode, entry.compression, payload));
+                new_entries.push((entry.name.clone(), entry.compression, payload));
             } else {
-                new_entries.push((
-                    entry.name.clone(),
-                    entry.mode,
-                    entry.compression,
-                    entry.bytes.clone(),
-                ));
+                new_entries.push((entry.name.clone(), entry.compression, entry.bytes.clone()));
             }
         }
 
-        if let Some((app_mode, app_comp, orig_app_bytes)) = orig_app_entry {
+        if let Some((app_comp, orig_app_bytes)) = orig_app_entry {
             let updated_app_bytes = if app_mods_after < app_mods_before
                 && let Ok(mut parsed_app) = parse_app_resource(&orig_app_bytes)
             {
@@ -1187,7 +1185,7 @@ pub fn shake_bundle_archives(
             } else {
                 orig_app_bytes
             };
-            new_entries.push((app_res_path, app_mode, app_comp, updated_app_bytes));
+            new_entries.push((app_res_path, app_comp, updated_app_bytes));
         }
 
         total_modules_before += app_mods_before;
@@ -1203,9 +1201,10 @@ pub fn shake_bundle_archives(
         });
     }
 
-    // 6. Rewrite carried runtime archives (`otp.zip`, `elixir.zip`) when provided, preserving
-    //    `Stored` compression on `no_dot_erlang.script` boot `.beam`s so `classify_otp_archive_policy`
-    //    remains 100% satisfied!
+    // 6. Rewrite carried runtime archives (`otp.zip`, `elixir.zip`) when provided. Every member
+    //    keeps its input compression method and every `Stored` BEAM is retained so the boot-set
+    //    contract can still hold; configured archives are separately classified by
+    //    `classify_otp_archive_policy` in the embedding build path.
     let mut rewrite_runtime = |label: &str,
                                entries_opt: Option<Vec<RawZipEntry>>|
      -> Result<Option<Vec<u8>>, ShakeError> {
@@ -1227,7 +1226,10 @@ pub fn shake_bundle_archives(
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
-                // Never prune a `Stored` boot BEAM entry in `otp.zip`!
+                // Retain every `Stored` BEAM member (e.g. `no_dot_erlang.boot` `primLoad`
+                // modules): the boot-set contract needs them. This retention is necessary but
+                // not sufficient on its own; the embedding build path re-classifies the
+                // configured archive separately (`classify_otp_archive_policy`).
                 let is_stored_boot = entry.compression == zip::CompressionMethod::Stored;
                 if !is_stored_boot && !reachable.contains(stem) {
                     continue;
@@ -1256,6 +1258,9 @@ pub fn shake_bundle_archives(
                     kept.push(entry);
                 }
             } else {
+                // Non-`.beam`/non-`.app` members (priv sidecars, include files, ...) are
+                // retained unconditionally: shaking prunes modules and rewrites descriptors,
+                // it does not delete unrelated payload files.
                 kept.push(entry);
             }
         }
