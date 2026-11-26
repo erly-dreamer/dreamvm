@@ -1,10 +1,10 @@
-//! Real-OTP integration tests for `erly-erldist-tokio`.
+//! Real-OTP integration tests for the plaintext tokio adapter.
 //!
 //! These tests connect to a live Erlang node via the tokio async adapter.
 //! They self-skip when the OTP toolchain is unavailable.
 //!
-//! Sibling-equivalence oracle (ADR 0016, inherited from `erly-erldist`):
-//! both the blocking adapter (`erly-erldist-blocking`) and the tokio adapter
+//! Sibling-equivalence oracle (ADR 0016):
+//! both the blocking adapter and the tokio adapter
 //! connect to the same OTP peer and complete the full handshake. This confirms
 //! the tokio adapter drives the same sans-io state machine to the same
 //! post-handshake state (same peer info, same negotiated flags).

@@ -11,10 +11,10 @@ use crate::tokio::TimeoutStage;
 use crate::tokio::tls::config::{DynamicNameAdmissionError, VerifyError};
 
 // Re-export AuthStage and CloseReason so callers can pattern-match variants
-// without a direct erly-erldist dep.
+// without naming the codec crate directly.
 pub use crate::{AuthStage as ReExportedAuthStage, CloseReason as ReExportedCloseReason};
 
-/// Errors returned by the `erly-erldist-tls-tokio` adapter.
+/// Errors returned by the tokio TLS adapter ([`crate::tokio::tls`]).
 #[derive(Debug, Error)]
 pub enum TlsDistTokioError {
     /// The EPMD `port_please` call failed.

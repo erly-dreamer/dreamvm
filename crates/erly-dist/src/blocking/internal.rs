@@ -51,7 +51,7 @@ const POLL_SLICE_MIN: Duration = Duration::from_millis(1);
 /// the wake and the accept, and a blocking `accept` would then park past the
 /// deadline with no way out. `WouldBlock` sends us back to the wait instead.
 ///
-/// `pub` so the sibling TLS adapter (`erly-erldist-tls-blocking`) shares one
+/// `pub` so the sibling TLS adapter ([`crate::blocking::tls`]) shares one
 /// implementation rather than copying the loop.
 pub fn accept_before_deadline(
     listener: &TcpListener,
@@ -100,7 +100,7 @@ fn accept_before_deadline_inner(
 /// there. `poll` has no such ceiling.
 ///
 /// `pub` because it is how a non-blocking socket waits: sibling adapters
-/// (`erly-erldist-tls-blocking`) need the same bounded wait to drain a peer's
+/// ([`crate::blocking::tls`]) need the same bounded wait to drain a peer's
 /// `close_notify` without a `SO_RCVTIMEO` round trip.
 pub fn wait_readable_until(fd: BorrowedFd<'_>, deadline: Instant) -> io::Result<bool> {
     wait_until(fd, nix::poll::PollFlags::POLLIN, deadline)
@@ -182,7 +182,7 @@ pub(crate) fn handshake_write_err(e: io::Error) -> DistBlockingError {
 /// deadline fires. `driver.rs` therefore matches `WouldBlock` explicitly and
 /// lets `TimedOut` fall through to the fatal arm.
 ///
-/// `pub` so sibling adapter crates (`erly-erldist-tls-blocking`, ...)
+/// `pub` so sibling adapter modules ([`crate::blocking::tls`], ...)
 /// can reuse the same classification rather than copying it per-crate.
 /// Sibling crates inherit this contract.
 pub fn is_timeout_error(e: &io::Error) -> bool {
@@ -429,7 +429,7 @@ mod frame_roundtrip_tests {
     //! Round-trip tests for the encode-side of each handshake frame.
     //!
     //! The framing pairs are exercised end-to-end through `tests/unit.rs`
-    //! against the `erly-erldist` `Handshake` state machine on the decode
+    //! against the sans-io `Handshake` state machine on the decode
     //! side. These tests assert that re-parsing the bytes our encoders
     //! produce yields the original field values across the boundary cases:
     //!

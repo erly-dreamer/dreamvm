@@ -73,7 +73,7 @@
 //!   connections.
 //! - [`TlsDistConnection`] - the established connection. It implements
 //!   `crate::AsyncAdapter`, so it can be handed to any dist driver or
-//!   RPC client built on top of `erly-erldist`.
+//!   RPC client built on top of [`crate`].
 //! - [`TlsConfig`] and [`TlsServerConfig`] - select the verification posture
 //!   (server-auth, mutual-auth, or insecure) and the allowed TLS versions.
 //!   The `tls_config_*_from_pem_files` helpers build a config from PEM
@@ -92,7 +92,7 @@
 //! - [`crate`] - the sans-io handshake and connection state machines
 //!   this crate drives.
 //! - [`crate::tokio`] - the plaintext tokio sibling (no TLS).
-//! - `erly-erldist-tls-blocking` - the blocking TLS sibling with the same
+//! - [`crate::blocking::tls`] - the blocking TLS sibling with the same
 //!   configuration surface.
 //!
 //! ## Runtime stance and limitations
@@ -116,7 +116,7 @@ mod handshake;
 mod listener;
 mod verifier;
 
-// Re-export erly-erldist public types so callers do not need it as a direct
+// Re-export the codec's public types so callers do not need a separate
 // dependency.
 pub use crate::{
     AcceptCookieFuture, AcceptCookieResolver, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason,
@@ -152,7 +152,7 @@ pub use listener::{
 };
 // Re-export check_ip helpers so callers can customise the iface provider.
 pub use crate::check_ip::{IfaceProvider, SharedIfaceProvider, system_iface_provider};
-// Re-export erly-erldist-tokio lifecycle types so callers do not need it as a
+// Re-export the plaintext tokio lifecycle types so callers get one
 // direct dependency; `TlsDistConnection::lifecycle_events` and `::stats` return
 // these types.
 pub use crate::tokio::{DistConnectionEvent, DistConnectionStats, TimeoutStage};

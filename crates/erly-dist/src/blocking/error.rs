@@ -9,7 +9,7 @@ use erly_symbols::NodeName;
 use crate::blocking::events::TimeoutStage;
 use crate::blocking::options::AcceptDecision;
 
-/// Errors returned by the `erly-erldist-blocking` adapter.
+/// Errors returned by the plaintext blocking adapter ([`crate::blocking`]).
 #[derive(Debug)]
 pub enum DistBlockingError {
     /// The EPMD `port_please` call failed.

@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `erly-erldist-tls-blocking`.
+//! Real-OTP integration tests for the blocking TLS adapter.
 //!
 //! Tests self-skip via availability checks when `epmd`/`erl` are absent.
 //! Run directly:
-//!   cargo test -p erly-erldist-tls-blocking --test realotp
+//!   cargo test -p erly-dist --features blocking,tls --test suite
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain) and a test cert chain committed under
@@ -49,7 +49,7 @@ fn fixtures_dir() -> std::path::PathBuf {
 /// with `inet_tls_dist`.
 ///
 /// Verifies the full stack -- `erly-epmd-blocking` +
-/// `erly-erldist-tls-blocking` + `erly-rpc` -- talking to real OTP 28.x
+/// The blocking TLS adapter plus the RPC state machine -- talking to real OTP 28.x
 /// over TLS.
 #[test]
 fn connect_tls_and_rpc_call_returns_node_name() {

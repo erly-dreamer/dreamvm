@@ -509,12 +509,12 @@ pub enum SkipReason {
 ///
 /// Reports which per-peer workers completed cleanly and which did not.
 ///
-/// For `erly-dist-pool-blocking`: `joined` holds peers whose threads
+/// For the blocking pool: `joined` holds peers whose threads
 /// joined before the 10-second deadline; `abandoned` holds peers whose
 /// threads did not join in time. Callers on resource-constrained
 /// hardware care about the abandoned set.
 ///
-/// For `erly-dist-pool-tokio`: all peer actors share one 10-second
+/// For the tokio pool: all peer actors share one 10-second
 /// shutdown deadline. `joined` holds peers that completed cleanly;
 /// `abandoned` holds peers whose host completion failed or whose actor
 /// did not complete before the deadline. Overdue tokio tasks are aborted.

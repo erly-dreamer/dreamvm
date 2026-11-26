@@ -1127,7 +1127,7 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     let negotiated_flags = DFlags::from_bits(local.dflags.bits() & expanded_peer_flags_bits);
 
     // Validate that the peer advertises all mandatory flags before sending
-    // send_challenge. Mirrors the main acceptor state machine (erly-erldist
+    // send_challenge. Mirrors the main acceptor state machine (sans-io
     // handshake.rs) and OTP's dist_util.erl:222 `check_dflags` which is called
     // BEFORE send_challenge on the acceptor side (dist.h:80-98 defines the set).
     let missing_mandatory = DFLAG_DIST_MANDATORY & !expanded_peer_flags_bits;
@@ -1152,7 +1152,7 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     // set are the caller's responsibility per DFlags::default's docs), so
     // local.dflags IS the make_this_flags analogue; send it raw. This matches
     // the non-manual acceptor path, which also sends local.dflags.bits()
-    // verbatim (erly-erldist handshake.rs continue_acceptor_after_name).
+    // verbatim (sans-io handshake.rs continue_acceptor_after_name).
     let challenge_frame = build_send_challenge_frame(
         local.dflags.bits(),
         challenge,
@@ -1444,7 +1444,7 @@ mod tests {
     use crate::blocking::error::DistBlockingError;
     use crate::{CloseReason, DFlags, DistError};
 
-    /// F-0001: a close caused by `DistError::MandatoryFlagsMissing` must route
+    /// 1: a close caused by `DistError::MandatoryFlagsMissing` must route
     /// to the typed `MissingMandatoryFlags` variant carrying the `missing`
     /// bitmask, not the generic `ClosedDuringHandshake` fallthrough (which
     /// discards the bitmask). Mirrors OTP `dist_util.erl` `check_dflags`
@@ -1466,7 +1466,7 @@ mod tests {
         }
     }
 
-    /// F-0006: a close caused by `DistError::UnknownStatus` must route to the
+    /// 6: a close caused by `DistError::UnknownStatus` must route to the
     /// typed `UnknownPeerStatus` variant carrying the raw status bytes, not the
     /// generic `ClosedDuringHandshake` fallthrough. Mirrors OTP
     /// `dist_util.erl:1081-1083`

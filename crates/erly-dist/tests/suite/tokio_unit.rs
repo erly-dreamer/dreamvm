@@ -1,10 +1,10 @@
-//! Unit tests for `erly-erldist-tokio`.
+//! Unit tests for the plaintext tokio adapter.
 //!
 //! Uses an in-process scripted-dist harness: a tokio `TcpListener` that
 //! replays canonical handshake byte sequences. No OTP toolchain required.
 //!
 //! The wire helpers below are adapted from the blocking-adapter unit tests
-//! (`erly-erldist-blocking/tests/unit.rs`); duplication is acceptable per
+//! (the blocking adapter's unit tests); duplication is acceptable per
 //! project convention -- tests can repeat themselves.
 
 use std::net::SocketAddr;
@@ -611,7 +611,7 @@ async fn connect_and_accept_with(
 }
 
 // ---------------------------------------------------------------------------
-// F-0003 (plaintext): health_check does not consume or discard application
+// 3 (plaintext): health_check does not consume or discard application
 // messages
 // ---------------------------------------------------------------------------
 
@@ -678,7 +678,7 @@ async fn health_check_does_not_lose_application_messages() {
 /// folding it into `ConnectionClosed`.
 ///
 /// The blocking driver attributes a failed dedicated tick send to
-/// `SendNetTickFailed` (`erly-erldist-blocking/src/driver.rs`); OTP fires
+/// `SendNetTickFailed` (the blocking driver); OTP fires
 /// `?shutdown2(Data, {send_net_tick_failed, Error})` (`dist_util.erl:661`);
 /// ADR 0026 ratifies the distinction. The tokio adapter previously never
 /// constructed `SendNetTickFailed` -- it batched the tick into `write_buf`
@@ -926,7 +926,7 @@ async fn poll_with_timeout_still_services_overdue_ticks() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0004: DNS resolution failure surfaces as typed Resolve variant
+// 4: DNS resolution failure surfaces as typed Resolve variant
 //
 // When the peer hostname cannot be resolved, connect() must return
 // DistTokioError::Resolve (carrying the host string and port) rather than
@@ -1028,7 +1028,7 @@ async fn dns_failure_surfaces_as_resolve_variant() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0005: validate() rejects net_ticktime / tick_intensity combos yielding ZERO
+// 5: validate() rejects net_ticktime / tick_intensity combos yielding ZERO
 //
 // Integer division net_ticktime / tick_intensity rounds toward zero. When
 // net_ticktime is smaller than tick_intensity (in ms), the result is
@@ -1101,7 +1101,7 @@ async fn accept_options_validate_rejects_zero_tick_interval() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0006: accept_with_timeout actually waits for a permit
+// 6: accept_with_timeout actually waits for a permit
 //
 // accept_handshake uses try_acquire_owned: fails immediately when all permits
 // are in use (fail-fast semantics; erly-node-tokio relies on this). The old
@@ -1191,7 +1191,7 @@ async fn accept_with_timeout_waits_for_permit_not_immediate_error() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0011: Malformed input propagates as typed errors, not panics
+// 1: Malformed input propagates as typed errors, not panics
 //
 // The trust model declares "decode errors surface as typed errors, not panics."
 // These tests verify the tokio adapter propagates the sans-io codec's typed

@@ -62,15 +62,14 @@
 //!   keepalive, and address-family configuration.
 //! - [`DistBlockingError`] - the error type returned across the surface.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-erldist` - the sans-io distribution codec. Use it directly to
+//! - [`crate`] - the sans-io distribution codec. Use it directly to
 //!   drive your own transport.
-//! - `erly-erldist-tls-blocking` - TLS sibling built on the same driver over
+//! - [`crate::blocking::tls`] - TLS sibling built on the same driver over
 //!   rustls.
-//! - `erly-epmd-blocking` - EPMD client used for node lookup and registration.
-//! - BIF client crates (`erly-supervisor-blocking`, `erly-node-blocking`,
-//!   ...) layer typed RPC on top of this adapter.
+//! - `erly_epmd::blocking` - EPMD client used for node lookup and
+//!   registration.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -105,7 +104,7 @@ pub mod rpc;
 #[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 pub mod tls;
 
-// Re-export erly-erldist public types so callers do not need it as a direct
+// Re-export the codec's public types so callers do not need a separate
 // dependency.
 pub use crate::{
     Adapter, AdapterWaker, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag,

@@ -1,5 +1,5 @@
 //! QUIC + TLS 1.3 configuration, transport tuning, and session-resumption
-//! caches for `erly-erldist-quic`.
+//! caches for the QUIC adapter ([`crate::tokio::quic`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;

@@ -1,4 +1,4 @@
-//! Maintain a pool of `erly-erldist` connections, keyed by `NodeName`,
+//! Maintain a pool of distribution connections, keyed by `NodeName`,
 //! with reconnect and fleet-wide fan-out.
 //!
 //! Each peer runs on its own OS thread that drives the adapter's `poll`
@@ -69,8 +69,9 @@
 //!
 //! The pool is generic over [`Adapter`]. The connector closure you supply
 //! decides the concrete transport (plaintext TCP via
-//! `erly-erldist-blocking`, TLS via `erly-erldist-tls-blocking`, or a
-//! custom adapter you bring).
+//! [`crate::blocking::DistConnection`], TLS via
+//! [`crate::blocking::tls::TlsDistConnection`], or a custom adapter you
+//! bring).
 //!
 //! ## Main entry points
 //!
@@ -90,15 +91,14 @@
 //! [`crate::pool`] and are re-exported here, so most callers do
 //! not name that crate directly.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-dist-pool-tokio` - async sibling that drives each peer in its
+//! - [`crate::pool::tokio`] - async sibling that drives each peer in its
 //!   own tokio task with the same public surface.
-//! - `erly-dist-pool-types` - shared config, event, snapshot, and result
-//!   types.
-//! - `erly-erldist` - the `Adapter` trait and distribution protocol types.
-//! - `erly-erldist-blocking` - the plaintext TCP adapter most connectors
-//!   use; `erly-erldist-tls-blocking` for TLS.
+//! - [`crate::pool`] - shared config, event, snapshot, and result types.
+//! - [`crate`] - the `Adapter` trait and distribution protocol types.
+//! - [`crate::blocking`] - the plaintext TCP adapter most connectors use;
+//!   [`crate::blocking::tls`] for TLS.
 //!
 //! ## Runtime stance
 //!

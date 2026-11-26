@@ -1,6 +1,6 @@
-//! TLS configuration types for `erly-erldist-tls-tokio`.
+//! TLS configuration types for the tokio TLS adapter ([`crate::tokio::tls`]).
 //!
-//! Mirrors `erly-erldist-tls-blocking::config` in public shape; differs in
+//! Mirrors [`crate::blocking::tls::config`] in public shape; differs in
 //! that it owns no std::net / blocking I/O types.
 
 use std::fmt;
@@ -13,8 +13,8 @@ use erly_symbols::NodeName;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls_pki_types::pem::PemObject;
 
-// Re-export AliveResolution + DynamicNameAssigner from erly-erldist-tokio so
-// callers do not need a direct erly-erldist-tokio dep AND do not get a fork
+// Re-export AliveResolution + DynamicNameAssigner from the plaintext tokio
+// module so callers get one import path AND do not get a fork
 // of the type alias (the closure type is identical; identity-type discipline
 // per ADR 0004 applies even to `pub type` aliases).
 pub use crate::tokio::{

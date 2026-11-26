@@ -1,6 +1,6 @@
 //! Async dist handshake driver.
 //!
-//! Drives the sans-io `Handshake` state machine from `erly-erldist` over
+//! Drives the sans-io `Handshake` state machine from [`crate`] over
 //! any `S: AsyncRead + AsyncWrite + Unpin + Send`. Plain TCP
 //! (`S = TcpStream`) is the default stream type for both the outbound
 //! [`connect`] path and the inbound (via [`DistListener`]) paths. Tests
@@ -78,7 +78,7 @@ pub(crate) fn map_close_reason(reason: CloseReason) -> DistTokioError {
 /// Establish an async Erlang distribution connection to `peer`.
 ///
 /// Performs in order:
-/// 1. EPMD `port_please` lookup via `erly-epmd-tokio`.
+/// 1. EPMD `port_please` lookup via `erly_epmd::tokio`.
 /// 2. Async TCP connect with `options.connect_timeout`.
 /// 3. Full initiator dist handshake with `options.handshake_timeout`.
 ///

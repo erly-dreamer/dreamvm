@@ -96,17 +96,14 @@
 //!   `run_rpc_*_observing_send` variants, recording whether the initial
 //!   request reached the adapter before the failure surfaced.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-rpc` - the sans-io codec this crate drives. Use it directly
+//! - [`crate::rpc`] - the sans-io codec this crate drives. Use it directly
 //!   if you drive your own transport.
-//! - `erly-rpc-tokio` - the async sibling of this crate for tokio
+//! - [`crate::tokio::rpc`] - the async sibling of this module for tokio
 //!   runtimes.
-//! - `erly-erldist-blocking` - the dist connection this crate drives
+//! - [`crate::blocking`] - the dist connection this module drives
 //!   over by default (the `DistConnection` adapter and `ConnectOptions`).
-//! - Per-family wrappers (`erly-supervisor-blocking`,
-//!   `erly-net-kernel-blocking`, ...) - typed clients built on
-//!   [`BlockingClient`] for a single OTP module's BIF surface.
 //!
 //! ## Runtime stance
 //!

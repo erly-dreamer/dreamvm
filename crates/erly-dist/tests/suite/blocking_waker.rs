@@ -49,7 +49,9 @@ fn wake_interrupts_blocked_readiness_wait() {
         let mut fds = [PollFd::new(wakeup_bfd, PollFlags::POLLIN)];
         let timeout = PollTimeout::try_from(Duration::from_secs(30)).unwrap_or(PollTimeout::MAX);
         let _ = poll(&mut fds, timeout);
-        fds[0].revents().is_some_and(|r| r.contains(PollFlags::POLLIN))
+        fds[0]
+            .revents()
+            .is_some_and(|r| r.contains(PollFlags::POLLIN))
     };
 
     let elapsed = start.elapsed();

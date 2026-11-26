@@ -72,7 +72,7 @@ mod lane;
 mod listener;
 
 // Re-export sans-io distribution vocabulary so callers do not need a separate
-// `erly-erldist` dependency to name types handed back by `QuicDistConnection`.
+// separate dependency to name types handed back by `QuicDistConnection`.
 pub use crate::{
     AcceptCookieFuture, AcceptCookieResolver, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason,
     Connection, CookieResolverError, DFlag, DFlags, DistError, DistEvent, DistMessage,
@@ -90,7 +90,7 @@ pub use crate::tokio::{
 };
 
 // Re-export TLS configuration and X.509 CN/SAN pinning types from
-// `erly-erldist-tls-tokio` so callers configure TCP-TLS and QUIC from one API.
+// the tokio TLS module so callers configure TCP-TLS and QUIC from one API.
 pub use crate::tokio::tls::{
     ClientCertVerifier, ClientSidePinVerifier, ConfigError, DistTlsConfig, PeerVerifyMode,
     ServerCertVerifier, ServerSidePinVerifier, TlsClientMode, TlsConfig, TlsServerConfig,

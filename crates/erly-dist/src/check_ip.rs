@@ -22,8 +22,8 @@
 //! rejecting the peer.  We mirror both: scan all interfaces; permit on any
 //! subnet match; reject when no interface matches.
 //!
-//! Both the plaintext adapter (`erly-erldist-blocking`) and the TLS adapter
-//! (`erly-erldist-tls-blocking`) implement the same filter.  The helpers live
+//! Both the plaintext adapter ([`crate::blocking`]) and the TLS adapter
+//! ([`crate::blocking::tls`]) implement the same filter.  The helpers live
 //! here (the plaintext crate) so the TLS crate can re-export them rather than
 //! duplicate the logic.
 //!

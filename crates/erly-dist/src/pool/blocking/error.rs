@@ -1,3 +1,3 @@
-//! Re-exports of shared pool error types from `erly-dist-pool-types`.
+//! Re-exports of shared pool error types from [`crate::pool`].
 
 pub use crate::pool::{ConnectError, PoolError};

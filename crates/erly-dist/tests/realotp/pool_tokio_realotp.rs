@@ -1,7 +1,7 @@
-//! Real-OTP integration tests for `erly-dist-pool-tokio`.
+//! Real-OTP integration tests for the tokio pool.
 //!
 //! Each actor layout connects to live C BEAM nodes through
-//! `erly-erldist-tokio` and exercises connection, fan-out, peer loss, and
+//! the plaintext tokio adapter and exercises connection, fan-out, peer loss, and
 //! reconnect behavior. Tests self-skip when the pinned OTP toolchain is
 //! unavailable.
 

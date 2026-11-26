@@ -628,7 +628,7 @@ fn probe_to_peer_frames_are_well_formed() {
 // header slot assignment is encoder-private, and matching OTP's exact slots
 // would couple erly to ERTS's internal atom hash. The `atom_cache_*`
 // scenarios keep decode-direction coverage above; encode-direction coverage
-// is functional through live OTP decode in erly-erldist-blocking.
+// is functional through live OTP decode in the blocking adapter.
 // ---------------------------------------------------------------------------
 
 /// Scenarios whose post-handshake frames OTP emitted in PASS-THROUGH (`'p'`)

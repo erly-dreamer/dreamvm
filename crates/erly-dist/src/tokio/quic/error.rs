@@ -1,4 +1,4 @@
-//! Typed error hierarchy for `erly-erldist-quic`.
+//! Typed error hierarchy for the QUIC adapter ([`crate::tokio::quic`]).
 
 use std::io;
 use std::net::SocketAddr;
@@ -125,7 +125,7 @@ pub enum QuicDistError {
     /// Distribution handshake closed cleanly or was rejected by the peer.
     #[error("distribution handshake closed: {reason:?}")]
     ClosedDuringHandshake {
-        /// Handshake close reason reported by `erly-erldist`.
+        /// Handshake close reason reported by the dist handshake.
         reason: CloseReason,
     },
 

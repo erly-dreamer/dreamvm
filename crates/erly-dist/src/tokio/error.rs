@@ -10,7 +10,7 @@ use crate::tokio::options::AcceptDecision;
 use crate::tokio::options::DynamicNameAdmissionError;
 use crate::tokio::options::WaitPendingError;
 
-/// Errors returned by the `erly-erldist-tokio` adapter.
+/// Errors returned by the plaintext tokio adapter ([`crate::tokio`]).
 #[derive(Debug, Error)]
 pub enum DistTokioError {
     /// The EPMD `port_please` call failed.

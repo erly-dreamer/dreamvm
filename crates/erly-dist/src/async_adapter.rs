@@ -109,7 +109,7 @@ pub trait LocalAsyncAdapter {
     /// # Error contract
     ///
     /// A returned error is treated as **fatal**: driver loops
-    /// (`erly-rpc-tokio`, the dist pool) tear the connection down and resolve
+    /// (the tokio rpc and dist pool drivers) tear the connection down and resolve
     /// in-flight calls as node-down when `send` fails. The distribution
     /// transport is a single ordered byte stream, so a failed `send` means the
     /// stream is no longer usable.

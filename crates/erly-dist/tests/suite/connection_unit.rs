@@ -3338,7 +3338,7 @@ fn spawn_reply_encode_rejected_without_dflag_spawn() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding F-0008: required_dflag() guard completeness
+// required_dflag() guard completeness
 // ---------------------------------------------------------------------------
 
 /// Build a Connection with the given flag cleared from both sides.
@@ -4108,7 +4108,7 @@ fn spawn_request_non_atom_module_yields_identity_kind_mismatch() {
 /// route reply B to caller A.
 ///
 /// This is the wire-level half of the test described in the
-/// `erly-erldist` scope-doc "Concurrent in-flight RPC verification"
+/// the codec's "Concurrent in-flight RPC verification" documentation
 /// bullet. The higher-level `Rpc::on_event` correlation is covered by
 /// `erly-rpc::tests::two_concurrent_calls_match_independently_in_either_order`.
 #[test]

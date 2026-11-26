@@ -1,11 +1,11 @@
-//! End-to-end multi-peer Tokio integration tests for `erly-erldist-quic`.
+//! End-to-end multi-peer Tokio integration tests for the QUIC adapter.
 //!
 //! Covers:
 //! 1. Mutual-TLS + X.509 CN/SAN node-name pinning acceptance and rejection
 //!    (initiator `ServerSidePinVerifier`, post-handshake acceptor
 //!    `ClientSidePinVerifier`, cookie mismatch, and IPv6 `[::1]` SAN pinning).
 //! 2. 64-lane concurrent actor signal causal FIFO preservation, per-lane
-//!    `AtomCache` isolation, and `erly-rpc-tokio::AsyncClient` compatibility.
+//!    `AtomCache` isolation, and tokio `AsyncClient` compatibility.
 //! 3. Stream Class 2 ephemeral bulk (`> 256 KiB`) transfers interleaved with
 //!    sub-millisecond small RPCs without HoL blocking (plus UDP packet-drop
 //!    retransmission isolation across lanes) while preserving same-pair FIFO

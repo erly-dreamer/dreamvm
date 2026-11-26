@@ -11,13 +11,13 @@
 //!
 //! The pool is generic over your own [`AsyncAdapter`]: the connector closure
 //! passed to [`Pool::with_connector`] decides the concrete transport. For
-//! plaintext TCP, build the adapter with `erly-erldist-tokio`'s `connect`. The
+//! plaintext TCP, build the adapter with [`crate::tokio::connect`]. The
 //! closure must return an already-live adapter (handshake complete); the pool
 //! begins driving it immediately.
 //!
 //! ```ignore
 //! // `ignore`: the connector requires a concrete `AsyncAdapter` the reader
-//! // supplies (here, `erly-erldist-tokio`'s `DistConnection`).
+//! // supplies (here, the tokio `DistConnection`).
 //! use std::time::Duration;
 //!
 //! use erly_dist::pool::tokio::{
@@ -95,8 +95,8 @@
 //! process.
 //!
 //! The pool is generic over [`AsyncAdapter`]. The connector closure you supply
-//! decides the concrete transport (plaintext TCP via `erly-erldist-tokio`, TLS
-//! via `erly-erldist-tls-tokio`, or a custom adapter you bring).
+//! decides the concrete transport (plaintext TCP via [`crate::tokio`], TLS
+//! via [`crate::tokio::tls`], or a custom adapter you bring).
 //!
 //! ## Main entry points
 //!
@@ -117,17 +117,17 @@
 //! - [`Pool::shutdown`] - graceful drain of all peers and background tasks.
 //!
 //! The shared configuration, event, snapshot, and fan-out types live in
-//! `erly-dist-pool-types` and are re-exported here, so most callers do not
+//! [`crate::pool`] and are re-exported here, so most callers do not
 //! name that crate directly.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-dist-pool-blocking` - thread-per-peer sibling with the same public
+//! - [`crate::pool::blocking`] - thread-per-peer sibling with the same public
 //!   surface, for callers that prefer blocking I/O.
-//! - `erly-dist-pool-types` - shared config, event, snapshot, and result types.
-//! - `erly-erldist` - the `AsyncAdapter` trait and distribution protocol types.
-//! - `erly-erldist-tokio` - the plaintext TCP adapter most connectors use;
-//!   `erly-erldist-tls-tokio` for TLS.
+//! - [`crate::pool`] - shared config, event, snapshot, and result types.
+//! - [`crate`] - the `AsyncAdapter` trait and distribution protocol types.
+//! - [`crate::tokio`] - the plaintext TCP adapter most connectors use;
+//!   [`crate::tokio::tls`] for TLS.
 //!
 //! ## Runtime stance
 //!

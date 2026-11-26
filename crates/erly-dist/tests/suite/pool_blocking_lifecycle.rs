@@ -1,4 +1,4 @@
-//! Mock-connector lifecycle tests for `erly-dist-pool-blocking`.
+//! Mock-connector lifecycle tests for the blocking pool.
 //!
 //! Covers state-machine transitions, reconnect policy, `PoolEvent` emission,
 //! `fan_out` failure isolation, `with_peer`, and `poll_events` -- all driven

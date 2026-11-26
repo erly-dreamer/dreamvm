@@ -2,7 +2,7 @@
 //!
 //! Owns a stream of type `S: AsyncRead + AsyncWrite + Unpin + Send` (default
 //! `TcpStream`) and drives the sans-io `Connection` state machine from
-//! `erly-erldist` via async reads and writes. Implements the
+//! [`crate`] via async reads and writes. Implements the
 //! [`AsyncAdapter`] trait.
 
 use std::fmt;
@@ -39,7 +39,7 @@ use crate::tokio::transport::{AsyncDistState, flush_write_buf, try_flush_write_b
 /// wrapper, or a future QUIC stream.
 ///
 /// Owns the stream and delegates all post-handshake protocol logic to an
-/// internal state wrapper around the `erly-erldist` sans-io `Connection`
+/// internal state wrapper around the sans-io [`Connection`]
 /// state machine.
 ///
 /// `DistConnection<S>` is `Send` whenever `S: Send` (which the bound already
@@ -652,7 +652,7 @@ where
         // until the last, so a 50 ms park stretches a two-second transfer past
         // two minutes and the connection dies on the net-tick deadline instead.
         //
-        // The blocking sibling has always looped here (`erly-erldist-blocking`
+        // The blocking sibling has always looped here (`crate::blocking`
         // re-enters its select/read until its event queue is non-empty or the
         // deadline passes); only the tokio adapter read exactly once. This is
         // the sibling equivalence ADR 0016 asks for, not a new policy.

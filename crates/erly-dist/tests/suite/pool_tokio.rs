@@ -1,4 +1,4 @@
-//! Integration tests for `erly-dist-pool-tokio`.
+//! Integration tests for the tokio pool.
 //!
 //! Uses `MockAsyncAdapter` from `erly-otp-harness` for all I/O. Tests are
 //! parameterised over `PoolLayout::TaskPerPeer` and `PoolLayout::Multiplexed`
@@ -327,7 +327,7 @@ async fn remove_while_connecting_emits_no_peer_transition_multiplexed() {
 }
 
 // ---------------------------------------------------------------------------
-// Regression (F-0009): the shutdown signal must reach the actor even when its
+// Regression: the shutdown signal must reach the actor even when its
 // bounded command channel is saturated. The actor is busy running a closure
 // (and has a backlog queued), so a teardown delivered over the command
 // channel could be dropped on a full channel. The dedicated notify path makes
@@ -433,7 +433,7 @@ both_layouts!(fan_out_runs_on_all_up_peers, |pool: Pool<
 
 // ---------------------------------------------------------------------------
 // fan_out: a genuinely slow closure maps to FanOutError::Timeout (and NOT to
-// PeerGone). Guards the F-0002 split: timeout and peer-churn are distinct
+// PeerGone). Guards the lifecycle split: timeout and peer-churn are distinct
 // failure kinds.
 // ---------------------------------------------------------------------------
 
@@ -468,7 +468,7 @@ async fn fan_out_slow_closure_reports_timeout_not_peer_gone() {
 }
 
 // ---------------------------------------------------------------------------
-// Regression (F-0011): the pool threads the handshake-negotiated DFLAG_SPAWN
+// Regression: the pool threads the handshake-negotiated DFLAG_SPAWN
 // capability into each peer's Rpc state machine. A connection that negotiated
 // DFLAG_SPAWN enables erpc (spawn_request); one that did not returns
 // SpawnNotNegotiated. Previously the pool hardcoded spawn_negotiated=false, so
@@ -553,7 +553,7 @@ async fn erpc_disabled_when_spawn_not_negotiated() {
 }
 
 // ---------------------------------------------------------------------------
-// fan_out_wait_connecting (F-0008): wired to honor the shared config flag,
+// fan_out_wait_connecting: wired to honor the shared config flag,
 // matching the blocking pool. true -> a Connecting peer is given until the
 // per-peer timeout to reach Up before the closure runs; false (default) ->
 // Connecting peers are skipped up front.
@@ -728,7 +728,7 @@ both_layouts!(
 );
 
 // ---------------------------------------------------------------------------
-// Inbound lifecycle (F-0012): drive NON-empty MockAsyncAdapter behaviour so
+// Inbound lifecycle: drive NON-empty MockAsyncAdapter behaviour so
 // the actor's inbound path (DistEvent::Closed / Message) is exercised
 // end-to-end, not just the empty-reply happy path. These cover the adapter
 // close -> PeerDown reason mapping and an inbound application message handled
@@ -1190,7 +1190,7 @@ async fn stale_exit_notice_does_not_tear_down_re_added_peer() {
 }
 
 // ---------------------------------------------------------------------------
-// Regression (F-0004): a clean-shutdown ExitNotice from a removed peer must
+// Regression: a clean-shutdown ExitNotice from a removed peer must
 // not emit a spurious PeerDown { Disconnect } for a freshly re-added peer of
 // the same name. The deterministic proof lives in the `emit_clean_disconnect`
 // unit test in `src/pool.rs` (the race window is too narrow for a reliable
@@ -1574,7 +1574,7 @@ async fn max_attempts_zero_fails_without_reconnect_attempt() {
 }
 
 // ---------------------------------------------------------------------------
-// Regression (F-0015): PeerState::Reconnecting exposes last_error, parity with
+// Regression: PeerState::Reconnecting exposes last_error, parity with
 // Failed. A consumer can observe why a peer is mid-backoff, not only why it
 // gave up.
 // ---------------------------------------------------------------------------

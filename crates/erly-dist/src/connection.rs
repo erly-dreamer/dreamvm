@@ -217,7 +217,7 @@ impl NodeDownReason {
     ///
     /// Production code should always supply the real typed source from the
     /// transport write failure. Enable the `test-helpers` feature of
-    /// `erly-erldist` (or just use `cfg(test)` within the same crate) to
+    /// downstream integration tests (or just use `cfg(test)` within the same crate) to
     /// access this constructor in downstream test code.
     #[cfg(any(test, feature = "test-helpers"))]
     pub fn send_net_tick_failed_for_test(msg: impl Into<String>) -> Self {
@@ -2915,8 +2915,8 @@ pub trait AdapterWaker: Send + Sync {
 /// Wraps a live transport (TCP socket, TLS stream, test mock, etc.) and
 /// drives the post-handshake [`Connection`] state machine. Concrete
 /// implementations live in the I/O adapter crates:
-/// `erly-erldist-blocking::DistConnection` (plaintext TCP) and
-/// `erly-erldist-tls-blocking::TlsDistConnection` (rustls). Test mocks
+/// [`crate::blocking::DistConnection`] (plaintext TCP) and
+/// [`crate::blocking::tls::TlsDistConnection`] (rustls). Test mocks
 /// (e.g. `dreamvm_test_support::otp_harness::mock::MockAdapter`) implement the trait
 /// directly so unit tests do not need real sockets.
 ///

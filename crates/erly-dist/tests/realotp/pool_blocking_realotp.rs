@@ -1,4 +1,4 @@
-//! Real-OTP integration tests for `erly-dist-pool-blocking`.
+//! Real-OTP integration tests for the blocking pool.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent.

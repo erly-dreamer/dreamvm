@@ -1,7 +1,7 @@
-//! rustls verifier shims for `erly-erldist-tls-tokio`.
+//! rustls verifier shims for the tokio TLS adapter ([`crate::tokio::tls`]).
 //!
 //! The server-certificate and insecure-mode shims mirror
-//! `erly-erldist-tls-blocking::verifier`. Acceptor-side client chain
+//! [`crate::blocking::tls::verifier`]. Acceptor-side client chain
 //! validation stays inside rustls, while the consumer hook is called after
 //! the distribution handshake so it can inspect the final peer node name.
 

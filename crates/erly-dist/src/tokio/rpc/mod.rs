@@ -3,7 +3,7 @@
 //!
 //! Exposes [`AsyncClient`] for the standalone case, plus the
 //! [`AsyncRpcDriver`] and [`drive_loop`] primitives that higher-level
-//! crates (`erly-dist-pool-tokio`, per-peer node tasks) compose into
+//! hosts (the tokio pool's per-peer tasks, standalone clients) compose into
 //! their own select loops.
 //!
 //! ## Quick start
@@ -23,7 +23,7 @@
 //! use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope};
 //! use erly_dist::tokio::rpc::AsyncClient;
 //! use erly_symbols::{Atom, NodeName};
-//! // `adapter` is a connected tokio dist adapter (e.g. from erly-erldist-tokio);
+//! // `adapter` is a connected tokio dist adapter (e.g. from `crate::tokio`);
 //! // `MyError` is your error type, converting from DriveError<A::Error>.
 //! # #[derive(Debug)]
 //! # struct MyError;
@@ -64,7 +64,7 @@
 //! ## Background
 //!
 //! This crate fills the same slot for [`crate::rpc`] that
-//! `erly-erldist-tokio` fills for [`crate`]: a sans-io state
+//! this module fills for [`crate`]: a sans-io state
 //! machine on one layer, the async loop that pumps it on the next.
 //! [`Rpc`] encodes call envelopes, ingests dist events, and tracks the
 //! status of each pending call, but performs no I/O. [`AsyncRpcDriver`]
@@ -87,22 +87,19 @@
 //!   task (a dist pool, a node supervisor). Call [`AsyncRpcDriver::step`]
 //!   in a select loop interleaved with command intake.
 //! - [`drive_loop`] - the canonical select loop shared by [`AsyncClient`]
-//!   and `erly-dist-pool-tokio`'s per-peer tasks.
+//!   and the tokio pool's per-peer tasks.
 //! - [`DriverCmd`] / [`DriverEvent`] - the command and lifecycle-event
 //!   channels between a host task and the driver.
 //! - [`DriveError`] / [`ClosedReason`] - the error types threaded through
 //!   the per-call oneshot and the [`StepResult`] the loop returns.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-rpc` - the sans-io codec this crate drives. Use it directly
+//! - [`crate::rpc`] - the sans-io codec this module drives. Use it directly
 //!   with your own runtime if you are not on tokio.
-//! - `erly-rpc-blocking` - the blocking sibling, for std-only callers.
-//! - `erly-erldist-tokio` - the default [`AsyncAdapter`] (`DistConnection`)
-//!   this crate drives over.
-//! - Per-family async wrappers (`erly-supervisor-tokio`,
-//!   `erly-net-kernel-tokio`, ...) - typed clients built on
-//!   [`AsyncClient`] for a single OTP module's BIF surface.
+//! - [`crate::blocking::rpc`] - the blocking sibling, for std-only callers.
+//! - [`crate::tokio`] - the default [`AsyncAdapter`] (`DistConnection`)
+//!   this module drives over.
 //!
 //! ## Runtime stance
 //!

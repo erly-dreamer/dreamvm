@@ -79,7 +79,7 @@ pub struct DistConnectionStats {
 ///
 /// Mirrors `crate::blocking::TimeoutStage` so the blocking and tokio
 /// adapters report the same vocabulary. The two enums live in separate
-/// crates: `erly-erldist-tokio` has no runtime dep on `erly-erldist-blocking`
+/// modules: the tokio adapter has no runtime dep on the blocking one
 /// (it is a sibling, not a wrapper), so the type is defined here and
 /// re-exported by the TLS tokio sibling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -21,7 +21,7 @@ pub enum HandshakeRole {
 ///
 /// `creation` is normally an EPMD-assigned non-zero value, but this
 /// type does not enforce non-zero. Creation=0 is a valid wire-format
-/// value (OTP emits it for local-encoding fast paths); erly-erldist
+/// value (OTP emits it for local-encoding fast paths); the dist codec
 /// trusts the caller to pass a sensible value for distribution context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeIdentity {

@@ -1,9 +1,9 @@
-//! Real-OTP integration tests for `erly-erldist-blocking`.
+//! Real-OTP integration tests for the plaintext blocking adapter.
 //!
 //! Tests self-skip via inline `epmd`/`erl` availability checks (this
 //! crate sits below the harness, so it does not use `OtpFixture`).
 //! Run directly:
-//!   cargo test -p erly-erldist-blocking --test realotp
+//!   cargo test -p erly-dist --features blocking --test suite
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the test prints a hint and
@@ -218,7 +218,7 @@ fn start_otp_node(epmd_port: u16, dist_port: u16, node_name: &str, cookie: &str)
 /// `rpc:call(erlang, node, [])` round trip against a real OTP node.
 ///
 /// Verifies the full stack -- `erly-epmd-blocking` +
-/// `erly-erldist-blocking` + `erly-rpc` -- talking to real OTP 28.x.
+/// The blocking adapter plus the RPC state machine -- talking to real OTP 28.x.
 /// The reply path goes through `DOP_ALIAS_SEND` (op 33) per OTP's
 /// `gen:reply` for alias-tagged `From`s; we advertise `DFLAG_ALIAS` in
 /// our outgoing flag set so OTP uses the alias path.
@@ -369,7 +369,7 @@ fn connect_and_rpc_call_returns_node_name() {
 /// `131 'D'` after the frag header.
 ///
 /// This is the strongest available proof of the wire-format fix: the
-/// constructed-input wire-byte assertions in `erly-erldist`'s
+/// constructed-input wire-byte assertions in the codec's
 /// `connection_unit.rs` pin the bytes, and this pins that C BEAM accepts them.
 #[test]
 fn connect_and_rpc_call_large_fragmented_arg() {

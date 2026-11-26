@@ -92,17 +92,15 @@
 //! [`DistMessage`], [`DFlags`], [`HandshakeIdentity`], ...) are re-exported
 //! from [`crate`] so the common cases need no separate dependency.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-erldist` - the sans-io distribution codec. Use it directly to
+//! - [`crate`] - the sans-io distribution codec. Use it directly to
 //!   drive your own transport.
-//! - `erly-erldist-blocking` - the blocking sibling with the same surface
+//! - [`crate::blocking`] - the blocking sibling with the same surface
 //!   over `std::net::TcpStream`.
-//! - `erly-erldist-tls-tokio` - TLS sibling over tokio-rustls.
-//! - `erly-epmd-tokio` - the EPMD client used for node lookup and
+//! - [`crate::tokio::tls`] - TLS sibling over tokio-rustls.
+//! - `erly_epmd::tokio` - the EPMD client used for node lookup and
 //!   registration.
-//! - BIF client crates (`erly-supervisor-tokio`, `erly-node-tokio`, ...)
-//!   layer typed RPC on top of this adapter.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -112,7 +110,7 @@
 //! `Send` but not `Sync`; share it via `tokio::sync::Mutex<DistConnection>`
 //! when more than one task needs access.
 //!
-//! For TLS distribution, use `erly-erldist-tls-tokio`, the rustls sibling.
+//! For TLS distribution, use [`crate::tokio::tls`], the rustls sibling.
 
 mod connection;
 mod error;
@@ -136,7 +134,7 @@ pub mod rpc;
 )]
 pub mod tls;
 
-// Re-export erly-erldist public types so callers do not need it as a direct
+// Re-export the codec's public types so callers do not need a separate
 // dependency.
 pub use crate::{
     AcceptCookieFuture, AcceptCookieResolver, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason,

@@ -2,7 +2,7 @@
 //! events, peer snapshots, and fan-out results used by both the
 //! blocking and tokio pool clients.
 //!
-//! `erly-dist-pool-blocking` and `erly-dist-pool-tokio` both depend on
+//! The blocking and tokio pool modules both depend on
 //! this crate so the two are siblings rather than one re-exporting the
 //! other's types. Each runtime pool re-exports everything here from its
 //! own prelude, so most callers name this crate only when they want
@@ -52,9 +52,9 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-dist-pool-blocking` - thread-per-peer pool that drives a
+//! - [`crate::pool::blocking`] - thread-per-peer pool that drives a
 //!   dist connection on each peer's OS thread.
-//! - `erly-dist-pool-tokio` - tokio sibling that drives each peer in
+//! - [`crate::pool::tokio`] - tokio sibling that drives each peer in
 //!   its own task.
 //! - `erly-symbols` - provides `NodeName`, carried by several types
 //!   here.

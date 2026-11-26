@@ -44,7 +44,7 @@ use crate::tokio::tls::verifier::try_extract_verify_error;
 /// Establish an async TLS Erlang distribution connection to `peer`.
 ///
 /// Performs in order:
-/// 1. EPMD `port_please` lookup via `erly-epmd-tokio`.
+/// 1. EPMD `port_please` lookup via `erly_epmd::tokio`.
 /// 2. Async TCP connect with `options.connect_timeout`.
 /// 3. TLS handshake (client side, via tokio-rustls).
 /// 4. Optional additional cert verification hook.
@@ -61,7 +61,7 @@ pub async fn connect(
 
     // Step 1: EPMD lookup.
     let epmd = EpmdClient::new(options.epmd_address);
-    // F-0004: EPMD timeout is an `EpmdLookup` failure, not a `Connect`
+    // 4: EPMD timeout is an `EpmdLookup` failure, not a `Connect`
     // failure.  `Connect` describes a TCP connect to the *peer* node;
     // `EpmdLookup` describes all EPMD-client failures including timeouts.
     // OTP's `erl_epmd.erl` surfaces EPMD failures as distinct error atoms
@@ -93,7 +93,7 @@ pub async fn connect(
         Err(_) => {
             // Family-pinned like OTP's `inet_tls_dist` (which resolves the
             // `inet` family exactly like `inet_tcp_dist`); see the plain
-            // `erly-erldist-tokio` handshake for the full rationale. Resolve
+            // plaintext tokio handshake for the full rationale. Resolve
             // through Tokio so hostname lookup does not block an executor
             // worker.
             let mut addrs = time::timeout(
@@ -523,7 +523,7 @@ where
                     return Err(TlsDistTokioError::CookieResolution { source });
                 }
             }
-            // F-0001: DynamicPeerName fires from AwaitingName when the
+            // 1: DynamicPeerName fires from AwaitingName when the
             // initiator sets DFLAG_NAME_ME. The SM pauses in
             // AwaitingDynamicNameAssignment until assign_dynamic_peer is
             // called. Silently discarding the event leaves the SM permanently
@@ -595,19 +595,19 @@ where
                 // AcceptorUpPending / WaitPending: unreachable on the TLS
                 // acceptor path because run_acceptor_dist_handshake never
                 // calls mark_up_pending, and the sans-io machine gates both
-                // events behind the up_pending flag (erly-erldist
+                // events behind the up_pending flag (the sans-io
                 // handshake.rs continue_acceptor_after_name / challenge_reply).
                 // A silent drop here would cause an indistinguishable hang if a
                 // future refactor wired up_pending without updating this site.
                 // Surface a typed error so the failure is loud and diagnosable
                 // rather than misclassified as an InvalidConfig. Mirrors the
-                // blocking sibling erly-erldist-tls-blocking.
+                // blocking TLS sibling.
                 HandshakeEvent::AcceptorUpPending { .. } | HandshakeEvent::WaitPending { .. } => {
                     return Err(TlsDistTokioError::InternalInvariant {
                         detail: "AcceptorUpPending/WaitPending unreachable on TLS acceptor; \
                                  up_pending is not wired into run_acceptor_dist_handshake. \
                                  If this fires, the acceptor's pending-resolution path \
-                                 needs to be implemented (see erly-erldist-tokio for the pattern).",
+                                 needs to be implemented (see the plaintext tokio handshake for the pattern).",
                     });
                 }
                 HandshakeEvent::CookieSelection { peer } => {
@@ -843,7 +843,7 @@ pub(crate) fn accept_opts_as_connect_opts(
 ///
 /// Reference: `dist_util.erl:recv_name/1` DFLAG_NAME_ME handling,
 /// `dist_util.erl:1246-1270`. Mirrors `handle_dynamic_peer_name_tls` in
-/// `erly-erldist-tls-blocking`.
+/// [`crate::blocking::tls::handshake`].
 async fn handle_dynamic_peer_name_tls<S>(
     stream: &mut TlsStream<S>,
     handshake: &mut crate::Handshake,

@@ -1,4 +1,4 @@
-# erldist_oracle.toml -- committed differential oracle for erly-erldist
+# erldist_oracle.toml -- committed differential oracle for the dist codec
 #
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-erldist-oracle

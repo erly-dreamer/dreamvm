@@ -1,6 +1,6 @@
 //! Async TLS dist listener: accepts inbound TLS distribution connections.
 //!
-//! Mirrors `erly-erldist-tokio::listener` in shape; adds TLS server-side
+//! Mirrors [`crate::tokio`] in shape; adds TLS server-side
 //! handshake before the dist handshake.
 
 use std::fmt;
@@ -192,7 +192,7 @@ impl TlsDistListener {
     ///
     /// [`bind`] adopts the EPMD-assigned creation into the listener's
     /// [`HandshakeIdentity`] (the TLS analogue of the plaintext
-    /// `erly-erldist-tokio` behaviour), so every accepted connection advertises
+    /// the plaintext tokio listener's behaviour), so every accepted connection advertises
     /// it and `TlsDistConnection::local_creation` reflects it. This accessor
     /// exposes the same value for a caller minting local pids/ports/refs.
     /// Mirrors OTP's `net_kernel:set_node(Node, Creation)` ->
@@ -474,7 +474,7 @@ pub async fn bind(
         .map_err(TlsDistTokioError::EpmdRegister)?;
 
     // Adopt the EPMD-assigned creation into the local identity (the TLS analogue
-    // of the plaintext `erly-erldist-::tokio::bind`): EPMD hands back a fresh
+    // of the plaintext tokio `bind`): EPMD hands back a fresh
     // creation on every registration, and the node must use it so the
     // pids/ports/refs it mints carry the current incarnation's value. Mirrors
     // OTP's `net_kernel:set_node(Node, Creation)` -> `erlang:setnode(...)`.

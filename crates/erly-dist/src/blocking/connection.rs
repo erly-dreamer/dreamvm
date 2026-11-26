@@ -336,7 +336,7 @@ impl Drop for DistConnection {
     }
 }
 
-// The canonical `Adapter` trait lives in `erly-erldist` (sans-io tier) so
+// The canonical `Adapter` trait lives in the sans-io tier of this crate so
 // callers like `erly-cluster` can name it without pulling in this
 // crate's I/O machinery. Re-exported from lib.rs; the canonical
 // `impl Adapter for DistConnection` lives here next to the type it impls.

@@ -1,4 +1,4 @@
-//! Unit tests for the erly-erldist handshake state machine.
+//! Unit tests for the sans-io dist handshake state machine.
 //!
 //! Each test constructs hand-computed canonical byte vectors derived directly
 //! from the OTP wire-format references and asserts the state machine produces
@@ -2243,7 +2243,7 @@ fn packet4_self_loop_round_trip() {
 fn default_flags_include_dist_monitor() {
     // DFLAG_DIST_MONITOR (0x08) and DFLAG_DIST_MONITOR_NAME (0x20) are in
     // OTP's DFLAG_DIST_HOPEFULLY and therefore in DFLAG_DIST_DEFAULT.
-    // erly-erldist already decodes MonitorP/DemonitorP/MonitorPExit DOPs;
+    // the codec already decodes MonitorP/DemonitorP/MonitorPExit DOPs;
     // not advertising these flags means peers will never send monitor signals.
     //
     // References:
@@ -2658,7 +2658,7 @@ fn into_connection_with_remainder_returns_err_when_incomplete() {
 
 // ---------------------------------------------------------------------------
 // Finding 3: expand_mandatory_25_flag applied before intersection
-// (manual acceptor path -- unit test at the erly-erldist level)
+// (manual acceptor path -- unit test at the codec level)
 // ---------------------------------------------------------------------------
 
 /// The local side also requires expand_mandatory_25_flag before the AND.
@@ -2757,7 +2757,7 @@ fn expand_mandatory_25_applied_to_local_side_before_intersection() {
 /// A peer that sends only `DFLAG_MANDATORY_25_DIGEST` (without the individual
 /// flags) must have those flags expanded before the local & peer AND is applied.
 /// This is the state-machine path; the manual-acceptor tests are in
-/// erly-erldist-blocking/tests/unit.rs.
+/// the blocking adapter's unit tests.
 ///
 /// This test is distinct from `mandatory_25_digest_expands_before_negotiation`
 /// in that it focuses on a PEER that ONLY sends the digest shorthand -- no
@@ -3530,7 +3530,7 @@ fn acceptor_normal_path_does_not_emit_wait_pending() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 2 (F-0014): Dynamic-initiator status guard
+// Dynamic-initiator status guard
 // Reference: dist_util.erl:1052-1063 {_, dynamic} guard on recv_status.
 // ---------------------------------------------------------------------------
 
@@ -3625,7 +3625,7 @@ fn dynamic_initiator_recv_status_not_allowed_is_allowed() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 3 (F-0015): Acceptor handles host-only send_name from dynamic initiators
+// Acceptor handles host-only send_name from dynamic initiators
 // Reference: dist_util.erl recv_name_new/2 ~784-790, name_type/1.
 // ---------------------------------------------------------------------------
 
@@ -3720,7 +3720,7 @@ fn acceptor_rejects_host_only_name_without_name_me_flag() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 6 (F-0017): DFlags::default() must not include Published
+// DFlags::default() must not include Published
 // Reference: OTP dist.h DFLAG_DIST_DEFAULT; adjust_flags sets PUBLISHED
 //            conditionally based on hidden/published policy.
 // ---------------------------------------------------------------------------
