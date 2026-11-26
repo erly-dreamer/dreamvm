@@ -326,6 +326,25 @@ fn position(text: &str, offset: usize) -> String {
     format!("line {line}, column {column}")
 }
 
+fn find_raw_text_close(haystack: &[u8], name_lower: &[u8]) -> Option<usize> {
+    let close_len = 2 + name_lower.len();
+    let mut pos = 0;
+    while pos + close_len <= haystack.len() {
+        let rel = haystack[pos..].iter().position(|&b| b == b'<')?;
+        let start = pos + rel;
+        if start + close_len > haystack.len() {
+            return None;
+        }
+        if haystack[start + 1] == b'/'
+            && haystack[start + 2..start + close_len].eq_ignore_ascii_case(name_lower)
+        {
+            return Some(start);
+        }
+        pos = start + 1;
+    }
+    None
+}
+
 /// Tokenize only the HTML/SVG structure needed to identify dynamic contexts.
 /// Source markup stays literal; this never rewrites, repairs or evaluates HTML.
 #[cfg(test)]
@@ -339,15 +358,14 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
     let mut slots = Vec::new();
     while index < bytes.len() {
         if let Some(element) = stack.last().filter(|element| element.raw_text) {
-            let close = format!("</{}", element.name);
-            let lower = text[index..].to_ascii_lowercase();
-            let end = lower.find(&close).ok_or_else(|| {
-                format!(
-                    "unclosed raw-text element {} at {}",
-                    element.name,
-                    position(text, index)
-                )
-            })? + index;
+            let end =
+                find_raw_text_close(&bytes[index..], element.name.as_bytes()).ok_or_else(|| {
+                    format!(
+                        "unclosed raw-text element {} at {}",
+                        element.name,
+                        position(text, index)
+                    )
+                })? + index;
             if let Some(slot_pos) = text[index..end].find("{@").map(|off| index + off) {
                 return Err(format!(
                     "dynamic slots in {} content are unsupported at {}",
@@ -843,9 +861,11 @@ fn derive_assigns(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 ///
 /// Unit variants use a snake-case atom on the native protocol. Named variants
 /// use `{tag, atom_keyed_record}`. Browser events select the variant by event
-/// name and read only its declared string-keyed payload fields. Rename a tag
-/// with `#[live_event(rename = "...")]`; tags must be unique. When combining
-/// this with native codec derives, use the same rename in both protocols.
+/// name, require a map payload for both unit and named variants, and read only
+/// declared string-keyed payload fields. Rename a tag with
+/// `#[live_event(rename = "...")]`; each variant accepts at most one explicit
+/// rename and tags must be unique. When combining this with native codec
+/// derives, use the same rename in both protocols.
 #[proc_macro_derive(LiveEvent, attributes(live_event))]
 pub fn event(input: TokenStream) -> TokenStream {
     derive_event(parse_macro_input!(input as DeriveInput))
@@ -877,7 +897,7 @@ fn derive_event(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut tags = std::collections::HashSet::new();
     for variant in data.variants {
         let ident = variant.ident;
-        let mut key = ident.unraw().to_string().to_snake_case();
+        let mut explicit_rename: Option<String> = None;
         for attr in variant
             .attrs
             .iter()
@@ -885,13 +905,17 @@ fn derive_event(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         {
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("rename") {
-                    key = meta.value()?.parse::<LitStr>()?.value();
+                    if explicit_rename.is_some() {
+                        return Err(meta.error("duplicate `rename` attribute"));
+                    }
+                    explicit_rename = Some(meta.value()?.parse::<LitStr>()?.value());
                     Ok(())
                 } else {
                     Err(meta.error("expected rename"))
                 }
             })?;
         }
+        let key = explicit_rename.unwrap_or_else(|| ident.unraw().to_string().to_snake_case());
         if key.chars().count() > 255 {
             return Err(syn::Error::new_spanned(
                 &ident,
@@ -906,7 +930,10 @@ fn derive_event(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
         match variant.fields {
             Fields::Unit => {
-                browser_arms.push(quote!(#key => Ok(Self::#ident)));
+                browser_arms.push(quote!(#key => {
+                    payload.ensure_map()?;
+                    Ok(Self::#ident)
+                }));
                 read_arms.push(quote!(#key => { ::dreamvm_liveview::enum_unit(&value, budget)?; Ok(Self::#ident) }));
                 write_arms.push(quote!(Self::#ident => { budget.nodes(1)?; budget.bytes(#key.len())?; Ok(::dreamvm_liveview::Value::Atom(#key)) }));
             }
@@ -1291,6 +1318,45 @@ mod tests {
             ))
             .is_err()
         );
+        let dup_inline = derive_event(syn::parse_quote!(
+            enum Event {
+                #[live_event(rename = "first", rename = "second")]
+                A,
+            }
+        ))
+        .expect_err("duplicate inline rename must fail")
+        .to_string();
+        assert!(dup_inline.contains("duplicate"), "got {dup_inline:?}");
+        let dup_attrs = derive_event(syn::parse_quote!(
+            enum Event {
+                #[live_event(rename = "first")]
+                #[live_event(rename = "second")]
+                A,
+            }
+        ))
+        .expect_err("duplicate attribute rename must fail")
+        .to_string();
+        assert!(dup_attrs.contains("duplicate"), "got {dup_attrs:?}");
+    }
+
+    #[test]
+    fn raw_text_scans_mixed_case_and_many_elements() {
+        let mixed = parsed("<textarea>a < b 日本語</TEXTAREA><div>{@label}</div>");
+        assert_eq!(mixed.slots.len(), 1);
+        assert_eq!(
+            mixed.statics,
+            ["<textarea>a < b 日本語</TEXTAREA><div>", "</div>"]
+        );
+        assert!(tokenize("<textarea>unclosed").is_err());
+        assert!(tokenize("<textarea>ok {@bad}</TEXTAREA>").is_err());
+
+        let mut many = String::from("<main>");
+        for _ in 0..200 {
+            many.push_str("<textarea>static {text}</textarea>");
+        }
+        many.push_str("{@label}</main>");
+        let parsed_many = parsed(&many);
+        assert_eq!(parsed_many.slots.len(), 1);
     }
 
     // Token smoke: checks that emitted template and derive token streams contain
