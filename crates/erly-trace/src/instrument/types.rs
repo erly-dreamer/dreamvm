@@ -52,9 +52,9 @@ pub struct OriginEntry {
     /// Origin (NIF / driver name, registered-process atom, mfa,
     /// pid, or port).
     pub origin: AllocationOrigin,
-    /// Per-block-type histograms for this origin. Order is the
-    /// source map's iteration order (which is hash-bucket order
-    /// in OTP, not lex; callers that want lex order sort
+    /// Per-block-type histograms for this origin. Order follows the
+    /// source map's pair order (OTP leaves map iteration order
+    /// unspecified; callers that want lex order sort
     /// themselves).
     pub types: Vec<TypeHistogram>,
 }
@@ -113,15 +113,17 @@ pub struct Carriers {
 }
 
 impl Carriers {
-    /// Upper bound of free-block histogram bucket 0, in bytes.
-    /// Defaults to 512 in OTP for `carriers/0`.
+    /// The `histogram_start` option value reported by OTP.
+    /// Defaults to 512 in OTP for `carriers/0`. The native carrier
+    /// scan classifies free blocks against twice this value; see
+    /// [`CarrierEntry::free_blocks`].
     pub fn histogram_start(&self) -> u64 {
         self.histogram_start
     }
 
-    /// Per-carrier summaries. Order is unspecified by OTP: the
-    /// BIF flattens results from per-scheduler workers in
-    /// receive-order.
+    /// Per-carrier summaries. The decoder preserves the source
+    /// list's sequence. OTP documents no carrier order guarantee;
+    /// callers that want a specific order sort themselves.
     pub fn carriers(&self) -> &[CarrierEntry] {
         &self.carriers
     }
@@ -148,14 +150,20 @@ pub struct CarrierEntry {
     /// the emitter builds the list by prepending with CONS). Callers
     /// wanting alphabetical or any other ordering must sort.
     pub allocations: Vec<CarrierAllocation>,
-    /// Free-block histogram rooted at [`Carriers::histogram_start`]
-    /// (default 512). The carrier scan adds a `+1` offset after
-    /// computing the slot index, so bucket 0 is always zero (no free
-    /// block produces slot 0). Bucket 1 covers
-    /// `[0, histogram_start)`; bucket `i` (for `i >= 2`) covers
-    /// `[histogram_start * 2^(i-2), histogram_start * 2^(i-1))`.
-    /// The last bucket has no upper bound (OTP clamps to
-    /// `histogram_width - 1`).
+    /// Free-block histogram with one count per configured width slot
+    /// (14 by default for `carriers/0`). The native carrier scan
+    /// classifies each free block against twice
+    /// [`Carriers::histogram_start`] and then shifts the slot one to
+    /// the right, clamping to the last slot. With width >= 2, bucket
+    /// 0 stays zero, bucket 1 covers block sizes below twice
+    /// `histogram_start` (in bytes), and bucket `i` (for `i >= 2`)
+    /// covers `[2^(i-1) * histogram_start, 2^i * histogram_start)`;
+    /// the last bucket is the clamp target and has no upper bound.
+    /// With width 1 every counted free block lands in bucket 0.
+    ///
+    /// This differs from the allocation histograms
+    /// ([`TypeHistogram::buckets`]), which classify against
+    /// `histogram_start` directly with no slot shift.
     pub free_blocks: Vec<u64>,
 }
 
