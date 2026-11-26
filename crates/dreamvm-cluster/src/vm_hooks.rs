@@ -54,7 +54,7 @@
 //! not distributed, with a [`NodeBringup`] that `net_kernel:start/1,2` uses to
 //! start a node later.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -81,7 +81,9 @@ use erly_symbols::NodeName;
 
 use crate::core_node::{
     CoreCookieResolver, CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts,
-    CoreNodeError, CoreNodeTypeOpt, CoreNodesKind, CorePeerResolver, TxAdmission,
+    CoreNodeError, CoreNodeTypeOpt, CoreNodesKind, CorePeerCmd, CorePeerResolver,
+    MAX_MONITOR_NODES_SUBS, MAX_PEER_CMD_QUEUE, MAX_WIRE_FRAME_BYTES, TxAdmission,
+    estimate_cmd_bytes, estimate_detached_term_bytes,
 };
 use crate::{EpmdLease, EpmdOwnership};
 
@@ -288,6 +290,9 @@ pub enum BootNode {
 }
 
 /// The subsystem hooks of a VM that runs, or can start, a distribution node.
+/// Auto-connect admits a bounded amount of pending work across all peers. A send
+/// waits for capacity or reports `nosuspend` when requested. With suspension
+/// allowed, a send larger than the entire pending byte budget reports `system_limit`.
 pub struct NodeVmHooks {
     dir: Arc<PidSlotDirectory>,
     dist: Arc<DistSlot>,
@@ -295,7 +300,7 @@ pub struct NodeVmHooks {
     nodes_table: Arc<NodeIdentityTable>,
     remote_monitors: Arc<Mutex<HashMap<u64, (NodeName, CoreMonitorTarget)>>>,
     /// Signals to nodes whose auto-connect is in flight, in send order.
-    awaiting_connection: Arc<Mutex<HashMap<NodeName, Vec<OnConnection>>>>,
+    awaiting_connection: Arc<Mutex<PendingConnections>>,
     next_unlink_id: AtomicU64,
 }
 
@@ -359,7 +364,7 @@ impl NodeVmHooks {
             tokio_handle: tokio,
             nodes_table: parts.nodes,
             remote_monitors: Arc::new(Mutex::new(HashMap::new())),
-            awaiting_connection: Arc::new(Mutex::new(HashMap::new())),
+            awaiting_connection: Arc::new(Mutex::new(PendingConnections::default())),
             next_unlink_id: AtomicU64::new(1),
         }
     }
@@ -494,8 +499,8 @@ struct DistState {
     boot_prepared: Option<(PreparedNode, bool)>,
     /// The accept loop and EPMD lease of the boot node.
     boot_runtime: Option<CoreDistributionRuntime>,
-    /// The `net_kernel` process whose on-demand bring-up is in flight.
-    starting: Option<RawWord>,
+    /// The `net_kernel` process and attempt that own an in-flight bring-up.
+    starting: Option<(RawWord, u64)>,
     /// The listening node an on-demand bring-up is binding and registering.
     pending: Option<PendingNode>,
     /// The identity an on-demand node replaced, restored when it stops.
@@ -519,20 +524,30 @@ impl DistSlot {
     }
 
     /// Records a `monitor_nodes` change and applies it to the current node, if any.
-    fn monitor_nodes(&self, pid: RawWord, flag: bool, opts: CoreMonitorNodesOpts) {
+    fn monitor_nodes(
+        &self,
+        pid: RawWord,
+        flag: bool,
+        opts: CoreMonitorNodesOpts,
+    ) -> Result<(), u32> {
         let mut state = lock_dist(&self.state);
         if flag {
+            if state.node_monitors.len() >= MAX_MONITOR_NODES_SUBS
+                || state
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| !node.monitor_nodes(pid, true, opts))
+            {
+                return Err(self.atoms.intern("system_limit"));
+            }
             state.node_monitors.push((pid, opts));
-        } else if let Some(at) = state
-            .node_monitors
-            .iter()
-            .position(|&(p, o)| p == pid && o == opts)
-        {
-            state.node_monitors.remove(at);
+        } else {
+            state.node_monitors.retain(|&(p, o)| p != pid || o != opts);
+            if let Some(node) = &state.node {
+                node.monitor_nodes(pid, false, opts);
+            }
         }
-        if let Some(node) = &state.node {
-            let _ = node.monitor_nodes(pid, flag, opts);
-        }
+        Ok(())
     }
 
     /// Answers `{Ref, Result}` to the `dreamvm_net_kernel` caller.
@@ -578,13 +593,13 @@ impl DistSlot {
     fn finish_start(
         &self,
         caller_pid: RawWord,
+        attempt: u64,
         ref_id: u64,
         longnames: bool,
         started: Result<StartedNode, NodeStartError>,
     ) {
         let mut state = lock_dist(&self.state);
-        if state.starting != Some(caller_pid) {
-            // The `net_kernel` that asked died while the node was starting.
+        if state.starting != Some((caller_pid, attempt)) {
             return;
         }
         state.starting = None;
@@ -644,8 +659,12 @@ impl DistSlot {
                 Arc::clone(&self.net_kernel_requests) as Arc<dyn CorePeerResolver>
             );
         }
-        for &(pid, opts) in &state.node_monitors {
-            let _ = started.node.monitor_nodes(pid, true, opts);
+        let requested = state.node_monitors.len();
+        state
+            .node_monitors
+            .retain(|&(pid, opts)| started.node.monitor_nodes(pid, true, opts));
+        if state.node_monitors.len() < requested {
+            tracing::warn!("node monitor replay encountered a full subscription table");
         }
         started.node.notify_local_nodeup();
         state.node = Some(started.node);
@@ -658,13 +677,13 @@ impl DistSlot {
     fn finish_prepare(
         &self,
         caller_pid: RawWord,
+        attempt: u64,
         ref_id: u64,
         longnames: bool,
         prepared: Result<PreparedNode, NodeStartError>,
     ) {
         let mut state = lock_dist(&self.state);
-        if state.starting != Some(caller_pid) {
-            // The `net_kernel` that asked died while the node was being prepared.
+        if state.starting != Some((caller_pid, attempt)) {
             return;
         }
         let reply = match prepared {
@@ -709,6 +728,93 @@ enum DistReply {
 /// A signal waiting for its node's connection; `None` when the connection failed.
 type OnConnection = Box<dyn FnOnce(Option<&CoreDreamNode>) + Send>;
 
+enum PendingOperation {
+    Callback(OnConnection),
+    Send(Box<CorePeerCmd>),
+}
+
+enum ConnectionAdmission<T> {
+    Ready(T),
+    Queued,
+    Unavailable(T),
+    Full(T),
+}
+
+#[derive(Default)]
+struct PendingConnections {
+    by_peer: HashMap<NodeName, Vec<(usize, PendingOperation)>>,
+    count: usize,
+    bytes: usize,
+    waiting_senders: HashSet<RawWord>,
+}
+
+impl PendingConnections {
+    fn admit<T>(
+        &mut self,
+        peer: &NodeName,
+        bytes: usize,
+        op: T,
+        into_pending: impl FnOnce(T) -> PendingOperation,
+    ) -> ConnectionAdmission<T> {
+        if self.count >= MAX_PEER_CMD_QUEUE || bytes > MAX_WIRE_FRAME_BYTES - self.bytes {
+            return ConnectionAdmission::Full(op);
+        }
+        self.count += 1;
+        self.bytes += bytes;
+        self.by_peer
+            .entry(peer.clone())
+            .or_default()
+            .push((bytes, into_pending(op)));
+        ConnectionAdmission::Queued
+    }
+
+    async fn complete(
+        pending: &Mutex<Self>,
+        peer: &NodeName,
+        node: Option<&CoreDreamNode>,
+        dir: &PidSlotDirectory,
+    ) {
+        loop {
+            let batch = {
+                let mut pending = lock_any(pending);
+                let Some(queue) = pending.by_peer.get_mut(peer) else {
+                    return;
+                };
+                if queue.is_empty() {
+                    pending.by_peer.remove(peer);
+                    return;
+                }
+                // Keep the entry until all batches finish so new operations cannot overtake.
+                core::mem::take(queue)
+            };
+            let count = batch.len();
+            let mut bytes = 0;
+            for (charge, op) in batch {
+                bytes += charge;
+                match op {
+                    PendingOperation::Callback(op) => op(node),
+                    PendingOperation::Send(cmd) => {
+                        if let Some(node) = node
+                            && let Err(error) = node.send_pending_vm_command(peer, *cmd).await
+                        {
+                            tracing::debug!(%peer, %error, "pending distribution send ended before peer admission");
+                        }
+                    }
+                }
+            }
+            let waiting_senders = {
+                let mut pending = lock_any(pending);
+                pending.count -= count;
+                pending.bytes -= bytes;
+                core::mem::take(&mut pending.waiting_senders)
+            };
+            for pid in waiting_senders {
+                let _ = dir.send_signal(pid, SignalEnvelope::PollHome);
+            }
+        }
+    }
+}
+
 fn lock_any<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -752,6 +858,7 @@ impl NodeVmHooks {
             let mut state = lock_dist(&self.dist.state);
             state.boot_bound = None;
             state.boot_prepared = None;
+            state.starting = None;
             state.pending = None;
             [state.boot_runtime.take(), state.runtime.take()]
                 .into_iter()
@@ -776,6 +883,7 @@ impl NodeVmHooks {
         let mut state = lock_dist(&self.dist.state);
         state.boot_bound = None;
         state.boot_prepared = None;
+        state.starting = None;
         state.pending = None;
         let _ = state.boot_runtime.take();
         let _ = state.runtime.take();
@@ -794,7 +902,7 @@ impl NodeVmHooks {
         caller_pid: RawWord,
         nosuspend: bool,
     ) -> Option<Result<&'static str, u32>> {
-        if !node.is_busy(peer) {
+        if !node.is_busy(peer, caller_pid) {
             return None;
         }
         if nosuspend {
@@ -845,14 +953,10 @@ impl NodeVmHooks {
         } else {
             node.is_connected(peer)
         };
-        ready && !lock_any(&self.awaiting_connection).contains_key(peer)
-    }
-
-    /// Whether an auto-connect to `peer` is in flight. `noconnect` only stops a
-    /// send from starting one: like OTP's pending dist entry, an attempt in
-    /// flight still queues it.
-    fn is_connecting(&self, peer: &NodeName) -> bool {
-        lock_any(&self.awaiting_connection).contains_key(peer)
+        ready
+            && !lock_any(&self.awaiting_connection)
+                .by_peer
+                .contains_key(peer)
     }
 
     /// Runs `op` on the connection (or `hub_tier` Core relay) to `peer`,
@@ -863,31 +967,54 @@ impl NodeVmHooks {
     fn on_connection(
         &self,
         peer: &NodeName,
+        bytes: usize,
         op: impl FnOnce(Option<&CoreDreamNode>) + Send + 'static,
     ) {
         let Some(node) = self.node() else {
             return op(None);
         };
+        let outcome = self.admit_connection(&node, peer, true, op, |pending, op| {
+            pending.admit(peer, bytes, op, |op| {
+                PendingOperation::Callback(Box::new(op))
+            })
+        });
+        match outcome {
+            ConnectionAdmission::Ready(op) => op(Some(&node)),
+            ConnectionAdmission::Full(op) | ConnectionAdmission::Unavailable(op) => op(None),
+            ConnectionAdmission::Queued => {}
+        }
+    }
+
+    fn admit_connection<T>(
+        &self,
+        node: &Arc<CoreDreamNode>,
+        peer: &NodeName,
+        may_start: bool,
+        op: T,
+        admit: impl FnOnce(&mut PendingConnections, T) -> ConnectionAdmission<T>,
+    ) -> ConnectionAdmission<T> {
         let mut awaiting = lock_any(&self.awaiting_connection);
-        if let Some(queued) = awaiting.get_mut(peer) {
-            queued.push(Box::new(op));
-            return;
+        if awaiting.by_peer.contains_key(peer) {
+            return admit(&mut awaiting, op);
         }
         let route_via_core = node.should_route_via_core(peer);
         if *peer == node.local_name()
             || (!route_via_core && node.is_connected(peer))
             || (route_via_core && node.has_connected_core_uplink())
         {
-            drop(awaiting);
-            return op(Some(&node));
+            return ConnectionAdmission::Ready(op);
         }
-        let Some(rt) = &self.tokio_handle else {
-            drop(awaiting);
-            return op(None);
+        let Some(rt) = self.tokio_handle.as_ref().filter(|_| may_start) else {
+            return ConnectionAdmission::Unavailable(op);
         };
-        awaiting.insert(peer.clone(), vec![Box::new(op)]);
+        let outcome = admit(&mut awaiting, op);
+        if !matches!(outcome, ConnectionAdmission::Queued) {
+            return outcome;
+        }
         drop(awaiting);
         let awaiting = Arc::clone(&self.awaiting_connection);
+        let dir = Arc::clone(&self.dir);
+        let node = Arc::clone(node);
         let peer = peer.clone();
         rt.spawn(async move {
             let connected = if route_via_core {
@@ -896,11 +1023,65 @@ impl NodeVmHooks {
             } else {
                 node.connect_node(&peer).await.unwrap_or(false)
             };
-            let mut awaiting = lock_any(&awaiting);
-            for op in awaiting.remove(&peer).unwrap_or_default() {
-                op(connected.then_some(&*node));
-            }
+            PendingConnections::complete(&awaiting, &peer, connected.then_some(&*node), &dir).await;
         });
+        outcome
+    }
+
+    fn send_remote(
+        &self,
+        node: &Arc<CoreDreamNode>,
+        peer: &NodeName,
+        caller_pid: RawWord,
+        noconnect: bool,
+        nosuspend: bool,
+        mut cmd: CorePeerCmd,
+    ) -> Result<&'static str, u32> {
+        if !self.is_up(node, peer) {
+            let bytes = estimate_cmd_bytes(&cmd);
+            let can_wait = !nosuspend && bytes <= MAX_WIRE_FRAME_BYTES;
+            let outcome = self.admit_connection(node, peer, !noconnect, cmd, |pending, cmd| {
+                let outcome = pending.admit(peer, bytes, cmd, |cmd| {
+                    PendingOperation::Send(Box::new(cmd))
+                });
+                // Register under the admission lock so a completing batch cannot miss this sender.
+                if can_wait && matches!(outcome, ConnectionAdmission::Full(_)) {
+                    pending.waiting_senders.insert(caller_pid);
+                }
+                outcome
+            });
+            match outcome {
+                ConnectionAdmission::Ready(ready) => cmd = ready,
+                ConnectionAdmission::Queued => return Ok("ok"),
+                ConnectionAdmission::Unavailable(_) => {
+                    return Ok(if noconnect { "noconnect" } else { "ok" });
+                }
+                ConnectionAdmission::Full(_) if nosuspend => return Ok("nosuspend"),
+                ConnectionAdmission::Full(_) if can_wait => {
+                    self.report_busy_dist_port(caller_pid, peer);
+                    return Err(ERR_SENDER_SUSPENDED);
+                }
+                ConnectionAdmission::Full(_) => return Err(self.dist.atoms.intern("system_limit")),
+            }
+        }
+        if let Some(status) = self.busy_status(node, peer, caller_pid, nosuspend) {
+            return status;
+        }
+        match node.send_vm_command(peer, cmd, TxAdmission::Admit) {
+            Ok(()) => Ok("ok"),
+            Err(CoreNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
+            Err(CoreNodeError::TxQueueFull { .. }) => self
+                .busy_status(node, peer, caller_pid, false)
+                .unwrap_or_else(|| {
+                    // Capacity returned before the sender could register for a wakeup.
+                    let _ = self.dir.send_signal(caller_pid, SignalEnvelope::PollHome);
+                    Err(ERR_SENDER_SUSPENDED)
+                }),
+            Err(CoreNodeError::NotConnected { .. }) => {
+                Ok(if noconnect { "noconnect" } else { "ok" })
+            }
+            Err(_) => Err(self.dist.atoms.intern("system_limit")),
+        }
     }
 
     fn resolve_slot_peer(&self, slot: NodeSlot) -> Option<NodeName> {
@@ -1070,7 +1251,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         {
             let mut state = lock_dist(&self.dist.state);
             state.node_monitors.retain(|&(pid, _)| pid != dead_pid);
-            if state.starting == Some(dead_pid) {
+            if state.starting.is_some_and(|(pid, _)| pid == dead_pid) {
                 // The `net_kernel` bringing a node up died before publishing it, as
                 // OTP's half-started distribution dies with its `net_kernel`: the
                 // listener and EPMD lease close, and a later start begins afresh.
@@ -1078,6 +1259,9 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 state.pending = None;
             }
         }
+        lock_any(&self.awaiting_connection)
+            .waiting_senders
+            .remove(&dead_pid);
         if let Some(node) = self.node() {
             node.notify_local_process_exit(dead_pid, reason.clone(), seq_token.cloned());
         }
@@ -1205,7 +1389,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
             return Ok(());
         };
         let dist = Arc::clone(&self.dist);
-        self.on_connection(&peer, move |node| {
+        self.on_connection(&peer, 0, move |node| {
             dist.reply(
                 caller_pid,
                 reply_ref_id,
@@ -1246,8 +1430,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         if let [map_w] = *opts
             && let Some(parsed) = parse_monitor_nodes_map(heap, atoms, map_w)?
         {
-            self.dist.monitor_nodes(caller_pid, flag, parsed);
-            return Ok(());
+            return self.dist.monitor_nodes(caller_pid, flag, parsed);
         }
         let mut parsed = CoreMonitorNodesOpts::bare();
         for &opt in opts {
@@ -1285,8 +1468,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 _ => return Err(ATOM_BADARG),
             }
         }
-        self.dist.monitor_nodes(caller_pid, flag, parsed);
-        Ok(())
+        self.dist.monitor_nodes(caller_pid, flag, parsed)
     }
 
     fn dist_monitor_node(
@@ -1384,45 +1566,20 @@ impl CoreSubsystemHooks for NodeVmHooks {
         };
         let det = DetachedTerm::from_owner(heap, msg_word);
         let tok = seq_token.as_ref().map(wire_seq_token);
-        if !self.is_up(&node, &peer) {
-            if noconnect && !self.is_connecting(&peer) {
-                return Ok("noconnect");
-            }
-            let to = peer.clone();
-            self.on_connection(&peer, move |node| {
-                if let Some(node) = node {
-                    let _ = node.send_detached_to_pid_from_with(
-                        &to,
-                        Some(caller_pid),
-                        to_slot,
-                        remote_id_serial,
-                        det,
-                        tok,
-                        TxAdmission::Admit,
-                    );
-                }
-            });
-            return Ok("ok");
-        }
-        if let Some(status) = self.busy_status(&node, &peer, caller_pid, nosuspend) {
-            return status;
-        }
-        match node.send_detached_to_pid_from_with(
+        self.send_remote(
+            &node,
             &peer,
-            Some(caller_pid),
-            to_slot,
-            remote_id_serial,
-            det,
-            tok,
-            TxAdmission::Admit,
-        ) {
-            Ok(()) => Ok("ok"),
-            // The command queue filled between the check and the send.
-            Err(CoreNodeError::TxQueueFull { .. }) => self
-                .busy_status(&node, &peer, caller_pid, nosuspend)
-                .unwrap_or(Ok("ok")),
-            Err(_) => Ok("ok"),
-        }
+            caller_pid,
+            noconnect,
+            nosuspend,
+            CorePeerCmd::SendPid {
+                from_local_pid: Some(caller_pid),
+                to_slot,
+                remote_id_serial,
+                payload: det,
+                trace_token: tok,
+            },
+        )
     }
 
     fn dist_send_remote_alias(
@@ -1445,36 +1602,19 @@ impl CoreSubsystemHooks for NodeVmHooks {
         };
         let det = DetachedTerm::from_owner(heap, msg_word);
         let tok = seq_token.as_ref().map(wire_seq_token);
-        if !self.is_up(&node, &peer) {
-            if noconnect && !self.is_connecting(&peer) {
-                return Ok("noconnect");
-            }
-            let to = peer.clone();
-            self.on_connection(&peer, move |node| {
-                if let Some(node) = node {
-                    let _ = node.alias_send_with(
-                        &to,
-                        caller_pid,
-                        wire_ref,
-                        det,
-                        tok,
-                        TxAdmission::Admit,
-                    );
-                }
-            });
-            return Ok("ok");
-        }
-        if let Some(status) = self.busy_status(&node, &peer, caller_pid, nosuspend) {
-            return status;
-        }
-        match node.alias_send_with(&peer, caller_pid, wire_ref, det, tok, TxAdmission::Admit) {
-            Ok(()) => Ok("ok"),
-            // The command queue filled between the check and the send.
-            Err(CoreNodeError::TxQueueFull { .. }) => self
-                .busy_status(&node, &peer, caller_pid, nosuspend)
-                .unwrap_or(Ok("ok")),
-            Err(_) => Ok("ok"),
-        }
+        self.send_remote(
+            &node,
+            &peer,
+            caller_pid,
+            noconnect,
+            nosuspend,
+            CorePeerCmd::AliasSend {
+                from_local_pid: caller_pid,
+                remote_alias_ref: wire_ref,
+                payload: det,
+                trace_token: tok,
+            },
+        )
     }
 
     fn dist_send_remote_reg(
@@ -1500,37 +1640,19 @@ impl CoreSubsystemHooks for NodeVmHooks {
         };
         let det = DetachedTerm::from_owner(heap, msg_word);
         let tok = seq_token.as_ref().map(wire_seq_token);
-        if !self.is_up(&node, &peer) {
-            if noconnect && !self.is_connecting(&peer) {
-                return Ok("noconnect");
-            }
-            let to = peer.clone();
-            self.on_connection(&peer, move |node| {
-                if let Some(node) = node {
-                    let _ = node.reg_send_detached_with(
-                        &to,
-                        caller_pid,
-                        reg_atom,
-                        det,
-                        tok,
-                        TxAdmission::Admit,
-                    );
-                }
-            });
-            return Ok("ok");
-        }
-        if let Some(status) = self.busy_status(&node, &peer, caller_pid, nosuspend) {
-            return status;
-        }
-        match node.reg_send_detached_with(&peer, caller_pid, reg_atom, det, tok, TxAdmission::Admit)
-        {
-            Ok(()) => Ok("ok"),
-            // The command queue filled between the check and the send.
-            Err(CoreNodeError::TxQueueFull { .. }) => self
-                .busy_status(&node, &peer, caller_pid, nosuspend)
-                .unwrap_or(Ok("ok")),
-            Err(_) => Ok("ok"),
-        }
+        self.send_remote(
+            &node,
+            &peer,
+            caller_pid,
+            noconnect,
+            nosuspend,
+            CorePeerCmd::RegSend {
+                from_local_pid: caller_pid,
+                to_name_atom: reg_atom,
+                payload: det,
+                trace_token: tok,
+            },
+        )
     }
 
     fn dist_link_remote(
@@ -1567,7 +1689,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let dir = Arc::clone(&self.dir);
         let pid_det = DetachedTerm::from_owner(heap, remote_pid_word);
         let to = peer.clone();
-        self.on_connection(&peer, move |node| {
+        self.on_connection(&peer, estimate_detached_term_bytes(&pid_det), move |node| {
             if node.is_some_and(|n| n.link(&to, caller_pid, to_slot, remote_id_serial).is_ok()) {
                 return;
             }
@@ -1652,6 +1774,8 @@ impl CoreSubsystemHooks for NodeVmHooks {
 
         // `{Tag, Ref, process, Target, Reason}` straight back to the caller.
         let target_det = DetachedTerm::from_owner(heap, target_word);
+        let down_bytes = estimate_detached_term_bytes(&target_det)
+            .saturating_add(tag.as_ref().map_or(0, estimate_detached_term_bytes));
         let dir = Arc::clone(&self.dir);
         let send_down = move |reason: u32, from: RawWord| {
             let payload = build_detached_tuple_on_fresh_owner(|owner| {
@@ -1690,7 +1814,9 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let peer_atom = RawWord::atom(atoms.intern(peer.as_str()));
         let to = peer.clone();
         let watch_tag = tag_for_wire;
-        self.on_connection(&peer, move |node| {
+        let bytes =
+            down_bytes.saturating_add(watch_tag.as_ref().map_or(0, estimate_detached_term_bytes));
+        self.on_connection(&peer, bytes, move |node| {
             let armed = node.is_some_and(|n| {
                 n.monitor_p(&to, caller_pid, mon_target, mon_ref_id, watch_tag)
                     .is_ok()
@@ -1733,7 +1859,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
             };
             let det = DetachedTerm::from_owner(heap, reason_word);
             let to = peer.clone();
-            self.on_connection(&peer, move |node| {
+            self.on_connection(&peer, estimate_detached_term_bytes(&det), move |node| {
                 if let Some(node) = node {
                     let _ = node.alias_exit(&to, caller_pid, wire_ref, det);
                 }
@@ -1747,7 +1873,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         };
         let det = DetachedTerm::from_owner(heap, reason_word);
         let to = peer.clone();
-        self.on_connection(&peer, move |node| {
+        self.on_connection(&peer, estimate_detached_term_bytes(&det), move |node| {
             if let Some(node) = node {
                 let _ = node.exit2(&to, caller_pid, to_slot, remote_id_serial, det);
             }
@@ -1785,6 +1911,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 return Ok(());
             }
         };
+        let attempt = alloc_kernel_ref_id();
         {
             let mut state = lock_dist(&self.dist.state);
             if let Some((prepared, longnames)) = state.boot_prepared.take() {
@@ -1795,7 +1922,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                     return Err(atoms.intern("already_started"));
                 }
                 let node_atom = atoms.intern(&qualified_name);
-                state.starting = Some(caller_pid);
+                state.starting = Some((caller_pid, attempt));
                 state.pending = Some(PendingNode {
                     prepared,
                     listener: None,
@@ -1842,7 +1969,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
             if self.dist.bringup.is_none() || self.tokio_handle.is_none() {
                 return Err(atoms.intern("not_supported"));
             }
-            state.starting = Some(caller_pid);
+            state.starting = Some((caller_pid, attempt));
         }
         let (Some(bringup), Some(rt)) = (&self.dist.bringup, &self.tokio_handle) else {
             return Err(atoms.intern("not_supported"));
@@ -1860,10 +1987,22 @@ impl CoreSubsystemHooks for NodeVmHooks {
         rt.spawn(async move {
             if options.listen {
                 let prepared = bringup.prepare(options).await;
-                slot.finish_prepare(caller_pid, reply_ref_id, request.longnames, prepared);
+                slot.finish_prepare(
+                    caller_pid,
+                    attempt,
+                    reply_ref_id,
+                    request.longnames,
+                    prepared,
+                );
             } else {
                 let started = bringup.start_outbound(options).await;
-                slot.finish_start(caller_pid, reply_ref_id, request.longnames, started);
+                slot.finish_start(
+                    caller_pid,
+                    attempt,
+                    reply_ref_id,
+                    request.longnames,
+                    started,
+                );
             }
         });
         Ok(())
@@ -1876,7 +2015,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         }
         let (prepared, longnames) = state.boot_prepared.take()?;
         let node_atom = atoms.intern(prepared.node.local_name().as_str());
-        state.starting = Some(caller_pid);
+        state.starting = Some((caller_pid, alloc_kernel_ref_id()));
         state.pending = Some(PendingNode {
             prepared,
             listener: None,
@@ -1968,14 +2107,14 @@ impl CoreSubsystemHooks for NodeVmHooks {
         };
         let (node, runtime, replaced) = {
             let mut state = lock_dist(&self.dist.state);
+            let starting = state.starting.take();
             if state.pending.take().is_some() {
                 // Abandoned between bring-up and publication: the listener and
                 // EPMD lease close with it, and the VM was never renamed.
-                state.starting = None;
                 return true;
             }
             let Some(runtime) = state.runtime.take() else {
-                return false;
+                return starting.is_some();
             };
             state.longnames = None;
             if let Some(node) = &state.node {
@@ -2186,6 +2325,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let dir = Arc::clone(&self.dir);
         let spawn_reply_atom = atoms.intern("spawn_reply");
         let error_tag = reply_tag_det.clone();
+        let error_tag_bytes = error_tag.as_ref().map_or(0, estimate_detached_term_bytes);
         let send_error_reply = move |err_atom: u32| {
             if is_spawn_opt
                 || matches!(
@@ -2237,7 +2377,14 @@ impl CoreSubsystemHooks for NodeVmHooks {
             return Ok((req_ref_id, mon_opt));
         };
         let to = peer.clone();
-        self.on_connection(&peer, move |node| {
+        let bytes = [&group_leader, &wire_opts_det, &args_det]
+            .into_iter()
+            .chain(reply_tag_det.as_ref())
+            .chain(monitor_tag_det.as_ref())
+            .chain(trace_token.as_ref())
+            .map(estimate_detached_term_bytes)
+            .fold(error_tag_bytes, usize::saturating_add);
+        self.on_connection(&peer, bytes, move |node| {
             let requested = node.is_some_and(|n| {
                 n.spawn_request_with_policy(
                     &to,
@@ -2360,4 +2507,222 @@ fn posix_atom(error: &std::io::Error, atoms: &AtomTable) -> u32 {
         _ => "einval",
     };
     atoms.intern(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestIdentity(Mutex<VmIdentity>);
+
+    impl NodeVmIdentity for TestIdentity {
+        fn current(&self) -> VmIdentity {
+            lock_any(&self.0).clone()
+        }
+
+        fn adopt(&self, identity: VmIdentity) {
+            *lock_any(&self.0) = identity;
+        }
+    }
+
+    fn hooks() -> NodeVmHooks {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let identity = Arc::new(TestIdentity(Mutex::new(VmIdentity::new(
+            &atoms,
+            "nonode@nohost",
+            0,
+        ))));
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        NodeVmHooks::new(
+            NodeVmParts {
+                dir,
+                atoms,
+                nodes: Arc::new(NodeIdentityTable::new()),
+                identity,
+            },
+            None,
+            None,
+            tokio::runtime::Handle::try_current().ok(),
+        )
+    }
+
+    #[test]
+    fn monitor_disable_clears_all_exact_replay_subscriptions() {
+        let hooks = hooks();
+        let pid = RawWord::pid(1, 0);
+        let bare = CoreMonitorNodesOpts::bare();
+        let with_reason = CoreMonitorNodesOpts {
+            reason: true,
+            ..bare
+        };
+        hooks.dist.monitor_nodes(pid, true, bare).unwrap();
+        hooks.dist.monitor_nodes(pid, true, bare).unwrap();
+        hooks.dist.monitor_nodes(pid, true, with_reason).unwrap();
+        hooks.dist.monitor_nodes(pid, false, bare).unwrap();
+        assert_eq!(
+            lock_dist(&hooks.dist.state).node_monitors,
+            [(pid, with_reason)]
+        );
+    }
+
+    #[test]
+    fn offline_monitor_admission_is_bounded_and_reports_refusal() {
+        let hooks = hooks();
+        let pid = RawWord::pid(1, 0);
+        let atoms = &hooks.dist.atoms;
+        let heap = RegionOwner::with_capacity(8, 8);
+        let limit = crate::MAX_MONITOR_NODES_SUBS;
+        lock_dist(&hooks.dist.state)
+            .node_monitors
+            .resize(limit, (pid, CoreMonitorNodesOpts::bare()));
+        assert_eq!(
+            hooks.dist_monitor_nodes(pid, true, &[], &heap, atoms),
+            Err(atoms.intern("system_limit"))
+        );
+        assert_eq!(lock_dist(&hooks.dist.state).node_monitors.len(), limit);
+    }
+
+    #[tokio::test]
+    async fn stopping_distribution_invalidates_starting_only_state() {
+        let hooks = hooks();
+        let pid = RawWord::pid(1, 0);
+        lock_dist(&hooks.dist.state).starting = Some((pid, 1));
+        assert!(hooks.dist_stop());
+        assert!(lock_dist(&hooks.dist.state).starting.is_none());
+
+        lock_dist(&hooks.dist.state).starting = Some((pid, 2));
+        hooks
+            .dist
+            .finish_prepare(pid, 1, 0, false, Err(NodeStartError("retired".into())));
+        assert_eq!(lock_dist(&hooks.dist.state).starting, Some((pid, 2)));
+
+        hooks.abort_shutdown();
+        assert!(lock_dist(&hooks.dist.state).starting.is_none());
+
+        lock_dist(&hooks.dist.state).starting = Some((pid, 3));
+        assert_eq!(hooks.finish_shutdown().await, None);
+        assert!(lock_dist(&hooks.dist.state).starting.is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_callbacks_run_unlocked_and_keep_per_peer_order() {
+        let pending = Arc::new(Mutex::new(PendingConnections::default()));
+        let peer = NodeName::parse("peer@localhost").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let during = Arc::clone(&pending);
+        let to = peer.clone();
+        let marks = Arc::clone(&seen);
+        let first: OnConnection = Box::new(move |_| {
+            lock_any(&marks).push(1);
+            let mut pending = during.try_lock().expect("completion must release the map");
+            assert!(
+                pending.by_peer.contains_key(&to),
+                "the peer still owns its queue"
+            );
+            let third: OnConnection = Box::new(move |_| lock_any(&marks).push(3));
+            assert!(matches!(
+                pending.admit(&to, 1, third, PendingOperation::Callback),
+                ConnectionAdmission::Queued
+            ));
+        });
+        let marks = Arc::clone(&seen);
+        let second: OnConnection = Box::new(move |_| lock_any(&marks).push(2));
+        for op in [first, second] {
+            assert!(matches!(
+                lock_any(&pending).admit(&peer, 1, op, PendingOperation::Callback),
+                ConnectionAdmission::Queued
+            ));
+        }
+        PendingConnections::complete(&pending, &peer, None, &hooks().dir).await;
+        assert_eq!(*lock_any(&seen), [1, 2, 3]);
+        let pending = lock_any(&pending);
+        assert!(pending.by_peer.is_empty());
+        assert_eq!((pending.count, pending.bytes), (0, 0));
+    }
+
+    #[test]
+    fn pending_operations_share_count_and_byte_limits_across_peers() {
+        let mut pending = PendingConnections::default();
+        let a = NodeName::parse("a@localhost").unwrap();
+        let b = NodeName::parse("b@localhost").unwrap();
+        let callback = |()| PendingOperation::Callback(Box::new(|_| {}));
+        assert!(matches!(
+            pending.admit(&a, MAX_WIRE_FRAME_BYTES, (), callback),
+            ConnectionAdmission::Queued
+        ));
+        assert!(matches!(
+            pending.admit(&b, 1, (), callback),
+            ConnectionAdmission::Full(())
+        ));
+        for _ in 1..MAX_PEER_CMD_QUEUE {
+            assert!(matches!(
+                pending.admit(&a, 0, (), callback),
+                ConnectionAdmission::Queued
+            ));
+        }
+        assert!(matches!(
+            pending.admit(&b, 0, (), callback),
+            ConnectionAdmission::Full(())
+        ));
+        assert_eq!(pending.by_peer.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_full_pending_queue_suspends_and_wakes_a_sender() {
+        let hooks = hooks();
+        let peer = NodeName::parse("peer@localhost").unwrap();
+        let node = Arc::new(
+            CoreDreamNode::start(
+                NodeName::parse("local@localhost").unwrap(),
+                "cookie",
+                Arc::clone(&hooks.dist.atoms),
+                Arc::clone(&hooks.nodes_table),
+                Arc::clone(&hooks.dir),
+            )
+            .unwrap(),
+        );
+        let (sched, pid, slot_idx) = hooks.dir.reserve_pid_on(0);
+        let (_, other_pid, other_slot_idx) = hooks.dir.reserve_pid_on(0);
+        {
+            let mut pending = lock_any(&hooks.awaiting_connection);
+            for _ in 0..MAX_PEER_CMD_QUEUE {
+                assert!(matches!(
+                    pending.admit(&peer, 0, (), |()| PendingOperation::Callback(Box::new(
+                        |_| {}
+                    ))),
+                    ConnectionAdmission::Queued
+                ));
+            }
+        }
+        let send = || CorePeerCmd::RegSend {
+            from_local_pid: pid,
+            to_name_atom: 0,
+            payload: DetachedTerm::immediate(RawWord::small(1)),
+            trace_token: None,
+        };
+        assert_eq!(
+            hooks.send_remote(&node, &peer, other_pid, false, true, send()),
+            Ok("nosuspend")
+        );
+        assert_eq!(
+            hooks.send_remote(&node, &peer, pid, false, false, send()),
+            Err(ERR_SENDER_SUSPENDED)
+        );
+        PendingConnections::complete(&hooks.awaiting_connection, &peer, None, &hooks.dir).await;
+
+        let mut signals = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
+        let shard = &hooks.dir.shards[usize::from(sched)];
+        shard
+            .slot_arc(other_slot_idx)
+            .unwrap()
+            .drain_into(&mut signals);
+        assert!(signals.is_empty());
+        shard.slot_arc(slot_idx).unwrap().drain_into(&mut signals);
+        assert!(matches!(signals.as_slice(), [SignalEnvelope::PollHome]));
+    }
 }

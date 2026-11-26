@@ -542,6 +542,18 @@ result OTP actually returns.
   unsupported distribution control requests rather than freezing the caller for
   5 seconds. Exercised in the remote-shell PTY tests.
 
+- `net_kernel:monitor_nodes/1,2` returns `{error, system_limit}` when an
+  enable would exceed the VM's 65,536 retained subscriptions. Duplicate
+  enables count toward the limit, including while distribution is stopped.
+  OTP 29.1.2 tracks enable counts per process and option set without this
+  VM-wide ceiling (`erts/emulator/beam/dist.c`).
+
+- Pending distribution auto-connect operations share a budget of 4,096
+  operations and 256 MiB of estimated retained data across peers that are still
+  connecting. At the limit, sends suspend until capacity is released or return
+  `nosuspend` when requested. Links, monitors, exits, and spawn requests follow
+  the `noconnection` path. Exit signals go undelivered without a reply.
+
 - Blocking-pool / dirty-NIF admission saturation raises catchable
   `error:system_limit` rather than queuing unboundedly. When in-flight tasks on
   the blocking pool (used for `DirtyCpu`/`DirtyIo` Rustler NIFs and blocking

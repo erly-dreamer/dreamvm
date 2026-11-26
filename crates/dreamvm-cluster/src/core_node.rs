@@ -980,6 +980,21 @@ impl CorePeerHandle {
             }
         }
     }
+
+    async fn enqueue_pending_send(&self, cmd: CorePeerCmd) -> Result<(), CoreNodeError> {
+        let disconnected = || CoreNodeError::NotConnected {
+            peer: self.peer_name.clone(),
+        };
+        let permit = self.cmd_tx.reserve().await.map_err(|_| disconnected())?;
+        if self.is_closed() {
+            return Err(disconnected());
+        }
+        let est_bytes = estimate_cmd_bytes(&cmd);
+        self.pending_cmd_bytes
+            .fetch_add(est_bytes, Ordering::AcqRel);
+        permit.send(QueuedPeerCmd { est_bytes, cmd });
+        Ok(())
+    }
 }
 
 struct PeerShutdownReq {
@@ -998,7 +1013,7 @@ struct QueuedPeerCmd {
     cmd: CorePeerCmd,
 }
 
-fn estimate_detached_term_bytes(term: &DetachedTerm) -> usize {
+pub(crate) fn estimate_detached_term_bytes(term: &DetachedTerm) -> usize {
     match term {
         DetachedTerm::Immediate(_) => 16,
         DetachedTerm::InlineWords { len, .. } => {
@@ -1018,7 +1033,7 @@ fn estimate_detached_term_bytes(term: &DetachedTerm) -> usize {
     }
 }
 
-fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
+pub(crate) fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
     match cmd {
         CorePeerCmd::SendPid {
             payload,
@@ -1035,9 +1050,13 @@ fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
                 .saturating_add(tok_bytes)
                 .saturating_add(32)
         }
-        CorePeerCmd::AliasSend { payload, .. } => {
-            estimate_detached_term_bytes(payload).saturating_add(48)
-        }
+        CorePeerCmd::AliasSend {
+            payload,
+            trace_token,
+            ..
+        } => estimate_detached_term_bytes(payload)
+            .saturating_add(trace_token.as_ref().map_or(0, estimate_detached_term_bytes))
+            .saturating_add(48),
         CorePeerCmd::SpawnRequest {
             group_leader,
             opts_list,
@@ -1063,7 +1082,7 @@ fn estimate_cmd_bytes(cmd: &CorePeerCmd) -> usize {
     }
 }
 
-enum CorePeerCmd {
+pub(crate) enum CorePeerCmd {
     SendPid {
         from_local_pid: Option<RawWord>,
         to_slot: NodeSlot,
@@ -1868,6 +1887,19 @@ impl CoreSharedState {
         if inner_frames.is_empty() {
             return Ok(());
         }
+        let (handle, sender) = self.routed_tx_target(dst, sender_key_u64)?;
+        for inner in inner_frames {
+            let cmd = self.routed_tx_command(dst, sender_key_u64, sender, &inner)?;
+            handle.enqueue_with(cmd, admission)?;
+        }
+        Ok(())
+    }
+
+    fn routed_tx_target(
+        &self,
+        dst: &NodeName,
+        sender_key_u64: u64,
+    ) -> Result<(CorePeerHandle, SenderKey), CoreNodeError> {
         let cores = self.connected_core_peers();
         let Some(relay_core) = select_hub_relay(sender_key_u64, dst, &cores) else {
             return Err(CoreNodeError::NotConnected { peer: dst.clone() });
@@ -1880,34 +1912,32 @@ impl CoreSharedState {
             .filter(|e| !e.handle.is_closed())
             .map(|e| e.handle.clone())
             .ok_or_else(|| CoreNodeError::NotConnected { peer: dst.clone() })?;
-        let local = self.local_name();
-        let local_creation = self.local_creation();
-        let src_hash = hub_node_hash(local.as_str().as_bytes());
         let sender = SenderKey::Routed {
-            src_hash,
+            src_hash: hub_node_hash(self.local_name().as_str().as_bytes()),
             sender_key: sender_key_u64,
         };
-        for inner in inner_frames {
-            let wrapped = encode_hub_routed_body(
-                MAX_HUB_ROUTE_TTL,
-                local.as_str(),
-                local_creation,
-                dst.as_str(),
-                sender_key_u64,
-                &inner,
-            )
-            .ok_or(CoreNodeError::CoreDist(CoreDistErr::Encode(
-                EtfEncodeErr::SystemLimit,
-            )))?;
-            handle.enqueue_with(
-                CorePeerCmd::RawRoutedFrame {
-                    sender,
-                    body: wrapped,
-                },
-                admission,
-            )?;
-        }
-        Ok(())
+        Ok((handle, sender))
+    }
+
+    fn routed_tx_command(
+        &self,
+        dst: &NodeName,
+        sender_key_u64: u64,
+        sender: SenderKey,
+        inner: &[u8],
+    ) -> Result<CorePeerCmd, CoreNodeError> {
+        let body = encode_hub_routed_body(
+            MAX_HUB_ROUTE_TTL,
+            self.local_name().as_str(),
+            self.local_creation(),
+            dst.as_str(),
+            sender_key_u64,
+            inner,
+        )
+        .ok_or(CoreNodeError::CoreDist(CoreDistErr::Encode(
+            EtfEncodeErr::SystemLimit,
+        )))?;
+        Ok(CorePeerCmd::RawRoutedFrame { sender, body })
     }
 
     fn with_routed_peer_tx<F>(
@@ -1921,20 +1951,30 @@ impl CoreSharedState {
     where
         F: FnOnce(&mut CoreDistPeer) -> Result<(), CoreDistErr>,
     {
+        let frames = self.collect_routed_peer_tx(dst, hint_slot, f)?;
+        self.route_inner_frames(dst, sender_key_u64, frames, admission)
+    }
+
+    fn collect_routed_peer_tx<F>(
+        &self,
+        dst: &NodeName,
+        hint_slot: Option<NodeSlot>,
+        f: F,
+    ) -> Result<Vec<Vec<u8>>, CoreNodeError>
+    where
+        F: FnOnce(&mut CoreDistPeer) -> Result<(), CoreDistErr>,
+    {
         if self.connected_core_peers().is_empty() {
             return Err(CoreNodeError::NotConnected { peer: dst.clone() });
         }
-        let frames = {
-            let mut map = self.routed_peers.lock().unwrap_or_else(|e| e.into_inner());
-            let vp = self.ensure_routed_peer_entry(&mut map, dst, hint_slot);
-            f(vp)?;
-            let mut out = Vec::new();
-            while let Some((_, body)) = vp.pop_next_wire_parts() {
-                out.push(body);
-            }
-            out
-        };
-        self.route_inner_frames(dst, sender_key_u64, frames, admission)
+        let mut map = self.routed_peers.lock().unwrap_or_else(|e| e.into_inner());
+        let vp = self.ensure_routed_peer_entry(&mut map, dst, hint_slot);
+        f(vp)?;
+        let mut out = Vec::new();
+        while let Some((_, body)) = vp.pop_next_wire_parts() {
+            out.push(body);
+        }
+        Ok(out)
     }
 
     fn forward_hub_routed_on_core(
@@ -2297,18 +2337,29 @@ impl CoreDreamNode {
         Ok(connected)
     }
 
-    /// Suspends `pid` on the connection to `peer` while it is busy (OTP's
-    /// `busy_dist_port`), returning whether it did. The connection resumes it
-    /// with `PollHome` once it drains or goes down.
+    /// Suspends `pid` on its direct or relay connection to `peer` while it is
+    /// busy. The connection resumes it with `PollHome` once it drains or goes down.
     pub(crate) fn suspend_if_busy(&self, peer: &NodeName, pid: RawWord) -> bool {
-        self.get_peer_handle(peer)
-            .is_ok_and(|handle| handle.suspend_if_busy(pid))
+        self.sender_tx_handle(peer, pid)
+            .is_some_and(|handle| handle.suspend_if_busy(pid))
     }
 
-    /// Whether the connection to `peer` is busy.
-    pub(crate) fn is_busy(&self, peer: &NodeName) -> bool {
-        self.get_peer_handle(peer)
-            .is_ok_and(|handle| handle.is_busy())
+    /// Whether the direct or relay connection from `pid` to `peer` is busy.
+    pub(crate) fn is_busy(&self, peer: &NodeName, pid: RawWord) -> bool {
+        self.sender_tx_handle(peer, pid)
+            .is_some_and(|handle| handle.is_busy())
+    }
+
+    fn sender_tx_handle(&self, peer: &NodeName, pid: RawWord) -> Option<CorePeerHandle> {
+        self.peer_handle(peer).or_else(|| {
+            if !self.should_route_via_core(peer) {
+                return None;
+            }
+            self.shared
+                .routed_tx_target(peer, pid.0)
+                .ok()
+                .map(|(handle, _)| handle)
+        })
     }
 
     /// Local node name.
@@ -3564,82 +3615,150 @@ impl CoreDreamNode {
         trace_token: Option<DetachedTerm>,
         admission: TxAdmission,
     ) -> Result<(), CoreNodeError> {
-        self.send_detached_to_pid_from_with(
+        self.send_vm_command(
             peer,
-            None,
-            to_slot,
-            remote_id_serial,
-            payload,
-            trace_token,
+            CorePeerCmd::SendPid {
+                from_local_pid: None,
+                to_slot,
+                remote_id_serial,
+                payload,
+                trace_token,
+            },
             admission,
         )
     }
 
-    /// Sender-attributed [`Self::send_detached_to_pid`] with an explicit [`TxAdmission`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn send_detached_to_pid_from_with(
+    pub(crate) fn send_vm_command(
         &self,
         peer: &NodeName,
-        from_local_pid: Option<RawWord>,
-        to_slot: NodeSlot,
-        remote_id_serial: u64,
-        payload: DetachedTerm,
-        trace_token: Option<DetachedTerm>,
+        cmd: CorePeerCmd,
         admission: TxAdmission,
     ) -> Result<(), CoreNodeError> {
         match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_with(
-                CorePeerCmd::SendPid {
-                    from_local_pid,
-                    to_slot,
-                    remote_id_serial,
-                    payload,
-                    trace_token,
-                },
-                admission,
-            ),
+            Ok(handle) => handle.enqueue_with(cmd, admission),
             Err(_) if self.should_route_via_core(peer) => {
-                let sender_key_u64 = from_local_pid.map_or(0, |p| p.0);
-                let sender = from_local_pid.map_or(SenderKey::Anonymous, |p| SenderKey::Pid(p.0));
-                let atoms = &self.shared.atoms;
-                let nodes = &self.shared.nodes;
-                self.shared.with_routed_peer_tx(
-                    peer,
-                    Some(to_slot),
-                    sender_key_u64,
-                    admission,
-                    |vp| {
-                        with_detached_term_read(&payload, |pay_tr, pay_w| match trace_token {
-                            None => vp.send_dop_send_ext_pid_detached_from(
-                                sender,
-                                pay_tr,
-                                to_slot,
-                                remote_id_serial,
-                                pay_w,
-                                None,
-                                atoms,
-                                nodes,
-                            ),
-                            Some(ref tok_term) => {
-                                with_detached_term_read(tok_term, |tok_tr, tok_w| {
-                                    vp.send_dop_send_ext_pid_detached_from(
-                                        sender,
-                                        pay_tr,
-                                        to_slot,
-                                        remote_id_serial,
-                                        pay_w,
-                                        Some((tok_tr, tok_w)),
-                                        atoms,
-                                        nodes,
-                                    )
-                                })
-                            }
-                        })
-                    },
-                )
+                let (sender_key, frames) = self.encode_routed_vm_send(peer, &cmd)?;
+                self.shared
+                    .route_inner_frames(peer, sender_key, frames, admission)
             }
             Err(err) => Err(err),
         }
+    }
+
+    pub(crate) async fn send_pending_vm_command(
+        &self,
+        peer: &NodeName,
+        cmd: CorePeerCmd,
+    ) -> Result<(), CoreNodeError> {
+        match self.get_peer_handle(peer) {
+            Ok(handle) => handle.enqueue_pending_send(cmd).await,
+            Err(_) if self.should_route_via_core(peer) => {
+                let (sender_key, frames) = self.encode_routed_vm_send(peer, &cmd)?;
+                drop(cmd);
+                if frames.is_empty() {
+                    return Ok(());
+                }
+                let (handle, sender) = self.shared.routed_tx_target(peer, sender_key)?;
+                for inner in frames {
+                    let cmd = self
+                        .shared
+                        .routed_tx_command(peer, sender_key, sender, &inner)?;
+                    handle.enqueue_pending_send(cmd).await?;
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn encode_routed_vm_send(
+        &self,
+        peer: &NodeName,
+        cmd: &CorePeerCmd,
+    ) -> Result<(u64, Vec<Vec<u8>>), CoreNodeError> {
+        let (from, slot, payload, token) = match cmd {
+            CorePeerCmd::SendPid {
+                from_local_pid,
+                to_slot,
+                payload,
+                trace_token,
+                ..
+            } => (*from_local_pid, Some(*to_slot), payload, trace_token),
+            CorePeerCmd::RegSend {
+                from_local_pid,
+                payload,
+                trace_token,
+                ..
+            } => (Some(*from_local_pid), None, payload, trace_token),
+            CorePeerCmd::AliasSend {
+                from_local_pid,
+                remote_alias_ref,
+                payload,
+                trace_token,
+            } => (
+                Some(*from_local_pid),
+                Some(remote_alias_ref.node_slot),
+                payload,
+                trace_token,
+            ),
+            _ => unreachable!("only message sends use routed VM send admission"),
+        };
+        let atoms = &self.shared.atoms;
+        let nodes = &self.shared.nodes;
+        let sender = from.map_or(SenderKey::Anonymous, |pid| SenderKey::Pid(pid.0));
+        let frames = self.shared.collect_routed_peer_tx(peer, slot, |vp| {
+            with_detached_term_read(payload, |read, root| {
+                let mut encode = |token: Option<(&TurnRead<'_, '_>, RawWord)>| match *cmd {
+                    CorePeerCmd::SendPid {
+                        to_slot,
+                        remote_id_serial,
+                        ..
+                    } => vp.send_dop_send_ext_pid_detached_from(
+                        sender,
+                        read,
+                        to_slot,
+                        remote_id_serial,
+                        root,
+                        token,
+                        atoms,
+                        nodes,
+                    ),
+                    CorePeerCmd::RegSend {
+                        from_local_pid,
+                        to_name_atom,
+                        ..
+                    } => vp.send_dop_reg_send_turn_read(
+                        read,
+                        from_local_pid,
+                        to_name_atom,
+                        root,
+                        token,
+                        atoms,
+                        nodes,
+                    ),
+                    CorePeerCmd::AliasSend {
+                        from_local_pid,
+                        remote_alias_ref,
+                        ..
+                    } => vp.send_dop_alias_send_turn_read(
+                        read,
+                        from_local_pid,
+                        remote_alias_ref,
+                        root,
+                        token,
+                        atoms,
+                        nodes,
+                    ),
+                    _ => unreachable!("only message sends use routed VM send admission"),
+                };
+                if let Some(token) = token {
+                    with_detached_term_read(token, |read, root| encode(Some((read, root))))
+                } else {
+                    encode(None)
+                }
+            })
+        })?;
+        Ok((from.map_or(0, |pid| pid.0), frames))
     }
 
     /// Sends a term from `src` (`TurnRead` / `&HeapMut`) to a remote PID (`DOP_SEND`).
@@ -3675,69 +3794,16 @@ impl CoreDreamNode {
         payload: DetachedTerm,
         trace_token: Option<DetachedTerm>,
     ) -> Result<(), CoreNodeError> {
-        self.reg_send_detached_with(
+        self.send_vm_command(
             peer,
-            from_local_pid,
-            to_name_atom,
-            payload,
-            trace_token,
+            CorePeerCmd::RegSend {
+                from_local_pid,
+                to_name_atom,
+                payload,
+                trace_token,
+            },
             TxAdmission::Refuse,
         )
-    }
-
-    /// [`Self::reg_send_detached`] with an explicit [`TxAdmission`].
-    pub(crate) fn reg_send_detached_with(
-        &self,
-        peer: &NodeName,
-        from_local_pid: RawWord,
-        to_name_atom: u32,
-        payload: DetachedTerm,
-        trace_token: Option<DetachedTerm>,
-        admission: TxAdmission,
-    ) -> Result<(), CoreNodeError> {
-        match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_with(
-                CorePeerCmd::RegSend {
-                    from_local_pid,
-                    to_name_atom,
-                    payload,
-                    trace_token,
-                },
-                admission,
-            ),
-            Err(_) if self.should_route_via_core(peer) => {
-                let atoms = &self.shared.atoms;
-                let nodes = &self.shared.nodes;
-                self.shared
-                    .with_routed_peer_tx(peer, None, from_local_pid.0, admission, |vp| {
-                        with_detached_term_read(&payload, |pay_tr, pay_w| match trace_token {
-                            None => vp.send_dop_reg_send_turn_read(
-                                pay_tr,
-                                from_local_pid,
-                                to_name_atom,
-                                pay_w,
-                                None,
-                                atoms,
-                                nodes,
-                            ),
-                            Some(ref tok_term) => {
-                                with_detached_term_read(tok_term, |tok_tr, tok_w| {
-                                    vp.send_dop_reg_send_turn_read(
-                                        pay_tr,
-                                        from_local_pid,
-                                        to_name_atom,
-                                        pay_w,
-                                        Some((tok_tr, tok_w)),
-                                        atoms,
-                                        nodes,
-                                    )
-                                })
-                            }
-                        })
-                    })
-            }
-            Err(err) => Err(err),
-        }
     }
 
     /// Sends a term from `src` (`TurnRead` / `&HeapMut`) to `{RegName, Peer}` (`DOP_REG_SEND`).
@@ -4090,74 +4156,16 @@ impl CoreDreamNode {
         payload: DetachedTerm,
         trace_token: Option<DetachedTerm>,
     ) -> Result<(), CoreNodeError> {
-        self.alias_send_with(
+        self.send_vm_command(
             peer,
-            from_local_pid,
-            remote_alias_ref,
-            payload,
-            trace_token,
+            CorePeerCmd::AliasSend {
+                from_local_pid,
+                remote_alias_ref,
+                payload,
+                trace_token,
+            },
             TxAdmission::Refuse,
         )
-    }
-
-    /// [`Self::alias_send`] with an explicit [`TxAdmission`].
-    pub(crate) fn alias_send_with(
-        &self,
-        peer: &NodeName,
-        from_local_pid: RawWord,
-        remote_alias_ref: RemoteWireRef,
-        payload: DetachedTerm,
-        trace_token: Option<DetachedTerm>,
-        admission: TxAdmission,
-    ) -> Result<(), CoreNodeError> {
-        match self.get_peer_handle(peer) {
-            Ok(handle) => handle.enqueue_with(
-                CorePeerCmd::AliasSend {
-                    from_local_pid,
-                    remote_alias_ref,
-                    payload,
-                    trace_token,
-                },
-                admission,
-            ),
-            Err(_) if self.should_route_via_core(peer) => {
-                let atoms = &self.shared.atoms;
-                let nodes = &self.shared.nodes;
-                self.shared.with_routed_peer_tx(
-                    peer,
-                    Some(remote_alias_ref.node_slot),
-                    from_local_pid.0,
-                    admission,
-                    |vp| {
-                        with_detached_term_read(&payload, |pay_tr, pay_w| match trace_token {
-                            None => vp.send_dop_alias_send_turn_read(
-                                pay_tr,
-                                from_local_pid,
-                                remote_alias_ref,
-                                pay_w,
-                                None,
-                                atoms,
-                                nodes,
-                            ),
-                            Some(ref tok_term) => {
-                                with_detached_term_read(tok_term, |tok_tr, tok_w| {
-                                    vp.send_dop_alias_send_turn_read(
-                                        pay_tr,
-                                        from_local_pid,
-                                        remote_alias_ref,
-                                        pay_w,
-                                        Some((tok_tr, tok_w)),
-                                        atoms,
-                                        nodes,
-                                    )
-                                })
-                            }
-                        })
-                    },
-                )
-            }
-            Err(err) => Err(err),
-        }
     }
 
     /// Sends `DOP_SPAWN_REQUEST (29)` while recording caller-local `{reply, ...}`,
@@ -7503,6 +7511,51 @@ fn build_node_lifecycle_term(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn pending_send_retains_its_command_until_the_peer_has_capacity() {
+        let peer = NodeName::parse("peer@localhost").unwrap();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let handle = CorePeerHandle {
+            peer_name: peer,
+            connection_id: 1,
+            peer_slot: NodeSlot(1),
+            peer_creation: 4,
+            direction: CorePeerDirection::Outbound,
+            visible: true,
+            negotiated_dflags: DFlags::default(),
+            max_tx_queue_bytes: usize::MAX,
+            wire_tx_bytes: Arc::default(),
+            pending_cmd_bytes: Arc::default(),
+            closed: Arc::default(),
+            cmd_tx,
+            busy_senders: Arc::default(),
+            #[cfg(feature = "quic")]
+            quic_stats: None,
+        };
+        let send = |value| CorePeerCmd::RegSend {
+            from_local_pid: RawWord::pid(1, 0),
+            to_name_atom: 0,
+            payload: DetachedTerm::immediate(RawWord::small(value)),
+            trace_token: None,
+        };
+        assert!(!handle.is_busy());
+        handle.enqueue_with(send(1), TxAdmission::Admit).unwrap();
+        assert!(handle.is_busy());
+        let pending = handle.enqueue_pending_send(send(2));
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("a full channel cannot take ownership yet"),
+            () = std::future::ready(()) => {},
+        }
+        assert!(cmd_rx.try_recv().is_ok());
+        pending.await.unwrap();
+        assert!(matches!(cmd_rx.try_recv().unwrap().cmd,
+            CorePeerCmd::RegSend { payload: DetachedTerm::Immediate(value), .. } if value == RawWord::small(2)
+        ));
+        assert!(!handle.is_busy());
+    }
+
     fn test_node(name: &str) -> CoreDreamNode {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let dir = PidSlotDirectory::new(
@@ -7519,6 +7572,59 @@ mod tests {
             dir,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn full_hub_relay_channel_is_busy_and_suspends_the_sender() {
+        let relay = NodeName::parse("core@localhost").unwrap();
+        let target = NodeName::parse("worker_b@localhost").unwrap();
+        let node = test_node("worker_a@localhost")
+            .with_topology(TopologyPolicy::hub_worker([relay.clone()], 1));
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let handle = CorePeerHandle {
+            peer_name: relay.clone(),
+            connection_id: 1,
+            peer_slot: NodeSlot(1),
+            peer_creation: 4,
+            direction: CorePeerDirection::Outbound,
+            visible: true,
+            negotiated_dflags: DFlags::default(),
+            max_tx_queue_bytes: usize::MAX,
+            wire_tx_bytes: Arc::default(),
+            pending_cmd_bytes: Arc::default(),
+            closed: Arc::default(),
+            cmd_tx,
+            busy_senders: Arc::default(),
+            #[cfg(feature = "quic")]
+            quic_stats: None,
+        };
+        handle
+            .enqueue_with(
+                CorePeerCmd::RawRoutedFrame {
+                    sender: SenderKey::Anonymous,
+                    body: vec![],
+                },
+                TxAdmission::Admit,
+            )
+            .unwrap();
+        node.shared.peers.lock().unwrap().insert(
+            relay,
+            PeerPoolEntry {
+                handle: handle.clone(),
+                shutdown_tx: None,
+                task: None,
+            },
+        );
+        assert!(node.get_peer_handle(&target).is_err());
+        let pid = RawWord::pid(1, 0);
+        assert_eq!(
+            (
+                node.is_busy(&target, pid),
+                node.suspend_if_busy(&target, pid)
+            ),
+            (true, true)
+        );
+        assert_eq!(handle.busy_senders.lock().unwrap().as_slice(), [pid]);
     }
 
     #[tokio::test]
