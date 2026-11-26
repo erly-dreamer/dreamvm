@@ -456,6 +456,25 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
             if !matches!(&elems[0], Term::Atom(a) if a.as_str() == "attribute") {
                 continue;
             }
+            let kind = match &elems[2] {
+                Term::Atom(a) => a.as_str(),
+                // A non-atom kind is not a shape this decoder consumes;
+                // the unknown-kind skip policy applies before any
+                // payload or annotation interpretation.
+                _ => continue,
+            };
+            // Skip the forms this pass does not decode *before*
+            // interpreting the annotation: unknown kinds are
+            // forward-compat skips, and export_type /
+            // optional_callbacks payloads were already consumed (and
+            // validated) in pass one. OTP's general annotation model
+            // admits non-integer annotations (`erl_anno.erl:181-208`),
+            // so validating the location of a skipped record would
+            // reject metadata the declared policy accepts.
+            match kind {
+                "spec" | "type" | "opaque" | "callback" => {}
+                _ => continue,
+            }
             let line = match &elems[1] {
                 Term::SmallInteger(n) => u32::from(*n),
                 Term::Integer(n) if *n >= 0 => {
@@ -470,10 +489,6 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
                         payload: describe(other),
                     });
                 }
-            };
-            let kind = match &elems[2] {
-                Term::Atom(a) => a.as_str(),
-                _ => continue,
             };
             let payload = elems[3].clone();
 
@@ -496,10 +511,10 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
                 "callback" => {
                     callbacks.push(decode_callback(payload, line)?);
                 }
-                // export_type and optional_callbacks: consumed in pass 1.
-                "export_type" | "optional_callbacks" => {}
-                // Any other unknown kind: skip (forward-compat).
-                _ => {}
+                // export_type, optional_callbacks, and every unknown
+                // kind were already skipped before annotation
+                // interpretation.
+                _ => unreachable!("kind pre-filter admits only decoded kinds"),
             }
         }
     }

@@ -1087,3 +1087,75 @@ fn struct_field_with_required_false_is_not_enforce_key() {
         "field with required=false should NOT be in enforce_keys"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Unknown attribute kinds skip before annotation interpretation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_specs_attribute_kind_with_non_integer_anno_is_skipped() {
+    // The declared unknown-kind policy is a forward-compat skip. OTP's
+    // general annotation model admits non-integer annotations
+    // (erl_anno.erl:181-208), so an unrecognised attribute form whose
+    // location is, say, a {line, column} tuple must be skipped rather
+    // than failing the whole specs decode. A valid spec in the same
+    // list must still decode.
+    let spec_form = tuple(vec![
+        atom("attribute"),
+        u32_term(5),
+        atom("spec"),
+        tuple(vec![
+            tuple(vec![atom("foo"), u32_term(1)]),
+            list(vec![atom("any")]),
+        ]),
+    ]);
+    let unknown_kind_bad_anno = tuple(vec![
+        atom("attribute"),
+        // A non-integer annotation (a {line, col} tuple shape).
+        tuple(vec![u32_term(7), u32_term(3)]),
+        atom("some_future_kind"),
+        atom("payload"),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(
+        meta,
+        list(vec![unknown_kind_bad_anno, spec_form]),
+        Atom::known("elixir_v1"),
+    )
+    .expect("unknown kind with non-integer anno must be skipped");
+    assert_eq!(dbgi.specs.len(), 1, "the known spec form must still decode");
+    assert_eq!(dbgi.specs[0].name.as_str(), "foo");
+}
+
+#[test]
+fn consumed_in_pass_one_kinds_skip_line_validation_in_pass_two() {
+    // export_type and optional_callbacks payloads are consumed (and
+    // validated) in pass one; pass two must skip their records without
+    // interpreting the annotation, so a non-integer line on such a
+    // form does not fail the decode.
+    let export_type_form = tuple(vec![
+        atom("attribute"),
+        tuple(vec![u32_term(2), u32_term(0)]),
+        atom("export_type"),
+        list(vec![tuple(vec![atom("pub_t"), u32_term(0)])]),
+    ]);
+    let type_form = tuple(vec![
+        atom("attribute"),
+        u32_term(4),
+        atom("type"),
+        tuple(vec![atom("pub_t"), atom("any"), nil_term()]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(
+        meta,
+        list(vec![export_type_form, type_form]),
+        Atom::known("elixir_v1"),
+    )
+    .expect("export_type with non-integer anno must be skipped in pass two");
+    assert_eq!(dbgi.types.len(), 1);
+    assert!(
+        matches!(dbgi.types[0].visibility, erly_syntax::elixir_dbgi::TypeVisibility::Type),
+        "the export_type payload must still classify pub_t as public, got {:?}",
+        dbgi.types[0].visibility
+    );
+}
