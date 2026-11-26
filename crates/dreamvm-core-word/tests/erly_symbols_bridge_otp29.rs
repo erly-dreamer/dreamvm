@@ -175,6 +175,14 @@ fn node_name_bridge_roundtrips_and_validates() {
         resolve_erly_node(&nodes, NodeSlot(999)),
         Err(BridgeError::UnknownNodeSlot)
     );
+
+    // A raw name stored through the unchecked table API maps to
+    // `InvalidNodeName` on resolve.
+    let raw = nodes.intern("not a node name", 1);
+    assert_eq!(
+        resolve_erly_node(&nodes, raw),
+        Err(BridgeError::InvalidNodeName)
+    );
 }
 
 #[test]
@@ -455,12 +463,28 @@ fn mfa_bridge_roundtrips_and_validates_arity() {
         raw_to_erly_mfa(&atoms, bad_arity),
         Err(BridgeError::ExpectedSmallArity)
     );
+
+    // A non-small arity word and a small above `u32`'s range refuse too.
+    for arity in [RawWord::atom(0), RawWord::small(1 << 32)] {
+        assert_eq!(
+            raw_to_erly_mfa(
+                &atoms,
+                RawMfa {
+                    module: raw.module,
+                    function: raw.function,
+                    arity,
+                }
+            ),
+            Err(BridgeError::ExpectedSmallArity)
+        );
+    }
 }
 
 /// OTP pid references (aliases) carry five ids; the wide layout keeps all of them,
 /// and references equal by OTP's rule (missing ids are zero) decode to equal parts.
+/// This test asserts the word-layout projections directly.
 #[test]
-fn external_reference_layouts_keep_every_id_and_compare_by_value() {
+fn external_reference_layouts_keep_every_id_and_equal_parts_decode_equal() {
     use dreamvm_core_word::NodeSlot;
     use dreamvm_core_word::erly_bridge::{
         external_id_words, external_ref_parts, external_ref_words,

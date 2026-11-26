@@ -24,18 +24,19 @@ fn requests_are_validated_like_erl_and_reported_unchanged() {
 fn a_full_table_rejects_only_new_atoms() {
     let limit = AtomLimit::from_request(8_193).unwrap();
     let atoms = AtomTable::with_limit(limit);
-    let mut created = Vec::new();
-    let mut n = 0u32;
-    while atoms.count() < 8_193 {
-        created.push(atoms.try_intern(&format!("fill_{n}")).unwrap());
-        n += 1;
+    assert_eq!(atoms.count(), 48);
+    // Exactly `capacity - 48` admissions fit; the loop bound is the declared
+    // capacity, not an observed count.
+    let fill_0 = atoms.try_intern("fill_0").unwrap();
+    for n in 1..(8_193 - 48) {
+        atoms.try_intern(&format!("fill_{n}")).unwrap();
     }
     assert_eq!(atoms.count() as u64, limit.capacity());
 
     let full = AtomTableFull { limit: 8_193 };
     assert_eq!(atoms.try_intern("one_too_many"), Err(full));
     assert_eq!(atoms.count(), 8_193, "a rejected atom is not added");
-    assert_eq!(atoms.try_intern("fill_0"), Ok(created[0]));
+    assert_eq!(atoms.try_intern("fill_0"), Ok(fill_0));
     assert_eq!(atoms.try_intern("ok"), Ok(atoms.intern("ok")));
 
     let vm_name = atoms.intern("vm_defined_after_full");
