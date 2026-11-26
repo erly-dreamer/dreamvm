@@ -54,7 +54,7 @@ impl PipeWaker {
     /// Construct a `PipeWaker` from an `Arc<OwnedFd>` write-end reference.
     ///
     /// Used by adapter modules that hold the write end themselves
-    /// (e.g. [`crate::blocking::tls`]).
+    /// (e.g. `crate::blocking::tls`).
     pub fn from_tx(tx: Arc<OwnedFd>) -> Self {
         Self { tx }
     }

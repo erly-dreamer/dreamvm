@@ -100,8 +100,8 @@
 //!
 //! - [`crate::rpc`] - the sans-io codec this crate drives. Use it directly
 //!   if you drive your own transport.
-//! - [`crate::tokio::rpc`] - the async sibling of this module for tokio
-//!   runtimes.
+//! - `crate::tokio::rpc` - the async sibling of this module for tokio
+//!   runtimes (requires `feature = "tokio"`).
 //! - [`crate::blocking`] - the dist connection this module drives
 //!   over by default (the `DistConnection` adapter and `ConnectOptions`).
 //!

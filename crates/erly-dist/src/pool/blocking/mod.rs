@@ -83,7 +83,7 @@
 //! The pool is generic over [`Adapter`]. The connector closure you supply
 //! decides the concrete transport (plaintext TCP via
 //! [`crate::blocking::DistConnection`], TLS via
-//! [`crate::blocking::tls::TlsDistConnection`], or a custom adapter you
+//! `crate::blocking::tls::TlsDistConnection`, or a custom adapter you
 //! bring).
 //!
 //! ## Main entry points
@@ -106,12 +106,12 @@
 //!
 //! ## Related modules
 //!
-//! - [`crate::pool::tokio`] - async sibling that drives each peer in its
+//! - `crate::pool::tokio` - async sibling that drives each peer in its
 //!   own tokio task with the same public surface.
 //! - [`crate::pool`] - shared config, event, snapshot, and result types.
 //! - [`crate`] - the `Adapter` trait and distribution protocol types.
 //! - [`crate::blocking`] - the plaintext TCP adapter most connectors use;
-//!   [`crate::blocking::tls`] for TLS.
+//!   `crate::blocking::tls` for TLS.
 //!
 //! ## Runtime stance
 //!

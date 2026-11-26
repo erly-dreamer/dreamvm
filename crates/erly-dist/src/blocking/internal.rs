@@ -63,7 +63,7 @@ const POLL_SLICE_MIN: Duration = Duration::from_millis(1);
 /// non-blocking mode would break the untimed [`accept`](TcpListener::accept)
 /// entry point's contract on the next call.
 ///
-/// `pub` so the sibling TLS adapter ([`crate::blocking::tls`]) shares one
+/// `pub` so the sibling TLS adapter (`crate::blocking::tls`) shares one
 /// implementation rather than copying the loop.
 pub fn accept_before_deadline(
     listener: &TcpListener,
@@ -137,7 +137,7 @@ fn accept_before_deadline_loop<T>(
 /// can land there. `poll` has no such ceiling.
 ///
 /// `pub` because it is how a non-blocking socket waits: sibling adapters
-/// ([`crate::blocking::tls`]) need the same bounded wait to drain a peer's
+/// (`crate::blocking::tls`) need the same bounded wait to drain a peer's
 /// `close_notify` without a `SO_RCVTIMEO` round trip.
 pub fn wait_readable_until(fd: BorrowedFd<'_>, deadline: Instant) -> io::Result<bool> {
     wait_until(fd, nix::poll::PollFlags::POLLIN, deadline)
@@ -235,7 +235,7 @@ pub(crate) fn acceptor_pre_read_err(e: io::Error) -> DistBlockingError {
 /// deadline fires. `driver.rs` therefore matches `WouldBlock` explicitly and
 /// lets `TimedOut` fall through to the fatal arm.
 ///
-/// `pub` so sibling adapter modules ([`crate::blocking::tls`], ...)
+/// `pub` so sibling adapter modules (`crate::blocking::tls`, ...)
 /// can reuse the same classification rather than copying it per-crate.
 /// Sibling crates inherit this contract.
 pub fn is_timeout_error(e: &io::Error) -> bool {

@@ -66,8 +66,8 @@
 //!
 //! - [`crate`] - the sans-io distribution codec. Use it directly to
 //!   drive your own transport.
-//! - [`crate::blocking::tls`] - TLS sibling built on the same driver over
-//!   rustls.
+//! - `crate::blocking::tls` - TLS sibling built on the same driver over
+//!   rustls (requires `feature = "tls"`).
 //! - `erly_epmd::blocking` - EPMD client used for node lookup and
 //!   registration.
 //!

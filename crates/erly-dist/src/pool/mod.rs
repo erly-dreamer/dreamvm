@@ -52,10 +52,10 @@
 //!
 //! ## Related crates
 //!
-//! - [`crate::pool::blocking`] - thread-per-peer pool that drives a
-//!   dist connection on each peer's OS thread.
-//! - [`crate::pool::tokio`] - tokio sibling that drives each peer in
-//!   its own task.
+//! - `crate::pool::blocking` - thread-per-peer pool that drives a
+//!   dist connection on each peer's OS thread (requires `feature = "blocking"`).
+//! - `crate::pool::tokio` - tokio sibling that drives each peer in
+//!   its own task (requires `feature = "tokio"`).
 //! - `erly-symbols` - provides `NodeName`, carried by several types
 //!   here.
 //!
