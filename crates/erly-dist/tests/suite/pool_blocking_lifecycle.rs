@@ -537,6 +537,23 @@ fn fan_out_empty_pool() {
     assert!(result.skipped.is_empty());
 }
 
+/// A budget too large for the platform's `Instant` representation must
+/// behave as "effectively unbounded", not panic the coordinator.
+#[test]
+fn fan_out_tolerates_an_unrepresentable_deadline() {
+    let mut pool = pool_from_list(vec![Ok(healthy_adapter())], ReconnectPolicy::None);
+    let n = node("huge-budget@127.0.0.1");
+    pool.add_peer(n.clone());
+    wait_for_event(&mut pool, is_peer_up, BUDGET);
+
+    let result: FanOutResult<u32, FanOutError> =
+        pool.fan_out(|_node, _adapter, _rpc| 42u32, Duration::MAX);
+
+    assert_eq!(result.successes, vec![(n, 42)]);
+    assert!(result.failures.is_empty());
+    assert!(result.skipped.is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // with_peer
 // ---------------------------------------------------------------------------

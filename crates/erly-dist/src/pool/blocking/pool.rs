@@ -714,10 +714,9 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         };
         let start_for_thread = start;
 
-        let worker =
-            thread::Builder::new()
-                .name(format!("pool-{}", node))
-                .spawn(move || {
+        let worker = thread::Builder::new()
+            .name(format!("pool-{}", node))
+            .spawn(move || {
                     // `AssertUnwindSafe` is justified here: the captured state
                     // (Arc'd connector/probe, LocalCaller, crossbeam Sender/Receiver,
                     // PoolConfig) is logically safe to use after a panic in another
@@ -862,8 +861,44 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                             at: Instant::now(),
                         });
                     }
-                })
-                .expect("failed to spawn pool worker thread");
+                });
+        let Ok(worker) = worker else {
+            // The OS refused to start the worker thread (thread or fd
+            // exhaustion). Register the peer as `Failed` with the typed
+            // source instead of panicking the coordinator mid-registration;
+            // `add_peer` can re-arm it once resources allow.
+            let error = ConnectError::new(worker.unwrap_err());
+            let snapshot = PeerSnapshot {
+                node: node.clone(),
+                state: PeerState::Failed {
+                    since: Instant::now(),
+                    last_error: PeerFailure::Connect(error.clone()),
+                },
+                connected_at: None,
+                failure_count: initial_failure_count,
+            };
+            if !self.peer_order.contains(&node) {
+                self.peer_order.push(node.clone());
+            }
+            self.peers.insert(
+                node.clone(),
+                PeerHandle {
+                    cmd_tx,
+                    worker: None,
+                    waker,
+                    reconnect,
+                    snapshot,
+                    generation,
+                },
+            );
+            self.push_event(PoolEvent::ReconnectFailed {
+                node: node.clone(),
+                attempt: 1,
+                error,
+                at: Instant::now(),
+            });
+            return;
+        };
 
         let snapshot = PeerSnapshot {
             node: node.clone(),
@@ -891,7 +926,11 @@ impl<A: Adapter + Send + 'static> Pool<A> {
 
     fn stop_peer_worker(&mut self, node: &NodeName) {
         if let Some(mut handle) = self.peers.remove(node) {
-            let _ = handle.cmd_tx.send(PeerCmd::Shutdown);
+            // `try_send`, never a blocking send: a worker stuck in a callback
+            // or connector cannot drain its channel, and dropping this handle
+            // at the end of the call disconnects the channel regardless, so
+            // the worker still exits at its next channel access.
+            let _ = handle.cmd_tx.try_send(PeerCmd::Shutdown);
             handle.wake();
             if let Some(worker) = handle.worker.take() {
                 let deadline = Instant::now() + WORKER_SHUTDOWN_TIMEOUT;
@@ -971,7 +1010,11 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     ///
     /// Takes a snapshot of `Up` peers at call time (lexicographic order).
     /// Dispatches the closure to each peer's worker thread in parallel.
-    /// Collects results with `per_peer_timeout` as the per-peer budget.
+    /// Collects results with `per_peer_timeout` as the per-peer budget: an
+    /// operation counts as completed only if its closure returned before the
+    /// deadline, and a result that lands later is reported as
+    /// [`FanOutError::Timeout`]. A worker that cannot accept the dispatched
+    /// operation within the call's budget is reported the same way.
     ///
     /// The closure receives `(&NodeName, &mut A, &mut Rpc)`. The node name is
     /// included so callers can look up per-peer state inside the closure
@@ -995,7 +1038,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         R: Send + 'static,
     {
         self.drain_worker_events(Duration::ZERO);
-        let deadline = Instant::now() + per_peer_timeout;
+        let deadline = deadline_after(per_peer_timeout);
         let wait_connecting = self.config.fan_out_wait_connecting;
 
         let mut sorted: Vec<NodeName> = self.peer_order.clone();
@@ -1020,7 +1063,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         }
 
         // Dispatch to each Up peer's worker.
-        let mut reply_rxs: Vec<(NodeName, Receiver<R>)> = Vec::with_capacity(up_peers.len());
+        let mut reply_rxs: Vec<(NodeName, Receiver<(Instant, R)>)> = Vec::with_capacity(up_peers.len());
         let mut failures: Vec<(NodeName, FanOutError)> = Vec::new();
 
         for node in up_peers {
@@ -1075,13 +1118,21 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             skipped.push((node, reason));
         }
 
-        // Collect results respecting per_peer_timeout.
+        // Collect results respecting per_peer_timeout. A queued reply whose
+        // closure completed after the deadline is a timeout: the timestamp
+        // travels with the result because the receive order cannot tell a
+        // late completion from an on-time one once the deadline has passed.
         let mut successes: Vec<(NodeName, R)> = Vec::with_capacity(reply_rxs.len());
 
         for (node, rx) in reply_rxs {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(remaining) {
-                Ok(r) => successes.push((node, r)),
+                Ok((completed_at, r)) if completed_at <= deadline => {
+                    successes.push((node, r));
+                }
+                Ok((_, _)) => {
+                    failures.push((node, FanOutError::Timeout));
+                }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                     failures.push((node, FanOutError::Timeout));
                 }
@@ -1106,7 +1157,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         &mut self,
         node: NodeName,
         op: &F,
-        reply_rxs: &mut Vec<(NodeName, Receiver<R>)>,
+        reply_rxs: &mut Vec<(NodeName, Receiver<(Instant, R)>)>,
         failures: &mut Vec<(NodeName, FanOutError)>,
     ) where
         F: Fn(&NodeName, &mut A, &mut Rpc) -> R + Send + Sync + Clone + 'static,
@@ -1117,16 +1168,21 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             return;
         };
 
-        let (reply_tx, reply_rx) = bounded::<R>(1);
+        let (reply_tx, reply_rx) = bounded::<(Instant, R)>(1);
         let op = op.clone();
         let closure_node = node.clone();
         let cmd = PeerCmd::WithAdapter(Box::new(move |adapter: &mut A, rpc: &mut Rpc| {
             let result = op(&closure_node, adapter, rpc);
-            let _ = reply_tx.send(result);
+            // Stamp the completion time so the collector can hold results to
+            // the call's budget even when the reply lands already queued.
+            let _ = reply_tx.send((Instant::now(), result));
         }));
 
-        if handle.cmd_tx.send(cmd).is_err() {
-            failures.push((node, FanOutError::PeerGone));
+        // A worker stuck in a callback or connector cannot drain its command
+        // channel; a blocking send here would park the coordinator past the
+        // call's budget. Refuse immediately and report the peer as timed out.
+        if handle.cmd_tx.try_send(cmd).is_err() {
+            failures.push((node, FanOutError::Timeout));
             return;
         }
         handle.wake();
@@ -1175,7 +1231,12 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                         at: Instant::now(),
                     });
                 }
-                let _ = handle.cmd_tx.send(PeerCmd::Shutdown);
+                // `try_send`, never a blocking send: the handle is dropped at
+                // the end of this iteration, disconnecting the channel, so a
+                // worker with a full command channel still exits at its next
+                // channel access instead of wedging shutdown on a parked
+                // coordinator.
+                let _ = handle.cmd_tx.try_send(PeerCmd::Shutdown);
                 handle.wake();
                 if let Some(worker) = handle.worker.take() {
                     workers.push((node.clone(), worker));
@@ -1383,6 +1444,13 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     }
 
     fn push_event(&mut self, event: PoolEvent) {
+        if self.config.max_pending_events == 0 {
+            // Zero capacity: the queue never holds an event. Count the real
+            // discard instead of popping an empty queue and reporting a
+            // phantom drop.
+            self.events_dropped_since_drain += 1;
+            return;
+        }
         if self.pending_events.len() >= self.config.max_pending_events {
             // Drop the oldest event (O(1) with VecDeque).
             self.pending_events.pop_front();
@@ -1432,6 +1500,19 @@ fn skip_reason(snapshot: &PeerSnapshot) -> SkipReason {
         PeerState::Failed { since, .. } => SkipReason::Failed { since: *since },
         PeerState::Up => unreachable!("Up peers are not skipped"),
     }
+}
+
+/// `Instant::now() + timeout`, saturating at a far horizon instead of
+/// panicking when a caller-supplied budget overflows `Instant`.
+///
+/// A caller passing an effectively-unbounded `Duration` wants "no deadline",
+/// not a coordinator panic; cap at the same ~10-year horizon the blocking
+/// adapter's `deadline_after` uses.
+fn deadline_after(timeout: Duration) -> Instant {
+    const FAR_HORIZON: Duration = Duration::from_secs(60 * 60 * 24 * 365 * 10);
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + FAR_HORIZON)
 }
 
 enum NextReconnect {
@@ -1645,6 +1726,50 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_empty(),
             "a cleared slot must not keep waking the retired adapter's waker"
+        );
+    }
+
+    #[test]
+    fn deadline_after_saturates_instead_of_panicking() {
+        let now = Instant::now();
+        let far = deadline_after(Duration::MAX);
+        assert!(
+            far > now + Duration::from_secs(3600),
+            "an unrepresentable budget must saturate at a far horizon, not panic"
+        );
+    }
+
+    #[test]
+    fn zero_capacity_event_queue_holds_nothing_and_counts_real_discards() {
+        let node = NodeName::parse("zero@127.0.0.1").expect("valid node name");
+        let local = LocalCaller::try_from_raw(node.clone(), 1).expect("valid local caller");
+        let config = PoolConfig {
+            max_pending_events: 0,
+            ..PoolConfig::default()
+        };
+        let mut pool: Pool<UnitTestAdapter> =
+            Pool::with_connector(config, local, |_| {
+                Err(ConnectError::message("unused connector"))
+            });
+
+        pool.push_event(PoolEvent::PeerUp {
+            node: node.clone(),
+            at: Instant::now(),
+        });
+        pool.push_event(PoolEvent::PeerDown {
+            node: node.clone(),
+            reason: PeerDownReason::Closed,
+            at: Instant::now(),
+        });
+
+        // Zero capacity retains nothing: both publications are real discards
+        // and no phantom event surfaces.
+        let events = pool.drain_events();
+        assert_eq!(events.len(), 1, "zero capacity must retain no events");
+        assert!(
+            matches!(&events[0], PoolEvent::EventsDropped { dropped: 2, .. }),
+            "the drop marker must count exactly the discards; got {:?}",
+            events[0]
         );
     }
 
