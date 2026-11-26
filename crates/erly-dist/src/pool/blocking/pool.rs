@@ -21,9 +21,12 @@
 //! coordinator needs the waker to send wake signals. A shared latest-value
 //! slot bridges that ownership boundary: every successful connect replaces
 //! the slot before `PeerUp` is emitted, including reconnects. Until the first
-//! waker is installed, `cmd_tx.send(cmd)` alone suffices: the worker drains
-//! commands after every `poll()` return, so a command is picked up at the next
-//! poll timeout (at most `WORKER_POLL_TIMEOUT`).
+//! waker is installed, `cmd_tx.send(cmd)` alone suffices: once the worker is
+//! idling in `adapter.poll` (or its reconnect wait), commands are drained at
+//! the next poll return, at most `WORKER_POLL_TIMEOUT` later. A command that
+//! arrives while the worker is still inside the caller's connector or
+//! liveness probe waits for that callback to return -- those callbacks own
+//! their duration and no pool timeout applies to them.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -299,8 +302,10 @@ impl<W> WakerSlot<W> {
     /// The worker calls this when its adapter is dropped, so the slot never
     /// keeps a wakeup owner whose connection is gone: between a disconnect
     /// and the next successful connect the slot is empty and `wake` is a
-    /// no-op (commands are still picked up at the worker's next poll return
-    /// or reconnect wait, at most `WORKER_POLL_TIMEOUT` later).
+    /// no-op (once the worker is idling again, commands are picked up at its
+    /// next poll return or reconnect wait, at most `WORKER_POLL_TIMEOUT`
+    /// later; time spent inside a connector or probe callback is the
+    /// caller's).
     fn clear(&self) {
         *self
             .current
@@ -344,8 +349,10 @@ struct PeerHandle<A: Adapter + Send + 'static> {
 
 impl<A: Adapter + Send + 'static> PeerHandle<A> {
     fn wake(&self) {
-        // Before the first connection installs a waker, the worker will drain
-        // the command on the next poll return (at most WORKER_POLL_TIMEOUT).
+        // Before the first connection installs a waker, an idle worker drains
+        // the command on its next poll return (at most WORKER_POLL_TIMEOUT);
+        // a worker still inside its connector or probe picks it up when that
+        // callback returns.
         self.waker.wake();
     }
 }
@@ -477,7 +484,6 @@ where
                 node,
                 &WorkerState::Up { connected_at },
                 *failure_count,
-                Some(connected_at),
             );
             events.emit(
                 node,
@@ -547,7 +553,7 @@ fn emit_state_transition(
     at: Instant,
     attempts: u32,
 ) {
-    update_snapshot(snapshot_slot, events, node, state, failure_count, None);
+    update_snapshot(snapshot_slot, events, node, state, failure_count);
     if matches!(state, WorkerState::Failed { .. }) {
         events.emit(
             node,
@@ -798,9 +804,8 @@ fn update_snapshot(
     node: &NodeName,
     state: &WorkerState,
     failure_count: u64,
-    connected_at: Option<Instant>,
 ) {
-    let (peer_state, conn_at) = match state {
+    let (peer_state, connected_at) = match state {
         WorkerState::Connecting => (PeerState::Connecting, None),
         WorkerState::Up { connected_at } => (PeerState::Up, Some(*connected_at)),
         WorkerState::Reconnecting {
@@ -827,7 +832,7 @@ fn update_snapshot(
     snapshot_slot.set(PeerSnapshot {
         node: node.clone(),
         state: peer_state,
-        connected_at: connected_at.or(conn_at),
+        connected_at,
         failure_count,
     });
     events.notify();
@@ -1650,6 +1655,14 @@ impl<A: Adapter + Send + 'static> Pool<A> {
 
     /// Explicit teardown. Signals all worker threads and joins them.
     ///
+    /// Each worker is joined only up to the 10-second grace deadline
+    /// (`WORKER_SHUTDOWN_TIMEOUT`): a worker still running past it -- wedged
+    /// in a callback, or a panicked worker still finishing its notice --
+    /// is detached and reported in [`ShutdownResult::abandoned`] instead of
+    /// joined. A caught worker-loop panic publishes a `PeerDown { Panicked }`
+    /// notice and the thread then exits normally, so it joins whenever it
+    /// exits inside the deadline.
+    ///
     /// Also runs in `Drop`.
     pub fn shutdown(mut self) -> ShutdownResult {
         self.do_shutdown()
@@ -1773,9 +1786,11 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             reason: PeerDownReason::Panicked(payload.clone()),
             at,
         });
-        // The worker thread has exited; remove its dead handle and compute the
-        // policy transition on the coordinator carrying both the failure count
-        // and the active reconnect attempt.
+        // The worker body caught the panic and published this notice before
+        // returning, so the thread may still be finishing while the notice
+        // is processed here. Remove the dead generation's handle and compute
+        // the policy transition on the coordinator, carrying both the failure
+        // count and the active reconnect attempt.
         let Some(handle) = self.peers.remove(&node) else {
             return;
         };
@@ -1788,7 +1803,8 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         let reconnect = handle.reconnect;
         drop(handle.cmd_tx);
         if let Some(worker) = handle.worker {
-            // The thread panicked, so join() returns Err -- discard.
+            // The panic was caught inside the worker body, so the thread
+            // exits normally and `join` returns `Ok`; wait only to retire it.
             let _ = worker.join();
         }
         if !self.peer_order.contains(&node) {
