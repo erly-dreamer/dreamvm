@@ -4,7 +4,8 @@
          application_controller_exit/0, register_controller/0,
          other_fault/0, task_id_on_refusal/1, module_switch/0,
          load_after_refusal/1, dead_send_context/1, unknown_lineage_sender/0,
-         inspect_foreign_telemetry/1, wait/0, fault_with_pid/0]).
+         inspect_foreign_telemetry/1, wait/0, fault_with_pid/0,
+         port_command_force_live_pid/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -111,3 +112,13 @@ inspect_foreign_telemetry(Target) ->
     receive go -> ok end,
     process_info(Target, [message_queue_len, priority, error_handler]) =:=
         [{message_queue_len, 0}, {priority, normal}, {error_handler, error_handler}].
+
+port_command_force_live_pid() ->
+    Pid = id(self()),
+    Raw = erts_internal:port_command(Pid, <<"x">>, [force]),
+    Bif = try erlang:port_command(Pid, <<"x">>, [force]) of
+        _ -> unexpected
+    catch
+        error:Reason -> Reason
+    end,
+    {Raw, Bif} =:= {badarg, badarg}.

@@ -449,3 +449,15 @@ fn peer(index: usize) -> PeerInfo {
         creation: None,
     }
 }
+
+#[test]
+fn forced_port_command_on_live_pid_returns_badarg_not_notsup() {
+    struct NoForceHooks;
+    impl dreamvm_core_actor::CoreSubsystemHooks for NoForceHooks {}
+
+    let mut sim = sim();
+    sim.dir.set_subsystems(Some(Arc::new(NoForceHooks)));
+    let pid = sim.spawn_beam_mfa(MODULE, "port_command_force_live_pid", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+}

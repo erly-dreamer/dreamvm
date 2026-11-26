@@ -5240,6 +5240,9 @@ pub fn try_eval_port_bif<'code>(
                 },
                 None => env.regs[0],
             };
+            if port_w.as_port().is_none() {
+                return Some(port_err(env, ATOM_BADARG));
+            }
             if flags & dreamvm_core_actor::io_port_driver::PORT_CMD_FLAG_FORCE != 0 {
                 if !kctx.dir.is_alive_or_open(port_w) {
                     return Some(port_err(env, ATOM_BADARG));
