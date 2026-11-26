@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use dreamvm_test::{LiveVm, TestVmError, Vm};
+use dreamvm_test::{DecodeError, LiveVm, TestVmError, Vm};
 use tokio::runtime::Runtime;
 
 fn rt() -> Runtime {
@@ -31,13 +31,42 @@ fn assert_received_reads_a_message_and_assert_no_message_confirms_quiet() {
     let got: i64 = vm.assert_received();
     assert_eq!(got, 42);
 
-    // Nothing else is pending.
+    // Nothing else is pending. A window this short only checks the idle path;
+    // a delivery inside the window is covered by its own test below.
     vm.assert_no_message(Duration::from_millis(50));
 
     // A second message round-trips independently.
     rt.block_on(node.send(vm.sink(), &7_i64))
         .expect("send again");
     assert_eq!(vm.assert_received_within::<i64>(Duration::from_secs(2)), 7);
+}
+
+#[test]
+fn assert_no_message_fails_when_a_message_lands_during_the_window() {
+    let vm = LiveVm::default();
+    let node = vm.node().clone();
+    let sink = vm.sink();
+
+    // Deliver 100 ms into a 400 ms window. The quiet assertion must still be
+    // listening when the message lands -- an early return would let the
+    // delivery pass unnoticed and the panic below would never fire.
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        node.send_blocking(sink, 99_i64)
+            .expect("delivery during the quiet window");
+    });
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        vm.assert_no_message(Duration::from_millis(400));
+    }));
+    sender.join().expect("background sender finishes");
+
+    assert!(
+        outcome.is_err(),
+        "a delivery during the quiet window must fail assert_no_message"
+    );
+    // The rejected delivery was consumed by the window; the sink is alive and
+    // quiet again.
+    assert!(matches!(vm.try_receive::<i64>(), Ok(None)));
 }
 
 #[test]
@@ -56,10 +85,28 @@ fn receive_reports_timeout_and_decode_failures_without_panicking() {
     let rt = rt();
     rt.block_on(vm.node().send(vm.sink(), "not an integer".to_owned()))
         .expect("send mismatched value");
-    assert!(matches!(
-        vm.receive::<i64>(Duration::from_secs(1)),
-        Err(TestVmError::Decode(_))
-    ));
+    let decode_failure = vm
+        .receive::<i64>(Duration::from_secs(1))
+        .expect_err("a mismatched value must decode-fail, not panic");
+    let TestVmError::Decode(error) = &decode_failure else {
+        panic!("expected TestVmError::Decode, got {decode_failure:?}")
+    };
+    assert!(
+        matches!(error, DecodeError::WrongType { expected, actual }
+            if *expected == "i64" && *actual == "binary"),
+        "the decoder must name the expected integer kind and the delivered \
+         term kind, got {error}"
+    );
+
+    // A decode failure consumes the delivered message, and the sink stays
+    // usable for a correctly typed one.
+    rt.block_on(vm.node().send(vm.sink(), &7_i64))
+        .expect("send valid value after the rejected decode");
+    assert_eq!(
+        vm.receive::<i64>(Duration::from_secs(1))
+            .expect("receive after a rejected decode"),
+        7
+    );
 }
 
 #[test]

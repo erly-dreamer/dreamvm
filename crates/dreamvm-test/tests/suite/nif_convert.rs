@@ -121,8 +121,9 @@ fn added_option_field_tolerates_the_older_vm_map() {
 }
 
 /// Encode a Rust struct with the derived `Encode` and hand it to Erlang,
-/// which pattern-matches the map (`sum_point/1`). This checks the encoded map
-/// shape from the Erlang side of the boundary.
+/// whose `sum_point/1` map pattern requires the `x` and `y` keys (`:=`) and
+/// adds them. This checks required-key consumption from the Erlang side of
+/// the boundary; extra keys in the map stay invisible to this consumer.
 #[test]
 fn derived_encode_is_consumed_by_erlang() {
     let vm = LiveVm::start(loaded_vm()).expect("start selected runtime");

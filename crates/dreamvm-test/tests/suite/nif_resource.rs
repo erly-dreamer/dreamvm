@@ -84,42 +84,60 @@ fn selected_wrong_typed_decode_of_resource_term_fails() {
     assert!(result.is_err(), "a Ticket must not decode as Other");
 }
 
-/// `dreamvm:resource_info/0`, called from inside loaded bytecode, returns a map
-/// keyed by resource-type name -- proving the native `dreamvm:*` BIF dispatch
-/// route resolves and the live count reflects a resource created in this
-/// process.
+/// A label isolated to the dispatch smoke below, so sibling allocations of
+/// other types in the same process cannot satisfy its counts.
+#[resource(name = "resource_info_smoke_probe")]
+struct ResourceInfoSmokeProbe;
+
+/// `dreamvm:resource_info/0,1`, called from inside loaded bytecode, dispatch
+/// through the native `dreamvm:*` BIF route and agree with the Rust-side
+/// reader on the exact allocation transition of this test's own label:
+/// 0 registered instances, 1 while the handle is held, and 0 after the drop.
 #[test]
 fn dream_resource_info_dispatches_and_reflects_live_count() {
     let vm = loaded_vm();
+    let label = erly_symbols::Atom::known("resource_info_smoke_probe");
 
-    // Hold a live Ticket so its count is >= 1 while we query.
-    let _held = Resource::new(Ticket { seat: 7 });
+    // `resource_info/1` from bytecode answers one label's exact count.
+    let erlang_count = |vm: &Vm| {
+        let name = OwnedTerm::portable_atom(label.clone());
+        let count = vm
+            .call("nif_resource_fixture", "resource_info", &[name])
+            .expect("resource_info/1 dispatches");
+        vm.decode::<i64>(&count).expect("count is an integer")
+    };
+    // The Rust reader reads the same host-process-wide registry.
+    let rust_count = || {
+        resource_info_all()
+            .iter()
+            .find(|(name, _)| *name == "resource_info_smoke_probe")
+            .map(|(_, count)| *count)
+            .expect("the smoke label is a registered resource type")
+    };
 
+    assert_eq!(erlang_count(&vm), 0, "the isolated label starts empty");
+    assert_eq!(rust_count(), 0);
+
+    let held = Resource::new(ResourceInfoSmokeProbe);
+    assert_eq!(erlang_count(&vm), 1, "the held allocation is counted");
+    assert_eq!(rust_count(), 1);
+
+    // `resource_info/0` returns the full keyed map with the same exact count.
     let info = vm
         .call("nif_resource_fixture", "resource_info", &[])
-        .expect("dreamvm:resource_info/0 dispatches");
+        .expect("resource_info/0 dispatches");
     let by_name: std::collections::HashMap<erly_symbols::Atom, i64> = vm
         .decode(&info)
         .expect("resource_info/0 returns a map of counts");
-    assert!(
-        by_name
-            .get(&erly_symbols::Atom::known("test_ticket"))
-            .is_some_and(|count| *count >= 1),
-        "the Erlang-side map reports the held Ticket, got {by_name:?}"
+    assert_eq!(
+        by_name.get(&label),
+        Some(&1),
+        "the Erlang-side map reports the held allocation exactly, got {by_name:?}"
     );
 
-    // The Rust-side reader agrees the type is registered with a live instance;
-    // the map from Erlang carries the same registry.
-    let counts = resource_info_all();
-    let ticket = counts
-        .iter()
-        .find(|(name, _)| *name == "test_ticket")
-        .expect("test_ticket is a registered resource type");
-    assert!(
-        ticket.1 >= 1,
-        "the held Ticket shows a live count, got {}",
-        ticket.1
-    );
+    drop(held);
+    assert_eq!(erlang_count(&vm), 0, "the drop returns the label to empty");
+    assert_eq!(rust_count(), 0);
 }
 
 /// `dreamvm:resource_info/1` with a known type name returns its integer count;

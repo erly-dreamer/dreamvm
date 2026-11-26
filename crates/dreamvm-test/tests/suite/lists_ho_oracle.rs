@@ -45,12 +45,29 @@ fn every_ho_only_entry_matches_the_pinned_otp_oracle() {
         )
         .expect("committed higher-order lists closure fixture must load");
 
+    // The committed fixture is the closure authority for `ho_only` rows: each
+    // export body must actually call the `lists` function its oracle row
+    // declares, so stale function metadata cannot pass unnoticed.
+    let fixture_source = include_str!("../../../dreamvm-test-support/sources/lists_ho_oracle.erl");
     let mut executed = 0usize;
     for entry in oracle.entries.iter().filter(|entry| entry.ho_only) {
+        let export_header = format!("\n{}() ->", entry.oracle.name);
+        let export_body = fixture_source
+            .split_once(&export_header)
+            .and_then(|(_, rest)| rest.split_once(".\n").or_else(|| rest.split_once('.')))
+            .map(|(body, _)| body)
+            .unwrap_or_else(|| {
+                panic!(
+                    "ho_only entry {:?} missing export clause in lists_ho_oracle.erl",
+                    entry.oracle.name
+                )
+            });
         assert!(
-            !entry.function.is_empty(),
-            "ho_only entry {:?} must retain its lists function name",
-            entry.oracle.name
+            export_body.contains(&format!("lists:{}(", entry.function)),
+            "ho_only entry {:?} declares lists:{} but its export clause in lists_ho_oracle.erl is {:?}",
+            entry.oracle.name,
+            entry.function,
+            export_body.trim()
         );
         assert!(
             entry.oracle.args.is_empty(),
