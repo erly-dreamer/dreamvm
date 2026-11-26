@@ -215,58 +215,93 @@ fn expand_depth_permits_user_type_body_expansion() {
     );
 }
 
-/// A self-referential `UserType m:t/0` whose body refers back to itself is
-/// bounded by `expand_depth` rather than recursing forever. The cap makes
-/// the unfolding terminate with a conservative answer.
+/// A self-referential `UserType m:t/0` whose body refers back to itself
+/// terminates through the emptiness machinery's optimistic assumption cut:
+/// `user_types_empty` enters the `expand_depth` guard once, resolves the
+/// body (which is the same handle), seeds the type as assumed-empty, and
+/// the recursive reference inside the body hits that assumption before any
+/// second guard is created. The optimistic fixpoint proves the direct
+/// cycle empty.
 #[test]
-fn expand_depth_bounds_self_referential_unfolding() {
+fn direct_self_referential_body_resolves_via_assumption_cut() {
     let params = WideningParams {
         expand_depth: 4,
         ..uncapped()
     };
     let ctx = TypeCtx::with_widening(params);
     let r = type_ref("m", "t", 0);
-    // Body is the type itself: m:t() = m:t(). Without a depth cap this is an
-    // infinite unfold; the cap must make it terminate.
+    // Body is the type itself: m:t() = m:t().
     let user = ctx.user_type(r.clone(), vec![]);
     ctx.define_body(&r, 0, user);
 
-    // The assertion is termination: the call returns rather than blowing the
-    // stack. The answer is conservative (not-empty) once the cap is hit.
-    let _ = ops::is_empty(&ctx, user);
+    assert!(
+        ops::is_empty(&ctx, user),
+        "the direct self-cycle resolves empty through the assumption cut"
+    );
+}
+
+/// A chain of distinct user types `c0() = c1() = ... = c8() = none()`
+/// unfolds one fresh handle per level, so the assumption cut never fires
+/// and only the `expand_depth` guard can stop the descent. Uncapped, the
+/// chain unfolds to `none()` and is proven empty; with `expand_depth = 4`
+/// the guard stops the descent and the answer is the conservative
+/// not-proven-empty. The two outcomes together show the cap is what
+/// bounded the query.
+#[test]
+fn expand_depth_caps_unfolding_of_a_type_chain() {
+    let build_chain = |ctx: &TypeCtx| -> erly_types::Type {
+        let refs: Vec<_> = (0..=8)
+            .map(|i| type_ref("m", &format!("chain_level_{i}"), 0))
+            .collect();
+        for window in refs.windows(2) {
+            let next = ctx.user_type(window[1].clone(), vec![]);
+            ctx.define_body(&window[0], 0, next);
+        }
+        ctx.define_body(&refs[8], 0, ctx.none());
+        ctx.user_type(refs[0].clone(), vec![])
+    };
+
+    let uncapped_ctx = TypeCtx::with_widening(uncapped());
+    let t0 = build_chain(&uncapped_ctx);
+    assert!(
+        ops::is_empty(&uncapped_ctx, t0),
+        "uncapped chain unfolds to none() and is proven empty"
+    );
+
+    let capped_params = WideningParams {
+        expand_depth: 4,
+        ..uncapped()
+    };
+    let capped_ctx = TypeCtx::with_widening(capped_params);
+    let t0_capped = build_chain(&capped_ctx);
+    assert!(
+        !ops::is_empty(&capped_ctx, t0_capped),
+        "depth-capped chain stays conservative (not proven empty)"
+    );
 }
 
 // --- expand_limit ---------------------------------------------------------
 
-/// A single `sup` whose in-flight BDD node count exceeds a tight
-/// `expand_limit` is bounded: the op short-circuits to the conservative
-/// `any()` fallback rather than constructing the precise (large) BDD. With
-/// the cap uncapped (`0`) the same construction returns a precise,
-/// non-trivial result. Convergence knobs are off so the only effect under
-/// test is the expand-limit guard.
 #[test]
 fn expand_limit_bounds_large_construction() {
-    // Two wide unions of distinct tuple/atom shapes, offset so they are not
-    // each other's complement -- their `sup` is a genuinely large BDD, not a
-    // value that collapses to none()/any() via a short-circuit rule.
-    let build = |params: WideningParams| -> erly_types::Type {
-        let ctx = TypeCtx::with_widening(params);
-        let any = ctx.any();
-        let wide = |off: usize| {
-            let v: Vec<_> = (1..=30)
-                .map(|n| {
-                    let t = ctx.tuple(vec![any; (n + off) % 7 + 1]);
-                    let lit = ctx.atom_lit(format!("k_{}", n + off).parse().unwrap());
-                    ctx.union(vec![t, lit])
-                })
-                .collect();
-            ctx.union(v)
+    // Two wide unions of distinct atom literals; their `sup` is a genuinely
+    // large BDD, not a value that collapses to none()/any() via a
+    // short-circuit rule.
+    let build_operands = |ctx: &TypeCtx| -> (erly_types::Type, erly_types::Type) {
+        let lits = |pre: &str| -> Vec<erly_types::Type> {
+            (0..200)
+                .map(|i| ctx.atom_lit(format!("{pre}_{i}").parse().unwrap()))
+                .collect()
         };
-        ops::sup(&ctx, wide(0), wide(3))
+        (ctx.union(lits("a")), ctx.union(lits("b")))
     };
 
+    // The cap is sized between the two stages' op costs so the test pins
+    // which op trips it: each operand union is its own top-level op and
+    // stays precise under the cap, and the single final `sup` is the op
+    // that exceeds it and falls back to the conservative `any()`.
     let tight = WideningParams {
-        expand_limit: 1,
+        expand_limit: 160,
         ..uncapped()
     };
     let generous = WideningParams {
@@ -274,23 +309,35 @@ fn expand_limit_bounds_large_construction() {
         ..uncapped()
     };
 
-    let bounded = build(tight);
-    let precise = build(generous);
-
-    let ctx = TypeCtx::with_widening(generous);
-    // Uncapped, the union is a precise, non-trivial type -- neither extreme.
-    assert_ne!(precise, ctx.any(), "uncapped sup is precise, not any()");
-    assert_ne!(precise, ctx.none(), "uncapped sup is non-empty");
-    // With a cap of 1, the in-flight node count crosses it long before the
-    // op finishes, so the guard short-circuits to the conservative
-    // over-limit fallback `any()`. This is the load-bearing assertion: it
-    // proves the bound actually fired (a vacuous pass would leave `bounded`
-    // equal to `precise`).
+    let tight_ctx = TypeCtx::with_widening(tight);
+    let (left, right) = build_operands(&tight_ctx);
+    assert_ne!(
+        left,
+        tight_ctx.any(),
+        "operand construction must stay precise under the cap"
+    );
+    assert_ne!(
+        right,
+        tight_ctx.any(),
+        "operand construction must stay precise under the cap"
+    );
+    let bounded = ops::sup(&tight_ctx, left, right);
     assert_eq!(
         bounded,
-        ctx.any(),
-        "expand_limit=1 must short-circuit the wide sup to the any() fallback"
+        tight_ctx.any(),
+        "expand_limit must short-circuit the wide sup to the any() fallback"
     );
+
+    let generous_ctx = TypeCtx::with_widening(generous);
+    let (uncapped_left, uncapped_right) = build_operands(&generous_ctx);
+    let precise = ops::sup(&generous_ctx, uncapped_left, uncapped_right);
+    // Uncapped, the union is a precise, non-trivial type -- neither extreme.
+    assert_ne!(
+        precise,
+        generous_ctx.any(),
+        "uncapped sup is precise, not any()"
+    );
+    assert_ne!(precise, generous_ctx.none(), "uncapped sup is non-empty");
 }
 
 /// The subtype / emptiness paths now establish a top-level `BddOpScope`, so

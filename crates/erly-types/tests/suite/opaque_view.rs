@@ -248,6 +248,43 @@ fn recursive_parameterized_user_type_keeps_concrete_base_case() {
         !ops::is_empty(&ctx, chain),
         "recursive alias retains its concrete parameterized base case"
     );
+
+    // Decided subtype resolution on chain itself: proving the instantiated
+    // base tuple a subtype of the alias resolves the negative-side
+    // UserType body, substitutes the arguments [integer(), atom()], and
+    // complements it, collapsing the line to the empty BDD. A body-table
+    // lookup failure would skip the negative UserType and leave the line
+    // satisfiable (false), so this cannot be satisfied by the
+    // conservative fallback that also satisfies the bare nonemptiness
+    // above. Deep parameter-position mismatch on the cyclic body stays
+    // conservative; that side is pinned by the non-recursive
+    // `parametric_user_type_substitutes_argument` above.
+    let base_tuple = ctx.tuple(vec![ctx.integer(), ctx.atom_any()]);
+    assert!(
+        ops::is_subtype(&ctx, base_tuple, chain),
+        "the instantiated base tuple is a subtype of the recursive alias"
+    );
+
+    // Contrast control: a pure self-cycle body (no concrete disjunct)
+    // resolves empty through the optimistic assumption cut, while the base
+    // case above keeps the type non-empty. Its subtype query stays false:
+    // the negative side resolves to the cycle's own atom handle, whose
+    // complement does not cancel within the walk, leaving the conservative
+    // not-subtype. The pair shows the base-case disjunct is what the
+    // positive witnesses rest on, not a uniform conservative answer.
+    let pure_r = type_ref("m", "pure_chain", 2);
+    let pure_recursive = ctx.user_type(pure_r.clone(), vec![ctx.param(0), ctx.param(1)]);
+    ctx.define_body(&pure_r, 2, pure_recursive);
+    let pure = ctx.user_type(pure_r, vec![ctx.integer(), ctx.atom_any()]);
+    assert!(
+        ops::is_empty(&ctx, pure),
+        "a pure self-cycle body resolves empty via the assumption cut"
+    );
+    let pure_base = ctx.tuple(vec![ctx.integer(), ctx.atom_any()]);
+    assert!(
+        !ops::is_subtype(&ctx, pure_base, pure),
+        "the pure self-cycle decides no concrete base subtype"
+    );
 }
 
 #[test]

@@ -50,11 +50,32 @@ fn negation_of_three_way_union_does_not_loop() {
 #[test]
 fn negation_of_intersection_does_not_loop() {
     let ctx = TypeCtx::new();
-    let int = ctx.integer();
-    let foo = ctx.atom_lit(atom("foo"));
-    let inter = ctx.intersection(vec![int, foo]);
+    // Two distinct user types with no bodies registered: their
+    // intersection is a genuine compound (the lattice cannot decide
+    // disjointness), so negating it exercises the compound branch of kind
+    // reconstruction that once looped instead of reducing to a terminal.
+    let r_a = erly_symbols::TypeRef::new(
+        erly_symbols::ModuleRef::Erlang("mod_a".parse().unwrap()),
+        "t".parse().unwrap(),
+        0,
+    );
+    let r_b = erly_symbols::TypeRef::new(
+        erly_symbols::ModuleRef::Erlang("mod_b".parse().unwrap()),
+        "t".parse().unwrap(),
+        0,
+    );
+    let a = ctx.user_type(r_a, vec![]);
+    let b = ctx.user_type(r_b, vec![]);
+    let inter = ctx.intersection(vec![a, b]);
+    // The operand under test must actually be compound: neither terminal.
+    assert_ne!(inter, ctx.none(), "a & b must not collapse to none()");
+    assert_ne!(inter, ctx.any(), "a & b must not collapse to any()");
     let neg = ctx.negation(inter);
-    let _ = ctx.kind(neg);
+    let kind = ctx.kind(neg);
+    assert!(
+        !matches!(kind, TypeKind::Any | TypeKind::None),
+        "expected a composite kind for `not (a & b)`, got {kind:?}"
+    );
 }
 
 #[test]
