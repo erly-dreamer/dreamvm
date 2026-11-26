@@ -1,8 +1,11 @@
 //! Parser for the `=literals` section.
 //!
 //! Process heaps (`=proc_heap:Pid`) are parsed lazily via methods on
-//! [`crate::CrashDump`]; the literal area is read once via
-//! [`parse_literals`] and cached on `CrashDump::literals`.
+//! [`crate::CrashDump`]. [`parse_literals`] decodes the indexed source on
+//! every call and returns freshly owned `(area, warnings)` values; nothing
+//! is cached here. [`crate::CrashDump::load_all_terms`] is what publishes a
+//! decoded area on `CrashDump::literals` (present even when every row
+//! failed to decode, alongside the aggregated warning copies).
 
 use super::{binary::BinaryEncoding, term::parse_heap_entry_with};
 use crate::index::SectionRef;

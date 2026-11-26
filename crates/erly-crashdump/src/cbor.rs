@@ -13,8 +13,10 @@ pub use crate::sim_reproducer::{
     read_sim_reproducer, write_sim_reproducer,
 };
 
-/// The magic tag identifying a DREAM CBOR crashdump. Lets the reader reject a
-/// file that is not a DREAM crashdump before attempting to interpret it.
+/// The magic tag identifying a DREAM CBOR crashdump. The reader decodes the
+/// whole [`CrashDump`] first, then rejects the decoded value unless this tag
+/// matches ([`CrashDumpError::BadMagic`]) rather than interpreting the file
+/// further.
 pub const CRASHDUMP_MAGIC: &str = "DREAMVM_CRASHDUMP";
 
 /// The current crashdump schema version. The reader accepts dumps at this
@@ -500,7 +502,10 @@ impl SnapshotTier {
     }
 }
 
-/// Epistemic collection mode embedded at the top of every live snapshot or crashdump.
+/// Epistemic collection metadata supplied by live snapshot producers.
+///
+/// Optional in the schema: a crashdump written without live collection
+/// handles (see [`CrashDump::new`]) carries no preface at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotPreface {
     /// `"live_two_pass" | "crash_frozen_atomic" | "sim_deterministic"`.
@@ -513,7 +518,8 @@ pub struct SnapshotPreface {
     /// Per-scheduler `FlightRing` coverage bounds.
     #[serde(default)]
     pub flight_ring_coverage: Vec<FlightRingCoverage>,
-    /// Number of items truncated by bounds enforcement.
+    /// Number of truncation markers recorded in [`CrashDump::truncations`].
+    /// A single cap can omit a whole range while contributing one marker.
     #[serde(default)]
     pub truncated_items: u64,
     /// Total bytes omitted across truncated items.

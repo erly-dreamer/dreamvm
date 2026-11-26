@@ -75,9 +75,9 @@
 //!   [`erly_symbols::Pid`], [`erly_symbols::Port`],
 //!   [`erly_symbols::NodeName`], [`erly_symbols::MonitorTarget`])
 //!   carried by a parsed dump.
-//! - [`encode`] - the `encode` feature module that serialises a
+//! - `encode` - the `encode` feature module that serialises a
 //!   [`CrashDump`] back to OTP text bytes.
-//! - [`cbor`] - the `cbor` / `encode` feature module providing pure
+//! - `cbor` - the `cbor` / `encode` feature module providing pure
 //!   structured CBOR crashdump and `.sim.cbor` reproducer schemas.
 //!
 //! ## Runtime stance and limitations
@@ -159,6 +159,12 @@ pub fn probe(bytes: &[u8]) -> bool {
 /// Returns a [`CrashDump`] value whose lifetime is bound to `bytes`. The
 /// returned value borrows `bytes` directly for zero-copy section bodies;
 /// callers wanting owned data clone individual fields.
+///
+/// The eager pass validates the full source as UTF-8, checks the header,
+/// and indexes every section; the typed term-decoding work (process
+/// heaps, mailboxes, dictionaries, persistent terms, literals, binaries)
+/// is deferred until requested or bulk-loaded via
+/// [`CrashDump::load_all_terms`].
 ///
 /// # Errors
 ///

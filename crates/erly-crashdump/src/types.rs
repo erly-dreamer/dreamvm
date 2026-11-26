@@ -115,8 +115,13 @@ pub struct ParseWarning {
 /// This is the typed replacement for the historical `&'static str`
 /// tag carried in [`ParseWarning`]. Each variant corresponds to a
 /// typed-section parser that records degradations on malformed lines.
-/// The string form (the `=tag` header in the dump source) is exposed
-/// via [`WarningTag::as_str`] and [`std::fmt::Display`].
+/// Two label surfaces exist: [`WarningTag::as_str`] and
+/// [`std::fmt::Display`] use the `=<tag>` header names from the dump
+/// source, while the `serde` JSON form derives snake_case names from
+/// the variant identifiers, so `LoadedModule` displays as `mod` but
+/// serialises as `"loaded_module"` (likewise `Process`: `proc` vs
+/// `"process"`). The string form of the source tag is exposed via
+/// [`WarningTag::as_str`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -809,8 +814,13 @@ pub struct CrashDumpHeader {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default)]
 pub struct AtomTable {
-    /// Atoms in the order the emulator emitted them (atom-table index
-    /// order, not declaration order).
+    /// Atoms in the order the dump emitted them.
+    ///
+    /// Tagged OTP's `dump_atoms` prints occupied atom-table indices in
+    /// descending order, starting from the table's end
+    /// (`erts/emulator/beam/atom.c`). The reader keeps rows in source
+    /// order, so a vector position here is an output ordinal, not the
+    /// emitter's atom-table index.
     pub atoms: Vec<erly_symbols::Atom>,
 }
 
@@ -1065,11 +1075,15 @@ pub struct EtsTableEntry<'a> {
 pub struct DistributionSummary {
     /// Local node name, when distribution was active.
     pub local_node: Option<erly_symbols::NodeName>,
-    /// Visible peer nodes (`=visible_node:Name`).
+    /// Visible peer nodes. Tagged OTP emits `=visible_node:<channel>`
+    /// headings with the peer name on the `Name:` body line
+    /// (`erts/emulator/beam/dist.c`); the reader also accepts the
+    /// older name-keyed form `=visible_node:<name>`.
     pub visible_nodes: Vec<erly_symbols::NodeName>,
-    /// Hidden peer nodes (`=hidden_node:Name`).
+    /// Hidden peer nodes (same heading forms as [`Self::visible_nodes`]).
     pub hidden_nodes: Vec<erly_symbols::NodeName>,
-    /// Nodes reachable but not currently connected (`=not_connected:Name`).
+    /// Nodes reachable but not currently connected (same heading forms
+    /// as [`Self::visible_nodes`]).
     pub not_connected_nodes: Vec<erly_symbols::NodeName>,
     /// Whether `=no_distribution` was emitted (node crashed without
     /// joining a cluster).
@@ -1598,7 +1612,12 @@ pub enum HeapEntry {
     RefcBinary {
         /// Address of the underlying refc binary in the dump.
         ptr: u64,
-        /// Byte offset into the underlying binary.
+        /// Raw second field of the `Yc` line. For a sub-binary slice
+        /// it is a byte offset into the referenced binary; for the
+        /// refc binary's own entry, tagged OTP writes the address of
+        /// its `orig_bytes` array there instead
+        /// (`erts/emulator/beam/erl_process_dump.c`). The value is
+        /// preserved verbatim.
         offset: u64,
         /// Number of bytes referenced.
         size: u64,
@@ -1703,11 +1722,14 @@ pub struct ProcessMessages {
 /// One process's process dictionary from a `=proc_dictionary:Pid`
 /// section.
 ///
-/// Each entry is the term that was put with `erlang:put/2`. OTP
-/// emits the entries as standalone terms; the dump does not encode
-/// the dictionary's `(key, value)` pairing inline, only the values
-/// (and callers can find the keys via the heap entries the
-/// `HeapPointer` values point to).
+/// Each entry references the whole `(key, value)` pair: OTP's process
+/// dictionary stores the pair as a tuple and its dump walker hands that
+/// tuple to the section printer (`erts/emulator/beam/erl_process_dict.c`,
+/// `erl_process_dump.c`), so a dictionary row prints the tuple's heap
+/// pointer. Entries therefore surface here as [`TermValue::HeapPointer`]
+/// values whose addressed heap row holds the tuple carrying both key and
+/// value; resolution is the caller's responsibility (see
+/// `ProcessHeap::entries`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct ProcessDictionary {

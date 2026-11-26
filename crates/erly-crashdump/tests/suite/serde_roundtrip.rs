@@ -79,9 +79,10 @@ fn header_serializes_from_real_fixture() {
 
 #[test]
 fn warning_tag_serializes_as_snake_case_variant() {
-    // Wire stability check: the enum variants serialize as the historical
-    // lowercase section-tag strings so existing JSON consumers continue to
-    // see the same payload shape.
+    // Wire stability check: the serde JSON names derive from the variant
+    // identifiers in snake_case, which differs from the dump-source
+    // section tags used by `as_str`/`Display` (`mod`, `proc`). Both
+    // label sets are part of their respective surfaces.
     assert_eq!(
         serde_json::to_string(&WarningTag::Atoms).unwrap(),
         "\"atoms\""

@@ -117,6 +117,11 @@ fn parse_inline_terms_separated(
     count: usize,
     encoding: BinaryEncoding,
 ) -> Option<Vec<TermValue>> {
+    // Reserve bound: a declared count larger than the bytes left on the
+    // line cannot have a complete payload, so reject before building any
+    // vector. The vector then grows only while terms actually parse.
+    // Distributed-atom scanning (`parse_distributed_external_term`) walks
+    // its own translation table and does not go through this reserve.
     if count > remaining.len() {
         return None;
     }
@@ -603,10 +608,11 @@ mod tests {
         assert!(parse_heap_entry("").is_none());
     }
 
-    // Extent tests: a corrupt arity/size field with an absurd
-    // hex value (FFFFFFFF) must not trigger a ~40GB pre-allocation.
-    // The parser returns None (input exhausted before declared arity)
-    // -- passing without OOM is the assertion.
+    // Short-body rejection checks: each shape declares more child terms
+    // than the line has bytes for, so the shared separator parser returns
+    // None before building any vector. The assertions only prove that the
+    // four shapes reject cleanly (`is_none`) without an allocation
+    // failure; they do not pin the parser's internal reserve policy.
 
     #[test]
     fn tuple_absurd_arity_returns_none_not_oom() {

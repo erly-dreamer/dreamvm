@@ -5,11 +5,15 @@
 //! The recursive variants (`Cons`, `Tuple`, `Map`) nest through `Box`
 //! and `Vec`, so the compiler-generated drop glue and the derived
 //! `Clone`, `PartialEq` and `Debug` impls recurse one Rust frame per
-//! nesting level. A crafted or genuinely deep crash dump then overflows
-//! the thread stack and aborts the process. The impls here walk the
-//! same shapes on explicit work stacks, mirroring the `erly-etf` `Term`
-//! implementation that solved this for ETF terms. Serde stays derived
-//! (recursive) and is out of scope here.
+//! nesting level. A deeply nested owned `TermValue` would then overflow
+//! the thread stack when dropped. The text-format reader never builds
+//! those nested owned shapes -- it keeps composite terms as separately
+//! addressed heap entries and leaves `HeapPointer` resolution to the
+//! caller -- so the deep values these impls guard against come from
+//! callers resolving pointers into owned subterms or from structured
+//! inputs. The impls here walk the same shapes on explicit work stacks,
+//! mirroring the `erly-etf` `Term` implementation that solved this for
+//! ETF terms. Serde stays derived (recursive) and is out of scope here.
 
 use std::fmt;
 
