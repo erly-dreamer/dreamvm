@@ -570,16 +570,17 @@ fn test_bad_lib_path_no_vsn_separator() {
 // Truncated tarball data
 // ---------------------------------------------------------------------------
 
-/// `slice_of` returns `ReleaseError::Tar` when the byte range recorded during
-/// the walk exceeds the actual byte slice length.
+/// A header claiming more data than the archive contains is rejected during
+/// the walk: advancing to the next entry must skip the claimed extent, and
+/// the tar reader surfaces the truncated tail as `ReleaseError::Tar` before
+/// assembly ever runs.
 ///
-/// This exercises the `slice_of` bounds check in `assemble()`.  A tar entry
-/// header is written claiming a data size of 1 MB, but only the actual bytes
-/// are appended.  The walker records the oversized `size()` as `data_len`;
-/// `slice_of(bytes, offset, 1_000_000, ...)` then extends far beyond
-/// `bytes.len()` and the bounds check fires.
+/// (The `slice_of` bounds check in `assemble()` guards the same lie for any
+/// future classification that records a range the walk's own iteration does
+/// not traverse; it is not reachable through `from_tarball_bytes` today
+/// because this skip fires first.)
 #[test]
-fn test_oversized_header_triggers_slice_bounds_check() {
+fn test_oversized_header_rejected_during_walk() {
     let rel_bytes = minimal_rel_source();
 
     // Build a tar where the header claims 1 MB of data but only real bytes follow.

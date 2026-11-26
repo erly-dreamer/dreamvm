@@ -130,10 +130,13 @@ pub fn decompress_if_gzip_limited(
     let read_bound = max_output_bytes.saturating_add(1) as u64;
     let mut decoder = MultiGzDecoder::new(bytes).take(read_bound);
 
-    // Deflate never expands, so the compressed length is a guaranteed-useful
-    // floor for the output and reserving it costs nothing: those bytes are
-    // already resident. `read_to_end` otherwise grows from zero, doubling its
-    // way through a multi-megabyte archive.
+    // Seed the buffer with the compressed length (capped at the ceiling) as
+    // a capacity heuristic: it is a first approximation of the decompressed
+    // size, and `read_to_end` otherwise grows from zero, doubling its way
+    // through a multi-megabyte archive. Gzip framing overhead and the
+    // compression ratio make this only a guess -- it is initial capacity,
+    // not a bound; the actual output length is checked against the limit
+    // below.
     let mut out = Vec::with_capacity(bytes.len().min(max_output_bytes));
     decoder
         .read_to_end(&mut out)
@@ -306,14 +309,23 @@ impl TarWalker {
                 detail: format!("directory name {app_vsn:?} does not match <App>-<Vsn> pattern"),
             })?;
 
-        let acc = applications
-            .entry(app_name.to_owned())
-            .or_insert_with(|| AppAccumulator {
-                name_str: app_name.to_owned(),
-                vsn: app_vsn_str.to_owned(),
-                dir_path: format!("lib/{app_vsn}"),
-                ..Default::default()
-            });
+        // Only a first sight of an application allocates: the owned map key
+        // and the accumulator are built together when it is created, and
+        // every later entry in the same directory borrows the lookup.
+        let acc = if applications.contains_key(app_name) {
+            applications
+                .get_mut(app_name)
+                .expect("key checked by contains_key above")
+        } else {
+            applications
+                .entry(app_name.to_owned())
+                .or_insert_with(|| AppAccumulator {
+                    name_str: app_name.to_owned(),
+                    vsn: app_vsn_str.to_owned(),
+                    dir_path: format!("lib/{app_vsn}"),
+                    ..Default::default()
+                })
+        };
         if acc.vsn != app_vsn_str {
             return Err(ReleaseError::DuplicatePath {
                 role: "application directory",
@@ -512,7 +524,14 @@ impl TarWalker {
         // Parse the .rel term shape.
         let rel = from_rel_term(&rel_etf_term)?;
 
-        let vsn = self.rel_vsn.unwrap_or_else(|| rel.vsn.clone());
+        // Candidate classification (classify_releases_entry) establishes the
+        // archive directory version before recording any `.rel` candidate,
+        // and the missing/ambiguous checks above return otherwise, so the
+        // directory version is always present here. The descriptor's own
+        // version stays available separately as `rel.vsn`.
+        let vsn = self
+            .rel_vsn
+            .expect("release version established by candidate classification");
 
         // systools packs the exact App-Vsn pair named in the .rel file.
         let mut identities = BTreeMap::new();
@@ -548,11 +567,11 @@ impl TarWalker {
 
             let app_file_bytes = acc
                 .app_file
-                .map(|(_, off, len)| slice_of(bytes, off, len, &acc.dir_path))
+                .map(|(path, off, len)| slice_of(bytes, off, len, &path))
                 .transpose()?;
             let appup_bytes = acc
                 .appup_file
-                .map(|(_, off, len)| slice_of(bytes, off, len, &acc.dir_path))
+                .map(|(path, off, len)| slice_of(bytes, off, len, &path))
                 .transpose()?;
 
             let mut beams: BTreeMap<Atom, &'a [u8]> = BTreeMap::new();
@@ -581,25 +600,28 @@ impl TarWalker {
             );
         }
 
+        // Each slot's stored canonical path (not a role placeholder) goes
+        // into the bounds check, so an out-of-range diagnostic names the
+        // offending entry.
         let relup_bytes = self
             .relup_entry
-            .map(|(_, off, len)| slice_of(bytes, off, len, "releases/../relup"))
+            .map(|(path, off, len)| slice_of(bytes, off, len, &path))
             .transpose()?;
         let script_bytes = self
             .script_entry
-            .map(|(_, off, len)| slice_of(bytes, off, len, "releases/../*.script"))
+            .map(|(path, off, len)| slice_of(bytes, off, len, &path))
             .transpose()?;
         let boot_bytes = self
             .boot_entry
-            .map(|(_, off, len)| slice_of(bytes, off, len, "releases/../*.boot"))
+            .map(|(path, off, len)| slice_of(bytes, off, len, &path))
             .transpose()?;
         let sys_config_bytes = self
             .sys_config_entry
-            .map(|(_, off, len)| slice_of(bytes, off, len, "releases/../sys.config"))
+            .map(|(path, off, len)| slice_of(bytes, off, len, &path))
             .transpose()?;
         let vm_args_bytes = self
             .vm_args_entry
-            .map(|(_, off, len)| slice_of(bytes, off, len, "releases/../vm.args"))
+            .map(|(path, off, len)| slice_of(bytes, off, len, &path))
             .transpose()?;
 
         let mut extras: BTreeMap<String, &'a [u8]> = BTreeMap::new();
