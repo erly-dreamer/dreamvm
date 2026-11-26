@@ -209,7 +209,9 @@ the process keeps running. The async forms wait on Tokio's blocking pool, so
 dropping the future does not end the wait: it continues until the process
 exits or the timeout passes. Prefer `wait_timeout` when a caller may give up.
 `wait_blocking` and `wait_timeout_blocking` are the ordinary-thread forms.
-`WaitError::VmStopped` means the VM closed before it could deliver a reason.
+`WaitError::VmStopped` means the VM closed before it could deliver a reason,
+while `WaitError::WorkerSpawn` and `WaitError::WorkerPanicked` report host
+wait-worker startup or completion failures separately from VM shutdown.
 
 ## Returning from native code
 

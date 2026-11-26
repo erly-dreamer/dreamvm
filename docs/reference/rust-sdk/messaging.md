@@ -493,8 +493,11 @@ ctx.cancel_timer(&timer)?;
 
 On `AsyncCtx` and `ThreadCtx` the arguments are destination, message, then
 delay; on `Fiber` they are destination, delay, then message. A read or cancel
-returns `None` when the timer already fired or was cancelled. A timer
-reference from another VM returns `ProcessEffectError::ForeignTimer`. A
+returns `None` when the timer already fired, was cancelled, or has no active
+entry on this node's timer table. A timer reference carrying a different node
+name returns `ProcessEffectError::ForeignTimer`, a handle from another VM
+returns `ProcessEffectError::ForeignProcessHandle`, and an OS timer-worker
+startup failure returns `ProcessEffectError::TimerWorkerSpawn`. A
 registered-name destination is resolved when the timer fires.
 
 For supervision, restart policy, and exit reasons, continue with
