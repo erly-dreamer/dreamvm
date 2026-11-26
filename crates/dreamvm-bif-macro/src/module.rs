@@ -246,7 +246,10 @@ mod tests {
 
         let error = syn::parse2::<StatementModule>(quote! { "prim_socket" other_mod::DEFAULT })
             .expect_err("tokens after the module string must be diagnosed");
-        assert!(error.to_string().contains("unexpected token"), "got: {error}");
+        assert!(
+            error.to_string().contains("unexpected token"),
+            "got: {error}"
+        );
     }
 
     #[test]

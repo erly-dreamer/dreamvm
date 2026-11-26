@@ -22,7 +22,9 @@
 //! The runtime owns reduction accounting and panic isolation. Application
 //! crates that depend only on `dreamvm` or `rustler` have generated
 //! runtime crate paths rewritten through the facade's `__private` module,
-//! including when Cargo renames that dependency.
+//! including when Cargo renames that dependency; crates with a direct
+//! `dreamvm-core-bif` dependency get generated paths resolved to each
+//! dependency's local name. Authored callback tokens are emitted unchanged.
 
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
@@ -65,10 +67,20 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attr2 = TokenStream2::from(attr);
     let user_fn = parse_macro_input!(item as ItemFn);
 
-    match expand_bif(attr2, user_fn) {
-        Ok(ts) => rewrite_for_sdk_facade(ts).into(),
+    match expand_and_rewrite(attr2, user_fn) {
+        Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
+}
+
+/// Expand one `#[bif]` and rewrite the runtime paths of the generated half
+/// through the consumer's actual dependencies. The authored callback keeps the
+/// tokens its author wrote.
+fn expand_and_rewrite(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
+    let (authored, generated) = expand_bif(attr, user_fn)?;
+    let mut out = authored;
+    out.extend(rewrite_for_sdk_facade(generated));
+    Ok(out)
 }
 
 /// Bind a BEAM `module` (and optionally a `capability` tag) once for a
@@ -131,21 +143,27 @@ pub fn bif_module(item: TokenStream) -> TokenStream {
     parsed.expand().into()
 }
 
-/// Route generated runtime paths through `dreamvm` or `rustler` when one
-/// of those facades is the consumer's only DREAM dependency.
+/// Route generated runtime paths through the consumer's actual dependencies.
+///
+/// A crate that depends only on the `dreamvm`, `dreamvm-native`, or `rustler`
+/// facade gets its generated component paths rewritten through the facade's
+/// `__private` module, including when Cargo renames that dependency. A crate
+/// with a direct `dreamvm-core-bif` dependency keeps absolute paths, resolved
+/// to each dependency's local name so renames there stay resolvable too.
 fn rewrite_for_sdk_facade(stream: TokenStream2) -> TokenStream2 {
-    if matches!(
-        crate_name("dreamvm-core-bif"),
-        Ok(FoundCrate::Itself | FoundCrate::Name(_))
-    ) {
-        return stream;
+    match crate_name("dreamvm-core-bif") {
+        Ok(FoundCrate::Name(_)) => {
+            return rewrite_runtime_paths(stream, &direct_runtime_resolver());
+        }
+        Ok(FoundCrate::Itself) => return stream,
+        Err(_) => {}
     }
 
     for facade_pkg in ["dreamvm", "dreamvm-native", "rustler"] {
         match crate_name(facade_pkg) {
             Ok(FoundCrate::Name(name)) => {
                 let facade = Ident::new(&name, Span::call_site());
-                return rewrite_runtime_paths(stream, &facade);
+                return rewrite_runtime_paths(stream, &facade_runtime_resolver(&facade));
             }
             Ok(FoundCrate::Itself) => return stream,
             Err(_) => continue,
@@ -155,7 +173,36 @@ fn rewrite_for_sdk_facade(stream: TokenStream2) -> TokenStream2 {
     stream
 }
 
-fn rewrite_runtime_paths(stream: TokenStream2, facade: &Ident) -> TokenStream2 {
+/// Maps a canonical runtime crate name to its `::facade::__private::alias` path.
+fn facade_runtime_resolver(facade: &Ident) -> impl Fn(&str) -> Option<TokenStream2> + '_ {
+    move |canonical| {
+        facade_alias(canonical).map(|alias| {
+            let alias = Ident::new(alias, Span::call_site());
+            quote! { ::#facade::__private::#alias }
+        })
+    }
+}
+
+/// Maps a canonical runtime crate name to the consumer's resolved local
+/// dependency name (left unchanged when that crate is not a direct
+/// dependency).
+fn direct_runtime_resolver() -> impl Fn(&str) -> Option<TokenStream2> {
+    |canonical| {
+        let package = canonical.replace('_', "-");
+        match crate_name(&package) {
+            Ok(FoundCrate::Name(name)) => {
+                let ident = Ident::new(&name, Span::call_site());
+                Some(quote!(::#ident))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn rewrite_runtime_paths(
+    stream: TokenStream2,
+    resolve: &impl Fn(&str) -> Option<TokenStream2>,
+) -> TokenStream2 {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut rewritten = TokenStream2::new();
     let mut index = 0;
@@ -164,10 +211,9 @@ fn rewrite_runtime_paths(stream: TokenStream2, facade: &Ident) -> TokenStream2 {
         if let Some(TokenTree::Ident(name)) = tokens.get(index + 2)
             && is_colon(tokens.get(index))
             && is_colon(tokens.get(index + 1))
-            && let Some(alias) = facade_alias(&name.to_string())
+            && let Some(replacement) = resolve(&name.to_string())
         {
-            let alias = Ident::new(alias, name.span());
-            rewritten.extend(quote! { ::#facade::__private::#alias });
+            rewritten.extend(replacement);
             index += 3;
             continue;
         }
@@ -176,7 +222,7 @@ fn rewrite_runtime_paths(stream: TokenStream2, facade: &Ident) -> TokenStream2 {
             TokenTree::Group(group) => {
                 let mut replacement = Group::new(
                     group.delimiter(),
-                    rewrite_runtime_paths(group.stream(), facade),
+                    rewrite_runtime_paths(group.stream(), resolve),
                 );
                 replacement.set_span(group.span());
                 rewritten.extend([TokenTree::Group(replacement)]);
@@ -559,7 +605,15 @@ enum CallbackShape {
     },
 }
 
-fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
+fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<(TokenStream2, TokenStream2)> {
+    if let Some(unsafety) = &user_fn.sig.unsafety {
+        return Err(syn::Error::new_spanned(
+            unsafety,
+            "#[bif] callbacks cannot be `unsafe fn`: the generated shim and the VM \
+             dispatcher cannot uphold a caller-side safety contract; put `unsafe` \
+             blocks inside the body instead",
+        ));
+    }
     let args = parse_bif_args(attr)?;
     let shape = if args.typed {
         classify_typed_callback(&user_fn, args.schedule)?
@@ -591,9 +645,23 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             Some(explicit) => explicit,
             None => inferred_arity,
         },
-        _ => args.arity.ok_or_else(|| {
-            syn::Error::new_spanned(&user_fn.sig, "#[bif] requires an explicit BEAM `arity = N`")
-        })?,
+        _ => {
+            let arity = args.arity.ok_or_else(|| {
+                syn::Error::new_spanned(
+                    &user_fn.sig,
+                    "#[bif] requires an explicit BEAM `arity = N`",
+                )
+            })?;
+            if arity > 255 {
+                return Err(syn::Error::new_spanned(
+                    &user_fn.sig,
+                    format!(
+                        "BEAM supports at most 255 arguments; `arity = {arity}` cannot be registered"
+                    ),
+                ));
+            }
+            arity
+        }
     };
 
     let resolved_name = args
@@ -691,14 +759,14 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         };
     };
 
-    Ok(quote! {
-        #inner_fn
+    let generated = quote! {
         #shim_fn
         #metadata
         #declaration_submit
         #inventory_submit
         #dev_reload_marker
-    })
+    };
+    Ok((inner_fn, generated))
 }
 
 fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
@@ -706,14 +774,26 @@ fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
     let attrs = &user_fn.attrs;
     let inputs = &user_fn.sig.inputs;
     let generics = &user_fn.sig.generics;
+    // `Generics::to_tokens` prints only the parameter list, so the authored
+    // where clause must be interpolated separately to survive the rename.
+    let where_clause = &user_fn.sig.generics.where_clause;
     let ret = &user_fn.sig.output;
+    let constness = &user_fn.sig.constness;
+    let abi = &user_fn.sig.abi;
     let asyncness = &user_fn.sig.asyncness;
+    let variadic = user_fn.sig.variadic.as_ref().map(|variadic| {
+        if inputs.is_empty() {
+            quote!(#variadic)
+        } else {
+            quote!(, #variadic)
+        }
+    });
     let block = &user_fn.block;
 
     quote! {
         #(#attrs)*
         #[doc(hidden)]
-        #vis #asyncness fn #inner_name #generics (#inputs) #ret
+        #vis #constness #asyncness #abi fn #inner_name #generics (#inputs #variadic) #ret #where_clause
         #block
     }
 }
@@ -1138,9 +1218,10 @@ mod tests {
     use super::*;
 
     fn expand(attr: TokenStream2, item: ItemFn) -> String {
-        expand_bif(attr, item)
-            .expect("v2 test declaration expands")
-            .to_string()
+        let (authored, generated) = expand_bif(attr, item).expect("v2 test declaration expands");
+        let mut out = authored;
+        out.extend(generated);
+        out.to_string()
     }
 
     #[test]
@@ -1161,8 +1242,8 @@ mod tests {
             }
         };
 
-        let output =
-            rewrite_runtime_paths(input, &Ident::new("sdk", Span::call_site())).to_string();
+        let facade = Ident::new("sdk", Span::call_site());
+        let output = rewrite_runtime_paths(input, &facade_runtime_resolver(&facade)).to_string();
 
         assert!(output.contains(":: sdk :: __private :: core_bif :: CoreBifEnv"));
         assert!(output.contains(":: sdk :: __private :: core_bif :: BifVal"));
@@ -1172,6 +1253,161 @@ mod tests {
         assert!(output.contains(":: sdk :: __private :: core_bif :: BifDeclaration"));
         assert!(output.contains(":: sdk :: __private :: core_bif :: CoreBifRegistration"));
         assert!(output.contains(":: std :: time :: Duration"));
+    }
+
+    #[test]
+    fn direct_dependency_rewrites_use_resolved_local_names() {
+        let input = quote! {
+            fn generated<'ctx, 'call, 'vm>(
+                env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
+            ) -> ::dreamvm_core_bif::BifRet<'call> {
+                ::inventory::submit! { ::dreamvm_core_bif::CoreBifRegistration }
+                ::std::time::Duration::ZERO
+            }
+        };
+        let resolve = |canonical: &str| {
+            (canonical == "dreamvm_core_bif").then(|| {
+                let ident = Ident::new("bif_kit", Span::call_site());
+                quote!(::#ident)
+            })
+        };
+
+        let output = rewrite_runtime_paths(input, &resolve).to_string();
+
+        assert!(output.contains(":: bif_kit :: CoreBifEnv"), "got: {output}");
+        assert!(
+            output.contains(":: bif_kit :: CoreBifRegistration"),
+            "got: {output}"
+        );
+        assert!(!output.contains("dreamvm_core_bif"), "got: {output}");
+        assert!(
+            output.contains(":: std :: time :: Duration"),
+            "got: {output}"
+        );
+
+        // This crate's own dev-dependency graph resolves the direct runtime
+        // dependency, so the real resolver maps its canonical name.
+        let resolved = direct_runtime_resolver()("dreamvm_core_bif")
+            .expect("the direct runtime dependency resolves");
+        assert_eq!(resolved.to_string(), ":: dreamvm_core_bif");
+    }
+
+    #[test]
+    fn facade_rewrite_leaves_authored_callback_tokens_untouched() {
+        let (authored, generated) = expand_bif(
+            quote! { module = "erlang", arity = 1 },
+            syn::parse_quote! {
+                fn probe<'call>(
+                    _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
+                    args: &[::dreamvm_core_bif::BifVal<'call>],
+                ) -> ::dreamvm_core_bif::BifRet<'call> {
+                    let _ = ::tokio::runtime::Handle::current();
+                    let _ = crate::inventory::lint_scanner;
+                    ::dreamvm_core_bif::BifRet::ok(args[0])
+                }
+            },
+        )
+        .expect("expands");
+
+        let authored = authored.to_string();
+        assert!(
+            authored.contains(":: tokio :: runtime :: Handle"),
+            "authored body must survive verbatim: {authored}"
+        );
+        assert!(
+            authored.contains("crate :: inventory :: lint_scanner"),
+            "authored body must survive verbatim: {authored}"
+        );
+        assert!(!authored.contains("__private"), "got: {authored}");
+
+        let facade = Ident::new("sdk", Span::call_site());
+        let rewritten =
+            rewrite_runtime_paths(generated, &facade_runtime_resolver(&facade)).to_string();
+        assert!(
+            rewritten.contains(":: sdk :: __private :: core_bif :: CoreBifRegistration"),
+            "generated registration must be rewritten: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("probe_inner (env . ctx , args)"),
+            "the shim still calls the authored inner fn: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn authored_signature_qualifiers_and_where_clause_are_preserved() {
+        let expanded = expand(
+            quote! { module = "erlang", arity = 2 },
+            syn::parse_quote! {
+                const extern "C" fn probe<'call, T: Copy>(
+                    _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
+                    args: &[::dreamvm_core_bif::BifVal<'call>],
+                ) -> ::dreamvm_core_bif::BifRet<'call>
+                where
+                    T: Send,
+                {
+                    BifRet::ok(args[0])
+                }
+            },
+        );
+        assert!(
+            expanded.contains("const extern \"C\" fn probe_inner"),
+            "got: {expanded}"
+        );
+        assert!(expanded.contains("where"), "got: {expanded}");
+        assert!(expanded.contains("T : Send"), "got: {expanded}");
+    }
+
+    #[test]
+    fn unsafe_bif_callbacks_are_rejected() {
+        let error = expand_bif(
+            quote! { module = "erlang", arity = 1 },
+            syn::parse_quote! {
+                unsafe fn probe<'call>(
+                    _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
+                    _args: &[::dreamvm_core_bif::BifVal<'call>],
+                ) -> ::dreamvm_core_bif::BifRet<'call> {
+                    unreachable!()
+                }
+            },
+        )
+        .expect_err("unsafe callbacks must be rejected");
+        assert!(
+            error.to_string().contains("cannot be `unsafe fn`"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn untyped_arity_is_bounded_by_the_beam_registry_domain() {
+        let error = expand_bif(
+            quote! { module = "erlang", arity = 256 },
+            syn::parse_quote! {
+                fn probe<'call>(
+                    _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
+                    _args: &[::dreamvm_core_bif::BifVal<'call>],
+                ) -> ::dreamvm_core_bif::BifRet<'call> {
+                    unreachable!()
+                }
+            },
+        )
+        .expect_err("arity above the BEAM bound must be rejected");
+        assert!(error.to_string().contains("at most 255"), "got: {error}");
+
+        let expanded = expand(
+            quote! { module = "erlang", arity = 255 },
+            syn::parse_quote! {
+                fn probe<'call>(
+                    _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
+                    _args: &[::dreamvm_core_bif::BifVal<'call>],
+                ) -> ::dreamvm_core_bif::BifRet<'call> {
+                    unreachable!()
+                }
+            },
+        );
+        assert!(
+            expanded.contains("_ARITY : u32 = 255u32"),
+            "got: {expanded}"
+        );
     }
 
     #[test]
@@ -1245,8 +1481,8 @@ mod tests {
             },
         ];
         for attr in repeated {
-            let error = expand_bif(attr, sig.clone())
-                .expect_err("repeated #[bif] option must be rejected");
+            let error =
+                expand_bif(attr, sig.clone()).expect_err("repeated #[bif] option must be rejected");
             assert!(
                 error.to_string().contains("duplicate #[bif] key"),
                 "expected duplicate-key diagnostic, got: {error}"
