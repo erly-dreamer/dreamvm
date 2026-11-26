@@ -838,7 +838,8 @@ impl Vm {
     ///
     /// # Errors
     ///
-    /// As [`Vm::eval_erl`].
+    /// As [`Vm::eval_erl`], plus [`TestVmError::ErlEval`] if `bindings`
+    /// contains duplicate variable names.
     pub fn eval_erl_with(
         &self,
         source: &str,

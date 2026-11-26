@@ -425,7 +425,8 @@ impl LiveVm {
     ///
     /// # Errors
     ///
-    /// As [`LiveVm::eval_erl`].
+    /// As [`LiveVm::eval_erl`], plus [`TestVmError::ErlEval`] if `bindings`
+    /// contains duplicate variable names.
     pub fn eval_erl_with(
         &self,
         source: &str,

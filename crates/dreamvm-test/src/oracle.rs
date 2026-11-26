@@ -442,7 +442,7 @@ fn owned_term_to_etf(term: &OwnedTerm) -> Result<Vec<u8>, TestVmError> {
 
 fn etf_to_owned_term(bytes: &[u8]) -> Result<OwnedTerm, TestVmError> {
     let (atoms, nodes, local_node, local) = OracleTables::shared();
-    let (slab, _consumed) = decode_etf_v131_to_detached(
+    let (slab, consumed) = decode_etf_v131_to_detached(
         bytes,
         &atoms,
         &nodes,
@@ -455,6 +455,14 @@ fn etf_to_owned_term(bytes: &[u8]) -> Result<OwnedTerm, TestVmError> {
             "decode oracle ETF reply: {err:?}"
         )))
     })?;
+    if consumed != bytes.len() {
+        return Err(TestVmError::Oracle(
+            crate::toolchain::OtpOracleError::Protocol(format!(
+                "trailing bytes in oracle ETF reply: consumed {consumed} of {} bytes",
+                bytes.len()
+            )),
+        ));
+    }
 
     let scratch = TurnByteScratch::new();
     let read = TurnRead::new([&[], &[], &[], &slab.words], &slab.bins);
@@ -480,4 +488,48 @@ fn format_term(term: &OwnedTerm) -> String {
         .ok()
         .and_then(|bytes| erly_etf::decode_with_prefix(&bytes).ok())
         .map_or_else(|| format!("{term:?}"), |etf| format!("{etf:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_oracle_outcome_rejects_trailing_etf_bytes() {
+        let value = OwnedTerm::from_i64(42);
+        let valid_etf = owned_term_to_etf(&value).expect("encode ETF term");
+        assert_eq!(
+            decode_oracle_outcome(OtpOracleOutcome::Value(valid_etf.clone())).unwrap(),
+            OracleCallOutcome::Value(value.clone())
+        );
+
+        let mut trailing_value = valid_etf.clone();
+        trailing_value.push(0x00);
+        let err = decode_oracle_outcome(OtpOracleOutcome::Value(trailing_value))
+            .expect_err("trailing bytes after ETF term must fail");
+        assert!(
+            matches!(
+                err,
+                TestVmError::Oracle(crate::toolchain::OtpOracleError::Protocol(ref msg))
+                    if msg.contains("trailing bytes")
+            ),
+            "expected protocol error for trailing bytes, got {err:?}"
+        );
+
+        let mut trailing_reason = valid_etf;
+        trailing_reason.push(0xAA);
+        let err = decode_oracle_outcome(OtpOracleOutcome::Raised {
+            class: "error".to_owned(),
+            reason_etf: trailing_reason,
+        })
+        .expect_err("trailing bytes after raised reason ETF must fail");
+        assert!(
+            matches!(
+                err,
+                TestVmError::Oracle(crate::toolchain::OtpOracleError::Protocol(ref msg))
+                    if msg.contains("trailing bytes")
+            ),
+            "expected protocol error for trailing reason bytes, got {err:?}"
+        );
+    }
 }

@@ -106,7 +106,8 @@ impl SimVm {
         let pid = cluster.spawn_beam_mfa(module, function, &args);
         let _ = self.sim.run_until_quiescent(max_turns);
         let cluster = &self.sim.cluster;
-        let Some(done) = cluster.completed_record(pid) else {
+        let Some(done) = cluster.take_completed_record(pid) else {
+            cluster.discard_completed_record(pid);
             return Err(TestVmError::SimDidNotFinish {
                 module: module.to_owned(),
                 function: function.to_owned(),
@@ -315,4 +316,54 @@ pub fn assert_resource_live_delta<T: NifResource, R>(
         std::any::type_name::<T>()
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_word::RawWord;
+
+    fn assert_no_retained_completed_records(sim: &SimVm) {
+        for slot in 0..32_u32 {
+            for gen_id in 0..8_u16 {
+                let pid = RawWord::pid(slot, gen_id);
+                assert!(
+                    sim.sim.cluster.completed_record(pid).is_none(),
+                    "SimVm retained a completed record for pid slot={slot} gen={gen_id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn call_consumes_completed_records_and_retires_abandoned_watches() {
+        let mut sim = SimVm::new(1, 0xBEEF);
+        sim.load_beam(dreamvm_test_support::fixtures::fixture_bytes("arith"))
+            .expect("load arith");
+        sim.load_beam(dreamvm_test_support::fixtures::fixture_bytes("factorial"))
+            .expect("load factorial");
+
+        // Normal return must consume its completed record.
+        let sum: i64 = sim
+            .call("arith", "add", &[20_i64, 22_i64], 500)
+            .expect("arith:add succeeds");
+        assert_eq!(sum, 42);
+        assert_no_retained_completed_records(&sim);
+
+        // Raised exception must also consume its completed record.
+        let err = sim
+            .call::<i64, i64>("arith", "div_", &[10, 0], 500)
+            .expect_err("div by zero raises");
+        assert!(matches!(err, TestVmError::Raised { .. }));
+        assert_no_retained_completed_records(&sim);
+
+        // Abandoned wait (`SimDidNotFinish`) must retire its watch so a later
+        // completion does not publish a stray retained record.
+        let unfinished = sim
+            .call::<i64, i64>("factorial", "fact", &[10], 0)
+            .expect_err("zero turns cannot finish factorial:fact(10)");
+        assert!(matches!(unfinished, TestVmError::SimDidNotFinish { .. }));
+        let _ = sim.run_until_quiescent(500);
+        assert_no_retained_completed_records(&sim);
+    }
 }

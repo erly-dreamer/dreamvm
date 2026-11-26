@@ -44,6 +44,11 @@ impl DrainNotifier {
 /// holds a pipe once this passes.
 pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
+/// Maximum bytes retained per output stream (`stdout` or `stderr`). Bytes past
+/// this budget are still drained from the pipe so the child never blocks, but
+/// are discarded rather than buffered without bound.
+const MAX_DRAIN_BYTES: usize = 16 * 1024 * 1024;
+
 /// What a bounded child produced. `stdout` and `stderr` are lossy UTF-8.
 pub struct Run {
     /// How the child ended: `SIGKILL` when the bound ended it.
@@ -70,29 +75,64 @@ impl Run {
     }
 }
 
-/// One output pipe, read by its own thread into a buffer the waiter can take
-/// whether or not the thread has finished.
+struct RawRun {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_open: bool,
+    stderr_open: bool,
+    stdout_truncated: usize,
+    stderr_truncated: usize,
+    timed_out: bool,
+    elapsed: Duration,
+}
+
+#[derive(Default)]
+struct DrainBuffer {
+    bytes: Vec<u8>,
+    truncated_bytes: usize,
+    closed: bool,
+}
+
+/// One output pipe, read by its own thread into a bounded buffer the waiter
+/// can snapshot whether or not the thread has finished.
 struct Drain {
-    bytes: Arc<Mutex<Vec<u8>>>,
+    buffer: Arc<Mutex<DrainBuffer>>,
     thread: JoinHandle<std::io::Result<()>>,
     notifier: Arc<DrainNotifier>,
     bit: u8,
 }
 
 impl Drain {
-    fn start(mut pipe: impl Read + Send + 'static, notifier: Arc<DrainNotifier>, bit: u8) -> Self {
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&bytes);
+    fn start(pipe: impl Read + Send + 'static, notifier: Arc<DrainNotifier>, bit: u8) -> Self {
+        Self::start_with_limit(pipe, notifier, bit, MAX_DRAIN_BYTES)
+    }
+
+    fn start_with_limit(
+        mut pipe: impl Read + Send + 'static,
+        notifier: Arc<DrainNotifier>,
+        bit: u8,
+        max_bytes: usize,
+    ) -> Self {
+        let buffer = Arc::new(Mutex::new(DrainBuffer::default()));
+        let sink = Arc::clone(&buffer);
         let thread_notifier = Arc::clone(&notifier);
         let thread = std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             let result = loop {
                 match pipe.read(&mut chunk) {
                     Ok(0) => break Ok(()),
-                    Ok(n) => sink
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        let mut guard = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                        if !guard.closed {
+                            let remaining = max_bytes.saturating_sub(guard.bytes.len());
+                            let take = n.min(remaining);
+                            if take > 0 {
+                                guard.bytes.extend_from_slice(&chunk[..take]);
+                            }
+                            guard.truncated_bytes = guard.truncated_bytes.saturating_add(n - take);
+                        }
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(e) => break Err(e),
                 }
@@ -101,21 +141,28 @@ impl Drain {
             result
         });
         Self {
-            bytes,
+            buffer,
             thread,
             notifier,
             bit,
         }
     }
 
-    /// What the pipe carried, once its writers close or at `deadline`. `false`
-    /// for the flag when the pipe closed; `true` when it was still open and the
-    /// drain thread was left to finish on its own.
+    fn close_capture(&self) {
+        let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.closed = true;
+        guard.bytes.clear();
+    }
+
+    /// Raw bytes the pipe carried, once its writers close or at `deadline`.
+    /// Returns `(bytes, held_open, truncated_bytes)`. Capture is closed
+    /// atomically with taking the snapshot so a detached reader discards any
+    /// later bytes instead of buffering them.
     ///
     /// # Panics
     ///
     /// Panics when the pipe cannot be read.
-    fn finish(self, deadline: Instant) -> (String, bool) {
+    fn finish(self, deadline: Instant) -> (Vec<u8>, bool, usize) {
         let finished = {
             let mut guard = self
                 .notifier
@@ -144,8 +191,11 @@ impl Drain {
                 .expect("join drain thread")
                 .expect("drain bounded output");
         }
-        let bytes = std::mem::take(&mut *self.bytes.lock().unwrap_or_else(PoisonError::into_inner));
-        (String::from_utf8_lossy(&bytes).into_owned(), held_open)
+        let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.closed = true;
+        let bytes = std::mem::take(&mut guard.bytes);
+        let truncated = guard.truncated_bytes;
+        (bytes, held_open, truncated)
     }
 }
 
@@ -176,19 +226,7 @@ impl BoundedChild {
         let _ = rustix::process::kill_process_group(self.group, rustix::process::Signal::KILL);
     }
 
-    /// Wait until the child exits or `wall` passes, waking via a condvar as
-    /// soon as the child's output pipes close on exit (with bounded fallback
-    /// polling when a descendant keeps a pipe open). On exit the rest of its
-    /// process group is killed; on the deadline the whole group is killed and
-    /// the child reaped. The drains are then given two seconds
-    /// (`DRAIN_GRACE`); a pipe a process outside the group still holds is left
-    /// open, and `stderr` ends with a line naming it.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the child cannot be polled or reaped, or its output cannot
-    /// be read.
-    pub fn wait(mut self, wall: Duration) -> Run {
+    fn wait_raw(mut self, wall: Duration) -> RawRun {
         let mut seen_done: u8 = 0;
         let mut post_eof_polls: u32 = 0;
         let (status, timed_out) = loop {
@@ -228,17 +266,46 @@ impl BoundedChild {
         };
         self.armed = false;
         let deadline = Instant::now() + DRAIN_GRACE;
-        let (stdout, stdout_open) = self
+        let (stdout, stdout_open, stdout_truncated) = self
             .stdout
             .take()
             .expect("drain started at spawn")
             .finish(deadline);
-        let (mut stderr, stderr_open) = self
+        let (stderr, stderr_open, stderr_truncated) = self
             .stderr
             .take()
             .expect("drain started at spawn")
             .finish(deadline);
-        for (name, open) in [("stdout", stdout_open), ("stderr", stderr_open)] {
+        RawRun {
+            status,
+            stdout,
+            stderr,
+            stdout_open,
+            stderr_open,
+            stdout_truncated,
+            stderr_truncated,
+            timed_out,
+            elapsed: self.start.elapsed(),
+        }
+    }
+
+    /// Wait until the child exits or `wall` passes, waking via a condvar as
+    /// soon as the child's output pipes close on exit (with bounded fallback
+    /// polling when a descendant keeps a pipe open). On exit the rest of its
+    /// process group is killed; on the deadline the whole group is killed and
+    /// the child reaped. The drains are then given two seconds
+    /// (`DRAIN_GRACE`); a pipe a process outside the group still holds is left
+    /// open, and `stderr` ends with a line naming it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the child cannot be polled or reaped, or its output cannot
+    /// be read.
+    pub fn wait(self, wall: Duration) -> Run {
+        let raw = self.wait_raw(wall);
+        let stdout = String::from_utf8_lossy(&raw.stdout).into_owned();
+        let mut stderr = String::from_utf8_lossy(&raw.stderr).into_owned();
+        for (name, open) in [("stdout", raw.stdout_open), ("stderr", raw.stderr_open)] {
             if open {
                 stderr.push_str(&format!(
                     "\n[bounded: {name} was still open {DRAIN_GRACE:?} after the child ended; \
@@ -247,12 +314,23 @@ impl BoundedChild {
                 ));
             }
         }
+        for (name, truncated) in [
+            ("stdout", raw.stdout_truncated),
+            ("stderr", raw.stderr_truncated),
+        ] {
+            if truncated > 0 {
+                stderr.push_str(&format!(
+                    "\n[bounded: {name} exceeded {MAX_DRAIN_BYTES} bytes; {truncated} trailing \
+                     bytes were drained and discarded]\n"
+                ));
+            }
+        }
         Run {
-            status,
+            status: raw.status,
             stdout,
             stderr,
-            timed_out,
-            elapsed: self.start.elapsed(),
+            timed_out: raw.timed_out,
+            elapsed: raw.elapsed,
         }
     }
 }
@@ -264,7 +342,57 @@ impl Drop for BoundedChild {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+        if let Some(drain) = &self.stdout {
+            drain.close_capture();
+        }
+        if let Some(drain) = &self.stderr {
+            drain.close_capture();
+        }
     }
+}
+
+fn spawn_bounded_with<FStdout, FStderr>(
+    cmd: &mut Command,
+    start_stdout: FStdout,
+    start_stderr: FStderr,
+) -> BoundedChild
+where
+    FStdout: FnOnce(std::process::ChildStdout, Arc<DrainNotifier>, u8) -> Drain,
+    FStderr: FnOnce(std::process::ChildStderr, Arc<DrainNotifier>, u8) -> Drain,
+{
+    use std::os::unix::process::CommandExt;
+
+    cmd.process_group(0);
+    let start = Instant::now();
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bounded command");
+    let group = rustix::process::Pid::from_raw(child.id() as i32)
+        .expect("a spawned command has a positive pid");
+    let notifier = Arc::new(DrainNotifier::default());
+    // Arm cleanup immediately after launch so any panic while starting either
+    // drain thread still kills the process group and reaps the child on unwind.
+    let mut bounded = BoundedChild {
+        child,
+        start,
+        stdout: None,
+        stderr: None,
+        notifier: Arc::clone(&notifier),
+        group,
+        armed: true,
+    };
+    let stdout_pipe = bounded.child.stdout.take().expect("piped stdout");
+    bounded.stdout = Some(start_stdout(
+        stdout_pipe,
+        Arc::clone(&notifier),
+        STDOUT_DONE_BIT,
+    ));
+    let stderr_pipe = bounded.child.stderr.take().expect("piped stderr");
+    bounded.stderr = Some(start_stderr(stderr_pipe, notifier, STDERR_DONE_BIT));
+    bounded
 }
 
 /// Spawn `cmd` with stdin null, stdout and stderr piped and drained, in its
@@ -274,38 +402,7 @@ impl Drop for BoundedChild {
 ///
 /// Panics when `cmd` cannot be spawned.
 pub fn spawn_bounded(cmd: &mut Command) -> BoundedChild {
-    use std::os::unix::process::CommandExt;
-
-    cmd.process_group(0);
-    let start = Instant::now();
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-    let group = rustix::process::Pid::from_raw(child.id() as i32)
-        .expect("a spawned command has a positive pid");
-    let notifier = Arc::new(DrainNotifier::default());
-    let stdout = Drain::start(
-        child.stdout.take().expect("piped stdout"),
-        Arc::clone(&notifier),
-        STDOUT_DONE_BIT,
-    );
-    let stderr = Drain::start(
-        child.stderr.take().expect("piped stderr"),
-        Arc::clone(&notifier),
-        STDERR_DONE_BIT,
-    );
-    BoundedChild {
-        child,
-        start,
-        stdout: Some(stdout),
-        stderr: Some(stderr),
-        notifier,
-        group,
-        armed: true,
-    }
+    spawn_bounded_with(cmd, Drain::start, Drain::start)
 }
 
 /// Run `cmd` to completion or until `wall`, whichever comes first.
@@ -314,24 +411,26 @@ pub fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
 }
 
 /// Runs `cmd` in its own process group, as [`run_bounded`] does, and returns
-/// its output once it exits; panics if it outlives `wall`, after killing the
-/// whole group, so no VM it started is left running.
+/// its raw captured `stdout` and `stderr` bytes once it exits; panics if it
+/// outlives `wall`, after killing the whole group, so no VM it started is left
+/// running.
 ///
 /// # Panics
 ///
 /// Panics when the child outlives `wall`, with everything it wrote, or when it
 /// cannot be spawned or reaped.
 pub fn output_bounded(cmd: &mut Command, wall: Duration) -> std::process::Output {
-    let run = spawn_bounded(cmd).wait(wall);
+    let raw = spawn_bounded(cmd).wait_raw(wall);
     assert!(
-        !run.timed_out,
-        "command outlived {wall:?} and was killed:\n{}",
-        run.combined()
+        !raw.timed_out,
+        "command outlived {wall:?} and was killed:\n{}{}",
+        String::from_utf8_lossy(&raw.stdout),
+        String::from_utf8_lossy(&raw.stderr),
     );
     std::process::Output {
-        status: run.status,
-        stdout: run.stdout.into_bytes(),
-        stderr: run.stderr.into_bytes(),
+        status: raw.status,
+        stdout: raw.stdout,
+        stderr: raw.stderr,
     }
 }
 
@@ -409,5 +508,136 @@ mod tests {
             elapsed < Duration::from_millis(50),
             "10 sequential `true` runs took {elapsed:?}, expected < 50 ms without 10 ms polling floor"
         );
+    }
+
+    #[test]
+    fn drain_caps_retained_bytes_while_continuing_to_drain_pipe() {
+        use std::io::Write;
+
+        let (reader, mut writer) = std::io::pipe().expect("create pipe");
+        let notifier = Arc::new(DrainNotifier::default());
+        let drain = Drain::start_with_limit(reader, notifier, STDOUT_DONE_BIT, 64);
+
+        let payload = vec![b'x'; 4096];
+        writer.write_all(&payload).expect("write payload");
+        drop(writer);
+
+        let (captured, held_open, truncated) =
+            drain.finish(Instant::now() + Duration::from_secs(5));
+        assert!(!held_open);
+        assert_eq!(captured.len(), 64);
+        assert!(captured.iter().all(|&b| b == b'x'));
+        assert_eq!(truncated, 4096 - 64);
+    }
+
+    #[test]
+    fn detached_drain_discards_bytes_after_finish_snapshot() {
+        use std::io::Write;
+
+        let (reader, mut writer) = std::io::pipe().expect("create pipe");
+        let notifier = Arc::new(DrainNotifier::default());
+        let drain = Drain::start_with_limit(reader, Arc::clone(&notifier), STDOUT_DONE_BIT, 1024);
+        let shared_buf = Arc::clone(&drain.buffer);
+
+        writer.write_all(b"before").expect("write before");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared_buf
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bytes
+            .len()
+            < 6
+        {
+            assert!(
+                Instant::now() < deadline,
+                "reader did not capture initial bytes"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Snapshot while writer is still open, using an expired deadline.
+        let (captured, held_open, truncated) = drain.finish(Instant::now());
+        assert!(held_open);
+        assert_eq!(captured, b"before");
+        assert_eq!(truncated, 0);
+
+        // Subsequent writes must be drained without being buffered.
+        writer.write_all(b"after-close-bytes").expect("write after");
+        drop(writer);
+
+        let mut guard = notifier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while (guard.done_mask & STDOUT_DONE_BIT) == 0 {
+            let rem = wait_deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "detached reader did not observe EOF");
+            let (next, _) = notifier
+                .cv
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+        drop(guard);
+
+        let buf = shared_buf.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(buf.closed);
+        assert!(
+            buf.bytes.is_empty(),
+            "detached drain must not buffer bytes after finish, found {:?}",
+            buf.bytes
+        );
+    }
+
+    #[test]
+    fn panic_during_drain_startup_kills_and_reaps_child() {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        let spawned_pid = Arc::new(AtomicI32::new(0));
+        let pid_sink = Arc::clone(&spawned_pid);
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo $$; exec sleep 60"]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = spawn_bounded_with(
+                &mut cmd,
+                move |mut pipe, notifier, bit| {
+                    // Read the child's pid line before starting the second drain.
+                    let mut buf = [0u8; 32];
+                    let n = pipe.read(&mut buf).expect("read child pid");
+                    let text = std::str::from_utf8(&buf[..n]).expect("utf8 pid");
+                    let pid: i32 = text.trim().parse().expect("parse child pid");
+                    pid_sink.store(pid, Ordering::SeqCst);
+                    let _ = pipe.as_raw_fd();
+                    Drain::start(pipe, notifier, bit)
+                },
+                |_stderr, _notifier, _bit| panic!("simulated stderr drain startup failure"),
+            );
+        }));
+        assert!(
+            result.is_err(),
+            "simulated drain startup failure must unwind"
+        );
+
+        let pid = spawned_pid.load(Ordering::SeqCst);
+        assert!(pid > 0, "expected child pid to be recorded before unwind");
+        let pid = rustix::process::Pid::from_raw(pid).expect("positive pid");
+        assert_eq!(
+            rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG).err(),
+            Some(rustix::io::Errno::CHILD),
+            "child must be killed and reaped when drain startup unwinds"
+        );
+    }
+
+    #[test]
+    fn output_bounded_preserves_raw_non_utf8_bytes_without_synthetic_stderr() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf '\\377\\000\\376'; printf '\\200\\201' >&2"]);
+        let output = output_bounded(&mut cmd, Duration::from_secs(10));
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"\xff\x00\xfe");
+        assert_eq!(output.stderr, b"\x80\x81");
     }
 }

@@ -58,10 +58,32 @@ impl<'a> SourceCall<'a> {
                     timeout: self.timeout,
                 },
                 EvalError::Undef {
-                    module: missing, ..
-                } if missing == module => TestVmError::ModuleNotOnCodePath(missing),
+                    module: ref missing,
+                    ..
+                } if missing == module && self.is_module_absent(missing) => {
+                    TestVmError::ModuleNotOnCodePath(missing.clone())
+                }
                 other => TestVmError::Eval(other),
             })
+    }
+
+    fn is_module_absent(&self, module: &str) -> bool {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let Ok(mod_atom) = module.parse::<Atom>() else {
+            return false;
+        };
+        matches!(
+            self.node.eval_blocking::<Atom, bool>(
+                "erlang",
+                "module_loaded",
+                &[mod_atom],
+                remaining
+            ),
+            Ok(false)
+        )
     }
 
     pub(crate) fn compile_erl(&self, source: &str) -> Result<Compiled, TestVmError> {
@@ -100,12 +122,10 @@ impl<'a> SourceCall<'a> {
         source: &str,
         bindings: &[(&str, OwnedTerm)],
     ) -> Result<OwnedTerm, TestVmError> {
+        let sorted = orddict_bindings(bindings)?;
         let tokens = self.scan(source)?;
         let parsed = self.apply("erl_parse", "parse_exprs", &[tokens])?;
         let expressions = self.ok_value(&parsed, "erl_parse:parse_exprs/1")?;
-        // `erl_eval` bindings are an orddict: sorted by variable name.
-        let mut sorted = bindings_list(bindings)?;
-        sorted.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         let result = self.apply("erl_eval", "exprs", &[expressions, owned(&sorted)?])?;
         match result.decode::<(Atom, OwnedTerm, OwnedTerm)>() {
             Ok((tag, value, _bindings)) if tag.as_str() == "value" => Ok(value),
@@ -208,6 +228,20 @@ fn split_forms(tokens: Vec<OwnedTerm>) -> Vec<Vec<OwnedTerm>> {
     forms
 }
 
+fn orddict_bindings(bindings: &[(&str, OwnedTerm)]) -> Result<Vec<(Atom, OwnedTerm)>, TestVmError> {
+    let mut sorted = bindings_list(bindings)?;
+    sorted.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    for pair in sorted.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(TestVmError::ErlEval(format!(
+                "duplicate Erlang binding `{}`",
+                pair[0].0.as_str()
+            )));
+        }
+    }
+    Ok(sorted)
+}
+
 fn bindings_list(bindings: &[(&str, OwnedTerm)]) -> Result<Vec<(Atom, OwnedTerm)>, TestVmError> {
     bindings
         .iter()
@@ -221,4 +255,62 @@ fn atom(name: &str) -> Atom {
 
 fn owned<T: Encode>(value: &T) -> Result<OwnedTerm, TestVmError> {
     OwnedTerm::encode(value).map_err(TestVmError::Encode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LiveVm, Vm};
+
+    #[test]
+    fn orddict_bindings_sorts_unique_names_and_rejects_duplicates() {
+        let sorted =
+            orddict_bindings(&[("B", OwnedTerm::from_i64(2)), ("A", OwnedTerm::from_i64(1))])
+                .expect("unique bindings succeed");
+        assert_eq!(sorted[0].0.as_str(), "A");
+        assert_eq!(sorted[1].0.as_str(), "B");
+
+        let err = orddict_bindings(&[
+            ("X", OwnedTerm::from_i64(1)),
+            ("Y", OwnedTerm::from_i64(2)),
+            ("X", OwnedTerm::from_i64(3)),
+        ])
+        .expect_err("duplicate Erlang binding must fail");
+        assert!(
+            matches!(err, TestVmError::ErlEval(ref msg) if msg.contains("duplicate Erlang binding `X`")),
+            "expected duplicate binding error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn apply_preserves_undef_for_loaded_module_and_flags_absent_module() {
+        let mut vm = Vm::new();
+        vm.load_beam(dreamvm_test_support::fixtures::fixture_bytes("arith"))
+            .expect("load arith");
+        let live = LiveVm::start(vm).expect("start LiveVm");
+        let call = SourceCall::new(live.node(), Duration::from_secs(5));
+
+        let missing_export = call
+            .apply("arith", "missing_export_fn", &[])
+            .expect_err("missing export on loaded module must fail");
+        assert!(
+            matches!(
+                missing_export,
+                TestVmError::Eval(EvalError::Undef {
+                    ref module,
+                    ref function,
+                    arity: 0,
+                }) if module == "arith" && function == "missing_export_fn"
+            ),
+            "loaded module with absent export must preserve EvalError::Undef, got {missing_export:?}"
+        );
+
+        let missing_module = call
+            .apply("no_such_source_module_xyz", "go", &[])
+            .expect_err("unloaded module not on code path must fail");
+        assert!(
+            matches!(missing_module, TestVmError::ModuleNotOnCodePath(ref m) if m == "no_such_source_module_xyz"),
+            "absent module must map to ModuleNotOnCodePath, got {missing_module:?}"
+        );
+    }
 }
