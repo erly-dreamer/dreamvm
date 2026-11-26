@@ -279,14 +279,17 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         Ok(snap)
     }
 
-    /// End the session: take a final snapshot, stop coverage mode on the peer,
-    /// and return the snapshot.
+    /// End the session: take a final snapshot, set the peer's coverage
+    /// mode to `none`, and return the snapshot.
     ///
-    /// Issues `code:set_coverage_mode(none)` on the peer to stop coverage
-    /// tracking and free per-module counter arrays. If that RPC fails, the
-    /// error is returned and local state is NOT cleared (the session can be
-    /// retried). On success, the session state is cleared and the client can
-    /// be reused for a fresh `begin()`.
+    /// Issues `code:set_coverage_mode(none)` on the peer so subsequently
+    /// loaded modules are no longer instrumented (already-loaded
+    /// instrumented modules keep their instrumentation and counters until
+    /// reloaded). This sets mode `none` unconditionally; it does not
+    /// restore whatever mode was configured before the session began. If
+    /// that RPC fails, the error is returned and local state
+    /// is NOT cleared (the session can be retried). On success, the session
+    /// state is cleared and the client can be reused for a fresh `begin()`.
     ///
     /// Returns [`SessionNotBegun`] if `begin` has not been called.
     ///
@@ -294,8 +297,8 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     pub async fn end(&mut self) -> Result<CoverageSnapshot, CoverTokioClientError> {
         let mode = self.require_begun("end")?;
         let snap = self.native_snapshot(mode).await?;
-        // Stop coverage mode on the peer before clearing local state.
-        // This frees the peer's per-module counter arrays.
+        // Set the peer's coverage mode to `none` before clearing local
+        // state so subsequent code loads are not instrumented.
         let stop_env = RpcEnvelope {
             module: Atom::known("code"),
             function: Atom::known("set_coverage_mode"),

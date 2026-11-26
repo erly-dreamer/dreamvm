@@ -57,9 +57,11 @@
 //!
 //! If you are coming from the BEAM side: this is the Rust equivalent of
 //! driving `code:set_coverage_mode` from inside a GenServer, except the
-//! counters come back as typed [`CoverageSnapshot`] values and peer-side
-//! cleanup (stopping coverage mode, freeing per-module counter arrays)
-//! runs on [`CoverTokioClient::end`] or [`CoverTokioClient::close`].
+//! counters come back as typed [`CoverageSnapshot`] values and the
+//! peer-side cleanup (setting the peer's coverage mode to `none` so
+//! subsequent code loads are not instrumented) runs on
+//! [`CoverTokioClient::end`]; [`CoverTokioClient::close`] only shuts
+//! down the RPC driver and performs no peer coverage cleanup.
 //!
 //! ## Main entry points
 //!
@@ -70,7 +72,7 @@
 //! - **Lifecycle** (all `async`): [`begin`] probes capability and installs
 //!   coverage mode; [`snapshot`] reads counters without resetting; [`reset`]
 //!   zeroes counters in place; [`snapshot_and_reset`] does both; [`end`]
-//!   takes a final snapshot and stops coverage mode on the peer.
+//!   takes a final snapshot and sets the peer's coverage mode to `none`.
 //! - [`between`] - convenience wrapper for the common "what executed during
 //!   this async closure?" pattern; runs `begin -> closure -> end` and
 //!   returns the closure result plus the final snapshot.

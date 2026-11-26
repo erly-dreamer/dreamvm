@@ -177,10 +177,12 @@ pub fn mode_to_atom(mode: CoverageMode) -> Atom {
 /// Map a [`CoverageMode`] to the `Level` atom expected by
 /// `code:get_coverage/2`.
 ///
-/// OTP's `get_coverage/2` takes `Level :: function | line` ONLY -- never
-/// the mode atom (e.g. `function_counters` raises `badarg`). The mode
-/// decides whether values are booleans or integers; the level decides
-/// granularity.
+/// OTP's `get_coverage/2` takes `Level :: function | line | cover_id_line`
+/// (OTP 29 spec) -- never the mode atom (e.g. `function_counters` raises
+/// `badarg`). This helper emits only `function` and `line`;
+/// `cover_id_line` backs the `cover` tool's id-indexed result and is not
+/// emitted here. The mode decides whether values are booleans or
+/// integers; the level decides granularity.
 pub fn level_atom(mode: CoverageMode) -> Atom {
     match mode {
         CoverageMode::Function | CoverageMode::FunctionCounters => Atom::known("function"),
@@ -201,9 +203,13 @@ pub fn args_set_coverage_mode(mode: CoverageMode) -> Term {
 
 /// Build the RPC args for `code:set_coverage_mode(none)`.
 ///
-/// Calling `set_coverage_mode(none)` on the peer stops coverage tracking
-/// and frees the per-module counter arrays. Called by session `end()` on
-/// the native path to stop coverage mode on the peer.
+/// Calling `set_coverage_mode(none)` on the peer changes the default
+/// coverage mode for modules subsequently loaded there (OTP's mode setter
+/// updates `erts_coverage_mode` and returns the previous default);
+/// already-loaded instrumented modules keep their instrumentation and
+/// counters until they are reloaded. Called by session `end()` on the
+/// native path to set the peer's coverage mode to `none` (it does not
+/// restore a previously configured mode).
 pub fn args_set_coverage_mode_none() -> Term {
     proper_list(vec![Term::Atom(Atom::known("none"))])
 }
@@ -228,9 +234,12 @@ pub fn parse_set_coverage_mode(reply: Term) -> Result<(), CoverClientError> {
 
 /// Build the RPC args for `code:get_coverage(Level, Module)`.
 ///
-/// `get_coverage/2` takes `Level :: function | line`, not the mode atom.
-/// `Function`/`FunctionCounters` modes map to `function`; `Line`/`LineCounters`
-/// map to `line`. See `level_atom` (crate-private) for the full mapping.
+/// This helper emits only the `function` and `line` levels of OTP's
+/// `get_coverage/2` (`Level :: function | line | cover_id_line` in the
+/// OTP 29 spec; `cover_id_line` backs the `cover` tool's id-indexed
+/// result and is not emitted here). `Function`/`FunctionCounters` modes
+/// map to `function`; `Line`/`LineCounters` map to `line`. See
+/// `level_atom` (crate-private) for the mapping.
 pub fn args_get_coverage(mode: CoverageMode, module: &Atom) -> Term {
     proper_list(vec![
         Term::Atom(level_atom(mode)),
@@ -267,14 +276,16 @@ pub fn args_get_coverage(mode: CoverageMode, module: &Atom) -> Term {
 /// such modules rather than aborting the whole snapshot.
 ///
 /// A `{badrpc, _}` that does NOT contain a badarg EXIT (e.g. `{badrpc,
-/// nodedown}`) remains `UnexpectedReply` -- do not blanket-map all `badrpc`
-/// to NotCovered, since that would hide genuine surprises.
+/// nodedown}`) surfaces as `BadRpc` with the reason preserved -- do not
+/// blanket-map all `badrpc` to NotCovered, since that would hide genuine
+/// surprises. A non-badarg `EXIT` outside a badrpc envelope is
+/// `UnexpectedReply`.
 ///
 /// Any other non-list reply is `UnexpectedReply`.
 pub fn parse_get_coverage(
     mode: CoverageMode,
     module: Atom,
-    reply: Term,
+    mut reply: Term,
     snapshot: &mut CoverageSnapshot,
 ) -> Result<(), CoverClientError> {
     // Fast path: bare proper list (the normal OTP reply).
@@ -299,25 +310,18 @@ pub fn parse_get_coverage(
             if is_exit_badarg(&elems[1]) {
                 return Err(CoverClientError::NotCovered { module });
             }
-            // {badrpc, <something-else>} -- not a not-covered signal. Preserve
-            // the reason term via the top-level BadRpc variant rather than
-            // flattening it into UnexpectedReply.
-            return Err(CoverClientError::BadRpc {
-                call: "code:get_coverage/2",
-                reason: Box::new(elems[1].clone()),
-            });
-        }
-
-        // Direct-call path: {'EXIT', {badarg, _}}.
-        // `code:get_coverage/2` raises `badarg` when the module was not
-        // instrumented. On a direct-call path (not via rpc:call) this
-        // surfaces as `{'EXIT', {badarg, _}}`. Only map to NotCovered when
-        // the inner reason is badarg -- matching the rex-path's
-        // is_exit_badarg discipline. A non-badarg EXIT (e.g.
-        // {'EXIT', killed}) is not a not-covered signal and stays
-        // UnexpectedReply.
-        let is_exit = matches!(&elems[0], Term::Atom(a) if a.as_str() == "EXIT");
-        if is_exit {
+            // {badrpc, <something-else>}: fall through to the owned-envelope
+            // handling below, which moves the reason into `BadRpc` rather
+            // than flattening it into UnexpectedReply.
+        } else if matches!(&elems[0], Term::Atom(a) if a.as_str() == "EXIT") {
+            // Direct-call path: {'EXIT', {badarg, _}}.
+            // `code:get_coverage/2` raises `badarg` when the module was not
+            // instrumented. On a direct-call path (not via rpc:call) this
+            // surfaces as `{'EXIT', {badarg, _}}`. Only map to NotCovered when
+            // the inner reason is badarg -- matching the rex-path's
+            // is_exit_badarg discipline. A non-badarg EXIT (e.g.
+            // {'EXIT', killed}) is not a not-covered signal and stays
+            // UnexpectedReply.
             if is_exit_badarg(&reply) {
                 return Err(CoverClientError::NotCovered { module });
             }
@@ -327,6 +331,17 @@ pub fn parse_get_coverage(
                 term: shape,
             });
         }
+    }
+
+    // A non-badarg `{badrpc, Reason}` envelope is a remote crash or
+    // nodedown, not a not-covered signal. Move the owned reason out of the
+    // envelope into `BadRpc` instead of cloning it; anything else is
+    // `UnexpectedReply`.
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
+        return Err(CoverClientError::BadRpc {
+            call: "code:get_coverage/2",
+            reason: Box::new(reason),
+        });
     }
 
     Err(CoverClientError::UnexpectedReply {
@@ -396,8 +411,9 @@ fn decode_coverage_list(
             // Each item: {{FName, Arity}, V}  where V = boolean | integer.
             // OTP reports per-function (no clause dimension), so the data
             // lands on `FunctionCoverage::{hit, call_count}` and `clauses`
-            // stays empty.
-            let mut functions: Vec<FunctionCoverage> = Vec::new();
+            // stays empty. One output row per input item, so reserve the
+            // known count up front.
+            let mut functions: Vec<FunctionCoverage> = Vec::with_capacity(items.len());
             for mut item in items {
                 let item_shape = erly_etf::describe_term(&item);
                 let Term::Tuple(kv) = &mut item else {
@@ -448,8 +464,9 @@ fn decode_coverage_list(
             // Each item: {Line :: integer(), V}  where V = boolean | integer
             // OTP line coverage is not function-keyed; collect all LineCoverage
             // items under a single placeholder FunctionCoverage so the snapshot
-            // shape can hold them.
-            let mut line_coverage: Vec<LineCoverage> = Vec::new();
+            // shape can hold them. One output row per input item, so reserve
+            // the known count up front.
+            let mut line_coverage: Vec<LineCoverage> = Vec::with_capacity(items.len());
             for mut item in items {
                 let item_shape = erly_etf::describe_term(&item);
                 let Term::Tuple(kv) = &mut item else {
