@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use dreamvm_alloc::{AllocationCategory, Allocator, VmAccounting};
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
@@ -460,4 +460,152 @@ fn panic_containment_and_wrong_thread_drop_containment() {
     .join()
     .expect("wrong-thread drop must not panic or run !Send destructors");
     assert_eq!(foreign_drop_ran.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn failed_channel_admission_does_not_pin_unstarted_coroutine() {
+    let (host_ctx, _owners) = make_host_ctx();
+    let mut coro = PinnedCoroutine::from_body(FiberBuild::default(), |_fiber| Ok(())).unwrap();
+    coro.set_host_context(host_ctx);
+
+    // Occupy the thread's ambient fiber channel so `coro.step` fails admission.
+    dreamvm_fiber::channel::install(FiberResume::Start);
+    let admission_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coro.step(FiberResume::Start)
+    }));
+    let _ = dreamvm_fiber::channel::take_down();
+    assert!(
+        admission_err.is_err(),
+        "step must fail when a fiber channel is already installed on this thread"
+    );
+
+    // Because the first step never entered the coroutine, it must remain unpinned
+    // and runnable on another thread.
+    let outcome = std::thread::spawn(move || coro.step(FiberResume::Start))
+        .join()
+        .expect("unstarted coroutine must not stay pinned after channel admission failure");
+    assert!(matches!(
+        outcome,
+        FiberStepOutcome::Completed(FiberTerminal::Normal)
+    ));
+}
+
+#[test]
+fn same_thread_teardown_while_channel_installed_unwinds_without_corrupting_outer_channel() {
+    let (host_ctx, _owners) = make_host_ctx();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped_clone = Arc::clone(&dropped);
+    struct Guard(Arc<AtomicUsize>, #[expect(dead_code)] Rc<()>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut parked = PinnedCoroutine::from_body(FiberBuild::default(), move |fiber| {
+        let _guard = Guard(dropped_clone, Rc::new(()));
+        let _ = fiber.recv_raw();
+        Ok(())
+    })
+    .unwrap();
+    parked.set_host_context(host_ctx);
+    assert!(matches!(
+        parked.step(FiberResume::Start),
+        FiberStepOutcome::Yielded(ref d) if matches!(**d, FiberDesire::Recv { deadline: None })
+    ));
+
+    // Simulate another fiber's active channel on the same thread when `parked` drops.
+    dreamvm_fiber::channel::install(FiberResume::Slept);
+    drop(parked);
+
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "parked fiber must unwind its stack on same-thread drop even if another channel is active"
+    );
+    assert!(
+        dreamvm_fiber::channel::is_installed(),
+        "outer channel must remain installed after dropping another fiber"
+    );
+    assert!(
+        matches!(dreamvm_fiber::channel::take_resume(), FiberResume::Slept),
+        "outer channel's resume payload must remain untouched"
+    );
+    let _ = dreamvm_fiber::channel::take_down();
+}
+
+#[test]
+fn panicking_panic_payload_drop_is_contained_in_step_and_teardown() {
+    struct BombPayload;
+    impl Drop for BombPayload {
+        fn drop(&mut self) {
+            panic!("panic payload destructor exploded");
+        }
+    }
+
+    let (host_ctx, _owners) = make_host_ctx();
+
+    // 1. Custom panic payload whose Drop panics during `step`.
+    let mut coro = PinnedCoroutine::from_body(FiberBuild::default(), |_fiber| {
+        std::panic::panic_any(BombPayload);
+    })
+    .unwrap();
+    coro.set_host_context(host_ctx.clone());
+    match coro.step(FiberResume::Start) {
+        FiberStepOutcome::Completed(FiberTerminal::Panicked(msg)) => {
+            assert_eq!(msg, "non-string panic payload");
+        }
+        other => panic!("expected Panicked terminal, got {other:?}"),
+    }
+
+    // 2. Same-thread cancellation drop where the resumed fiber catches cancellation
+    //    and then panics with BombPayload (returned from `catch_unwind` in teardown).
+    let mut parked = PinnedCoroutine::from_body(FiberBuild::default(), |fiber| {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = fiber.recv_raw();
+        }));
+        std::panic::panic_any(BombPayload);
+    })
+    .unwrap();
+    parked.set_host_context(host_ctx);
+    assert!(matches!(
+        parked.step(FiberResume::Start),
+        FiberStepOutcome::Yielded(ref d) if matches!(**d, FiberDesire::Recv { deadline: None })
+    ));
+    drop(parked);
+}
+
+#[test]
+fn unstarted_fiber_drop_contains_panicking_capture_destructor() {
+    struct PanickingCapture {
+        caught_flag: Arc<AtomicBool>,
+    }
+    impl Drop for PanickingCapture {
+        fn drop(&mut self) {
+            self.caught_flag.store(
+                dreamvm_resources::native_panic::in_caught_dispatch(),
+                Ordering::Release,
+            );
+            panic!("unstarted fiber capture destructor exploded");
+        }
+    }
+
+    let caught_flag = Arc::new(AtomicBool::new(false));
+    let capture = PanickingCapture {
+        caught_flag: Arc::clone(&caught_flag),
+    };
+    let coro = PinnedCoroutine::from_body(FiberBuild::default(), move |_fiber| {
+        let _keep = &capture;
+        Ok(())
+    })
+    .unwrap();
+    // Dropping an unstarted fiber must contain panics from its captured
+    // closure state, inside a marked caught-dispatch region so the daemon
+    // panic hook stays quiet.
+    drop(coro);
+    assert!(
+        caught_flag.load(Ordering::Acquire),
+        "capture destructor must observe an active caught-dispatch region \
+         before panicking"
+    );
 }

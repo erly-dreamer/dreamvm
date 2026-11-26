@@ -8,8 +8,9 @@
 //! to its owning scheduler shard. [`PinnedCoroutine`] provides the crate's sole
 //! audited `unsafe impl Send` under three invariants:
 //!
-//! 1. An unstarted coroutine has no live user stack frames and records its
-//!    owning [`ThreadId`] on the first [`PinnedCoroutine::step`] call.
+//! 1. An unstarted coroutine has no live user stack frames, and `step`
+//!    commits its owning [`ThreadId`] only after that resume's fiber channel
+//!    install succeeds, so a failed admission leaves the fiber unpinned.
 //! 2. Once started, a fiber actor is pinned (`MigrationError::PinnedFiberSystemLimit`)
 //!    and every [`PinnedCoroutine::step`] enforces a release-build `ThreadId`
 //!    equality check before touching the coroutine.
@@ -321,15 +322,27 @@ pub struct PinnedCoroutine {
 }
 
 // SAFETY: See module-level safety proof (`ADR 0033`). Unstarted coroutines carry
-// only `Send + 'static` captures; `assert_pinned_thread` enforces single-thread
-// execution in release builds once started; wrong-thread `Drop` leaks the stack
-// rather than running thread-affine destructors off-thread.
+// only `Send + 'static` captures; `check_pinned_thread` plus the commit-after-
+// install pin in `step` enforce single-thread execution in release builds once
+// started; wrong-thread `Drop` leaks the stack rather than running
+// thread-affine destructors off-thread.
 unsafe impl Send for PinnedCoroutine {}
 
 const _: () = {
     const fn assert_unpin<T: Unpin>() {}
     assert_unpin::<PinnedCoroutine>();
 };
+
+fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    let mut current = payload;
+    for _ in 0..2 {
+        match std::panic::catch_unwind(AssertUnwindSafe(|| drop(current))) {
+            Ok(()) => return,
+            Err(next) => current = next,
+        }
+    }
+    std::mem::forget(current);
+}
 
 fn take_installed_host(slot: &OnceLock<FiberHostContext>) -> FiberHostContext {
     slot.get()
@@ -408,31 +421,52 @@ impl PinnedCoroutine {
     }
 
     #[inline]
-    fn assert_pinned_thread(&mut self, site: &str) {
+    fn check_pinned_thread(&self, site: &str) -> ThreadId {
         let here = std::thread::current().id();
-        match self.pinned_to {
-            None => self.pinned_to = Some(here),
-            Some(pinned) => assert!(
+        if let Some(pinned) = self.pinned_to {
+            assert!(
                 pinned == here,
                 "fiber '{}' {} on thread {:?} but is pinned to {:?}",
                 self.label,
                 site,
                 here,
                 pinned,
-            ),
+            );
         }
+        here
     }
 
     /// Finalize and recycle the coroutine stack on its owning thread (or for an
     /// unstarted coroutine). Leaves `self.coroutine` empty.
+    ///
+    /// Recycling is intentionally skipped when a capture destructor panics
+    /// during the unstarted cancellation unwind: the coroutine is then leaked
+    /// via `mem::forget` (see the unstarted branch below) rather than risk a
+    /// second drop of the initial closure.
     fn retire_on_pinned_thread(&mut self) {
         let Some(mut coroutine) = self.coroutine.take() else {
             return;
         };
 
         if !coroutine.started() {
-            coroutine.force_unwind();
-            recycle_stack(self.stack_bytes, coroutine.into_stack());
+            // Marked caught-dispatch region: a capture destructor panic
+            // during this cancellation unwind is contained below, so the
+            // daemon panic hook must not take the real-crash path.
+            {
+                let _caught = dreamvm_resources::native_panic::CaughtDispatch::new();
+                if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    coroutine.force_unwind();
+                })) {
+                    drop_panic_payload(payload);
+                }
+            }
+            if coroutine.done() {
+                recycle_stack(self.stack_bytes, coroutine.into_stack());
+            } else {
+                // `corosensei` clears `stack_ptr` only after dropping the initial
+                // closure succeeds; forgetting avoids a second drop of that closure.
+                std::mem::forget(coroutine);
+            }
             return;
         }
         if coroutine.done() {
@@ -440,20 +474,23 @@ impl PinnedCoroutine {
             return;
         }
 
-        // Same-thread cancellation unwind: resume outside an installed channel
-        // so `Fiber` park points unwind the stack cleanly and recycle `DefaultStack`.
-        struct TeardownGuard(usize);
-        impl Drop for TeardownGuard {
-            fn drop(&mut self) {
-                channel::replace_teardown_counter(self.0);
+        // Same-thread cancellation unwind: hide any outer ambient channel and
+        // reset the teardown verb counter so `Fiber` park points observe
+        // cancellation cleanly and recycle `DefaultStack`.
+        let _guard = channel::enter_teardown();
+
+        // Marked caught-dispatch region: a panic from the stack's destructors
+        // during this cancellation resume is contained below, so the daemon
+        // panic hook must not take the real-crash path.
+        {
+            let _caught = dreamvm_resources::native_panic::CaughtDispatch::new();
+            if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let result = coroutine.resume(());
+                drop(result);
+            })) {
+                drop_panic_payload(payload);
             }
         }
-        let _guard = TeardownGuard(channel::replace_teardown_counter(0));
-
-        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let result = coroutine.resume(());
-            drop(result);
-        }));
 
         if !coroutine.done() {
             std::mem::forget(coroutine);
@@ -489,15 +526,24 @@ impl PinnedCoroutine {
                 "first PinnedCoroutine::step must supply FiberResume::Start, got {resume:?}"
             );
         }
-        self.assert_pinned_thread("stepped");
+        let here = self.check_pinned_thread("stepped");
 
         channel::install(resume);
-        let resumed = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.coroutine
-                .as_mut()
-                .expect("live PinnedCoroutine retains its coroutine")
-                .resume(())
-        }));
+        if self.pinned_to.is_none() {
+            self.pinned_to = Some(here);
+        }
+        // Marked caught-dispatch region: a fiber body panic during this
+        // resume is contained into `FiberTerminal::Panicked` below, so the
+        // daemon panic hook must not take the real-crash path.
+        let resumed = {
+            let _caught = dreamvm_resources::native_panic::CaughtDispatch::new();
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                self.coroutine
+                    .as_mut()
+                    .expect("live PinnedCoroutine retains its coroutine")
+                    .resume(())
+            }))
+        };
         let desire = channel::take_down();
 
         match resumed {
@@ -523,6 +569,14 @@ impl PinnedCoroutine {
                     .unwrap_or("non-string panic payload");
                 let bounded =
                     dreamvm_resources::native_panic::truncate_panic_message(raw_msg).to_owned();
+                // Marked caught-dispatch region: a panic from the payload's
+                // own destructor while dropping it is contained inside
+                // `drop_panic_payload`, so the daemon panic hook must not
+                // take the real-crash path.
+                {
+                    let _caught = dreamvm_resources::native_panic::CaughtDispatch::new();
+                    drop_panic_payload(payload);
+                }
                 FiberStepOutcome::Completed(FiberTerminal::Panicked(bounded))
             }
         }

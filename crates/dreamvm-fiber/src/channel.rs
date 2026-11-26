@@ -311,8 +311,27 @@ pub fn record_desire(desire: FiberDesire) {
     });
 }
 
-pub(crate) fn replace_teardown_counter(next: usize) -> usize {
-    TEARDOWN_VERB_COUNT.with(|count| count.replace(next))
+pub(crate) struct TeardownGuard {
+    saved_channel: Option<ChannelState>,
+    saved_verbs: usize,
+}
+
+impl Drop for TeardownGuard {
+    fn drop(&mut self) {
+        TEARDOWN_VERB_COUNT.with(|count| count.set(self.saved_verbs));
+        FIBER_CHANNEL.with(|c| {
+            *c.borrow_mut() = self.saved_channel.take();
+        });
+    }
+}
+
+pub(crate) fn enter_teardown() -> TeardownGuard {
+    let saved_channel = FIBER_CHANNEL.with(|c| c.borrow_mut().take());
+    let saved_verbs = TEARDOWN_VERB_COUNT.with(|count| count.replace(0));
+    TeardownGuard {
+        saved_channel,
+        saved_verbs,
+    }
 }
 
 pub(crate) fn step_teardown_verbs() -> bool {
