@@ -996,3 +996,151 @@ h(X) -> X.
         "result occurrence position missing: {msgs:?}"
     );
 }
+
+#[test]
+fn deep_concrete_leaf_facts_survive_the_widening_cutoff() {
+    let dir = TempDirGuard::new("deep_widen");
+    // Leaf sits at depth 17 (17 nested wrappers). Widening used to cut off
+    // at depth 16 and collapse the enclosing tuple to top, so two clauses
+    // differing only in that leaf widened to identical shapes and the
+    // union-collapse fallback accepted a partition violation.
+    let ok_shape = deep_nested_tuple("ok", 17);
+    let error_shape = deep_nested_tuple("error", 17);
+    let beh_beam = compile_erlang(
+        &dir.0,
+        "deep_beh.erl",
+        &format!(
+            r#"
+-module(deep_beh).
+-callback f(integer()) -> {ok_shape};
+           (binary())  -> {error_shape}.
+"#
+        ),
+    );
+    let bad_impl = compile_erlang(
+        &dir.0,
+        "deep_impl_bad.erl",
+        &format!(
+            r#"
+-module(deep_impl_bad).
+-behaviour(deep_beh).
+-export([f/1]).
+-spec f(integer() | binary()) -> {error_shape}.
+f(_) -> error.
+"#
+        ),
+    );
+
+    let summary = check_beam_modules(&[
+        BeamModuleInput::new(Atom::known("deep_beh"), &beh_beam),
+        BeamModuleInput::new(Atom::known("deep_impl_bad"), &bad_impl),
+    ])
+    .expect("check deep-type callback");
+    assert!(
+        summary.diagnostics.iter().any(|d| {
+            d.module.as_str() == "deep_impl_bad"
+                && d.function.as_str() == "f"
+                && d.kind == SpecDiagnosticKind::CallbackSpecMismatch
+        }),
+        "a concrete leaf past any depth must keep its facts: {:?}",
+        summary.diagnostics
+    );
+}
+
+#[test]
+fn deep_concrete_union_facts_survive_the_widening_cutoff() {
+    let dir = TempDirGuard::new("deep_union");
+    // The discriminating union sits at depth 16. Widening used to collapse
+    // it to top, accepting a third atom outside the declared domain.
+    let domain = deep_nested_tuple("ok | error", 16);
+    let outside = deep_nested_tuple("banana", 16);
+    let beh_beam = compile_erlang(
+        &dir.0,
+        "deep_union_beh.erl",
+        &format!(
+            r#"
+-module(deep_union_beh).
+-callback u(integer()) -> {domain}.
+"#
+        ),
+    );
+    let bad_impl = compile_erlang(
+        &dir.0,
+        "deep_union_impl.erl",
+        &format!(
+            r#"
+-module(deep_union_impl).
+-behaviour(deep_union_beh).
+-export([u/1]).
+-spec u(integer()) -> {outside}.
+u(_) -> banana.
+"#
+        ),
+    );
+
+    let summary = check_beam_modules(&[
+        BeamModuleInput::new(Atom::known("deep_union_beh"), &beh_beam),
+        BeamModuleInput::new(Atom::known("deep_union_impl"), &bad_impl),
+    ])
+    .expect("check deep-union callback");
+    assert!(
+        summary.diagnostics.iter().any(|d| {
+            d.module.as_str() == "deep_union_impl"
+                && d.function.as_str() == "u"
+                && d.kind == SpecDiagnosticKind::CallbackSpecMismatch
+        }),
+        "a concrete union past any depth must keep its members: {:?}",
+        summary.diagnostics
+    );
+}
+
+#[test]
+fn deep_zero_arity_user_type_facts_survive_the_widening_cutoff() {
+    let dir = TempDirGuard::new("deep_alias");
+    // Zero-arity local aliases sit at depth 16. Widening used to collapse
+    // them to top, accepting the wrong alias for the integer partition.
+    let good_shape = deep_nested_tuple("good()", 16);
+    let bad_shape = deep_nested_tuple("bad()", 16);
+    let beh_beam = compile_erlang(
+        &dir.0,
+        "deep_alias_beh.erl",
+        &format!(
+            r#"
+-module(deep_alias_beh).
+-type good() :: ok.
+-type bad() :: error.
+-callback v(integer()) -> {good_shape};
+           (binary())  -> {bad_shape}.
+"#
+        ),
+    );
+    let bad_impl = compile_erlang(
+        &dir.0,
+        "deep_alias_impl.erl",
+        &format!(
+            r#"
+-module(deep_alias_impl).
+-behaviour(deep_alias_beh).
+-type bad() :: error.
+-export([v/1]).
+-spec v(integer() | binary()) -> {bad_shape}.
+v(_) -> error.
+"#
+        ),
+    );
+
+    let summary = check_beam_modules(&[
+        BeamModuleInput::new(Atom::known("deep_alias_beh"), &beh_beam),
+        BeamModuleInput::new(Atom::known("deep_alias_impl"), &bad_impl),
+    ])
+    .expect("check deep-alias callback");
+    assert!(
+        summary.diagnostics.iter().any(|d| {
+            d.module.as_str() == "deep_alias_impl"
+                && d.function.as_str() == "v"
+                && d.kind == SpecDiagnosticKind::CallbackSpecMismatch
+        }),
+        "a zero-arity alias past any depth must keep its identity: {:?}",
+        summary.diagnostics
+    );
+}

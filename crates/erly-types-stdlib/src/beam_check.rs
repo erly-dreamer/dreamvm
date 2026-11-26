@@ -9,7 +9,7 @@
 //! metadata was decoded and that produced zero diagnostics with
 //! `{dreamvm_spec_verified, [true]}`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use erly_beam::stub_synth::{
@@ -21,9 +21,9 @@ use erly_syntax::erl_ast::{
     Form, FunctionType, FunctionTypeShape, MapTypeEntry, TypeExpr, parse_forms,
 };
 use erly_syntax::spec::{SpecDb, from_forms};
-use erly_types::kind::{AtomKind, MapShape, TypeKind};
+use erly_types::kind::{AtomKind, ParamId, TypeKind};
 use erly_types::spec_lower::{LoweredClause, LoweredSpec, LoweredSpecs, lower_spec_db};
-use erly_types::{Type, TypeCtx, ops};
+use erly_types::{Type, TypeCtx, ops, substitute_params};
 
 /// One compiled `.beam` artifact submitted for cross-module spec and behaviour
 /// verification.
@@ -51,6 +51,14 @@ pub enum SpecDiagnosticKind {
     MissingCallback,
     /// Implementation `-spec` / `@spec` is incompatible with the behaviour's
     /// `-callback` / `@callback` spec.
+    ///
+    /// For overloaded callbacks this may be decided by a union-collapse
+    /// approximation: one implementation clause covering several callback
+    /// clauses is accepted when its domains overlap each clause and its
+    /// return stays within the union of the overlapping clauses' returns.
+    /// That approximation cannot prove partition-specific covariance, so an
+    /// accepted declaration may admit input/result combinations that each
+    /// callback clause alone forbids.
     CallbackSpecMismatch,
     /// Spec references a remote `Module:type(...)` that could not be resolved
     /// against exported `-type`/`-opaque` declarations or OTP stdlib types.
@@ -1229,6 +1237,9 @@ fn specs_compatible(
     // clause must overlap at least one implementation clause in both args and
     // return, and each implementation clause's return must stay within the
     // union of returns of all callback clauses whose domains overlap it.
+    // This is an approximation: it cannot prove partition-specific
+    // covariance, so it may accept a collapsed declaration that admits
+    // input/result combinations each callback clause alone forbids.
     let cb_covered = cb_spec.clauses.iter().all(|cb_clause| {
         impl_spec.clauses.iter().any(|impl_clause| {
             args_overlap(ctx, impl_mod, impl_clause, cb_clause)
@@ -1240,12 +1251,12 @@ fn specs_compatible(
             .clauses
             .iter()
             .filter(|cb_clause| args_overlap(ctx, impl_mod, impl_clause, cb_clause))
-            .map(|cb_clause| widen_params_to_any(ctx, cb_clause.ret, 0))
+            .map(|cb_clause| widen_params_to_any(ctx, cb_clause.ret))
             .collect();
         if matching_rets.is_empty() {
             return false;
         }
-        let impl_ret = widen_params_to_any(ctx, impl_clause.ret, 0);
+        let impl_ret = widen_params_to_any(ctx, impl_clause.ret);
         let union_ret = ctx.union(matching_rets);
         ops::is_subtype_in(ctx, impl_ret, union_ret, Some(impl_mod))
     });
@@ -1272,8 +1283,8 @@ fn clauses_compatible(
     if !args_overlap(ctx, impl_mod, impl_clause, cb_clause) {
         return false;
     }
-    let impl_ret = widen_params_to_any(ctx, impl_clause.ret, 0);
-    let cb_ret = widen_params_to_any(ctx, cb_clause.ret, 0);
+    let impl_ret = widen_params_to_any(ctx, impl_clause.ret);
+    let cb_ret = widen_params_to_any(ctx, cb_clause.ret);
     ops::is_subtype_in(ctx, impl_ret, cb_ret, Some(impl_mod))
 }
 
@@ -1287,8 +1298,8 @@ fn args_overlap(
         return false;
     }
     for (&impl_arg, &cb_arg) in impl_clause.args.iter().zip(&cb_clause.args) {
-        let impl_a = widen_params_to_any(ctx, impl_arg, 0);
-        let cb_a = widen_params_to_any(ctx, cb_arg, 0);
+        let impl_a = widen_params_to_any(ctx, impl_arg);
+        let cb_a = widen_params_to_any(ctx, cb_arg);
         if ops::is_empty_in(ctx, ops::inf(ctx, impl_a, cb_a), Some(impl_mod)) {
             return false;
         }
@@ -1302,100 +1313,88 @@ fn returns_overlap(
     impl_clause: &LoweredClause,
     cb_clause: &LoweredClause,
 ) -> bool {
-    let impl_ret = widen_params_to_any(ctx, impl_clause.ret, 0);
-    let cb_ret = widen_params_to_any(ctx, cb_clause.ret, 0);
+    let impl_ret = widen_params_to_any(ctx, impl_clause.ret);
+    let cb_ret = widen_params_to_any(ctx, cb_clause.ret);
     !ops::is_empty_in(ctx, ops::inf(ctx, impl_ret, cb_ret), Some(impl_mod))
 }
 
-fn widen_params_to_any(ctx: &TypeCtx, ty: Type, depth: usize) -> Type {
-    if depth >= 16 {
-        return ctx.any();
+/// Replace every free [`ParamId`] in `ty` with `any()` so gradual
+/// implementation-vs-callback comparisons compare shape, not variable
+/// identity.
+///
+/// Parameter collection is memoized per node handle, so shared subterms
+/// are visited once and deep or cyclic-shaped trees cannot blow up. A
+/// type with no parameters returns unchanged without rebuilding anything,
+/// and concrete facts are preserved at every depth.
+fn widen_params_to_any(ctx: &TypeCtx, ty: Type) -> Type {
+    let mut params = BTreeSet::new();
+    collect_param_ids(ctx, ty, &mut HashSet::new(), &mut params);
+    if params.is_empty() {
+        return ty;
+    }
+    let any = ctx.any();
+    let subst: HashMap<ParamId, Type> = params.into_iter().map(|p| (p, any)).collect();
+    substitute_params(ctx, ty, &subst)
+}
+
+fn collect_param_ids(
+    ctx: &TypeCtx,
+    ty: Type,
+    visited: &mut HashSet<Type>,
+    params: &mut BTreeSet<ParamId>,
+) {
+    if !visited.insert(ty) {
+        return;
     }
     match ctx.kind(ty) {
-        TypeKind::Any => ctx.any(),
-        TypeKind::None => ctx.none(),
-        TypeKind::Union(items) => {
-            let mapped = items
-                .into_iter()
-                .map(|t| widen_params_to_any(ctx, t, depth + 1))
-                .collect();
-            ctx.union(mapped)
-        }
-        TypeKind::Intersection(items) => {
-            let mapped = items
-                .into_iter()
-                .map(|t| widen_params_to_any(ctx, t, depth + 1))
-                .collect();
-            ctx.intersection(mapped)
-        }
-        TypeKind::Negation(inner) => ctx.negation(widen_params_to_any(ctx, inner, depth + 1)),
-        TypeKind::Atom(atom) => match atom {
-            AtomKind::Param(_) => ctx.any(),
-            AtomKind::Tuple(elems) => ctx.tuple(
-                elems
-                    .into_iter()
-                    .map(|t| widen_params_to_any(ctx, t, depth + 1))
-                    .collect(),
-            ),
-            AtomKind::ProperList(el) => ctx.proper_list(widen_params_to_any(ctx, el, depth + 1)),
-            AtomKind::Cons(h, t) => ctx.cons(
-                widen_params_to_any(ctx, h, depth + 1),
-                widen_params_to_any(ctx, t, depth + 1),
-            ),
-            AtomKind::ImproperList(il) => ctx.improper_list_tail(
-                widen_params_to_any(ctx, il.head(), depth + 1),
-                widen_params_to_any(ctx, il.term(), depth + 1),
-            ),
-            AtomKind::Map(shape) => ctx.map_with_shape(MapShape {
-                required: shape
-                    .required
-                    .into_iter()
-                    .map(|(k, v)| {
-                        (
-                            widen_params_to_any(ctx, k, depth + 1),
-                            widen_params_to_any(ctx, v, depth + 1),
-                        )
-                    })
-                    .collect(),
-                optional: shape
-                    .optional
-                    .into_iter()
-                    .map(|(k, v)| {
-                        (
-                            widen_params_to_any(ctx, k, depth + 1),
-                            widen_params_to_any(ctx, v, depth + 1),
-                        )
-                    })
-                    .collect(),
-                rest: shape.rest.map(|(k, v)| {
-                    (
-                        widen_params_to_any(ctx, k, depth + 1),
-                        widen_params_to_any(ctx, v, depth + 1),
-                    )
-                }),
-            }),
-            AtomKind::Function(args, ret) => ctx.function(
-                args.into_iter()
-                    .map(|t| widen_params_to_any(ctx, t, depth + 1))
-                    .collect(),
-                widen_params_to_any(ctx, ret, depth + 1),
-            ),
-            AtomKind::FunctionAnyArity(ret) => {
-                ctx.function_any_arity(widen_params_to_any(ctx, ret, depth + 1))
+        TypeKind::Any | TypeKind::None => {}
+        TypeKind::Union(items) | TypeKind::Intersection(items) => {
+            for t in items {
+                collect_param_ids(ctx, t, visited, params);
             }
-            AtomKind::UserType(tr, args) => ctx.user_type(
-                tr,
-                args.iter()
-                    .map(|&t| widen_params_to_any(ctx, t, depth + 1))
-                    .collect(),
-            ),
-            AtomKind::Opaque(tr, args) => ctx.opaque(
-                tr,
-                args.iter()
-                    .map(|&t| widen_params_to_any(ctx, t, depth + 1))
-                    .collect(),
-            ),
-            _ => ty,
+        }
+        TypeKind::Negation(inner) => collect_param_ids(ctx, inner, visited, params),
+        TypeKind::Atom(atom) => match atom {
+            AtomKind::Param(p) => {
+                params.insert(p);
+            }
+            AtomKind::Tuple(elems) => {
+                for t in elems {
+                    collect_param_ids(ctx, t, visited, params);
+                }
+            }
+            AtomKind::ProperList(el) => collect_param_ids(ctx, el, visited, params),
+            AtomKind::Cons(h, t) => {
+                collect_param_ids(ctx, h, visited, params);
+                collect_param_ids(ctx, t, visited, params);
+            }
+            AtomKind::ImproperList(il) => {
+                collect_param_ids(ctx, il.head(), visited, params);
+                collect_param_ids(ctx, il.term(), visited, params);
+            }
+            AtomKind::Map(shape) => {
+                for (k, v) in shape.required.iter().chain(shape.optional.iter()) {
+                    collect_param_ids(ctx, *k, visited, params);
+                    collect_param_ids(ctx, *v, visited, params);
+                }
+                if let Some((k, v)) = shape.rest {
+                    collect_param_ids(ctx, k, visited, params);
+                    collect_param_ids(ctx, v, visited, params);
+                }
+            }
+            AtomKind::Function(args, ret) => {
+                for t in args {
+                    collect_param_ids(ctx, t, visited, params);
+                }
+                collect_param_ids(ctx, ret, visited, params);
+            }
+            AtomKind::FunctionAnyArity(ret) => collect_param_ids(ctx, ret, visited, params),
+            AtomKind::UserType(_, args) | AtomKind::Opaque(_, args) => {
+                for &t in args.as_slice() {
+                    collect_param_ids(ctx, t, visited, params);
+                }
+            }
+            _ => {}
         },
     }
 }
