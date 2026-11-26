@@ -112,7 +112,7 @@ struct CoreHashRes {
 }
 
 struct CoreCipherRes {
-    state: Mutex<Option<StreamState>>,
+    state: Mutex<StreamState>,
 }
 
 struct CoreAeadRes {
@@ -534,7 +534,7 @@ fn impl_ng_crypto_init_nif<'call>(
         return match init_cipher_from_args(env, args, Some(&cipher_name), 3) {
             Ok(state) => {
                 let res = env.alloc_resource(CoreCipherRes {
-                    state: Mutex::new(Some(state)),
+                    state: Mutex::new(state),
                 });
                 env.ret_raw(res)
             }
@@ -560,13 +560,9 @@ fn impl_ng_crypto_init_nif<'call>(
     };
     let reset_ok = env.with_resource::<CoreCipherRes, _>(arg0.raw(), |res| {
         let mut guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
-        let current = guard.as_ref()?;
-        let mut next = current.clone();
-        next.reset_direction(encrypt);
-        *guard = Some(next);
-        Some(())
+        guard.reset_direction(encrypt);
     });
-    if matches!(reset_ok, Some(Some(()))) {
+    if reset_ok.is_some() {
         BifRet::ok(*arg0)
     } else {
         raise_cipher(env, api_badarg(707, 0, "Expected cipher name atom"))
@@ -591,10 +587,7 @@ fn run_cipher_state_and_publish<'call>(
         env.resources
             .with_resource::<CoreCipherRes, _>(id.slot_idx, id.generation, |res| {
                 let mut guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(current) = guard.as_ref() else {
-                    return PublishOutcome::Cipher(api_badarg(bad_state_line, 0, "Bad State"));
-                };
-                let mut next = current.clone();
+                let mut next = guard.clone();
                 let output = match op(&mut next) {
                     Ok(bytes) => bytes,
                     Err(f) => return PublishOutcome::Cipher(f),
@@ -605,7 +598,7 @@ fn run_cipher_state_and_publish<'call>(
                 let Ok(word) = try_alloc_binary_raw(&mut env.ctx.heap, &output) else {
                     return PublishOutcome::Alloc(BifErr::SystemLimit);
                 };
-                *guard = Some(next);
+                *guard = next;
                 PublishOutcome::Ok(word)
             })
     else {
@@ -648,10 +641,10 @@ fn impl_ng_crypto_get_data_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(Some(data)) = args.first().and_then(|v| {
+    let Some(data) = args.first().and_then(|v| {
         env.with_resource::<CoreCipherRes, _>(v.raw(), |res| {
             let guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(StreamState::data)
+            guard.data()
         })
     }) else {
         return raise_cipher(env, api_badarg(882, 0, "Bad State"));
