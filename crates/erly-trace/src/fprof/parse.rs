@@ -173,7 +173,7 @@ fn parse_trace(
             timestamp,
             frame_index,
             term,
-            SpawnDirection::New,
+            SpawnDirection::ChildSide,
         ),
         "spawn" => parse_spawn(
             pid,
@@ -181,7 +181,7 @@ fn parse_trace(
             timestamp,
             frame_index,
             term,
-            SpawnDirection::Old,
+            SpawnDirection::ParentSide,
         ),
         "exception_from" => parse_exception_from(pid, payload, timestamp, frame_index, term),
         "exit" => parse_exit(pid, payload, timestamp, frame_index, term),
@@ -338,12 +338,12 @@ fn parse_gc(
 
 #[derive(Copy, Clone)]
 enum SpawnDirection {
-    /// `spawned` (OTP >= 19): `pid` slot is the new process,
-    /// payload[0] is the parent.
-    New,
-    /// `spawn` (pre-OTP 19): `pid` slot is the parent, payload[0]
-    /// is the new process.
-    Old,
+    /// `spawned`: the child process is the tracee, so the `pid` slot
+    /// is the new process and `payload[0]` is the parent.
+    ChildSide,
+    /// `spawn`: the parent process is the tracee, so the `pid` slot
+    /// is the parent and `payload[0]` is the new process.
+    ParentSide,
 }
 
 fn parse_spawn(
@@ -379,8 +379,8 @@ fn parse_spawn(
         detail: format!("{:?}", payload[1]),
     })?;
     let (pid, parent) = match dir {
-        SpawnDirection::New => (tracee_pid, other),
-        SpawnDirection::Old => (other, tracee_pid),
+        SpawnDirection::ChildSide => (tracee_pid, other),
+        SpawnDirection::ParentSide => (other, tracee_pid),
     };
     Ok(FprofEvent::Spawned {
         pid,

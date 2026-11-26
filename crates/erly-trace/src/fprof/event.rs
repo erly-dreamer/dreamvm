@@ -87,11 +87,12 @@ pub enum FprofEvent {
         timestamp: Timestamp,
     },
 
-    /// `{trace_ts, Pid, spawned, Parent, MFArgs, TS}` on
-    /// OTP 19 and later, or `{trace_ts, Pid, spawn, Child,
-    /// MFArgs, TS}` pre-OTP-19 (where the tracer pid is the
-    /// parent and the `Child` slot is the new pid). Both
-    /// shapes decode here: `pid` is the new process and
+    /// `{trace_ts, Child, spawned, Parent, MFArgs, TS}` when the
+    /// spawned process itself is traced, or `{trace_ts, Parent,
+    /// spawn, Child, MFArgs, TS}` when the spawning process is
+    /// traced (the parent-side form was the only one before OTP 19;
+    /// on current releases both are emitted, one per traced end).
+    /// Both shapes decode here: `pid` is the new process and
     /// `parent` is the spawning process.
     Spawned {
         /// The newly spawned process.
