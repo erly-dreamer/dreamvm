@@ -9,9 +9,12 @@
 //!
 //! The `=node` section uses the node name as its ID directly.
 
-use erly_symbols::NodeName;
+use std::collections::HashMap;
 
-use crate::index::SectionRef;
+use erly_symbols::{Atom, NodeName};
+
+use super::atoms::parse_display_atom;
+use crate::index::{SectionIndex, SectionRef};
 use crate::types::{DistributionSummary, ParseWarning, WarningTag};
 
 /// Build a `DistributionSummary` from the section list.
@@ -98,11 +101,12 @@ fn parse_node_name(
     tag: WarningTag,
     warnings: &mut Vec<ParseWarning>,
 ) -> Option<NodeName> {
-    let stripped = raw.trim_matches('\'');
-    if stripped.is_empty() {
+    if raw.is_empty() {
         return None;
     }
-    match NodeName::parse(stripped) {
+    match parse_display_atom(raw)
+        .and_then(|atom| NodeName::parse(atom.as_str()).map_err(|e| e.to_string()))
+    {
         Ok(name) => Some(name),
         Err(e) => {
             warnings.push(ParseWarning {
@@ -113,6 +117,19 @@ fn parse_node_name(
             None
         }
     }
+}
+
+pub(crate) fn peer_channels(sections: &SectionIndex<'_>) -> HashMap<u32, Atom> {
+    ["visible_node", "hidden_node", "not_connected"]
+        .into_iter()
+        .flat_map(|tag| sections.sections_by_tag(tag))
+        .filter_map(|section| {
+            let channel = section.id?.parse().ok()?;
+            let name = peer_name_text(std::str::from_utf8(sections.body_at(section)).ok()?)?;
+            let atom = parse_display_atom(name).ok()?;
+            (!atom.as_str().is_empty()).then_some((channel, atom))
+        })
+        .collect()
 }
 
 /// Read the node name stored in a numeric-channel distribution section.

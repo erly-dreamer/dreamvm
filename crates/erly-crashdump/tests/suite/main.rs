@@ -5,6 +5,8 @@ mod encode_builder_round_trip;
 #[cfg(all(feature = "reader", feature = "encode"))]
 mod encode_round_trip;
 #[cfg(feature = "reader")]
+mod format_regressions;
+#[cfg(feature = "reader")]
 mod frame_refs;
 #[cfg(feature = "reader")]
 mod oracle;

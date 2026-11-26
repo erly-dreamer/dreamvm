@@ -78,8 +78,7 @@
 //! - [`encode`] - the `encode` feature module that serialises a
 //!   [`CrashDump`] back to OTP text bytes.
 //! - [`cbor`] - the `cbor` / `encode` feature module providing pure
-//!   structured CBOR crashdump and `.sim.cbor` reproducer schemas without
-//!   pulling `memmap2`.
+//!   structured CBOR crashdump and `.sim.cbor` reproducer schemas.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -91,8 +90,10 @@
 //! derives on public types. The input bytes themselves are skipped during
 //! serialization (the caller already holds them).
 //!
-//! The parser accepts dump format versions up to 0.5, matching OTP's
-//! `crashdump_viewer` maximum-version check. Pid and port creation is not
+//! The parser accepts dump format versions up to 0.5. Lazy binary and term
+//! readers use hex for earlier dumps and Base64 for 0.5. Point readers and
+//! iterators read the indexed source, independently of edits to materialised
+//! fields. Pid and port creation is not
 //! emitted in the textual format; this crate synthesises `creation = 1`
 //! as a sentinel so crashdump-origin identifiers stay distinguishable from
 //! live local-encoding identifiers (which carry creation 0).
@@ -205,14 +206,11 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     let local_node_atom = {
         let mut atom = erly_symbols::Atom::from_str("nonode@nohost").unwrap();
         for section in section_index.sections_by_tag("node") {
-            if let Some(id) = section.id {
-                let stripped = id.trim_matches('\'');
-                if !stripped.is_empty()
-                    && let Ok(a) = erly_symbols::Atom::from_str(stripped)
-                {
-                    atom = a;
-                    break;
-                }
+            if let Some(id) = section.id
+                && let Ok(a) = parse::atoms::parse_display_atom(id)
+            {
+                atom = a;
+                break;
             }
         }
         atom
@@ -254,10 +252,13 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     let loaded_modules =
         parse::loaded_modules::parse_loaded_modules(&section_index, bytes, &mut parse_warnings);
 
+    let peers = parse::distribution::peer_channels(&section_index);
+
     let processes = parse::processes::parse_processes(
         section_index.sections_by_tag("proc"),
         bytes,
         &local_node_atom,
+        &peers,
         &mut parse_warnings,
     );
 
@@ -265,6 +266,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         section_index.sections_by_tag("port"),
         bytes,
         &local_node_atom,
+        &peers,
         &mut parse_warnings,
     );
 
@@ -308,6 +310,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     // `CrashDump` (see `parse_proc_heap`, `iter_proc_heaps`, etc.) or
     // populate them in one pass with `load_all_terms`.
 
+    let binary_encoding = parse::header::binary_encoding(&header.dump_version);
     Ok(CrashDump {
         header,
         atoms,
@@ -329,10 +332,10 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         proc_messages_list: Vec::new(),
         proc_dictionaries: Vec::new(),
         persistent_terms: Vec::new(),
-        persistent_terms_warnings: Vec::new(),
         literals: None,
-        literals_warnings: Vec::new(),
         binaries: Vec::new(),
+        all_terms_loaded: false,
+        binary_encoding,
         sections: section_index,
         atom_hints,
         local_node_atom,

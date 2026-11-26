@@ -7,8 +7,7 @@
 //!
 //! ## Quick start
 //!
-//! The encoder is the inverse of the reader, so a dump round-trips
-//! through both directions:
+//! Read a dump and export its summary as OTP text:
 //!
 //! ```
 //! let bytes = b"=erl_crash_dump:0.5\n\
@@ -38,7 +37,8 @@
 //! loaded modules, and atom table, then renders the OTP text format
 //! section by section.
 //!
-//! Atom-table entries follow OTP's `%T` rendering exactly. Names that satisfy
+//! Atom names in identity fields and atom-table rows follow OTP's `%T`
+//! rendering. Names that satisfy
 //! the emulator's ASCII/Latin-1 bare-atom predicate stay unquoted; every other
 //! name gets surrounding single quotes with OTP's quote, backslash, control,
 //! octal, and UTF-8 handling.
@@ -48,9 +48,7 @@
 //! real BEAM VM, or a BEAM-compatible VM such as DREAM) builds the
 //! [`CrashDump`] from its live state at crash time and passes it to
 //! [`encode`]; the returned [`String`] is what gets written to disk as
-//! `erl_crash.dump`. The output matches the section order and line
-//! shapes OTP's emulator emits, so it parses back through the reader
-//! and renders correctly in `crashdump_viewer`.
+//! `erl_crash.dump`. The encoder uses OTP's section and field syntax.
 //!
 //! ## Main entry points
 //!
@@ -73,15 +71,21 @@
 //! sections (process heaps, mailboxes, dictionaries, persistent terms,
 //! binaries) are not emitted; a host that needs them emits that text
 //! directly.
+//!
+//! Process and port monitor references are all-zero placeholders. Named
+//! process monitors use the dump's local node, or `nonode@nohost` when the
+//! local node is absent. Peer channels are numbered from 1 in visible,
+//! hidden, then disconnected order.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use base64::Engine as _;
-use erly_symbols::{MonitorTarget, Pid, Port};
+use erly_symbols::{MonitorTarget, NodeName, Pid, Port};
 
 use crate::{
-    EtsTableEntry, LoadedModuleEntry, MemoryInfo, MfaArgs, MfaArgsKind, PortEntry, PortFlag,
-    PortState, ProcessEntry, ProcessState, SavedCall, VHeapUnused,
+    DistributionSummary, EtsTableEntry, LoadedModuleEntry, MemoryInfo, MfaArgs, MfaArgsKind,
+    PortEntry, PortFlag, PortState, ProcessEntry, ProcessState, SavedCall, VHeapUnused,
 };
 
 /// The parsed dump this module renders. Re-exported from the crate root.
@@ -102,25 +106,31 @@ pub use crate::CrashDump;
 /// `=not_connected` / `=no_distribution`), loaded modules
 /// (`=loaded_modules` + `=mod:<Name>`), and atoms (`=atoms`), then
 /// `=end`.
-///
-/// This function never panics; it renders any [`CrashDump`] value.
 pub fn encode(dump: &CrashDump<'_>) -> String {
     let mut out = String::with_capacity(4096);
+    let channels = numbered_peers(&dump.distribution)
+        .map(|(channel, _, node)| (node.as_str(), channel))
+        .collect();
+    let local_node = dump
+        .distribution
+        .local_node
+        .as_ref()
+        .map_or("nonode@nohost", NodeName::as_str);
 
     encode_header(&mut out, dump);
     encode_memory(&mut out, &dump.memory);
 
     for proc in &dump.processes.processes {
-        encode_process(&mut out, proc);
+        encode_process(&mut out, proc, local_node, &channels);
     }
     for port in &dump.ports.ports {
-        encode_port(&mut out, port);
+        encode_port(&mut out, port, &channels);
     }
     for table in &dump.ets_tables.tables {
         encode_ets(&mut out, table);
     }
     encode_schedulers(&mut out, dump);
-    encode_distribution(&mut out, dump);
+    encode_distribution(&mut out, &dump.distribution);
     encode_loaded_modules(&mut out, dump);
     encode_atoms(&mut out, dump);
 
@@ -196,13 +206,18 @@ fn encode_memory(out: &mut String, mem: &MemoryInfo) {
 /// binary-vheap-unused lines (400-407), `Memory:` (408),
 /// `Internal State:` (423). The reader keys off the exact `Key: Value`
 /// text, so the spelling here must match OTP token-for-token.
-fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
+fn encode_process(
+    out: &mut String,
+    proc: &ProcessEntry<'_>,
+    local_node: &str,
+    channels: &HashMap<&str, u32>,
+) {
     out.push_str("=proc:");
     write_pid(out, &proc.pid);
     out.push('\n');
     let _ = writeln!(out, "State: {}", process_state_text(&proc.state));
     if let Some(name) = &proc.registered_name {
-        let _ = writeln!(out, "Name: {}", name.as_str());
+        write_atom_line(out, "Name: ", name.as_str());
     }
     if let Some(mfa) = &proc.spawned_as {
         out.push_str("Spawned as: ");
@@ -232,16 +247,38 @@ fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
         let _ = writeln!(out, "Heap fragment data: {words}");
     }
     if !proc.last_calls.is_empty() {
-        out.push_str("Last calls: ");
-        for (index, call) in proc.last_calls.iter().enumerate() {
-            if index != 0 {
-                out.push(' ');
-            }
+        out.push_str("Last calls:");
+        for call in &proc.last_calls {
+            out.push(' ');
             write_saved_call(out, call);
+            out.push('\n');
         }
         out.push('\n');
     }
-    encode_link_list(out, &proc.links, &proc.monitors);
+    if !proc.links.is_empty() || !proc.monitors.is_empty() {
+        out.push_str("Link list: [");
+        let mut first = true;
+        for pid in &proc.links {
+            write_separator(out, &mut first, ", ");
+            write_peer_pid(out, pid, channels);
+        }
+        for monitor in &proc.monitors {
+            write_separator(out, &mut first, ", ");
+            out.push_str("{to,");
+            match monitor {
+                MonitorTarget::Pid(pid) => write_peer_pid(out, pid, channels),
+                MonitorTarget::Name(name) => {
+                    out.push('{');
+                    write_atom(out, name.as_str());
+                    out.push(',');
+                    write_atom(out, local_node);
+                    out.push('}');
+                }
+            }
+            out.push_str(",#Ref<0.0.0.0>}");
+        }
+        out.push_str("]\n");
+    }
     if let Some(value) = proc.reductions {
         let _ = writeln!(out, "Reductions: {value}");
     }
@@ -281,7 +318,9 @@ fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
 }
 
 fn write_mfa(out: &mut String, mfa: &MfaArgs<'_>) {
-    let _ = write!(out, "{}:{}", mfa.module.as_str(), mfa.function.as_str());
+    write_atom(out, mfa.module.as_str());
+    out.push(':');
+    write_atom(out, mfa.function.as_str());
     match &mfa.args {
         // OTP emits `mod:fun/arity`; the reader's `parse_mfa` recovers
         // `Arity` from `/N`.
@@ -309,55 +348,14 @@ fn fmt_vheap_unused(unused: VHeapUnused) -> String {
     }
 }
 
-/// Encode the `Link list:` line.
-///
-/// OTP emits links and monitors in one bracketed list (break.c:372).
-/// Plain pids render as `<0.id.serial>`; pid monitors as
-/// `{to,<pid>,#Ref<0.0.0.0>}`; named monitors as
-/// `{to,{Name,nonode@nohost},#Ref<0.0.0.0>}` (break.c:220, the
-/// `ERTS_ML_FLG_NAME` shape). The reference is a placeholder: the dump
-/// does carry a real ref, but the reader discards it (it keys only on
-/// the `to`/`from` and pid/name shape), so a synthetic `#Ref<0.0.0.0>`
-/// round-trips identically. An empty list is omitted entirely, matching
-/// the reader's "no Link list line -> empty links/monitors".
-fn encode_link_list(out: &mut String, links: &[Pid], monitors: &[MonitorTarget]) {
-    if links.is_empty() && monitors.is_empty() {
-        return;
-    }
-    out.push_str("Link list: [");
-    let mut first = true;
-    for pid in links {
-        write_separator(out, &mut first, ", ");
-        write_pid(out, pid);
-    }
-    for mon in monitors {
-        write_separator(out, &mut first, ", ");
-        match mon {
-            MonitorTarget::Pid(pid) => {
-                out.push_str("{to,");
-                write_pid(out, pid);
-                out.push_str(",#Ref<0.0.0.0>}");
-            }
-            MonitorTarget::Name(name) => {
-                let _ = write!(
-                    out,
-                    "{{to,{{{},nonode@nohost}},#Ref<0.0.0.0>}}",
-                    name.as_str()
-                );
-            }
-        }
-    }
-    out.push_str("]\n");
-}
-
 /// Encode one `=port:<Id>` section.
 ///
 /// Header `=port:#Port<0.id>`. Body per io.c `dump_port`: `State:`,
-/// `Connected:`, `Links:` (space-separated pids),
+/// `Connected:`, `Links:` (adjacent pids),
 /// `Registered as:`, `Slot:`, `Input:`, `Output:`, `Queue:`,
 /// `Port controls <desc>: <driver>` (the driver-name line the reader
 /// keys off via the `Port controls ` prefix).
-fn encode_port(out: &mut String, port: &PortEntry<'_>) {
+fn encode_port(out: &mut String, port: &PortEntry<'_>, channels: &HashMap<&str, u32>) {
     out.push_str("=port:");
     write_port(out, &port.port);
     out.push('\n');
@@ -366,12 +364,12 @@ fn encode_port(out: &mut String, port: &PortEntry<'_>) {
     out.push('\n');
     if let Some(pid) = &port.connected_pid {
         out.push_str("Connected: ");
-        write_pid(out, pid);
+        write_peer_pid(out, pid, channels);
         out.push('\n');
     }
     if !port.links.is_empty() {
         out.push_str("Links: ");
-        write_pid_list_space(out, &port.links);
+        write_pid_list(out, &port.links, channels);
         out.push('\n');
     }
     if let Some(tf) = port.task_flags {
@@ -382,16 +380,20 @@ fn encode_port(out: &mut String, port: &PortEntry<'_>) {
     }
     if !port.monitors.is_empty() {
         out.push_str("Monitors: ");
-        write_pid_list_space(out, &port.monitors);
+        for pid in &port.monitors {
+            out.push('(');
+            write_peer_pid(out, pid, channels);
+            out.push_str(",#Ref<0.0.0.0>)");
+        }
         out.push('\n');
     }
     if !port.suspended.is_empty() {
         out.push_str("Suspended: ");
-        write_pid_list_space(out, &port.suspended);
+        write_pid_list(out, &port.suspended, channels);
         out.push('\n');
     }
     if let Some(name) = &port.registered_name {
-        let _ = writeln!(out, "Registered as: {}", name.as_str());
+        write_atom_line(out, "Registered as: ", name.as_str());
     }
     if let Some(v) = port.input_bytes {
         let _ = writeln!(out, "Input: {v}");
@@ -445,7 +447,7 @@ fn encode_ets(out: &mut String, table: &EtsTableEntry<'_>) {
         let _ = writeln!(out, "Table: {id}");
     }
     if let Some(name) = &table.registered_name {
-        let _ = writeln!(out, "Name: {}", name.as_str());
+        write_atom_line(out, "Name: ", name.as_str());
     }
     let _ = writeln!(out, "Objects: {}", table.size);
     // The reader multiplies `Words:` by 8 (BEAM word size). Real BEAM
@@ -546,36 +548,31 @@ fn encode_schedulers(out: &mut String, dump: &CrashDump<'_>) {
     }
 }
 
-/// Encode the distribution sections.
-///
-/// Per dist.c `info_dist_entry`: `=node:<Name>` for the local node, and
-/// `=visible_node` / `=hidden_node` / `=not_connected` peer sections
-/// whose node name is carried on a `Name:` body line. When the source
-/// dump recorded `no_distribution`, emit the `=no_distribution` sentinel
-/// (erl_crash_dump.c) instead.
-///
-/// Peer sections are emitted in the reader's "synthetic fixture" shape
-/// (`=visible_node:<Name>` with the name in the section id), which the
-/// reader's `extract_peer_name` handles via its non-integer-id fallback.
-/// This keeps the encoder independent of the per-node integer channel
-/// numbers OTP assigns at runtime, which a snapshot does not carry.
-fn encode_distribution(out: &mut String, dump: &CrashDump<'_>) {
-    let dist = &dump.distribution;
+fn numbered_peers(
+    dist: &DistributionSummary,
+) -> impl Iterator<Item = (u32, &'static str, &NodeName)> {
+    [
+        ("visible_node", &dist.visible_nodes),
+        ("hidden_node", &dist.hidden_nodes),
+        ("not_connected", &dist.not_connected_nodes),
+    ]
+    .into_iter()
+    .flat_map(|(tag, nodes)| nodes.iter().map(move |node| (tag, node)))
+    .zip(1..)
+    .map(|((tag, node), channel)| (channel, tag, node))
+}
+
+fn encode_distribution(out: &mut String, dist: &DistributionSummary) {
     if dist.no_distribution {
         out.push_str("=no_distribution\n");
         return;
     }
     if let Some(node) = &dist.local_node {
-        let _ = writeln!(out, "=node:{}", node.as_str());
+        write_atom_line(out, "=node:", node.as_str());
     }
-    for node in &dist.visible_nodes {
-        let _ = writeln!(out, "=visible_node:{}", node.as_str());
-    }
-    for node in &dist.hidden_nodes {
-        let _ = writeln!(out, "=hidden_node:{}", node.as_str());
-    }
-    for node in &dist.not_connected_nodes {
-        let _ = writeln!(out, "=not_connected:{}", node.as_str());
+    for (channel, tag, node) in numbered_peers(dist) {
+        let _ = writeln!(out, "={tag}:{channel}");
+        write_atom_line(out, "Name: ", node.as_str());
     }
 }
 
@@ -597,7 +594,7 @@ fn encode_loaded_modules(out: &mut String, dump: &CrashDump<'_>) {
 }
 
 fn encode_module(out: &mut String, module: &LoadedModuleEntry) {
-    let _ = writeln!(out, "=mod:{}", module.module.as_str());
+    write_atom_line(out, "=mod:", module.module.as_str());
     let _ = writeln!(out, "Current size: {}", module.current_code_size);
     if let Some(old) = module.old_code_size {
         let _ = writeln!(out, "Old size: {old}");
@@ -613,14 +610,19 @@ fn encode_module(out: &mut String, module: &LoadedModuleEntry) {
 fn encode_atoms(out: &mut String, dump: &CrashDump<'_>) {
     out.push_str("=atoms\n");
     for atom in &dump.atoms.atoms {
-        encode_atom_table_entry(out, atom.as_str());
+        write_atom_line(out, "", atom.as_str());
     }
 }
 
-fn encode_atom_table_entry(out: &mut String, name: &str) {
+fn write_atom_line(out: &mut String, prefix: &str, name: &str) {
+    out.push_str(prefix);
+    write_atom(out, name);
+    out.push('\n');
+}
+
+fn write_atom(out: &mut String, name: &str) {
     if !atom_name_needs_quotes(name) {
         out.push_str(name);
-        out.push('\n');
         return;
     }
 
@@ -642,7 +644,6 @@ fn encode_atom_table_entry(out: &mut String, name: &str) {
         }
     }
     out.push('\'');
-    out.push('\n');
 }
 
 /// OTP `erl_printf_term.c`'s `need_quote` predicate for `%T` atoms.
@@ -674,13 +675,13 @@ fn is_otp_latin1_lower(ch: char) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Write a pid in OTP's crashdump shape `<0.id.serial>`.
-///
-/// The crashdump always prints node-id `0` for the local node; the
-/// reader's `parse_pid` discards the leading node-id field. The erly
-/// `Pid` Display prints the node *atom* (`<nonode@nohost.id.serial>`),
-/// which the reader would reject, so we format the OTP shape directly.
 fn write_pid(out: &mut String, pid: &Pid) {
     let _ = write!(out, "<0.{}.{}>", pid.id(), pid.serial());
+}
+
+fn write_peer_pid(out: &mut String, pid: &Pid, channels: &HashMap<&str, u32>) {
+    let channel = channels.get(pid.node().as_str()).copied().unwrap_or(0);
+    let _ = write!(out, "<{channel}.{}.{}>", pid.id(), pid.serial());
 }
 
 /// Write a port in OTP's crashdump shape `#Port<0.id>`.
@@ -688,14 +689,9 @@ fn write_port(out: &mut String, port: &Port) {
     let _ = write!(out, "#Port<0.{}>", port.id());
 }
 
-/// Space-separated pid list, the shape the reader's port `Links:` /
-/// `Monitors:` / `Suspended:` parsers expect.
-fn write_pid_list_space(out: &mut String, pids: &[Pid]) {
-    for (index, pid) in pids.iter().enumerate() {
-        if index != 0 {
-            out.push(' ');
-        }
-        write_pid(out, pid);
+fn write_pid_list(out: &mut String, pids: &[Pid], channels: &HashMap<&str, u32>) {
+    for pid in pids {
+        write_peer_pid(out, pid, channels);
     }
 }
 
@@ -815,7 +811,7 @@ mod tests {
 
         for (name, expected) in cases {
             let mut encoded = String::new();
-            encode_atom_table_entry(&mut encoded, name);
+            write_atom_line(&mut encoded, "", name);
             assert_eq!(encoded, expected, "atom name {name:?}");
         }
     }

@@ -1,5 +1,6 @@
 //! Parser for `=fun` sections (anonymous-fun entries).
 
+use super::atoms::parse_display_atom;
 use crate::index::SectionRef;
 use crate::types::FunEntry;
 
@@ -34,7 +35,7 @@ fn parse_fun_body(body: &str) -> FunEntry {
         let val = line[colon_pos + 2..].trim_end();
 
         match key {
-            "Module" => module = val.parse().ok(),
+            "Module" => module = parse_display_atom(val).ok(),
             "Uniq" => uniq = val.parse().ok(),
             "Index" => index = val.parse().ok(),
             "Address" => address = Some(val.to_string()),

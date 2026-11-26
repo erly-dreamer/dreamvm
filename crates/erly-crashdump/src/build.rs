@@ -213,10 +213,12 @@ impl<'a> CrashDumpBuilder<'a> {
             proc_messages_list: Vec::new(),
             proc_dictionaries: Vec::new(),
             persistent_terms: Vec::new(),
-            persistent_terms_warnings: Vec::new(),
             literals: None,
-            literals_warnings: Vec::new(),
             binaries: Vec::new(),
+            #[cfg(feature = "reader")]
+            all_terms_loaded: false,
+            #[cfg(feature = "reader")]
+            binary_encoding: Default::default(),
             // No source bytes: an empty section index borrowing the
             // `'static` empty slice (which coerces to any `'a`).
             sections: SectionIndex {

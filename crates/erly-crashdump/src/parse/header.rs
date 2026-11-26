@@ -4,7 +4,18 @@ use crate::error::CrashDumpError;
 use crate::index::SectionRef;
 use crate::types::CrashDumpHeader;
 
+use super::binary::BinaryEncoding;
+
 const MAX_DUMP_VERSION: &str = "0.5";
+
+/// Select the payload codec for a version already admitted by the header parser.
+pub(crate) fn binary_encoding(version: &str) -> BinaryEncoding {
+    if matches!(version.split_once('.'), Some((_, minor)) if minor.parse::<u32>() == Ok(5)) {
+        BinaryEncoding::Base64
+    } else {
+        BinaryEncoding::Hex
+    }
+}
 
 /// Extract header fields from the `=erl_crash_dump` section body.
 ///

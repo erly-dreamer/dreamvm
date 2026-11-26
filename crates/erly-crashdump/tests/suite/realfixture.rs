@@ -476,18 +476,17 @@ fn distribution_dump_local_node() {
 }
 
 #[test]
-fn parse_persistent_terms_returns_cached_after_load_all_terms() {
+fn parse_persistent_terms_matches_bulk_projection() {
     let bytes = read_fixture("minimal.dump");
     let mut cd = from_bytes(&bytes).expect("minimal.dump should parse");
 
-    // load_all_terms populates the cache.
     cd.load_all_terms();
     assert!(
         !cd.persistent_terms.is_empty(),
         "load_all_terms should populate persistent_terms"
     );
 
-    // parse_persistent_terms should return the same result as the cache.
+    // parse_persistent_terms should return the same result as the bulk projection.
     let (first_entries, _) = cd.parse_persistent_terms();
     let (second_entries, _) = cd.parse_persistent_terms();
     assert_eq!(
@@ -496,23 +495,22 @@ fn parse_persistent_terms_returns_cached_after_load_all_terms() {
     );
     assert_eq!(
         first_entries, cd.persistent_terms,
-        "parse_persistent_terms should return the cached value after load_all_terms"
+        "parse_persistent_terms should agree with the bulk projection"
     );
 }
 
 #[test]
-fn parse_literals_returns_cached_after_load_all_terms() {
+fn parse_literals_matches_bulk_projection() {
     let bytes = read_fixture("minimal.dump");
     let mut cd = from_bytes(&bytes).expect("minimal.dump should parse");
 
-    // load_all_terms populates the cache.
     cd.load_all_terms();
     assert!(
         cd.literals.is_some(),
         "load_all_terms should populate literals"
     );
 
-    // parse_literals should return the same result as the cache.
+    // parse_literals should return the same result as the bulk projection.
     let first_call = cd.parse_literals();
     let second_call = cd.parse_literals();
     assert_eq!(
@@ -520,12 +518,12 @@ fn parse_literals_returns_cached_after_load_all_terms() {
         second_call.is_some(),
         "parse_literals should return consistent results"
     );
-    // The cached literal area and the on-demand parse should have the same entry count.
-    let cached_len = cd.literals.as_ref().unwrap().entries.len();
+    // The materialised literal area and the on-demand parse should have the same entry count.
+    let bulk_len = cd.literals.as_ref().unwrap().entries.len();
     let (parsed_lit, _) = first_call.unwrap();
     assert_eq!(
-        cached_len,
+        bulk_len,
         parsed_lit.entries.len(),
-        "parse_literals should return the cached value after load_all_terms"
+        "parse_literals should agree with the bulk projection"
     );
 }

@@ -1,5 +1,8 @@
 //! Typed projection structs and enums for crash dump sections.
 
+#[cfg(feature = "reader")]
+use crate::parse::binary::BinaryEncoding;
+
 /// Parsed crash dump: the top-level value returned by [`crate::from_bytes`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
@@ -40,9 +43,8 @@ pub struct CrashDump<'a> {
     pub funs: Vec<FunEntry>,
     /// Process heaps from `=proc_heap:Pid` sections.
     ///
-    /// **Empty after [`crate::from_bytes`].** Term-decoded sections
-    /// stay lazy by default to keep the upfront parse cost flat for
-    /// multi-GB dumps. Materialise on demand via
+    /// **Empty after [`crate::from_bytes`].** Term values are decoded only
+    /// on demand via
     /// [`CrashDump::parse_proc_heap`] / [`CrashDump::iter_proc_heaps`],
     /// or populate this field with [`CrashDump::load_all_terms`].
     pub proc_heaps: Vec<ProcessHeap>,
@@ -55,20 +57,18 @@ pub struct CrashDump<'a> {
     /// Persistent-term entries from the `=persistent_terms` section.
     /// Empty after [`crate::from_bytes`]; see `proc_heaps`.
     pub persistent_terms: Vec<PersistentTermEntry>,
-    /// Parse warnings recorded while decoding the persistent-terms section.
-    /// Populated by [`CrashDump::load_all_terms`]; returned alongside entries
-    /// by [`CrashDump::parse_persistent_terms`] after that call.
-    pub(crate) persistent_terms_warnings: Vec<ParseWarning>,
     /// Literal area from the `=literals` section, when present.
     /// `None` after [`crate::from_bytes`]; see `proc_heaps`.
     pub literals: Option<LiteralArea>,
-    /// Parse warnings recorded while decoding the literals section.
-    /// Populated by [`CrashDump::load_all_terms`]; returned alongside the
-    /// literal area by [`CrashDump::parse_literals`] after that call.
-    pub(crate) literals_warnings: Vec<ParseWarning>,
     /// Refc binary data from `=binary:HexAddr` sections.
     /// Empty after [`crate::from_bytes`]; see `proc_heaps`.
     pub binaries: Vec<BinaryData>,
+    #[cfg(feature = "reader")]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) all_terms_loaded: bool,
+    #[cfg(feature = "reader")]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) binary_encoding: BinaryEncoding,
     /// Index of every `=tag` section encountered, in source order.
     pub sections: crate::index::SectionIndex<'a>,
     /// Atom presence hints per term section, used by
@@ -155,7 +155,7 @@ pub enum WarningTag {
     PersistentTerms,
     /// `=literals` -- a literal area heap entry line failed to parse.
     Literals,
-    /// `=binary:<HexAddr>` -- a binary section body failed to decode.
+    /// A binary section has an invalid address or payload.
     Binary,
 }
 
@@ -205,10 +205,10 @@ impl<'a> CrashDump<'a> {
     /// Non-fatal degradations recorded while parsing typed section bodies.
     ///
     /// Crash dumps in the wild are routinely truncated or mangled by
-    /// OOM and disk-full conditions and are unregenerable. Per-line
-    /// parsers skip malformed lines and continue rather than rejecting
-    /// the whole dump; each skipped line is recorded here so callers
-    /// who care about the degradation can surface it. Hard errors (no
+    /// OOM and disk-full conditions. Parsers can recover by retaining
+    /// a partial projection and reporting warnings. This list contains
+    /// eager warnings and those added by `load_all_terms`.
+    /// Point readers and iterators return their own warnings. Hard errors (no
     /// header, atom-count cap exceeded, invalid UTF-8) still come back
     /// from [`crate::from_bytes`] as `Err`.
     pub fn parse_warnings(&self) -> &[ParseWarning] {
@@ -249,7 +249,7 @@ impl<'a> CrashDump<'a> {
                 vec![invalid_utf8_warning(WarningTag::ProcHeap, pid_str)],
             ));
         };
-        Some(decode_proc_heap(pid, body_str))
+        Some(decode_proc_heap(pid, body_str, self.binary_encoding))
     }
 
     /// Read registers in emission order, beside the existing stack frames.
@@ -310,7 +310,7 @@ impl<'a> CrashDump<'a> {
             let Ok(body_str) = std::str::from_utf8(body) else {
                 continue;
             };
-            let (heap, warnings) = decode_proc_heap(pid, body_str);
+            let (heap, warnings) = decode_proc_heap(pid, body_str, self.binary_encoding);
             f(heap, warnings);
         }
     }
@@ -342,7 +342,7 @@ impl<'a> CrashDump<'a> {
                 vec![invalid_utf8_warning(WarningTag::ProcMessages, pid_str)],
             ));
         };
-        Some(decode_proc_messages(pid, body_str))
+        Some(decode_proc_messages(pid, body_str, self.binary_encoding))
     }
 
     /// Stream every `=proc_messages:Pid` section.
@@ -365,7 +365,7 @@ impl<'a> CrashDump<'a> {
             let Ok(body_str) = std::str::from_utf8(body) else {
                 continue;
             };
-            let (msgs, warnings) = decode_proc_messages(pid, body_str);
+            let (msgs, warnings) = decode_proc_messages(pid, body_str, self.binary_encoding);
             f(msgs, warnings);
         }
     }
@@ -397,7 +397,7 @@ impl<'a> CrashDump<'a> {
                 vec![invalid_utf8_warning(WarningTag::ProcDictionary, pid_str)],
             ));
         };
-        Some(decode_proc_dictionary(pid, body_str))
+        Some(decode_proc_dictionary(pid, body_str, self.binary_encoding))
     }
 
     /// Stream every `=proc_dictionary:Pid` section.
@@ -420,7 +420,7 @@ impl<'a> CrashDump<'a> {
             let Ok(body_str) = std::str::from_utf8(body) else {
                 continue;
             };
-            let (dict, warnings) = decode_proc_dictionary(pid, body_str);
+            let (dict, warnings) = decode_proc_dictionary(pid, body_str, self.binary_encoding);
             f(dict, warnings);
         }
     }
@@ -431,19 +431,13 @@ impl<'a> CrashDump<'a> {
     /// `=persistent_terms` section is present; `warnings` records lines that
     /// could not be parsed as `key | value` pairs.
     ///
-    /// If [`CrashDump::load_all_terms`] has been called, returns clones of
-    /// the cached results without re-parsing.
+    /// Reads the indexed source, including after bulk materialisation.
     #[cfg(feature = "reader")]
     pub fn parse_persistent_terms(&self) -> (Vec<PersistentTermEntry>, Vec<ParseWarning>) {
-        if !self.persistent_terms.is_empty() {
-            return (
-                self.persistent_terms.clone(),
-                self.persistent_terms_warnings.clone(),
-            );
-        }
         crate::parse::persistent_terms::parse_persistent_terms(
             self.sections.sections_by_tag("persistent_terms"),
             self.sections.source,
+            self.binary_encoding,
         )
     }
 
@@ -453,19 +447,13 @@ impl<'a> CrashDump<'a> {
     /// `warnings` records lines that could not be parsed as heap entries.
     /// Returns `None` when no `=literals` section is present.
     ///
-    /// If [`CrashDump::load_all_terms`] has been called, returns clones of
-    /// the cached results without re-parsing.
+    /// Reads the indexed source, including after bulk materialisation.
     #[cfg(feature = "reader")]
     pub fn parse_literals(&self) -> Option<(LiteralArea, Vec<ParseWarning>)> {
-        if self.literals.is_some() {
-            return self
-                .literals
-                .clone()
-                .map(|lit| (lit, self.literals_warnings.clone()));
-        }
         crate::parse::proc_heap::parse_literals(
             self.sections.sections_by_tag("literals"),
             self.sections.source,
+            self.binary_encoding,
         )
     }
 
@@ -476,7 +464,7 @@ impl<'a> CrashDump<'a> {
     /// `addr_str` is not a hex address. When the section is present, returns
     /// `Some((data, warnings))`: `data` is `Some` for a well-formed body and
     /// `None` when the body could not be decoded (invalid UTF-8, malformed
-    /// size header, base64 failure). The `warnings` vec carries a
+    /// size or payload). The `warnings` vec carries a
     /// [`WarningTag::Binary`] entry whenever `data` is `None`, so a
     /// present-but-skipped section is observable rather than collapsing into
     /// the same `None` as an absent one.
@@ -492,7 +480,7 @@ impl<'a> CrashDump<'a> {
         let Ok(body_str) = std::str::from_utf8(body) else {
             return Some((None, vec![binary_decode_warning(address)]));
         };
-        match crate::parse::binary::decode_binary_body(body_str, address) {
+        match crate::parse::binary::decode_binary_body(body_str, address, self.binary_encoding) {
             Some(data) => Some((Some(data), Vec::new())),
             None => Some((None, vec![binary_decode_warning(address)])),
         }
@@ -502,7 +490,7 @@ impl<'a> CrashDump<'a> {
     ///
     /// The callback receives `(data, warnings)` for each section. `data` is
     /// `Some` for a successfully decoded section; `None` when the body could
-    /// not be decoded (malformed size header, base64 decode failure). The
+    /// not be decoded or the address is missing or malformed. The
     /// `warnings` vec is non-empty when `data` is `None`, describing the
     /// decode failure so callers can observe the malformed section without
     /// inspecting it themselves. Well-formed sections produce `Some(data)` and
@@ -513,17 +501,25 @@ impl<'a> CrashDump<'a> {
         F: FnMut(Option<BinaryData>, Vec<ParseWarning>),
     {
         for section in self.sections.sections_by_tag("binary") {
-            let Some(addr_str) = section.id else {
+            let Some(address) = section
+                .id
+                .and_then(|id| u64::from_str_radix(id.trim(), 16).ok())
+            else {
+                f(
+                    None,
+                    vec![ParseWarning {
+                        tag: WarningTag::Binary,
+                        line: 0,
+                        detail: format!("invalid binary section address {:?}", section.id),
+                    }],
+                );
                 continue;
             };
-            let Ok(address) = u64::from_str_radix(addr_str.trim(), 16) else {
-                continue;
-            };
-            let body = self.sections.body_at(section);
-            let Ok(body_str) = std::str::from_utf8(body) else {
-                continue;
-            };
-            let result = crate::parse::binary::decode_binary_body(body_str, address);
+            let result = std::str::from_utf8(self.sections.body_at(section))
+                .ok()
+                .and_then(|body| {
+                    crate::parse::binary::decode_binary_body(body, address, self.binary_encoding)
+                });
             let warnings = if result.is_none() {
                 vec![binary_decode_warning(address)]
             } else {
@@ -535,11 +531,15 @@ impl<'a> CrashDump<'a> {
 
     /// Populate every term-decoded section field on `self`.
     ///
-    /// Convenience for callers that want every term parsed up
-    /// front. Subsequent reads of `proc_heaps` / `proc_messages_list`
-    /// / etc. see the materialised data. Idempotent.
+    /// Materialises source sections once and appends their warnings to the
+    /// aggregate log. Existing nonempty materialised fields are retained.
+    /// Point readers and iterators continue to read the indexed source.
     #[cfg(feature = "reader")]
     pub fn load_all_terms(&mut self) {
+        if self.all_terms_loaded {
+            return;
+        }
+        self.all_terms_loaded = true;
         if self.proc_heaps.is_empty() {
             let mut heaps = Vec::with_capacity(self.sections.sections_by_tag("proc_heap").len());
             let mut heap_warnings = Vec::new();
@@ -574,14 +574,12 @@ impl<'a> CrashDump<'a> {
         if self.persistent_terms.is_empty() {
             let (pt, pt_warnings) = self.parse_persistent_terms();
             self.persistent_terms = pt;
-            self.persistent_terms_warnings = pt_warnings.clone();
             self.parse_warnings.extend(pt_warnings);
         }
         if self.literals.is_none()
             && let Some((lit, lit_warnings)) = self.parse_literals()
         {
             self.literals = Some(lit);
-            self.literals_warnings = lit_warnings.clone();
             self.parse_warnings.extend(lit_warnings);
         }
         if self.binaries.is_empty() {
@@ -663,8 +661,7 @@ fn invalid_utf8_warning(tag: WarningTag, id: &str) -> ParseWarning {
     }
 }
 
-/// Build the warning recorded when a `=binary` section body cannot be
-/// decoded (invalid UTF-8, malformed size header, base64 failure).
+/// Build the warning for a binary section with a malformed body.
 #[cfg(feature = "reader")]
 fn binary_decode_warning(address: u64) -> ParseWarning {
     ParseWarning {
@@ -675,8 +672,12 @@ fn binary_decode_warning(address: u64) -> ParseWarning {
 }
 
 #[cfg(feature = "reader")]
-fn decode_proc_heap(pid: erly_symbols::Pid, body: &str) -> (ProcessHeap, Vec<ParseWarning>) {
-    use crate::parse::term::parse_heap_entry;
+fn decode_proc_heap(
+    pid: erly_symbols::Pid,
+    body: &str,
+    encoding: BinaryEncoding,
+) -> (ProcessHeap, Vec<ParseWarning>) {
+    use crate::parse::term::parse_heap_entry_with;
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
     for (line_idx, line) in body.lines().enumerate() {
@@ -684,7 +685,7 @@ fn decode_proc_heap(pid: erly_symbols::Pid, body: &str) -> (ProcessHeap, Vec<Par
         if line.starts_with('=') || line.is_empty() {
             break;
         }
-        if let Some((addr, entry)) = parse_heap_entry(line) {
+        if let Some((addr, entry)) = parse_heap_entry_with(line, encoding) {
             entries.push((addr, entry));
         } else {
             warnings.push(ParseWarning {
@@ -701,8 +702,9 @@ fn decode_proc_heap(pid: erly_symbols::Pid, body: &str) -> (ProcessHeap, Vec<Par
 fn decode_proc_messages(
     pid: erly_symbols::Pid,
     body: &str,
+    encoding: BinaryEncoding,
 ) -> (ProcessMessages, Vec<ParseWarning>) {
-    use crate::parse::term::parse_inline_term;
+    use crate::parse::term::parse_inline_term_with;
     let mut messages = Vec::new();
     let mut warnings = Vec::new();
     for (line_idx, line) in body.lines().enumerate() {
@@ -710,8 +712,27 @@ fn decode_proc_messages(
         if line.starts_with('=') || line.is_empty() {
             break;
         }
-        if let Some((msg, _)) = parse_inline_term(line) {
+        if let Some((msg, rest)) = parse_inline_term_with(line, encoding) {
             messages.push(msg);
+            let (fragments, token) = rest.split_once(':').unwrap_or((rest, ""));
+            let token = parse_inline_term_with(token, encoding);
+            let has_atom_context = line
+                .strip_prefix('D')
+                .and_then(|line| line.split_once(':'))
+                .and_then(|(count, _)| usize::from_str_radix(count, 16).ok())
+                .is_some_and(|count| count != 0);
+            if has_atom_context
+                || !fragments.is_empty()
+                || !matches!(token, Some((_, rest)) if rest.trim_end().is_empty())
+            {
+                warnings.push(ParseWarning {
+                    tag: WarningTag::ProcMessages,
+                    line: line_idx as u32,
+                    detail: format!(
+                        "message has missing, invalid, or unprojected row data: {line}"
+                    ),
+                });
+            }
         } else {
             warnings.push(ParseWarning {
                 tag: WarningTag::ProcMessages,
@@ -727,8 +748,9 @@ fn decode_proc_messages(
 fn decode_proc_dictionary(
     pid: erly_symbols::Pid,
     body: &str,
+    encoding: BinaryEncoding,
 ) -> (ProcessDictionary, Vec<ParseWarning>) {
-    use crate::parse::term::parse_inline_term;
+    use crate::parse::term::parse_inline_term_with;
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
     for (line_idx, line) in body.lines().enumerate() {
@@ -736,7 +758,7 @@ fn decode_proc_dictionary(
         if line.starts_with('=') || line.is_empty() {
             break;
         }
-        if let Some((term, _)) = parse_inline_term(line) {
+        if let Some((term, _)) = parse_inline_term_with(line, encoding) {
             entries.push(term);
         } else {
             warnings.push(ParseWarning {
@@ -871,7 +893,8 @@ pub struct ProcessEntry<'a> {
     pub heap_total_words: Option<u64>,
     /// Old heap words, when the process had an old heap.
     pub old_heap_words: Option<u64>,
-    /// Pids this process is linked to.
+    /// Pids this process is linked to, with channels resolved from the dump.
+    /// The indexed source retains the complete link list.
     pub links: Vec<erly_symbols::Pid>,
     /// Targets this process monitors, extracted from the `Link list` field.
     pub monitors: Vec<MonitorTarget>,
@@ -950,7 +973,8 @@ pub struct PortEntry<'a> {
     pub state: PortState,
     /// Pid connected to this port, when present.
     pub connected_pid: Option<erly_symbols::Pid>,
-    /// Driver name or "spawn_driver" string verbatim.
+    /// Description from a port control line, including a Unix fd port's name.
+    /// The indexed source retains the original control label.
     pub driver: &'a str,
     /// Pids linked to this port.
     pub links: Vec<erly_symbols::Pid>,
@@ -958,9 +982,10 @@ pub struct PortEntry<'a> {
     pub task_flags: Option<&'a str>,
     /// Scheduler slot the port is assigned to (from `Slot:`).
     pub slot: Option<u64>,
-    /// Monitor pids (space-separated; same shape as `links`).
+    /// Pid targets from port monitor entries. The indexed source retains
+    /// the complete pairs, including references and resource targets.
     pub monitors: Vec<erly_symbols::Pid>,
-    /// Suspended pids (space-separated).
+    /// Suspended pids in source order.
     pub suspended: Vec<erly_symbols::Pid>,
     /// Registered name if the port has one (from `Registered as:`).
     pub registered_name: Option<erly_symbols::Atom>,
@@ -1020,7 +1045,8 @@ pub struct EtsTableEntry<'a> {
     /// Expected standard deviation of chain lengths
     /// (from `Chain Length Expected Std Dev:`).
     pub chain_length_expected_std_dev: Option<f64>,
-    /// Whether the table is currently fixed (from `Fixed:`).
+    /// Whether the table is fixed. A decimal kept-item count on the
+    /// `Fixed:` line indicates fixation, including a count of zero.
     pub fixed: Option<bool>,
     /// Whether the table uses object compression (from `Compressed:`).
     pub compressed: Option<bool>,
@@ -1513,9 +1539,9 @@ pub enum TermValue {
     },
     /// Inline-decoded binary (e.g. `Yh<size>:<b64>` heap entry).
     Binary(Vec<u8>),
-    /// External-format payload that is not further decoded
-    /// (`E<size>:<b64>` heap entry, or `D` distributed-external
-    /// term). Contents are the raw bytes after base64 decode.
+    /// Opaque bytes from the declared first payload of a `D` distributed
+    /// term. The indexed source retains the ordered atom translation table
+    /// and any later fragments.
     ExternalFormat(Vec<u8>),
     /// Heap pointer (`H<hex_addr>`) -- a reference to an addressed
     /// entry elsewhere in the dump's heap. Resolution is the
@@ -1648,7 +1674,9 @@ pub struct ProcessHeap {
 pub struct ProcessMessages {
     /// Process whose mailbox this is.
     pub pid: erly_symbols::Pid,
-    /// Messages in queue order.
+    /// Message terms in queue order. The source row retains its sequence
+    /// token. Readers warn about missing or malformed tokens, trailing data,
+    /// and distributed atom tables or fragments outside the projection.
     pub messages: Vec<TermValue>,
 }
 

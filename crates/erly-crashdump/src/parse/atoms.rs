@@ -48,23 +48,12 @@ pub fn parse_atoms(
         if line.is_empty() {
             continue;
         }
-        let name = match decode_atom_name(line) {
-            Ok(name) => name,
-            Err(detail) => {
-                warnings.push(ParseWarning {
-                    tag: WarningTag::Atoms,
-                    line: lineno as u32,
-                    detail,
-                });
-                continue;
-            }
-        };
-        match Atom::from_str(&name) {
+        match parse_display_atom(line) {
             Ok(atom) => atoms.push(atom),
-            Err(e) => warnings.push(ParseWarning {
+            Err(detail) => warnings.push(ParseWarning {
                 tag: WarningTag::Atoms,
                 line: lineno as u32,
-                detail: format!("atom construction failed: {e}"),
+                detail,
             }),
         }
     }
@@ -133,4 +122,35 @@ fn decode_atom_name(line: &str) -> Result<Cow<'_, str>, String> {
     }
 
     Ok(Cow::Owned(decoded))
+}
+
+pub(crate) fn parse_display_atom(text: &str) -> Result<Atom, String> {
+    Atom::from_str(&decode_atom_name(text)?).map_err(|e| format!("atom construction failed: {e}"))
+}
+
+/// Read one display atom before a delimiter that can also occur inside quotes.
+pub(crate) fn parse_display_atom_prefix<'a>(
+    text: &'a str,
+    delimiters: &[char],
+) -> Option<(Atom, &'a str)> {
+    let end = if let Some(quoted) = text.strip_prefix('\'') {
+        let mut escaped = false;
+        let index = quoted.bytes().position(|byte| {
+            if escaped {
+                escaped = false;
+                false
+            } else {
+                escaped = byte == b'\\';
+                byte == b'\''
+            }
+        })?;
+        index + 2
+    } else {
+        text.find(delimiters).unwrap_or(text.len())
+    };
+    let (atom, rest) = text.split_at(end);
+    if atom.is_empty() {
+        return None;
+    }
+    Some((parse_display_atom(atom).ok()?, rest))
 }

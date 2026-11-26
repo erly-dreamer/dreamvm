@@ -1,18 +1,8 @@
 //! Round-trip property tests for the term decoder.
 //!
-//! The 32 constructed-input unit tests in `parse::term::tests` cover
-//! each tag against `erl_process_dump.c`'s canonical encoding. This
-//! suite is the complement: generate `TermValue` / `HeapEntry` values,
-//! encode them via a test-only writer, then decode and assert
-//! equality. Catches encoder/decoder pair bugs that constructed
-//! inputs miss -- empty tuples, unusual atom names, deeply nested
-//! structures, edge-case integers.
-//!
-//! The encoder is intentionally test-only and lives here, not in the
-//! crate's public API. `erly-crashdump` is a read-only crate by
-//! domain (per the scope doc); shipping a writer would broaden the
-//! surface for no consumer payoff. Keeping the encoder beside the
-//! property tests makes the round-trip contract self-contained.
+//! Generate `TermValue` and `HeapEntry` values, serialise them in the OTP
+//! term grammar, then decode and assert equality. The writer in this test
+//! emits individual terms, while the public encoder emits dump summaries.
 
 use base64::Engine;
 use erly_crashdump::{HeapEntry, MapData, TermValue, parse_heap_entry, parse_inline_term};
@@ -131,13 +121,15 @@ fn arb_inline_term() -> impl Strategy<Value = TermValue> {
     ]
 }
 
-/// Format a finite f64 the same way as `encode_heap_entry` for Float.
-///
-/// The round-trip contract: encode writes the text verbatim; the parser
-/// reads back the same bytes. Using Rust's `{:e}` (lower-case scientific
-/// notation) gives a stable, decoder-transparent representation.
+/// Retain a fractional digit, as OTP's scientific float spelling does.
 fn format_float(v: f64) -> String {
-    format!("{:e}", v)
+    let scientific = format!("{v:e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap();
+    if mantissa.contains('.') {
+        scientific
+    } else {
+        format!("{mantissa}.0e{exponent}")
+    }
 }
 
 /// Generate a BigInt text string: a non-empty decimal integer (positive or

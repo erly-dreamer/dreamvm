@@ -1,9 +1,6 @@
 //! Parser for `=loaded_modules` (totals) and `=mod:Name` sections.
 
-use std::str::FromStr;
-
-use erly_symbols::Atom;
-
+use super::atoms::parse_display_atom;
 use super::parse_num_or_warn;
 use super::parse_optional_num_or_warn;
 use crate::index::SectionIndex;
@@ -55,7 +52,7 @@ pub fn parse_loaded_modules(
         let Some(mod_name) = section.id else {
             continue;
         };
-        let atom = match Atom::from_str(mod_name) {
+        let atom = match parse_display_atom(mod_name) {
             Ok(a) => a,
             Err(e) => {
                 warnings.push(ParseWarning {
@@ -114,6 +111,7 @@ pub fn parse_loaded_modules(
 mod tests {
     use super::*;
     use crate::index::build_index;
+    use erly_symbols::Atom;
     use std::str::FromStr;
 
     #[test]

@@ -4,7 +4,7 @@
 //! term. `HeapPointer` is the most common shape; consumers resolve via
 //! the literal area or process heaps.
 
-use super::term::parse_inline_term;
+use super::{binary::BinaryEncoding, term::parse_inline_term_with};
 use crate::index::SectionRef;
 use crate::types::{ParseWarning, PersistentTermEntry, WarningTag};
 
@@ -16,6 +16,7 @@ use crate::types::{ParseWarning, PersistentTermEntry, WarningTag};
 pub fn parse_persistent_terms(
     sections: &[SectionRef<'_>],
     source: &[u8],
+    encoding: BinaryEncoding,
 ) -> (Vec<PersistentTermEntry>, Vec<ParseWarning>) {
     let mut result = Vec::new();
     let mut warnings = Vec::new();
@@ -28,7 +29,7 @@ pub fn parse_persistent_terms(
             if line.starts_with('=') || line.is_empty() {
                 break;
             }
-            if let Some(entry) = parse_persistent_term_line(line) {
+            if let Some(entry) = parse_persistent_term_line(line, encoding) {
                 result.push(entry);
             } else {
                 warnings.push(ParseWarning {
@@ -42,10 +43,10 @@ pub fn parse_persistent_terms(
     (result, warnings)
 }
 
-fn parse_persistent_term_line(line: &str) -> Option<PersistentTermEntry> {
-    let (key, rest) = parse_inline_term(line)?;
+fn parse_persistent_term_line(line: &str, encoding: BinaryEncoding) -> Option<PersistentTermEntry> {
+    let (key, rest) = parse_inline_term_with(line, encoding)?;
     let rest = rest.strip_prefix('|')?;
-    let (value, _) = parse_inline_term(rest)?;
+    let (value, _) = parse_inline_term_with(rest, encoding)?;
     Some(PersistentTermEntry { key, value })
 }
 
@@ -56,21 +57,25 @@ mod tests {
 
     #[test]
     fn parses_heap_pointer_pair() {
-        let entry = parse_persistent_term_line("H7F993F698EA8|H7F993F698EC0").unwrap();
+        let entry =
+            parse_persistent_term_line("H7F993F698EA8|H7F993F698EC0", BinaryEncoding::Base64)
+                .unwrap();
         assert_eq!(entry.key, TermValue::HeapPointer(0x7F993F698EA8));
         assert_eq!(entry.value, TermValue::HeapPointer(0x7F993F698EC0));
     }
 
     #[test]
     fn parses_atom_key() {
-        let entry = parse_persistent_term_line("AC:logger_proxy|H7F993F6FC558").unwrap();
+        let entry =
+            parse_persistent_term_line("AC:logger_proxy|H7F993F6FC558", BinaryEncoding::Base64)
+                .unwrap();
         assert_eq!(entry.key, TermValue::Atom("logger_proxy".to_string()));
         assert_eq!(entry.value, TermValue::HeapPointer(0x7F993F6FC558));
     }
 
     #[test]
     fn parses_integer_pair() {
-        let entry = parse_persistent_term_line("I5|I10").unwrap();
+        let entry = parse_persistent_term_line("I5|I10", BinaryEncoding::Base64).unwrap();
         assert_eq!(entry.key, TermValue::SmallInt(5));
         assert_eq!(entry.value, TermValue::SmallInt(10));
     }

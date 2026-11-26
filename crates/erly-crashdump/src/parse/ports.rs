@@ -1,11 +1,12 @@
 //! Parser for `=port:Id` sections.
 
-use std::str::FromStr;
+use std::collections::HashMap;
 
 use erly_symbols::Atom;
 
+use super::atoms::parse_display_atom;
 use super::parse_optional_num_or_warn;
-use super::pid_port::{parse_pid, parse_pid_list_space_separated, parse_port};
+use super::pid_port::{parse_pid_list, parse_pid_with_peers, parse_port};
 use crate::types::{ParseWarning, PortEntry, PortFlag, PortState, PortSummary, WarningTag};
 
 /// Build a `PortSummary` from the section list.
@@ -17,6 +18,7 @@ pub fn parse_ports<'a>(
     sections: &[crate::index::SectionRef],
     source: &'a [u8],
     local_node: &Atom,
+    peers: &HashMap<u32, Atom>,
     warnings: &mut Vec<ParseWarning>,
 ) -> PortSummary<'a> {
     let mut ports: Vec<PortEntry<'a>> = Vec::with_capacity(sections.len());
@@ -42,7 +44,7 @@ pub fn parse_ports<'a>(
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).expect("sub-slice of validated source");
 
-        ports.push(parse_port_body(port, body, local_node, warnings));
+        ports.push(parse_port_body(port, body, local_node, peers, warnings));
     }
 
     PortSummary { ports }
@@ -52,6 +54,7 @@ fn parse_port_body<'a>(
     port: erly_symbols::Port,
     body: &'a str,
     local_node: &Atom,
+    peers: &HashMap<u32, Atom>,
     warnings: &mut Vec<ParseWarning>,
 ) -> PortEntry<'a> {
     let mut state = PortState::default();
@@ -94,13 +97,9 @@ fn parse_port_body<'a>(
                 state = parse_port_state(val.trim_end());
             }
             "Connected" => {
-                connected_pid = parse_pid(val.trim_end(), local_node);
+                connected_pid = parse_pid_with_peers(val.trim_end(), local_node, peers);
             }
-            "Links" => {
-                // Per crashdump_viewer.erl:get_portinfo/2, the Links field
-                // carries a space-separated list of pids.
-                links = parse_pid_list_space_separated(val.trim_end(), local_node);
-            }
+            "Links" => links = parse_pid_list(val, local_node, peers),
             "Task Flags" => {
                 task_flags = Some(val.trim_end());
             }
@@ -114,13 +113,28 @@ fn parse_port_body<'a>(
                 );
             }
             "Monitors" => {
-                monitors = parse_pid_list_space_separated(val.trim_end(), local_node);
+                monitors = if val.trim_start().starts_with('(') {
+                    val.split_inclusive(')')
+                        .filter_map(|pair| {
+                            let (target, reference) = pair
+                                .trim()
+                                .strip_prefix('(')?
+                                .strip_suffix(')')?
+                                .split_once(',')?;
+                            let reference = reference.trim();
+                            if !reference.starts_with("#Ref<") || !reference.ends_with('>') {
+                                return None;
+                            }
+                            parse_pid_with_peers(target.trim(), local_node, peers)
+                        })
+                        .collect()
+                } else {
+                    parse_pid_list(val, local_node, peers)
+                };
             }
-            "Suspended" => {
-                suspended = parse_pid_list_space_separated(val.trim_end(), local_node);
-            }
+            "Suspended" => suspended = parse_pid_list(val, local_node, peers),
             "Registered as" => {
-                registered_name = Atom::from_str(val.trim_end()).ok();
+                registered_name = parse_display_atom(val.trim_end()).ok();
             }
             "Input" => {
                 input_bytes = parse_optional_num_or_warn(
@@ -153,8 +167,10 @@ fn parse_port_body<'a>(
                 port_data = Some(val.trim_end());
             }
             _ => {
-                // Capture driver name from "Port controls <desc>:" pattern.
-                if key.starts_with("Port controls ") {
+                // OTP's fd driver uses a dedicated control label.
+                if key.starts_with("Port controls ")
+                    || key == "Port is UNIX fd not opened by emulator"
+                {
                     driver = val.trim_end();
                 }
             }

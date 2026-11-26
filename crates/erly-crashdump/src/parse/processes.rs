@@ -1,9 +1,10 @@
 //! Parser for `=proc:Pid` sections.
 
-use std::str::FromStr;
+use std::collections::HashMap;
 
 use erly_symbols::{Atom, MonitorTarget};
 
+use super::atoms::parse_display_atom;
 use super::parse_optional_num_or_warn;
 use super::pid_port::{parse_link_list, parse_mfa, parse_pid};
 use crate::types::{
@@ -20,6 +21,7 @@ pub fn parse_processes<'a>(
     sections: &[crate::index::SectionRef],
     source: &'a [u8],
     local_node: &Atom,
+    peers: &HashMap<u32, Atom>,
     warnings: &mut Vec<ParseWarning>,
 ) -> ProcessSummary<'a> {
     let mut processes: Vec<ProcessEntry<'a>> = Vec::with_capacity(sections.len());
@@ -45,7 +47,7 @@ pub fn parse_processes<'a>(
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).expect("sub-slice of validated source");
 
-        processes.push(parse_proc_body(pid, body, local_node, warnings));
+        processes.push(parse_proc_body(pid, body, local_node, peers, warnings));
     }
 
     ProcessSummary { processes }
@@ -55,6 +57,7 @@ fn parse_proc_body<'a>(
     pid: erly_symbols::Pid,
     body: &'a str,
     local_node: &Atom,
+    peers: &HashMap<u32, Atom>,
     warnings: &mut Vec<ParseWarning>,
 ) -> ProcessEntry<'a> {
     let mut registered_name: Option<Atom> = None;
@@ -101,13 +104,24 @@ fn parse_proc_body<'a>(
         }
         if let Some(val) = line.strip_prefix("Last calls:") {
             in_last_calls = true;
-            parse_saved_calls_into(val.trim(), &mut last_calls);
+            if !val.trim().is_empty() {
+                last_calls.push(parse_saved_call(val.trim()));
+            }
             continue;
         }
-        let Some(colon_pos) = line.find(": ") else {
-            if in_last_calls {
-                parse_saved_calls_into(line.trim(), &mut last_calls);
+        if in_last_calls {
+            let call = line.trim();
+            if call.is_empty() {
+                in_last_calls = false;
+                continue;
             }
+            let parsed = parse_saved_call(call);
+            if !matches!(parsed, SavedCall::Other(_)) || !line.contains(": ") {
+                last_calls.push(parsed);
+                continue;
+            }
+        }
+        let Some(colon_pos) = line.find(": ") else {
             continue;
         };
         in_last_calls = false;
@@ -115,7 +129,7 @@ fn parse_proc_body<'a>(
         let val = &line[colon_pos + 2..];
 
         match key {
-            "Name" => registered_name = Atom::from_str(val.trim_end()).ok(),
+            "Name" => registered_name = parse_display_atom(val.trim_end()).ok(),
             "State" => state = parse_process_state(val.trim_end()),
             "Spawned as" => spawned_as = parse_mfa(val.trim_end()),
             "Last scheduled in for" => last_scheduled_in_for = parse_mfa(val.trim_end()),
@@ -167,7 +181,7 @@ fn parse_proc_body<'a>(
                 );
             }
             "Link list" => {
-                let (l, m) = parse_link_list(val.trim_end(), local_node);
+                let (l, m) = parse_link_list(val, local_node, peers);
                 links = l;
                 monitors = m;
             }
@@ -238,18 +252,12 @@ fn parse_vheap_unused(s: &str) -> Option<VHeapUnused> {
     }
 }
 
-fn parse_saved_calls_into<'a>(s: &'a str, out: &mut Vec<SavedCall<'a>>) {
-    for token in s.split_whitespace() {
-        let call = match token {
-            "send" => SavedCall::Send,
-            "'receive'" | "receive" => SavedCall::Receive,
-            "timeout" => SavedCall::Timeout,
-            other => match parse_mfa(other) {
-                Some(mfa) => SavedCall::Mfa(mfa),
-                None => SavedCall::Other(other),
-            },
-        };
-        out.push(call);
+fn parse_saved_call(value: &str) -> SavedCall<'_> {
+    match value {
+        "send" => SavedCall::Send,
+        "'receive'" | "receive" => SavedCall::Receive,
+        "timeout" => SavedCall::Timeout,
+        other => parse_mfa(other).map_or(SavedCall::Other(other), SavedCall::Mfa),
     }
 }
 
@@ -270,7 +278,7 @@ mod tests {
         let body = "State: Waiting\nNumber of heap fragments: nope\n";
         let pid = erly_symbols::Pid::new(local_node(), 0, 1, 0);
         let mut warnings = Vec::new();
-        let entry = parse_proc_body(pid, body, &local_node(), &mut warnings);
+        let entry = parse_proc_body(pid, body, &local_node(), &HashMap::new(), &mut warnings);
         assert_eq!(entry.heap_fragment_count, None);
         assert_eq!(entry.heap_fragment_data, None);
         assert_eq!(warnings.len(), 1);

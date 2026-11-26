@@ -1,11 +1,9 @@
 //! Parser for `=ets:Pid` sections.
 
-use std::str::FromStr;
-
 use erly_symbols::Atom;
 
-use super::parse_num_or_warn;
 use super::pid_port::parse_pid;
+use super::{atoms::parse_display_atom, parse_num_or_warn};
 use crate::types::{EtsTableEntry, EtsTableSummary, ParseWarning, WarningTag};
 
 /// Build an `EtsTableSummary` from the section list.
@@ -28,7 +26,7 @@ pub fn parse_ets_tables<'a>(
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).unwrap_or("");
 
-        tables.push(parse_ets_body(owner_pid, body, local_node, warnings));
+        tables.push(parse_ets_body(owner_pid, body, warnings));
     }
 
     EtsTableSummary { tables }
@@ -37,7 +35,6 @@ pub fn parse_ets_tables<'a>(
 fn parse_ets_body<'a>(
     owner: Option<erly_symbols::Pid>,
     body: &'a str,
-    _local_node: &Atom,
     warnings: &mut Vec<ParseWarning>,
 ) -> EtsTableEntry<'a> {
     let mut registered_name: Option<Atom> = None;
@@ -80,7 +77,7 @@ fn parse_ets_body<'a>(
         let val = &line[colon_pos + 2..];
 
         match key {
-            "Name" => registered_name = Atom::from_str(val.trim_end()).ok(),
+            "Name" => registered_name = parse_display_atom(val.trim_end()).ok(),
             "Type" => table_type = val.trim_end(),
             "Objects" => {
                 size = parse_num_or_warn(val.trim_end(), WarningTag::Ets, line_idx, key, warnings);
@@ -104,7 +101,21 @@ fn parse_ets_body<'a>(
             "Chain Length Expected Std Dev" => {
                 chain_length_expected_std_dev = val.trim_end().parse().ok();
             }
-            "Fixed" => fixed = Some(val.trim_end() == "true"),
+            "Fixed" => {
+                fixed = match val.trim_end() {
+                    "false" => Some(false),
+                    "true" => Some(true),
+                    count if count.parse::<u64>().is_ok() => Some(true),
+                    _ => {
+                        warnings.push(ParseWarning {
+                            tag: WarningTag::Ets,
+                            line: line_idx,
+                            detail: format!("invalid Fixed value: {val}"),
+                        });
+                        None
+                    }
+                }
+            }
             "Compressed" => compressed = Some(val.trim_end() == "true"),
             "Write Concurrency" => write_concurrency = Some(val.trim_end()),
             "Read Concurrency" => read_concurrency = Some(val.trim_end() == "true"),

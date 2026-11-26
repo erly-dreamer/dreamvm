@@ -36,28 +36,27 @@
 //! - `p<n.id>` -- external port (same shape as inline)
 //! - `E<hex_size>:<b64>` -- external-format payload
 
-use base64::Engine;
+use super::binary::BinaryEncoding;
 
 pub use crate::types::{HeapEntry, MapData, TermValue};
-
-/// Pre-allocation cap for Vec::with_capacity on untrusted hex-parsed
-/// counts (tuple arity, map size, atom-table size). Mirrors the
-/// ATOM_COUNT_CAP discipline in atoms.rs: a corrupt entry that
-/// declares an absurdly large arity triggers this bound rather than
-/// an OOM. This is a correctness bound, not a security limit; the
-/// actual parse still fails clean when input is exhausted.
-const INLINE_COUNT_CAP: usize = 65536;
 
 /// Parse one inline term from the start of `input`.
 ///
 /// Returns `(term, remaining_input)` on success. Returns `None` when the
 /// first character does not match an inline-term tag or the encoding is
-/// malformed.
+/// malformed. Binary payloads use the 0.5 Base64 encoding.
+/// For a distributed term, keep the input if you need the original atom
+/// translation table. The value carries the declared first payload and the
+/// remainder starts immediately after it.
 pub fn parse_inline_term(input: &str) -> Option<(TermValue, &str)> {
-    if input.is_empty() {
-        return None;
-    }
-    match input.as_bytes()[0] {
+    parse_inline_term_with(input, BinaryEncoding::Base64)
+}
+
+pub(crate) fn parse_inline_term_with(
+    input: &str,
+    encoding: BinaryEncoding,
+) -> Option<(TermValue, &str)> {
+    match *input.as_bytes().first()? {
         b'A' => parse_atom_term(input),
         b'I' => parse_small_int_term(input),
         b'N' => Some((TermValue::Nil, &input[1..])),
@@ -65,78 +64,83 @@ pub fn parse_inline_term(input: &str) -> Option<(TermValue, &str)> {
         b'p' => parse_port_term(input),
         b'S' => parse_info_string_term(input),
         b'H' => parse_heap_pointer_term(input),
-        b'D' => parse_distributed_external_term(input),
+        b'D' => parse_distributed_external_term(input, encoding),
         _ => None,
     }
 }
 
 /// Parse one heap-entry line: `<hex_addr>:<payload>`.
 ///
-/// Returns `(address, entry)` on success. Returns `None` for empty input,
-/// malformed addresses, or unknown payload tags.
+/// Returns `(address, entry)` on success and `None` for malformed rows.
+/// Binary payloads use the 0.5 Base64 encoding.
 pub fn parse_heap_entry(input: &str) -> Option<(u64, HeapEntry)> {
-    let colon_pos = input.find(':')?;
-    let addr = u64::from_str_radix(&input[..colon_pos], 16).ok()?;
-    let payload = &input[colon_pos + 1..];
-    let entry = parse_heap_entry_payload(payload)?;
+    parse_heap_entry_with(input, BinaryEncoding::Base64)
+}
+
+pub(crate) fn parse_heap_entry_with(
+    input: &str,
+    encoding: BinaryEncoding,
+) -> Option<(u64, HeapEntry)> {
+    let (address, payload) = input.split_once(':')?;
+    let addr = u64::from_str_radix(address, 16).ok()?;
+    let entry = parse_heap_entry_payload(payload, encoding)?;
     Some((addr, entry))
 }
 
-fn parse_heap_entry_payload(payload: &str) -> Option<HeapEntry> {
-    if payload.is_empty() {
-        return None;
-    }
+fn parse_heap_entry_payload(payload: &str, encoding: BinaryEncoding) -> Option<HeapEntry> {
     let bytes = payload.as_bytes();
-    match bytes[0] {
-        b'l' => parse_cons_entry(payload),
-        b't' => parse_tuple_entry(payload),
+    match *bytes.first()? {
+        b'l' => parse_cons_entry(payload, encoding),
+        b't' => parse_tuple_entry(payload, encoding),
         b'F' => parse_float_entry(payload),
         b'B' => parse_bignum_entry(payload),
         b'P' => parse_external_pid_entry(payload),
         b'p' => parse_external_port_entry(payload),
-        b'E' => parse_external_format_entry(payload),
+        b'E' => parse_binary_entry(&payload[1..], encoding, HeapEntry::ExternalFormat),
         b'Y' if payload.len() > 1 => match bytes[1] {
-            b'h' => parse_heap_binary_entry(payload),
-            b'c' => parse_refc_binary_entry(payload),
-            b's' => parse_sub_binary_entry(payload),
+            b'h' => parse_binary_entry(&payload[2..], encoding, HeapEntry::HeapBinary),
+            b'c' | b's' => parse_binary_reference(payload),
             _ => None,
         },
         b'M' if payload.len() > 1 => match bytes[1] {
-            b'f' => parse_flatmap_entry(payload),
-            b'h' => parse_hashmap_head_entry(payload),
-            b'n' => parse_hashmap_node_entry(payload),
+            b'f' => parse_flatmap_entry(payload, encoding),
+            b'h' => parse_hashmap_head_entry(payload, encoding),
+            b'n' => parse_hashmap_node_entry(payload, encoding),
             _ => None,
         },
         _ => None,
     }
 }
 
-fn parse_inline_terms_separated(mut remaining: &str, count: usize) -> Option<Vec<TermValue>> {
-    let mut terms = Vec::with_capacity(count.min(INLINE_COUNT_CAP));
+fn parse_inline_terms_separated(
+    mut remaining: &str,
+    count: usize,
+    encoding: BinaryEncoding,
+) -> Option<Vec<TermValue>> {
+    if count > remaining.len() {
+        return None;
+    }
+    let mut terms = Vec::new();
     for i in 0..count {
+        // Observer accepts adjacent terms when a separator is missing.
         if i > 0 && remaining.starts_with(',') {
             remaining = &remaining[1..];
         }
-        let (term, rest) = parse_inline_term(remaining)?;
+        let (term, rest) = parse_inline_term_with(remaining, encoding)?;
         terms.push(term);
         remaining = rest;
     }
-    Some(terms)
+    remaining.trim_end().is_empty().then_some(terms)
 }
 
 fn parse_atom_term(input: &str) -> Option<(TermValue, &str)> {
-    let rest = &input[1..];
-    let colon = rest.find(':')?;
-    let byte_count = usize::from_str_radix(&rest[..colon], 16).ok()?;
-    let after_colon = &rest[colon + 1..];
-    if after_colon.len() < byte_count {
-        return None;
-    }
-    let atom_str = &after_colon[..byte_count];
-    Some((
-        TermValue::Atom(atom_str.to_string()),
-        &after_colon[byte_count..],
-    ))
+    let (atom, rest) = parse_atom_text(input)?;
+    Some((TermValue::Atom(atom.to_owned()), rest))
+}
+
+fn parse_atom_text(input: &str) -> Option<(&str, &str)> {
+    let (len, text) = input.strip_prefix('A')?.split_once(':')?;
+    text.split_at_checked(usize::from_str_radix(len, 16).ok()?)
 }
 
 fn parse_small_int_term(input: &str) -> Option<(TermValue, &str)> {
@@ -198,194 +202,118 @@ fn parse_info_string_term(input: &str) -> Option<(TermValue, &str)> {
     Some((TermValue::InfoString(trimmed.to_string()), ""))
 }
 
-fn parse_distributed_external_term(input: &str) -> Option<(TermValue, &str)> {
-    let rest = &input[1..];
-    let colon1 = rest.find(':')?;
-    let attab_size = usize::from_str_radix(&rest[..colon1], 16).ok()?;
-    let mut remaining = &rest[colon1 + 1..];
+fn parse_distributed_external_term(
+    input: &str,
+    encoding: BinaryEncoding,
+) -> Option<(TermValue, &str)> {
+    let (attab_size, mut remaining) = input[1..].split_once(':')?;
+    let attab_size = usize::from_str_radix(attab_size, 16).ok()?;
 
     for _ in 0..attab_size {
-        let (_, rest) = parse_atom_term(remaining)?;
+        let (_, rest) = parse_atom_text(remaining)?;
         remaining = rest;
     }
 
-    remaining = remaining.strip_prefix('E')?;
-
-    let colon2 = remaining.find(':')?;
-    let data_size = usize::from_str_radix(&remaining[..colon2], 16).ok()?;
-    let after_colon2 = &remaining[colon2 + 1..];
-    let b64_len = b64_encoded_len(data_size);
-    if after_colon2.len() < b64_len {
-        return None;
-    }
-    let b64_data = &after_colon2[..b64_len];
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(b64_data)
-        .ok()?;
-    Some((TermValue::ExternalFormat(data), &after_colon2[b64_len..]))
+    let (data, rest) = encoding.decode(remaining.strip_prefix('E')?)?;
+    Some((TermValue::ExternalFormat(data), rest))
 }
 
-fn parse_cons_entry(payload: &str) -> Option<HeapEntry> {
+fn parse_cons_entry(payload: &str, encoding: BinaryEncoding) -> Option<HeapEntry> {
     let rest = &payload[1..];
-    let (head, rest) = parse_inline_term(rest)?;
+    let (head, rest) = parse_inline_term_with(rest, encoding)?;
     let rest = rest.strip_prefix('|')?;
-    let (tail, _) = parse_inline_term(rest)?;
-    Some(HeapEntry::Cons(head, tail))
+    let (tail, rest) = parse_inline_term_with(rest, encoding)?;
+    rest.trim_end()
+        .is_empty()
+        .then_some(HeapEntry::Cons(head, tail))
 }
 
-fn parse_tuple_entry(payload: &str) -> Option<HeapEntry> {
+fn parse_tuple_entry(payload: &str, encoding: BinaryEncoding) -> Option<HeapEntry> {
     let rest = &payload[1..];
     let colon = rest.find(':')?;
     let arity = usize::from_str_radix(&rest[..colon], 16).ok()?;
     let remaining = &rest[colon + 1..];
-    let elements = parse_inline_terms_separated(remaining, arity)?;
+    let elements = parse_inline_terms_separated(remaining, arity, encoding)?;
     Some(HeapEntry::Tuple(elements))
 }
 
 fn parse_float_entry(payload: &str) -> Option<HeapEntry> {
-    let rest = &payload[1..];
-    let colon = rest.find(':')?;
-    let len = usize::from_str_radix(&rest[..colon], 16).ok()?;
-    let after_colon = &rest[colon + 1..];
-    if after_colon.len() < len {
+    let (len, text) = payload[1..].split_once(':')?;
+    let len = usize::from_str_radix(len, 16).ok()?;
+    let (float, rest) = text.split_at_checked(len)?;
+    let (whole, fraction) = float.split_once('.')?;
+    if whole.trim_start_matches(['-', '+']).is_empty()
+        || !fraction.starts_with(|c: char| c.is_ascii_digit())
+        || !float.parse::<f64>().ok()?.is_finite()
+        || !rest.trim_end().is_empty()
+    {
         return None;
     }
-    Some(HeapEntry::Float(after_colon[..len].to_string()))
+    Some(HeapEntry::Float(float.to_owned()))
 }
 
 fn parse_bignum_entry(payload: &str) -> Option<HeapEntry> {
-    let rest = &payload[1..];
-    let s = if let Some(hex) = rest.strip_prefix("-16#") {
-        let end = hex
-            .find(|c: char| !c.is_ascii_hexdigit())
-            .unwrap_or(hex.len());
-        if end == 0 {
-            return None;
-        }
-        format!("-16#{}", &hex[..end])
-    } else if let Some(hex) = rest.strip_prefix("16#") {
-        let end = hex
-            .find(|c: char| !c.is_ascii_hexdigit())
-            .unwrap_or(hex.len());
-        if end == 0 {
-            return None;
-        }
-        format!("16#{}", &hex[..end])
+    let spelling = payload[1..].trim_end();
+    let unsigned = spelling.strip_prefix('-').unwrap_or(spelling);
+    let valid = if let Some(hex) = unsigned.strip_prefix("16#") {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
     } else {
-        let bytes = rest.as_bytes();
-        let mut i = 0;
-        if i < bytes.len() && bytes[i] == b'-' {
-            i += 1;
-        }
-        let digit_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == digit_start {
-            return None;
-        }
-        rest[..i].to_string()
+        !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit())
     };
-    Some(HeapEntry::BigInt(s))
+    valid.then(|| HeapEntry::BigInt(spelling.to_owned()))
 }
 
 fn parse_external_pid_entry(payload: &str) -> Option<HeapEntry> {
-    let rest = payload[1..].strip_prefix('<')?;
-    let end = rest.find('>')?;
-    let inner = &rest[..end];
-    let mut parts = inner.splitn(3, '.');
-    let node: u32 = parts.next()?.parse().ok()?;
-    let id: u32 = parts.next()?.parse().ok()?;
-    let serial: u32 = parts.next()?.parse().ok()?;
-    Some(HeapEntry::ExternalPid { node, id, serial })
+    let (TermValue::Pid { node, id, serial }, rest) = parse_pid_term(payload)? else {
+        return None;
+    };
+    rest.trim_end()
+        .is_empty()
+        .then_some(HeapEntry::ExternalPid { node, id, serial })
 }
 
 fn parse_external_port_entry(payload: &str) -> Option<HeapEntry> {
-    let rest = payload[1..].strip_prefix('<')?;
-    let end = rest.find('>')?;
-    let inner = &rest[..end];
-    let mut parts = inner.splitn(2, '.');
-    let node: u64 = parts.next()?.parse().ok()?;
-    let id: u64 = parts.next()?.parse().ok()?;
-    Some(HeapEntry::ExternalPort { node, id })
-}
-
-fn parse_external_format_entry(payload: &str) -> Option<HeapEntry> {
-    let rest = &payload[1..];
-    let colon = rest.find(':')?;
-    let size = usize::from_str_radix(&rest[..colon], 16).ok()?;
-    let after_colon = &rest[colon + 1..];
-    let b64_len = b64_encoded_len(size);
-    if after_colon.len() < b64_len {
+    let (TermValue::Port { node, id }, rest) = parse_port_term(payload)? else {
         return None;
-    }
-    let b64_data = &after_colon[..b64_len];
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(b64_data)
-        .ok()?;
-    Some(HeapEntry::ExternalFormat(data))
+    };
+    rest.trim_end()
+        .is_empty()
+        .then_some(HeapEntry::ExternalPort { node, id })
 }
 
-fn parse_heap_binary_entry(payload: &str) -> Option<HeapEntry> {
-    let rest = &payload[2..];
-    let colon = rest.find(':')?;
-    let size = usize::from_str_radix(&rest[..colon], 16).ok()?;
-    let after_colon = &rest[colon + 1..];
-    let b64_len = b64_encoded_len(size);
-    if after_colon.len() < b64_len {
-        return None;
-    }
-    let b64_data = &after_colon[..b64_len];
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(b64_data)
-        .ok()?;
-    Some(HeapEntry::HeapBinary(data))
+fn parse_binary_entry(
+    payload: &str,
+    encoding: BinaryEncoding,
+    entry: fn(Vec<u8>) -> HeapEntry,
+) -> Option<HeapEntry> {
+    let (data, rest) = encoding.decode(payload)?;
+    rest.trim_end().is_empty().then(|| entry(data))
 }
 
-fn parse_refc_binary_entry(payload: &str) -> Option<HeapEntry> {
-    let rest = &payload[2..];
-    let mut parts = rest.splitn(3, ':');
+fn parse_binary_reference(payload: &str) -> Option<HeapEntry> {
+    let mut parts = payload[2..].trim_end().splitn(3, ':');
     let ptr = u64::from_str_radix(parts.next()?, 16).ok()?;
     let offset = u64::from_str_radix(parts.next()?, 16).ok()?;
-    let size_str = parts.next()?;
-    let size_end = size_str
-        .find(|c: char| !c.is_ascii_hexdigit())
-        .unwrap_or(size_str.len());
-    if size_end == 0 {
-        return None;
-    }
-    let size = u64::from_str_radix(&size_str[..size_end], 16).ok()?;
-    Some(HeapEntry::RefcBinary { ptr, offset, size })
+    let size = u64::from_str_radix(parts.next()?, 16).ok()?;
+    Some(if payload.starts_with("Yc") {
+        HeapEntry::RefcBinary { ptr, offset, size }
+    } else {
+        HeapEntry::SubBinary { ptr, offset, size }
+    })
 }
 
-fn parse_sub_binary_entry(payload: &str) -> Option<HeapEntry> {
-    let rest = &payload[2..];
-    let mut parts = rest.splitn(3, ':');
-    let ptr = u64::from_str_radix(parts.next()?, 16).ok()?;
-    let offset = u64::from_str_radix(parts.next()?, 16).ok()?;
-    let size_str = parts.next()?;
-    let size_end = size_str
-        .find(|c: char| !c.is_ascii_hexdigit())
-        .unwrap_or(size_str.len());
-    if size_end == 0 {
-        return None;
-    }
-    let size = u64::from_str_radix(&size_str[..size_end], 16).ok()?;
-    Some(HeapEntry::SubBinary { ptr, offset, size })
-}
-
-fn parse_flatmap_entry(payload: &str) -> Option<HeapEntry> {
+fn parse_flatmap_entry(payload: &str, encoding: BinaryEncoding) -> Option<HeapEntry> {
     let rest = &payload[2..];
     let colon = rest.find(':')?;
     let size = u64::from_str_radix(&rest[..colon], 16).ok()?;
     let after_colon = &rest[colon + 1..];
-    let (keys, rest) = parse_inline_term(after_colon)?;
+    let (keys, rest) = parse_inline_term_with(after_colon, encoding)?;
     let rest = rest.strip_prefix(':')?;
-    let values = parse_inline_terms_separated(rest, size as usize)?;
+    let values = parse_inline_terms_separated(rest, usize::try_from(size).ok()?, encoding)?;
     Some(HeapEntry::Map(MapData::Flat { size, keys, values }))
 }
 
-fn parse_hashmap_head_entry(payload: &str) -> Option<HeapEntry> {
+fn parse_hashmap_head_entry(payload: &str, encoding: BinaryEncoding) -> Option<HeapEntry> {
     let rest = &payload[2..];
     let colon1 = rest.find(':')?;
     let size = u64::from_str_radix(&rest[..colon1], 16).ok()?;
@@ -393,7 +321,8 @@ fn parse_hashmap_head_entry(payload: &str) -> Option<HeapEntry> {
     let colon2 = after_colon1.find(':')?;
     let node_arity = u64::from_str_radix(&after_colon1[..colon2], 16).ok()?;
     let remaining = &after_colon1[colon2 + 1..];
-    let elements = parse_inline_terms_separated(remaining, node_arity as usize)?;
+    let elements =
+        parse_inline_terms_separated(remaining, usize::try_from(node_arity).ok()?, encoding)?;
     Some(HeapEntry::Map(MapData::HashHead {
         size,
         node_arity,
@@ -401,20 +330,17 @@ fn parse_hashmap_head_entry(payload: &str) -> Option<HeapEntry> {
     }))
 }
 
-fn parse_hashmap_node_entry(payload: &str) -> Option<HeapEntry> {
+fn parse_hashmap_node_entry(payload: &str, encoding: BinaryEncoding) -> Option<HeapEntry> {
     let rest = &payload[2..];
     let colon = rest.find(':')?;
     let node_arity = u64::from_str_radix(&rest[..colon], 16).ok()?;
     let remaining = &rest[colon + 1..];
-    let elements = parse_inline_terms_separated(remaining, node_arity as usize)?;
+    let elements =
+        parse_inline_terms_separated(remaining, usize::try_from(node_arity).ok()?, encoding)?;
     Some(HeapEntry::Map(MapData::HashNode {
         node_arity,
         elements,
     }))
-}
-
-fn b64_encoded_len(n: usize) -> usize {
-    if n == 0 { 0 } else { n.div_ceil(3) * 4 }
 }
 
 #[cfg(test)]
@@ -656,16 +582,7 @@ mod tests {
         assert!(parse_heap_entry("").is_none());
     }
 
-    #[test]
-    fn b64_len_aligns_to_4() {
-        assert_eq!(b64_encoded_len(0), 0);
-        assert_eq!(b64_encoded_len(1), 4);
-        assert_eq!(b64_encoded_len(3), 4);
-        assert_eq!(b64_encoded_len(4), 8);
-        assert_eq!(b64_encoded_len(5), 8);
-    }
-
-    // Allocation-cap tests: a corrupt arity/size field with an absurd
+    // Extent tests: a corrupt arity/size field with an absurd
     // hex value (FFFFFFFF) must not trigger a ~40GB pre-allocation.
     // The parser returns None (input exhausted before declared arity)
     // -- passing without OOM is the assertion.
