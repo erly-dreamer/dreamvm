@@ -476,7 +476,6 @@ impl BreakpointTable {
             .unwrap_or_default()
     }
 
-    /// `session`'s breakpoint on `mfa`.
     /// Every session's breakpoint on `mfa`, newest first.
     pub(crate) fn of_function(&self, mfa: Mfa) -> Vec<Arc<SessionBreakpoint>> {
         self.table
@@ -487,6 +486,7 @@ impl BreakpointTable {
             .unwrap_or_default()
     }
 
+    /// `session`'s breakpoint on `mfa`.
     pub(crate) fn of_session(
         &self,
         session: Option<i64>,
