@@ -522,9 +522,26 @@ compute(N) -> N * 3 + 1.
         ic.populate_with_rx(epoch_before, target, pc, 0x1234_5670);
     }
 
+    server.set_strict_reload_types(true);
+    server.set_line_breakpoint(callee_atom, 4, true);
+    server.mark_on_load_failed(callee_atom);
+    server.make_export_stub(callee_atom, compute_atom, 2);
+    let refused = server.stage_on_load(
+        load_beam_module(&callee_bad_v2, &atoms).unwrap(),
+        dreamvm_core_word::RawWord::nil(),
+    );
+    assert!(matches!(
+        refused,
+        Err(CodeLoadError::IncompatibleSignature(_))
+    ));
+    assert_eq!(server.module_epoch_of(callee_atom), epoch_before);
+    assert!(server.line_breakpoint_armed(callee_atom, 4));
+    assert!(server.on_load_failed(callee_atom));
+    assert!(!server.export_entry_active(callee_atom, compute_atom, 2));
+    assert!(server.reload_signature_warnings().is_empty());
+
     // 1. Strict mode (`strict_reload_types = true`): first stage a compatible reload so BOTH `curr`
     // and `old` are occupied, then verify an incompatible v2 is REJECTED BEFORE purging `old`!
-    server.set_strict_reload_types(true);
     let orig_v1_id = server.active_id_of(callee_atom).unwrap();
     let m_compat_v1b = load_beam_module(&callee_good_v3, &atoms).unwrap();
     server.try_register_module(m_compat_v1b).unwrap();
@@ -547,6 +564,20 @@ compute(N) -> N * 3 + 1.
     // Both `curr` AND `old` remain completely intact when rejected!
     assert_eq!(server.active_id_of(callee_atom), Some(active_v1_id));
     assert_eq!(server.old_id_of(callee_atom), Some(orig_v1_id));
+
+    let rejected = load_beam_module(&callee_bad_v2, &atoms).unwrap();
+    let mut hook_ran = false;
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        server.load_with_on_load::<()>(rejected, |_| {
+            hook_ran = true;
+            Ok(())
+        })
+    }));
+    assert!(unwind.is_err());
+    assert!(!hook_ran);
+    assert_eq!(server.old_id_of(callee_atom), Some(orig_v1_id));
+    assert_eq!(server.active_id_of(callee_atom), Some(active_v1_id));
+    assert!(server.get_pending(callee_atom).is_none());
 
     // Compatible v3 reload under `strict_reload_types = true` succeeds cleanly!
     let m_good_v3 = load_beam_module(&callee_good_v3, &atoms).unwrap();
@@ -601,6 +632,54 @@ compute(N) -> N * 3 + 1.
             0
         );
     }
+}
+
+#[test]
+fn caller_reinstalled_after_delete_does_not_inherit_bound_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let atoms = AtomTable::with_bootstrap();
+    let callee = |spec: &str| {
+        compile_erl(
+            dir.path(),
+            "bound_callee",
+            &format!(
+                "-module(bound_callee).\n-export([f/1]).\n-spec f({spec}) -> {spec}.\nf(X) -> X.\n"
+            ),
+            &["+debug_info"],
+        )
+    };
+    let caller = |body: &str| {
+        compile_erl(
+            dir.path(),
+            "bound_caller",
+            &format!("-module(bound_caller).\n-export([g/1]).\ng(X) -> {body}.\n"),
+            &["+debug_info"],
+        )
+    };
+    let mut server = CodeServer::new();
+    let integer = callee("integer()");
+    let binary = callee("binary()");
+    server.register_module(load_beam_module(&integer, &atoms).unwrap());
+    let imports_callee = caller("bound_callee:f(X)");
+    let imports_nothing = caller("X");
+    server.set_strict_reload_types(true);
+    let old_caller = server.register_module(load_beam_module(&imports_callee, &atoms).unwrap());
+    assert!(matches!(
+        server.try_register_module(load_beam_module(&binary, &atoms).unwrap()),
+        Err(CodeLoadError::IncompatibleSignature(_))
+    ));
+
+    assert_eq!(server.delete_module(old_caller.name_atom), Ok(true));
+    assert!(server.soft_purge(old_caller.name_atom, |_| false));
+    server.set_strict_reload_types(false);
+    server.register_module(load_beam_module(&imports_nothing, &atoms).unwrap());
+    server.set_strict_reload_types(true);
+    assert!(
+        server
+            .try_register_module(load_beam_module(&binary, &atoms).unwrap())
+            .is_ok(),
+        "the replacement caller does not import bound_callee:f/1"
+    );
 }
 
 #[test]

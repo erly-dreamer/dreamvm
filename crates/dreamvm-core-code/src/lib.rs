@@ -3819,6 +3819,8 @@ pub type DevNifLoadFn = Arc<
         + Sync,
 >;
 
+/// Maximum number of generation entries in the native epoch mirror.
+/// Code server generation IDs can outgrow the mirror and use uncached lookup.
 pub const MAX_MODULE_GENERATIONS: usize = 65_536;
 
 /// Exports of `module` answered by the same exports of `target_module`.
@@ -3895,8 +3897,8 @@ pub struct CodeServerShared {
     /// Modules whose autoloaded image's `on_load` did not return `ok`.
     failed_on_loads: std::sync::RwLock<std::collections::HashSet<u32>>,
     /// Export stubs created by `make_fun/3`, distribution, or trusted `binary_to_term`
-    /// while no code change is in progress; merged into `active_export_stubs` on the next
-    /// module load, delete, or purge.
+    /// while no code change is in progress. See [`CodeServer::make_export_stub`]
+    /// for the operations that merge them into the code view.
     staged_export_stubs: std::sync::Mutex<std::collections::HashSet<(u32, u32, u8)>>,
     dynamic_code_paths: std::sync::RwLock<Vec<String>>,
     staged_binary_loads: std::sync::Mutex<std::collections::VecDeque<StagedBinaryLoad>>,
@@ -4042,8 +4044,8 @@ pub struct CodeServer {
     /// a module does not publish its literals; the first reader that needs them does
     /// ([`Self::global_literals`]), so loads between two turns share one publication.
     global_lit_version: u64,
-    /// Permanent export-entry identities admitted by loaded modules (exports, imports, and
-    /// `LitT` external funs), `make_fun/3`, distribution, and trusted `binary_to_term`.
+    /// Permanent identities from prior exports, staged imports and literal
+    /// external funs, `make_fun/3`, distribution, and trusted `binary_to_term`.
     active_export_stubs: Arc<std::collections::HashSet<(u32, u32, u8)>>,
     pub shared: Arc<CodeServerShared>,
 }
@@ -5426,6 +5428,8 @@ impl CodeServer {
         }
     }
 
+    /// The indexed prefix of the native epoch mirror. A generation beyond
+    /// this slice remains available through the code server's normal lookup.
     #[inline(always)]
     pub fn mod_gen_epochs_slice(&self) -> &[AtomicU64] {
         let len = self
@@ -6206,10 +6210,10 @@ impl CodeServer {
                 .contains(&(mod_atom, fun_atom, arity))
     }
 
-    /// Stages an export stub for `M:F/A` (`make_fun/3`, distribution, trusted `binary_to_term`);
-    /// as in OTP's staging export table, it becomes active for safe `binary_to_term([safe])`
-    /// when the next code change commits (`stage_on_load`, `commit_on_load`, `delete_module`,
-    /// `soft_purge`, or `purge`).
+    /// Stages an export identity for `M:F/A` (`make_fun/3`, distribution, trusted
+    /// `binary_to_term`). It becomes active for safe `binary_to_term([safe])`
+    /// when a load passes staging admission or when commit, delete, or purge
+    /// is attempted. These identities do not supply a callable target.
     pub fn make_export_stub(&self, mod_atom: u32, fun_atom: u32, arity: u8) {
         if self.resolve_export(mod_atom, fun_atom, arity).is_none()
             && !self
@@ -6305,41 +6309,56 @@ impl CodeServer {
         }
     }
 
-    /// Stages `module` into `pending` (`MODULE_FLAG_ON_LOAD_PENDING`) owned by `owner_pid`,
-    /// keeping `curr` untouched until `commit_on_load` succeeds.
+    /// Stages a freshly lowered module as `pending` with the given `owner_pid`.
+    /// Its literal coordinates must refer to its local pool, with word zero
+    /// reserved for nil. Boot-snapshot modules attach through
+    /// [`Self::from_boot_snapshot`] with VM-relative literal coordinates.
+    ///
+    /// Admission can bind contracts for the existing current generation.
+    /// After admission succeeds, staging can update reload and behaviour
+    /// warnings and invalidate affected export caches. It clears function and
+    /// line breakpoints and any previous on-load failure. The current code
+    /// remains callable until commit.
     pub fn stage_on_load(
+        &mut self,
+        module: CodeModule,
+        owner_pid: RawWord,
+    ) -> Result<(u32, Arc<CodeModule>), CodeLoadError> {
+        self.stage_module(module, owner_pid, false)
+    }
+
+    fn stage_module(
         &mut self,
         mut module: CodeModule,
         owner_pid: RawWord,
+        allow_purge: bool,
     ) -> Result<(u32, Arc<CodeModule>), CodeLoadError> {
         let name_atom = module.name_atom;
-        if let Some(existing) = self.slots.get(&name_atom) {
+        let replace_old = if let Some(existing) = self.slots.get(&name_atom) {
             if existing.pending.is_some() {
                 return Err(CodeLoadError::OnLoadAlreadyPending);
             }
-            if existing.curr.is_some() && existing.old.is_some() {
+            let full = existing.curr.is_some() && existing.old.is_some();
+            if full && !allow_purge {
                 return Err(CodeLoadError::NotPurged);
             }
-        }
+            full
+        } else {
+            false
+        };
 
-        // Check cross-module hot-reload type contracts (`type-directed-jit-and-languages.md` §3.2)
-        // BEFORE mutating `slots` or `modules_by_id` so incompatible reloads fail atomically when
-        // `strict_reload_types = true`, while cold first-loads skip `Dbgi` distillation completely!
-        let prev_curr_opt = self
-            .slots
-            .get(&name_atom)
-            .and_then(|s| s.curr.as_ref())
-            .map(|(_, m)| Arc::clone(m));
-        if let Some(prev_curr) = &prev_curr_opt {
+        // Check type contracts before publishing diagnostics or retiring any generation.
+        // Ordinary first loads without explicit contracts skip lazy type distillation.
+        let prev_curr = self.get_active(name_atom);
+        let is_reload = prev_curr.is_some();
+        let strict = self.strict_reload_types();
+        if let Some(prev_curr) = prev_curr {
             self.ensure_reverse_imports_bound_for_target(name_atom, prev_curr);
         }
-        if prev_curr_opt.is_some()
-            || self.strict_reload_types()
-            || module.type_table.has_explicit_import_specs_fast()
-        {
+        if is_reload || strict || module.type_table.has_explicit_import_specs_fast() {
             let sig_mismatches = self.collect_reload_signature_mismatches(&module);
             if !sig_mismatches.is_empty() {
-                if self.strict_reload_types() {
+                if strict {
                     return Err(CodeLoadError::IncompatibleSignature(
                         sig_mismatches.into_iter().next().unwrap(),
                     ));
@@ -6362,9 +6381,11 @@ impl CodeServer {
                     .extend(sig_mismatches);
             }
         }
+        if replace_old {
+            self.purge(name_atom, |_| 0);
+        }
 
-        // Run narrow load-time `-behaviour` / `@behaviour` callback verification (`<= 50 µs`)
-        // outside `init:boot/1` whenever `"Attr"` declares at least one behaviour!
+        // Check declared behaviour callbacks outside boot.
         #[cfg(feature = "loader")]
         if !self.boot_in_progress() {
             if module.type_table.has_declared_behaviours_fast() {
@@ -6401,9 +6422,7 @@ impl CodeServer {
                         guard.retain(|old| old.module != mname);
                     }
                 }
-            } else if prev_curr_opt.is_some()
-                && let Some(mname) = module.type_table.module_name_fast()
-            {
+            } else if is_reload && let Some(mname) = module.type_table.module_name_fast() {
                 let mut guard = self
                     .shared
                     .behaviour_warnings
@@ -6511,7 +6530,9 @@ impl CodeServer {
             slot.old = Some((prev_id, prev_arc));
         }
         slot.curr = Some((pend_id, Arc::clone(&pend_arc)));
-        // Re-weave active per-actor CoW line breakpoints atomically onto the new `curr` generation!
+        // Remap per-actor CoW line marks, then update the shared instrumented image
+        // before the coordinator publishes the new code view. The shared marks
+        // and image are updated separately.
         let active_cow_lines = self.shared.cow_line_breakpoints.lines_of(name_atom);
         if active_cow_lines.is_empty() {
             slot.instrumented = None;
@@ -6525,7 +6546,7 @@ impl CodeServer {
             self.shared.cow_line_breakpoints.forget(name_atom);
             let mut kept_any = false;
             for old_line in active_cow_lines {
-                if let Some(&mapped) = new_exec.iter().find(|&&l| l >= old_line) {
+                if let Some(&mapped) = new_exec.get(new_exec.partition_point(|&l| l < old_line)) {
                     self.shared
                         .cow_line_breakpoints
                         .set(name_atom, mapped, true);
@@ -6568,8 +6589,10 @@ impl CodeServer {
         Ok(pend_arc)
     }
 
-    /// Aborts a staged `pending` module on non-`ok` return or exception, leaving `curr` and `old`
-    /// completely untouched and freeing `pending` from `modules_by_id`.
+    /// Aborts the pending generation and retires its literals. The current and
+    /// old generations keep their slots, and the current epoch mirror is
+    /// restored. The export identities admitted by staging and its other
+    /// shared side effects remain in place.
     pub fn abort_on_load(&mut self, name_atom: u32) -> bool {
         let Some(slot) = self.slots.get_mut(&name_atom) else {
             return false;
@@ -6588,38 +6611,28 @@ impl CodeServer {
         true
     }
 
-    /// Convenience synchronous registration (`curr -> old`; if `old` was already occupied in a
-    /// unit test, replaces `old` cleanly).
+    /// Registers a freshly lowered module synchronously. See
+    /// [`Self::try_register_module`] for the caller's liveness obligation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if admission fails.
     pub fn register_module(&mut self, module: CodeModule) -> Arc<CodeModule> {
         self.try_register_module(module)
             .expect("register_module rejected by CodeLoadError")
     }
 
-    /// Fallible synchronous module registration (`curr -> old`), returning
-    /// [`CodeLoadError::IncompatibleSignature`] when `strict_reload_types` rejects a drifted reload.
+    /// Registers a freshly lowered module synchronously. If both slots are
+    /// occupied, retires `old` after admission and moves `curr` to `old`.
+    /// The caller must know the discarded generation has no live users.
+    /// Runtime loaders coordinate liveness separately and use
+    /// [`Self::stage_on_load`] and [`Self::commit_on_load`].
     pub fn try_register_module(
         &mut self,
         module: CodeModule,
     ) -> Result<Arc<CodeModule>, CodeLoadError> {
         let name_atom = module.name_atom;
-        if self.strict_reload_types() {
-            if let Some((_, prev_curr)) = self.slots.get(&name_atom).and_then(|s| s.curr.as_ref()) {
-                let prev_arc = Arc::clone(prev_curr);
-                self.ensure_reverse_imports_bound_for_target(name_atom, &prev_arc);
-            }
-            let mismatches = self.collect_reload_signature_mismatches(&module);
-            if let Some(first) = mismatches.into_iter().next() {
-                return Err(CodeLoadError::IncompatibleSignature(first));
-            }
-        }
-        if self
-            .slots
-            .get(&name_atom)
-            .is_some_and(|s| s.curr.is_some() && s.old.is_some())
-        {
-            let _ = self.purge(name_atom, |_| 0);
-        }
-        let (_, _arc_mod) = self.stage_on_load(module, RawWord::nil())?;
+        self.stage_module(module, RawWord::nil(), true)?;
         self.commit_on_load(name_atom)
     }
 
@@ -6687,7 +6700,10 @@ impl CodeServer {
             .collect()
     }
 
-    /// Evaluates cross-module signature contracts for `candidate` without mutating `self`.
+    /// Evaluates the candidate's contracts with current modules without
+    /// updating the code server. An explicit typed import requires its
+    /// export to exist when the callee is loaded. Untyped exports satisfy
+    /// the presence check. Inferred bindings compare known signatures.
     #[must_use]
     pub fn collect_reload_signature_mismatches(
         &self,
@@ -6725,52 +6741,11 @@ impl CodeServer {
                 {
                     continue;
                 }
-                let imp_fun_str = core::str::from_utf8(&imp.fun_name).unwrap_or("<fun>");
-                let caller_fn_str = core::str::from_utf8(&imp.caller_fun_name).unwrap_or("*");
-                let caller_mfa = if caller_fn_str == "*" {
-                    caller_mod_str.to_owned()
-                } else {
-                    format!("{caller_mod_str}:{caller_fn_str}/{}", imp.caller_arity)
-                };
-                let callee_mfa = format!("{cand_mod_name}:{imp_fun_str}/{}", imp.arity);
-                let expected_str = core::str::from_utf8(&imp.expected_sig)
-                    .unwrap_or("<typed>")
-                    .to_owned();
-
-                match candidate.type_table.find_function(imp.fun_atom, imp.arity) {
-                    Some(cand_fn)
-                        if cand_fn.is_exported
-                            && cand_fn.sig_fingerprint != type_table::UNTYPED_SIG_FINGERPRINT =>
-                    {
-                        if cand_fn.sig_fingerprint != imp.sig_fingerprint {
-                            let actual_str = candidate
-                                .type_table
-                                .compact_sig_for(cand_fn)
-                                .unwrap_or("<incompatible>")
-                                .to_owned();
-                            let err = type_table::IncompatibleSignatureError {
-                                caller_mfa,
-                                callee_mfa,
-                                expected: expected_str,
-                                actual: actual_str,
-                            };
-                            if !out.contains(&err) {
-                                out.push(err);
-                            }
-                        }
-                    }
-                    _ if !candidate.exports.contains_key(&(imp.fun_atom, imp.arity)) => {
-                        let err = type_table::IncompatibleSignatureError {
-                            caller_mfa,
-                            callee_mfa,
-                            expected: expected_str,
-                            actual: "<missing export>".to_owned(),
-                        };
-                        if !out.contains(&err) {
-                            out.push(err);
-                        }
-                    }
-                    _ => {}
+                if let Some(err) =
+                    Self::explicit_import_mismatch(imp, caller_mod_str, cand_mod_name, candidate)
+                    && !out.contains(&err)
+                {
+                    out.push(err);
                 }
             }
         }
@@ -6830,41 +6805,56 @@ impl CodeServer {
             else {
                 continue;
             };
-            if let Some(callee_fn) = callee_mod.type_table.find_function(imp.fun_atom, imp.arity)
-                && callee_fn.is_exported
-                && callee_fn.sig_fingerprint != type_table::UNTYPED_SIG_FINGERPRINT
-                && callee_fn.sig_fingerprint != imp.sig_fingerprint
+            let callee_name = core::str::from_utf8(&imp.mod_name).unwrap_or("<callee>");
+            if let Some(err) =
+                Self::explicit_import_mismatch(imp, cand_mod_name, callee_name, callee_mod)
+                && !out.contains(&err)
             {
-                let caller_fn_str = core::str::from_utf8(&imp.caller_fun_name).unwrap_or("*");
-                let caller_mfa = if caller_fn_str == "*" {
-                    cand_mod_name.to_owned()
-                } else {
-                    format!("{cand_mod_name}:{caller_fn_str}/{}", imp.caller_arity)
-                };
-                let callee_mod_str = core::str::from_utf8(&imp.mod_name).unwrap_or("<callee>");
-                let callee_fun_str = core::str::from_utf8(&imp.fun_name).unwrap_or("<fun>");
-                let callee_mfa = format!("{callee_mod_str}:{callee_fun_str}/{}", imp.arity);
-                let expected_str = core::str::from_utf8(&imp.expected_sig)
-                    .unwrap_or("<typed>")
-                    .to_owned();
-                let actual_str = callee_mod
-                    .type_table
-                    .compact_sig_for(callee_fn)
-                    .unwrap_or("<incompatible>")
-                    .to_owned();
-                let err = type_table::IncompatibleSignatureError {
-                    caller_mfa,
-                    callee_mfa,
-                    expected: expected_str,
-                    actual: actual_str,
-                };
-                if !out.contains(&err) {
-                    out.push(err);
-                }
+                out.push(err);
             }
         }
 
         out
+    }
+
+    fn explicit_import_mismatch(
+        import: &TypedImportContract,
+        caller_name: &str,
+        callee_name: &str,
+        callee: &CodeModule,
+    ) -> Option<IncompatibleSignatureError> {
+        let actual = if callee.find_export(import.fun_atom, import.arity).is_none() {
+            "<missing export>"
+        } else {
+            let function = callee
+                .type_table
+                .find_function(import.fun_atom, import.arity)?;
+            if !function.is_exported
+                || function.sig_fingerprint == UNTYPED_SIG_FINGERPRINT
+                || function.sig_fingerprint == import.sig_fingerprint
+            {
+                return None;
+            }
+            callee
+                .type_table
+                .compact_sig_for(function)
+                .unwrap_or("<incompatible>")
+        };
+        let caller_fun = core::str::from_utf8(&import.caller_fun_name).unwrap_or("*");
+        let caller_mfa = if caller_fun == "*" {
+            caller_name.to_owned()
+        } else {
+            format!("{caller_name}:{caller_fun}/{}", import.caller_arity)
+        };
+        let callee_fun = core::str::from_utf8(&import.fun_name).unwrap_or("<fun>");
+        Some(IncompatibleSignatureError {
+            caller_mfa,
+            callee_mfa: format!("{callee_name}:{callee_fun}/{}", import.arity),
+            expected: core::str::from_utf8(&import.expected_sig)
+                .unwrap_or("<typed>")
+                .to_owned(),
+            actual: actual.to_owned(),
+        })
     }
 
     fn invalidate_caller_export_ics_for_target(&self, target_mod_atom: u32) {
@@ -6890,8 +6880,8 @@ impl CodeServer {
         }
     }
 
-    /// Lazily snapshots bound reverse-import contracts from active callers into `target_atom`
-    /// right before `prev_curr` is replaced on a hot reload!
+    /// Records contracts that current callers inferred from the existing target
+    /// generation, including when admission later rejects the candidate.
     fn ensure_reverse_imports_bound_for_target(&self, target_atom: u32, prev_curr: &CodeModule) {
         let prev_mod_name = prev_curr
             .type_table
@@ -6916,21 +6906,7 @@ impl CodeServer {
             {
                 continue;
             }
-            let mut first_caller_of_ext: HashMap<u32, (u32, u8)> = HashMap::new();
-            for (pc_idx, &insn) in caller_mod.insns.iter().enumerate() {
-                let op = insn.op_byte();
-                if (op == Opcode::BCallExt as u8 || op == Opcode::BCallExtOnly as u8)
-                    && let std::collections::hash_map::Entry::Vacant(v) =
-                        first_caller_of_ext.entry(insn.imm_u32())
-                    && let Some(fd) = caller_mod.function_containing_pc(pc_idx as u32)
-                {
-                    v.insert((fd.fun_atom, fd.arity));
-                }
-            }
-            let caller_mod_name = caller_mod
-                .type_table
-                .module_name_fast()
-                .unwrap_or("<caller>");
+            let first_callers = Self::first_ext_callers(caller_mod);
             for (ext_idx, ec) in caller_mod.ext_calls.iter().enumerate() {
                 if ec.mod_atom != target_atom {
                     continue;
@@ -6961,37 +6937,10 @@ impl CodeServer {
                     .compact_sig_for(callee_fn)
                     .unwrap_or("<typed>")
                     .to_owned();
-                let caller_mfa = if let Some(&(cf_atom, cf_arity)) =
-                    first_caller_of_ext.get(&(ext_idx as u32))
-                {
-                    let cf_name_opt = caller_mod
-                        .type_table
-                        .find_function(cf_atom, cf_arity)
-                        .and_then(|fs| caller_mod.type_table.string_at(fs.fun_name_idx))
-                        .or_else(|| {
-                            caller_mod.exports_table.iter().find_map(|ex| {
-                                (ex.fun_atom == cf_atom && ex.arity == u32::from(cf_arity))
-                                    .then(|| {
-                                        caller_mod
-                                            .type_table
-                                            .functions
-                                            .iter()
-                                            .find(|f| f.fun_atom == cf_atom)
-                                            .and_then(|f| {
-                                                caller_mod.type_table.string_at(f.fun_name_idx)
-                                            })
-                                    })
-                                    .flatten()
-                            })
-                        });
-                    if let Some(cf_name) = cf_name_opt {
-                        format!("{caller_mod_name}:{cf_name}/{cf_arity}")
-                    } else {
-                        format!("{caller_mod_name}:<fn>/{cf_arity}")
-                    }
-                } else {
-                    caller_mod_name.to_owned()
-                };
+                let caller_mfa = Self::bound_caller_mfa(
+                    caller_mod,
+                    first_callers.get(&(ext_idx as u32)).copied(),
+                );
                 rev.entry(key)
                     .or_default()
                     .push(type_table::BoundReverseImport {
@@ -7000,10 +6949,39 @@ impl CodeServer {
                         callee_mfa,
                         sig_fingerprint: callee_fn.sig_fingerprint,
                         expected_sig,
-                        explicit_contract: false,
                     });
             }
         }
+    }
+
+    // One descriptor can serve several call sites. Use the first enclosing
+    // function as a representative label when its metadata is available.
+    fn first_ext_callers(module: &CodeModule) -> HashMap<u32, &FunctionDesc> {
+        let mut callers = HashMap::new();
+        for (pc, &insn) in module.insns.iter().enumerate() {
+            let op = insn.op_byte();
+            if (op == Opcode::BCallExt as u8 || op == Opcode::BCallExtOnly as u8)
+                && let std::collections::hash_map::Entry::Vacant(entry) =
+                    callers.entry(insn.imm_u32())
+                && let Some(function) = module.function_containing_pc(pc as u32)
+            {
+                entry.insert(function);
+            }
+        }
+        callers
+    }
+
+    fn bound_caller_mfa(module: &CodeModule, caller: Option<&FunctionDesc>) -> String {
+        let module_name = module.type_table.module_name_fast().unwrap_or("<caller>");
+        let Some(caller) = caller else {
+            return module_name.to_owned();
+        };
+        let function_name = module
+            .type_table
+            .find_function(caller.fun_atom, caller.arity)
+            .and_then(|f| module.type_table.string_at(f.fun_name_idx))
+            .unwrap_or("<fn>");
+        format!("{module_name}:{function_name}/{}", caller.arity)
     }
 
     fn bind_reverse_import_contracts_for_module(&self, caller_mod: &CodeModule) {
@@ -7013,29 +6991,16 @@ impl CodeServer {
             .reverse_import_contracts
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        for vec in rev.values_mut() {
-            vec.retain(|c| c.caller_mod_atom != caller_atom);
-        }
-        rev.retain(|_, v| !v.is_empty());
+        rev.retain(|_, contracts| {
+            contracts.retain(|c| c.caller_mod_atom != caller_atom);
+            !contracts.is_empty()
+        });
 
         let caller_mod_name = caller_mod
             .type_table
-            .module_name_str()
-            .unwrap_or("<caller>");
-
-        // Map each `ext_call_idx` in `caller_mod` to the first local `FunctionDesc` calling it so
-        // diagnostics report exact `caller_mod:caller_fun/arity`!
-        let mut first_caller_of_ext: HashMap<u32, (u32, u8)> = HashMap::new();
-        for (pc_idx, &insn) in caller_mod.insns.iter().enumerate() {
-            let op = insn.op_byte();
-            if (op == Opcode::BCallExt as u8 || op == Opcode::BCallExtOnly as u8)
-                && let std::collections::hash_map::Entry::Vacant(v) =
-                    first_caller_of_ext.entry(insn.imm_u32())
-                && let Some(fd) = caller_mod.function_containing_pc(pc_idx as u32)
-            {
-                v.insert((fd.fun_atom, fd.arity));
-            }
-        }
+            .module_name_fast()
+            .unwrap_or("<callee>");
+        let first_callers = Self::first_ext_callers(caller_mod);
 
         for (ext_idx, ec) in caller_mod.ext_calls.iter().enumerate() {
             if ec.mod_atom == caller_atom {
@@ -7069,19 +7034,7 @@ impl CodeServer {
                 .to_owned();
 
             let caller_mfa =
-                if let Some(&(cf_atom, cf_arity)) = first_caller_of_ext.get(&(ext_idx as u32)) {
-                    let cf_name_opt = caller_mod
-                        .type_table
-                        .find_function(cf_atom, cf_arity)
-                        .and_then(|fs| caller_mod.type_table.string_at(fs.fun_name_idx));
-                    if let Some(cf_name) = cf_name_opt {
-                        format!("{caller_mod_name}:{cf_name}/{cf_arity}")
-                    } else {
-                        format!("{caller_mod_name}:<fn>/{cf_arity}")
-                    }
-                } else {
-                    caller_mod_name.to_owned()
-                };
+                Self::bound_caller_mfa(caller_mod, first_callers.get(&(ext_idx as u32)).copied());
 
             rev.entry((ec.mod_atom, ec.fun_atom, ec.arity))
                 .or_default()
@@ -7091,12 +7044,11 @@ impl CodeServer {
                     callee_mfa,
                     sig_fingerprint: callee_fn.sig_fingerprint,
                     expected_sig,
-                    explicit_contract: false,
                 });
         }
 
-        // Also mirror any active callers that ALREADY import `caller_atom` when `caller_atom` loads
-        // for the first time with typed exports!
+        // Bind existing callers to newly available typed exports. This scan
+        // reads descriptors and uses the caller's module name as its label.
         if !caller_mod.type_table.functions.is_empty() {
             for (&other_atom, slot) in &self.slots {
                 if other_atom == caller_atom {
@@ -7144,32 +7096,31 @@ impl CodeServer {
                             callee_mfa,
                             sig_fingerprint: my_fn.sig_fingerprint,
                             expected_sig,
-                            explicit_contract: false,
                         });
                 }
             }
         }
     }
 
-    /// Stages `module` into `pending`, runs `on_load_hook(&module)`, and promotes it to `curr`
-    /// (`curr -> old`) ONLY on `Ok(())`. If `on_load_hook` returns `Err` or unwinds, Rust `1.100.0`
-    /// `std::mem::DropGuard` rolls back `pending` and retires the module's literals.
+    /// Stages a freshly lowered module synchronously and makes it current when
+    /// the hook returns `Ok(())`. A hook error or unwind aborts the pending
+    /// generation. When both code slots are occupied, the old generation is
+    /// retired after admission and before the hook. The caller must know
+    /// that this generation has no live users.
+    ///
+    /// # Panics
+    ///
+    /// Admission errors panic before the hook runs. A panic in the hook
+    /// propagates after pending code is aborted.
     pub fn load_with_on_load<E>(
         &mut self,
         module: CodeModule,
         on_load_hook: impl FnOnce(&CodeModule) -> Result<(), E>,
     ) -> Result<Arc<CodeModule>, E> {
         let name_atom = module.name_atom;
-        if self
-            .slots
-            .get(&name_atom)
-            .is_some_and(|s| s.curr.is_some() && s.old.is_some())
-        {
-            let _ = self.purge(name_atom, |_| 0);
-        }
         let (_, arc_mod) = self
-            .stage_on_load(module, RawWord::nil())
-            .expect("stage_on_load after old-slot check");
+            .stage_module(module, RawWord::nil(), true)
+            .expect("load_with_on_load rejected by CodeLoadError");
 
         let guard = DropGuard::new(self, move |srv| {
             let _ = srv.abort_on_load(name_atom);
@@ -7271,6 +7222,16 @@ impl CodeServer {
         slot.epoch.bump();
         Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         self.epoch = self.epoch.wrapping_add(1);
+        // Bound contracts follow current callers. A later first load of
+        // this atom must not inherit the deleted caller's contracts.
+        self.shared
+            .reverse_import_contracts
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, contracts| {
+                contracts.retain(|c| c.caller_mod_atom != name_atom);
+                !contracts.is_empty()
+            });
         Ok(true)
     }
 
@@ -7300,16 +7261,18 @@ impl CodeServer {
 
     /// OTP `code:purge/1`: invokes `kill_lingering(old_mod_id)` to terminate every lingering
     /// process holding `old_mod_id` with reason `:killed`, drops `old`, and returns `true` iff
-    /// at least one lingering process was killed.
+    /// at least one lingering process was killed. If the callback unwinds,
+    /// the old generation remains installed.
     pub fn purge(&mut self, name_atom: u32, kill_lingering: impl FnOnce(u32) -> usize) -> bool {
         self.commit_export_stubs();
         let Some(slot) = self.slots.get_mut(&name_atom) else {
             return false;
         };
-        let Some((old_id, _)) = slot.old.take() else {
+        let Some(&(old_id, _)) = slot.old.as_ref() else {
             return false;
         };
         let killed = kill_lingering(old_id);
+        slot.old = None;
         retire_generation(&mut self.modules_by_id, &self.shared, old_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
@@ -7362,9 +7325,14 @@ impl CodeServer {
             .literals
             .insert(tail.len(), Arc::from([]), |base, dst| {
                 delta = base - 1;
-                let mut out = Vec::with_capacity(tail.len());
-                relocate_literal_words(tail, &mut out, delta, module.fun_entry_id, &mut ext_funs);
-                dst.copy_from_slice(&out);
+                // Every rebased local coordinate lies in this block and must
+                // fit in RawWord's packed word index.
+                let last = base + dst.len() - 1;
+                debug_assert_eq!(
+                    RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, last).ptr_index(),
+                    last
+                );
+                relocate_literal_words(tail, dst, delta, module.fun_entry_id, &mut ext_funs);
             });
         if !ext_funs.is_empty() {
             Arc::make_mut(&mut self.active_export_stubs).extend(ext_funs);
@@ -7394,12 +7362,11 @@ impl CodeServer {
     }
 }
 
-/// Appends a module's literal objects (`tail`, its pool after the reserved `[]`) to
-/// `out`, shifting each literal pointer by `delta` and stamping local funs with their fun
-/// entry's `mod_id`.
+/// Copies a module's literal objects after the reserved nil to an equal-sized
+/// destination, rebasing local coordinates and stamping local fun entries.
 fn relocate_literal_words(
     tail: &[RawWord],
-    out: &mut Vec<RawWord>,
+    out: &mut [RawWord],
     delta: usize,
     mod_id: u32,
     ext_funs: &mut Vec<(u32, u32, u8)>,
@@ -7409,8 +7376,8 @@ fn relocate_literal_words(
         let w0 = tail[cursor];
         if (w0.0 & TAG_MASK) != TAG_HEADER {
             // 2-word `Cons` cell in `SPACE_LITERAL`.
-            out.push(shift_lit_ptr(w0, delta));
-            out.push(shift_lit_ptr(tail[cursor + 1], delta));
+            out[cursor] = shift_lit_ptr(w0, delta);
+            out[cursor + 1] = shift_lit_ptr(tail[cursor + 1], delta);
             cursor += 2;
         } else if (w0.0 & HDR_SUBTAG_MASK) == HDR_CLOSURE
             && (((w0.0 >> 7) & 0xFF) as u8 & dreamvm_core_word::CLOSURE_FLAG_EXT_FUN) == 0
@@ -7419,13 +7386,10 @@ fn relocate_literal_words(
             let payload = RawWord::header_payload(w0.0);
             let orig_packed = tail[cursor + 1].0;
             let new_packed = (mod_id as u64) | (orig_packed & 0xFFFF_FFFF_0000_0000);
-            out.push(RawWord::closure_header(
-                payload,
-                flags | CLOSURE_FLAG_HAS_MOD_ID,
-            ));
-            out.push(RawWord(new_packed));
+            out[cursor] = RawWord::closure_header(payload, flags | CLOSURE_FLAG_HAS_MOD_ID);
+            out[cursor + 1] = RawWord(new_packed);
             for off in 2..(2 + payload) {
-                out.push(shift_lit_ptr(tail[cursor + off], delta));
+                out[cursor + off] = shift_lit_ptr(tail[cursor + off], delta);
             }
             cursor += 2 + payload;
         } else {
@@ -7461,11 +7425,11 @@ fn relocate_literal_words(
             };
             for off in 0..total {
                 let w = tail[cursor + off];
-                if off >= traced_start && off < traced_end {
-                    out.push(shift_lit_ptr(w, delta));
+                out[cursor + off] = if off >= traced_start && off < traced_end {
+                    shift_lit_ptr(w, delta)
                 } else {
-                    out.push(w);
-                }
+                    w
+                };
             }
             cursor += total;
         }
@@ -7496,7 +7460,6 @@ mod code_server_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_core_heap::AllocCategory;
 
     #[test]
     fn export_entry_active_retains_loaded_exports_and_staged_stubs() {
@@ -7523,7 +7486,7 @@ mod tests {
     }
 
     #[test]
-    fn code_module_jump_tables_and_drop_guard_on_load_rollback() {
+    fn jump_tables_resolve_keys_and_default_targets() {
         let dense = JumpTableDesc::dense_int(10, &[100, 101, 102], 999);
         assert_eq!(dense.resolve(RawWord::small(10)), 100);
         assert_eq!(dense.resolve(RawWord::small(12)), 102);
@@ -7535,31 +7498,6 @@ mod tests {
         assert_eq!(sorted.resolve(RawWord::atom(2)), 20);
         assert_eq!(sorted.resolve(RawWord::atom(5)), 50);
         assert_eq!(sorted.resolve(RawWord::atom(3)), 888);
-
-        let mut server = CodeServer::new();
-        let failed_mod = CodeModule::new(
-            77,
-            &[Insn::load_small(0, 42), Insn::ret(0)],
-            Arc::from([RawWord::nil()]),
-            &[],
-            2,
-        );
-        let res: Result<_, &'static str> =
-            server.load_with_on_load(failed_mod, |_| Err("on_load_aborted"));
-        assert!(res.is_err());
-        assert!(server.get_active(77).is_none());
-        assert!(server.get_pending(77).is_none());
-
-        let ok_mod = CodeModule::new(
-            77,
-            &[Insn::load_small(0, 42), Insn::ret(0)],
-            Arc::from([RawWord::nil()]),
-            &[],
-            2,
-        );
-        let loaded = server.load_with_on_load::<()>(ok_mod, |_| Ok(())).unwrap();
-        assert!(Code::live_bytes() > 0);
-        assert_eq!(loaded.insns.len(), 2);
     }
 
     #[test]
@@ -7568,25 +7506,26 @@ mod tests {
         let verified_key = atoms.intern("dreamvm_spec_verified");
         let other_key = atoms.intern("vsn");
 
-        // Build `[{vsn, [1]}, {dreamvm_spec_verified, [true]}]` in `SPACE_LITERAL`.
-        let lits: Vec<RawWord> = vec![
-            // [0..2]: `[true]`
+        // Literal word zero is reserved. Each root is a one-entry attribute list.
+        let lits = vec![
+            RawWord::nil(),
+            // [1..3]: [true]
             RawWord::atom(dreamvm_core_word::ATOM_TRUE),
             RawWord::nil(),
-            // [2..5]: `{dreamvm_spec_verified, [true]}`
+            // [3..6]: {dreamvm_spec_verified, [true]}
             RawWord::tuple_header(2),
             RawWord::atom(verified_key),
-            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 0),
-            // [5..7]: outer cons node `[ {dreamvm_spec_verified, [true]} ]`
-            RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, 2),
+            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 1),
+            // [6..8]: [{dreamvm_spec_verified, [true]}]
+            RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, 3),
             RawWord::nil(),
-            // [7..10]: `{vsn, 1}`
+            // [8..11]: {vsn, 1}
             RawWord::tuple_header(2),
             RawWord::atom(other_key),
             RawWord::small(1),
-            // [10..12]: head cons `[ {vsn, 1}, {dreamvm_spec_verified, [true]} ]`
-            RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, 7),
-            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 5),
+            // [11..13]: [{vsn, 1}]
+            RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, 8),
+            RawWord::nil(),
         ];
 
         let mut verified_mod = CodeModule::new(
@@ -7597,21 +7536,26 @@ mod tests {
             0,
         );
         verified_mod.attributes_lit =
-            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 10);
+            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 6);
         assert!(verified_mod.is_spec_verified(Some(&atoms)));
 
-        // Unverified module with only `{vsn, 1}`
         verified_mod.attributes_lit =
-            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 12); // out-of-bounds/empty
+            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 11);
+        assert!(!verified_mod.is_spec_verified(Some(&atoms)));
+
+        // A coordinate past the end of the snapshot is also rejected.
+        verified_mod.attributes_lit =
+            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 13);
         assert!(!verified_mod.is_spec_verified(Some(&atoms)));
 
         let false_lits = vec![
+            RawWord::nil(),
             RawWord::atom(dreamvm_core_word::ATOM_FALSE),
             RawWord::nil(),
             RawWord::tuple_header(2),
             RawWord::atom(verified_key),
-            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 0),
-            RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, 2),
+            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 1),
+            RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_LITERAL, 3),
             RawWord::nil(),
         ];
         let mut false_mod = CodeModule::new(
@@ -7621,7 +7565,7 @@ mod tests {
             &[],
             0,
         );
-        false_mod.attributes_lit = RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 5);
+        false_mod.attributes_lit = RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_LITERAL, 6);
         assert!(!false_mod.is_spec_verified(Some(&atoms)));
     }
 }

@@ -2,7 +2,7 @@
 
 use dreamvm_core_bif::BifDeclaration;
 
-/// How `erlang:load_nif/2` answers for an intercepted package's `.so`.
+/// How `erlang:load_nif/2` answers for an intercepted library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeLoad {
     /// Report `ok`: the wrapper's `-on_load` treats the NIF as already installed.
@@ -11,12 +11,12 @@ pub enum FakeLoad {
     Reload,
 }
 
-/// Package version an interception was validated against.
+/// Upstream package version and provenance recorded for an interception.
 #[derive(Debug, Clone, Copy)]
 pub struct VerifiedAgainst {
     /// Human-readable provenance shown by introspection.
     pub provenance: &'static str,
-    /// Exact validated version, shown by introspection.
+    /// Recorded upstream version shown by introspection.
     pub version: &'static str,
 }
 
@@ -27,15 +27,17 @@ pub struct NifInterception {
     pub package: &'static str,
     /// Module name(s) whose `.beam` load matches this interception.
     pub modules: &'static [&'static str],
-    /// `.so` library basename matched by `erlang:load_nif/2`.
+    /// Library basename after stripping the path and a recognized
+    /// `.so`, `.dll`, or `.dylib` suffix.
     pub so_basename: &'static str,
     /// Cargo package supplying the native functions.
     pub native_impl: &'static str,
-    /// Complete `#[bif]` surface implementing the wrapper.
+    /// BIFs listed by this declaration. Built-in entries leave this empty;
+    /// their functions are registered separately.
     pub functions: &'static [BifDeclaration],
     /// How `load_nif` responds for `so_basename`.
     pub fake_load: FakeLoad,
-    /// Validated upstream package version.
+    /// Recorded upstream version and provenance.
     pub verified_against: VerifiedAgainst,
 }
 
@@ -212,20 +214,21 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
 
 inventory::collect!(NifInterception);
 
-/// Iterate over all built-in and linked [`NifInterception`] declarations.
+/// Iterate over package interceptions, with built-ins before linked
+/// declarations. Module-keyed Rustler declarations use their own inventory.
 pub fn all() -> impl Iterator<Item = &'static NifInterception> {
     BUILT_IN_INTERCEPTIONS
         .iter()
         .chain(inventory::iter::<NifInterception>)
 }
 
-/// Look up an interception by `.so` basename (`erlang:load_nif/2`).
+/// Return the first package interception matching the normalized library basename.
 #[must_use]
 pub fn by_basename(basename: &str) -> Option<&'static NifInterception> {
     all().find(|i| i.so_basename == basename)
 }
 
-/// Look up an interception whose module set contains `module`.
+/// Return the first package interception whose module set contains `module`.
 #[must_use]
 pub fn by_module(module: &str) -> Option<&'static NifInterception> {
     all().find(|i| i.modules.contains(&module))
@@ -250,15 +253,6 @@ inventory::collect!(ModuleNifInterception);
 #[must_use]
 pub fn module_interception(module: &str) -> Option<&'static ModuleNifInterception> {
     inventory::iter::<ModuleNifInterception>().find(|i| i.module == module)
-}
-
-/// Whether the declaring crate linked at least one `#[bif]` under `interception.module`.
-#[doc(hidden)]
-#[must_use]
-pub fn module_has_owned_native_bifs(interception: &ModuleNifInterception) -> bool {
-    inventory::iter::<BifDeclaration>().any(|decl| {
-        decl.module == interception.module && decl.native_impl == interception.native_impl
-    })
 }
 
 #[cfg(test)]

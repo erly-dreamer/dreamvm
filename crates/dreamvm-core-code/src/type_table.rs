@@ -770,8 +770,9 @@ impl Clone for TypedImportContract {
     }
 }
 
-/// Load-time bound reverse-import contract recorded in [`crate::CodeServer`] when a live caller
-/// links against a typed export.
+/// Inferred reverse-import contract recorded in [`crate::CodeServer`] for
+/// a current caller of a typed export. The caller MFA is a representative
+/// function label when available, or the module name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundReverseImport {
     pub caller_mod_atom: u32,
@@ -779,11 +780,9 @@ pub struct BoundReverseImport {
     pub callee_mfa: String,
     pub sig_fingerprint: u64,
     pub expected_sig: String,
-    pub explicit_contract: bool,
 }
 
-/// Typed error / telemetry record emitted when a hot reload changes an exported signature that an
-/// active caller module statically depends on (`type-directed-jit-and-languages.md` §3.2).
+/// A typed import mismatch encountered during module admission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncompatibleSignatureError {
     pub caller_mfa: String,

@@ -5,6 +5,145 @@ fn module(atom: u32) -> CodeModule {
 }
 
 #[test]
+fn on_load_hook_error_and_unwind_retire_only_the_pending_generation() {
+    let mut server = CodeServer::new();
+    let name = 7;
+    let current = server.register_module(module(name));
+    let current_id = server.active_id_of(name);
+    let epoch = server.module_epoch_of(name);
+    let pending = || {
+        let mut code = module(name);
+        code.literal_pool =
+            LiteralSnapshot::from_words(&[RawWord::nil(), RawWord::small(42), RawWord::nil()]);
+        code
+    };
+
+    assert_eq!(
+        server
+            .load_with_on_load(pending(), |_| Err("hook rejected"))
+            .err(),
+        Some("hook rejected")
+    );
+    assert!(server.get_pending(name).is_none());
+    assert!(server.modules_by_id[1].is_none());
+    assert_eq!(server.literal_pool().take_notifications(), 1);
+    assert_eq!(server.module_epoch_of(name), epoch);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        server.load_with_on_load::<()>(pending(), |code| {
+            assert!(code.literal_block.is_some());
+            panic!("hook unwound");
+        })
+    }));
+    assert_eq!(
+        result.err().unwrap().downcast_ref::<&str>(),
+        Some(&"hook unwound")
+    );
+    assert!(server.get_pending(name).is_none());
+    assert!(server.modules_by_id[2].is_none());
+    assert_eq!(server.literal_pool().take_notifications(), 1);
+    assert_eq!(server.active_id_of(name), current_id);
+    assert!(Arc::ptr_eq(server.get_active(name).unwrap(), &current));
+    assert_eq!(server.module_epoch_of(name), epoch);
+}
+
+#[test]
+fn export_identities_are_independent_of_pending_callability() {
+    let mut server = CodeServer::new();
+    let (name, imported, fun) = (7, 8, 9);
+    let mut candidate = module(name);
+    candidate.exports.insert((fun, 0), 0);
+    candidate.imports_table = alloc_code_slice(&[ImportDesc {
+        mod_atom: imported,
+        fun_atom: fun,
+        arity: 0,
+    }]);
+
+    server.make_export_stub(imported, fun, 1);
+    assert!(!server.export_entry_active(imported, fun, 1));
+    assert_eq!(server.delete_module(name), Ok(false));
+    assert!(server.export_entry_active(imported, fun, 1));
+
+    server.stage_on_load(candidate, RawWord::nil()).unwrap();
+    assert_eq!(server.resolve_export(name, fun, 0), None);
+    assert!(server.abort_on_load(name));
+    assert_eq!(server.resolve_export(name, fun, 0), None);
+    assert!(server.export_entry_active(imported, fun, 0));
+}
+
+#[test]
+fn hard_purge_keeps_the_old_generation_if_the_callback_unwinds() {
+    let mut server = CodeServer::new();
+    let name = 7;
+    let mut first = module(name);
+    first.literal_pool =
+        LiteralSnapshot::from_words(&[RawWord::nil(), RawWord::small(42), RawWord::nil()]);
+    let old = server.register_module(first);
+    let old_id = server.active_id_of(name).unwrap();
+    server.register_module(module(name));
+    let curr_id = server.active_id_of(name);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        server.purge(name, |id| {
+            assert_eq!(id, old_id);
+            panic!("host purge callback unwound");
+        })
+    }));
+    assert!(result.is_err());
+    assert_eq!(server.old_id_of(name), Some(old_id));
+    assert_eq!(server.active_id_of(name), curr_id);
+    assert!(Arc::ptr_eq(
+        server.modules_by_id[old_id as usize].as_ref().unwrap(),
+        &old
+    ));
+    assert!(server.purge(name, |_| 1));
+    assert!(server.modules_by_id[old_id as usize].is_none());
+}
+
+#[test]
+fn explicit_import_contract_requires_an_export_from_a_loaded_callee() {
+    let (caller, callee, fun) = (1, 2, 3);
+    let mut candidate = module(caller);
+    let mut types = ModuleTypeTable::empty();
+    types.typed_imports = alloc_code_vec_with(1, |_| TypedImportContract {
+        mod_atom: callee,
+        fun_atom: fun,
+        arity: 0,
+        caller_fun_atom: 0,
+        caller_arity: 0,
+        sig_fingerprint: 1,
+        mod_name: alloc_code_slice(b"callee"),
+        fun_name: alloc_code_slice(b"f"),
+        caller_fun_name: alloc_code_slice(b"*"),
+        expected_sig: alloc_code_slice(b"() -> integer()"),
+    });
+    candidate.type_table = type_table::LazyTypeTable::ready(types);
+    let mut server = CodeServer::new();
+    assert!(
+        server
+            .collect_reload_signature_mismatches(&candidate)
+            .is_empty()
+    );
+    server.register_module(module(callee));
+    let errors = server.collect_reload_signature_mismatches(&candidate);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].actual, "<missing export>");
+
+    let mut untyped = module(callee);
+    untyped.exports.insert((fun, 0), 0);
+    server.register_module(untyped);
+    assert!(
+        server
+            .collect_reload_signature_mismatches(&candidate)
+            .is_empty()
+    );
+    server.register_module(candidate);
+    let errors = server.collect_reload_signature_mismatches(&module(callee));
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].actual, "<missing export>");
+}
+
+#[test]
 fn epoch_rollover_skips_zero() {
     let epoch = ModuleEpoch::new(u64::MAX);
     assert_eq!(epoch.bump(), 1);
