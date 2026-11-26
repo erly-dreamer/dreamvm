@@ -954,15 +954,24 @@ impl BifIC {
 
     /// Resets cached negative resolution (`BIF_IC_NOT_FOUND` / `BIF_IC_HOST_INTERCEPT` / `BIF_IC_PURE_BEAM`)
     /// back to `BIF_IC_UNRESOLVED` so newly added dev-reload NIFs resolve on the next call.
+    /// The clear is conditional on the observed state, so a positive slot a
+    /// concurrent caller publishes between the read and the write is kept.
     #[inline]
     pub fn clear_negative_cache(&self) {
-        let cur = self.resolved_slot.load(Ordering::Acquire);
-        if matches!(
+        let mut cur = self.resolved_slot.load(Ordering::Acquire);
+        while matches!(
             cur,
             BIF_IC_NOT_FOUND | BIF_IC_HOST_INTERCEPT | BIF_IC_PURE_BEAM
         ) {
-            self.resolved_slot
-                .store(BIF_IC_UNRESOLVED, Ordering::Release);
+            match self.resolved_slot.compare_exchange(
+                cur,
+                BIF_IC_UNRESOLVED,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
         }
     }
 }
@@ -7526,6 +7535,15 @@ mod tests {
         assert_eq!((mov.a(), mov.b()), (254, 253));
         let add = Insn::add_small(252, 251, 250);
         assert_eq!((add.a(), add.b(), add.c()), (252, 251, 250));
+    }
+
+    #[test]
+    fn type_test_kind_discriminants_agree_with_the_decode_table() {
+        for byte in 0_u8..=15 {
+            let kind = TypeTestKind::from_u8(byte).expect("every 4-bit discriminant decodes");
+            assert_eq!(kind as u8, byte);
+        }
+        assert_eq!(TypeTestKind::from_u8(16), None);
     }
 
     #[test]
