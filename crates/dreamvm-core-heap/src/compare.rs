@@ -431,26 +431,114 @@ fn beam_eq_exact_generic<
     b: RawWord,
     tables: Option<&AtomTable>,
 ) -> bool {
-    let mut stack: Vec<(RawWord, RawWord)> = Vec::new();
-    let mut cur_a = a;
-    let mut cur_b = b;
+    let mut stack = Vec::new();
+    let mut maps = Vec::<FlatMapSearch<'a, 'b>>::new();
+    let mut pair = (a, b);
+    loop {
+        let equal = match compare_exact_pending::<SAME_SRC, SA, SB>(
+            sa, sb, tables, pair, &mut stack, &mut maps,
+        ) {
+            ExactStep::Done(equal) => equal,
+            ExactStep::Search => {
+                pair = maps.last().expect("a pending map search").key_pair();
+                continue;
+            }
+        };
+        loop {
+            let Some(map) = maps.last_mut() else {
+                return equal;
+            };
+            stack.truncate(map.floor);
+            if equal {
+                stack.push((map.va[map.key], map.vb[map.peer()]));
+                map.key += 1;
+                map.offset = 0;
+                if map.key == map.ka.len() {
+                    maps.pop();
+                    pair = stack.pop().expect("a matched map has pending values");
+                    break;
+                }
+            } else {
+                map.offset += 1;
+                if map.offset == map.kb.len() {
+                    stack.truncate(map.base);
+                    maps.pop();
+                    continue;
+                }
+            }
+            map.floor = stack.len();
+            pair = map.key_pair();
+            break;
+        }
+    }
+}
 
+struct FlatMapSearch<'a, 'b> {
+    ka: &'a [RawWord],
+    va: &'a [RawWord],
+    kb: &'b [RawWord],
+    vb: &'b [RawWord],
+    key: usize,
+    offset: usize,
+    // Pending comparisons below base belong to the caller. Matched values sit
+    // between base and floor until every key is matched.
+    base: usize,
+    floor: usize,
+}
+
+impl FlatMapSearch<'_, '_> {
+    fn peer(&self) -> usize {
+        (self.key + self.offset) % self.kb.len()
+    }
+
+    fn key_pair(&self) -> (RawWord, RawWord) {
+        (self.ka[self.key], self.kb[self.peer()])
+    }
+}
+
+enum ExactStep {
+    Done(bool),
+    Search,
+}
+
+fn compare_exact_pending<
+    'a,
+    'b,
+    const SAME_SRC: bool,
+    SA: CompareSource<'a>,
+    SB: CompareSource<'b>,
+>(
+    sa: SA,
+    sb: SB,
+    tables: Option<&AtomTable>,
+    (mut cur_a, mut cur_b): (RawWord, RawWord),
+    stack: &mut Vec<(RawWord, RawWord)>,
+    maps: &mut Vec<FlatMapSearch<'a, 'b>>,
+) -> ExactStep {
+    let floor = maps.last().map_or(0, |map| map.floor);
+    let pop_pending = |stack: &mut Vec<_>| {
+        if stack.len() > floor {
+            stack.pop()
+        } else {
+            None
+        }
+    };
     loop {
         if words_trivially_same::<SAME_SRC, SA, SB>(sa, cur_a, sb, cur_b) {
-            match stack.pop() {
+            match pop_pending(stack) {
                 Some((na, nb)) => {
                     cur_a = na;
                     cur_b = nb;
                     continue;
                 }
-                None => return true,
+                None => return ExactStep::Done(true),
             }
         }
         let (Some(pta), Some(ptb)) = (sa.ptr_tag(cur_a), sb.ptr_tag(cur_b)) else {
-            return false;
+            return ExactStep::Done(false);
         };
         if pta != ptb {
-            return false;
+            return ExactStep::Done(false);
         }
 
         match pta {
@@ -459,7 +547,7 @@ fn beam_eq_exact_generic<
                     let (Some((ha, ta)), Some((hb, tb))) =
                         (read_cons(sa, cur_a), read_cons(sb, cur_b))
                     else {
-                        return false;
+                        return ExactStep::Done(false);
                     };
                     if words_trivially_same::<SAME_SRC, SA, SB>(sa, ha, sb, hb) {
                         if words_trivially_same::<SAME_SRC, SA, SB>(sa, ta, sb, tb) {
@@ -490,17 +578,17 @@ fn beam_eq_exact_generic<
                     sa.object_tail(cur_a, TAG_TUPLE),
                     sb.object_tail(cur_b, TAG_TUPLE),
                 ) else {
-                    return false;
+                    return ExactStep::Done(false);
                 };
                 let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
-                    return false;
+                    return ExactStep::Done(false);
                 };
                 if (ha.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || ha != hb {
-                    return false;
+                    return ExactStep::Done(false);
                 }
                 let arity = RawWord::header_payload(ha.0);
                 let (Some(ea), Some(eb)) = (ta.get(1..1 + arity), tb.get(1..1 + arity)) else {
-                    return false;
+                    return ExactStep::Done(false);
                 };
                 let mut first_diff: Option<(RawWord, RawWord)> = None;
                 for (&xa, &xb) in ea.iter().zip(eb.iter()).rev() {
@@ -517,13 +605,13 @@ fn beam_eq_exact_generic<
                         cur_b = nb;
                         continue;
                     }
-                    None => match stack.pop() {
+                    None => match pop_pending(stack) {
                         Some((na, nb)) => {
                             cur_a = na;
                             cur_b = nb;
                             continue;
                         }
-                        None => return true,
+                        None => return ExactStep::Done(true),
                     },
                 }
             }
@@ -532,10 +620,10 @@ fn beam_eq_exact_generic<
                     sa.object_tail(cur_a, TAG_BOXED),
                     sb.object_tail(cur_b, TAG_BOXED),
                 ) else {
-                    return false;
+                    return ExactStep::Done(false);
                 };
                 let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
-                    return false;
+                    return ExactStep::Done(false);
                 };
                 let sub_a = ha.0 & HDR_SUBTAG_MASK;
                 let sub_b = hb.0 & HDR_SUBTAG_MASK;
@@ -543,22 +631,22 @@ fn beam_eq_exact_generic<
                 match (sub_a, sub_b) {
                     (HDR_FLOAT, HDR_FLOAT) => {
                         let (Some(&ba), Some(&bb)) = (ta.get(1), tb.get(1)) else {
-                            return false;
+                            return ExactStep::Done(false);
                         };
                         if ba.0 != bb.0 {
-                            return false;
+                            return ExactStep::Done(false);
                         }
                     }
                     (HDR_BIG_INT, HDR_BIG_INT) => {
                         if ha.0 != hb.0 {
-                            return false;
+                            return ExactStep::Done(false);
                         }
                         let len = RawWord::header_payload(ha.0);
                         let (Some(la), Some(lb)) = (ta.get(1..1 + len), tb.get(1..1 + len)) else {
-                            return false;
+                            return ExactStep::Done(false);
                         };
                         if la != lb {
-                            return false;
+                            return ExactStep::Done(false);
                         }
                     }
                     (
@@ -568,10 +656,10 @@ fn beam_eq_exact_generic<
                         let (Some(ba), Some(bb)) =
                             (extract_bitstring(sa, cur_a), extract_bitstring(sb, cur_b))
                         else {
-                            return false;
+                            return ExactStep::Done(false);
                         };
                         if !ba.eq_exact(&bb) {
-                            return false;
+                            return ExactStep::Done(false);
                         }
                     }
                     (HDR_FLATMAP, HDR_FLATMAP) => {
@@ -579,78 +667,53 @@ fn beam_eq_exact_generic<
                             flatmap_slices_from_tail(sa, ta),
                             flatmap_slices_from_tail(sb, tb),
                         ) else {
-                            return false;
+                            return ExactStep::Done(false);
                         };
-                        if ka.len() != kb.len() || all_a != all_b {
-                            return false;
+                        if ka.len() != kb.len() {
+                            return ExactStep::Done(false);
                         }
-                        if all_a {
+                        if all_a && all_b && ka != kb {
                             // All-atom flatmaps are canonically sorted by `RawWord::atom(idx).0`.
-                            if ka != kb {
-                                return false;
-                            }
-                            for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
+                            return ExactStep::Done(false);
+                        }
+                        // Pointer coordinates identify keys only within the same source.
+                        let same_keys = (all_a && all_b)
+                            || (ka == kb
+                                && (SAME_SRC
+                                    || ka.iter().zip(kb).all(|(&xa, &xb)| {
+                                        words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb)
+                                    })));
+                        if same_keys || ka.len() <= 1 {
+                            for (&xa, &xb) in va.iter().zip(vb).rev() {
                                 if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
                                     stack.push((xa, xb));
                                 }
                             }
-                        } else if !ka.is_empty() {
-                            // A raw key-slice match pairs values positionally. Across
-                            // distinct sources a boxed key word only names a coordinate
-                            // in its own source, so the shortcut may only fire when
-                            // every key is an immediate; pointer-bearing keys go
-                            // through the pairwise walk below, which dereferences each
-                            // key in its own source.
-                            if ka == kb
-                                && (SAME_SRC
-                                    || ka.iter().zip(kb).all(|(&x, &y)| {
-                                        words_trivially_same::<SAME_SRC, SA, SB>(sa, x, sb, y)
-                                    }))
-                            {
-                                for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
-                                    if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
-                                        stack.push((xa, xb));
-                                    }
-                                }
-                            } else {
-                                // Strictly iterative (O(1) Rust stack even on 5000-deep singleton
-                                // map chains) and zero-alloc over borrowed `<= 32` slices.
-                                let n = ka.len();
-                                for i in (0..n).rev() {
-                                    let key_a = ka[i];
-                                    let val_a = va[i];
-                                    if key_a.is_atom() {
-                                        let Some(j) = kb.iter().position(|&k| k == key_a) else {
-                                            return false;
-                                        };
-                                        if !words_trivially_same::<SAME_SRC, SA, SB>(
-                                            sa, val_a, sb, vb[j],
-                                        ) {
-                                            stack.push((val_a, vb[j]));
-                                        }
-                                    } else {
-                                        let key_b = kb[i];
-                                        let val_b = vb[i];
-                                        if !words_trivially_same::<SAME_SRC, SA, SB>(
-                                            sa, val_a, sb, val_b,
-                                        ) {
-                                            stack.push((val_a, val_b));
-                                        }
-                                        if !words_trivially_same::<SAME_SRC, SA, SB>(
-                                            sa, key_a, sb, key_b,
-                                        ) {
-                                            stack.push((key_a, key_b));
-                                        }
-                                    }
-                                }
+                            if !same_keys && let (Some(&xa), Some(&xb)) = (ka.first(), kb.first()) {
+                                stack.push((xa, xb));
                             }
+                        } else {
+                            // Try the corresponding key first, then the other candidates.
+                            // Key comparisons, including nested maps, stay on the work stack.
+                            let base = stack.len();
+                            maps.push(FlatMapSearch {
+                                ka,
+                                va,
+                                kb,
+                                vb,
+                                key: 0,
+                                offset: 0,
+                                base,
+                                floor: base,
+                            });
+                            return ExactStep::Search;
                         }
                     }
                     (HDR_FLATMAP | HDR_HAMT_NODE, HDR_FLATMAP | HDR_HAMT_NODE) => {
                         let mut pa = collect_map_pairs(sa, cur_a);
                         let mut pb = collect_map_pairs(sb, cur_b);
                         if pa.len() != pb.len() {
-                            return false;
+                            return ExactStep::Done(false);
                         }
                         if !pa.is_empty() {
                             if pa.len() > 1 {
@@ -704,7 +767,7 @@ fn beam_eq_exact_generic<
                     (HDR_CLOSURE, HDR_CLOSURE) => {
                         match closures_eq_head(ta, tb, tables.and_then(AtomTable::fun_table)) {
                             ClosureEq::Equal => {}
-                            ClosureEq::NotEqual => return false,
+                            ClosureEq::NotEqual => return ExactStep::Done(false),
                             ClosureEq::CheckWireUniq {
                                 uniq_a,
                                 uniq_b,
@@ -714,10 +777,10 @@ fn beam_eq_exact_generic<
                                 let (Some(ba), Some(bb)) =
                                     (extract_bitstring(sa, uniq_a), extract_bitstring(sb, uniq_b))
                                 else {
-                                    return false;
+                                    return ExactStep::Done(false);
                                 };
                                 if !ba.eq_exact(&bb) {
-                                    return false;
+                                    return ExactStep::Done(false);
                                 }
                                 for (&xa, &xb) in env_a.iter().zip(env_b.iter()).rev() {
                                     if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
@@ -736,7 +799,7 @@ fn beam_eq_exact_generic<
                     }
                     (HDR_NATIVE_REC, HDR_NATIVE_REC) => {
                         if ha.0 != hb.0 || ta.get(1) != tb.get(1) {
-                            return false;
+                            return ExactStep::Done(false);
                         }
                         let len = RawWord::header_payload(ha.0);
                         if len > 0 {
@@ -744,18 +807,18 @@ fn beam_eq_exact_generic<
                                 ta.get(2).and_then(|&kw| sa.object_tail(kw, TAG_TUPLE)),
                                 tb.get(2).and_then(|&kw| sb.object_tail(kw, TAG_TUPLE)),
                             ) else {
-                                return false;
+                                return ExactStep::Done(false);
                             };
                             let (Some(kea), Some(keb)) = (ka.get(1..1 + len), kb.get(1..1 + len))
                             else {
-                                return false;
+                                return ExactStep::Done(false);
                             };
                             if kea != keb {
-                                return false;
+                                return ExactStep::Done(false);
                             }
                             let (Some(va), Some(vb)) = (ta.get(3..3 + len), tb.get(3..3 + len))
                             else {
-                                return false;
+                                return ExactStep::Done(false);
                             };
                             for (&xa, &xb) in va.iter().zip(vb.iter()).rev() {
                                 if !words_trivially_same::<SAME_SRC, SA, SB>(sa, xa, sb, xb) {
@@ -763,28 +826,28 @@ fn beam_eq_exact_generic<
                                 }
                             }
                         } else if ta.get(2) != tb.get(2) {
-                            return false;
+                            return ExactStep::Done(false);
                         }
                     }
                     (HDR_LOCAL_REF, HDR_LOCAL_REF) | (HDR_COLD_HANDLE, HDR_COLD_HANDLE) => {
                         if ha != hb || ta.get(1) != tb.get(1) {
-                            return false;
+                            return ExactStep::Done(false);
                         }
                     }
                     (HDR_EXTERNAL_ID, HDR_EXTERNAL_ID) => {
                         if !crate::etf_wire::external_ids_equal(ta, tb) {
-                            return false;
+                            return ExactStep::Done(false);
                         }
                     }
-                    _ => return false,
+                    _ => return ExactStep::Done(false),
                 }
 
-                match stack.pop() {
+                match pop_pending(stack) {
                     Some((na, nb)) => {
                         cur_a = na;
                         cur_b = nb;
                     }
-                    None => return true,
+                    None => return ExactStep::Done(true),
                 }
             }
         }

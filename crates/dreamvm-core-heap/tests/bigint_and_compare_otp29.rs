@@ -22,9 +22,10 @@ use dreamvm_core_heap::compare::{
 };
 use dreamvm_core_heap::etf_wire::etf_term_eq_exact_with_funs;
 use dreamvm_core_heap::ets_full::{
-    EtsTable, EtsTableType, hash_term_exact, hash_term_exact_with_funs,
+    DetachedRow, EtsTable, EtsTableType, hash_term_exact, hash_term_exact_with_funs,
+    term_eq_exact_cross_with_atoms,
 };
-use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
+use dreamvm_core_heap::flatmap::{alloc_flatmap_pairs_raw, alloc_flatmap_pairs_with_atoms_raw};
 use dreamvm_core_heap::hamt::{
     alloc_empty_hamt_raw, dream_map_hash64, dream_map_hash64_with_funs, hamt_get_in_heap,
     hamt_get_in_heap_with_atoms, hamt_insert_raw, hamt_insert_raw_with_atoms,
@@ -120,6 +121,61 @@ fn run_erl(eval: &str) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn mixed_flatmap_exact_equality_matches_composite_keys_in_either_order() {
+    let atoms = AtomTable::new();
+    let z = RawWord::atom(atoms.intern("z"));
+    let a = RawWord::atom(atoms.intern("a"));
+    let mut owner = RegionOwner::with_capacity(128, 0);
+    owner
+        .with_heap_mut(|heap| {
+            let z_key = heap.alloc_tuple(&[z]);
+            let a_key = heap.alloc_tuple(&[a]);
+            let pairs = [(z_key, RawWord::small(1)), (a_key, RawWord::small(2))];
+            let by_index = alloc_flatmap_pairs_raw(heap, &pairs).unwrap();
+            let by_name = alloc_flatmap_pairs_with_atoms_raw(heap, Some(&atoms), &pairs).unwrap();
+            let wrong = alloc_flatmap_pairs_with_atoms_raw(
+                heap,
+                Some(&atoms),
+                &[(z_key, RawWord::small(2)), (a_key, RawWord::small(1))],
+            )
+            .unwrap();
+            assert!(beam_eq_exact_in_heap_with_atom_table(
+                heap,
+                Some(&atoms),
+                by_index,
+                by_name
+            ));
+            assert!(beam_eq_exact_in_heap(heap, by_name, by_index));
+            assert!(!beam_eq_exact_in_heap(heap, by_index, wrong));
+            assert_eq!(
+                beam_cmp_in_heap_with_atom_table(heap, Some(&atoms), by_name, by_index, true),
+                Ordering::Equal
+            );
+
+            let row = DetachedRow::from_heap_mut(heap, by_name).unwrap();
+            let other = DetachedRow::from_heap_mut(heap, wrong).unwrap();
+            assert!(term_eq_exact_cross_with_atoms(
+                &*heap,
+                by_index,
+                &row,
+                row.root,
+                Some(&atoms)
+            ));
+            assert!(!term_eq_exact_cross_with_atoms(
+                &row,
+                row.root,
+                &other,
+                other.root,
+                Some(&atoms)
+            ));
+            let nested_a = alloc_flatmap_pairs_raw(heap, &[(by_index, a), (wrong, z)]).unwrap();
+            let nested_b = alloc_flatmap_pairs_raw(heap, &[(wrong, z), (by_name, a)]).unwrap();
+            assert!(beam_eq_exact_in_heap(heap, nested_a, nested_b));
+        })
+        .unwrap();
 }
 
 #[test]
