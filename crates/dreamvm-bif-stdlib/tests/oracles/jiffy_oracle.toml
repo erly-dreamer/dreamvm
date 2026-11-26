@@ -1,4 +1,4 @@
-# Differential oracle for dreamvm-bif-jiffy.
+# Differential oracle for the jiffy-compatible JSON BIFs in dreamvm-bif-stdlib.
 #
 # jiffy is NOT OTP-bundled; it is a community NIF (davisp/jiffy). The pinned
 # reference toolchain for this oracle is therefore the real jiffy NIF built from
@@ -17,7 +17,7 @@
 #   jiffy on this input. The expression is a self-contained Erlang term/JSON that
 #   `jiffy:encode/1` or `jiffy:decode/1` projects to a deterministic scalar. The
 #   generator authors `expected_value` from the live NIF; encode entries author
-#   the raw JSON text (`~s`), decode entries author the canonical numeric term
+#   the raw JSON text (`~ts`), decode entries author the canonical numeric term
 #   notation (`dream_oracle_fmt:fmt/1`).
 #
 # - **Curated** (`curated = true` + `curated_reason`): read through verbatim.
@@ -32,8 +32,9 @@
 # 3. `erlc <jiffy>/src/{jiffy,jiffy_utf8}.erl` into `<jiffy>/ebin/`
 # 4. drive every `jiffy_expr` through `erl -noshell -pa <jiffy>/ebin -pa <fmt>`.
 #
-# If git / cc / mise are unavailable, the writing generator skips gracefully (no
-# C toolchain == cannot build the NIF); the read-only verify path used by
+# If git / cc / mise are unavailable, or the resolved Erlang install lacks
+# usr/include/erl_nif.h, the writing generator skips gracefully (no C toolchain
+# or NIF header == cannot build the NIF); the read-only verify path used by
 # `gen-all-oracles` likewise skips so the aggregate sweep is not a false failure
 # on toolchain-less machines.
 #
@@ -48,7 +49,7 @@ xtask_command = "cargo xtask gen-jiffy-oracle (full regenerator; drives the pinn
 # ---------------------------------------------------------------------------
 # jiffy:encode/1 -- Erlang term to JSON binary (driveable; faithful to jiffy)
 #
-# encode entries author the raw JSON text the NIF emits (compared via ~s).
+# encode entries author the raw JSON text the NIF emits (compared via ~ts).
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -131,7 +132,7 @@ expected_value = "{}"
 # Single-key object: encode order is unambiguous (one member), so this is
 # deterministic and driveable. Multi-key object encode is NOT added: jiffy's
 # member order follows Erlang's internal map iteration, which is not a property
-# DREAM's serde_json-backed encoder reproduces -- a multi-key entry would be a
+# DREAM's resident JSON encoder reproduces -- a multi-key entry would be a
 # brittle, implementation-coupled expected value (the ADR 0008 determinism trap).
 [[entries]]
 name = "encode_map_with_binary_key"
@@ -149,7 +150,7 @@ expected_value = "0"
 
 # Encode: UTF-8 binary with non-ASCII bytes -> JSON string (raw UTF-8, not
 # escaped). The bytes 99,97,102,195,169 are "café"; jiffy passes valid UTF-8
-# through verbatim. `~s` emits the raw bytes; the expected_value below is the
+# through verbatim. `~ts` emits the raw bytes; the expected_value below is the
 # UTF-8 text those bytes spell.
 [[entries]]
 name = "encode_non_ascii_utf8_binary"
@@ -162,9 +163,10 @@ expected_value = "\"café\""
 # jiffy:decode/1 -- JSON binary to Erlang term (driveable; faithful to jiffy)
 #
 # decode entries author the canonical numeric term notation via
-# dream_oracle_fmt:fmt/1 (binaries as <<B1,B2,...>>, floats/ints/atoms via ~p),
-# which the consuming test parses with the shared parse_term_notation. Using
-# fmt/1 (not ~p) keeps non-ASCII binaries byte-stable across OTP versions.
+# dream_oracle_fmt:fmt/1 (binaries as <<B1,B2,...>>, floats/ints/atoms via ~p);
+# the generator and its read-only verify sweep drive these expressions through
+# the real NIF and byte-compare the authored notation. fmt/1 (not ~p) keeps
+# non-ASCII binaries byte-stable across OTP versions.
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -216,7 +218,8 @@ expected_value = "<<104,101,108,108,111>>"
 # integer). Verified against jiffy 2.0.1:
 #   "1.0"  -> 1.0 (Float)        "0"    -> 0 (Int)
 #   "-0.0" -> -0.0 (Float)       "1e10" -> 1.0e10 (Float)
-#   i64::MAX/MIN stay integers; one past i64::MAX stays an exact integer.
+#   i64::MAX/MIN stay integers; one past i64::MAX and one below i64::MIN stay
+#   exact integers.
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -275,6 +278,13 @@ args = ["9223372036854775808"]
 jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"9223372036854775808\">>))"
 expected_value = "9223372036854775808"
 
+[[entries]]
+name = "decode_bigint_under_i64_min"
+function = "decode"
+args = ["-9223372036854775809"]
+jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"-9223372036854775809\">>))"
+expected_value = "-9223372036854775809"
+
 # Decode: JSON \u escape sequence -> UTF-8 binary. "é" decodes to the UTF-8
 # bytes for U+00E9 (é): <<195,169>>.
 [[entries]]
@@ -321,8 +331,8 @@ expected_value = "ejson_empty"
 # FAITHFUL: "not json" begins with `n`, so jiffy's decoder tries a `null`
 # literal, fails, and raises error:{1, invalid_literal} -- NOT invalid_json.
 # DREAM's resumable decoder reproduces this byte-for-byte. Verified against the
-# jiffy 2.0.1 NIF. (The full decode-fault taxonomy is pinned in
-# tests/decode_error_atoms.rs.)
+# jiffy 2.0.1 NIF; the CLI pinned-semantics battery additionally asserts
+# trailing-data, truncation, number, and string decode faults.
 [[entries]]
 name = "decode_invalid_literal"
 function = "decode"
