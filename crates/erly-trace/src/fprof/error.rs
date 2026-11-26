@@ -35,7 +35,7 @@ pub enum FprofAnalysisError {
     },
 }
 
-/// Errors produced by `erly-fprof` parsing.
+/// Errors produced by fprof parsing.
 #[derive(Debug, thiserror::Error)]
 pub enum FprofError {
     /// Filesystem read failed.

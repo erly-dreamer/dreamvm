@@ -58,12 +58,12 @@
 //!
 //! - [`erly_symbols`] - the [`Atom`], [`Pid`], and [`Mfa`] identity types
 //!   embedded in the parsed result, all re-exported here.
-//! - `erly-eprof-blocking`, `erly-eprof-tokio` - runtime clients that
-//!   drive `eprof:start_profiling/2`, `stop_profiling/0`, `analyze/2`,
-//!   and `log/1` over a dist connection, then feed the captured log
-//!   text through this parser.
-//! - `erly-fprof`, `erly-cprof` - sibling decoders for the other two
-//!   Erlang profilers' output formats.
+//! - `erly-inspect` - runtime clients (eprof blocking and tokio)
+//!   that drive `eprof:start_profiling/2`, `stop_profiling/0`,
+//!   `analyze/2`, and `log/1` over a dist connection, then feed the
+//!   captured log text through this parser.
+//! - [`crate::fprof`], [`crate::cprof`] - sibling decoders for the
+//!   other two Erlang profilers' output formats.
 //!
 //! ## Runtime stance and limitations
 //!

@@ -205,7 +205,7 @@ fn decode_size_indirection(term: &Term, prefix_offset: usize) -> Result<Option<u
 /// `cover.erl::write_module_data/2` (backed by
 /// `COLLECTION_CLAUSE_TABLE`) and removed in OTP 27. OTP 27+
 /// `cover:import/1` itself crashes with `function_clause` on
-/// OTP 26 files; erly-cover matches that decision and surfaces
+/// OTP 26 files; the parser matches that decision and surfaces
 /// [`CoverError::Otp26ClauseDataNotSupported`]. Detecting it
 /// before [`decode_bump_pair`] runs avoids a misleading
 /// `InvalidInteger { field: "bump.count", .. }` (the bump-pair

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-/// Errors surfaced by the erly-cover parser.
+/// Errors surfaced by the coverage parser.
 #[derive(Debug, thiserror::Error)]
 pub enum CoverError {
     /// Filesystem read failed (only emitted by [`crate::cover::open`]).
@@ -66,16 +66,16 @@ pub enum CoverError {
     /// backed by `COLLECTION_CLAUSE_TABLE`. OTP 27 removed both the
     /// write and the matching `cover:import/1` case; OTP 27+
     /// `cover:import/1` itself crashes with `function_clause` on
-    /// OTP 26 files. erly-cover matches OTP's upstream
+    /// OTP 26 files. This parser matches OTP's upstream
     /// breaking-change decision and surfaces this typed error
     /// rather than parsing the legacy shape.
     ///
     /// Callers needing OTP 26 coverage data must run them through
-    /// `cover:export/2` on OTP 26 itself; erly-cover does not
+    /// `cover:export/2` on OTP 26 itself; this parser does not
     /// bridge the format.
     #[error(
         "cover item {item_index} is an OTP 26 clause-data shape ({{Module, Clauses}}); \
-         OTP 27 removed support and so does erly-cover"
+         OTP 27 removed support and so does this parser"
     )]
     Otp26ClauseDataNotSupported {
         /// Zero-based item index in the file.

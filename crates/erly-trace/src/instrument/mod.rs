@@ -75,12 +75,13 @@
 //!   [`erly_etf::Term`] directly.
 //! - [`erly_symbols`] - the [`Atom`], [`Pid`], and [`Port`] identity types
 //!   carried by the result, all re-exported here.
-//! - `erly-instrument-blocking`, `erly-instrument-tokio` - runtime
-//!   clients that drive `instrument:allocations/1` and
+//! - `erly-inspect` - runtime clients (instrument blocking and
+//!   tokio) that drive `instrument:allocations/1` and
 //!   `instrument:carriers/1` over a dist connection and feed the reply
 //!   through this parser.
-//! - `erly-msacc`, `erly-cprof`, `erly-eprof`, `erly-fprof` - sibling
-//!   decoders for the other Erlang profilers' output formats.
+//! - [`crate::msacc`], [`crate::cprof`], [`crate::eprof`],
+//!   [`crate::fprof`] - sibling decoders for the other Erlang
+//!   profilers' output formats.
 //!
 //! ## Runtime stance and limitations
 //!

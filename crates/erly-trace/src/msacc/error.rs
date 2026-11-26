@@ -1,6 +1,6 @@
 //! Error type for the msacc parser.
 
-/// Errors surfaced by the erly-msacc parser.
+/// Errors surfaced by the msacc parser.
 #[derive(Debug, thiserror::Error)]
 pub enum MsaccError {
     /// ETF decode failed.

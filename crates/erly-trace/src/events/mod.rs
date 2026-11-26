@@ -92,11 +92,11 @@
 //!   projects into typed events.
 //! - [`erly_symbols`] - identity types (`Pid`, `Port`, `Atom`, `Ref`,
 //!   `Mfa`) carried by trace events.
-//! - `erly-fprof` - sibling reader for the fprof binary trace format.
-//!   [`probe`] and `crate::fprof::probe` are mutually exclusive: a
-//!   detection ladder that runs both never routes the same bytes to
-//!   both parsers.
-//! - `erly-disk-log` - reader for `disk_log` halt and wrap logs.
+//! - `crate::fprof` - sibling reader for the fprof binary trace
+//!   format. [`probe`] and [`crate::fprof::probe`] are mutually
+//!   exclusive: a detection ladder that runs both never routes the
+//!   same bytes to both parsers.
+//! - `erly-storage` - reader for `disk_log` halt and wrap logs.
 //!
 //! ## Runtime stance and limitations
 //!

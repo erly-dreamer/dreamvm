@@ -3,12 +3,11 @@
 //! [`CoverageSnapshot`] and its sub-types describe what code ran on a
 //! BEAM peer during a coverage session: per-module, per-function,
 //! per-clause, per-line, and per-branch hit counts. The model lives in
-//! a low-tier crate of its own so that renderers, analyzers, and
+//! a low-tier module of its own so that renderers, analyzers, and
 //! report generators can consume it without pulling in the live client
-//! (and its dist / RPC / anchor stack). `erly-cover-blocking` and
-//! `erly-cover-tokio` re-export every type defined here, so callers
-//! that already name `erly_cover_blocking::CoverageSnapshot` keep
-//! compiling.
+//! (and its dist / RPC / anchor stack). The live clients in
+//! `erly-inspect` re-export every type defined here, so callers of the
+//! client surface keep the same type names.
 //!
 //! ## Quick start
 //!
@@ -73,17 +72,18 @@
 //! - [`CoverPath`] - which instrumentation path produced the snapshot
 //!   (`Native`, `FormPatch`, or `Auto` to let the client choose).
 //! - [`BranchLabel`] / [`BranchKind`] - re-exported from
-//!   `erly-erl-rewrite`, the canonical home for branch-site identity.
+//!   `erly-syntax`'s Erlang rewriter, the canonical home for
+//!   branch-site identity.
 //!
 //! ## Related crates
 //!
-//! - `erly-cover-blocking` / `erly-cover-tokio` - the live clients
-//!   that fill a `CoverageSnapshot` from a connected BEAM peer; both
-//!   re-export every type in this crate.
-//! - `erly-cover` - parses OTP's on-disk `.coverdata` format written
-//!   by `cover:export/1,2`. A different representation of coverage
-//!   data (file bumps rather than typed snapshots).
-//! - `erly-erl-rewrite` - owns the [`BranchLabel`] / [`BranchKind`]
+//! - `erly-inspect` - the live clients that fill a
+//!   `CoverageSnapshot` from a connected BEAM peer; they re-export
+//!   every type in this module.
+//! - [`crate::cover::parse`] - parses OTP's on-disk `.coverdata`
+//!   format written by `cover:export/1,2`. A different representation
+//!   of coverage data (file bumps rather than typed snapshots).
+//! - `erly-syntax` - owns the [`BranchLabel`] / [`BranchKind`]
 //!   types re-exported here.
 //!
 //! ## Runtime stance and limitations
@@ -107,7 +107,8 @@ pub enum CoverPath {
     /// OTP 27+ JIT-level instrumentation via `code:set_coverage_mode/1`
     /// and friends. Cheap; no recompilation.
     Native,
-    /// Rewriter + recompile + hot-load via `erly-erl-rewrite`. Works
+    /// Rewriter + recompile + hot-load via `erly-syntax`'s Erlang
+    /// rewriter. Works
     /// across OTP versions and is the only path that supports branch
     /// coverage and Elixir line coverage.
     FormPatch,
@@ -160,8 +161,8 @@ pub struct ModuleCoverage {
     /// Source file path for the compiled module, when a producer has
     /// one.
     ///
-    /// The live producers in `erly-cover-blocking` and
-    /// `erly-cover-tokio` leave this `None`. Populate it yourself when
+    /// The live producers in `erly-inspect`'s cover clients leave
+    /// this `None`. Populate it yourself when
     /// you are building a snapshot by hand and have a trusted source
     /// path (for example, to drive an HTML report or source-line
     /// attribution).

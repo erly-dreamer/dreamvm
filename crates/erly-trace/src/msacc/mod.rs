@@ -76,11 +76,12 @@
 //!   from. [`parse_term`] takes its [`erly_etf::Term`] directly.
 //! - [`erly_symbols`] - the [`Atom`](erly_symbols::Atom) identity type
 //!   used for state and thread-type categorisation.
-//! - `erly-msacc-blocking`, `erly-msacc-tokio` - runtime clients that
-//!   drive `msacc:available/0`, `msacc:start/1`, and `msacc:stats/0`
-//!   over a dist connection and feed the reply through this parser.
-//! - `erly-eprof`, `erly-fprof`, `erly-cprof` - sibling decoders for
-//!   the other Erlang profilers' output formats.
+//! - `erly-inspect` - runtime clients (`msacc` blocking and tokio)
+//!   that drive `msacc:available/0`, `msacc:start/1`, and
+//!   `msacc:stats/0` over a dist connection and feed the reply
+//!   through this parser.
+//! - [`crate::eprof`], [`crate::fprof`], [`crate::cprof`] - sibling
+//!   decoders for the other Erlang profilers' output formats.
 //!
 //! ## Runtime stance and limitations
 //!

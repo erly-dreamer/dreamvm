@@ -36,7 +36,7 @@
 ///
 /// # Mutual exclusion
 ///
-/// Returns `false` for `erly-cprof` bytes (top-level
+/// Returns `false` for `cprof` bytes (top-level
 /// `SMALL_TUPLE_EXT`), for `erly-boot-script` bytes (top-level
 /// `SMALL_TUPLE_EXT`), and for any other ETF that does not start with
 /// a list outer term.

@@ -53,7 +53,7 @@
 ///
 /// # Mutual exclusion
 ///
-/// Returns `false` for `erly-msacc` bytes (top-level `LIST_EXT`/`NIL_EXT`,
+/// Returns `false` for `msacc` bytes (top-level `LIST_EXT`/`NIL_EXT`,
 /// not a tuple), for `erly-boot-script` bytes (3-tuple whose second element
 /// is `SMALL_TUPLE_EXT`, not an integer), and for raw ETF bytes that start
 /// with non-tuple outer terms.

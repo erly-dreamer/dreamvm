@@ -36,8 +36,8 @@ const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
 /// Generic over the event type `E` and the error type `Err`. The
 /// default `Err = TraceError` keeps the framing-layer and event-layer
 /// iterators unchanged: `StreamItem<Frame<'_>>` and
-/// `StreamItem<TraceEvent>` both use `Err = TraceError`. Downstream
-/// crates (`erly-fprof`) set `Err = FprofError` so per-frame fprof
+/// `StreamItem<TraceEvent>` both use `Err = TraceError`. The fprof
+/// module (`crate::fprof`) sets `Err = FprofError` so per-frame fprof
 /// projection failures surface as typed errors rather than being
 /// silently swallowed.
 #[derive(Debug, Clone)]

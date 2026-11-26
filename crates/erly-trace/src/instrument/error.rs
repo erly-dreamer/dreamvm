@@ -1,6 +1,6 @@
 //! Error type for the instrument parser.
 
-/// Errors surfaced by the erly-instrument parser.
+/// Errors surfaced by the instrument parser.
 #[derive(Debug, thiserror::Error)]
 pub enum InstrumentError {
     /// ETF decode failed.
