@@ -17,7 +17,7 @@ use crate::{Atom, ModuleRef, write_atom_name};
 /// OTP type declarations follow the same arity space.
 ///
 /// Equality, hashing, and ordering are component-wise (module, then
-/// name, then arity). Ord is required because `erly-spec`'s
+/// name, then arity). Ord is required because `erly-syntax`'s
 /// `SpecDb` keys a `BTreeMap<TypeRef, _>` on this type and a
 /// `BTreeSet<TypeRef>` for `exported_types`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -54,10 +54,9 @@ impl TypeRef {
 }
 
 impl fmt::Display for TypeRef {
-    /// Display as `module:name/arity`. The pretty-printer in
-    /// `erly-spec` is the place where source-form rendering
-    /// (`module:name(Arg1, Arg2)`) lives; this layer carries only
-    /// the identity form.
+    /// Display as `module:name/arity`. Source-form rendering
+    /// (`module:name(Arg1, Arg2)`) lives in `erly-syntax`'s spec
+    /// printer; this layer carries only the identity form.
     ///
     /// The module is streamed through [`ModuleRef::write_erlang_atom_form`],
     /// so a module name past OTP's 255-character atom cap renders in full
@@ -100,13 +99,30 @@ mod tests {
 
     #[test]
     fn ord_sorts_lexicographically_by_module_then_name_then_arity() {
-        let lists_list = tr(erlang("lists"), "list", 1);
+        let lists_app_2 = tr(erlang("lists"), "append", 2);
+        let lists_rev_1 = tr(erlang("lists"), "reverse", 1);
+        let lists_rev_2 = tr(erlang("lists"), "reverse", 2);
         let queue_q_0 = tr(erlang("queue"), "queue", 0);
-        let queue_q_1 = tr(erlang("queue"), "queue", 1);
+        let strings_rev_1 = tr(erlang("strings"), "reverse", 1);
 
-        let mut v = vec![queue_q_1.clone(), lists_list.clone(), queue_q_0.clone()];
+        let mut v = vec![
+            strings_rev_1.clone(),
+            lists_rev_2.clone(),
+            lists_rev_1.clone(),
+            queue_q_0.clone(),
+            lists_app_2.clone(),
+        ];
         v.sort();
-        assert_eq!(v, vec![lists_list, queue_q_0, queue_q_1]);
+        assert_eq!(
+            v,
+            vec![
+                lists_app_2,
+                lists_rev_1,
+                lists_rev_2,
+                queue_q_0,
+                strings_rev_1
+            ]
+        );
     }
 
     #[test]
@@ -167,15 +183,13 @@ mod tests {
     }
 
     #[test]
-    fn distinct_from_function_ref_in_practice() {
-        // FunctionRef and TypeRef are distinct types; even though they
-        // hold identical data, the type system prevents accidental
-        // cross-namespace lookups. This test documents the intent --
-        // anyone trying to "merge" them would have to delete this assert
-        // explicitly.
+    fn display_identity_form_matches_function_ref() {
+        // TypeRef and FunctionRef are distinct Rust types (see the module
+        // docs); the type system itself, not a runtime assert, prevents
+        // accidental cross-namespace lookups. What they do share is the
+        // surface identity form: equal components render identically.
         let t = tr(erlang("lists"), "reverse", 1);
         let f = crate::FunctionRef::new(erlang("lists"), "reverse".parse().unwrap(), 1);
-        // Same surface, different types: comparison via Display only.
         assert_eq!(t.to_string(), f.to_string());
     }
 }

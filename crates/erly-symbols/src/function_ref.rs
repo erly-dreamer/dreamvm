@@ -16,8 +16,10 @@ use crate::{Atom, ModuleRef, write_atom_name};
 /// via `erlang:fun_info/2`'s `arity` field).
 ///
 /// Equality, hashing, and ordering are component-wise (module, then
-/// name, then arity). Ord is required because `erly-spec`'s
-/// `SpecDb` keys a `BTreeMap<FunctionRef, _>` on this type.
+/// name, then arity). Ord is required because `erly-syntax`'s
+/// `SpecDb` keys its `BTreeMap<FunctionRef, _>` maps
+/// (`specs`, `callbacks`) and its `optional_callbacks`
+/// `BTreeSet<FunctionRef>` on this type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FunctionRef {
     module: ModuleRef,
