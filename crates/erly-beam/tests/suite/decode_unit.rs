@@ -1819,6 +1819,7 @@ fn build_litt_uncompressed(table: &[u8]) -> Vec<u8> {
 
 /// Wrap a literal table in the OTP-27-style compressed LitT chunk envelope:
 /// `<<OriginalSize:32, ZlibCompressedBody>>`.
+#[cfg(feature = "deflate")]
 fn build_litt_compressed(table: &[u8]) -> Vec<u8> {
     use flate2::write::ZlibEncoder;
     use std::io::Write as _;
@@ -1954,6 +1955,10 @@ fn parse_litt_marker_exceeds_cap() {
     );
 }
 
+// The compressed-table tests below exercise the inflater; without the
+// `deflate` feature the LitT compressed envelope is only admitted or
+// refused by `parse_litt_decompress_failure`.
+#[cfg(feature = "deflate")]
 #[test]
 fn parse_litt_compressed_round_trip() {
     // Same mixed literals, but wrapped in the OTP-27-style compressed
@@ -2049,6 +2054,7 @@ fn parse_litt_entry_size_overruns() {
     );
 }
 
+#[cfg(feature = "deflate")]
 #[test]
 fn parse_litt_compressed_size_mismatch() {
     // Compressed LitT where the marker word (claimed original size) does not
@@ -2078,7 +2084,11 @@ fn parse_litt_compressed_size_mismatch() {
 #[test]
 fn parse_litt_decompress_failure() {
     // Compressed envelope (marker != 0) with bytes that don't form a valid
-    // zlib stream. Expect BeamError::Decompress.
+    // zlib stream. The observable contract is BeamError::Decompress with
+    // chunk LitT in both builds: with the `deflate` feature the enabled
+    // inflater rejects the payload, without it the feature-disabled
+    // admission produces the same variant and chunk label without reading
+    // the payload.
     let mut chunk = Vec::new();
     let claimed_size: u32 = 20;
     chunk.extend_from_slice(&claimed_size.to_be_bytes()); // nonzero marker
@@ -2086,10 +2096,25 @@ fn parse_litt_decompress_failure() {
     let beam = beam_with_litt(&chunk);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.literals().expect("LitT chunk should be present");
-    assert!(
-        matches!(result, Err(BeamError::Decompress { chunk, .. }) if &chunk == b"LitT"),
-        "expected Decompress for bad zlib stream, got {result:?}"
-    );
+    #[cfg(feature = "deflate")]
+    {
+        let Err(BeamError::Decompress { chunk, source }) = result else {
+            panic!("expected Decompress for bad zlib stream, got Ok(..)");
+        };
+        assert_eq!(&chunk, b"LitT");
+        let message = source.to_string();
+        assert!(
+            !message.contains("requires the `deflate` feature"),
+            "feature-disabled admission must not stand in for inflater rejection: {message}"
+        );
+    }
+    #[cfg(not(feature = "deflate"))]
+    {
+        assert!(
+            matches!(result, Err(BeamError::Decompress { chunk, .. }) if &chunk == b"LitT"),
+            "expected Decompress for compressed LitT without the `deflate` feature, got {result:?}"
+        );
+    }
 }
 
 #[test]

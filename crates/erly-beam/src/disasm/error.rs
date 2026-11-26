@@ -303,7 +303,7 @@ impl fmt::Display for DisasmError {
                 write!(f, "{table} chunk decode failed: {source}")
             }
             DisasmError::MalformedCompileInfo { what, got } => {
-                write!(f, "malformed CInf chunk: {what} is {got}")
+                write!(f, "malformed CInf chunk: {what}; got {got}")
             }
         }
     }

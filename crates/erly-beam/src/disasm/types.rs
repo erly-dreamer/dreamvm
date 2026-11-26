@@ -357,10 +357,12 @@ pub(crate) fn validate_executable_type_table(
 /// VERSION_29`.
 ///
 /// Surfaced (on [`crate::Disassembly`]) so a caller can mirror OTP's trust
-/// posture without re-parsing the chunk: OTP structurally validates and trusts
-/// v3/v4 but discards v2 (`init_fallback_type_table`, `beam_file.c`). The
-/// decoder itself stays version-agnostic once the header passes its
-/// `matches!` gate, so the version is not otherwise observable.
+/// posture without re-parsing the chunk: OTP structurally validates and
+/// trusts v3/v4 but discards v2 (`init_fallback_type_table`, `beam_file.c`),
+/// and the executable path selects the same v3/v4-or-fallback split. The
+/// version also steers the decode itself: metadata-bit normalization and
+/// the required sentinel kind count are per-version, and only the tooling
+/// projection accepts v2.
 ///
 /// Only meaningful alongside a successful [`decode_type_table`]: it returns the
 /// raw header value without re-validating it, and `disassemble` reads it only
@@ -547,7 +549,11 @@ fn normalise_v27_bits(bits: u16) -> u16 {
 mod tests {
     use super::*;
 
-    fn chunk(version: u32, entries: &[u8]) -> Vec<u8> {
+    /// Build a Type chunk whose declared count is `entries.len() / 2`:
+    /// every entry is exactly one 2-byte bits word with no metadata
+    /// payloads. Entries carrying bounds or unit metadata have wider rows,
+    /// so encode those chunks by hand (see `chunk_with_any` / `row_bytes`).
+    fn bits_word_chunk(version: u32, entries: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&version.to_be_bytes());
         bytes.extend_from_slice(&((entries.len() / 2) as u32).to_be_bytes());
@@ -595,7 +601,7 @@ mod tests {
 
     #[test]
     fn decode_otp27_any_converts_to_otp29_bit_layout() {
-        let bytes = chunk(VERSION_27, &0x0fffu16.to_be_bytes());
+        let bytes = bits_word_chunk(VERSION_27, &0x0fffu16.to_be_bytes());
         let table = decode_type_table(Some(&bytes)).expect("Type chunk decodes");
         assert_eq!(table[0].kinds.len(), 12);
         assert!(!table[0].kinds.contains(&BeamTypeKind::NativeRecord));
@@ -606,7 +612,7 @@ mod tests {
         // The version surfaced is the raw 4-byte header, for each version the
         // decoder accepts. v29 -> 4, v27 -> 3, v26 -> 2.
         for version in [VERSION_29, VERSION_27, VERSION_26] {
-            let bytes = chunk(version, &BIT_INTEGER.to_be_bytes());
+            let bytes = bits_word_chunk(version, &BIT_INTEGER.to_be_bytes());
             assert_eq!(type_chunk_version(Some(&bytes)), Some(version));
         }
     }
@@ -828,7 +834,7 @@ mod tests {
     fn executable_v3_any_sentinel_widens_to_the_full_v4_kind_set() {
         // The compiler's all-twelve v3 sentinel widens to thirteen kinds,
         // which is what the loader's sentinel assertion requires.
-        let bytes = chunk(VERSION_27, &0x0fffu16.to_be_bytes());
+        let bytes = bits_word_chunk(VERSION_27, &0x0fffu16.to_be_bytes());
         let executable = decode_executable_type_table(&bytes).expect("executable decodes");
         assert_eq!(executable[0].kinds.len(), ANY_KIND_COUNT_V29);
         assert!(validate_executable_type_table(Some(&bytes)).is_ok());
@@ -848,7 +854,7 @@ mod tests {
 
     #[test]
     fn unsupported_version_is_typed_error() {
-        let bytes = chunk(999, &BIT_INTEGER.to_be_bytes());
+        let bytes = bits_word_chunk(999, &BIT_INTEGER.to_be_bytes());
         assert!(matches!(
             decode_type_table(Some(&bytes)),
             Err(DisasmError::UnsupportedTypeChunkVersion { version: 999 })
@@ -885,7 +891,7 @@ mod tests {
     fn first_entry_not_any_is_rejected() {
         // Matches OTP's load-time
         // `LoadAssert(entries[0].type_union == BEAM_TYPE_ANY)`.
-        let bytes = chunk(VERSION_29, &BIT_INTEGER.to_be_bytes());
+        let bytes = bits_word_chunk(VERSION_29, &BIT_INTEGER.to_be_bytes());
         assert!(matches!(
             decode_type_table(Some(&bytes)),
             Err(DisasmError::MalformedTypeChunk { .. })
@@ -896,7 +902,7 @@ mod tests {
     fn first_entry_missing_one_kind_is_rejected() {
         // All-but-one primary bit is not the any sentinel.
         let almost_any = ANY_SENTINEL_V29_BITS & !BIT_INTEGER;
-        let bytes = chunk(VERSION_29, &almost_any.to_be_bytes());
+        let bytes = bits_word_chunk(VERSION_29, &almost_any.to_be_bytes());
         assert!(matches!(
             decode_type_table(Some(&bytes)),
             Err(DisasmError::MalformedTypeChunk { .. })
@@ -918,7 +924,7 @@ mod tests {
     #[test]
     fn v27_first_entry_not_any_is_rejected() {
         // OTP 27/28 (v3) chunks are structurally validated by OTP too.
-        let bytes = chunk(VERSION_27, &BIT_INTEGER.to_be_bytes());
+        let bytes = bits_word_chunk(VERSION_27, &BIT_INTEGER.to_be_bytes());
         assert!(matches!(
             decode_type_table(Some(&bytes)),
             Err(DisasmError::MalformedTypeChunk { .. })
@@ -927,10 +933,14 @@ mod tests {
 
     #[test]
     fn v26_first_entry_not_any_is_accepted() {
-        // OTP 26 (v2) Type chunks are discarded wholesale by OTP's loader
-        // (`init_fallback_type_table`), never structurally validated, so erly
-        // must not reject a non-any entry 0 in them.
-        let bytes = chunk(VERSION_26, &BIT_INTEGER.to_be_bytes());
+        // Tooling projection: OTP 26 (v2) Type chunks decode with their own
+        // bit layout and are exempt from the index-0 any-sentinel
+        // requirement (`beam_types:decode_ext`), so a non-any first entry
+        // is accepted here. Executable loading instead discards a v2 body
+        // wholesale and resolves typed registers through the any-type
+        // fallback; that split is pinned by the real-fixture test
+        // `executable_ignored_types_do_not_relax_other_table_references`.
+        let bytes = bits_word_chunk(VERSION_26, &BIT_INTEGER.to_be_bytes());
         assert!(decode_type_table(Some(&bytes)).is_ok());
     }
 }

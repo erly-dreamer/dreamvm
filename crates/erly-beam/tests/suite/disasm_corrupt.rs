@@ -629,13 +629,20 @@ fn undecodable_cinf_surfaces_chunk_decode_error() {
 fn cinf_that_is_not_a_proplist_is_rejected() {
     // proplists:get_value/3 on a non-list raises function_clause.
     let bytes = corpus_with_cinf(&erly_etf::Term::Atom(erly_symbols::Atom::known("nonsense")));
+    let error = disasm_bytes(&bytes).expect_err("non-proplist CInf should fail");
     assert!(matches!(
-        disasm_bytes(&bytes),
-        Err(DisasmError::MalformedCompileInfo {
+        error,
+        DisasmError::MalformedCompileInfo {
             what: "payload is not a proper list",
             ..
-        })
+        }
     ));
+    // The rendered reason states the failed condition and the observed
+    // shape as separate clauses, not two stacked predicates.
+    assert_eq!(
+        error.to_string(),
+        "malformed CInf chunk: payload is not a proper list; got atom `nonsense`"
+    );
 }
 
 #[test]

@@ -173,13 +173,13 @@ pub fn decompress_beam(bytes: &[u8]) -> Result<Cow<'_, [u8]>, BeamError> {
     }
     #[cfg(not(feature = "deflate"))]
     {
-        return Err(BeamError::Decompress {
+        Err(BeamError::Decompress {
             chunk: *b"BEAM",
             source: std::sync::Arc::new(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "gzip BEAM decompression requires the `deflate` feature",
             )),
-        });
+        })
     }
     #[cfg(feature = "deflate")]
     {

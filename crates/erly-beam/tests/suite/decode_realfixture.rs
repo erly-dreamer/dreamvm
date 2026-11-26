@@ -390,9 +390,10 @@ fn cross_lang_gleam_round_trip() {
 
 #[test]
 fn otp29_md5_chunks_round_trip() {
-    // Same invariant for otp29_md5_chunks.beam (OTP 29-compiled fixture
-    // carrying Docs + module_md5 surface for parallel coverage on a
-    // current-toolchain BEAM).
+    // Same invariant for otp29_md5_chunks.beam (an OTP 29 fixture whose
+    // significant-chunk inventory is Recs + DbgB, no Docs). This test pins
+    // byte-identity round trip only; the module_md5 digest comparison for
+    // this fixture lives in beam_oracle.rs.
     let parsed = ParsedBeam::parse(OTP29_MD5_CHUNKS).expect("otp29_md5_chunks.beam should parse");
     let reencoded = parsed
         .encode()
@@ -408,58 +409,27 @@ fn otp29_md5_chunks_round_trip() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_simple_litt_decodes_successfully() {
+fn test_simple_has_no_litt_chunk() {
     // test_simple.beam is OTP 28+ (uncompressed LitT, marker word == 0).
     // The source module has no compile-time literals (no large bigints,
     // no Float constants, no shared binary literals), so OTP omits the
     // LitT chunk per `build_literal_chunk`'s `{0,[]} -> []` arm.
-    // `parsed.literals()` is therefore expected to return `None`.
+    // `literals()` is therefore `None` for this fixture; assert that
+    // absence instead of tolerating a present table.
     //
-    // The non-empty-LitT case is covered by `elixir_simple.beam` (see
+    // Present-table decoding is pinned elsewhere: the committed
+    // `elixir_simple.beam` covers a real non-empty LitT (see
     // `elixir_simple_litt_decodes_two_literals` below and the oracle's
-    // `literals` assertion). A pre-OTP-28 compressed LitT real fixture is
-    // deferred -- see the scope doc's Open questions (item 5).
-    use erly_etf::Term;
-
+    // `literals` assertion), and the `decode_unit.rs` literal-table tests
+    // cover empty and non-empty constructed tables. No pre-OTP-28
+    // compressed-LitT real fixture is committed.
     let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");
 
-    match parsed.literals() {
-        None => {
-            // Expected for test_simple.beam.
-        }
-        Some(result) => {
-            let literals = result.expect("LitT should decode successfully for test_simple.beam");
-            // Each Term must be a well-formed variant. We assert by matching
-            // exhaustively. Note: `matches!()` is a runtime check -- if a new
-            // Term variant is added and not listed here, the assertion fails at
-            // runtime for any fixture that contains a literal of that variant.
-            for (i, term) in literals.iter().enumerate() {
-                let is_well_formed = matches!(
-                    term,
-                    Term::Atom(_)
-                        | Term::SmallInteger(_)
-                        | Term::Integer(_)
-                        | Term::BigInt(_)
-                        | Term::Float(_)
-                        | Term::Binary(_)
-                        | Term::BitBinary { .. }
-                        | Term::Nil
-                        | Term::List { .. }
-                        | Term::Tuple(_)
-                        | Term::Map(_)
-                        | Term::Pid(_)
-                        | Term::Port(_)
-                        | Term::Reference(_)
-                        | Term::Export(_)
-                        | Term::NewFun(_)
-                );
-                assert!(
-                    is_well_formed,
-                    "literal[{i}] has unexpected variant: {term:?}"
-                );
-            }
-        }
-    }
+    assert!(
+        parsed.literals().is_none(),
+        "test_simple.beam should carry no LitT chunk, got {:?}",
+        parsed.literals()
+    );
 }
 
 #[test]
@@ -525,12 +495,14 @@ fn test_simple_line_decodes_successfully() {
         "expected at least one line entry in test_simple.beam, got 0"
     );
 
-    // Every line entry must resolve. The module's own source is wire index
-    // 0: depending on whether the compiler placed the source in the fname
-    // dict, it surfaces either as `LineFile::Source` (when `files` is empty
-    // / num_fnames=0) or as a `Named` index into `files` (a path duplicated
-    // from CInf). Both are valid real-.beam shapes; the only invariant is
-    // that every `Named` index is in bounds (`Source` always resolves).
+    // This fixture pins the raw Line-table invariants: every `Named` file
+    // index is in bounds, and every line number is 1-based. The module's
+    // own source is wire index 0: depending on whether the compiler placed
+    // the source in the fname dict, it surfaces either as `LineFile::Source`
+    // (when `files` is empty / num_fnames=0) or as a `Named` index into
+    // `files` (a path duplicated from CInf). Both are valid real-.beam
+    // shapes; resolving a `Source` entry against the module source is
+    // covered by the disassembly smoke tests.
     for (i, entry) in table.entries.iter().enumerate() {
         if let LineFile::Named(idx) = entry.file {
             assert!(
@@ -674,6 +646,7 @@ fn otp29_recs_and_dbgb_decode_from_real_fixture() {
     );
 }
 
+#[cfg(feature = "deflate")]
 #[test]
 fn gzipped_beam_parses_transparently_and_rejects_corrupt_gzip() {
     use std::io::Write;
@@ -706,14 +679,19 @@ fn gzipped_beam_parses_transparently_and_rejects_corrupt_gzip() {
     ));
 }
 
+#[cfg(feature = "deflate")]
 #[test]
-fn gzip_bomb_over_64_mib_is_rejected_without_unbounded_allocation_or_drain() {
+fn gzip_bomb_is_refused_by_declared_size_then_decompression_cap() {
     use erly_beam::{BeamError, MAX_DECOMPRESSED_BEAM_BYTES, decompress_beam};
     use std::io::Write;
 
     let zeros_chunk = vec![0u8; 64 * 1024];
 
-    // Case 1: FOR1 header declares > 64 MiB followed by > 64 MiB of compressed zeros.
+    // Case 1: a FOR1 header declaring > 64 MiB (over > 64 MiB of compressed
+    // zeros) is refused by the declared-form-size check (`BadFormSize`):
+    // decompress_beam inflates the 12-byte FOR1...BEAM header, validates the
+    // declared length against MAX_DECOMPRESSED_BEAM_BYTES in iff.rs, and
+    // refuses there -- before inflating any body bytes.
     let oversized_declared = (MAX_DECOMPRESSED_BEAM_BYTES as u32) + 4096;
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     enc.write_all(b"FOR1").unwrap();
@@ -729,8 +707,10 @@ fn gzip_bomb_over_64_mib_is_rejected_without_unbounded_allocation_or_drain() {
         Err(BeamError::BadFormSize { .. })
     ));
 
-    // Case 2: Valid small FOR1...BEAM followed by > 64 MiB of trailing compressed zeros
-    // in a concatenated gzip member must hit the streaming 64 MiB cap immediately.
+    // Case 2: a valid small FOR1...BEAM member followed by > 64 MiB of
+    // trailing compressed zeros in a concatenated gzip member is refused
+    // by the streaming cap, and the error cause names that cap (not a
+    // generic inflate failure, and not the feature-disabled admission).
     let mut member1 = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     member1.write_all(OTP29_MD5_CHUNKS).unwrap();
     let mut concat_bomb = member1.finish().unwrap();
@@ -741,10 +721,16 @@ fn gzip_bomb_over_64_mib_is_rejected_without_unbounded_allocation_or_drain() {
     }
     concat_bomb.extend_from_slice(&member2.finish().unwrap());
     assert!(concat_bomb.len() < 256 * 1024);
-    assert!(matches!(
-        decompress_beam(&concat_bomb),
-        Err(BeamError::Decompress { chunk, .. }) if &chunk == b"BEAM"
-    ));
+    let Err(BeamError::Decompress { chunk, source }) = decompress_beam(&concat_bomb) else {
+        panic!("expected refusal of the trailing >64 MiB member, got Ok(..)");
+    };
+    assert_eq!(&chunk, b"BEAM");
+    assert!(
+        source
+            .to_string()
+            .contains("exceeds MAX_DECOMPRESSED_BEAM_BYTES"),
+        "expected the streaming-cap cause, got {source}"
+    );
 }
 
 #[test]
