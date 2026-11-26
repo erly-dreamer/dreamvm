@@ -53,8 +53,10 @@ pub struct Unprintable;
 ///
 /// Without a host, a remote identity prints as `#External<>` and a local fun whose
 /// entry is unknown as `#Fun<>`, since neither the node table nor loaded code is
-/// reachable. `max_bytes` bounds a diagnostic buffer: rendering stops once that many
-/// bytes exist and the result is cut to it, with no `"... "`.
+/// reachable. With `max_bytes`, diagnostic rendering stops at the byte cap and
+/// limits lookahead for string detection and scalar conversion. If lookahead ends
+/// within a printable prefix, the renderer emits it in string form and stops.
+/// Expensive scalars can appear as `...`.
 pub fn render_term<'a, S: TermSource<'a>>(
     src: S,
     atoms: &AtomTable,
@@ -70,6 +72,7 @@ pub fn render_term<'a, S: TermSource<'a>>(
         out: Vec::new(),
         dcount: precision,
         max_bytes: max_bytes.unwrap_or(usize::MAX),
+        lookahead: max_bytes,
         stack: vec![Work::Term(root)],
     };
     printer.run()?;
@@ -104,6 +107,13 @@ enum Work {
     Term(RawWord),
     /// The rest of a list after its first cell: `,` then the next cell, or `|` and a tail.
     Cell(RawWord),
+    TupleFields(RawWord, usize, usize),
+    MapFields {
+        map: RawWord,
+        keys: RawWord,
+        index: usize,
+        len: usize,
+    },
     Text(&'static [u8]),
 }
 
@@ -119,12 +129,15 @@ struct Printer<'p, S> {
     out: Vec<u8>,
     dcount: i64,
     max_bytes: usize,
+    lookahead: Option<usize>,
     stack: Vec<Work>,
 }
 
 impl<'a, S: TermSource<'a>> Printer<'_, S> {
     fn run(&mut self) -> Result<(), Unprintable> {
-        while let Some(work) = self.stack.pop() {
+        while self.out.len() < self.max_bytes
+            && let Some(work) = self.stack.pop()
+        {
             let flow = match work {
                 Work::Text(text) => {
                     self.out.extend_from_slice(text);
@@ -132,12 +145,60 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
                 }
                 Work::Cell(cell) => self.cell(cell)?,
                 Work::Term(term) => self.term(term)?,
+                Work::TupleFields(tuple, index, len) => {
+                    if index == len {
+                        self.out.push(b'}');
+                        Flow::Continue
+                    } else {
+                        if index != 0 {
+                            self.out.push(b',');
+                        }
+                        self.stack.push(Work::TupleFields(tuple, index + 1, len));
+                        self.term(self.tuple_element(tuple, index)?)?
+                    }
+                }
+                Work::MapFields {
+                    map,
+                    keys,
+                    index,
+                    len,
+                } => {
+                    if index == len {
+                        self.out.push(b'}');
+                        Flow::Continue
+                    } else {
+                        if index != 0 {
+                            self.out.push(b',');
+                        }
+                        self.stack.extend([
+                            Work::MapFields {
+                                map,
+                                keys,
+                                index: index + 1,
+                                len,
+                            },
+                            Work::Term(self.word_at(map, 2 + index)?),
+                            Work::Text(b"=>"),
+                        ]);
+                        self.term(self.tuple_element(keys, index)?)?
+                    }
+                }
             };
-            if matches!(flow, Flow::Done) || self.out.len() >= self.max_bytes {
+            if matches!(flow, Flow::Done) {
                 break;
             }
         }
         Ok(())
+    }
+
+    fn spend_lookahead(&mut self, cost: usize) -> bool {
+        if let Some(remaining) = &mut self.lookahead {
+            if cost > *remaining {
+                return false;
+            }
+            *remaining -= cost;
+        }
+        true
     }
 
     /// `(*dcount)-- <= 0`: debits one unit and reports whether the counter was exhausted.
@@ -236,15 +297,8 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
             Some(TAG_CONS) => self.list(term),
             Some(TAG_TUPLE) => {
                 let arity = RawWord::header_payload(self.object(term, TAG_TUPLE)?[0].0);
-                let mut items = vec![Work::Text(b"{")];
-                for index in 0..arity {
-                    if index != 0 {
-                        items.push(Work::Text(b","));
-                    }
-                    items.push(Work::Term(self.tuple_element(term, index)?));
-                }
-                items.push(Work::Text(b"}"));
-                self.push_seq(items);
+                self.out.push(b'{');
+                self.stack.push(Work::TupleFields(term, 0, arity));
                 Ok(Flow::Continue)
             }
             Some(TAG_BOXED) => self.boxed(term),
@@ -253,13 +307,16 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
     }
 
     fn list(&mut self, list: RawWord) -> Result<Flow, Unprintable> {
-        let Some(chars) = self.printable_string(list) else {
+        let Some((chars, complete)) = self.printable_string(list) else {
             self.out.push(b'[');
             self.push_seq(vec![Work::Cell(list), Work::Text(b"]")]);
             return Ok(Flow::Continue);
         };
         self.out.push(b'"');
         for byte in chars {
+            if self.out.len() >= self.max_bytes {
+                return Ok(Flow::Done);
+            }
             if self.debit() {
                 return Ok(Flow::Done);
             }
@@ -269,15 +326,21 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
                 _ => self.out.push(byte),
             }
         }
+        if !complete {
+            return Ok(Flow::Done);
+        }
         self.out.push(b'"');
         Ok(Flow::Continue)
     }
 
-    /// `is_printable_string`: the bytes of a proper, non-empty list of Latin-1 characters
-    /// that are not control characters, other than space, newline, tab, and return.
-    fn printable_string(&self, mut list: RawWord) -> Option<Vec<u8>> {
+    /// Reads printable Latin-1 characters and reports whether the scan reached the end
+    /// of a proper list before running out of lookahead.
+    fn printable_string(&mut self, mut list: RawWord) -> Option<(Vec<u8>, bool)> {
         let mut chars = Vec::new();
         while self.is_cons(list) {
+            if !self.spend_lookahead(1) {
+                return Some((chars, false));
+            }
             let (head, tail) = self.cons(list).ok()?;
             let c = head.as_small().filter(|c| (0..=255).contains(c))? as u8;
             let control = c < b' ' || c == 127 || (128..160).contains(&c);
@@ -287,7 +350,7 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
             chars.push(c);
             list = tail;
         }
-        list.is_nil().then_some(chars)
+        list.is_nil().then_some((chars, true))
     }
 
     fn boxed(&mut self, term: RawWord) -> Result<Flow, Unprintable> {
@@ -295,6 +358,13 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
         let hdr = words.first().ok_or(Unprintable)?.0;
         match hdr & HDR_SUBTAG_MASK {
             HDR_BIG_INT => {
+                let limbs = RawWord::header_payload(hdr);
+                // One 64-bit limb can account for about twenty decimal digits.
+                let affordable = self.lookahead.is_none_or(|n| limbs <= n.div_ceil(20));
+                if !affordable || !self.spend_lookahead(limbs) {
+                    self.out.extend_from_slice(b"...");
+                    return Ok(Flow::Continue);
+                }
                 let big =
                     OwnedBigInt::from_compare_source(CmpSrc(self.src), term).ok_or(Unprintable)?;
                 self.out
@@ -322,19 +392,15 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
             HDR_CLOSURE => self.fun(term, hdr)?,
             HDR_NATIVE_REC => return self.record(term, hdr),
             HDR_FLATMAP => {
-                let size = RawWord::header_payload(hdr);
+                let len = RawWord::header_payload(hdr);
                 let keys = self.word_at(term, 1)?;
-                let mut items = vec![Work::Text(b"#{")];
-                for index in 0..size {
-                    if index != 0 {
-                        items.push(Work::Text(b","));
-                    }
-                    items.push(Work::Term(self.tuple_element(keys, index)?));
-                    items.push(Work::Text(b"=>"));
-                    items.push(Work::Term(self.word_at(term, 2 + index)?));
-                }
-                items.push(Work::Text(b"}"));
-                self.push_seq(items);
+                self.out.extend_from_slice(b"#{");
+                self.stack.push(Work::MapFields {
+                    map: term,
+                    keys,
+                    index: 0,
+                    len,
+                });
             }
             HDR_HAMT_NODE => self.hamt_node(term)?,
             _ => return Err(Unprintable),
@@ -400,7 +466,8 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
             }
             crate::hamt::HamtNodeView::Collision { inline_kvs, .. } => {
                 let (pairs, _) = inline_kvs.as_chunks::<2>();
-                for (i, &[key, value]) in pairs.iter().enumerate() {
+                let remaining = self.max_bytes.saturating_sub(self.out.len());
+                for (i, &[key, value]) in pairs.iter().take(remaining).enumerate() {
                     if i != 0 {
                         items.push(Work::Text(b","));
                     }
@@ -418,6 +485,10 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
         let packed = self.word_at(record, 1)?.0;
         let keys = self.word_at(record, 2)?;
         let field_count = RawWord::header_payload(hdr);
+        if !self.spend_lookahead(field_count) {
+            self.out.extend_from_slice(b"...");
+            return Ok(Flow::Continue);
+        }
         // OTP stores a definition's keys and an instance's values in atom-index order.
         // Equal names keep their definition order.
         let mut fields = Vec::with_capacity(field_count);
@@ -512,12 +583,26 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
         let bits = extract_bitstring(CmpSrc(self.src), term).ok_or(Unprintable)?;
         let byte_len = bits.bit_len / 8;
         let tail_bits = bits.bit_len % 8;
-        let bytes: Vec<u8> = (0..byte_len)
-            .map(|i| (bits.read_bits_msb(i * 8, 8) >> 56) as u8)
-            .collect();
-        if tail_bits == 0 && byte_len != 0 && bytes.iter().all(|b| (b' '..127).contains(b)) {
+        let bytes = || (0..byte_len).map(|i| (bits.read_bits_msb(i * 8, 8) >> 56) as u8);
+        let printable_len = if tail_bits == 0 && byte_len != 0 {
+            let scan_len = self.lookahead.as_mut().map_or(byte_len, |remaining| {
+                let scan_len = byte_len.min(*remaining);
+                *remaining -= scan_len;
+                scan_len
+            });
+            bytes()
+                .take(scan_len)
+                .all(|b| (b' '..127).contains(&b))
+                .then_some(scan_len)
+        } else {
+            None
+        };
+        if let Some(printable_len) = printable_len {
             self.out.extend_from_slice(b"<<\"");
-            for &byte in &bytes {
+            for byte in bytes().take(printable_len) {
+                if self.out.len() >= self.max_bytes {
+                    return Ok(Flow::Done);
+                }
                 if byte == b'"' {
                     self.out.push(b'\\');
                 }
@@ -526,11 +611,17 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
                     return Ok(Flow::Done);
                 }
             }
+            if printable_len < byte_len {
+                return Ok(Flow::Done);
+            }
             self.out.extend_from_slice(b"\">>");
             return Ok(Flow::Continue);
         }
         self.out.extend_from_slice(b"<<");
-        for (index, byte) in bytes.iter().enumerate() {
+        for (index, byte) in bytes().enumerate() {
+            if self.out.len() >= self.max_bytes {
+                return Ok(Flow::Done);
+            }
             if index != 0 {
                 self.out.push(b',');
             }
@@ -597,7 +688,42 @@ fn format_float_e6(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_float_e6, quoted_atom};
+    use super::{format_float_e6, quoted_atom, render_term};
+    use crate::{RegionOwner, bigint::from_sign_and_limbs, binary::alloc_binary_raw};
+    use dreamvm_core_word::AtomTable;
+
+    #[test]
+    fn diagnostic_rendering_bounds_large_binary_and_bigint_work() {
+        let atoms = AtomTable::new();
+        let mut owner = RegionOwner::with_capacity(2048, 0);
+        owner
+            .with_heap_mut(|heap| {
+                let mut bytes = [b'a'; 4096];
+                let printable = alloc_binary_raw(heap, &bytes);
+                bytes[4095] = 0;
+                let bin = alloc_binary_raw(heap, &bytes);
+                let big = from_sign_and_limbs(heap, false, &[1; 1024]);
+                bytes[255] = 0;
+                let list = heap.alloc_byte_list(&bytes[..256]);
+                assert_eq!(
+                    render_term(&*heap, &atoms, None, bin, i64::MAX, Some(7)).unwrap(),
+                    b"<<\"aaaa"
+                );
+                assert_eq!(
+                    render_term(&*heap, &atoms, None, big, i64::MAX, Some(7)).unwrap(),
+                    b"..."
+                );
+                assert_eq!(
+                    render_term(&*heap, &atoms, None, printable, 3, None).unwrap(),
+                    b"<<\"aaa... "
+                );
+                assert_eq!(
+                    render_term(&*heap, &atoms, None, list, i64::MAX, Some(7)).unwrap(),
+                    b"\"aaaaaa"
+                );
+            })
+            .unwrap();
+    }
 
     #[test]
     fn floats_use_c_exponent_form() {
