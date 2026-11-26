@@ -7,8 +7,11 @@
 #                     toolchain resolution, compat
 #                     matrix, doc links and style, surface inventory, fixture
 #                     provenance, trace oracle. Seconds for the whole set, and
-#                     it runs FIRST everywhere -- it used to run last, which
-#                     made a broken doc link a 36-minute discovery.
+#                     it runs first among the sweeps that need a build (in
+#                     `gate` and `preflight` only the cheap agent-pool cache
+#                     guard and release prerequisites precede it) -- it used
+#                     to run last, which made a broken doc link a 36-minute
+#                     discovery.
 # `just corpus`    -- does DREAM behave the way the upstream project's own test
 #                     suite says? Per-case verdicts against a committed
 #                     baseline. `just corpus-regen SUITE` re-records one.
@@ -32,8 +35,7 @@
 #                     with the ordinary C1 composition exercised in nextest.
 #                     Run before final acceptance. Delegates to `cargo xtask
 #                     preflight`.
-# `just plt-check`: explicit release/nightly full DREAM-built PLT
-#                     dialyzer check. Too slow for routine preflight.
+# `just plt-check`: manual release/nightly dialyzer PLT harness.
 # `just check-layers` -- layer rule only.
 # `just fmt`       -- format the workspace.
 # `just fmt-check` -- fmt-check only (subset of `just gate`).
@@ -88,7 +90,11 @@ integrity: _guard-cargo-target
     sweep_report "integrity"
 
 # Every integrity invariant that is expected to PASS today. `gate` runs this
-# rather than `integrity` so `corpus-coverage` stays in `integrity` / `preflight`.
+# core as a step and repeats the `corpus-coverage` check as its final sweep
+# step; `integrity` adds that coverage check directly. `preflight` dispatches
+# its own stages -- corpus status, corpus classification, the shared
+# integrity-gate set, and the same final coverage check -- rather than
+# calling this recipe.
 integrity-core: _guard-cargo-target
     #!/usr/bin/env bash
     set -uo pipefail
@@ -191,15 +197,15 @@ gate: _guard-cargo-target
     sweep_step "gleam-cache oracle" 'cargo xtask check-gleam-cache-oracle'
     sweep_step "native boundary bench smoke" 'cargo test --benches -p dreamvm --no-fail-fast'
     sweep_step "native SDK lints" 'cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/calling-beam/src examples/calling-beam/tests examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/gleam-service/src examples/gleam-service/tests examples/native-event-handler/src examples/native-event-handler/tests examples/tokenboard/src examples/tokenboard/tests crates/dreamvm-liveview/src crates/dreamvm-liveview/tests examples/native-supervision/src examples/process-homes/src examples/tokio-host/src tests/external-consumers/native-sdk/src'
-    # Last because that is the honest reading order. It is expected to fail
-    # until every corpus suite has a baseline, and it no longer has to be last
-    # to avoid masking: the sweep reports it alongside whatever else broke.
+    # Last because that is the honest reading order, so a red corpus verdict
+    # arrives alongside whatever else broke instead of masking it.
     sweep_step "corpus coverage" 'cargo xtask corpus-coverage --check'
     sweep_report "gate"
 
 # Candidate gate + fast tests. Adds `cargo test --lib --tests` to `just gate`
-# when a BIF / registry / IR change warrants broader local coverage. Doctests +
-# the slow JIT unsafe test are left to `just preflight`.
+# when a BIF / registry / IR change warrants broader local coverage. Doctests
+# and the full workspace nextest suite (which covers the JIT) are left to
+# `just preflight`.
 #
 # `gate` is a step rather than a dependency so a red gate still leaves you the
 # test result, and `--no-fail-fast` is on the cargo run for the same reason it
@@ -220,10 +226,12 @@ check: _guard-cargo-target
 preflight: _guard-cargo-target
     cargo xtask preflight
 
-# Release/nightly dialyzer PLT gate. Builds an erts classic PLT on DREAM,
-# verifies OTP can read it, and compares DREAM-vs-OTP analysis output using
-# that DREAM-built PLT. This takes several minutes and is intentionally ignored
-# by the default nextest/preflight suite.
+# Manual release/nightly dialyzer PLT harness. Builds an erts classic PLT on
+# DREAM, verifies OTP can read it, and compares DREAM-vs-OTP analysis output
+# using that DREAM-built PLT. This takes several minutes and is intentionally
+# ignored by the default nextest/preflight suite. Note: the test reports
+# success without exercising the oracle when no pinned OTP installation is
+# resolved, so a green run alone does not prove the comparison ran.
 plt-check: _guard-cargo-target
     cargo nextest run -p dreamvm-cli --test dream_dialyzer_diff dream_built_plt_matches_otp_analysis --run-ignored only --test-threads=1
 
@@ -231,8 +239,9 @@ plt-check: _guard-cargo-target
 check-layers: _guard-cargo-target
     cargo xtask check-layers
 
-# Corpus classification only. Expected-red today, so `gate` and `preflight`
-# leave it out; run it directly to see what is still UNCLASSIFIED.
+# Corpus classification only. `gate` runs it through `integrity-core` and
+# `preflight` dispatches it directly; this recipe runs it alone when you want
+# its verdict by itself.
 check-corpus-classification: _guard-cargo-target
     cargo xtask check-corpus-classification
 
@@ -287,7 +296,7 @@ test: _guard-cargo-target
 # DREAM-vs-C-BEAM wall-clock perf oracle (manual; NOT in preflight/CI).
 #
 # Runs identical Erlang workloads (ring, sieve, factorial) through DREAM's
-# non-interactive `dream run` path and the mise-pinned `erl`, subtracts
+# non-interactive `dreamvm run` path and the mise-pinned `erl`, subtracts
 # each VM's start-up floor, and prints the startup-subtracted compute ratio.
 # Builds the release
 # `dreamvm-cli` first. Like the criterion benches, this is a measurement tool,
@@ -352,7 +361,8 @@ acceptance-fixtures:
 # Build and install DREAM into ~/.local/share/dream/<vsn>/ (OTP-compatible FHS
 # layout with bin/dreamvm, DREAM compatibility links, an external-EPMD shim,
 # and erts-<vsn>/bin/ symlinks).
-# Requires a prior release build; builds it first if not present.
+# Builds the release binary first, then installs it; `cargo xtask install`
+# errors if the binary is missing rather than searching for one.
 #
 # After install, add ~/.local/share/dream/<vsn>/bin to PATH to use `erl` as
 # the DREAM binary.  Mix release boot scripts resolve $ROOTDIR from the
@@ -465,15 +475,15 @@ _acceptance-suite:
     # monitor legs require DREAM to advertise DFLAG_DIST_MONITOR / _NAME in the
     # handshake; without them a real C peer downgrades cross-node monitors to
     # connection-supervision-only and never sends DOP_MONITOR_P / DOP_MONITOR_P_EXIT
-    # (erts_dsig_send_monitor / erts_dsig_send_m_exit early-return). Now GREEN.
+    # (erts_dsig_send_monitor / erts_dsig_send_m_exit early-return).
     sweep_step "cross-node alias send" 'cargo test -p dreamvm-acceptance --test cross_node_alias_demonitor_diff --no-fail-fast -- cross_node_alias_send_dream_to_cbeam_matches_otp --ignored --show-output --test-threads=1'
     sweep_step "cross-node alias demonitor" 'cargo test -p dreamvm-acceptance --test cross_node_alias_demonitor_diff --no-fail-fast -- cross_node_alias_demonitor_matches_cbeam --ignored --show-output --test-threads=1'
     # Cross-node exit/2 (DOP_EXIT2 / DOP_ALTACT_SIG_SEND) differential vs a real C BEAM
     # peer: NAMED + ALIASED exit targets, both directions. Exercises the exit-signal
     # From-pid identity round-trip plus exit(Alias, Reason) routing (OTP 24+ accepts a
-    # process alias as an exit/2 target -> ALTACT_SIG exit). OTP 29.0.1 oracle:
+    # process alias as an exit/2 target -> ALTACT_SIG exit). Pinned-OTP oracle:
     # {exit_named_probe, true, custom_named_reason} / {exit_alias_probe, true,
-    # custom_alias_reason}. Now GREEN.
+    # custom_alias_reason}.
     sweep_step "cross-node exit named/alias/priority kill" 'cargo test -p dreamvm-acceptance --test cross_node_exit_named_alias_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "global converge under churn" 'cargo test -p dreamvm-acceptance --test global_converge --no-fail-fast -- global_cluster_survives_dist_churn_and_converges_when_gap_closes --ignored --show-output --test-threads=1'
     sweep_report "acceptance-suite"

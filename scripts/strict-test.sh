@@ -29,3 +29,15 @@ if grep -Eiq '(^|[[:space:]])(skip(ped)?|pending)(:|[[:space:]-])' "$output"; th
     echo "error: strict test command reported incomplete coverage" >&2
     exit 1
 fi
+
+# A libtest run whose every "test result" line reports 0 passed ran no test at
+# all -- typically an operator filter that matched nothing -- and must not
+# pass strict coverage. Commands that print no libtest summary (not test
+# harnesses) are not judged here.
+if awk '
+    /^test result:/ { results++; if ($0 !~ / 0 passed;/) nonzero = 1 }
+    END { exit !(results > 0 && !nonzero) }
+' "$output"; then
+    echo "error: strict test command ran no tests (check the target/filter selectors)" >&2
+    exit 1
+fi
