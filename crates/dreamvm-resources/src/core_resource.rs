@@ -276,7 +276,7 @@ impl CorePid {
         ErlyPid::new(
             node.into(),
             parts.local_id(),
-            u32::from(parts.generation()),
+            parts.packed_serial(),
             creation,
         )
     }
@@ -424,7 +424,7 @@ trait ErasedCoreOwnerDownHook: Send + Sync {
 #[derive(Default)]
 struct OwnerProcessBucket {
     next_hook_id: u64,
-    hooks: HashMap<u64, Box<dyn ErasedCoreOwnerDownHook>>,
+    hooks: HashMap<u64, Arc<dyn ErasedCoreOwnerDownHook>>,
 }
 
 struct CoreOwnerLease {
@@ -490,7 +490,7 @@ impl CoreResourceOwnerRegistry {
             return ErlyPid::new(
                 erly_symbols::Atom::from_static("nonode@nohost"),
                 parts.local_id(),
-                u32::from(parts.generation()),
+                parts.packed_serial(),
                 0,
             );
         }
@@ -499,12 +499,7 @@ impl CoreResourceOwnerRegistry {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        ErlyPid::new(
-            node,
-            parts.local_id(),
-            u32::from(parts.generation()),
-            creation,
-        )
+        ErlyPid::new(node, parts.local_id(), parts.packed_serial(), creation)
     }
 
     /// Return this registry's VM domain identifier.
@@ -540,10 +535,12 @@ impl CoreResourceOwnerRegistry {
     /// [`ResourceOwnerError::VmStopped`].
     pub fn stop_vm(&self) {
         self.stopped.store(true, Ordering::Release);
-        self.buckets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        let _drained_buckets = std::mem::take(
+            &mut *self
+                .buckets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let leases = std::mem::take(
             &mut *self
                 .leases
@@ -576,22 +573,21 @@ impl CoreResourceOwnerRegistry {
         {
             lease.alive.store(false, Ordering::Release);
         }
-        let hooks: Vec<Box<dyn ErasedCoreOwnerDownHook>> = {
+        let bucket = {
             let mut buckets = self
                 .buckets
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buckets
-                .remove(&owner.raw())
-                .map(|bucket| {
-                    bucket
-                        .hooks
-                        .into_values()
-                        .filter(|h| h.is_live_open())
-                        .collect()
-                })
-                .unwrap_or_default()
+            buckets.remove(&owner.raw())
         };
+        let Some(bucket) = bucket else {
+            return 0;
+        };
+        let hooks: Vec<Arc<dyn ErasedCoreOwnerDownHook>> = bucket
+            .hooks
+            .into_values()
+            .filter(|h| h.is_live_open())
+            .collect();
         if hooks.is_empty() {
             return 0;
         }
@@ -612,16 +608,19 @@ impl CoreResourceOwnerRegistry {
     /// for `owner` (`dreamvm_native:info(Pid)` `held_resources`).
     #[must_use]
     pub fn held_resources_for(&self, owner: CorePid) -> Vec<(&'static str, usize)> {
-        let buckets = self
-            .buckets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(bucket) = buckets.get(&owner.raw()) else {
-            return Vec::new();
+        let hooks: Vec<Arc<dyn ErasedCoreOwnerDownHook>> = {
+            let buckets = self
+                .buckets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(bucket) = buckets.get(&owner.raw()) else {
+                return Vec::new();
+            };
+            bucket.hooks.values().cloned().collect()
         };
         let mut counts: std::collections::BTreeMap<&'static str, usize> =
             std::collections::BTreeMap::new();
-        for hook in bucket.hooks.values() {
+        for hook in hooks {
             if hook.is_live_open() {
                 let label = hook.resource_label();
                 if !label.is_empty() {
@@ -635,7 +634,7 @@ impl CoreResourceOwnerRegistry {
     fn register_hook(
         self: &Arc<Self>,
         owner: &CoreResourceOwner,
-        hook: Box<dyn ErasedCoreOwnerDownHook>,
+        hook: Arc<dyn ErasedCoreOwnerDownHook>,
     ) -> Result<CoreOwnerRegistration, ResourceOwnerError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(ResourceOwnerError::VmStopped);
@@ -669,13 +668,15 @@ impl CoreResourceOwnerRegistry {
     }
 
     fn unregister_hook(&self, owner_raw: RawWord, hook_id: u64) {
-        let mut buckets = self
-            .buckets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(bucket) = buckets.get_mut(&owner_raw) {
-            bucket.hooks.remove(&hook_id);
-        }
+        let _removed = {
+            let mut buckets = self
+                .buckets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            buckets
+                .get_mut(&owner_raw)
+                .and_then(|bucket| bucket.hooks.remove(&hook_id))
+        };
     }
 }
 
@@ -1321,8 +1322,8 @@ impl<T: NifResource> CoreResource<T> {
         let CoreResourceBacking::Local(ref local_arc) = self.inner else {
             return Ok(());
         };
-        let hook: Box<dyn ErasedCoreOwnerDownHook> =
-            Box::new(AutoNifOwnerHook(Arc::downgrade(local_arc)));
+        let hook: Arc<dyn ErasedCoreOwnerDownHook> =
+            Arc::new(AutoNifOwnerHook(Arc::downgrade(local_arc)));
         let inner = self.inner.inner_ref();
         let mut reg_guard = inner
             .owner_registration
@@ -1374,8 +1375,8 @@ impl<T: CoreOnOwnerDown> CoreResource<T> {
         let CoreResourceBacking::Local(ref local_arc) = self.inner else {
             return Ok(());
         };
-        let hook: Box<dyn ErasedCoreOwnerDownHook> =
-            Box::new(ExplicitOwnerHook(Arc::downgrade(local_arc)));
+        let hook: Arc<dyn ErasedCoreOwnerDownHook> =
+            Arc::new(ExplicitOwnerHook(Arc::downgrade(local_arc)));
         let inner = self.inner.inner_ref();
         let mut reg_guard = inner
             .owner_registration
@@ -1994,5 +1995,132 @@ mod tests {
             assert_eq!(registry.fire_owner_down(idle), 0);
         }
         assert_eq!(tracked(&registry), (0, 0));
+    }
+
+    #[test]
+    fn owner_down_and_held_resources_do_not_deadlock_when_liveness_drops_resource() {
+        struct DropOnLivenessHook {
+            held: Mutex<Option<CoreResource<Probe>>>,
+        }
+
+        impl ErasedCoreOwnerDownHook for DropOnLivenessHook {
+            fn resource_label(&self) -> &'static str {
+                "drop_on_liveness"
+            }
+
+            fn is_live_open(&self) -> bool {
+                // Dropping the final `CoreResource` runs `CoreResourceInner::drop`,
+                // which re-enters `CoreResourceOwnerRegistry::unregister_hook`.
+                drop(self.held.lock().unwrap().take());
+                false
+            }
+
+            fn fire_owner_down(&self, _owner: ErlyPid, _reason: Option<&str>) {}
+        }
+
+        let run_with_timeout = |f: Box<dyn FnOnce() + Send>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                f();
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("registry operation must not deadlock when liveness drops a resource");
+        };
+
+        run_with_timeout(Box::new(|| {
+            let registry = Arc::new(CoreResourceOwnerRegistry::new());
+            let pid = CorePid::new(777, 1);
+            let owner = registry.owner_for(pid);
+            let res = CoreResource::new_owned(Probe, &owner).expect("live owner");
+            let hook: Arc<dyn ErasedCoreOwnerDownHook> = Arc::new(DropOnLivenessHook {
+                held: Mutex::new(Some(res)),
+            });
+            let _reg = registry
+                .register_hook(&owner, hook)
+                .expect("register test hook");
+            let _ = registry.fire_owner_down(pid);
+        }));
+
+        run_with_timeout(Box::new(|| {
+            let registry = Arc::new(CoreResourceOwnerRegistry::new());
+            let pid = CorePid::new(778, 1);
+            let owner = registry.owner_for(pid);
+            let res = CoreResource::new_owned(Probe, &owner).expect("live owner");
+            let hook: Arc<dyn ErasedCoreOwnerDownHook> = Arc::new(DropOnLivenessHook {
+                held: Mutex::new(Some(res)),
+            });
+            let _reg = registry
+                .register_hook(&owner, hook)
+                .expect("register test hook");
+            let _ = registry.held_resources_for(pid);
+        }));
+    }
+
+    #[test]
+    fn owner_down_and_to_erly_pid_preserve_scheduler_home_in_serial() {
+        struct CapturePid(Mutex<Option<ErlyPid>>);
+
+        static CAPTURE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        impl NifResource for CapturePid {
+            const RESOURCE_NAME: &'static str = "capture_pid_probe";
+
+            fn live_count() -> &'static AtomicUsize {
+                &CAPTURE_COUNT
+            }
+        }
+
+        impl CoreOnOwnerDown for CapturePid {
+            fn on_owner_down(&self, owner: ErlyPid) {
+                *self.0.lock().unwrap() = Some(owner);
+            }
+        }
+
+        let raw = RawWord::local_pid(5, 19, 4242);
+        let core_pid = CorePid::from_raw(raw).expect("valid local pid");
+        let expected_serial = core_pid.parts().packed_serial();
+        assert_ne!(expected_serial, u32::from(core_pid.generation()));
+
+        let default_node = NodeName::from_atom(erly_symbols::Atom::from_static("nonode@nohost"))
+            .expect("valid node name");
+        let converted = core_pid.to_erly_pid(default_node, 0);
+        let canonical = dreamvm_core_word::erly_bridge::local_raw_word_to_erly_pid(
+            raw,
+            &erly_symbols::Atom::from_static("nonode@nohost"),
+            0,
+        )
+        .expect("canonical conversion");
+        assert_eq!(converted, canonical);
+        assert_eq!(converted.serial(), expected_serial);
+
+        // Default node branch in `CoreResourceOwnerRegistry::resolve_erly_pid`.
+        let registry = Arc::new(CoreResourceOwnerRegistry::new());
+        let owner = registry.owner_for(core_pid);
+        let res = CoreResource::new_owned(CapturePid(Mutex::new(None)), &owner).expect("owned");
+        assert_eq!(registry.fire_owner_down(core_pid), 1);
+        let observed = res
+            .with_value(|c| c.0.lock().unwrap().clone())
+            .expect("open")
+            .expect("callback fired");
+        assert_eq!(observed, canonical);
+
+        // Custom node branch in `CoreResourceOwnerRegistry::resolve_erly_pid`.
+        let custom_node = erly_symbols::Atom::from_static("node@example");
+        let registry_custom = Arc::new(CoreResourceOwnerRegistry::new());
+        registry_custom.set_node_identity(custom_node.clone(), 9);
+        let owner_custom = registry_custom.owner_for(core_pid);
+        let res_custom =
+            CoreResource::new_owned(CapturePid(Mutex::new(None)), &owner_custom).expect("owned");
+        assert_eq!(registry_custom.fire_owner_down(core_pid), 1);
+        let observed_custom = res_custom
+            .with_value(|c| c.0.lock().unwrap().clone())
+            .expect("open")
+            .expect("callback fired");
+        let canonical_custom =
+            dreamvm_core_word::erly_bridge::local_raw_word_to_erly_pid(raw, &custom_node, 9)
+                .expect("canonical custom conversion");
+        assert_eq!(observed_custom, canonical_custom);
+        assert_eq!(observed_custom.serial(), expected_serial);
     }
 }
