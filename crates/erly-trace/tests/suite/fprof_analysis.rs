@@ -1560,3 +1560,144 @@ fn unknown_first_in_charges_the_scheduling_interval() {
         .expect("the undefined frame must appear");
     assert_eq!(undefined.own, 10, "0 -> 10 charged to the seeded frame");
 }
+
+#[test]
+fn open_stack_finalizes_at_trailing_spawned_timestamp() {
+    // Process P1 enters foo/0 at T=10 and never returns; a later Spawned event
+    // at T=60 advances the global trace-end timestamp so P1's open stack closes
+    // at T=60 (50us), matching fprof:trace_handler/4 returning TS on spawn/spawned.
+    // Stock fprof's trace_spawn destructures the spawned MFArgs as
+    // `{M, F, Args}` and calls `length(Args)` (fprof.erl:2872), so the probe
+    // carries a real argument list rather than an integer arity.
+    let foo = mfa("m", "foo", 0);
+    let events = vec![
+        call_pid(pid(), foo.clone(), None, 10),
+        FprofEvent::Spawned {
+            pid: pid2(),
+            parent: pid(),
+            init: FprofMfaArgs::Args {
+                module: Atom::known("m"),
+                function: Atom::known("worker"),
+                args: vec![Term::Atom(Atom::known("arg"))],
+            },
+            timestamp: ts(60),
+        },
+    ];
+    let analysis = FprofAnalysis::compute(&events).expect("compute must succeed");
+    let timing = analysis.mfa(&foo).expect("foo/0 must appear");
+    assert_eq!(timing.own, 50, "open foo/0 must close at T=60");
+    assert_eq!(timing.acc, 50, "open foo/0 acc must close at T=60");
+}
+
+/// A `trace_ts` timestamp payload in OTP's now-style tuple shape.
+fn now_ts(us: i32) -> Term {
+    Term::Tuple(vec![
+        Term::SmallInteger(0),
+        Term::SmallInteger(0),
+        Term::Integer(us),
+    ])
+}
+
+#[test]
+fn open_stack_finalizes_at_trailing_link_timestamp() {
+    // `link` is one of the recognized trace_ts metadata tags whose
+    // timestamp fprof:trace_handler/4 returns, advancing the global
+    // trace-end time; the open foo/0 stack closes at the link event.
+    let foo = mfa("m", "foo", 0);
+    let link_term = Term::Tuple(vec![
+        Term::Atom(Atom::known("trace_ts")),
+        Term::Pid(pid()),
+        Term::Atom(Atom::known("link")),
+        Term::Pid(pid2()),
+        now_ts(75),
+    ]);
+    let events = vec![
+        call_pid(pid(), foo.clone(), None, 20),
+        FprofEvent::Unknown { term: link_term },
+    ];
+    let analysis = FprofAnalysis::compute(&events).expect("compute must succeed");
+    let timing = analysis.mfa(&foo).expect("foo/0 must appear");
+    assert_eq!(timing.own, 55, "open foo/0 must close at T=75 (75-20=55us)");
+    assert_eq!(timing.acc, 55, "open foo/0 acc must close at T=75");
+}
+
+#[test]
+fn monotonic_metadata_does_not_collapse_nowstyle_trace_end() {
+    // A trailing recognized metadata event under a different timestamp
+    // flag must not overwrite the global NowStyle trace-end clock: with
+    // a `Monotonic` last_ts, `timed_delta_us` pairs no interval and
+    // every open stack's OWN charge collapses to 0. The open foo/0
+    // interval must close at the last NowStyle timestamp instead.
+    let foo = mfa("m", "foo", 0);
+    let link_term = Term::Tuple(vec![
+        Term::Atom(Atom::known("trace_ts")),
+        Term::Pid(pid2()),
+        Term::Atom(Atom::known("link")),
+        Term::Pid(pid()),
+        // A bare integer parses as `Timestamp::Monotonic` (the
+        // `monotonic_timestamp` trace flag shape).
+        Term::Integer(999_999),
+    ]);
+    let events = vec![
+        call_pid(pid(), foo.clone(), None, 10),
+        call_pid(pid2(), mfa("m", "bar", 0), None, 30),
+        FprofEvent::Unknown { term: link_term },
+    ];
+    let analysis = FprofAnalysis::compute(&events).expect("compute must succeed");
+    let timing = analysis.mfa(&foo).expect("foo/0 must appear");
+    assert_eq!(
+        timing.own, 20,
+        "open foo/0 must close at the last NowStyle T=30 (30-10=20us)"
+    );
+}
+
+#[test]
+fn open_stack_finalizes_at_trailing_send_timestamp() {
+    // `send` is one of the recognized trace_ts metadata tags whose
+    // timestamp fprof:trace_handler/4 returns, advancing the global
+    // trace-end time; the open foo/0 stack closes at the send event.
+    // Witnessed on its own trace so a regression in either tag's match
+    // fails its own test.
+    let foo = mfa("m", "foo", 0);
+    let send_term = Term::Tuple(vec![
+        Term::Atom(Atom::known("trace_ts")),
+        Term::Pid(pid()),
+        Term::Atom(Atom::known("send")),
+        Term::Pid(pid2()),
+        Term::Atom(Atom::known("ping")),
+        now_ts(95),
+    ]);
+    let events = vec![
+        call_pid(pid(), foo.clone(), None, 20),
+        FprofEvent::Unknown { term: send_term },
+    ];
+    let analysis = FprofAnalysis::compute(&events).expect("compute must succeed");
+    let timing = analysis.mfa(&foo).expect("foo/0 must appear");
+    assert_eq!(timing.own, 75, "open foo/0 must close at T=95 (95-20=75us)");
+    assert_eq!(timing.acc, 75, "open foo/0 acc must close at T=95");
+}
+
+#[test]
+fn unrecognized_metadata_tag_does_not_finalize_open_stacks() {
+    let foo = mfa("m", "foo", 0);
+    let bar = mfa("m", "bar", 0);
+    // Unrecognized trace_ts tags do not advance the end timestamp.
+    let unknown_tag = Term::Tuple(vec![
+        Term::Atom(Atom::known("trace_ts")),
+        Term::Pid(pid()),
+        Term::Atom(Atom::known("future_unknown_tag")),
+        Term::SmallInteger(1),
+        now_ts(500),
+    ]);
+    let events = vec![
+        call_pid(pid(), foo.clone(), None, 20),
+        call_pid(pid(), bar.clone(), Some(foo.clone()), 40),
+        FprofEvent::Unknown { term: unknown_tag },
+    ];
+    let analysis = FprofAnalysis::compute(&events).expect("compute must succeed");
+    let bar_t = analysis.mfa(&bar).expect("bar/0 must appear");
+    assert_eq!(
+        bar_t.own, 0,
+        "unrecognized trace_ts tag must not advance global end timestamp"
+    );
+}

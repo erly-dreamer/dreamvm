@@ -587,7 +587,7 @@ fn parse_cp(term: &Term) -> Result<Option<Mfa>, String> {
         .ok_or_else(|| format!("expected MFA tuple, got {:?}", els[1]))
 }
 
-fn parse_timestamp(term: &Term, frame_index: usize) -> Result<Timestamp, FprofError> {
+pub(crate) fn parse_timestamp(term: &Term, frame_index: usize) -> Result<Timestamp, FprofError> {
     if let Term::Tuple(els) = term
         && els.len() == 3
         && let Some(mega) = term_to_u32(&els[0])

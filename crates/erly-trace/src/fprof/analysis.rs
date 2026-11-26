@@ -126,10 +126,13 @@ impl FprofAnalysis {
     /// returns the aggregated result. No I/O.
     ///
     /// Events that cannot contribute timing (non-NowStyle timestamps,
-    /// `Drop`, `Unknown`) are skipped gracefully; CNT is still updated
-    /// where appropriate. Intervals spanning a `Drop` are charged as if
-    /// uninterrupted, so timing is approximate when the input contains
-    /// [`FprofEvent::Drop`].
+    /// `Drop`) are skipped gracefully; CNT is still updated where
+    /// appropriate. An `Unknown` event is skipped unless it is a
+    /// recognized `trace_ts` metadata event (per fprof.erl's
+    /// `trace_handler`), which still advances the global trace-end
+    /// timestamp that closes open stacks. Intervals spanning a `Drop`
+    /// are charged as if uninterrupted, so timing is approximate when
+    /// the input contains [`FprofEvent::Drop`].
     ///
     /// # Errors
     ///
@@ -253,6 +256,33 @@ fn stack_entry_name(entry: &StackEntry) -> &'static str {
     }
 }
 
+/// Extract the timestamp from a recognized `fprof` metadata `trace_ts`
+/// event that carries no per-frame stack change (`lib/tools/src/fprof.erl:2491-2542`).
+fn recognized_metadata_timestamp(term: &erly_etf::Term) -> Option<Timestamp> {
+    let erly_etf::Term::Tuple(els) = term else {
+        return None;
+    };
+    if !matches!(els.first(), Some(erly_etf::Term::Atom(a)) if a.as_str() == "trace_ts") {
+        return None;
+    }
+    if !matches!(els.get(1), Some(erly_etf::Term::Pid(_))) {
+        return None;
+    }
+    let Some(erly_etf::Term::Atom(tag)) = els.get(2) else {
+        return None;
+    };
+    let expected_len = match tag.as_str() {
+        "link" | "unlink" | "getting_linked" | "getting_unlinked" | "register" | "unregister"
+        | "receive" => 5,
+        "send" | "send_to_non_existing_process" => 6,
+        _ => return None,
+    };
+    if els.len() != expected_len {
+        return None;
+    }
+    crate::fprof::parse::parse_timestamp(els.last()?, 0).ok()
+}
+
 impl AnalysisState {
     /// Record the global last-seen timestamp. Called for every timed event
     /// so `into_analysis` can close every open stack at the same trace-end
@@ -260,7 +290,14 @@ impl AnalysisState {
     fn record_ts(&mut self, ts: &Timestamp) {
         // Trace messages are time-ordered, so the last one seen carries the
         // global trace-end timestamp (mirrors fprof's single global last_ts).
-        self.global_last_ts = Some(ts.clone());
+        // Only a NowStyle clock can close a NowStyle interval
+        // (`timed_delta_us` pairs NowStyle timestamps only), so a trailing
+        // event under another timestamp flag must not overwrite the valid
+        // trace-end clock and collapse every open interval's OWN charge
+        // to 0.
+        if matches!(ts, Timestamp::NowStyle { .. }) {
+            self.global_last_ts = Some(ts.clone());
+        }
     }
 
     /// Temporarily own a process's map key and stack so event handlers can
@@ -361,6 +398,11 @@ impl AnalysisState {
                 timestamp,
                 ..
             } => {
+                // OTP's `trace_handler/4` returns `TS` for both `spawn` and
+                // `spawned` notifications (fprof.erl:2395-2407), advancing the
+                // global last timestamp even when a second notification for an
+                // already-seeded child pid does not alter its stack.
+                self.record_ts(timestamp);
                 // OTP trace_spawn (fprof.erl:2864-2879): the first spawn
                 // notification seeds the child's initial MFA stack
                 // `[[{init, TS}]]` and pushes a counted suspend level on
@@ -380,8 +422,19 @@ impl AnalysisState {
                     self.stacks.insert(pid.clone(), stack);
                 }
             }
-            // Drop, Unknown: no timing contribution.
-            _ => {}
+            FprofEvent::Unknown { term } => {
+                // OTP `fprof:trace_handler/4` (fprof.erl:2491-2542) returns `TS`
+                // on recognized process metadata events (`link`, `unlink`,
+                // `getting_linked`, `getting_unlinked`, `register`,
+                // `unregister`, `send`, `send_to_non_existing_process`,
+                // `receive`) without modifying stacks, so end-of-trace closes
+                // open stacks at their timestamp.
+                if let Some(ts) = recognized_metadata_timestamp(term) {
+                    self.record_ts(&ts);
+                }
+            }
+            // Drop: no timing contribution.
+            FprofEvent::Drop { .. } => {}
         }
         Ok(())
     }
