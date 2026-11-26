@@ -344,6 +344,87 @@ fn two_arg_function_has_arity_two() {
 }
 
 // ---------------------------------------------------------------------------
+// Comments inside a parameter list are not parameters
+//
+// Comments are named grammar extras; a comment inside the parenthesised
+// argument list must not change the reported arity.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn comment_before_first_parameter_does_not_inflate_arity() {
+    let src = "defmodule M do\n  def f(\n    # head comment\n    a, b\n  ), do: :ok\nend";
+    let result = extract(src);
+    let f = &result.modules[0].functions[0];
+    assert_eq!(f.name, "f");
+    assert_eq!(
+        f.arity, 2,
+        "a comment in the parameter list is not a parameter"
+    );
+}
+
+#[test]
+fn comment_between_parameters_does_not_inflate_arity() {
+    let src = "defmodule M do\n  def f(a, # mid\n  b) do\n    a\n  end\nend";
+    let result = extract(src);
+    let f = &result.modules[0].functions[0];
+    assert_eq!(
+        f.arity, 2,
+        "a comment in the parameter list is not a parameter"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `when` guard recognition
+//
+// Only `when` wraps a definition head. A bare name may carry a guard
+// (`defguard g when guard`) and stays an arity-0 head; any other operator
+// before or after a call is not a definition head.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bare_name_guard_is_captured_as_zero_arity_head() {
+    let src = "defmodule M do\n  defguard g when x > 0\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].functions.len(),
+        1,
+        "bare guarded defguard must be captured; got {:?}",
+        result.modules[0].functions
+    );
+    let f = &result.modules[0].functions[0];
+    assert_eq!(f.name, "g");
+    assert_eq!(f.arity, 0);
+    assert_eq!(f.kind, FunctionKind::Defguard);
+    assert_eq!(f.visibility, Visibility::Public);
+    assert!(f.body_span.is_none());
+    // head_span covers the whole `g when x > 0` head expression.
+    let head = &src[f.head_span.start as usize..f.head_span.end as usize];
+    assert_eq!(head, "g when x > 0");
+}
+
+#[test]
+fn bare_name_defguardp_long_form_is_captured() {
+    let src = "defmodule M do\n  defguardp p when ok?\nend";
+    let result = extract(src);
+    let f = &result.modules[0].functions[0];
+    assert_eq!(f.name, "p");
+    assert_eq!(f.visibility, Visibility::Private);
+}
+
+#[test]
+fn non_when_operator_is_not_a_definition_head() {
+    // `f(a) ++ x` parses cleanly as binary_operator(call, ++, x); the ++
+    // operator does not make a function head.
+    let src = "defmodule M do\n  def f(a) ++ x, do: :ok\nend";
+    let result = extract(src);
+    assert!(
+        result.modules[0].functions.is_empty(),
+        "a non-when operator must not be projected as a function head; got {:?}",
+        result.modules[0].functions
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Module-relationship calls: use, import, alias, require
 // ---------------------------------------------------------------------------
 

@@ -42,6 +42,97 @@ fn deep_dotted_name_splits_all_segments() {
 }
 
 // ---------------------------------------------------------------------------
+// Whitespace around the separating dots of a dotted name
+//
+// The grammar builds the whole dotted path as one `alias` token and permits
+// whitespace around the dots (`A . B` is the alias `A.B`), mirroring the
+// Elixir tokenizer, which skips horizontal trivia after a dot inside an
+// alias. Parts must be trimmed.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spaced_dotted_name_trims_parts() {
+    let src = "defmodule A .B do\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].name.parts,
+        ["A", "B"],
+        "whitespace around the dot must not leak into path parts"
+    );
+}
+
+#[test]
+fn spaced_alias_call_trims_parts() {
+    let src = "defmodule M do\n  alias My .Deep .Module\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].alias_calls[0].module.parts,
+        ["My", "Deep", "Module"]
+    );
+}
+
+#[test]
+fn spaced_brace_expansion_trims_parts() {
+    let src = "defmodule M do\n  alias Foo . Bar.{Alpha . One, Beta}\nend";
+    let result = extract(src);
+    let paths: Vec<_> = result.modules[0]
+        .alias_calls
+        .iter()
+        .map(|a| a.module.parts.clone())
+        .collect();
+    assert!(
+        paths.contains(&vec![
+            "Foo".to_owned(),
+            "Bar".to_owned(),
+            "Alpha".to_owned(),
+            "One".to_owned(),
+        ]),
+        "expected Foo.Bar.Alpha.One in {:?}",
+        paths
+    );
+    assert!(
+        paths.contains(&vec!["Foo".to_owned(), "Bar".to_owned(), "Beta".to_owned()]),
+        "expected Foo.Bar.Beta in {:?}",
+        paths
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Comment between a keyword pair's key and value
+//
+// Comments are named grammar extras; a comment after `as:` or `do:` must
+// not displace the pair's value expression.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn comment_after_as_keyword_still_captures_the_rename() {
+    let src = "defmodule M do\n  alias Foo, as: # c\n Bar\nend";
+    let result = extract(src);
+    let call = &result.modules[0].alias_calls[0];
+    assert_eq!(call.module.parts, ["Foo"]);
+    assert_eq!(
+        call.as_alias.as_ref().map(|a| a.parts.clone()),
+        Some(vec!["Bar".to_owned()]),
+        "a comment after `as:` must not hide the rename; got {:?}",
+        call.as_alias
+    );
+}
+
+#[test]
+fn comment_after_do_keyword_still_extracts_the_module_body() {
+    let src = "defmodule Foo, do: # c\n :ok";
+    let result = extract(src);
+    assert_eq!(result.modules.len(), 1);
+    assert_eq!(result.modules[0].name.parts, ["Foo"]);
+    let m = &result.modules[0];
+    let body = &src[m.body_span.start as usize..m.body_span.end as usize];
+    assert_eq!(
+        body, ":ok",
+        "the do: value must anchor body_span, not the comment"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Function names
 // ---------------------------------------------------------------------------
 
@@ -199,6 +290,68 @@ fn use_quoted_atom_module_is_captured() {
     let src = "defmodule M do\n  use :\"my-module\"\nend";
     let result = extract(src);
     assert_eq!(result.modules[0].use_calls[0].module.parts, ["my-module"]);
+}
+
+// ---------------------------------------------------------------------------
+// Quoted-atom inner spelling: escapes, empty atoms, interpolation
+//
+// The atom's inner value is surfaced as written between the quotes. An
+// interpolated quoted atom is a dynamic name, not a literal, and is
+// skipped like any other non-literal name.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn quoted_atom_with_escape_keeps_raw_inner_spelling() {
+    let src = "defmodule M do\n  alias :\"a\\\"b\"\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].alias_calls[0].module.parts,
+        ["a\\\"b"],
+        "escape sequences must survive as written instead of dropping the tail"
+    );
+}
+
+#[test]
+fn empty_quoted_atom_is_captured() {
+    let src = "defmodule M do\n  use :\"\"\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].use_calls[0].module.parts,
+        [""],
+        "an empty quoted atom must not disappear"
+    );
+}
+
+#[test]
+fn interpolated_quoted_atom_is_skipped() {
+    let src = "defmodule M do\n  use :\"a#{:b}c\"\nend";
+    let result = extract(src);
+    assert!(
+        result.modules[0].use_calls.is_empty(),
+        "an interpolated quoted atom is a dynamic name, not a literal; got {:?}",
+        result.modules[0].use_calls
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Comment before the first argument of a relationship call
+//
+// Comments are named grammar extras, so a comment ahead of the first
+// expression occupies that expression's named-child slot. The argument
+// after it must still be recognised.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn comment_before_first_argument_does_not_hide_the_call() {
+    let src = "defmodule M do\n  use( # c\n Foo.Bar)\nend";
+    let result = extract(src);
+    assert_eq!(
+        result.modules[0].use_calls.len(),
+        1,
+        "a leading comment inside the argument list must not hide the call; got {:?}",
+        result.modules[0].use_calls
+    );
+    assert_eq!(result.modules[0].use_calls[0].module.parts, ["Foo", "Bar"]);
 }
 
 // ---------------------------------------------------------------------------

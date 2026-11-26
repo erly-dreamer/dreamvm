@@ -13,7 +13,10 @@
 //! `defmodule A.B.C do ... end`
 //! -> `call(identifier="defmodule", arguments(alias="A.B.C"), do_block(do, ..., end))`
 //!
-//! The `alias` node text is the full dotted path "A.B.C"; split on '.' to get parts.
+//! The `alias` node text is the full dotted path "A.B.C"; split on '.' to get
+//! parts. The grammar builds the whole dotted path as one `alias` token and
+//! permits whitespace around the separating dots (`A . B` is the alias
+//! `A.B`), so parts are trimmed after the split.
 //! Non-literal names (identifier, not alias) are silently skipped.
 //!
 //! ### Function definitions (def, defp, defmacro, defmacrop)
@@ -51,7 +54,7 @@
 //! `def f(a, b \\ 0)` -> each `binary_operator` with `\\` in the args list counts as one
 //! named child (arity 2, syntactic).
 
-use crate::{ByteRange, Language, parse};
+use crate::{ByteRange, Language, parse, span::check_source_len};
 
 use crate::elixir_quoted::types::{
     AliasCall, ElixirSource, FunctionDef, FunctionKind, ImportCall, ModuleDef, ModuleName,
@@ -76,14 +79,19 @@ pub fn extract(source: &str) -> ElixirSource {
     ElixirSource { modules, top_level }
 }
 
-/// Returns `true` if `source` contains at least one `defmodule` with a
-/// literal dotted-path name.
+/// Returns `true` if `source` contains a candidate `defmodule` call whose
+/// first argument is a literal dotted-path (`alias`) name.
 ///
 /// A byte prefilter rejects files without the `defmodule` spelling.
 /// Candidate files use a bare tree-sitter parse and early-return walk,
 /// avoiding the green tree, parse diagnostics, and kind strings built by
 /// [`extract`].
+///
+/// A positive probe is a cheap prefilter, not a guarantee: [`extract`]
+/// additionally requires a recognisable body (`do` block or `do:` value)
+/// before it surfaces a [`ModuleDef`].
 pub fn probe(source: &str) -> bool {
+    check_source_len(source.len());
     if !source.contains("defmodule") {
         return false;
     }
@@ -119,8 +127,10 @@ fn walk_top_level(
             modules.push(module);
             continue;
         }
-        // All non-module top-level forms (including non-literal defmodule calls)
-        // are surfaced as TopLevelForm::Expression.
+        // All non-module named root children (including non-literal
+        // defmodule calls, comments, and named recovery nodes) are
+        // surfaced as TopLevelForm::Expression; kind_string carries the
+        // tree-sitter node kind.
         top_level.push(TopLevelForm::Expression {
             span: byte_range(child),
             start_line: child.start_position().row as u32 + 1,
@@ -153,14 +163,14 @@ fn is_defmodule_call(call: tree_sitter::Node<'_>, source: &str) -> bool {
 fn try_extract_module(call: tree_sitter::Node<'_>, source: &str) -> Option<ModuleDef> {
     // Named children of the call: identifier, arguments, [do_block]
     let arguments = call_arguments(call)?;
-    let name_node = arguments.named_child(0)?;
+    let name_node = first_argument(arguments)?;
     // Only literal dotted-path names (alias node) are recognised.
     if name_node.kind() != "alias" {
         return None;
     }
     let name_text = &source[name_node.start_byte()..name_node.end_byte()];
     let name = ModuleName {
-        parts: name_text.split('.').map(|s| s.to_owned()).collect(),
+        parts: alias_parts(name_text),
     };
 
     let mut functions = Vec::new();
@@ -354,11 +364,13 @@ fn try_extract_function(call: tree_sitter::Node<'_>, source: &str) -> Option<Fun
     };
 
     let arguments = call_arguments(call)?;
-    // The first named child of arguments is either:
+    // The first semantic argument of arguments is either:
     // - `call(identifier=name, arguments(...))` for def/defp/defmacro/defmacrop
-    // - `binary_operator(call(...), when, ...)` for defguard/defguardp with when guard
-    // - `call(...)` for defguard/defguardp with do_block (same as def)
-    let first_arg = arguments.named_child(0)?;
+    // - `binary_operator(head, when, guard_expr)` for guarded heads
+    //   (`def f(a) when g`, `defguard f(a) when g`, bare `defguard g when g`)
+    // - `identifier` for bare-name arity-0 heads (`def a, do: 1`,
+    //   `def a do...end`)
+    let first_arg = first_argument(arguments)?;
 
     // Bare-name arity-0 short-form: `def a, do: 1` / `def a do...end`
     //
@@ -367,56 +379,59 @@ fn try_extract_function(call: tree_sitter::Node<'_>, source: &str) -> Option<Fun
     // and `def a do...end` as:
     //   call(identifier="def", arguments(identifier="a"), do_block(...))
     //
-    // In both cases the first named child of `arguments` is a plain
+    // In both cases the first semantic argument of `arguments` is a plain
     // `identifier` (no wrapping `call` node), giving arity 0.
-    if first_arg.kind() == "identifier" {
-        let name = source[first_arg.start_byte()..first_arg.end_byte()].to_owned();
-        let head_span = byte_range(first_arg);
-        let do_block_opt = call_do_block(call);
-        let body_span = do_block_opt.map(do_block_body_span);
-        return Some(FunctionDef {
-            name,
-            arity: 0,
-            kind,
-            visibility,
-            span: byte_range(call),
-            head_span,
-            body_span,
-            start_line: call.start_position().row as u32 + 1,
-            end_line: call.end_position().row as u32 + 1,
-        });
-    }
-
     let head_call = match first_arg.kind() {
         "call" => first_arg,
+        "identifier" => {
+            return Some(bare_function(
+                first_arg,
+                source,
+                kind,
+                visibility,
+                call,
+                byte_range(first_arg),
+            ));
+        }
         "binary_operator" => {
-            // defguard with `when` guard: binary_operator(call, when, guard_expr)
-            first_arg.named_child(0).filter(|n| n.kind() == "call")?
+            // A definition head may be wrapped in exactly one `when` guard
+            // (`f(x) when g`, bare `f when g`); any other operator is not a
+            // definition head, even when tree-sitter recovers it cleanly.
+            let operator = first_arg.child_by_field_name("operator")?;
+            if operator.kind() != "when" {
+                return None;
+            }
+            let left = first_arg.child_by_field_name("left")?;
+            match left.kind() {
+                "call" => left,
+                "identifier" => {
+                    return Some(bare_function(
+                        left,
+                        source,
+                        kind,
+                        visibility,
+                        call,
+                        byte_range(first_arg),
+                    ));
+                }
+                _ => return None,
+            }
         }
         _ => return None,
     };
 
-    let name_node = head_call.named_child(0)?;
-    if name_node.kind() != "identifier" {
-        return None;
-    }
-    let name = source[name_node.start_byte()..name_node.end_byte()].to_owned();
+    let name = call_identifier(head_call, source)?.to_owned();
 
-    // Arity: count named children of the inner arguments node.
-    let arity = head_call
-        .named_child(1)
-        .filter(|n| n.kind() == "arguments")
-        .map(|args_node| count_arity(args_node))
-        .unwrap_or(0);
+    // Arity: count the semantic parameters in the inner arguments node.
+    let arity = call_arguments(head_call).map(count_arity).unwrap_or(0);
 
     // head_span: the full function head span.
     //
     // For plain def/defp/defmacro/defmacrop (and defguard with a do block),
     // first_arg IS the call node, so head_span == the call node span.
     //
-    // For defguard/defguardp with a `when` guard, first_arg is the
-    // binary_operator wrapper (call `when` guard_expr). The scope doc's
-    // open question 2 resolves to: head_span covers the full
+    // For a `when` guard, first_arg is the binary_operator wrapper
+    // (head `when` guard_expr). head_span covers the full
     // `name(args) when guard_expr`, i.e. the outer binary_operator span.
     // head_call is still the inner call node and is used only for
     // name/arity extraction above.
@@ -439,13 +454,42 @@ fn try_extract_function(call: tree_sitter::Node<'_>, source: &str) -> Option<Fun
     })
 }
 
+/// Build the zero-arity [`FunctionDef`] for a bare-name head (`def a,
+/// do: 1`, `def a do...end`, `defguard g when guard`). `head_span` covers
+/// the whole head expression, including any `when` guard.
+fn bare_function(
+    name_node: tree_sitter::Node<'_>,
+    source: &str,
+    kind: FunctionKind,
+    visibility: Visibility,
+    call: tree_sitter::Node<'_>,
+    head_span: ByteRange,
+) -> FunctionDef {
+    FunctionDef {
+        name: source[name_node.start_byte()..name_node.end_byte()].to_owned(),
+        arity: 0,
+        kind,
+        visibility,
+        span: byte_range(call),
+        head_span,
+        body_span: call_do_block(call).map(do_block_body_span),
+        start_line: call.start_position().row as u32 + 1,
+        end_line: call.end_position().row as u32 + 1,
+    }
+}
+
 /// Count the number of syntactic parameters in an `arguments` node.
 ///
-/// Each named child counts as one parameter, regardless of whether it is a
-/// plain identifier or a `binary_operator` (default-argument form `x \\ v`).
+/// Each semantic named child counts as one parameter, regardless of whether
+/// it is a plain identifier or a `binary_operator` (default-argument form
+/// `x \\ v`). Grammar extras such as comments are not parameters and are
+/// skipped.
 fn count_arity(arguments: tree_sitter::Node<'_>) -> u32 {
     let mut cursor = arguments.walk();
-    arguments.named_children(&mut cursor).count() as u32
+    arguments
+        .named_children(&mut cursor)
+        .filter(|child| !child.is_extra())
+        .count() as u32
 }
 
 // ---------------------------------------------------------------------------
@@ -454,7 +498,7 @@ fn count_arity(arguments: tree_sitter::Node<'_>) -> u32 {
 
 fn try_extract_use(call: tree_sitter::Node<'_>, source: &str) -> Option<UseCall> {
     let arguments = call_arguments(call)?;
-    let module_node = arguments.named_child(0)?;
+    let module_node = first_argument(arguments)?;
     let module = extract_module_name(module_node, source)?;
     Some(UseCall {
         module,
@@ -473,7 +517,7 @@ fn extract_import(call: tree_sitter::Node<'_>, source: &str, import_calls: &mut 
     let Some(arguments) = call_arguments(call) else {
         return;
     };
-    let Some(first_arg) = arguments.named_child(0) else {
+    let Some(first_arg) = first_argument(arguments) else {
         return;
     };
 
@@ -513,7 +557,7 @@ fn extract_alias(call: tree_sitter::Node<'_>, source: &str, alias_calls: &mut Ve
     let Some(arguments) = call_arguments(call) else {
         return;
     };
-    let Some(first_arg) = arguments.named_child(0) else {
+    let Some(first_arg) = first_argument(arguments) else {
         return;
     };
 
@@ -525,7 +569,7 @@ fn extract_alias(call: tree_sitter::Node<'_>, source: &str, alias_calls: &mut Ve
             // Simple: `alias Foo.Bar` or `alias Foo, as: F`
             let module_text = &source[first_arg.start_byte()..first_arg.end_byte()];
             let module = ModuleName {
-                parts: module_text.split('.').map(|s| s.to_owned()).collect(),
+                parts: alias_parts(module_text),
             };
 
             // Check for `as:` keyword in the remaining arguments.
@@ -577,10 +621,10 @@ fn extract_as_alias(arguments: tree_sitter::Node<'_>, source: &str) -> Option<Mo
                     // Skip structurally incomplete pairs (tree-sitter error
                     // recovery can produce them) rather than aborting the scan
                     // -- a valid `as:` may come after a broken earlier pair.
-                    let Some(keyword_node) = pair.named_child(0) else {
+                    let Some(keyword_node) = pair.child_by_field_name("key") else {
                         continue;
                     };
-                    let Some(value_node) = pair.named_child(1) else {
+                    let Some(value_node) = pair.child_by_field_name("value") else {
                         continue;
                     };
                     let kw_text = &source[keyword_node.start_byte()..keyword_node.end_byte()];
@@ -588,7 +632,7 @@ fn extract_as_alias(arguments: tree_sitter::Node<'_>, source: &str) -> Option<Mo
                     if kw_text.trim_end() == "as:" && value_node.kind() == "alias" {
                         let alias_text = &source[value_node.start_byte()..value_node.end_byte()];
                         return Some(ModuleName {
-                            parts: alias_text.split('.').map(|s| s.to_owned()).collect(),
+                            parts: alias_parts(alias_text),
                         });
                     }
                 }
@@ -604,12 +648,12 @@ fn extract_as_alias(arguments: tree_sitter::Node<'_>, source: &str) -> Option<Mo
 /// Each `alias` child of the tuple produces one entry with path `Foo.X`.
 fn expand_multi_alias(dot: tree_sitter::Node<'_>, source: &str, alias_calls: &mut Vec<AliasCall>) {
     // First named child of dot is the prefix alias node.
-    let prefix_node = dot.named_child(0);
+    let prefix_node = dot.child_by_field_name("left");
     let prefix_text = match prefix_node {
         Some(n) if n.kind() == "alias" => &source[n.start_byte()..n.end_byte()],
         _ => return,
     };
-    let prefix_parts: Vec<String> = prefix_text.split('.').map(|s| s.to_owned()).collect();
+    let prefix_parts = alias_parts(prefix_text);
 
     // Find the tuple child.
     let mut cursor = dot.walk();
@@ -650,12 +694,12 @@ fn expand_multi_import(
     source: &str,
     import_calls: &mut Vec<ImportCall>,
 ) {
-    let prefix_node = dot.named_child(0);
+    let prefix_node = dot.child_by_field_name("left");
     let prefix_text = match prefix_node {
         Some(n) if n.kind() == "alias" => &source[n.start_byte()..n.end_byte()],
         _ => return,
     };
-    let prefix_parts: Vec<String> = prefix_text.split('.').map(|s| s.to_owned()).collect();
+    let prefix_parts = alias_parts(prefix_text);
 
     let mut cursor = dot.walk();
     let tuple = dot
@@ -689,12 +733,12 @@ fn expand_multi_require(
     source: &str,
     require_calls: &mut Vec<RequireCall>,
 ) {
-    let prefix_node = dot.named_child(0);
+    let prefix_node = dot.child_by_field_name("left");
     let prefix_text = match prefix_node {
         Some(n) if n.kind() == "alias" => &source[n.start_byte()..n.end_byte()],
         _ => return,
     };
-    let prefix_parts: Vec<String> = prefix_text.split('.').map(|s| s.to_owned()).collect();
+    let prefix_parts = alias_parts(prefix_text);
 
     let mut cursor = dot.walk();
     let tuple = dot
@@ -722,7 +766,7 @@ fn expand_multi_require(
 }
 
 fn expanded_module_parts(prefix_parts: &[String], suffix_text: &str) -> Vec<String> {
-    let suffix_parts = suffix_text.split('.');
+    let suffix_parts = suffix_text.split('.').map(str::trim);
     let mut parts = Vec::with_capacity(prefix_parts.len() + suffix_parts.clone().count());
     parts.extend(prefix_parts.iter().cloned());
     parts.extend(suffix_parts.map(str::to_owned));
@@ -746,7 +790,7 @@ fn extract_require(
     let Some(arguments) = call_arguments(call) else {
         return;
     };
-    let Some(first_arg) = arguments.named_child(0) else {
+    let Some(first_arg) = first_argument(arguments) else {
         return;
     };
 
@@ -758,7 +802,7 @@ fn extract_require(
             // Simple: `require Foo` or `require Foo, as: Bar`
             let module_text = &source[first_arg.start_byte()..first_arg.end_byte()];
             let module = ModuleName {
-                parts: module_text.split('.').map(|s| s.to_owned()).collect(),
+                parts: alias_parts(module_text),
             };
             let as_alias = extract_as_alias(arguments, source);
             require_calls.push(RequireCall {
@@ -797,9 +841,32 @@ fn extract_require(
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/// Extract the identifier text of a `call` node (the first named child).
+/// Split a dotted `alias` token into its path segments.
+///
+/// The grammar builds the whole dotted path as one `alias` token and
+/// permits whitespace around the separating dots (`A . B` is the alias
+/// `A.B`), mirroring Elixir's tokenizer, which skips horizontal trivia
+/// after a dot inside an alias. Trim each segment so callers see the
+/// whitespace-free path parts.
+fn alias_parts(text: &str) -> Vec<String> {
+    text.split('.').map(|part| part.trim().to_owned()).collect()
+}
+
+/// First semantic argument of an `arguments` node.
+///
+/// The grammar treats comments as named extras, so a comment before the
+/// first expression occupies that expression's named-child slot. Skip it;
+/// return `None` when the list holds no argument expression.
+fn first_argument(arguments: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut cursor = arguments.walk();
+    arguments
+        .named_children(&mut cursor)
+        .find(|child| !child.is_extra())
+}
+
+/// Extract the identifier text of a `call` node's `target` field.
 fn call_identifier<'a>(call: tree_sitter::Node<'_>, source: &'a str) -> Option<&'a str> {
-    let ident = call.named_child(0)?;
+    let ident = call.child_by_field_name("target")?;
     if ident.kind() == "identifier" {
         Some(&source[ident.start_byte()..ident.end_byte()])
     } else {
@@ -844,10 +911,10 @@ fn keyword_value<'a>(
         // Skip structurally incomplete pairs (tree-sitter error recovery can
         // produce them) rather than aborting -- a valid `do:` may follow a
         // broken earlier pair.
-        let Some(keyword_node) = pair.named_child(0) else {
+        let Some(keyword_node) = pair.child_by_field_name("key") else {
             continue;
         };
-        let Some(value_node) = pair.named_child(1) else {
+        let Some(value_node) = pair.child_by_field_name("value") else {
             continue;
         };
         let kw_text = &source[keyword_node.start_byte()..keyword_node.end_byte()];
@@ -886,14 +953,17 @@ fn do_block_body_span(do_block: tree_sitter::Node<'_>) -> ByteRange {
 /// Accepts three node kinds:
 ///
 /// - `"alias"` — an Elixir dotted path (`Foo.Bar`).  Split on '.' to get
-///   the parts.
+///   the parts; the grammar allows whitespace around the separating dots
+///   (`Foo . Bar`), so each part is trimmed.
 /// - `"atom"` — an unquoted Erlang-style module atom (`:lists`).  The `atom`
 ///   node text includes the leading colon; strip it and return a
 ///   single-segment name.
 /// - `"quoted_atom"` — a quoted Erlang-style module atom (`:"my-module"`).
 ///   tree-sitter-elixir emits this as a distinct named node kind from `atom`
-///   (`_atom -> choice(atom, quoted_atom)`); the inner value lives in a named
-///   `quoted_content` child.  Recover it as a single-segment name.
+///   (`_atom -> choice(atom, quoted_atom)`). Surface the raw inner spelling
+///   between the quotes, including escape sequences as written and empty
+///   atoms; an atom containing interpolation is a dynamic name and is
+///   skipped like any other non-literal name.
 ///
 /// Any other node kind returns `None` (non-literal name, silently skipped).
 fn extract_module_name(node: tree_sitter::Node<'_>, source: &str) -> Option<ModuleName> {
@@ -901,7 +971,7 @@ fn extract_module_name(node: tree_sitter::Node<'_>, source: &str) -> Option<Modu
         "alias" => {
             let text = &source[node.start_byte()..node.end_byte()];
             Some(ModuleName {
-                parts: text.split('.').map(|s| s.to_owned()).collect(),
+                parts: alias_parts(text),
             })
         }
         "atom" => {
@@ -913,19 +983,29 @@ fn extract_module_name(node: tree_sitter::Node<'_>, source: &str) -> Option<Modu
             })
         }
         "quoted_atom" => {
-            // `:"my-module"` -> quoted_atom(`:`, `"`, quoted_content, `"`).
-            // The atom value is the text of the named `quoted_content` child.
-            let mut cursor = node.walk();
-            let content = node
-                .named_children(&mut cursor)
-                .find(|n| n.kind() == "quoted_content")?;
-            let value = &source[content.start_byte()..content.end_byte()];
+            // `:"my-module"` -> quoted_atom(`:`, quoted_start `"`,
+            // quoted_content/escape_sequence..., quoted_end `"`).
+            if contains_interpolation(node) {
+                return None;
+            }
+            let start = node.child_by_field_name("quoted_start")?;
+            let end = node.child_by_field_name("quoted_end")?;
+            let value = &source[start.end_byte()..end.start_byte()];
             Some(ModuleName {
                 parts: vec![value.to_owned()],
             })
         }
         _ => None,
     }
+}
+
+/// Whether any descendant of `node` is an `interpolation` node.
+fn contains_interpolation(node: tree_sitter::Node<'_>) -> bool {
+    if node.kind() == "interpolation" {
+        return true;
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).any(contains_interpolation)
 }
 
 /// Convert a tree-sitter node's byte range to a `ByteRange`.
@@ -944,7 +1024,7 @@ fn probe_node(node: tree_sitter::Node<'_>, source: &str) -> bool {
     if node.kind() == "call"
         && is_defmodule_call(node, source)
         && let Some(arguments) = call_arguments(node)
-        && let Some(name_node) = arguments.named_child(0)
+        && let Some(name_node) = first_argument(arguments)
         && name_node.kind() == "alias"
     {
         return true;
