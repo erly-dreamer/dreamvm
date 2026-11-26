@@ -80,9 +80,10 @@ pub enum EprofScope {
 /// `{Module, Function, Arity}` with `'_'` allowed in any position.
 ///
 /// Use [`EprofPattern::ANY`] to match all MFAs (OTP's default behaviour).
-/// Use [`EprofPattern::module`] to restrict tracing to a single module;
-/// this is the recommended way to keep `profile_stop` + `analyze` fast
-/// on a real OTP node, since eprof only iterates traced MFAs.
+/// Use [`EprofPattern::module`] to restrict which functions accumulate
+/// call-time data (a smaller report). Note the pattern does not shrink
+/// `profile_stop`'s collection sweep, which visits every loaded module
+/// regardless.
 ///
 /// References (OTP `tools/eprof.erl`):
 /// - `?default_pattern` (line 66): `{'_','_','_'}`.
@@ -119,9 +120,10 @@ impl EprofPattern {
     /// Match all MFAs: `{'_', '_', '_'}`.
     ///
     /// This is OTP's default pattern (`?default_pattern` in `eprof.erl`).
-    /// On a real OTP node with hundreds of loaded modules it causes
-    /// `profile_stop` + `analyze` to iterate every module's MFAs; prefer
-    /// [`module`] or [`mfa`] to restrict the scan.
+    /// It instruments every MFA on the peer, so the report covers every
+    /// function that ran. It does not change `profile_stop`'s sweep,
+    /// which visits every loaded module for any pattern; prefer
+    /// [`module`] or [`mfa`] to keep the report focused.
     ///
     /// [`module`]: EprofPattern::module
     /// [`mfa`]: EprofPattern::mfa
@@ -133,9 +135,14 @@ impl EprofPattern {
 
     /// Restrict tracing to all functions in a single module: `{Mod, '_', '_'}`.
     ///
-    /// This is the recommended pattern for real-OTP usage: only MFAs in
-    /// `module` are instrumented, so `profile_stop` and `analyze` complete
-    /// quickly regardless of how many modules are loaded on the peer.
+    /// The pattern only narrows which functions accumulate call-time
+    /// data (a smaller report). The `profile_stop` collection sweep is
+    /// unaffected: OTP's `collect_bpd/0` walks every loaded module and
+    /// queries `trace_info` per MFA regardless of pattern, and `analyze`
+    /// then formats whichever functions were actually called. Prefer
+    /// this pattern to keep the report focused; use the
+    /// `stop_profiling_with_timeout` variants to budget the sweep on
+    /// peers with many loaded modules.
     pub fn module(name: Atom) -> Self {
         Self {
             module: PatternPart::Atom(name),

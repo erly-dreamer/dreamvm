@@ -83,9 +83,11 @@ pub enum EprofTokioClientError {
     /// The `file:read_file/1` reply was `{ok, Binary}` but the binary
     /// is not valid UTF-8.
     ///
-    /// eprof writes its analysis output via `io:format` which uses the
-    /// VM's default encoding. On a correctly-configured OTP node this is
-    /// always valid UTF-8; if it is not, the log content is unusable.
+    /// eprof opens the report file with an explicit `{encoding, utf8}`
+    /// option (`eprof.erl` `logfile` handler) and formats the analysis
+    /// into it, so the bytes should be UTF-8. This client-side check
+    /// remains an independent validation of what `file:read_file/1`
+    /// returned; if it is not valid UTF-8, the log content is unusable.
     #[error("eprof log is not valid UTF-8")]
     FileReadUtf8,
 

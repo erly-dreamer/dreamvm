@@ -26,12 +26,15 @@
 //!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).await?;
 //!
-//! // Sample: profile the `rex` registered process, restrict tracing to
-//! // a single module so stop_profiling + analyze stay fast on the peer.
-//! let rex = Atom::known("rex");
+//! // Sample: profile the `rex` registered process while it serves rpc
+//! // traffic. `rex` is the registered name of the rpc gen_server; its
+//! // functions live in the `rpc` module, so the pattern filters on
+//! // `rpc` (the registered name is not a module). The report lists
+//! // `rpc` calls served during the window; drive some rpc traffic from
+//! // another client to collect rows.
 //! let analysis = client.sample(
-//!     &EprofScope::Named(vec![rex.clone()]),
-//!     &EprofPattern::module(rex),
+//!     &EprofScope::Named(vec![Atom::known("rex")]),
+//!     &EprofPattern::module(Atom::known("rpc")),
 //!     Duration::from_millis(200),
 //! ).await?;
 //! let (total_calls, total_us) = analysis.totals();
@@ -96,10 +99,12 @@
 //! the peer-side eprof gen_server with an in-flight request that will
 //! eventually time out.
 //!
-//! `stop_profiling` and `analyze` walk every traced MFA across every
-//! loaded module on the peer, so they use a longer per-call deadline
-//! ([`ANALYZE_RPC_TIMEOUT`], 30s) than the other calls. Use the
-//! `_with_timeout` variants on nodes with thousands of loaded modules.
+//! `stop_profiling`'s collection sweep visits every loaded module on
+//! the peer (`trace_info` per MFA, whatever the pattern was), and
+//! `analyze` formats the collected table; both use a longer per-call
+//! deadline ([`ANALYZE_RPC_TIMEOUT`], 30s) than the other calls. Use
+//! the `_with_timeout` variants on nodes with thousands of loaded
+//! modules.
 mod client;
 mod error;
 

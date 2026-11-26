@@ -244,7 +244,10 @@ pub fn encode_analyze_procs_call() -> RpcEnvelope {
 
 /// Encode a `file:delete(Path)` RPC envelope.
 ///
-/// Removes the temp file after parsing. Errors are ignored (best-effort).
+/// Request builder only: the caller sends the envelope after collecting
+/// the report and ignores the reply (best-effort cleanup). OTP's
+/// `file:delete/1` returns `ok` or `{error, Reason}` on its own; the
+/// deletion result is never inspected here.
 pub fn encode_delete_file_call(file_path: &[u8]) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("file"),

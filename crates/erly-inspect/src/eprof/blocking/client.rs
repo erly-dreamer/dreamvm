@@ -272,9 +272,11 @@ impl<A: Adapter> EprofClient<A> {
     ///
     /// Optional before `start_profiling`; `start_profiling` calls this
     /// implicitly (mirroring OTP's `start_internal()` in
-    /// `eprof:start_profiling/3`).  Call it explicitly before `log` if the
-    /// log path must be set before any profiling call, or as a no-op
-    /// liveness check.  Returns `Ok(())` when the server started or was
+    /// `eprof:start_profiling/3`). Call it explicitly before `log` if
+    /// the log path must be set before any profiling call. This call
+    /// starts the singleton server when it is absent, so it mutates
+    /// peer state; use [`probe`] for a liveness check that starts
+    /// nothing. Returns `Ok(())` when the server started or was
     /// already running.
     ///
     /// OTP returns `{ok, Pid}` on fresh start or
@@ -282,6 +284,8 @@ impl<A: Adapter> EprofClient<A> {
     /// indicate the server is available.
     ///
     /// Reference: `eprof.erl` `start/0` (line 92).
+    ///
+    /// [`probe`]: EprofClient::probe
     pub fn start(&mut self) -> Result<(), EprofClientError> {
         let reply = self.0.run_rpc(encode_eprof_start_call())?;
         extract_start_reply(reply).map(|_| ())
@@ -394,22 +398,17 @@ impl<A: Adapter> EprofClient<A> {
     /// retrieved via `file:read_file/1`. Returns `NothingToAnalyze` when
     /// eprof reports no data (no traced function was called).
     ///
-    /// The temp file is deleted after a successful parse. Deletion
-    /// errors are ignored (best-effort cleanup).
+    /// Cleanup is a best-effort deletion attempt, not a guarantee: once
+    /// the analysis RPC succeeds and reports data, a separate
+    /// `file:read_file/1` RPC retrieves the report and a `file:delete/1`
+    /// RPC is sent right after it (before any read, UTF-8, or parse
+    /// error is raised), with the deletion reply ignored. An analysis
+    /// RPC error or a `NothingToAnalyze` reply returns before the
+    /// read/delete leg, leaving any existing file in place.
     ///
     /// Reference: `eprof.erl` `analyze/2` (line 145).
     pub fn analyze(&mut self) -> Result<EprofAnalysis, EprofClientError> {
-        // analyze walks the per-MFA Bpd table collected by stop_profiling
-        // and writes the full report to the log file. Use the longer
-        // ANALYZE_RPC_TIMEOUT for the same reason stop_profiling does.
-        let reply = self
-            .0
-            .run_rpc_with_timeout(encode_analyze_call(), ANALYZE_RPC_TIMEOUT)?;
-        let analyzed = extract_analyze_reply(reply)?;
-        if !analyzed {
-            return Err(EprofClientError::NothingToAnalyze);
-        }
-        self.read_and_parse_log(EprofMode::Total)
+        self.analyze_inner(EprofMode::Total, ANALYZE_RPC_TIMEOUT)
     }
 
     /// Collect per-process call-time data via `eprof:analyze(procs, [])`,
@@ -422,20 +421,14 @@ impl<A: Adapter> EprofClient<A> {
     ///
     /// Must be called after `stop_profiling` and `log`. Returns
     /// `NothingToAnalyze` when eprof reports no data. The temp file is
-    /// deleted after a successful parse (best-effort cleanup).
+    /// deleted by a best-effort `file:delete/1` RPC sent after the read
+    /// attempt (see [`analyze`]).
     ///
     /// [`analyze`]: EprofClient::analyze
     ///
     /// Reference: `eprof.erl` `analyze/2` (line 145).
     pub fn analyze_procs(&mut self) -> Result<EprofAnalysis, EprofClientError> {
-        let reply = self
-            .0
-            .run_rpc_with_timeout(encode_analyze_procs_call(), ANALYZE_RPC_TIMEOUT)?;
-        let analyzed = extract_analyze_reply(reply)?;
-        if !analyzed {
-            return Err(EprofClientError::NothingToAnalyze);
-        }
-        self.read_and_parse_log(EprofMode::Procs)
+        self.analyze_inner(EprofMode::Procs, ANALYZE_RPC_TIMEOUT)
     }
 
     /// Stop call-time tracing with an explicit per-call timeout.
@@ -467,17 +460,22 @@ impl<A: Adapter> EprofClient<A> {
         extract_stop_profiling_reply(reply)
     }
 
-    /// Collect call-time data with an explicit per-call timeout.
+    /// Collect call-time data with an explicit timeout for the
+    /// `eprof:analyze/2` RPC.
     ///
-    /// Equivalent to [`analyze`] but uses `timeout` instead of
-    /// [`ANALYZE_RPC_TIMEOUT`].
+    /// Equivalent to [`analyze`] but passes `timeout` to the analysis
+    /// round-trip instead of [`ANALYZE_RPC_TIMEOUT`]. Only the analysis
+    /// command is timed: the follow-up `file:read_file/1` and
+    /// `file:delete/1` calls use their own default budgets, and UTF-8
+    /// validation plus parsing run locally outside `timeout`.
     ///
     /// ## When to use this
     ///
-    /// `eprof:analyze/2` walks the per-MFA `Bpd` table collected by
+    /// `eprof:analyze/2` formats the per-MFA `Bpd` table collected by
     /// `stop_profiling` and writes the full report to the log file. The
-    /// same module-count scaling applies: on nodes with thousands of loaded
-    /// modules the 30s safe-default can be insufficient.
+    /// same module-count scaling as the stop pass applies: on nodes with
+    /// thousands of loaded modules the 30s safe-default can be
+    /// insufficient.
     ///
     /// Set `timeout` generously for the same reason as
     /// [`stop_profiling_with_timeout`]: over-budget is preferable to
@@ -489,25 +487,20 @@ impl<A: Adapter> EprofClient<A> {
         &mut self,
         timeout: Duration,
     ) -> Result<EprofAnalysis, EprofClientError> {
-        let reply = self
-            .0
-            .run_rpc_with_timeout(encode_analyze_call(), timeout)?;
-        let analyzed = extract_analyze_reply(reply)?;
-        if !analyzed {
-            return Err(EprofClientError::NothingToAnalyze);
-        }
-        self.read_and_parse_log(EprofMode::Total)
+        self.analyze_inner(EprofMode::Total, timeout)
     }
 
-    /// Collect per-process call-time data with an explicit per-call timeout.
+    /// Collect per-process call-time data with an explicit timeout for
+    /// the `eprof:analyze/2` RPC.
     ///
-    /// Equivalent to [`analyze_procs`] but uses `timeout` instead of
-    /// [`ANALYZE_RPC_TIMEOUT`].
+    /// Equivalent to [`analyze_procs`] with `timeout` applied to the
+    /// analysis round-trip only; the file read/delete legs and local
+    /// parsing keep their default budgets (see [`analyze_with_timeout`]).
     ///
     /// ## When to use this
     ///
     /// Same scaling concern as [`analyze_with_timeout`]: `eprof:analyze/2`
-    /// in procs mode iterates the same per-MFA table and is equally
+    /// in procs mode formats the same per-MFA table and is equally
     /// affected by module count. Set `timeout` generously.
     ///
     /// [`analyze_procs`]: EprofClient::analyze_procs
@@ -516,24 +509,24 @@ impl<A: Adapter> EprofClient<A> {
         &mut self,
         timeout: Duration,
     ) -> Result<EprofAnalysis, EprofClientError> {
-        let reply = self
-            .0
-            .run_rpc_with_timeout(encode_analyze_procs_call(), timeout)?;
-        let analyzed = extract_analyze_reply(reply)?;
-        if !analyzed {
-            return Err(EprofClientError::NothingToAnalyze);
-        }
-        self.read_and_parse_log(EprofMode::Procs)
+        self.analyze_inner(EprofMode::Procs, timeout)
     }
 
     /// Stop the eprof gen_server via `eprof:stop/0`.
     ///
     /// Returns `Ok(())` when the server acknowledged the stop
     /// (`stopped` atom). After this call the server is no longer
-    /// running; subsequent `start_profiling` calls require `start`
-    /// to be called again.
+    /// running. [`start_profiling`] restarts the singleton itself (it
+    /// issues `eprof:start/0` first, mirroring OTP's `start_internal()`
+    /// in `eprof:start_profiling/3`), so an explicit [`start`] is not
+    /// required before the next profile; use [`probe`] for a liveness
+    /// check that does not start the profiler.
     ///
     /// Reference: `eprof.erl` `stop/0` (line 97).
+    ///
+    /// [`start`]: EprofClient::start
+    /// [`start_profiling`]: EprofClient::start_profiling
+    /// [`probe`]: EprofClient::probe
     pub fn stop(&mut self) -> Result<(), EprofClientError> {
         let reply = self.0.run_rpc(encode_eprof_stop_call())?;
         extract_stopped_reply(reply)
@@ -557,14 +550,18 @@ impl<A: Adapter> EprofClient<A> {
     /// 8. Parse locally via `erly_trace::eprof::parse`.
     /// 9. `eprof:stop/0`                           - shut down the gen_server.
     ///
-    /// `pattern` restricts which MFAs are instrumented. Use
-    /// [`EprofPattern::module`] to scope to a single module and keep
-    /// `stop_profiling` + `analyze` fast on a real OTP node.
-    /// [`EprofPattern::ANY`] matches all MFAs (OTP's default) but causes
-    /// the post-profiling sweep to iterate every loaded module.
+    /// `pattern` restricts which MFAs are instrumented (smaller
+    /// instrumented set, smaller report). It does not speed up the stop
+    /// sweep: `stop_profiling`'s `collect_bpd` pass walks every loaded
+    /// module regardless of pattern, so on large nodes prefer
+    /// [`stop_profiling_with_timeout`] for the fine-grained control.
+    /// [`EprofPattern::ANY`] matches all MFAs (OTP's default) and makes
+    /// the report itself cover every instrumented function.
     ///
-    /// The remote BEAM blocks for `duration` during the sleep step; the
-    /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
+    /// The sleep step runs `timer:sleep/1` in a remote `rex` worker
+    /// process: only that process suspends for `duration` while the rest
+    /// of the node keeps running and accumulating call-time data. The
+    /// per-call RPC timeout for that leg is `DEFAULT_RPC_TIMEOUT +
     /// duration` so the deadline is not exhausted by the window itself.
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
@@ -587,6 +584,8 @@ impl<A: Adapter> EprofClient<A> {
     /// operator's active session, so its server and output handle are left
     /// untouched. The first failure is returned; cleanup errors are
     /// dropped.
+    ///
+    /// [`stop_profiling_with_timeout`]: EprofClient::stop_profiling_with_timeout
     pub fn sample(
         &mut self,
         scope: &EprofScope,
@@ -714,11 +713,13 @@ impl<A: Adapter> EprofClient<A> {
         };
 
         // Step 6+7+8: analyze, read file, parse -- only if the sleep
-        // succeeded and this sample holds a collection receipt.
+        // succeeded and this sample holds a collection receipt. On
+        // NothingToAnalyze the report file never received content; the
+        // error-path delete below removes the empty file.
         let result = match sleep_ok {
             Err(e) => Err(e),
             Ok(()) => match stop_prof_result {
-                Ok(()) => self.analyze_and_collect(),
+                Ok(()) => self.analyze_inner(EprofMode::Total, ANALYZE_RPC_TIMEOUT),
                 Err(e) => Err(e),
             },
         };
@@ -738,25 +739,30 @@ impl<A: Adapter> EprofClient<A> {
     // Internal helpers
     // -------------------------------------------------------------------------
 
-    /// Issue `eprof:analyze(total, [])` and collect the result.
+    /// Issue the `eprof:analyze/2` RPC for `mode`, check the
+    /// acknowledgement, then retrieve and parse the report.
     ///
-    /// Combines the analyze RPC, file:read_file retrieval, and local parse
-    /// into one operation. Does not call stop/0.
-    fn analyze_and_collect(&mut self) -> Result<EprofAnalysis, EprofClientError> {
-        // ANALYZE_RPC_TIMEOUT for the same reason as the public analyze().
-        let reply = self
-            .0
-            .run_rpc_with_timeout(encode_analyze_call(), ANALYZE_RPC_TIMEOUT)?;
-        let analyzed = extract_analyze_reply(reply)?;
-        if !analyzed {
-            // The report file was opened by `eprof:log/1` but analyze wrote
-            // nothing into it; delete it so the peer's temp directory does
-            // not accumulate empty report files.
-            let path = self.log_path();
-            let _ = self.0.run_rpc(encode_delete_file_call(path.as_bytes()));
+    /// Shared by the public `analyze*` methods and the `sample` helper;
+    /// does not call stop/0.
+    ///
+    /// `timeout` covers only the analysis round-trip. The analysis
+    /// formats the per-MFA `Bpd` table collected by stop_profiling and
+    /// writes the report to the log file, so it scales with the peer's
+    /// module count; callers on large nodes pass a generous timeout.
+    fn analyze_inner(
+        &mut self,
+        mode: EprofMode,
+        timeout: Duration,
+    ) -> Result<EprofAnalysis, EprofClientError> {
+        let env = match mode {
+            EprofMode::Total => encode_analyze_call(),
+            EprofMode::Procs => encode_analyze_procs_call(),
+        };
+        let reply = self.0.run_rpc_with_timeout(env, timeout)?;
+        if !extract_analyze_reply(reply)? {
             return Err(EprofClientError::NothingToAnalyze);
         }
-        self.read_and_parse_log(EprofMode::Total)
+        self.read_and_parse_log(mode)
     }
 
     /// Retrieve the per-instance temp log file and parse it.
