@@ -310,19 +310,7 @@ impl ProcessExitCleanup for EmbeddedMaterializationStore {
 }
 
 /// The cached, parsed-once ZIP reader over a primary archive.
-type CachedPrimaryArchive = zip::ZipArchive<Cursor<PrimaryArchiveBytes>>;
-
-#[derive(Clone)]
-struct PrimaryArchiveBytes {
-    bytes: Arc<[u8]>,
-    start: usize,
-}
-
-impl AsRef<[u8]> for PrimaryArchiveBytes {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes[self.start..]
-    }
-}
+type CachedPrimaryArchive = zip::ZipArchive<Cursor<Arc<[u8]>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedPrimaryArchiveError {
@@ -354,11 +342,12 @@ impl PrimaryArchive {
     }
 
     fn parse_source_archive(&self) -> Result<CachedPrimaryArchive, CachedPrimaryArchiveError> {
-        let start = find_zip_start(&self.bytes).unwrap_or(0);
-        let cursor = Cursor::new(PrimaryArchiveBytes {
-            bytes: Arc::clone(&self.bytes),
-            start,
-        });
+        // The ZIP reader owns the framing: it locates the central directory
+        // by scanning backward for the end-of-central-directory record and
+        // derives the archive offset from it, so an escript header before
+        // the ZIP is ignored and an otherwise valid empty ZIP (end record
+        // only, whatever its comment holds) is read in place.
+        let cursor = Cursor::new(Arc::clone(&self.bytes));
         zip::ZipArchive::new(cursor).map_err(|error| {
             let kind = match &error {
                 zip::result::ZipError::Io(error) => ModuleReadErrorKind::Io(error.kind()),
@@ -737,13 +726,14 @@ impl CodePath {
     ///
     /// `archive_path` is the absolute path to the escript file; `bytes` is the
     /// raw file content (an escript header optionally followed by the ZIP).
-    /// The archive locates its own ZIP start inside these bytes -- the first
-    /// `PK\x03\x04` local-file-header signature, or offset 0 when none exists
-    /// -- and lazily parses and caches the central directory, shared by every
-    /// later lookup on this code path and its clones.
+    /// The ZIP reader locates the central directory on its own and derives
+    /// the archive offset from it, so the leading header needs no local
+    /// framing knowledge and an archive without any member entry is still a
+    /// valid, empty archive. The parsed directory is cached and shared by
+    /// every later lookup on this code path and its clones.
     ///
-    /// Mirrors OTP's `erl_prim_loader:prim_set_primary_archive/5`, which stores
-    /// the open `PrimZip` handle keyed by the archive file path.
+    /// Mirrors OTP's `erl_prim_loader:prim_set_primary_archive/5`, which
+    /// stores the open `PrimZip` handle keyed by the archive file path.
     pub fn set_primary_archive(&mut self, archive_path: PathBuf, bytes: Vec<u8>) {
         self.primary_archive = Some(PrimaryArchive::new(archive_path, Arc::from(bytes)));
     }
@@ -993,10 +983,10 @@ impl CodePath {
     /// by taking the last directory component (or its parent if the basename is
     /// `ebin`) and discarding everything from the first hyphen onward. The
     /// first matching entry is replaced; if none match, `new_dir` is appended.
-    /// The Rust helper always applies and returns unit -- OTP's
-    /// `code:replace_path/1` boolean distinguishing replace from append
-    /// belongs to that interface. Callers should validate `new_dir` exists
-    /// before calling.
+    /// Both outcomes apply and report success, as OTP's
+    /// `code_server:replace_path1/7` returns `true` whether it replaced an
+    /// entry or appended. Callers should validate `new_dir` exists before
+    /// calling.
     pub fn replace_path(&mut self, name: &str, new_dir: impl Into<PathBuf>) {
         let new_dir = new_dir.into();
         for entry in self.dirs.iter_mut() {
@@ -1195,12 +1185,13 @@ impl CodePath {
     ///
     /// `module_name` names a bare module (no `/` or `\`) and resolves as
     /// `<dir>/<module>.beam` on every entry. A name containing a path
-    /// separator is consumed as an explicit target instead: embedded and
-    /// `.ez` archives resolve it relative to each entry's archive root, while
-    /// host filesystem targets are used verbatim (an absolute name ignores
-    /// the directory it is joined to). Runner inspection and host code
-    /// resolution pass canonical atom names; the explicit-path form is for
-    /// path-oriented callers.
+    /// separator resolves as a nested `.beam` target instead: it is joined
+    /// below each path entry for host, `.ez`, and primary-archive reads, and
+    /// embedded archives treat it as a relative in-archive path whose
+    /// segments must be non-empty and may not be `.`, `..`, or contain `\`.
+    /// An absolute or backslash name is therefore served only from the host
+    /// filesystem, verbatim. Runner inspection and host code resolution pass
+    /// canonical atom names; the nested form is for path-oriented callers.
     ///
     /// # Errors
     ///
@@ -1881,15 +1872,6 @@ fn remember_first_error(slot: &mut Option<ModuleReadError>, error: ModuleReadErr
 /// occurrence of the magic to skip the escript preamble.
 ///
 /// Returns `None` only if the magic is not present (non-ZIP input).
-/// Locate the start of the ZIP data within a byte slice: the first
-/// `PK\x03\x04` local-file-header signature. Returns `None` when the slice
-/// has no member entry (callers then assume the ZIP starts at offset 0).
-fn find_zip_start(bytes: &[u8]) -> Option<usize> {
-    // ZIP local-file header magic: PK\x03\x04
-    let magic = b"PK\x03\x04";
-    bytes.windows(magic.len()).position(|w| w == magic)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2473,6 +2455,35 @@ mod tests {
         assert_eq!(
             path.resolve_module(&absolute_module).unwrap(),
             Some(ResolvedModule::raw(host, b"host beam".to_vec()))
+        );
+    }
+
+    #[test]
+    fn empty_primary_archive_with_local_header_magic_in_its_comment_parses() {
+        // A memberless archive is just its end-of-central-directory record.
+        // Its comment here carries the `PK\x03\x04` local-file-header magic,
+        // which no framing scan may mistake for the archive start.
+        let comment = b"PK\x03\x04trailing";
+        let mut empty_zip = Vec::new();
+        empty_zip.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
+        empty_zip.extend_from_slice(&0_u16.to_le_bytes()); // disk number
+        empty_zip.extend_from_slice(&0_u16.to_le_bytes()); // central dir disk
+        empty_zip.extend_from_slice(&0_u16.to_le_bytes()); // entries on disk
+        empty_zip.extend_from_slice(&0_u16.to_le_bytes()); // total entries
+        empty_zip.extend_from_slice(&0_u32.to_le_bytes()); // central dir size
+        empty_zip.extend_from_slice(&0_u32.to_le_bytes()); // central dir offset
+        empty_zip.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        empty_zip.extend_from_slice(comment);
+        let archive = PathBuf::from("/__dream_empty_escript__");
+        let mut path = CodePath::new();
+        path.set_primary_archive(archive.clone(), empty_zip);
+        path.add_pathz(archive.join("ebin"));
+
+        // The archive opens cleanly and simply holds no modules.
+        assert_eq!(
+            path.resolve_module(&atom("absent")).unwrap(),
+            None,
+            "an empty primary archive parses and serves no module"
         );
     }
 
