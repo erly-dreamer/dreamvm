@@ -148,11 +148,17 @@ pub const FAULT_MAX_HEAP_KILLED: u32 = 111;
 pub struct Reg16(pub u16);
 
 impl Reg16 {
+    /// Packs an X register. `idx` is masked to 15 bits; the loader rejects
+    /// registers at or above [`MAX_X_REGS`] before packing, so a producer must
+    /// bound the index the same way.
     #[inline(always)]
     pub const fn x(idx: u16) -> Self {
         Self((idx & 0x7FFF) << 1)
     }
 
+    /// Packs a Y register. `idx` is masked to 15 bits; the loader rejects
+    /// registers at or above its `MAX_Y_REGS` bound before packing, so a
+    /// producer must bound the index the same way.
     #[inline(always)]
     pub const fn y(idx: u16) -> Self {
         Self(((idx & 0x7FFF) << 1) | 1)
@@ -169,7 +175,7 @@ impl Reg16 {
     }
 }
 
-/// 16-bit compact operand descriptor (`07-otp29-opcode-lowering-and-crate-apis.md`):
+/// 16-bit compact operand descriptor:
 /// `bits 0..2` kind (`00 = XReg`, `01 = YReg`, `10 = SmallImm14`, `11 = LiteralIdx14`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
 #[repr(transparent)]
@@ -194,11 +200,18 @@ impl Op16 {
         Self(((idx & 0x3FFF) << 2) | 0b01)
     }
 
+    /// Packs a small immediate. Only values in [`Self::SMALL14_MIN`]
+    /// ..=[`Self::SMALL14_MAX`] round-trip through [`Self::as_signed_i14`];
+    /// other values are masked, so the producer must range-check first (the
+    /// loader does before encoding).
     #[inline(always)]
     pub const fn small_imm14(val: i16) -> Self {
         Self((((val as u16) & 0x3FFF) << 2) | 0b10)
     }
 
+    /// Packs a literal-table index. `idx` is masked to 14 bits; the loader
+    /// rejects indices at or above `0x4000` (tables exceeding `16,384` entries)
+    /// before packing, so a producer must bound `idx < 0x4000` the same way.
     #[inline(always)]
     pub const fn literal_idx14(idx: u16) -> Self {
         Self(((idx & 0x3FFF) << 2) | 0b11)
@@ -470,6 +483,10 @@ impl Insn {
     }
 
     /// Canonical 2-operand 16-bit + 24-bit target PC format (`a16`, `b16`, `pc24`).
+    /// `pc24` is truncated to its low 24 bits: producers must bound resolved PCs
+    /// below the reserved sentinel range first (`NO_FAIL_PC24`, and
+    /// [`BS_START_PC24_RESUME`] on [`Opcode::BBsStartMatch4`]); the loader does
+    /// so before every packing site.
     #[inline(always)]
     pub const fn pack_ab_pc24(op: Opcode, a16: u16, b16: u16, pc24: u32) -> Self {
         let hi8 = ((pc24 >> 16) & 0xFF) as u8;
@@ -873,12 +890,20 @@ impl MapKeyIC {
     }
 }
 
-/// 16-byte direct BIF inline cache (`arity_and_name_hash`, `resolved_bif_table_slot`).
+/// Cold initial `resolved_slot` state of [`BifIC`]: no resolution attempt yet.
 pub const BIF_IC_UNRESOLVED: u64 = u64::MAX;
+/// Cached negative resolution: the name is not in `CoreBifRegistry`.
 pub const BIF_IC_NOT_FOUND: u64 = u64::MAX - 1;
+/// Cached resolution: the call site resolves to a host NIF interception.
 pub const BIF_IC_HOST_INTERCEPT: u64 = u64::MAX - 2;
+/// Cached negative resolution: the callee is pure BEAM code with no BIF slot.
 pub const BIF_IC_PURE_BEAM: u64 = u64::MAX - 3;
 
+/// 16-byte direct BIF inline cache (`arity_and_name_hash`, `resolved_bif_table_slot`).
+///
+/// `resolved_slot` holds a `CORE_BIF_TABLE` slot index once resolved positively,
+/// one of the `BIF_IC_*` resolution states otherwise, and [`BIF_IC_UNRESOLVED`]
+/// until the first call probes it.
 #[repr(C)]
 pub struct BifIC {
     pub arity_and_name: u64,
@@ -1948,12 +1973,18 @@ pub enum JitTierClaim {
     Function(usize),
 }
 
-/// Lock-free per-function JIT warmup & tier-up slot (`08-cranelift-full-coverage-jit-spec.md` §4.1).
+/// Lock-free per-function JIT warmup and tier-up slot: one slot per function of
+/// a module, indexed alongside the function directory and its fast-entry table.
+/// A scheduler thread warms `state` toward the claim threshold
+/// [`JIT_FUNC_WARMUP_HOTNESS`], a tier-up claims the function
+/// ([`JitTierClaim`]), and publication stores the RX entry.
 #[repr(C)]
 pub struct FuncJitSlot {
     /// `0..=7`: small-module warmup count; `8`: ready to claim; `9`: compiling; `10`: RX ready; `0xFF`: refused.
     state: AtomicU8,
-    /// Cached `functions` sort order on slot 0 (`0`: unchecked, `1`: sorted, `2`: unsorted).
+    /// Cached sort order of the module's function directory, kept on slot `0`
+    /// (`0`: unchecked, `1`: sorted by both `func_info_pc` and `entry_pc`, `2`:
+    /// unsorted), populated on the first directory lookup.
     sorted_cache: AtomicU8,
     _pad: [u8; 2],
     /// Per-function hotness counter (entries + loop backedges) for per-function tier-up.
@@ -2028,8 +2059,16 @@ pub struct CatchFrame {
     pub y_stack_depth: u32,
 }
 
-/// Atomic invalidation counter owned by a module slot.
-/// The code server uses zero in its generation index to invalidate inactive exports.
+/// Atomic invalidation counter shared by the code server's module generations.
+///
+/// The generation index stores zero where a module has no current code or only
+/// a pending load, so every published generation carries a nonzero epoch and a
+/// stale cached epoch stops matching after a delete or reload
+/// (delete-and-reinstall bumps the counter for each transition).
+/// [`ModuleEpoch::default`] starts at `1`, [`ModuleEpoch::new`] accepts any
+/// start, and [`ModuleEpoch::bump`] never returns zero: a `u64` wrap skips it.
+/// The practical assumption is that the counter never wraps within a VM's
+/// lifetime; a wrap would reuse values but keep the zero sentinel intact.
 pub struct ModuleEpoch {
     counter: AtomicU64,
 }
@@ -2497,6 +2536,8 @@ pub struct CodeModule {
     pub export_ics: Box<[ExportIC], OriginAlloc<Code>>,
     pub map_key_ics: Box<[MapKeyIC], OriginAlloc<Code>>,
     pub bif_ics: Box<[BifIC], OriginAlloc<Code>>,
+    /// Function directory for PC and entry lookups. Its sort order is cached on
+    /// first lookup, so callers must not mutate or reorder entries afterward.
     pub functions: Box<[FunctionDesc], OriginAlloc<Code>>,
     /// Export entry PCs by function atom and arity. This map uses the global allocator.
     pub exports: HashMap<(u32, u8), u32>,

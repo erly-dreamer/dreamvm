@@ -530,12 +530,14 @@ impl std::fmt::Debug for EmbeddedArchive {
 }
 
 impl PartialEq for EmbeddedArchive {
-    /// Identity comparison: two handles are equal when they share the same
-    /// `Arc` allocation. The embedded blob is process-global and never mutated,
-    /// so pointer identity is the meaningful equality (and avoids comparing tens
-    /// of megabytes). Distinct allocations carrying the same bytes compare
-    /// unequal, which is acceptable since the runtime constructs exactly one
-    /// handle.
+    /// Identity comparison: two handles are equal when they name the same root
+    /// and share the same blob `Arc` allocation. The blob is immutable, so
+    /// pointer identity is the meaningful equality and avoids comparing tens of
+    /// megabytes. Clones of one handle compare equal; distinct allocations
+    /// carrying the same bytes compare unequal. That fits both the standard
+    /// embedded bundles (one handle built once, shared by cloning) and
+    /// coexisting host-constructed archives, which are distinct handles even
+    /// over identical bytes.
     fn eq(&self, other: &Self) -> bool {
         self.root == other.root && Arc::ptr_eq(&self.blob, &other.blob)
     }
@@ -741,13 +743,18 @@ impl EmbeddedArchive {
 
     /// Read the `.beam` bytes for `module` under the virtual code-path entry
     /// `dir`, borrowing directly from the archive slice when stored uncompressed.
+    ///
+    /// `None` covers every miss the typed resolver reports: `dir` not under
+    /// this archive's root, an absent entry, and also an unreadable archive,
+    /// a failed checksum, or a poisoned shared reader. This convenience API
+    /// does not distinguish absent entries from unusable bytes.
     pub fn read_module_cow<'a>(&'a self, dir: &Path, module: &str) -> Option<Cow<'a, [u8]>> {
         self.resolve_module_cow(dir, module).ok().flatten()
     }
 
     /// Read the `.beam` bytes for `module` under the virtual code-path entry
-    /// `dir`, or `None` if `dir` is not an embedded virtual dir or the module is
-    /// absent.
+    /// `dir`, or `None` per [`Self::read_module_cow`] (absent entries and read
+    /// failures both erase to `None`).
     ///
     /// `dir` is a code-path entry such as
     /// `<EMBEDDED_OTP_ROOT>/lib/kernel-11.0.1/ebin`; the in-archive entry is
@@ -918,6 +925,11 @@ impl EmbeddedArchive {
 
     /// Read an arbitrary file (e.g. a `.app` resource or a `.boot` script) at
     /// the virtual path `path`, borrowing zero-copy when stored uncompressed.
+    ///
+    /// `None` covers `path` not under this archive's root, an absent entry, a
+    /// directory entry, and read failures (unreadable archive, failed checksum,
+    /// poisoned shared reader); absence and unusable bytes are not
+    /// distinguished.
     pub fn read_file_cow<'a>(&'a self, path: &Path) -> Option<Cow<'a, [u8]>> {
         let rel = self.strip_root_cow(path)?;
         if rel.is_empty() {
@@ -940,8 +952,8 @@ impl EmbeddedArchive {
     }
 
     /// Read an arbitrary file (e.g. a `.app` resource or a `.boot` script) at
-    /// the virtual path `path`, or `None` if `path` is not under the embedded
-    /// root or the entry is absent.
+    /// the virtual path `path`, or `None` per [`Self::read_file_cow`] (absent
+    /// entries and read failures both erase to `None`).
     pub fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
         self.read_file_cow(path).map(Cow::into_owned)
     }
@@ -1029,6 +1041,16 @@ impl EmbeddedArchive {
 
     /// Strip the embedded-root prefix from `path`, borrowing directly on the
     /// common UTF-8 `/` path without `Path::components` iteration or allocation.
+    ///
+    /// Path-key contract: entry keys are UTF-8, `/`-separated, and never
+    /// contain a backslash, `NUL`, or an empty, `.`, or `..` component, because
+    /// index construction rejects them. The fast route matches clean UTF-8
+    /// `/`-separated caller paths literally. Otherwise, the fallback strips
+    /// `self.root` component-wise via [`Path::strip_prefix`], converts the
+    /// remainder with [`Path::to_string_lossy`] (replacing invalid UTF-8 bytes
+    /// with `U+FFFD`), and normalizes `\` to `/` (so a backslash in a caller
+    /// path always acts as a separator, and non-UTF-8 bytes only match a ZIP
+    /// key containing `U+FFFD` at the same position).
     #[inline]
     fn strip_root_cow<'a>(&self, path: &'a Path) -> Option<Cow<'a, str>> {
         if let Some(s) = path.to_str()

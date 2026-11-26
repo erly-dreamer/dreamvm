@@ -4254,6 +4254,15 @@ pub struct BeamModuleProjection {
 /// Validates and projects `.beam` structural chunks (`AtU8`, `ExpT`, `ImpT`, `LocT`, `Code`,
 /// `LitT`, `Attr`, `CInf`, `Line`, `Recs`) in canonical `loader_oracle.toml` format, and also
 /// verifies full `load_beam_module` lowering into `CodeModule`.
+///
+/// The oracle boundary is structural: module and function names, arities, entry
+/// labels, instruction counts, chunk tables, canonical literal text, and that
+/// the bytes lower cleanly with relocated literals. Lowered operand fidelity
+/// (register, branch, and immediate encodings) is deliberately not projected
+/// here; executable differentials cover it. The lowering check runs an
+/// independent full `load_beam_module` over the same bytes, so it re-parses and
+/// re-lowers what the projection above already decoded; that duplicate work is
+/// the price of keeping the lowering claim independent of the projection path.
 pub fn inspect_beam_projection(bytes: &[u8]) -> Result<BeamModuleProjection, BeamLoadError> {
     let parsed = ParsedBeam::parse_executable(bytes)?;
     if parsed.atom_encoding() == AtomEncoding::Latin1Obsolete {

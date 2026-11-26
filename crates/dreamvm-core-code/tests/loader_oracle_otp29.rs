@@ -5,6 +5,11 @@
 //! `SPACE_LITERAL` relocation against `tests/oracles/loader_oracle.toml`
 //! (`8` OTP 29.1.2 `.beam` fixtures: module metadata, exports, functions, imports, locals,
 //! attributes, compile_info, and `LitT` `SPACE_LITERAL` canonical terms).
+//!
+//! The oracle is structural: it pins chunk tables, function names, arities, entry
+//! labels, instruction counts, and relocated literal roots. Lowered operand
+//! fidelity (register, branch, and immediate encodings) is exercised by the
+//! executable differentials, not here.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
