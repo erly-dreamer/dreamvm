@@ -259,6 +259,10 @@ pub fn causal_lane_for(msg: &DistMessage, lane_count: usize) -> usize {
 /// Estimate the serialized payload byte size of `msg` using an explicit heap
 /// worklist, short-circuiting as soon as the accumulated estimate reaches `cap`.
 ///
+/// Fixed-size control messages never touch the worklist: they are classified
+/// first and answered with their constant size, so no traversal allocation
+/// is requested for them.
+///
 /// Used to route payloads `>= bulk_threshold_bytes` onto
 /// [`StreamClass::EphemeralBulk`] before mutating a causal lane's `AtomCache`.
 #[must_use]
@@ -266,8 +270,9 @@ pub fn estimated_payload_bytes(msg: &DistMessage, cap: usize) -> usize {
     if cap == 0 {
         return 0;
     }
-    let mut stack: Vec<&Term> = Vec::with_capacity(8);
-    match msg {
+    // The worklist is only reserved for the payload-bearing families; the
+    // fixed-size control branch below returns before any allocation.
+    let mut stack: Vec<&Term> = match msg {
         DistMessage::Send {
             message,
             trace_token,
@@ -288,10 +293,12 @@ pub fn estimated_payload_bytes(msg: &DistMessage, cap: usize) -> usize {
             trace_token,
             ..
         } => {
+            let mut stack = Vec::with_capacity(2);
             stack.push(message);
             if let Some(tok) = trace_token {
                 stack.push(tok);
             }
+            stack
         }
         DistMessage::Exit {
             reason,
@@ -313,43 +320,46 @@ pub fn estimated_payload_bytes(msg: &DistMessage, cap: usize) -> usize {
             trace_token,
             ..
         } => {
+            let mut stack = Vec::with_capacity(2);
             stack.push(reason);
             if let Some(tok) = trace_token {
                 stack.push(tok);
             }
+            stack
         }
         DistMessage::MonitorPExit { reason, .. }
-        | DistMessage::PayloadMonitorPExit { reason, .. } => {
-            stack.push(reason);
-        }
+        | DistMessage::PayloadMonitorPExit { reason, .. } => vec![reason],
         DistMessage::SpawnRequest {
             arg_list,
             trace_token,
             ..
         } => {
+            let mut stack = Vec::with_capacity(2);
             stack.push(arg_list);
             if let Some(tok) = trace_token {
                 stack.push(tok);
             }
+            stack
         }
         DistMessage::SpawnReply {
             trace_token: Some(tok),
             ..
-        } => {
-            stack.push(tok);
-        }
+        } => vec![tok],
         DistMessage::AltactSigSend {
             payload,
             trace_token,
             ..
         } => {
+            let mut stack = Vec::with_capacity(2);
             stack.push(payload);
             if let Some(tok) = trace_token {
                 stack.push(tok);
             }
+            stack
         }
+        // Fixed-size control messages: no payload term to traverse.
         _ => return 32,
-    }
+    };
 
     let mut total = 32usize;
     while let Some(term) = stack.pop() {

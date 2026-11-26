@@ -20,8 +20,9 @@ use erly_symbols::NodeName;
 use rustls::pki_types::CertificateDer;
 
 use crate::tokio::quic::config::{
-    PerNodeSessionStores, QuicAcceptOptions, QuicConnectOptions, RecordingClientSessionStore,
-    additional_server_verifier, build_quic_client_config, invoke_client_verifier_catching_panic,
+    CachedClientTls, PerNodeSessionStores, QuicAcceptOptions, QuicConnectOptions,
+    RecordingClientSessionStore, additional_server_verifier, build_client_tls,
+    build_quinn_client_config, invoke_client_verifier_catching_panic,
     invoke_server_verifier_catching_panic, take_captured_verify_error,
 };
 use crate::tokio::quic::connection::{EstablishedQuicParams, QuicDistConnection};
@@ -107,11 +108,15 @@ impl QuicClientEndpoint {
     ) -> Result<QuicDistConnection, QuicDistError> {
         options.validate()?;
         let peer_addr = resolve_peer_via_epmd(peer, options).await?;
-        let session_store = self.session_stores.store_for(peer);
+        let cached_tls = self.session_stores.client_tls_for(
+            peer,
+            &options.tls,
+            options.transport.allow_0rtt_handshake,
+        )?;
         connect_with_endpoint(
             &self.endpoint,
             false,
-            session_store,
+            cached_tls,
             peer_addr,
             local,
             peer,
@@ -132,11 +137,15 @@ impl QuicClientEndpoint {
         options: &QuicConnectOptions,
     ) -> Result<QuicDistConnection, QuicDistError> {
         options.validate()?;
-        let session_store = self.session_stores.store_for(peer);
+        let cached_tls = self.session_stores.client_tls_for(
+            peer,
+            &options.tls,
+            options.transport.allow_0rtt_handshake,
+        )?;
         connect_with_endpoint(
             &self.endpoint,
             false,
-            session_store,
+            cached_tls,
             peer_addr,
             local,
             peer,
@@ -181,15 +190,14 @@ pub async fn connect_at(
             source,
         })?;
     let session_store = RecordingClientSessionStore::new(16);
-    connect_with_endpoint(
-        &endpoint,
-        true,
+    let cached_tls = build_client_tls(
+        &options.tls,
+        peer.clone(),
+        options.transport.allow_0rtt_handshake,
         session_store,
-        peer_addr,
-        local,
-        peer,
-        cookie,
-        options,
+    )?;
+    connect_with_endpoint(
+        &endpoint, true, cached_tls, peer_addr, local, peer, cookie, options,
     )
     .await
 }
@@ -278,20 +286,18 @@ fn validate_server_name(bare: &str, original: &str) -> Result<(), QuicDistError>
 async fn connect_with_endpoint(
     endpoint: &quinn::Endpoint,
     owns_client_endpoint: bool,
-    session_store: Arc<RecordingClientSessionStore>,
+    cached_tls: CachedClientTls,
     peer_addr: SocketAddr,
     local: &HandshakeIdentity,
     peer: &NodeName,
     cookie: &str,
     options: &QuicConnectOptions,
 ) -> Result<QuicDistConnection, QuicDistError> {
-    let tickets_before = session_store.tickets_taken();
-    let (client_cfg, captured_verify_err, shim_verified) = build_quic_client_config(
-        &options.tls,
-        peer.clone(),
-        &options.transport,
-        Arc::clone(&session_store),
-    )?;
+    let _ = take_captured_verify_error(&cached_tls.captured_err);
+    let tickets_before = cached_tls.session_store.tickets_taken();
+    let full_verifies_before = cached_tls.full_handshakes_verified.load(Ordering::Acquire);
+    let client_cfg =
+        build_quinn_client_config(Arc::clone(&cached_tls.rustls_config), &options.transport)?;
     let server_name = sni_hostname(options, peer)?;
 
     let connecting = endpoint
@@ -304,32 +310,68 @@ async fn connect_with_endpoint(
     let (mut hs, initial_out) =
         Handshake::initiate(local.clone(), peer.clone(), cookie, 0, Framing::Packet4);
 
-    let handshake_fut = async {
-        let mut used_0rtt = false;
-        let (quinn_conn, mut ctrl_send, mut ctrl_recv) = if options.transport.allow_0rtt_handshake {
-            match connecting.into_0rtt() {
-                Ok((conn_0rtt, zero_rtt_accepted)) => {
-                    // Re-verify `ServerSidePinVerifier` / `additional_verifier`
-                    // against the resumed ticket's peer certificate BEFORE
-                    // transmitting any 0-RTT `send_name` bytes!
-                    verify_resumed_server_cert(&conn_0rtt, options, peer)?;
-                    let (mut send, recv) = conn_0rtt.open_bi().await?;
-                    send.write_all(&initial_out).await?;
-                    let accepted = zero_rtt_accepted.await;
-                    if !shim_verified.load(Ordering::Acquire) {
-                        verify_resumed_server_cert(&conn_0rtt, options, peer)?;
+    let mut stage = TimeoutStage::Connect;
+    let res = {
+        let stage_ref = &mut stage;
+        let captured_verify_err = Arc::clone(&cached_tls.captured_err);
+        let full_handshakes_verified = Arc::clone(&cached_tls.full_handshakes_verified);
+        let session_store = Arc::clone(&cached_tls.session_store);
+        let handshake_fut = async move {
+            let mut used_0rtt = false;
+            let (quinn_conn, mut ctrl_send, mut ctrl_recv) =
+                if options.transport.allow_0rtt_handshake {
+                    match connecting.into_0rtt() {
+                        Ok((conn_0rtt, zero_rtt_accepted)) => {
+                            // The cached `rustls::ClientConfig` is keyed by
+                            // `(NodeName, TlsConfig policy)`, so any ticket in its
+                            // store was already verified under this exact policy
+                            // when issued. `quinn` only exposes `peer_identity()`
+                            // once `ServerHello` completes (`zero_rtt_accepted`),
+                            // so re-verify the pin right after `zero_rtt_accepted`
+                            // before any challenge/secret exchange.
+                            *stage_ref = TimeoutStage::HandshakeWrite;
+                            let (mut send, recv) = conn_0rtt.open_bi().await?;
+                            send.write_all(&initial_out).await?;
+                            *stage_ref = TimeoutStage::Connect;
+                            let accepted = zero_rtt_accepted.await;
+                            let full_verified = full_handshakes_verified.load(Ordering::Acquire)
+                                > full_verifies_before;
+                            if !full_verified {
+                                verify_resumed_server_cert(&conn_0rtt, options, peer)?;
+                            }
+                            if accepted {
+                                used_0rtt = true;
+                                (conn_0rtt, send, recv)
+                            } else {
+                                // Server declined 0-RTT; reopen Stream 0 on the 1-RTT connection.
+                                *stage_ref = TimeoutStage::HandshakeWrite;
+                                let (mut send_1rtt, recv_1rtt) = conn_0rtt.open_bi().await?;
+                                send_1rtt.write_all(&initial_out).await?;
+                                (conn_0rtt, send_1rtt, recv_1rtt)
+                            }
+                        }
+                        Err(connecting) => {
+                            *stage_ref = TimeoutStage::Connect;
+                            let conn = connecting.await.map_err(|e| {
+                                if let Some(ve) = take_captured_verify_error(&captured_verify_err) {
+                                    QuicDistError::TlsCertVerification(ve)
+                                } else {
+                                    QuicDistError::Connection(e)
+                                }
+                            })?;
+                            let full_verified = full_handshakes_verified.load(Ordering::Acquire)
+                                > full_verifies_before;
+                            if !full_verified {
+                                verify_resumed_server_cert(&conn, options, peer)?;
+                            }
+                            *stage_ref = TimeoutStage::HandshakeWrite;
+                            let (mut send, recv) = conn.open_bi().await?;
+                            send.write_all(&initial_out).await?;
+                            (conn, send, recv)
+                        }
                     }
-                    if accepted {
-                        used_0rtt = true;
-                        (conn_0rtt, send, recv)
-                    } else {
-                        // Server declined 0-RTT; reopen Stream 0 on the 1-RTT connection.
-                        let (mut send_1rtt, recv_1rtt) = conn_0rtt.open_bi().await?;
-                        send_1rtt.write_all(&initial_out).await?;
-                        (conn_0rtt, send_1rtt, recv_1rtt)
-                    }
-                }
-                Err(connecting) => {
+                } else {
+                    *stage_ref = TimeoutStage::Connect;
                     let conn = connecting.await.map_err(|e| {
                         if let Some(ve) = take_captured_verify_error(&captured_verify_err) {
                             QuicDistError::TlsCertVerification(ve)
@@ -337,119 +379,122 @@ async fn connect_with_endpoint(
                             QuicDistError::Connection(e)
                         }
                     })?;
-                    if !shim_verified.load(Ordering::Acquire) {
+                    let full_verified =
+                        full_handshakes_verified.load(Ordering::Acquire) > full_verifies_before;
+                    if !full_verified {
                         verify_resumed_server_cert(&conn, options, peer)?;
                     }
+                    *stage_ref = TimeoutStage::HandshakeWrite;
                     let (mut send, recv) = conn.open_bi().await?;
                     send.write_all(&initial_out).await?;
                     (conn, send, recv)
-                }
-            }
-        } else {
-            let conn = connecting.await.map_err(|e| {
-                if let Some(ve) = take_captured_verify_error(&captured_verify_err) {
-                    QuicDistError::TlsCertVerification(ve)
-                } else {
-                    QuicDistError::Connection(e)
-                }
-            })?;
-            if !shim_verified.load(Ordering::Acquire) {
-                verify_resumed_server_cert(&conn, options, peer)?;
-            }
-            let (mut send, recv) = conn.open_bi().await?;
-            send.write_all(&initial_out).await?;
-            (conn, send, recv)
-        };
+                };
 
-        let tickets_after = session_store.tickets_taken();
-        let session_resumed = used_0rtt || (tickets_after > tickets_before);
+            let full_handshake_ran =
+                full_handshakes_verified.load(Ordering::Acquire) > full_verifies_before;
+            let tickets_after = session_store.tickets_taken();
+            let session_resumed =
+                used_0rtt || ((tickets_after > tickets_before) && !full_handshake_ran);
 
-        let mut scratch = [0u8; 4096];
-        let mut assigned_identity: Option<(NodeName, u32)> = None;
+            let mut scratch = [0u8; 4096];
+            let mut assigned_identity: Option<(NodeName, u32)> = None;
 
-        let (peer_info, negotiated_flags) = 'hs: loop {
-            let n = ctrl_recv
-                .read(&mut scratch)
-                .await?
-                .ok_or(QuicDistError::HandshakeUnexpectedEof)?;
-            let mut events = VecDeque::from(hs.feed_bytes(&scratch[..n]));
-            while let Some(event) = events.pop_front() {
-                match event {
-                    HandshakeEvent::WriteBytes(out) => {
-                        ctrl_send.write_all(&out).await?;
-                    }
-                    HandshakeEvent::HandshakeComplete {
-                        peer,
-                        negotiated_flags,
-                    } => break 'hs (peer, negotiated_flags),
-                    HandshakeEvent::AuthFailed { stage } => {
-                        return Err(QuicDistError::AuthFailed { stage });
-                    }
-                    HandshakeEvent::UnsupportedVersion { peer_supports } => {
-                        return Err(QuicDistError::PeerVersionTooOld { peer_supports });
-                    }
-                    HandshakeEvent::MissingMandatoryFlag { flag } => {
-                        return Err(QuicDistError::MissingMandatoryFlags {
-                            missing: DFlags::from_bits(flag.bits()),
-                        });
-                    }
-                    HandshakeEvent::Closed { reason } => {
-                        return Err(classify_handshake_close(reason));
-                    }
-                    HandshakeEvent::StatusAlive { .. } => {
-                        let accept = matches!(options.alive_resolution, AliveResolution::Replace);
-                        for rev in hs.resolve_alive(accept) {
-                            match rev {
-                                HandshakeEvent::WriteBytes(bytes) => {
-                                    ctrl_send.write_all(&bytes).await?;
+            let (peer_info, negotiated_flags) = 'hs: loop {
+                *stage_ref = TimeoutStage::HandshakeRead;
+                let n = ctrl_recv
+                    .read(&mut scratch)
+                    .await?
+                    .ok_or(QuicDistError::HandshakeUnexpectedEof)?;
+                let mut events = VecDeque::from(hs.feed_bytes(&scratch[..n]));
+                // Accumulate every MissingMandatoryFlag in this batch; report the
+                // full set on the terminal FlagNegotiationFailed (OTP
+                // check_mandatory/3).
+                let mut missing_flags = DFlags::from_bits(0);
+                while let Some(event) = events.pop_front() {
+                    match event {
+                        HandshakeEvent::WriteBytes(out) => {
+                            *stage_ref = TimeoutStage::HandshakeWrite;
+                            ctrl_send.write_all(&out).await?;
+                        }
+                        HandshakeEvent::HandshakeComplete {
+                            peer,
+                            negotiated_flags,
+                        } => break 'hs (peer, negotiated_flags),
+                        HandshakeEvent::AuthFailed { stage } => {
+                            return Err(QuicDistError::AuthFailed { stage });
+                        }
+                        HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                            return Err(QuicDistError::PeerVersionTooOld { peer_supports });
+                        }
+                        HandshakeEvent::MissingMandatoryFlag { flag } => {
+                            missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
+                        }
+                        HandshakeEvent::Closed { reason } => {
+                            return Err(classify_handshake_close(reason));
+                        }
+                        HandshakeEvent::StatusAlive { .. } => {
+                            let accept =
+                                matches!(options.alive_resolution, AliveResolution::Replace);
+                            for rev in hs.resolve_alive(accept) {
+                                match rev {
+                                    HandshakeEvent::WriteBytes(bytes) => {
+                                        *stage_ref = TimeoutStage::HandshakeWrite;
+                                        ctrl_send.write_all(&bytes).await?;
+                                    }
+                                    HandshakeEvent::Closed { reason } => {
+                                        let _ = ctrl_send.finish();
+                                        return Err(classify_handshake_close(reason));
+                                    }
+                                    _ => {}
                                 }
-                                HandshakeEvent::Closed { reason } => {
-                                    let _ = ctrl_send.finish();
-                                    return Err(classify_handshake_close(reason));
-                                }
-                                _ => {}
                             }
                         }
-                    }
-                    HandshakeEvent::DynamicNameProposed { name, creation } => {
-                        if let Some(admit) = options.dynamic_name_admission.as_ref()
-                            && let Err(source) = admit(&name, creation)
-                        {
-                            let _ = hs.resolve_dynamic_name(false);
-                            return Err(QuicDistError::DynamicNameRejected {
-                                name,
-                                creation,
-                                source,
+                        HandshakeEvent::DynamicNameProposed { name, creation } => {
+                            if let Some(admit) = options.dynamic_name_admission.as_ref()
+                                && let Err(source) = admit(&name, creation)
+                            {
+                                let _ = hs.resolve_dynamic_name(false);
+                                return Err(QuicDistError::DynamicNameRejected {
+                                    name,
+                                    creation,
+                                    source,
+                                });
+                            }
+                            assigned_identity = Some((name, creation));
+                            events.extend(hs.resolve_dynamic_name(true));
+                        }
+                        HandshakeEvent::CookieSelection { .. }
+                        | HandshakeEvent::DynamicPeerName { .. } => {
+                            return Err(QuicDistError::ProtocolViolation {
+                                reason: "unexpected acceptor event during initiator handshake"
+                                    .into(),
                             });
                         }
-                        assigned_identity = Some((name, creation));
-                        events.extend(hs.resolve_dynamic_name(true));
+                        HandshakeEvent::EarlyStatus { .. }
+                        | HandshakeEvent::ChallengeReplyMismatch
+                        | HandshakeEvent::CookieEncodingError { .. }
+                        | HandshakeEvent::AcceptorUpPending { .. }
+                        | HandshakeEvent::WaitPending { .. } => {}
+                        // FlagNegotiationFailed: terminal event after the
+                        // per-flag MissingMandatoryFlag sequence; report the full
+                        // accumulated set.
+                        HandshakeEvent::FlagNegotiationFailed { .. } => {
+                            return Err(QuicDistError::MissingMandatoryFlags {
+                                missing: missing_flags,
+                            });
+                        }
                     }
-                    HandshakeEvent::CookieSelection { .. }
-                    | HandshakeEvent::DynamicPeerName { .. } => {
-                        return Err(QuicDistError::ProtocolViolation {
-                            reason: "unexpected acceptor event during initiator handshake".into(),
-                        });
-                    }
-                    HandshakeEvent::EarlyStatus { .. }
-                    | HandshakeEvent::ChallengeReplyMismatch
-                    | HandshakeEvent::CookieEncodingError { .. }
-                    | HandshakeEvent::FlagNegotiationFailed { .. }
-                    | HandshakeEvent::AcceptorUpPending { .. }
-                    | HandshakeEvent::WaitPending { .. } => {}
                 }
-            }
-        };
+            };
 
-        let (_conn_state, ctrl_unread) = hs
-            .into_connection_with_remainder()
-            .expect("HandshakeComplete observed in loop");
-        let peer_cert = extract_peer_leaf_cert(&quinn_conn);
-        let (local_node_name, local_creation) =
-            assigned_identity.unwrap_or_else(|| (local.node_name.clone(), local.creation()));
+            let (_conn_state, ctrl_unread) = hs
+                .into_connection_with_remainder()
+                .expect("HandshakeComplete observed in loop");
+            let peer_cert = extract_peer_leaf_cert(&quinn_conn);
+            let (local_node_name, local_creation) =
+                assigned_identity.unwrap_or_else(|| (local.node_name.clone(), local.creation()));
 
-        Ok(QuicDistConnection::spawn_established(
-            EstablishedQuicParams {
+            QuicDistConnection::spawn_established(EstablishedQuicParams {
                 quinn_conn,
                 endpoint: endpoint.clone(),
                 owns_client_endpoint,
@@ -472,17 +517,22 @@ async fn connect_with_endpoint(
                 peer_cert,
                 session_resumed,
                 used_0rtt_handshake: used_0rtt,
-            },
-        ))
+            })
+        };
+
+        time::timeout(options.handshake_timeout, handshake_fut).await
     };
 
-    let res = time::timeout(options.handshake_timeout, handshake_fut)
-        .await
-        .map_err(|_| QuicDistError::Timeout {
-            stage: TimeoutStage::HandshakeRead,
-        })?;
+    let res = res.map_err(|_| {
+        let _ = take_captured_verify_error(&cached_tls.captured_err);
+        QuicDistError::Timeout { stage }
+    })?;
     res.map_err(|err| {
-        if let Some(ve) = take_captured_verify_error(&captured_verify_err) {
+        if matches!(
+            err,
+            QuicDistError::Connection(_) | QuicDistError::Read(_) | QuicDistError::Write(_)
+        ) && let Some(ve) = take_captured_verify_error(&cached_tls.captured_err)
+        {
             QuicDistError::TlsCertVerification(ve)
         } else {
             err
@@ -499,75 +549,97 @@ pub(crate) async fn run_acceptor_handshake(
     options: &QuicAcceptOptions,
     post_handshake_verifier: Option<&Arc<dyn ClientCertVerifier>>,
 ) -> Result<QuicDistConnection, QuicDistError> {
-    let accept_fut = async {
-        // Complete the full TLS 1.3 handshake before sending challenge bytes so
-        // mutual-TLS client certificates are cryptographically verified first
-        // (while still buffering any 0-RTT `send_name` bytes sent by a resuming
-        // initiator).
-        let quinn_conn = connecting.await.map_err(QuicDistError::Connection)?;
-        let (mut ctrl_send, mut ctrl_recv) = quinn_conn.accept_bi().await?;
+    let mut stage = TimeoutStage::AcceptHandshakeRead;
+    let res = {
+        let stage_ref = &mut stage;
+        let accept_fut = async move {
+            // Complete the full TLS 1.3 handshake before sending challenge bytes so
+            // mutual-TLS client certificates are cryptographically verified first
+            // (while still buffering any 0-RTT `send_name` bytes sent by a resuming
+            // initiator).
+            *stage_ref = TimeoutStage::AcceptHandshakeRead;
+            let quinn_conn = connecting.await.map_err(QuicDistError::Connection)?;
+            let (mut ctrl_send, mut ctrl_recv) = quinn_conn.accept_bi().await?;
 
-        let mut hs = Handshake::accept(local.clone(), cookie, Framing::Packet4);
-        if options.cookie_resolver.is_some() {
-            hs = hs.with_deferred_accept_cookie();
-        }
-        let mut done: Option<(PeerInfo, DFlags)> = None;
-        let mut scratch = [0u8; 4096];
+            let mut hs = Handshake::accept(local.clone(), cookie, Framing::Packet4);
+            if options.cookie_resolver.is_some() {
+                hs = hs.with_deferred_accept_cookie();
+            }
+            let mut done: Option<(PeerInfo, DFlags)> = None;
+            // Final pending output withheld at HandshakeComplete: the
+            // challenge_ack must not reach the wire until the node-aware client
+            // policy check has passed, so a rejected peer never observes a
+            // completed protocol exchange.
+            let mut withheld_output: Vec<u8> = Vec::new();
+            let mut scratch = [0u8; 4096];
 
-        while done.is_none() {
-            let n = ctrl_recv
-                .read(&mut scratch)
+            while done.is_none() {
+                *stage_ref = TimeoutStage::AcceptHandshakeRead;
+                let n = ctrl_recv
+                    .read(&mut scratch)
+                    .await?
+                    .ok_or(QuicDistError::HandshakeUnexpectedEof)?;
+                let events = hs.feed_bytes(&scratch[..n]);
+                if let Some(pending) = process_acceptor_events(
+                    events,
+                    &mut hs,
+                    &mut ctrl_send,
+                    options.dynamic_name_assigner.as_ref(),
+                    options.cookie_resolver.as_ref(),
+                    &mut done,
+                    stage_ref,
+                )
                 .await?
-                .ok_or(QuicDistError::HandshakeUnexpectedEof)?;
-            let events = hs.feed_bytes(&scratch[..n]);
-            process_acceptor_events(
-                events,
-                &mut hs,
-                &mut ctrl_send,
-                options.dynamic_name_assigner.as_ref(),
-                options.cookie_resolver.as_ref(),
-                &mut done,
-            )
-            .await?;
-        }
-
-        let (peer_info, negotiated_flags) = done.expect("loop exited with HandshakeComplete");
-        let certs = extract_peer_cert_chain(&quinn_conn);
-        if let Some(verifier) = post_handshake_verifier {
-            let Some((leaf, intermediates)) = certs.as_deref().and_then(|c| c.split_first()) else {
-                quinn_conn.close(
-                    quinn::VarInt::from_u32(APP_ERR_CERT_VERIFY),
-                    b"missing client cert",
-                );
-                return Err(QuicDistError::MissingPeerCertificate);
-            };
-            if let Err(err) = invoke_client_verifier_catching_panic(
-                verifier.as_ref(),
-                leaf,
-                intermediates,
-                &peer_info.name,
-            ) {
-                quinn_conn.close(
-                    quinn::VarInt::from_u32(APP_ERR_CERT_VERIFY),
-                    b"client cert pin rejected",
-                );
-                return Err(QuicDistError::TlsCertVerification(err));
+                {
+                    withheld_output = pending;
+                    break;
+                }
             }
-        }
 
-        let peer_cert = certs.and_then(|mut c| {
-            if c.is_empty() {
-                None
-            } else {
-                Some(c.swap_remove(0))
+            let (peer_info, negotiated_flags) = done.expect("loop exited with HandshakeComplete");
+            let certs = extract_peer_cert_chain(&quinn_conn);
+            if let Some(verifier) = post_handshake_verifier {
+                let Some((leaf, intermediates)) = certs.as_deref().and_then(|c| c.split_first())
+                else {
+                    quinn_conn.close(
+                        quinn::VarInt::from_u32(APP_ERR_CERT_VERIFY),
+                        b"missing client cert",
+                    );
+                    return Err(QuicDistError::MissingPeerCertificate);
+                };
+                if let Err(err) = invoke_client_verifier_catching_panic(
+                    verifier.as_ref(),
+                    leaf,
+                    intermediates,
+                    &peer_info.name,
+                ) {
+                    quinn_conn.close(
+                        quinn::VarInt::from_u32(APP_ERR_CERT_VERIFY),
+                        b"client cert pin rejected",
+                    );
+                    return Err(QuicDistError::TlsCertVerification(err));
+                }
             }
-        });
-        let (_conn_state, ctrl_unread) = hs
-            .into_connection_with_remainder()
-            .expect("HandshakeComplete observed in loop");
 
-        Ok(QuicDistConnection::spawn_established(
-            EstablishedQuicParams {
+            // Policy passed (or none configured): the distribution
+            // acknowledgement may now go on the wire.
+            if !withheld_output.is_empty() {
+                *stage_ref = TimeoutStage::AcceptHandshakeWrite;
+                ctrl_send.write_all(&withheld_output).await?;
+            }
+
+            let peer_cert = certs.and_then(|mut c| {
+                if c.is_empty() {
+                    None
+                } else {
+                    Some(c.swap_remove(0))
+                }
+            });
+            let (_conn_state, ctrl_unread) = hs
+                .into_connection_with_remainder()
+                .expect("HandshakeComplete observed in loop");
+
+            QuicDistConnection::spawn_established(EstablishedQuicParams {
                 quinn_conn,
                 endpoint,
                 owns_client_endpoint: false,
@@ -590,17 +662,23 @@ pub(crate) async fn run_acceptor_handshake(
                 peer_cert,
                 session_resumed: false,
                 used_0rtt_handshake: false,
-            },
-        ))
+            })
+        };
+
+        time::timeout(options.handshake_timeout, accept_fut).await
     };
 
-    time::timeout(options.handshake_timeout, accept_fut)
-        .await
-        .map_err(|_| QuicDistError::Timeout {
-            stage: TimeoutStage::AcceptHandshakeRead,
-        })?
+    res.map_err(|_| QuicDistError::Timeout { stage })?
 }
 
+/// Drive one acceptor event batch.
+///
+/// Outbound frames are flushed immediately so status and rejection frames
+/// (such as `"snot_allowed"` on `FlagNegotiationFailed`) reach the initiator
+/// before this function returns an error. The sole exception is the final
+/// `challenge_ack` emitted immediately before `HandshakeComplete`, which is
+/// withheld and returned unwritten so the caller's node-aware client policy
+/// check runs before committing the acknowledgement to the wire.
 async fn process_acceptor_events(
     events: Vec<HandshakeEvent>,
     hs: &mut Handshake,
@@ -608,12 +686,25 @@ async fn process_acceptor_events(
     dynamic_assigner: Option<&DynamicNameAssigner>,
     cookie_resolver: Option<&AcceptCookieResolver>,
     done: &mut Option<(PeerInfo, DFlags)>,
-) -> Result<(), QuicDistError> {
+    stage: &mut TimeoutStage,
+) -> Result<Option<Vec<u8>>, QuicDistError> {
     let mut queue = VecDeque::from(events);
+    let mut withheld_out: Vec<u8> = Vec::new();
+    // Accumulate every MissingMandatoryFlag in the batch; the terminal
+    // FlagNegotiationFailed reports the full set (OTP check_mandatory/3).
+    let mut missing_flags = DFlags::from_bits(0);
     while let Some(event) = queue.pop_front() {
         match event {
             HandshakeEvent::WriteBytes(out) => {
-                ctrl_send.write_all(&out).await?;
+                if matches!(
+                    queue.front(),
+                    Some(HandshakeEvent::HandshakeComplete { .. })
+                ) {
+                    withheld_out.extend_from_slice(&out);
+                } else {
+                    *stage = TimeoutStage::AcceptHandshakeWrite;
+                    ctrl_send.write_all(&out).await?;
+                }
             }
             HandshakeEvent::HandshakeComplete {
                 peer,
@@ -628,9 +719,7 @@ async fn process_acceptor_events(
                 return Err(QuicDistError::PeerVersionTooOld { peer_supports });
             }
             HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(QuicDistError::MissingMandatoryFlags {
-                    missing: DFlags::from_bits(flag.bits()),
-                });
+                missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
             }
             HandshakeEvent::Closed { reason } => {
                 return Err(classify_handshake_close(reason));
@@ -638,6 +727,7 @@ async fn process_acceptor_events(
             HandshakeEvent::CookieSelection { peer } => {
                 let resolver =
                     cookie_resolver.expect("deferred cookie selection requires resolver");
+                *stage = TimeoutStage::CookieResolution;
                 let result = resolver(peer).await;
                 let failure = result.as_ref().err().copied();
                 queue.extend(hs.resolve_accept_cookie(result));
@@ -647,11 +737,21 @@ async fn process_acceptor_events(
             }
             HandshakeEvent::DynamicPeerName { host, .. } => {
                 let Some(assigner) = dynamic_assigner else {
+                    *stage = TimeoutStage::AcceptHandshakeWrite;
                     let _ = ctrl_send.write_all(&encode_not_allowed_frame()).await;
+                    let _ = ctrl_send.finish();
+                    let _ =
+                        time::timeout(std::time::Duration::from_millis(50), ctrl_send.stopped())
+                            .await;
                     return Err(QuicDistError::DynamicPeerNameNotAllowed);
                 };
                 let Some((assigned_name, creation)) = assigner(&host) else {
+                    *stage = TimeoutStage::AcceptHandshakeWrite;
                     let _ = ctrl_send.write_all(&encode_not_allowed_frame()).await;
+                    let _ = ctrl_send.finish();
+                    let _ =
+                        time::timeout(std::time::Duration::from_millis(50), ctrl_send.stopped())
+                            .await;
                     return Err(QuicDistError::DynamicPeerNameNotAllowed);
                 };
                 queue.extend(hs.assign_dynamic_peer(assigned_name, creation));
@@ -668,11 +768,28 @@ async fn process_acceptor_events(
             }
             HandshakeEvent::EarlyStatus { .. }
             | HandshakeEvent::ChallengeReplyMismatch
-            | HandshakeEvent::CookieEncodingError { .. }
-            | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            | HandshakeEvent::CookieEncodingError { .. } => {}
+            // FlagNegotiationFailed: terminal event after the per-flag
+            // MissingMandatoryFlag sequence; report the full accumulated set.
+            HandshakeEvent::FlagNegotiationFailed { .. } => {
+                // Finish Stream 0 and wait briefly for the peer to observe
+                // the `"snot_allowed"` frame before dropping the connection.
+                let _ = ctrl_send.finish();
+                let _ =
+                    time::timeout(std::time::Duration::from_millis(50), ctrl_send.stopped()).await;
+                return Err(QuicDistError::MissingMandatoryFlags {
+                    missing: missing_flags,
+                });
+            }
         }
     }
-    Ok(())
+    if done.is_some() {
+        // HandshakeComplete observed: withhold the buffered output (the
+        // challenge_ack) until the caller's policy check passes.
+        Ok(Some(withheld_out))
+    } else {
+        Ok(None)
+    }
 }
 
 fn encode_not_allowed_frame() -> [u8; 16] {

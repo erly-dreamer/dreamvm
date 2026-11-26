@@ -907,11 +907,13 @@ impl DistTlsConfig {
     /// Load PEM files and build the initiator [`TlsConfig`] (preferring TLS 1.3
     /// with TLS 1.2 fallback).
     pub fn build_client(&self) -> Result<TlsConfig, ConfigError> {
+        static SERVER_SIDE_PIN_VERIFIER: std::sync::OnceLock<Arc<dyn ServerCertVerifier>> =
+            std::sync::OnceLock::new();
         ensure_ring_crypto_provider();
         let additional_verifier: Option<Arc<dyn ServerCertVerifier>> = if self.node_name_pin {
-            Some(Arc::new(
-                crate::tokio::tls::cn_san_verifier::ServerSidePinVerifier,
-            ))
+            Some(Arc::clone(SERVER_SIDE_PIN_VERIFIER.get_or_init(|| {
+                Arc::new(crate::tokio::tls::cn_san_verifier::ServerSidePinVerifier)
+            })))
         } else {
             None
         };

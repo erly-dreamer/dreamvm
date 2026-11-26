@@ -206,31 +206,155 @@ async fn mtls_cn_san_handshake_acceptance_rejections_and_ipv6() {
     let err = connect_at(addr, &client_id, &wrong_peer, "test-cookie", &connect_opts)
         .await
         .expect_err("server cert SAN mismatch must fail");
-    let mut listener = server_accept_wrong.await.unwrap();
+    let listener = server_accept_wrong.await.unwrap();
     assert!(
         matches!(err, QuicDistError::TlsCertVerification(_)),
         "expected TlsCertVerification on initiator, got {err:?}"
     );
 
-    // 3. Acceptor ClientSidePinVerifier rejects CA-valid impostor client cert claiming n2@127.0.0.1.
-    let evil_connect_opts = QuicConnectOptions::from_dist_tls(&pki.evil_dist_tls()).unwrap();
-    let accept_fut = tokio::spawn(async move { listener.accept().await });
-    let _client_res = connect_at(
-        addr,
-        &client_id,
-        &server_id.node_name,
-        "test-cookie",
-        &evil_connect_opts,
-    )
-    .await;
-    let accept_err = accept_fut
+    // 3. Acceptor ClientSidePinVerifier rejects CA-valid impostor client cert claiming n2@127.0.0.1
+    //    WITHOUT transmitting `challenge_ack` (`b'a'`) on Stream 0 before the policy check runs.
+    {
+        use erly_dist::{Framing, Handshake, HandshakeEvent};
+
+        struct GatedRejectingClientVerifier {
+            entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl erly_dist::tokio::tls::ClientCertVerifier for GatedRejectingClientVerifier {
+            fn verify(
+                &self,
+                _peer_cert: &rustls::pki_types::CertificateDer<'_>,
+                _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+                _peer_node: Option<&NodeName>,
+            ) -> Result<(), erly_dist::tokio::tls::VerifyError> {
+                // Notify the raw Stream 0 peer that policy verification has
+                // begun and hold until it has probed Stream 0 for any
+                // prematurely flushed `challenge_ack` (`b'a'`) bytes.
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
+                }
+                Err(erly_dist::tokio::tls::VerifyError::new(
+                    "impostor client cert rejected by policy",
+                ))
+            }
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut raw_accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+        if let erly_dist::tokio::tls::TlsServerMode::MutualAuth {
+            ref mut client_cert_verifier,
+            ..
+        } = raw_accept_opts.tls.mode
+        {
+            *client_cert_verifier = std::sync::Arc::new(GatedRejectingClientVerifier {
+                entered: std::sync::Mutex::new(Some(entered_tx)),
+                release: std::sync::Mutex::new(Some(release_rx)),
+            });
+        }
+        let mut raw_listener = bind_without_epmd(
+            &server_id,
+            "test-cookie",
+            "127.0.0.1:0".parse().unwrap(),
+            raw_accept_opts,
+        )
         .await
-        .unwrap()
-        .expect_err("impostor client cert must be rejected");
-    assert!(
-        matches!(accept_err, QuicDistError::TlsCertVerification(_)),
-        "expected TlsCertVerification on acceptor, got {accept_err:?}"
-    );
+        .unwrap();
+        let raw_addr = raw_listener.local_addr();
+        let accept_fut = tokio::spawn(async move { raw_listener.accept().await });
+
+        // Drive a raw Stream 0 peer using the CA-valid evil cert up through
+        // `challenge_reply`, then read every remaining byte from Stream 0.
+        let evil_tls = pki.evil_dist_tls().build_client().unwrap();
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let (root_store, chain, key) = match evil_tls.mode {
+            erly_dist::tokio::quic::TlsClientMode::MutualAuth {
+                root_store,
+                client_cert_chain,
+                client_private_key,
+                ..
+            } => (root_store, client_cert_chain, client_private_key),
+            _ => unreachable!(),
+        };
+        let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            root_store,
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let mut rcfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_webpki_verifier(webpki)
+            .with_client_auth_cert(chain, key)
+            .unwrap();
+        rcfg.alpn_protocols = vec![erly_dist::tokio::quic::QUIC_DIST_ALPN.to_vec()];
+        let qcrypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from(std::sync::Arc::new(rcfg)).unwrap();
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(quinn::ClientConfig::new(std::sync::Arc::new(qcrypto)));
+
+        let qconn = ep.connect(raw_addr, "127.0.0.1").unwrap().await.unwrap();
+        let (mut csend, mut crecv) = qconn.open_bi().await.unwrap();
+        let (mut hs, init_bytes) = Handshake::initiate(
+            client_id.clone(),
+            server_id.node_name.clone(),
+            "test-cookie",
+            0,
+            Framing::Packet4,
+        );
+        csend.write_all(&init_bytes).await.unwrap();
+
+        let mut buf = [0u8; 4096];
+        let mut sent_reply = false;
+        while !sent_reply {
+            let n = crecv
+                .read(&mut buf)
+                .await
+                .expect("read status+challenge")
+                .expect("non-eof before challenge_reply");
+            for ev in hs.feed_bytes(&buf[..n]) {
+                if let HandshakeEvent::WriteBytes(reply) = ev {
+                    csend.write_all(&reply).await.unwrap();
+                    sent_reply = true;
+                }
+            }
+        }
+
+        // Wait until the acceptor enters `ClientCertVerifier::verify`, probe
+        // Stream 0 for any prematurely written `challenge_ack` (`b'a'`) bytes,
+        // then release the verifier to reject and drain Stream 0 to EOF/error.
+        entered_rx.await.expect("verifier must be invoked");
+        let mut trailing = Vec::new();
+        if let Ok(Ok(Some(n))) =
+            tokio::time::timeout(Duration::from_millis(40), crecv.read(&mut buf)).await
+        {
+            trailing.extend_from_slice(&buf[..n]);
+        }
+        let _ = release_tx.send(());
+        while let Ok(Some(n)) = crecv.read(&mut buf).await {
+            trailing.extend_from_slice(&buf[..n]);
+        }
+        assert!(
+            trailing.is_empty(),
+            "rejected client must observe zero challenge_ack bytes on Stream 0, got {} bytes: {trailing:?}",
+            trailing.len()
+        );
+
+        let accept_err = accept_fut
+            .await
+            .unwrap()
+            .expect_err("impostor client cert must be rejected");
+        assert!(
+            matches!(accept_err, QuicDistError::TlsCertVerification(_)),
+            "expected TlsCertVerification on acceptor, got {accept_err:?}"
+        );
+        drop(listener);
+    }
 
     // 4. Wrong Erlang cookie fails authentication.
     let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
@@ -1776,4 +1900,723 @@ impl BudgetAcceptClone for QuicAcceptOptions {
             dynamic_name_assigner: self.dynamic_name_assigner.clone(),
         }
     }
+}
+
+/// The QUIC acceptor's missing-flag error carries the FULL accumulated set
+/// of absent mandatory bits, matching OTP's `check_mandatory/3` full-list
+/// report and the plain adapters.
+///
+/// Fail-when-reverted: returning on the first `MissingMandatoryFlag` event
+/// reports only one of the two absent bits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acceptor_reports_full_missing_mandatory_flag_set() {
+    let pki = TempPki::generate();
+    let server_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
+    let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+    let mut listener = bind_without_epmd(
+        &server_id,
+        "flag-cookie",
+        "127.0.0.1:0".parse().unwrap(),
+        accept_opts,
+    )
+    .await
+    .expect("bind");
+    let addr = listener.local_addr();
+    let accept = tokio::spawn(async move { listener.accept().await });
+
+    // MANDATORY_25_DIGEST is absent, so the OTP-25 shorthand expansion cannot
+    // recover the two individually-cleared named mandatory bits (both members
+    // of NAMED_MANDATORY_FLAGS, so each gets its own per-flag event).
+    let deficient_flags = DFlags::default()
+        .clear(DFlag::Mandatory25Digest)
+        .clear(DFlag::BigCreation)
+        .clear(DFlag::NewFunTags);
+    let deficient = HandshakeIdentity::new(
+        NodeName::parse("n2@127.0.0.1").expect("valid"),
+        1,
+        HandshakeRole::Initiator,
+        deficient_flags,
+    );
+    let mut connect_opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
+    connect_opts.handshake_timeout = Duration::from_secs(2);
+    let client_err = connect_at(
+        addr,
+        &deficient,
+        &server_id.node_name,
+        "flag-cookie",
+        &connect_opts,
+    )
+    .await
+    .expect_err("flag-deficient initiator must be rejected by acceptor");
+
+    let accept_err = accept
+        .await
+        .expect("accept task")
+        .expect_err("flag-deficient initiator must be refused");
+    assert!(
+        matches!(
+            accept_err,
+            QuicDistError::MissingMandatoryFlags { ref missing }
+                if missing.contains(DFlag::BigCreation)
+                    && missing.contains(DFlag::NewFunTags)
+        ),
+        "the error must name every absent mandatory bit, got: {accept_err:?}"
+    );
+    assert!(
+        matches!(
+            client_err,
+            QuicDistError::ClosedDuringHandshake {
+                reason: erly_dist::CloseReason::ProtocolError(ref e)
+            } if matches!(e.as_ref(), erly_dist::DistError::PeerStatusNotAllowed)
+        ),
+        "acceptor must flush snot_allowed before returning MissingMandatoryFlags; initiator got: {client_err:?}"
+    );
+}
+
+/// The QUIC initiator accumulates every `MissingMandatoryFlag` event emitted
+/// for a peer's deficient `send_challenge` frame and reports the full absent
+/// bitmask on `FlagNegotiationFailed`.
+///
+/// Fail-when-reverted: returning on the first `MissingMandatoryFlag` drops the
+/// second absent bit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn initiator_reports_full_missing_mandatory_flag_set() {
+    let pki = TempPki::generate();
+    let srv_tls = pki.server_dist_tls().build_server().unwrap();
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let client_store = match srv_tls.mode {
+        erly_dist::tokio::tls::TlsServerMode::MutualAuth {
+            client_cert_store, ..
+        } => client_cert_store,
+        _ => unreachable!(),
+    };
+    let client_verifier =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(client_store, provider.clone())
+            .build()
+            .unwrap();
+    let mut rcfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(srv_tls.server_cert_chain, srv_tls.server_private_key)
+        .unwrap();
+    rcfg.alpn_protocols = vec![erly_dist::tokio::quic::QUIC_DIST_ALPN.to_vec()];
+    let qcrypto =
+        quinn::crypto::rustls::QuicServerConfig::try_from(std::sync::Arc::new(rcfg)).unwrap();
+    let server_cfg = quinn::ServerConfig::with_crypto(std::sync::Arc::new(qcrypto));
+    let server_ep = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server_ep.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let incoming = server_ep.accept().await.expect("incoming");
+        let conn = incoming.await.expect("quinn conn");
+        let (mut send, mut recv) = conn.accept_bi().await.expect("bi");
+        let mut buf = [0u8; 4096];
+        let _ = recv.read(&mut buf).await;
+
+        // Send Packet4 status "sok" + send_challenge missing two mandatory flags.
+        let mut out = Vec::new();
+        let status = b"sok";
+        out.extend_from_slice(&(status.len() as u32).to_be_bytes());
+        out.extend_from_slice(status);
+
+        let peer_flags = DFlags::default()
+            .clear(DFlag::Mandatory25Digest)
+            .clear(DFlag::BigCreation)
+            .clear(DFlag::NewFunTags)
+            .bits();
+        let name = b"n1@127.0.0.1";
+        let mut body = Vec::new();
+        body.push(b'N');
+        body.extend_from_slice(&peer_flags.to_be_bytes());
+        body.extend_from_slice(&12345u32.to_be_bytes());
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        body.extend_from_slice(name);
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+
+        send.write_all(&out).await.expect("write challenge");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+
+    let client_id = identity("n2@127.0.0.1", HandshakeRole::Initiator);
+    let peer_name = NodeName::parse("n1@127.0.0.1").unwrap();
+    let connect_opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
+    let err = connect_at(addr, &client_id, &peer_name, "flag-cookie", &connect_opts)
+        .await
+        .expect_err("initiator must reject deficient server challenge");
+    let _ = server_task.await;
+
+    assert!(
+        matches!(
+            err,
+            QuicDistError::MissingMandatoryFlags { ref missing }
+                if missing.contains(DFlag::BigCreation)
+                    && missing.contains(DFlag::NewFunTags)
+        ),
+        "initiator must accumulate all absent mandatory bits, got: {err:?}"
+    );
+}
+
+/// Caching `Arc<rustls::ClientConfig>` alongside `RecordingClientSessionStore`
+/// preserves strong verifier and client-cert-resolver `Arc`s so `rustls`
+/// genuinely resumes both `0-RTT` and `1-RTT` PSK sessions, and reports
+/// `is_session_resumed() == false` when the server forces a full-handshake
+/// fallback.
+///
+/// Fail-when-reverted: rebuilding `rustls::ClientConfig` per connect fails
+/// `rustls`'s `Weak::ptr_eq` check, so `used_0rtt_handshake()` is always
+/// false, `1-RTT` always invokes `verify_server_cert`, and a ticket-taking
+/// fallback falsely reported `is_session_resumed() == true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_resumption_covers_0rtt_1rtt_psk_and_full_handshake_fallback() {
+    let pki = TempPki::generate();
+    let server_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
+    let client_id = identity("n2@127.0.0.1", HandshakeRole::Initiator);
+
+    let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+    let mut listener = bind_without_epmd(
+        &server_id,
+        "resume-cookie",
+        "127.0.0.1:0".parse().unwrap(),
+        accept_opts,
+    )
+    .await
+    .unwrap();
+    let server_addr = listener.local_addr();
+    let endpoint = QuicClientEndpoint::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+
+    // 1. 0-RTT path (`allow_0rtt_handshake = true`): construct a fresh
+    //    `QuicConnectOptions::from_dist_tls` on each dial (matching real
+    //    cluster reconnect callers) so the shared `ServerSidePinVerifier`
+    //    `OnceLock` keeps the policy cache key stable across dials.
+    let make_client_opts = |allow_0rtt: bool| {
+        let mut opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
+        opts.transport.allow_0rtt_handshake = allow_0rtt;
+        opts
+    };
+
+    let a1 = tokio::spawn(async move {
+        let mut s = listener.accept().await.unwrap();
+        let _ = s.poll_with_timeout(Duration::from_millis(50)).await;
+        (listener, s)
+    });
+    let mut c1 = endpoint
+        .connect_at(
+            server_addr,
+            &client_id,
+            &server_id.node_name,
+            "resume-cookie",
+            &make_client_opts(true),
+        )
+        .await
+        .unwrap();
+    assert!(!c1.is_session_resumed());
+    assert!(!c1.used_0rtt_handshake());
+    c1.sync_epoch().await.unwrap();
+    let (mut listener, s1) = a1.await.unwrap();
+    c1.close().await.unwrap();
+    s1.close().await.unwrap();
+
+    let a2 = tokio::spawn(async move {
+        let s = listener.accept().await.unwrap();
+        (listener, s)
+    });
+    let c2 = endpoint
+        .connect_at(
+            server_addr,
+            &client_id,
+            &server_id.node_name,
+            "resume-cookie",
+            &make_client_opts(true),
+        )
+        .await
+        .unwrap();
+    let (mut listener, s2) = a2.await.unwrap();
+    assert!(c2.is_session_resumed(), "0-RTT connect must be resumed");
+    assert!(
+        c2.used_0rtt_handshake(),
+        "cached rustls::ClientConfig must preserve verifier/cert-resolver Arcs for 0-RTT"
+    );
+    c2.close().await.unwrap();
+    s2.close().await.unwrap();
+
+    // 2. 1-RTT PSK path (`allow_0rtt_handshake = false`): separate policy entry
+    //    seeds a ticket on cold connect and resumes in 1-RTT without 0-RTT,
+    //    again building a fresh `QuicConnectOptions::from_dist_tls` per dial.
+    let a3 = tokio::spawn(async move {
+        let mut s = listener.accept().await.unwrap();
+        let _ = s.poll_with_timeout(Duration::from_millis(50)).await;
+        (listener, s)
+    });
+    let mut c3 = endpoint
+        .connect_at(
+            server_addr,
+            &client_id,
+            &server_id.node_name,
+            "resume-cookie",
+            &make_client_opts(false),
+        )
+        .await
+        .unwrap();
+    assert!(!c3.is_session_resumed());
+    assert!(!c3.used_0rtt_handshake());
+    c3.sync_epoch().await.unwrap();
+    let (mut listener, s3) = a3.await.unwrap();
+    c3.close().await.unwrap();
+    s3.close().await.unwrap();
+
+    let a4 = tokio::spawn(async move {
+        let mut s = listener.accept().await.unwrap();
+        let _ = s.poll_with_timeout(Duration::from_millis(50)).await;
+        (listener, s)
+    });
+    let mut c4 = endpoint
+        .connect_at(
+            server_addr,
+            &client_id,
+            &server_id.node_name,
+            "resume-cookie",
+            &make_client_opts(false),
+        )
+        .await
+        .unwrap();
+    c4.sync_epoch().await.unwrap();
+    let (listener, s4) = a4.await.unwrap();
+    assert!(
+        c4.is_session_resumed(),
+        "1-RTT PSK reconnect with allow_0rtt_handshake=false must resume"
+    );
+    assert!(!c4.used_0rtt_handshake(), "1-RTT path must not use 0-RTT");
+    c4.close().await.unwrap();
+    s4.close().await.unwrap();
+    drop(listener);
+
+    // 3. Full-handshake fallback: a brand-new server has a fresh session cache
+    //    and declines the client's cached PSK ticket. `rustls` takes the ticket
+    //    but falls back to a full handshake (`verify_server_cert` runs), so
+    //    `is_session_resumed()` MUST report false.
+    let fresh_accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+    let mut fresh_listener = bind_without_epmd(
+        &server_id,
+        "resume-cookie",
+        "127.0.0.1:0".parse().unwrap(),
+        fresh_accept_opts,
+    )
+    .await
+    .unwrap();
+    let fresh_addr = fresh_listener.local_addr();
+    let a5 = tokio::spawn(async move { fresh_listener.accept().await.unwrap() });
+    let c5 = endpoint
+        .connect_at(
+            fresh_addr,
+            &client_id,
+            &server_id.node_name,
+            "resume-cookie",
+            &make_client_opts(false),
+        )
+        .await
+        .unwrap();
+    let s5 = a5.await.unwrap();
+    assert!(
+        !c5.is_session_resumed(),
+        "full-handshake fallback against a fresh server must report is_session_resumed() == false"
+    );
+    assert!(!c5.used_0rtt_handshake());
+    c5.close().await.unwrap();
+    s5.close().await.unwrap();
+}
+
+/// QUIC handshake timeouts report the active `TimeoutStage` (`Connect`,
+/// `HandshakeRead`, `AcceptHandshakeRead`, `CookieResolution`) without adding
+/// new public enum variants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quic_handshake_timeout_reports_active_phase_stage() {
+    use erly_dist::tokio::TimeoutStage;
+
+    let pki = TempPki::generate();
+    let server_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
+    let client_id = identity("n2@127.0.0.1", HandshakeRole::Initiator);
+
+    // 1. Unresponsive UDP blackhole -> TimeoutStage::Connect.
+    let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let blackhole_addr = blackhole.local_addr().unwrap();
+    let mut connect_opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
+    connect_opts.handshake_timeout = Duration::from_millis(80);
+    let err = connect_at(
+        blackhole_addr,
+        &client_id,
+        &server_id.node_name,
+        "cookie",
+        &connect_opts,
+    )
+    .await
+    .expect_err("blackhole connect must time out");
+    assert_eq!(
+        format!("{err}"),
+        format!(
+            "{}",
+            QuicDistError::Timeout {
+                stage: TimeoutStage::Connect
+            }
+        ),
+        "blackhole connect must report TimeoutStage::Connect, got: {err:?}"
+    );
+
+    // 2. Server completes TLS and accepts Stream 0 but never replies -> TimeoutStage::HandshakeRead.
+    let srv_tls = pki.server_dist_tls().build_server().unwrap();
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let client_store = match srv_tls.mode {
+        erly_dist::tokio::tls::TlsServerMode::MutualAuth {
+            client_cert_store, ..
+        } => client_cert_store,
+        _ => unreachable!(),
+    };
+    let client_verifier =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(client_store, provider.clone())
+            .build()
+            .unwrap();
+    let mut rcfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(srv_tls.server_cert_chain, srv_tls.server_private_key)
+        .unwrap();
+    rcfg.alpn_protocols = vec![erly_dist::tokio::quic::QUIC_DIST_ALPN.to_vec()];
+    let qcrypto =
+        quinn::crypto::rustls::QuicServerConfig::try_from(std::sync::Arc::new(rcfg)).unwrap();
+    let silent_ep = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(std::sync::Arc::new(qcrypto)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let silent_addr = silent_ep.local_addr().unwrap();
+    let silent_task = tokio::spawn(async move {
+        let conn = silent_ep.accept().await.unwrap().await.unwrap();
+        let (_send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = recv.read(&mut buf).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    let mut read_opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
+    read_opts.handshake_timeout = Duration::from_millis(120);
+    let read_err = connect_at(
+        silent_addr,
+        &client_id,
+        &server_id.node_name,
+        "cookie",
+        &read_opts,
+    )
+    .await
+    .expect_err("silent peer must time out in HandshakeRead");
+    let _ = silent_task.await;
+    assert!(
+        matches!(
+            read_err,
+            QuicDistError::Timeout {
+                stage: TimeoutStage::HandshakeRead
+            }
+        ),
+        "silent server must report TimeoutStage::HandshakeRead, got: {read_err:?}"
+    );
+
+    // 3. Slow acceptor cookie_resolver -> TimeoutStage::CookieResolution.
+    let mut cookie_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+    cookie_opts.handshake_timeout = Duration::from_millis(100);
+    cookie_opts.cookie_resolver = Some(std::sync::Arc::new(|_peer| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(Some("cookie".to_owned()))
+        })
+    }));
+    let mut cookie_listener = bind_without_epmd(
+        &server_id,
+        "cookie",
+        "127.0.0.1:0".parse().unwrap(),
+        cookie_opts,
+    )
+    .await
+    .unwrap();
+    let cookie_addr = cookie_listener.local_addr();
+    let accept_task = tokio::spawn(async move { cookie_listener.accept().await });
+    let cli_opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
+    let _ = connect_at(
+        cookie_addr,
+        &client_id,
+        &server_id.node_name,
+        "cookie",
+        &cli_opts,
+    )
+    .await;
+    let accept_err = accept_task
+        .await
+        .unwrap()
+        .expect_err("slow cookie_resolver must time out");
+    assert!(
+        matches!(
+            accept_err,
+            QuicDistError::Timeout {
+                stage: TimeoutStage::CookieResolution
+            }
+        ),
+        "slow cookie resolver must report TimeoutStage::CookieResolution, got: {accept_err:?}"
+    );
+}
+
+/// Calling `try_flush` after a fatal transport error returns the typed error
+/// without setting `post_close_failed` or skipping `poll_with_timeout`'s
+/// pre-close `inbound_rx` drain: messages already queued before closure are
+/// still delivered ahead of `DistEvent::Closed`.
+///
+/// Fail-when-reverted: setting `post_close_failed = true` inside `try_flush`
+/// makes `poll_with_timeout` skip draining `inbound_rx`, dropping the pre-close
+/// application message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn try_flush_after_fatal_error_preserves_pre_close_inbound_drain() {
+    let pki = TempPki::generate();
+    let (mut client_conn, mut server_conn) = establish_mtls_pair(&pki).await;
+
+    // Send a valid application message so it sits in `server_conn`'s `inbound_rx`.
+    let to = Pid::new(Atom::from_static("n1@127.0.0.1"), 42, 0, 1);
+    client_conn
+        .send(DistMessage::Send {
+            to,
+            message: Term::Atom(Atom::from_static("before_close")),
+            trace_token: None,
+        })
+        .await
+        .unwrap();
+    // Wait briefly so the server's causal lane task queues the message in `inbound_rx`.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Close the client so the server's control reader records `fatal_transport_closed`.
+    client_conn.close().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if server_conn.try_flush().is_err() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "try_flush must observe peer closure"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // `poll_with_timeout` must still drain the pre-close message before `Closed`.
+    let events = server_conn
+        .poll_with_timeout(Duration::from_millis(200))
+        .await
+        .expect("first poll after try_flush error must deliver pre-close events + Closed");
+    let msg_idx = events
+        .iter()
+        .position(|e| matches!(e, DistEvent::Message(_)))
+        .unwrap_or_else(|| panic!("expected pre-close Message before Closed; got {events:?}"));
+    let close_idx = events
+        .iter()
+        .position(|e| matches!(e, DistEvent::Closed { .. }))
+        .unwrap_or_else(|| panic!("expected Closed event; got {events:?}"));
+    assert!(
+        msg_idx < close_idx,
+        "pre-close Message must precede Closed; got {events:?}"
+    );
+    assert!(
+        server_conn
+            .poll_with_timeout(Duration::from_millis(20))
+            .await
+            .is_err(),
+        "subsequent poll after Closed delivery must fail"
+    );
+}
+
+/// `validate_common_timings` rejects an unrepresentable `net_ticktime` before
+/// network I/O, and `poll_with_timeout(Duration::MAX)` saturates its deadline
+/// without panicking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unrepresentable_net_ticktime_rejected_and_max_poll_timeout_saturates() {
+    let pki = TempPki::generate();
+    let server_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
+    let client_id = identity("n2@127.0.0.1", HandshakeRole::Initiator);
+
+    let mut bad_opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
+    bad_opts.net_ticktime = Duration::MAX;
+    let err = connect_at(
+        "127.0.0.1:1".parse().unwrap(),
+        &client_id,
+        &server_id.node_name,
+        "cookie",
+        &bad_opts,
+    )
+    .await
+    .expect_err("Duration::MAX net_ticktime must be rejected by config validation");
+    assert!(
+        matches!(err, QuicDistError::InvalidConfig { .. }),
+        "expected InvalidConfig, got: {err:?}"
+    );
+
+    let (mut client_conn, mut server_conn) = establish_mtls_pair(&pki).await;
+    let to = Pid::new(Atom::from_static("n1@127.0.0.1"), 99, 0, 1);
+    let sender = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        client_conn
+            .send(DistMessage::Send {
+                to,
+                message: Term::Atom(Atom::from_static("wake_max_poll")),
+                trace_token: None,
+            })
+            .await
+            .unwrap();
+        client_conn
+    });
+    let events = server_conn
+        .poll_with_timeout(Duration::MAX)
+        .await
+        .expect("poll_with_timeout(Duration::MAX) must saturate without panicking");
+    assert!(events.iter().any(|e| matches!(e, DistEvent::Message(_))));
+    let client_conn = sender.await.unwrap();
+    client_conn.close().await.unwrap();
+    server_conn.close().await.unwrap();
+}
+
+/// Cancelling `sync_epoch()` mid-await drops `SyncEpochGuard` and removes the
+/// waiter entry cleanly, allowing subsequent `sync_epoch()` calls and clean
+/// connection shutdown to proceed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_epoch_cancel_cleanup_allows_subsequent_sync_and_close() {
+    let pki = TempPki::generate();
+    let (mut client_conn, mut server_conn) = establish_mtls_pair(&pki).await;
+
+    // Poll `sync_epoch` once so it registers `SyncEpochGuard` and sends
+    // `EpochSync(1)`, then immediately drop/cancel the future before the
+    // peer's ack arrives, and verify a subsequent `sync_epoch` succeeds.
+    {
+        let mut fut = Box::pin(client_conn.sync_epoch());
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "first poll of sync_epoch should park awaiting peer EpochAck"
+        );
+        drop(fut);
+    }
+
+    let server_poll = tokio::spawn(async move {
+        let _ = server_conn
+            .poll_with_timeout(Duration::from_millis(150))
+            .await;
+        server_conn
+    });
+    let epoch = client_conn
+        .sync_epoch()
+        .await
+        .expect("second sync_epoch must succeed after prior cancellation");
+    assert_eq!(epoch, 2);
+    let server_conn = server_poll.await.unwrap();
+
+    let to = Pid::new(Atom::from_static("n1@127.0.0.1"), 7, 0, 1);
+    client_conn
+        .send(DistMessage::Send {
+            to,
+            message: Term::Atom(Atom::from_static("send_before_close")),
+            trace_token: None,
+        })
+        .await
+        .unwrap();
+    client_conn.close().await.unwrap();
+    server_conn.close().await.unwrap();
+}
+
+/// Polling with `Duration::ZERO` when two pre-close messages and peer closure
+/// are already queued must NOT call `emit_closed_once` and drain/discard the
+/// second unread message when the first poll stops at `caller_deadline`.
+///
+/// Fail-when-reverted: without the `!hit_deadline` guard before
+/// `emit_closed_once`, the first `poll_with_timeout(Duration::ZERO)` ingests
+/// `m1`, hits the deadline, immediately closes/drains `inbound_rx` (discarding
+/// `m2`), and returns `[m1, Closed]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zero_timeout_poll_preserves_remaining_pre_close_messages() {
+    let pki = TempPki::generate();
+    let (mut client_conn, mut server_conn) = establish_mtls_pair(&pki).await;
+
+    let to = Pid::new(Atom::from_static("n1@127.0.0.1"), 55, 0, 1);
+    client_conn
+        .send(DistMessage::Send {
+            to: to.clone(),
+            message: Term::Atom(Atom::from_static("first_pre_close")),
+            trace_token: None,
+        })
+        .await
+        .unwrap();
+    client_conn
+        .send(DistMessage::Send {
+            to,
+            message: Term::Atom(Atom::from_static("second_pre_close")),
+            trace_token: None,
+        })
+        .await
+        .unwrap();
+    // Wait until both causal-lane messages have arrived in `server_conn`'s
+    // `inbound_rx` before closing the peer.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    client_conn.close().await.unwrap();
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while server_conn.try_flush().is_ok() {
+        assert!(
+            Instant::now() < wait_deadline,
+            "server must observe peer closure"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Drain via `poll_with_timeout(Duration::ZERO)`: each poll ingests one
+    // signal and stops at `caller_deadline`; BOTH messages must be delivered
+    // in order ahead of `DistEvent::Closed`.
+    let mut delivered_atoms = Vec::new();
+    let mut saw_closed = false;
+    for _ in 0..16 {
+        match server_conn.poll_with_timeout(Duration::ZERO).await {
+            Ok(events) => {
+                for evt in events {
+                    match evt {
+                        DistEvent::Message(msg) => {
+                            if let DistMessage::Send {
+                                message: Term::Atom(ref atom),
+                                ..
+                            } = *msg
+                            {
+                                assert!(
+                                    !saw_closed,
+                                    "message arrived after Closed: {}",
+                                    atom.as_str()
+                                );
+                                delivered_atoms.push(atom.as_str().to_owned());
+                            }
+                        }
+                        DistEvent::Closed { .. } => {
+                            saw_closed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if saw_closed {
+                    break;
+                }
+            }
+            Err(err) => panic!("unexpected error before Closed was delivered: {err:?}"),
+        }
+    }
+
+    assert!(saw_closed, "Closed event must eventually be delivered");
+    assert_eq!(
+        delivered_atoms,
+        vec!["first_pre_close".to_owned(), "second_pre_close".to_owned(),],
+        "zero-timeout poll must preserve every pre-close message ahead of Closed"
+    );
+    assert!(
+        server_conn.poll_with_timeout(Duration::ZERO).await.is_err(),
+        "poll after Closed delivery must fail"
+    );
 }

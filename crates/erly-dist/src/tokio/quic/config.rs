@@ -5,9 +5,9 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::AcceptCookieResolver;
 use crate::tokio::tls::{
@@ -374,6 +374,15 @@ fn validate_common_timings(
             reason: "net_ticktime / tick_intensity must be at least 1ms",
         });
     }
+    if Instant::now().checked_add(net_ticktime).is_none()
+        || ::tokio::time::Instant::now()
+            .checked_add(net_ticktime)
+            .is_none()
+    {
+        return Err(QuicDistError::InvalidConfig {
+            reason: "net_ticktime is too large to represent as a deadline instant",
+        });
+    }
     if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
         return Err(QuicDistError::InvalidConfig {
             reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
@@ -389,9 +398,143 @@ fn validate_common_timings(
 const MAX_CACHED_PEER_NODES: usize = 1024;
 const PER_NODE_SESSION_CAPACITY: usize = 32;
 
-/// Bounded per-target-`NodeName` TLS 1.3 session store map so distinct BEAM
-/// nodes sharing a host (`n1@host` vs `n2@host`) never thrash or cross-reuse
-/// each other's PSK session tickets.
+/// Cache key partitioning cached `rustls::ClientConfig`s and session stores by
+/// target [`NodeName`] and TLS policy.
+///
+/// `rustls 0.23` validates cached TLS 1.3 tickets using `Weak::ptr_eq` against
+/// both the `ClientConfig`'s certificate verifier and its client-certificate
+/// resolver (`ClientSessionValue::matches`). Caching `Arc<rustls::ClientConfig>`
+/// alongside `RecordingClientSessionStore` keeps those `Arc`s strongly alive so
+/// subsequent connects with the same `(NodeName, TlsConfig policy)` genuinely
+/// resume 1-RTT PSK and 0-RTT sessions instead of silently falling back to a
+/// full handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ClientTlsCacheKey {
+    peer: NodeName,
+    mode_tag: u8,
+    root_store_hash: [u8; 16],
+    client_cert_chain: Vec<Vec<u8>>,
+    client_key_hash: [u8; 16],
+    additional_verifier_ptr: usize,
+    require_ocsp_staple: bool,
+    allow_0rtt_handshake: bool,
+}
+
+impl ClientTlsCacheKey {
+    fn from_policy(peer: &NodeName, tls: &TlsConfig, allow_0rtt_handshake: bool) -> Self {
+        match &tls.mode {
+            TlsClientMode::Insecure => Self {
+                peer: peer.clone(),
+                mode_tag: 0,
+                root_store_hash: [0u8; 16],
+                client_cert_chain: Vec::new(),
+                client_key_hash: [0u8; 16],
+                additional_verifier_ptr: 0,
+                require_ocsp_staple: tls.require_ocsp_staple,
+                allow_0rtt_handshake,
+            },
+            TlsClientMode::ServerAuth {
+                root_store,
+                additional_verifier,
+            } => Self {
+                peer: peer.clone(),
+                mode_tag: 1,
+                root_store_hash: hash_root_store(root_store),
+                client_cert_chain: Vec::new(),
+                client_key_hash: [0u8; 16],
+                additional_verifier_ptr: additional_verifier
+                    .as_ref()
+                    .map_or(0, |v| Arc::as_ptr(v) as *const () as usize),
+                require_ocsp_staple: tls.require_ocsp_staple,
+                allow_0rtt_handshake,
+            },
+            TlsClientMode::MutualAuth {
+                root_store,
+                client_cert_chain,
+                client_private_key,
+                additional_verifier,
+            } => Self {
+                peer: peer.clone(),
+                mode_tag: 2,
+                root_store_hash: hash_root_store(root_store),
+                client_cert_chain: client_cert_chain
+                    .iter()
+                    .map(|c| c.as_ref().to_vec())
+                    .collect(),
+                client_key_hash: hash_private_key(client_private_key),
+                additional_verifier_ptr: additional_verifier
+                    .as_ref()
+                    .map_or(0, |v| Arc::as_ptr(v) as *const () as usize),
+                require_ocsp_staple: tls.require_ocsp_staple,
+                allow_0rtt_handshake,
+            },
+        }
+    }
+}
+
+fn hash_root_store(store: &rustls::RootCertStore) -> [u8; 16] {
+    use md5::{Digest, Md5};
+    let mut h = Md5::new();
+    h.update((store.roots.len() as u64).to_be_bytes());
+    for ta in &store.roots {
+        h.update((ta.subject.len() as u64).to_be_bytes());
+        h.update(ta.subject.as_ref());
+        h.update((ta.subject_public_key_info.len() as u64).to_be_bytes());
+        h.update(ta.subject_public_key_info.as_ref());
+        if let Some(nc) = &ta.name_constraints {
+            h.update([1u8]);
+            h.update((nc.len() as u64).to_be_bytes());
+            h.update(nc.as_ref());
+        } else {
+            h.update([0u8]);
+        }
+    }
+    h.finalize().into()
+}
+
+fn hash_private_key(key: &PrivateKeyDer<'_>) -> [u8; 16] {
+    use md5::{Digest, Md5};
+    let mut h = Md5::new();
+    let tag: u8 = match key {
+        PrivateKeyDer::Pkcs1(_) => 1,
+        PrivateKeyDer::Pkcs8(_) => 2,
+        PrivateKeyDer::Sec1(_) => 3,
+        _ => 255,
+    };
+    h.update([tag]);
+    let secret = key.secret_der();
+    h.update((secret.len() as u64).to_be_bytes());
+    h.update(secret);
+    h.finalize().into()
+}
+
+/// Cached TLS 1.3 client state for one `(NodeName, TlsConfig policy)` entry.
+#[derive(Clone)]
+pub(crate) struct CachedClientTls {
+    pub(crate) rustls_config: Arc<rustls::ClientConfig>,
+    pub(crate) session_store: Arc<RecordingClientSessionStore>,
+    pub(crate) captured_err: CapturedVerifyError,
+    pub(crate) full_handshakes_verified: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for CachedClientTls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedClientTls")
+            .field("tickets_stored", &self.session_store.tickets_stored())
+            .field("tickets_taken", &self.session_store.tickets_taken())
+            .field(
+                "full_handshakes_verified",
+                &self.full_handshakes_verified.load(Ordering::Acquire),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// Bounded per-`(NodeName, TlsConfig policy)` TLS 1.3 client config and session
+/// store map so distinct BEAM nodes sharing a host (`n1@host` vs `n2@host`) or
+/// distinct TLS policies never thrash or cross-reuse each other's PSK session
+/// tickets, while identical policies keep strong verifier and client-cert
+/// resolver `Arc`s alive across reconnects for `rustls` ticket matching.
 #[derive(Debug)]
 pub(crate) struct PerNodeSessionStores {
     inner: Mutex<PerNodeStoresInner>,
@@ -399,8 +542,8 @@ pub(crate) struct PerNodeSessionStores {
 
 #[derive(Debug)]
 struct PerNodeStoresInner {
-    order: VecDeque<NodeName>,
-    stores: HashMap<NodeName, Arc<RecordingClientSessionStore>>,
+    order: VecDeque<ClientTlsCacheKey>,
+    entries: HashMap<ClientTlsCacheKey, CachedClientTls>,
 }
 
 impl PerNodeSessionStores {
@@ -408,30 +551,48 @@ impl PerNodeSessionStores {
         Arc::new(Self {
             inner: Mutex::new(PerNodeStoresInner {
                 order: VecDeque::new(),
-                stores: HashMap::new(),
+                entries: HashMap::new(),
             }),
         })
     }
 
-    pub(crate) fn store_for(&self, peer: &NodeName) -> Arc<RecordingClientSessionStore> {
+    pub(crate) fn client_tls_for(
+        &self,
+        peer: &NodeName,
+        tls: &TlsConfig,
+        allow_0rtt_handshake: bool,
+    ) -> Result<CachedClientTls, QuicDistError> {
+        let key = ClientTlsCacheKey::from_policy(peer, tls, allow_0rtt_handshake);
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.entries.get(&key) {
+                return Ok(existing.clone());
+            }
+        }
+
+        let session_store = RecordingClientSessionStore::new(PER_NODE_SESSION_CAPACITY);
+        let built = build_client_tls(tls, peer.clone(), allow_0rtt_handshake, session_store)?;
+
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.stores.get(peer) {
-            return Arc::clone(existing);
+        if let Some(existing) = guard.entries.get(&key) {
+            return Ok(existing.clone());
         }
-        while guard.stores.len() >= MAX_CACHED_PEER_NODES {
+        while guard.entries.len() >= MAX_CACHED_PEER_NODES {
             if let Some(oldest) = guard.order.pop_front() {
-                guard.stores.remove(&oldest);
+                guard.entries.remove(&oldest);
             } else {
                 break;
             }
         }
-        let store = RecordingClientSessionStore::new(PER_NODE_SESSION_CAPACITY);
-        guard.order.push_back(peer.clone());
-        guard.stores.insert(peer.clone(), Arc::clone(&store));
-        store
+        guard.order.push_back(key.clone());
+        guard.entries.insert(key, built.clone());
+        Ok(built)
     }
 
     pub(crate) fn total_tickets_stored(&self) -> u64 {
@@ -439,7 +600,11 @@ impl PerNodeSessionStores {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.stores.values().map(|s| s.tickets_stored()).sum()
+        guard
+            .entries
+            .values()
+            .map(|e| e.session_store.tickets_stored())
+            .sum()
     }
 
     pub(crate) fn total_tickets_taken(&self) -> u64 {
@@ -447,7 +612,11 @@ impl PerNodeSessionStores {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.stores.values().map(|s| s.tickets_taken()).sum()
+        guard
+            .entries
+            .values()
+            .map(|e| e.session_store.tickets_taken())
+            .sum()
     }
 
     pub(crate) fn tickets_stored_for(&self, peer: &NodeName) -> u64 {
@@ -455,7 +624,12 @@ impl PerNodeSessionStores {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.stores.get(peer).map_or(0, |s| s.tickets_stored())
+        guard
+            .entries
+            .iter()
+            .filter(|(k, _)| &k.peer == peer)
+            .map(|(_, e)| e.session_store.tickets_stored())
+            .sum()
     }
 }
 
@@ -564,14 +738,14 @@ pub(crate) fn additional_server_verifier(tls: &TlsConfig) -> Option<&Arc<dyn Ser
     }
 }
 
-pub(crate) fn build_quic_client_config(
+pub(crate) fn build_client_tls(
     tls: &TlsConfig,
     peer_node: NodeName,
-    tuning: &QuicTransportTuning,
+    allow_0rtt_handshake: bool,
     session_store: Arc<RecordingClientSessionStore>,
-) -> Result<(quinn::ClientConfig, CapturedVerifyError, Arc<AtomicBool>), QuicDistError> {
+) -> Result<CachedClientTls, QuicDistError> {
     let captured_err: CapturedVerifyError = Arc::new(Mutex::new(None));
-    let shim_verified = Arc::new(AtomicBool::new(false));
+    let full_handshakes_verified = Arc::new(AtomicU64::new(0));
     let provider = ensure_ring_provider();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -580,7 +754,10 @@ pub(crate) fn build_quic_client_config(
     let mut rustls_cfg = match &tls.mode {
         TlsClientMode::Insecure => builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoOpServerVerifier { provider }))
+            .with_custom_certificate_verifier(Arc::new(NoOpServerVerifier {
+                provider,
+                full_handshakes_verified: Arc::clone(&full_handshakes_verified),
+            }))
             .with_no_client_auth(),
         TlsClientMode::ServerAuth {
             root_store,
@@ -600,7 +777,7 @@ pub(crate) fn build_quic_client_config(
                 peer_node,
                 require_ocsp_staple: tls.require_ocsp_staple,
                 captured_err: Arc::clone(&captured_err),
-                shim_verified: Arc::clone(&shim_verified),
+                full_handshakes_verified: Arc::clone(&full_handshakes_verified),
             });
             builder
                 .dangerous()
@@ -627,7 +804,7 @@ pub(crate) fn build_quic_client_config(
                 peer_node,
                 require_ocsp_staple: tls.require_ocsp_staple,
                 captured_err: Arc::clone(&captured_err),
-                shim_verified: Arc::clone(&shim_verified),
+                full_handshakes_verified: Arc::clone(&full_handshakes_verified),
             });
             builder
                 .dangerous()
@@ -643,14 +820,28 @@ pub(crate) fn build_quic_client_config(
     };
 
     rustls_cfg.alpn_protocols = vec![QUIC_DIST_ALPN.to_vec()];
-    rustls_cfg.resumption = rustls::client::Resumption::store(session_store);
-    rustls_cfg.enable_early_data = tuning.allow_0rtt_handshake;
+    rustls_cfg.resumption = rustls::client::Resumption::store(
+        Arc::clone(&session_store) as Arc<dyn rustls::client::ClientSessionStore>
+    );
+    rustls_cfg.enable_early_data = allow_0rtt_handshake;
 
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(rustls_cfg))
+    Ok(CachedClientTls {
+        rustls_config: Arc::new(rustls_cfg),
+        session_store,
+        captured_err,
+        full_handshakes_verified,
+    })
+}
+
+pub(crate) fn build_quinn_client_config(
+    rustls_cfg: Arc<rustls::ClientConfig>,
+    tuning: &QuicTransportTuning,
+) -> Result<quinn::ClientConfig, QuicDistError> {
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_cfg)
         .map_err(QuicDistError::QuicCryptoConfig)?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
     client_cfg.transport_config(Arc::new(tuning.to_quinn_transport_config()?));
-    Ok((client_cfg, captured_err, shim_verified))
+    Ok(client_cfg)
 }
 
 pub(crate) fn build_quic_server_config(
@@ -795,7 +986,7 @@ struct QuicServerVerifierShim {
     peer_node: NodeName,
     require_ocsp_staple: bool,
     captured_err: CapturedVerifyError,
-    shim_verified: Arc<AtomicBool>,
+    full_handshakes_verified: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for QuicServerVerifierShim {
@@ -865,7 +1056,7 @@ impl RustlsServerVerifier for QuicServerVerifierShim {
                 }
             }
         }
-        self.shim_verified.store(true, Ordering::Release);
+        self.full_handshakes_verified.fetch_add(1, Ordering::AcqRel);
         Ok(ServerCertVerified::assertion())
     }
 
@@ -895,6 +1086,7 @@ impl RustlsServerVerifier for QuicServerVerifierShim {
 #[derive(Debug)]
 struct NoOpServerVerifier {
     provider: Arc<rustls::crypto::CryptoProvider>,
+    full_handshakes_verified: Arc<AtomicU64>,
 }
 
 impl RustlsServerVerifier for NoOpServerVerifier {
@@ -906,6 +1098,7 @@ impl RustlsServerVerifier for NoOpServerVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        self.full_handshakes_verified.fetch_add(1, Ordering::AcqRel);
         Ok(ServerCertVerified::assertion())
     }
 

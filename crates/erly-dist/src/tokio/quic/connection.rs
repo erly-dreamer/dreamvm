@@ -32,6 +32,61 @@ const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 const BULK_READ_CHUNK: usize = 64 * 1024;
 const LIFECYCLE_QUEUE_CAPACITY: usize = 4096;
 const MAX_INFLIGHT_BULK_RENDEZVOUS: usize = 256;
+const MAX_DEADLINE_HORIZON: Duration = Duration::from_secs(60 * 60 * 24 * 365 * 10);
+
+fn saturating_deadline(base: Instant, delta: Duration) -> Instant {
+    base.checked_add(delta)
+        .unwrap_or_else(|| base + MAX_DEADLINE_HORIZON)
+}
+
+fn saturating_tokio_deadline(base: time::Instant, delta: Duration) -> time::Instant {
+    base.checked_add(delta)
+        .unwrap_or_else(|| base + MAX_DEADLINE_HORIZON)
+}
+
+async fn await_close_barriers(
+    outbound_lanes: &mut [Option<OutboundLaneSlot>],
+    ctrl_tx: &mpsc::UnboundedSender<ControlWriteCmd>,
+    timeout: Duration,
+) {
+    let close_deadline = saturating_tokio_deadline(time::Instant::now(), timeout);
+    let mut lane_finish_rxs = Vec::new();
+    for slot in outbound_lanes.iter_mut().flatten() {
+        let (tx, rx) = oneshot::channel();
+        if slot.tx.send(LaneWriteCmd::Finish(tx)).is_ok() {
+            lane_finish_rxs.push(rx);
+        }
+    }
+    let (goaway_tx, goaway_rx) = oneshot::channel();
+    let goaway_rx = ctrl_tx
+        .send(ControlWriteCmd::Goaway(goaway_tx))
+        .ok()
+        .map(|()| goaway_rx);
+    let _ = time::timeout_at(close_deadline, async move {
+        for rx in lane_finish_rxs {
+            let _ = rx.await;
+        }
+        if let Some(rx) = goaway_rx {
+            let _ = rx.await;
+        }
+    })
+    .await;
+}
+
+/// Connection-level custody bound on completed ingress awaiting the caller.
+///
+/// The control reader, causal lane readers, and bulk completers all publish
+/// decoded events into this channel and resume reading independently of the
+/// caller's polling cadence. Without a bound, the channel retains completed
+/// events proportional to the peer's send rate rather than the caller's
+/// consumption rate, defeating the bulk byte budget's purpose as a memory
+/// bound. At capacity, workers park on publish until the caller polls, which
+/// backs QUIC flow control up to the peer; terminal
+/// [`InboundSignal::TransportClosed`] notifications preserve their position
+/// in the same bounded queue, and a caller that stops polling loses them
+/// only when the connection itself is dropped (worker tasks are aborted).
+/// Per-event size is separately capped by `MAX_FRAME_LEN`.
+const INBOUND_SIGNAL_CAPACITY: usize = 256;
 
 /// Cumulative statistics for a [`QuicDistConnection`].
 #[derive(Debug, Clone)]
@@ -83,7 +138,7 @@ enum LaneWriteCmd {
         bytes: Vec<u8>,
         done: Option<oneshot::Sender<Result<(), QuicDistError>>>,
     },
-    Finish,
+    Finish(oneshot::Sender<()>),
 }
 
 struct OutboundLaneSlot {
@@ -308,19 +363,39 @@ struct SharedMetrics {
     active_inbound_lanes: AtomicUsize,
     bulk_transfers_received: AtomicU64,
     fatal_transport_closed: AtomicBool,
+    fatal_close_reason: Mutex<Option<NodeDownReason>>,
     fatal_write_error: Mutex<Option<QuicDistError>>,
 }
 
 impl SharedMetrics {
-    fn record_fatal_write(&self, err: QuicDistError) {
+    fn record_transport_closed(&self, reason: NodeDownReason, fatal_err: Option<QuicDistError>) {
         self.fatal_transport_closed.store(true, Ordering::Release);
-        let mut guard = self
-            .fatal_write_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(err);
+        {
+            let mut guard = self
+                .fatal_close_reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(reason);
+            }
         }
+        if let Some(err) = fatal_err {
+            let mut guard = self
+                .fatal_write_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(err);
+            }
+        }
+    }
+
+    fn take_close_reason(&self) -> NodeDownReason {
+        self.fatal_close_reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or(NodeDownReason::ConnectionClosed)
     }
 
     fn take_fatal_write(&self) -> Option<QuicDistError> {
@@ -328,6 +403,42 @@ impl SharedMetrics {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+}
+
+/// Record a fatal transport closure in [`SharedMetrics`] first and notify the
+/// bounded ingress channel without blocking.
+///
+/// Recording before `try_send` ensures a saturated ingress channel can never
+/// deadlock a dying worker task and never drops the fatal reason or error:
+/// `poll_with_timeout` observes `metrics.fatal_transport_closed` and drains
+/// the stored reason and error even if the channel was full.
+fn notify_transport_closed(
+    metrics: &SharedMetrics,
+    inbound_tx: &mpsc::Sender<InboundSignal>,
+    reason: NodeDownReason,
+    fatal_err: Option<QuicDistError>,
+) {
+    metrics.record_transport_closed(reason.clone(), fatal_err);
+    let _ = inbound_tx.try_send(InboundSignal::TransportClosed {
+        reason,
+        fatal_err: None,
+    });
+}
+
+type EpochWaiterMap = Arc<Mutex<HashMap<u64, Vec<oneshot::Sender<()>>>>>;
+
+struct SyncEpochGuard {
+    waiters: EpochWaiterMap,
+    epoch: u64,
+}
+
+impl Drop for SyncEpochGuard {
+    fn drop(&mut self) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.epoch);
     }
 }
 
@@ -388,13 +499,13 @@ pub struct QuicDistConnection {
     next_bulk_seq: u64,
     next_epoch_id: u64,
     control_epochs_acked: u64,
-    pending_epoch_waiters: HashMap<u64, Vec<oneshot::Sender<()>>>,
+    pending_epoch_waiters: EpochWaiterMap,
 
     outbound_lanes: Vec<Option<OutboundLaneSlot>>,
     bulk_encoder: Connection,
     ctrl_tx: mpsc::UnboundedSender<ControlWriteCmd>,
-    inbound_rx: mpsc::UnboundedReceiver<InboundSignal>,
-    inbound_tx_weak: mpsc::UnboundedSender<InboundSignal>,
+    inbound_rx: mpsc::Receiver<InboundSignal>,
+    inbound_tx_weak: mpsc::Sender<InboundSignal>,
     metrics: Arc<SharedMetrics>,
     rendezvous: Arc<BulkRendezvous>,
     task_registry: Arc<TaskRegistry>,
@@ -438,8 +549,17 @@ impl Drop for QuicDistConnection {
 }
 
 impl QuicDistConnection {
-    pub(crate) fn spawn_established(params: EstablishedQuicParams) -> Self {
+    pub(crate) fn spawn_established(params: EstablishedQuicParams) -> Result<Self, QuicDistError> {
         let now = Instant::now();
+        // Validate the keepalive deadline's representability BEFORE any
+        // worker task is registered: a sum that overflows `Instant` would
+        // otherwise panic from inside a fully armed connection. The
+        // configuration error surfaces to the connector instead.
+        let not_responding_at =
+            now.checked_add(params.net_ticktime)
+                .ok_or(QuicDistError::InvalidConfig {
+                    reason: "net_ticktime is too large to represent as a deadline instant",
+                })?;
         let mut lifecycle_queue = VecDeque::new();
         lifecycle_queue.push_back(DistConnectionEvent::HandshakeBegin);
         lifecycle_queue.push_back(DistConnectionEvent::HandshakeComplete {
@@ -462,10 +582,11 @@ impl QuicDistConnection {
             active_inbound_lanes: AtomicUsize::new(0),
             bulk_transfers_received: AtomicU64::new(0),
             fatal_transport_closed: AtomicBool::new(false),
+            fatal_close_reason: Mutex::new(None),
             fatal_write_error: Mutex::new(None),
         });
 
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_SIGNAL_CAPACITY);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let rendezvous = BulkRendezvous::new(params.max_inflight_bulk_bytes);
         let task_registry = TaskRegistry::new();
@@ -510,7 +631,7 @@ impl QuicDistConnection {
         let mut outbound_lanes = Vec::with_capacity(params.causal_lanes);
         outbound_lanes.resize_with(params.causal_lanes, || None);
 
-        Self {
+        Ok(Self {
             quinn_conn: params.quinn_conn,
             endpoint: params.endpoint,
             owns_client_endpoint: params.owns_client_endpoint,
@@ -535,7 +656,7 @@ impl QuicDistConnection {
             next_bulk_seq: 1,
             next_epoch_id: 1,
             control_epochs_acked: 0,
-            pending_epoch_waiters: HashMap::new(),
+            pending_epoch_waiters: Arc::new(Mutex::new(HashMap::new())),
             outbound_lanes,
             bulk_encoder,
             ctrl_tx,
@@ -555,10 +676,10 @@ impl QuicDistConnection {
             bulk_transfers_sent: 0,
             last_write_at: now,
             last_read_at: now,
-            not_responding_at: now + params.net_ticktime,
+            not_responding_at,
             last_event_at: None,
             connected_at: now,
-        }
+        })
     }
 
     /// Validated peer identity established during the distribution handshake.
@@ -732,23 +853,41 @@ impl QuicDistConnection {
     /// await the peer's Stream Class 0 acknowledgment while servicing inbound
     /// frames.
     pub async fn sync_epoch(&mut self) -> Result<u64, QuicDistError> {
-        if self.closed_signaled || self.post_close_failed {
+        if self.closed_signaled
+            || self.post_close_failed
+            || self.metrics.fatal_transport_closed.load(Ordering::Acquire)
+        {
             return Err(QuicDistError::Closed);
         }
         let epoch = self.next_epoch_id;
         self.next_epoch_id += 1;
         let (tx, mut rx) = oneshot::channel();
-        self.pending_epoch_waiters
-            .entry(epoch)
-            .or_default()
-            .push(tx);
+        // Publish the sync command before installing the waiter: a failed
+        // publication leaves no map entry behind, and between the send and
+        // the registration there is no await, so no acknowledgement can be
+        // ingested in the gap.
         self.ctrl_tx
             .send(ControlWriteCmd::EpochSync(epoch))
             .map_err(|_| QuicDistError::Closed)?;
+        self.pending_epoch_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(epoch)
+            .or_default()
+            .push(tx);
+        let _guard = SyncEpochGuard {
+            waiters: Arc::clone(&self.pending_epoch_waiters),
+            epoch,
+        };
         self.last_write_at = Instant::now();
 
-        let deadline = time::Instant::now() + self.net_ticktime;
+        let deadline = saturating_tokio_deadline(time::Instant::now(), self.net_ticktime);
         loop {
+            if time::Instant::now() >= deadline {
+                return Err(QuicDistError::Timeout {
+                    stage: TimeoutStage::Read,
+                });
+            }
             ::tokio::select! {
                 biased;
                 res = &mut rx => {
@@ -764,6 +903,17 @@ impl QuicDistConnection {
                             if self.closed_signaled {
                                 return Err(QuicDistError::Closed);
                             }
+                            let acked = self
+                                .pending_epoch_waiters
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .get(&epoch)
+                                .is_none_or(Vec::is_empty);
+                            if acked {
+                                // The ack for this epoch arrived inside the
+                                // ingested batch.
+                                return Ok(epoch);
+                            }
                         }
                         None => {
                             self.emit_closed_once(NodeDownReason::ConnectionClosed);
@@ -772,7 +922,6 @@ impl QuicDistConnection {
                     }
                 }
                 _ = time::sleep_until(deadline) => {
-                    self.pending_epoch_waiters.remove(&epoch);
                     return Err(QuicDistError::Timeout { stage: TimeoutStage::Read });
                 }
             }
@@ -784,18 +933,38 @@ impl QuicDistConnection {
     ///
     /// Cancellation-safe: per-lane and control stream readers run in dedicated
     /// tasks and preserve partial frame state across cancelled futures.
+    ///
+    /// The caller deadline starts at entry and bounds the synchronous ingest
+    /// drains as well as the wait phase: a drain stops at the deadline even
+    /// with ingress still queued (the remainder is delivered by the next
+    /// poll). Once the terminal [`DistEvent::Closed`] has been queued, further
+    /// ingress is closed and drained so the close stays the final event.
     pub async fn poll_with_timeout(
         &mut self,
         timeout: Duration,
     ) -> Result<Vec<DistEvent>, QuicDistError> {
-        if !self.post_close_failed {
+        let caller_deadline = saturating_deadline(Instant::now(), timeout);
+        if !self.post_close_failed && !self.closed_signaled {
+            let mut hit_deadline = false;
             while let Ok(sig) = self.inbound_rx.try_recv() {
                 self.ingest_signal(sig);
+                if self.closed_signaled {
+                    // Terminal publication is final in its batch: stop here
+                    // so the close stays the last queued event.
+                    break;
+                }
+                if Instant::now() >= caller_deadline {
+                    hit_deadline = true;
+                    break;
+                }
             }
             self.maybe_update_backpressure_events();
-            if !self.closed_signaled && self.metrics.fatal_transport_closed.load(Ordering::Acquire)
+            if !self.closed_signaled
+                && !hit_deadline
+                && self.metrics.fatal_transport_closed.load(Ordering::Acquire)
             {
-                self.emit_closed_once(NodeDownReason::ConnectionClosed);
+                let reason = self.metrics.take_close_reason();
+                self.emit_closed_once(reason);
             }
         }
         if !self.event_queue.is_empty() {
@@ -804,16 +973,14 @@ impl QuicDistConnection {
             }
             return Ok(self.event_queue.drain(..).collect());
         }
-        if let Some(err) = self.metrics.take_fatal_write() {
-            self.post_close_failed = true;
-            return Err(err);
-        }
         if self.post_close_failed || self.closed_signaled {
             self.post_close_failed = true;
+            if let Some(err) = self.metrics.take_fatal_write() {
+                return Err(err);
+            }
             return Err(QuicDistError::Closed);
         }
 
-        let caller_deadline = Instant::now() + timeout;
         loop {
             let now = Instant::now();
             if now >= self.not_responding_at {
@@ -841,7 +1008,7 @@ impl QuicDistConnection {
                 return Ok(self.event_queue.drain(..).collect());
             }
 
-            let next_tick_at = self.last_write_at + self.tick_interval;
+            let next_tick_at = saturating_deadline(self.last_write_at, self.tick_interval);
             let wake_at = caller_deadline
                 .min(self.not_responding_at)
                 .min(next_tick_at);
@@ -852,8 +1019,20 @@ impl QuicDistConnection {
                     match maybe_sig {
                         Some(sig) => {
                             self.ingest_signal(sig);
+                            if self.closed_signaled {
+                                // Terminal publication is final in its batch:
+                                // deliver the queued events (Closed last).
+                                self.post_close_failed = true;
+                                return Ok(self.event_queue.drain(..).collect());
+                            }
                             while let Ok(more) = self.inbound_rx.try_recv() {
                                 self.ingest_signal(more);
+                                if self.closed_signaled {
+                                    break;
+                                }
+                                if Instant::now() >= caller_deadline {
+                                    break;
+                                }
                             }
                             if !self.event_queue.is_empty() {
                                 if self.closed_signaled {
@@ -863,7 +1042,8 @@ impl QuicDistConnection {
                             }
                         }
                         None => {
-                            self.emit_closed_once(NodeDownReason::ConnectionClosed);
+                            let reason = self.metrics.take_close_reason();
+                            self.emit_closed_once(reason);
                             return Ok(self.event_queue.drain(..).collect());
                         }
                     }
@@ -873,16 +1053,26 @@ impl QuicDistConnection {
         }
     }
 
-    /// Gracefully close Stream Class 0, finish active causal lanes, and close
-    /// the underlying QUIC connection.
+    /// Best-effort close of Stream Class 0, active causal lanes, and the
+    /// underlying QUIC connection.
+    ///
+    /// Disposal is bounded and best-effort: lane finish requests and the
+    /// Stream 0 GOAWAY are queued and awaited within a shared `250 ms` window
+    /// before worker tasks are aborted and the QUIC connection is closed with
+    /// `APP_ERR_NORMAL_CLOSE`. Quinn finishes a stream locally; it does not
+    /// acknowledge delivery, and a connection close may discard stream data
+    /// the peer has not yet read. Bytes accepted for transmission before
+    /// `close` are released to the transport on a best-effort basis, and this
+    /// method always returns `Ok(())`; a caller that needs delivery
+    /// confirmation must use [`AsyncAdapter::send`] (which awaits the write
+    /// result) before closing.
     pub async fn close(mut self) -> Result<(), QuicDistError> {
-        for slot in self.outbound_lanes.iter_mut().flatten() {
-            let _ = slot.tx.send(LaneWriteCmd::Finish);
-        }
-        let (tx, rx) = oneshot::channel();
-        if self.ctrl_tx.send(ControlWriteCmd::Goaway(tx)).is_ok() {
-            let _ = time::timeout(Duration::from_millis(250), rx).await;
-        }
+        await_close_barriers(
+            &mut self.outbound_lanes,
+            &self.ctrl_tx,
+            Duration::from_millis(250),
+        )
+        .await;
         self.rendezvous.close_all();
         self.task_registry.abort_all();
         self.quinn_conn
@@ -908,15 +1098,28 @@ impl QuicDistConnection {
             self.push_lifecycle(DistConnectionEvent::Closed);
             self.event_queue.push_back(DistEvent::Closed { reason });
         }
+        // Close and drain the bounded ingress channel so no post-close signals
+        // remain retained and any worker parked on `send().await` wakes immediately.
+        self.inbound_rx.close();
+        while self.inbound_rx.try_recv().is_ok() {}
+        // Waiters can never be satisfied on a closed connection; release
+        // their entries instead of holding them until disposal.
+        self.pending_epoch_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     fn ingest_signal(&mut self, sig: InboundSignal) {
+        if self.closed_signaled {
+            return;
+        }
         let now = Instant::now();
         match sig {
             InboundSignal::Event { evt, wire_bytes } => {
                 let _ = wire_bytes;
                 self.last_read_at = now;
-                self.not_responding_at = now + self.net_ticktime;
+                self.not_responding_at = saturating_deadline(now, self.net_ticktime);
                 self.last_event_at = Some(now);
                 match &evt {
                     DistEvent::Tick => {
@@ -942,9 +1145,14 @@ impl QuicDistConnection {
             }
             InboundSignal::ControlEpochAck(epoch) => {
                 self.last_read_at = now;
-                self.not_responding_at = now + self.net_ticktime;
+                self.not_responding_at = saturating_deadline(now, self.net_ticktime);
                 self.control_epochs_acked += 1;
-                if let Some(waiters) = self.pending_epoch_waiters.remove(&epoch) {
+                if let Some(waiters) = self
+                    .pending_epoch_waiters
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&epoch)
+                {
                     for w in waiters {
                         let _ = w.send(());
                     }
@@ -954,9 +1162,8 @@ impl QuicDistConnection {
                 self.emit_closed_once(NodeDownReason::ConnectionClosed);
             }
             InboundSignal::TransportClosed { reason, fatal_err } => {
-                if let Some(err) = fatal_err {
-                    self.metrics.record_fatal_write(err);
-                }
+                self.metrics
+                    .record_transport_closed(reason.clone(), fatal_err);
                 self.emit_closed_once(reason);
             }
         }
@@ -1159,11 +1366,17 @@ impl AsyncAdapter for QuicDistConnection {
     }
 
     fn try_flush(&mut self) -> Result<usize, Self::Error> {
-        if let Some(err) = self.metrics.take_fatal_write() {
-            self.post_close_failed = true;
-            return Err(err);
-        }
-        if self.post_close_failed {
+        if self.closed_signaled
+            || self.post_close_failed
+            || self.metrics.fatal_transport_closed.load(Ordering::Acquire)
+        {
+            // Apply the same live-state predicate as outbound dispatch without
+            // setting `post_close_failed` or calling `emit_closed_once`, so a
+            // subsequent `poll_with_timeout` still drains pre-close signals
+            // from `inbound_rx` and delivers `DistEvent::Closed` last.
+            if let Some(err) = self.metrics.take_fatal_write() {
+                return Err(err);
+            }
             return Err(QuicDistError::Closed);
         }
         let flushed = self
@@ -1196,7 +1409,7 @@ fn spawn_control_writer_task(
     mut send: quinn::SendStream,
     mut rx: mpsc::UnboundedReceiver<ControlWriteCmd>,
     metrics: Arc<SharedMetrics>,
-    inbound_tx: mpsc::UnboundedSender<InboundSignal>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
 ) -> JoinHandle<()> {
     ::tokio::spawn(async move {
         while let Some(cmd) = rx.recv().await {
@@ -1205,16 +1418,19 @@ fn spawn_control_writer_task(
                     let r = send.write_all(&[0u8; 4]).await;
                     if r.is_ok() {
                         metrics.bytes_sent.fetch_add(4, Ordering::AcqRel);
-                    }
-                    r.map_err(|e| {
-                        let qerr = QuicDistError::Write(e);
-                        let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                            reason: NodeDownReason::SendNetTickFailed {
+                        Ok(())
+                    } else {
+                        let e = r.expect_err("checked Err above");
+                        notify_transport_closed(
+                            &metrics,
+                            &inbound_tx,
+                            NodeDownReason::SendNetTickFailed {
                                 source: Arc::new(QuicDistError::Closed),
                             },
-                            fatal_err: Some(qerr),
-                        });
-                    })
+                            Some(QuicDistError::Write(e)),
+                        );
+                        Err(())
+                    }
                 }
                 ControlWriteCmd::EpochSync(epoch) => {
                     let frame = encode_ctrl_epoch_frame(TAG_CTRL_EPOCH_SYNC, epoch);
@@ -1225,7 +1441,12 @@ fn spawn_control_writer_task(
                             .fetch_add(frame.len() as u64, Ordering::AcqRel);
                     }
                     r.map_err(|e| {
-                        metrics.record_fatal_write(QuicDistError::Write(e));
+                        notify_transport_closed(
+                            &metrics,
+                            &inbound_tx,
+                            NodeDownReason::ConnectionClosed,
+                            Some(QuicDistError::Write(e)),
+                        );
                     })
                 }
                 ControlWriteCmd::EpochAck(epoch) => {
@@ -1237,7 +1458,12 @@ fn spawn_control_writer_task(
                             .fetch_add(frame.len() as u64, Ordering::AcqRel);
                     }
                     r.map_err(|e| {
-                        metrics.record_fatal_write(QuicDistError::Write(e));
+                        notify_transport_closed(
+                            &metrics,
+                            &inbound_tx,
+                            NodeDownReason::ConnectionClosed,
+                            Some(QuicDistError::Write(e)),
+                        );
                     })
                 }
                 ControlWriteCmd::Goaway(done) => {
@@ -1261,7 +1487,7 @@ fn spawn_control_reader_task(
     initial_unread: Vec<u8>,
     ctrl_tx: mpsc::UnboundedSender<ControlWriteCmd>,
     metrics: Arc<SharedMetrics>,
-    inbound_tx: mpsc::UnboundedSender<InboundSignal>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
 ) -> JoinHandle<()> {
     ::tokio::spawn(async move {
         let mut buf = initial_unread;
@@ -1273,10 +1499,12 @@ fn spawn_control_reader_task(
                 let len = u32::from_be_bytes([unread[0], unread[1], unread[2], unread[3]]) as usize;
                 if len == 0 {
                     consumed += 4;
-                    let _ = inbound_tx.send(InboundSignal::Event {
-                        evt: DistEvent::Tick,
-                        wire_bytes: 4,
-                    });
+                    let _ = inbound_tx
+                        .send(InboundSignal::Event {
+                            evt: DistEvent::Tick,
+                            wire_bytes: 4,
+                        })
+                        .await;
                     continue;
                 }
                 if len > 1024 {
@@ -1284,12 +1512,14 @@ fn spawn_control_reader_task(
                         quinn::VarInt::from_u32(APP_ERR_PROTOCOL),
                         b"oversized control stream frame",
                     );
-                    let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                        reason: NodeDownReason::ConnectionClosed,
-                        fatal_err: Some(QuicDistError::ProtocolViolation {
+                    notify_transport_closed(
+                        &metrics,
+                        &inbound_tx,
+                        NodeDownReason::ConnectionClosed,
+                        Some(QuicDistError::ProtocolViolation {
                             reason: format!("oversized Stream 0 frame ({len} B)"),
                         }),
-                    });
+                    );
                     return;
                 }
                 if unread.len() < 4 + len {
@@ -1305,21 +1535,24 @@ fn spawn_control_reader_task(
                     && body[1] == TAG_CTRL_EPOCH_ACK
                 {
                     let epoch = u64::from_be_bytes(body[2..10].try_into().unwrap());
-                    let _ = inbound_tx.send(InboundSignal::ControlEpochAck(epoch));
+                    let _ = inbound_tx.send(InboundSignal::ControlEpochAck(epoch)).await;
                 } else if body.len() == 2 && body[0] == ETF_VERSION && body[1] == TAG_CTRL_GOAWAY {
-                    let _ = inbound_tx.send(InboundSignal::PeerGoaway);
+                    metrics.record_transport_closed(NodeDownReason::ConnectionClosed, None);
+                    let _ = inbound_tx.try_send(InboundSignal::PeerGoaway);
                     return;
                 } else {
                     quinn_conn.close(
                         quinn::VarInt::from_u32(APP_ERR_PROTOCOL),
                         b"unknown control stream frame",
                     );
-                    let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                        reason: NodeDownReason::ConnectionClosed,
-                        fatal_err: Some(QuicDistError::ProtocolViolation {
+                    notify_transport_closed(
+                        &metrics,
+                        &inbound_tx,
+                        NodeDownReason::ConnectionClosed,
+                        Some(QuicDistError::ProtocolViolation {
                             reason: "unrecognized frame on Stream Class 0".to_owned(),
                         }),
-                    });
+                    );
                     return;
                 }
             }
@@ -1332,17 +1565,21 @@ fn spawn_control_reader_task(
                     buf.extend_from_slice(&scratch[..n]);
                 }
                 Ok(None) => {
-                    let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                        reason: NodeDownReason::ConnectionClosed,
-                        fatal_err: None,
-                    });
+                    notify_transport_closed(
+                        &metrics,
+                        &inbound_tx,
+                        NodeDownReason::ConnectionClosed,
+                        None,
+                    );
                     return;
                 }
                 Err(e) => {
-                    let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                        reason: NodeDownReason::ConnectionClosed,
-                        fatal_err: Some(QuicDistError::Read(e)),
-                    });
+                    notify_transport_closed(
+                        &metrics,
+                        &inbound_tx,
+                        NodeDownReason::ConnectionClosed,
+                        Some(QuicDistError::Read(e)),
+                    );
                     return;
                 }
             }
@@ -1355,7 +1592,7 @@ fn spawn_lane_writer_task(
     lane_idx: u8,
     mut rx: mpsc::UnboundedReceiver<LaneWriteCmd>,
     metrics: Arc<SharedMetrics>,
-    inbound_tx: mpsc::UnboundedSender<InboundSignal>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
 ) -> JoinHandle<()> {
     ::tokio::spawn(async move {
         let mut stream: Option<quinn::SendStream> = None;
@@ -1373,10 +1610,12 @@ fn spawn_lane_writer_task(
                                     if let Some(d) = done {
                                         let _ = d.send(Err(QuicDistError::Closed));
                                     }
-                                    let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                                        reason: NodeDownReason::ConnectionClosed,
-                                        fatal_err: Some(qerr),
-                                    });
+                                    notify_transport_closed(
+                                        &metrics,
+                                        &inbound_tx,
+                                        NodeDownReason::ConnectionClosed,
+                                        Some(qerr),
+                                    );
                                     return;
                                 }
                                 metrics.bytes_sent.fetch_add(2, Ordering::AcqRel);
@@ -1388,10 +1627,12 @@ fn spawn_lane_writer_task(
                                 if let Some(d) = done {
                                     let _ = d.send(Err(QuicDistError::Closed));
                                 }
-                                let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                                    reason: NodeDownReason::ConnectionClosed,
-                                    fatal_err: Some(qerr),
-                                });
+                                notify_transport_closed(
+                                    &metrics,
+                                    &inbound_tx,
+                                    NodeDownReason::ConnectionClosed,
+                                    Some(qerr),
+                                );
                                 return;
                             }
                         }
@@ -1415,18 +1656,21 @@ fn spawn_lane_writer_task(
                             if let Some(d) = done {
                                 let _ = d.send(Err(QuicDistError::Closed));
                             }
-                            let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                                reason: NodeDownReason::ConnectionClosed,
-                                fatal_err: Some(qerr),
-                            });
+                            notify_transport_closed(
+                                &metrics,
+                                &inbound_tx,
+                                NodeDownReason::ConnectionClosed,
+                                Some(qerr),
+                            );
                             return;
                         }
                     }
                 }
-                LaneWriteCmd::Finish => {
+                LaneWriteCmd::Finish(done) => {
                     if let Some(mut s) = stream.take() {
                         let _ = s.finish();
                     }
+                    let _ = done.send(());
                     return;
                 }
             }
@@ -1440,7 +1684,7 @@ fn spawn_ephemeral_bulk_writer_task(
     token: BulkTransferToken,
     bulk_bytes: Vec<u8>,
     metrics: Arc<SharedMetrics>,
-    inbound_tx: mpsc::UnboundedSender<InboundSignal>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
     done: oneshot::Sender<Result<(), QuicDistError>>,
 ) -> JoinHandle<()> {
     ::tokio::spawn(async move {
@@ -1450,10 +1694,12 @@ fn spawn_ephemeral_bulk_writer_task(
             Err(e) => {
                 metrics.pending_write_bytes.fetch_sub(len, Ordering::AcqRel);
                 let _ = done.send(Err(QuicDistError::Connection(e.clone())));
-                let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                    reason: NodeDownReason::ConnectionClosed,
-                    fatal_err: Some(QuicDistError::Connection(e)),
-                });
+                notify_transport_closed(
+                    &metrics,
+                    &inbound_tx,
+                    NodeDownReason::ConnectionClosed,
+                    Some(QuicDistError::Connection(e)),
+                );
                 return;
             }
         };
@@ -1466,10 +1712,12 @@ fn spawn_ephemeral_bulk_writer_task(
         if let Err(e) = s.write_all(&header).await {
             metrics.pending_write_bytes.fetch_sub(len, Ordering::AcqRel);
             let _ = done.send(Err(QuicDistError::Closed));
-            let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                reason: NodeDownReason::ConnectionClosed,
-                fatal_err: Some(QuicDistError::Write(e)),
-            });
+            notify_transport_closed(
+                &metrics,
+                &inbound_tx,
+                NodeDownReason::ConnectionClosed,
+                Some(QuicDistError::Write(e)),
+            );
             return;
         }
         metrics
@@ -1489,10 +1737,12 @@ fn spawn_ephemeral_bulk_writer_task(
             Err(e) => {
                 metrics.pending_write_bytes.fetch_sub(len, Ordering::AcqRel);
                 let _ = done.send(Err(QuicDistError::Closed));
-                let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                    reason: NodeDownReason::ConnectionClosed,
-                    fatal_err: Some(QuicDistError::Write(e)),
-                });
+                notify_transport_closed(
+                    &metrics,
+                    &inbound_tx,
+                    NodeDownReason::ConnectionClosed,
+                    Some(QuicDistError::Write(e)),
+                );
             }
         }
     })
@@ -1509,7 +1759,7 @@ fn spawn_uni_acceptor_task(
     rendezvous: Arc<BulkRendezvous>,
     task_registry: Arc<TaskRegistry>,
     metrics: Arc<SharedMetrics>,
-    inbound_tx: mpsc::UnboundedSender<InboundSignal>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
 ) -> JoinHandle<()> {
     ::tokio::spawn(async move {
         let mut seen_lanes = vec![false; max_lanes];
@@ -1531,6 +1781,7 @@ fn spawn_uni_acceptor_task(
                 fail_bulk_or_uni_stream(
                     &quinn_conn,
                     &rendezvous,
+                    &metrics,
                     &inbound_tx,
                     b"truncated unidirectional stream header",
                     QuicDistError::ReadExact(e),
@@ -1547,6 +1798,7 @@ fn spawn_uni_acceptor_task(
                         fail_bulk_or_uni_stream(
                             &quinn_conn,
                             &rendezvous,
+                            &metrics,
                             &inbound_tx,
                             b"invalid or duplicate causal lane stream",
                             QuicDistError::ProtocolViolation {
@@ -1576,6 +1828,7 @@ fn spawn_uni_acceptor_task(
                         fail_bulk_or_uni_stream(
                             &quinn_conn,
                             &rendezvous,
+                            &metrics,
                             &inbound_tx,
                             b"invalid bulk lane index",
                             QuicDistError::ProtocolViolation {
@@ -1609,6 +1862,7 @@ fn spawn_uni_acceptor_task(
                     fail_bulk_or_uni_stream(
                         &quinn_conn,
                         &rendezvous,
+                        &metrics,
                         &inbound_tx,
                         b"unknown unidirectional stream class",
                         QuicDistError::ProtocolViolation {
@@ -1627,16 +1881,19 @@ fn spawn_uni_acceptor_task(
 fn fail_bulk_or_uni_stream(
     quinn_conn: &quinn::Connection,
     rendezvous: &BulkRendezvous,
-    inbound_tx: &mpsc::UnboundedSender<InboundSignal>,
+    metrics: &SharedMetrics,
+    inbound_tx: &mpsc::Sender<InboundSignal>,
     close_reason: &[u8],
     fatal_err: QuicDistError,
 ) {
     rendezvous.close_all();
     quinn_conn.close(quinn::VarInt::from_u32(APP_ERR_PROTOCOL), close_reason);
-    let _ = inbound_tx.send(InboundSignal::TransportClosed {
-        reason: NodeDownReason::ConnectionClosed,
-        fatal_err: Some(fatal_err),
-    });
+    notify_transport_closed(
+        metrics,
+        inbound_tx,
+        NodeDownReason::ConnectionClosed,
+        Some(fatal_err),
+    );
 }
 
 async fn run_inbound_causal_lane(
@@ -1645,7 +1902,7 @@ async fn run_inbound_causal_lane(
     mut decoder: Connection,
     rendezvous: Arc<BulkRendezvous>,
     metrics: Arc<SharedMetrics>,
-    inbound_tx: mpsc::UnboundedSender<InboundSignal>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
 ) {
     let mut buf = Vec::with_capacity(8192);
     let mut scratch = [0u8; 8192];
@@ -1660,10 +1917,12 @@ async fn run_inbound_causal_lane(
                     declared: len,
                     cap: MAX_FRAME_LEN,
                 };
-                let _ = inbound_tx.send(InboundSignal::Event {
-                    evt: DistEvent::BadFrame { source: err },
-                    wire_bytes: 4,
-                });
+                let _ = inbound_tx
+                    .send(InboundSignal::Event {
+                        evt: DistEvent::BadFrame { source: err },
+                        wire_bytes: 4,
+                    })
+                    .await;
                 quinn_conn.close(
                     quinn::VarInt::from_u32(APP_ERR_PROTOCOL),
                     b"frame exceeds cap",
@@ -1683,13 +1942,17 @@ async fn run_inbound_causal_lane(
                 // all other 63 causal lanes run unblocked!
                 match rendezvous.take_or_wait(token).await {
                     Some(Ok((evt, wire_bytes))) => {
-                        let _ = inbound_tx.send(InboundSignal::Event { evt, wire_bytes });
+                        let _ = inbound_tx
+                            .send(InboundSignal::Event { evt, wire_bytes })
+                            .await;
                     }
                     Some(Err(err)) => {
-                        let _ = inbound_tx.send(InboundSignal::Event {
-                            evt: DistEvent::BadFrame { source: err },
-                            wire_bytes: 0,
-                        });
+                        let _ = inbound_tx
+                            .send(InboundSignal::Event {
+                                evt: DistEvent::BadFrame { source: err },
+                                wire_bytes: 0,
+                            })
+                            .await;
                         quinn_conn
                             .close(quinn::VarInt::from_u32(APP_ERR_PROTOCOL), b"bad bulk frame");
                         return;
@@ -1703,10 +1966,12 @@ async fn run_inbound_causal_lane(
             consumed += 4 + len;
             for evt in events {
                 let is_bad = matches!(evt, DistEvent::BadFrame { .. });
-                let _ = inbound_tx.send(InboundSignal::Event {
-                    evt,
-                    wire_bytes: 4 + len,
-                });
+                let _ = inbound_tx
+                    .send(InboundSignal::Event {
+                        evt,
+                        wire_bytes: 4 + len,
+                    })
+                    .await;
                 if is_bad {
                     quinn_conn.close(quinn::VarInt::from_u32(APP_ERR_PROTOCOL), b"bad dist frame");
                     return;
@@ -1723,10 +1988,12 @@ async fn run_inbound_causal_lane(
             }
             Ok(None) => return,
             Err(e) => {
-                let _ = inbound_tx.send(InboundSignal::TransportClosed {
-                    reason: NodeDownReason::ConnectionClosed,
-                    fatal_err: Some(QuicDistError::Read(e)),
-                });
+                notify_transport_closed(
+                    &metrics,
+                    &inbound_tx,
+                    NodeDownReason::ConnectionClosed,
+                    Some(QuicDistError::Read(e)),
+                );
                 return;
             }
         }
@@ -1742,7 +2009,7 @@ async fn run_inbound_bulk_stream(
     peer_creation: u32,
     rendezvous: Arc<BulkRendezvous>,
     metrics: Arc<SharedMetrics>,
-    inbound_tx: mpsc::UnboundedSender<InboundSignal>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
 ) {
     let mut header = [0u8; 20];
     if let Err(e) = recv.read_exact(&mut header).await {
@@ -1753,6 +2020,7 @@ async fn run_inbound_bulk_stream(
         fail_bulk_or_uni_stream(
             &quinn_conn,
             &rendezvous,
+            &metrics,
             &inbound_tx,
             b"truncated bulk stream header",
             QuicDistError::ReadExact(e),
@@ -1769,15 +2037,17 @@ async fn run_inbound_bulk_stream(
     let len = u32::from_be_bytes([header[16], header[17], header[18], header[19]]) as usize;
 
     if len == 0 || len > MAX_FRAME_LEN {
-        let _ = inbound_tx.send(InboundSignal::Event {
-            evt: DistEvent::BadFrame {
-                source: DistError::FrameLengthExceedsCap {
-                    declared: len,
-                    cap: MAX_FRAME_LEN,
+        let _ = inbound_tx
+            .send(InboundSignal::Event {
+                evt: DistEvent::BadFrame {
+                    source: DistError::FrameLengthExceedsCap {
+                        declared: len,
+                        cap: MAX_FRAME_LEN,
+                    },
                 },
-            },
-            wire_bytes: 20,
-        });
+                wire_bytes: 20,
+            })
+            .await;
         rendezvous.close_all();
         quinn_conn.close(
             quinn::VarInt::from_u32(APP_ERR_PROTOCOL),
@@ -1790,6 +2060,7 @@ async fn run_inbound_bulk_stream(
         fail_bulk_or_uni_stream(
             &quinn_conn,
             &rendezvous,
+            &metrics,
             &inbound_tx,
             b"bulk frame exceeds max_inflight_bulk_bytes",
             QuicDistError::ProtocolViolation {
@@ -1810,6 +2081,7 @@ async fn run_inbound_bulk_stream(
         fail_bulk_or_uni_stream(
             &quinn_conn,
             &rendezvous,
+            &metrics,
             &inbound_tx,
             reason.as_bytes(),
             QuicDistError::ProtocolViolation {
@@ -1836,6 +2108,7 @@ async fn run_inbound_bulk_stream(
                 fail_bulk_or_uni_stream(
                     &quinn_conn,
                     &rendezvous,
+                    &metrics,
                     &inbound_tx,
                     b"truncated bulk stream body",
                     QuicDistError::ProtocolViolation {
@@ -1850,6 +2123,7 @@ async fn run_inbound_bulk_stream(
                     fail_bulk_or_uni_stream(
                         &quinn_conn,
                         &rendezvous,
+                        &metrics,
                         &inbound_tx,
                         reason.as_bytes(),
                         QuicDistError::ProtocolViolation {
@@ -1873,6 +2147,7 @@ async fn run_inbound_bulk_stream(
                 fail_bulk_or_uni_stream(
                     &quinn_conn,
                     &rendezvous,
+                    &metrics,
                     &inbound_tx,
                     b"bulk stream read error",
                     QuicDistError::Read(e),
@@ -1901,11 +2176,168 @@ async fn run_inbound_bulk_stream(
         fail_bulk_or_uni_stream(
             &quinn_conn,
             &rendezvous,
+            &metrics,
             &inbound_tx,
             reason.as_bytes(),
             QuicDistError::ProtocolViolation {
                 reason: reason.to_owned(),
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod connection_unit_tests {
+    use super::*;
+
+    /// Dropping a `SyncEpochGuard` immediately removes its epoch entry from
+    /// the pending waiter map, leaving unrelated epochs intact.
+    ///
+    /// Fail-when-reverted: without the drop guard, a cancelled `sync_epoch`
+    /// future leaves its entry behind until the next wait or connection close.
+    #[test]
+    fn sync_epoch_guard_removes_entry_on_drop() {
+        let waiters: EpochWaiterMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        {
+            let mut map = waiters.lock().unwrap();
+            map.entry(1).or_default().push(tx1);
+            map.entry(2).or_default().push(tx2);
+        }
+
+        {
+            let _guard = SyncEpochGuard {
+                waiters: Arc::clone(&waiters),
+                epoch: 1,
+            };
+            assert!(waiters.lock().unwrap().contains_key(&1));
+        }
+
+        let map = waiters.lock().unwrap();
+        assert!(
+            !map.contains_key(&1),
+            "dropped SyncEpochGuard must immediately remove epoch 1"
+        );
+        assert!(map.contains_key(&2), "live epoch 2 must remain intact");
+    }
+
+    /// `notify_transport_closed` records the fatal reason and error in
+    /// `SharedMetrics` before attempting a non-blocking `try_send`, so a full
+    /// bounded ingress channel neither blocks the worker nor loses the cause.
+    ///
+    /// Fail-when-reverted: blocking `inbound_tx.send().await` on a full
+    /// channel would deadlock, and recording only inside `ingest_signal` would
+    /// lose the fatal reason and error when `try_send` drops on full.
+    #[test]
+    fn notify_transport_closed_is_nonblocking_on_full_channel_and_preserves_cause() {
+        let metrics = SharedMetrics {
+            pending_write_bytes: AtomicUsize::new(0),
+            flushed_since_last_check: AtomicUsize::new(0),
+            bytes_sent: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
+            active_inbound_lanes: AtomicUsize::new(0),
+            bulk_transfers_received: AtomicU64::new(0),
+            fatal_transport_closed: AtomicBool::new(false),
+            fatal_close_reason: Mutex::new(None),
+            fatal_write_error: Mutex::new(None),
+        };
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(InboundSignal::Event {
+            evt: DistEvent::Tick,
+            wire_bytes: 4,
+        })
+        .expect("fill capacity 1");
+
+        notify_transport_closed(
+            &metrics,
+            &tx,
+            NodeDownReason::NetTickTimeout,
+            Some(QuicDistError::ProtocolViolation {
+                reason: "full-channel test".to_owned(),
+            }),
+        );
+
+        assert!(metrics.fatal_transport_closed.load(Ordering::Acquire));
+        assert!(matches!(
+            metrics.take_close_reason(),
+            NodeDownReason::NetTickTimeout
+        ));
+        assert!(matches!(
+            metrics.take_fatal_write(),
+            Some(QuicDistError::ProtocolViolation { .. })
+        ));
+    }
+
+    /// Saturating deadline helpers never panic on `Duration::MAX`.
+    #[test]
+    fn saturating_deadlines_never_overflow_on_duration_max() {
+        let now = Instant::now();
+        let d = saturating_deadline(now, Duration::MAX);
+        assert!(d > now);
+
+        let tnow = time::Instant::now();
+        let td = saturating_tokio_deadline(tnow, Duration::MAX);
+        assert!(td > tnow);
+    }
+
+    /// `close()` awaits `LaneWriteCmd::Finish(done)` within its shared bounded
+    /// window before returning to `abort_all()`, even when Stream 0 `Goaway`
+    /// completes immediately, and still respects the window if a lane stalls.
+    ///
+    /// Fail-when-reverted: without awaiting lane finish acknowledgements,
+    /// `await_close_barriers` returns as soon as `Goaway` completes, before the
+    /// lane writer finishes its queued frames.
+    #[::tokio::test]
+    async fn close_barriers_await_lane_finish_and_bound_stalled_lanes() {
+        let (lane_tx, mut lane_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let lane_finished = Arc::new(AtomicBool::new(false));
+        let lane_finished_task = Arc::clone(&lane_finished);
+
+        let lane_task = ::tokio::spawn(async move {
+            if let Some(LaneWriteCmd::Finish(done)) = lane_rx.recv().await {
+                time::sleep(Duration::from_millis(25)).await;
+                lane_finished_task.store(true, Ordering::Release);
+                let _ = done.send(());
+            }
+        });
+        let ctrl_task = ::tokio::spawn(async move {
+            if let Some(ControlWriteCmd::Goaway(done)) = ctrl_rx.recv().await {
+                let _ = done.send(());
+            }
+        });
+
+        let mut lanes = vec![Some(OutboundLaneSlot {
+            encoder: Connection::establish(DFlags::default(), 1, 1),
+            tx: lane_tx,
+        })];
+        await_close_barriers(&mut lanes, &ctrl_tx, Duration::from_millis(250)).await;
+        assert!(
+            lane_finished.load(Ordering::Acquire),
+            "close must await LaneWriteCmd::Finish before abort_all"
+        );
+        let _ = lane_task.await;
+        let _ = ctrl_task.await;
+
+        // A stalled lane never blocks `close` past its bounded window.
+        let (stalled_tx, _stalled_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx2, mut ctrl_rx2) = mpsc::unbounded_channel();
+        let ctrl_task2 = ::tokio::spawn(async move {
+            if let Some(ControlWriteCmd::Goaway(done)) = ctrl_rx2.recv().await {
+                let _ = done.send(());
+            }
+        });
+        let mut stalled_lanes = vec![Some(OutboundLaneSlot {
+            encoder: Connection::establish(DFlags::default(), 1, 1),
+            tx: stalled_tx,
+        })];
+        let started = Instant::now();
+        await_close_barriers(&mut stalled_lanes, &ctrl_tx2, Duration::from_millis(30)).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "stalled lane must remain bounded by close timeout"
+        );
+        let _ = ctrl_task2.await;
     }
 }
