@@ -33,8 +33,8 @@ use crate::cover::blocking::native::{
 };
 use crate::cover::blocking::path::resolve_path;
 use crate::cover::blocking::session::{
-    ModuleRpcSpec, anchor_err_to_cover, cleanup_actions_for, pipeline_module_rpcs,
-    probe_companion_present,
+    ModuleRpcSpec, anchor_err_to_cover, cleanup_actions_for, native_set_coverage_mode_none,
+    pipeline_module_rpcs, probe_companion_present,
 };
 use crate::cover::blocking::types::{
     AnchorPolicy, CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, ModuleFilter,
@@ -58,18 +58,30 @@ fn drive_pending<A: Adapter>(
     context: &'static str,
 ) -> Result<Term, CoverClientError> {
     crate::deps::erly_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
-        crate::deps::erly_rpc_blocking::DriveError::Timeout => CoverClientError::UnexpectedReply {
-            context,
-            term: TermDescription::Atom("timeout".to_owned()),
-        },
-        crate::deps::erly_rpc_blocking::DriveError::NodeDown => CoverClientError::UnexpectedReply {
-            context,
-            term: TermDescription::OtherShape,
-        },
+        // No reply term exists on these outcomes, so they map to the typed
+        // missing-reply variants rather than the malformed-reply
+        // `UnexpectedReply` (same mapping as the single-target session).
+        crate::deps::erly_rpc_blocking::DriveError::Timeout => {
+            CoverClientError::Timeout { context }
+        }
+        crate::deps::erly_rpc_blocking::DriveError::NodeDown => {
+            CoverClientError::NodeDown { context }
+        }
         crate::deps::erly_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter {
             source: Box::new(e),
         },
     })
+}
+
+/// `Instant::now() + timeout` with saturation on overflow.
+///
+/// The naive `Instant + Duration` panics when the sum is unrepresentable,
+/// and the caller-supplied timeout has no upper bound (same shape as
+/// `erly_dist::blocking::internal::deadline_after`).
+fn deadline_after(timeout: Duration) -> Instant {
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(60 * 60 * 24 * 365 * 10))
 }
 
 fn next_warm_poll_timeout<'a>(
@@ -142,7 +154,18 @@ where
     /// (up to 5 attempts total, 100 ms backoff) absorbs the transient
     /// first-contact `DistEvent::Closed` race that can fire on freshly-opened
     /// dist connections. The pool's workers self-drive reconnects; the retry
-    /// loop waits for them via `poll_events`.
+    /// loop waits for them via `peers()` snapshots without draining the
+    /// caller's event queue.
+    ///
+    /// `timeout` bounds each per-peer worker stage (path resolution, loaded
+    /// query, anchor install, instrumentation) and each pool fan-out wait;
+    /// it does not bound the whole operation. The retry loop adds a fixed
+    /// 100 ms backoff per attempt and paces with `peers()` snapshots.
+    /// Deterministic setup failures (unsupported mode or path, absent
+    /// companion, modules already covered) and peers whose mid-setup
+    /// rollback failed (leaving coverage state mutated) are not retried;
+    /// peers dropped either way are omitted from the session rather than
+    /// reported.
     pub fn begin(
         pool: &'a mut Pool<A>,
         local_caller: LocalCaller,
@@ -152,22 +175,20 @@ where
         let cfg = config.clone();
 
         // First pass: fan_out to all currently-Up peers.
-        let initial: FanOutResult<
-            Result<(NodeName, PeerCoverState), CoverClientError>,
-            FanOutError,
-        > = pool.fan_out(
-            move |node, adapter, rpc| {
-                let mut cs = PeerCoverState {
-                    anchor_pid: None,
-                    instrumented: Vec::new(),
-                    resolved_path: CoverPath::Native,
-                    mode: cfg.mode,
-                    form_patch_states: Vec::new(),
-                };
-                begin_peer(rpc, adapter, &mut cs, &cfg, timeout).map(|()| (node.clone(), cs))
-            },
-            timeout,
-        );
+        let initial: FanOutResult<Result<(NodeName, PeerCoverState), BeginPeerError>, FanOutError> =
+            pool.fan_out(
+                move |node, adapter, rpc| {
+                    let mut cs = PeerCoverState {
+                        anchor_pid: None,
+                        instrumented: Vec::new(),
+                        resolved_path: CoverPath::Native,
+                        mode: cfg.mode,
+                        form_patch_states: Vec::new(),
+                    };
+                    begin_peer(rpc, adapter, &mut cs, &cfg, timeout).map(|()| (node.clone(), cs))
+                },
+                timeout,
+            );
 
         let mut cover_state: HashMap<NodeName, PeerCoverState> = HashMap::new();
         let mut pending_nodes: Vec<NodeName> = Vec::new();
@@ -177,13 +198,17 @@ where
                 Ok((n, cs)) => {
                     cover_state.insert(n, cs);
                 }
-                Err(_) => {
-                    pending_nodes.push(node);
-                }
+                Err(e) if begin_peer_retryable(&e) => pending_nodes.push(node),
+                // Deterministic setup failure or a mutated peer (a failed
+                // rollback): a retry cannot resolve either, so the peer is
+                // dropped from this begin attempt.
+                Err(_) => {}
             }
         }
-        for (node, _) in initial.failures {
-            pending_nodes.push(node);
+        for (node, err) in initial.failures {
+            if fan_out_failure_retryable(&err) {
+                pending_nodes.push(node);
+            }
         }
         // Skipped peers are not retried (they weren't Up).
 
@@ -193,8 +218,11 @@ where
                 break;
             }
             thread::sleep(Duration::from_millis(100));
-            // Let pool process events (workers self-drive reconnect).
-            let _ = pool.poll_events(Duration::from_millis(200));
+            // Workers self-drive reconnects, so a `peers()` snapshot paces
+            // the wait (and keeps panic processing current) without draining
+            // the caller-facing event queue: this session only borrows the
+            // pool, so consumed batches could not be handed back.
+            let _ = pool.peers();
 
             let (new_ok, still_failed) =
                 retry_begin_peers(pool, pending_nodes, &local_caller, &config, timeout);
@@ -220,26 +248,37 @@ where
 
     /// Tick the pool's event loop briefly to keep connections alive and
     /// reconnect any that dropped while the session was idle.
+    ///
+    /// This readiness wait paces with `peers()` snapshots rather than
+    /// `poll_events`: the pool's workers self-drive reconnects, and this
+    /// session only borrows the pool, so drained event batches could not be
+    /// returned to its owner.
     fn warm_pool(&mut self, budget: Duration) {
-        let deadline = Instant::now() + budget;
+        let deadline = deadline_after(budget);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let peers = self.pool.peers();
-            let Some(poll_timeout) =
-                next_warm_poll_timeout(self.cover_state.keys(), &peers, remaining)
+            let Some(wait) = next_warm_poll_timeout(self.cover_state.keys(), &peers, remaining)
             else {
                 break;
             };
 
-            // Wait for lifecycle events only while a tracked peer is down.
-            // poll_events supplies the retry pacing as well as draining.
-            let _ = self.pool.poll_events(poll_timeout);
+            // Wait for lifecycle progress only while a tracked peer is
+            // down; plain sleeps pace the wait without draining the
+            // caller's event queue.
+            thread::sleep(wait);
         }
     }
 
     /// Survey all peers. Returns a [`FleetResult`] with one snapshot per peer.
+    ///
+    /// `timeout` bounds the warm-up wait (at `min(timeout, 3s)`) and each
+    /// per-peer snapshot fan-out stage, not the whole operation. Native surveys are best effort per
+    /// module: a module the peer cannot report (not covered, unsupported
+    /// mode) is omitted from its snapshot with no error, so a peer success
+    /// does not establish coverage of every requested module.
     pub fn survey(&mut self, timeout: Duration) -> FleetResult<CoverageSnapshot> {
-        self.warm_pool(Duration::from_secs(3));
+        self.warm_pool(timeout.min(Duration::from_secs(3)));
         let cover = Arc::clone(&self.cover_state);
         let fan: FanOutResult<Result<CoverageSnapshot, CoverClientError>, FanOutError> =
             self.pool.fan_out(
@@ -260,8 +299,12 @@ where
     }
 
     /// Survey + reset.
+    ///
+    /// `timeout` bounds the warm-up wait (at `min(timeout, 3s)`) and each
+    /// per-peer snapshot-then-reset fan-out stage, not the whole
+    /// operation.
     pub fn survey_and_reset(&mut self, timeout: Duration) -> FleetResult<CoverageSnapshot> {
-        self.warm_pool(Duration::from_secs(3));
+        self.warm_pool(timeout.min(Duration::from_secs(3)));
         let cover = Arc::clone(&self.cover_state);
         let fan: FanOutResult<Result<CoverageSnapshot, CoverClientError>, FanOutError> =
             self.pool.fan_out(
@@ -286,26 +329,23 @@ where
     }
 
     /// End the session. Runs per-peer cleanup. Returns a final snapshot per peer.
+    ///
+    /// `timeout` bounds the warm-up wait (at `min(timeout, 3s)`) and each
+    /// per-peer teardown stage, not the whole operation. Snapshot collection and teardown are
+    /// independent obligations: a failed snapshot does not skip the
+    /// teardown (this fleet session has no Drop fallback), and a collected
+    /// snapshot is not returned past a failed teardown. The snapshot error
+    /// wins when both stages fail, matching the single-target session's
+    /// snapshot-first order.
     pub fn end(mut self, timeout: Duration) -> FleetResult<CoverageSnapshot> {
-        self.warm_pool(Duration::from_secs(3));
+        self.warm_pool(timeout.min(Duration::from_secs(3)));
         let cover = Arc::clone(&self.cover_state);
         let fan: FanOutResult<Result<CoverageSnapshot, CoverClientError>, FanOutError> =
             self.pool.fan_out(
                 move |node, adapter, rpc| {
                     cover
                         .get(node)
-                        .map(|cs| {
-                            let snap = peer_snapshot(rpc, adapter, cs, timeout)?;
-                            if cs.resolved_path == CoverPath::FormPatch
-                                && !cs.form_patch_states.is_empty()
-                            {
-                                fp_uncover_all(rpc, adapter, &cs.form_patch_states, timeout)?;
-                            }
-                            if let Some((ref pid, action_count)) = cs.anchor_pid {
-                                let _ = cleanup_anchor(rpc, adapter, pid, action_count, timeout);
-                            }
-                            Ok(snap)
-                        })
+                        .map(|cs| end_peer(rpc, adapter, cs, timeout))
                         .unwrap_or_else(|| {
                             Err(CoverClientError::UnexpectedReply {
                                 context: "end: no cover state for peer",
@@ -322,6 +362,52 @@ where
 // ---------------------------------------------------------------------------
 // Per-peer operations
 // ---------------------------------------------------------------------------
+
+/// Final snapshot plus full teardown for one peer.
+///
+/// Both stages always run; see `ClusterCoverSession::end` for the
+/// disposition rules.
+fn end_peer<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    cs: &PeerCoverState,
+    timeout: Duration,
+) -> Result<CoverageSnapshot, CoverClientError> {
+    let snapshot = peer_snapshot(rpc, adapter, cs, timeout);
+    let teardown = teardown_peer(rpc, adapter, cs, timeout);
+    match (snapshot, teardown) {
+        (Ok(snap), Ok(())) => Ok(snap),
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+    }
+}
+
+/// Run one peer's teardown.
+///
+/// With a registered anchor, the anchor's recipe is the authoritative
+/// teardown (its registered actions include the native mode reset or the
+/// per-module uncover, and the synchronous reply confirms them). Without
+/// one, the direct teardown runs: FormPatch uncovers every instrumented
+/// module; Native resets the node-global coverage mode so code loaded on
+/// the peer afterwards is no longer instrumented.
+fn teardown_peer<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    cs: &PeerCoverState,
+    timeout: Duration,
+) -> Result<(), CoverClientError> {
+    if let Some((ref pid, action_count)) = cs.anchor_pid {
+        return cleanup_anchor(rpc, adapter, pid, action_count, timeout);
+    }
+    match cs.resolved_path {
+        CoverPath::FormPatch if !cs.form_patch_states.is_empty() => {
+            fp_uncover_all(rpc, adapter, &cs.form_patch_states, timeout)
+        }
+        CoverPath::Native => native_set_coverage_mode_none(rpc, adapter, timeout),
+        CoverPath::FormPatch => Ok(()),
+        CoverPath::Auto => unreachable!("resolved_path is never Auto"),
+    }
+}
 
 /// Attempt `begin_peer` via `pool.with_peer` for each node in `pending`.
 /// Returns `(successes, still-failing)`. Used by the retry loop in
@@ -354,8 +440,12 @@ where
         });
         match result {
             Ok(Ok(cs)) => successes.push((node, cs)),
-            Ok(Err(_))
-            | Err(
+            Ok(Err(e)) if begin_peer_retryable(&e) => failures.push(node),
+            // Deterministic setup failure or a mutated peer (a failed
+            // rollback): retrying cannot resolve either, so the peer is
+            // dropped from this begin attempt.
+            Ok(Err(_)) => {}
+            Err(
                 PoolError::NoSuchPeer { .. }
                 | PoolError::PeerUnavailable { .. }
                 | PoolError::PeerExited { .. },
@@ -367,17 +457,122 @@ where
     (successes, failures)
 }
 
+/// Whether re-attempting a failed peer setup after the pool's reconnect
+/// cycle can plausibly succeed.
+///
+/// Deterministic configuration and classification failures (unsupported
+/// coverage mode or path, absent companion, modules already covered by
+/// another session, an unwired spawn flag) cannot succeed on a retry, so
+/// the peer is dropped from the begin attempt instead of burning the retry
+/// budget. Everything else -- transport, reply, anchor-install, and
+/// form-patch instrumentation failures -- may have hit the transient
+/// first-contact close or a fresh-peer module-state race that the retry
+/// loop exists to absorb.
+fn retryable_setup_error(err: &CoverClientError) -> bool {
+    !matches!(
+        err,
+        CoverClientError::CoverNotAvailable { .. }
+            | CoverClientError::CoverModeUnsupported { .. }
+            | CoverClientError::CompanionRequired { .. }
+            | CoverClientError::AlreadyCovered { .. }
+            | CoverClientError::FormPatchDeferred { .. }
+            | CoverClientError::ActionCountOverflow(_)
+            | CoverClientError::SpawnNotNegotiated(_)
+            | CoverClientError::Cluster { .. }
+    )
+}
+
+/// Whether a failed `begin_peer` attempt may be re-attempted after the
+/// pool's reconnect cycle.
+///
+/// A `Setup` failure left no peer-state mutation behind (or its best-effort
+/// rollback succeeded), so a retry starts from a clean slate; it is
+/// retryable exactly when its cause is one a reconnect cycle can plausibly
+/// resolve (see [`retryable_setup_error`]). A `Mutated` failure changed
+/// peer coverage state (live instrumentation, the node-global coverage
+/// mode, or an unretired anchor) and the rollback itself failed; retrying
+/// would layer a second instrumentation attempt on unknown state, so the
+/// peer is dropped from the begin attempt instead.
+#[derive(Debug)]
+enum BeginPeerError {
+    Setup { retryable: bool },
+    Mutated,
+}
+
+/// Whether re-attempting a failed peer setup after the pool's reconnect
+/// cycle can plausibly succeed.
+fn begin_peer_retryable(err: &BeginPeerError) -> bool {
+    matches!(err, BeginPeerError::Setup { retryable: true })
+}
+
+/// Whether a pool-level fan-out failure is safe to retry.
+///
+/// A timed-out worker may still be running its callback: it can complete
+/// late and mutate the peer's coverage state without this session having
+/// custody of the attempt, so the peer must not be re-attempted. Peer
+/// churn before dispatch (`PeerGone`) never ran the callback, so it is
+/// safe to retry.
+fn fan_out_failure_retryable(err: &FanOutError) -> bool {
+    !matches!(err, FanOutError::Timeout)
+}
+
 // erly-no-badrpc-check: the `match` arms here are on config.anchor_policy
 // (an enum) and config.resolved_path (an enum), not on raw RPC reply Terms.
 // Each drive_pending result is immediately passed to a same-crate parse helper
 // (parse_coverage_support, parse_loaded_atoms, parse_set_coverage_mode) which
 // carries its own is_badrpc guard at the top of the decoder.
+/// Successful post-anchor setup state to publish into [`PeerCoverState`].
+struct PeerSetup {
+    modules: Vec<Atom>,
+    form_patch_states: Vec<FormPatchModuleState>,
+    anchor_pid: Option<(Pid, usize)>,
+}
+
 fn begin_peer<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
     cs: &mut PeerCoverState,
     config: &CoverConfig,
     timeout: Duration,
+) -> Result<(), BeginPeerError> {
+    let mut mutated = false;
+    let result = begin_peer_with_rollback_flag(rpc, adapter, cs, config, timeout, &mut mutated);
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if mutated {
+                // The best-effort rollback itself failed: the peer is left
+                // with mutated coverage state, so the cause's retryability
+                // no longer matters.
+                Err(BeginPeerError::Mutated)
+            } else {
+                Err(BeginPeerError::Setup {
+                    retryable: retryable_setup_error(&e),
+                })
+            }
+        }
+    }
+}
+
+/// Attempt context shared by the post-anchor stages: the caller's config,
+/// the anchor installed at step 4, the stage deadline, and the flag a
+/// failed best-effort rollback reports through.
+struct BeginPeerCtx<'a> {
+    config: &'a CoverConfig,
+    anchor_pid: &'a Option<(Pid, usize)>,
+    timeout: Duration,
+    mutated: &'a mut bool,
+}
+
+/// The `begin_peer` body, reporting through `mutated` whether any
+/// best-effort rollback of peer coverage state itself failed.
+fn begin_peer_with_rollback_flag<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    cs: &mut PeerCoverState,
+    config: &CoverConfig,
+    timeout: Duration,
+    mutated: &mut bool,
 ) -> Result<(), CoverClientError> {
     // Step 1: resolve the path.
     let resolved_path = if config.path == CoverPath::FormPatch {
@@ -432,9 +627,63 @@ fn begin_peer<A: Adapter>(
         AnchorPolicy::NoAnchor => None,
     };
 
+    // Steps 5-7 run against a peer whose freshly-installed anchor (if any)
+    // holds no registered actions yet. If setup fails, the peer-side lease
+    // would otherwise stay alive with no local record of its pid, so retire
+    // it best-effort before returning (the peer-side anchor also cleans up
+    // on disconnect if this call does not reach it). Mirrors the
+    // single-target session's begin error branch.
+    let mut ctx = BeginPeerCtx {
+        config,
+        anchor_pid: &anchor_pid,
+        timeout,
+        mutated,
+    };
+    match begin_peer_after_anchor(rpc, adapter, &mut ctx, resolved_path, modules) {
+        Ok(setup) => {
+            cs.resolved_path = resolved_path;
+            cs.mode = config.mode;
+            cs.instrumented = setup.modules;
+            cs.anchor_pid = setup.anchor_pid;
+            cs.form_patch_states = setup.form_patch_states;
+            Ok(())
+        }
+        Err(setup_err) => {
+            if let Some((ref pid, _)) = anchor_pid
+                && cleanup_anchor(rpc, adapter, pid, 0, timeout).is_err()
+            {
+                // The peer-side lease stays alive with no local record
+                // of its pid; a retry would install a second anchor.
+                *mutated = true;
+            }
+            Err(setup_err)
+        }
+    }
+}
+
+/// Run the post-anchor-install steps of `begin_peer`.
+///
+/// Covers steps 5-7: companion-presence probe, instrumentation per the
+/// resolved path, and anchor action registration. On success returns
+/// `(modules, form_patch_states, final_anchor_pid)` for publication into
+/// the peer's [`PeerCoverState`].
+///
+/// On an anchor-registration failure the just-applied instrumentation is
+/// undone directly (best-effort) before the error is returned, because the
+/// anchor's registered recipe cannot be relied on for rollback when the
+/// update may not have reached the peer. Mirrors the single-target
+/// session's post-anchor setup. A rollback that itself fails reports
+/// through `mutated` (see [`BeginPeerError`]).
+fn begin_peer_after_anchor<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    ctx: &mut BeginPeerCtx<'_>,
+    resolved_path: CoverPath,
+    modules: Vec<Atom>,
+) -> Result<PeerSetup, CoverClientError> {
     // Step 5: probe companion presence for form-patch.
-    if resolved_path == CoverPath::FormPatch && config.companion_required_for_form_patch {
-        probe_companion_present(rpc, adapter, timeout)?;
+    if resolved_path == CoverPath::FormPatch && ctx.config.companion_required_for_form_patch {
+        probe_companion_present(rpc, adapter, ctx.timeout)?;
     }
 
     // Step 6: instrument per the resolved path.
@@ -443,25 +692,37 @@ fn begin_peer<A: Adapter>(
             let (pending_id, msg) = rpc.call(
                 Atom::known("code"),
                 Atom::known("set_coverage_mode"),
-                args_set_coverage_mode(config.mode),
+                args_set_coverage_mode(ctx.config.mode),
             );
             send_msg(adapter, msg)?;
-            let reply = drive_pending(
+            // The mode request is on the wire: a missing or undecodable
+            // reply leaves the peer's node-global coverage mode unknown.
+            // Undo it with the direct reset; if that also fails, the
+            // attempt left mutated state and must not be retried.
+            let set = drive_pending(
                 adapter,
                 rpc,
                 pending_id,
-                timeout,
+                ctx.timeout,
                 "code:set_coverage_mode/1",
-            )?;
-            parse_set_coverage_mode(reply)?;
+            )
+            .and_then(parse_set_coverage_mode);
+            if set.is_err() && native_set_coverage_mode_none(rpc, adapter, ctx.timeout).is_err() {
+                *ctx.mutated = true;
+            }
+            set?;
             vec![]
         }
         CoverPath::FormPatch => {
-            match fp_instrument_modules(rpc, adapter, &modules, config.mode, timeout) {
+            match fp_instrument_modules(rpc, adapter, &modules, ctx.config.mode, ctx.timeout) {
                 Ok(states) => states,
                 Err((partial_items, instrument_err)) => {
-                    if !partial_items.is_empty() {
-                        let _ = fp_uncover_cleanup(rpc, adapter, &partial_items, timeout);
+                    if !partial_items.is_empty()
+                        && fp_uncover_cleanup(rpc, adapter, &partial_items, ctx.timeout).is_err()
+                    {
+                        // Partially instrumented modules stay live on the
+                        // peer; a retry would instrument them again.
+                        *ctx.mutated = true;
                     }
                     return Err(instrument_err);
                 }
@@ -472,22 +733,42 @@ fn begin_peer<A: Adapter>(
 
     // Step 7: register the per-peer cleanup actions for the resolved path
     // (see `cleanup_actions_for`).
-    let anchor_pid = if let Some((ref pid, _)) = anchor_pid {
+    let final_anchor_pid = if let Some((pid, _)) = ctx.anchor_pid {
         let actions = cleanup_actions_for(resolved_path, &form_patch_states);
         let new_count = actions.len();
-        update_anchor_actions_peer(rpc, adapter, pid, actions, timeout)?;
+        if let Err(update_err) = update_anchor_actions_peer(rpc, adapter, pid, actions, ctx.timeout)
+        {
+            match resolved_path {
+                CoverPath::Native => {
+                    if native_set_coverage_mode_none(rpc, adapter, ctx.timeout).is_err() {
+                        // The node-global coverage mode stays set; a retry
+                        // would reason about an unknown mode.
+                        *ctx.mutated = true;
+                    }
+                }
+                CoverPath::FormPatch => {
+                    if fp_uncover_all(rpc, adapter, &form_patch_states, ctx.timeout).is_err() {
+                        // Instrumented modules stay live on the peer; a
+                        // retry would instrument them again.
+                        *ctx.mutated = true;
+                    }
+                }
+                CoverPath::Auto => {
+                    unreachable!("resolve_path must not return CoverPath::Auto")
+                }
+            }
+            return Err(update_err);
+        }
         Some((pid.clone(), new_count))
     } else {
         None
     };
 
-    cs.resolved_path = resolved_path;
-    cs.mode = config.mode;
-    cs.instrumented = modules;
-    cs.anchor_pid = anchor_pid;
-    cs.form_patch_states = form_patch_states;
-
-    Ok(())
+    Ok(PeerSetup {
+        modules,
+        form_patch_states,
+        anchor_pid: final_anchor_pid,
+    })
 }
 
 fn update_anchor_actions_peer<A: Adapter>(
@@ -934,5 +1215,224 @@ mod tests {
             fleet.failures[0].1,
             crate::cluster::fanout::FleetError::Timeout
         ));
+    }
+}
+
+// ---- retry-safety classification ----
+
+#[cfg(test)]
+mod begin_peer_retry_classification {
+    use dreamvm_test_support::otp_harness::mock::MockAdapter;
+
+    use super::*;
+    use crate::cover::blocking::types::CoverageMode;
+
+    fn test_rpc() -> Rpc {
+        let caller =
+            LocalCaller::try_from_raw(NodeName::parse("erly@host").expect("valid node name"), 7)
+                .expect("nonzero literal");
+        Rpc::new(caller, false)
+    }
+
+    /// A timed-out fan-out worker may still complete late and mutate the
+    /// peer without custody, so only pre-dispatch churn is retryable at
+    /// the pool level.
+    #[test]
+    fn fan_out_timeout_is_not_retryable() {
+        assert!(!fan_out_failure_retryable(&FanOutError::Timeout));
+        assert!(fan_out_failure_retryable(&FanOutError::PeerGone));
+    }
+
+    /// A native setup whose `set_coverage_mode` reply is missing or
+    /// undecodable must not blindly retry when the direct reset also
+    /// fails: the peer's node-global coverage mode is unknown.
+    #[test]
+    fn unconfirmed_set_coverage_mode_marks_mutated_on_failed_reset() {
+        let mut rpc = test_rpc();
+        let replies = vec![
+            Term::Atom(Atom::known("true")), // code:coverage_support/0 -> native viable
+            Term::Nil,                       // erlang:loaded/0 -> no modules
+            Term::SmallInteger(1),           // code:set_coverage_mode/1 -> parse error
+            Term::SmallInteger(1),           // reset -> parse error too
+        ];
+        let (mut adapter, _sent) = MockAdapter::new(replies);
+
+        let mut cs = PeerCoverState {
+            anchor_pid: None,
+            instrumented: Vec::new(),
+            resolved_path: CoverPath::Native,
+            mode: CoverageMode::FunctionCounters,
+            form_patch_states: Vec::new(),
+        };
+        let config = CoverConfig {
+            path: CoverPath::Native,
+            mode: CoverageMode::FunctionCounters,
+            anchor_policy: AnchorPolicy::NoAnchor,
+            module_filter: ModuleFilter::Include(vec![]),
+            companion_required_for_form_patch: false,
+        };
+
+        let err = begin_peer(
+            &mut rpc,
+            &mut adapter,
+            &mut cs,
+            &config,
+            Duration::from_secs(2),
+        )
+        .expect_err("an undecodable mode reply must fail the attempt");
+        assert!(
+            matches!(err, BeginPeerError::Mutated),
+            "unknown coverage mode must classify as Mutated, got {err:?}"
+        );
+    }
+
+    /// A peer whose mid-setup rollback itself failed is never retried,
+    /// regardless of the underlying cause: the retry would layer a second
+    /// instrumentation attempt on unknown peer state.
+    #[test]
+    fn mutated_rollback_failures_are_never_retryable() {
+        assert!(!begin_peer_retryable(&BeginPeerError::Mutated));
+    }
+
+    /// A clean setup failure carries its cause's retryability through.
+    #[test]
+    fn setup_failures_keep_cause_retryability() {
+        assert!(begin_peer_retryable(&BeginPeerError::Setup {
+            retryable: true
+        }));
+        assert!(!begin_peer_retryable(&BeginPeerError::Setup {
+            retryable: false
+        }));
+    }
+
+    /// The cause classifier: transport-, reply-, and anchor-shaped causes
+    /// may have hit the transient first-contact close the retry loop
+    /// exists for; deterministic configuration causes cannot succeed on a
+    /// retry (the transient `get_object_code` race behind
+    /// `InstrumentationFailed` is why that variant stays retryable).
+    #[test]
+    fn retryable_setup_error_classification() {
+        let retryable = [
+            CoverClientError::Adapter {
+                source: Box::new(std::io::Error::other("closed")),
+            },
+            CoverClientError::Timeout {
+                context: "code:coverage_support/0",
+            },
+            CoverClientError::NodeDown {
+                context: "code:coverage_support/0",
+            },
+            CoverClientError::BadRpc {
+                call: "code:coverage_support/0",
+                reason: Box::new(Term::Nil),
+            },
+            CoverClientError::UnexpectedReply {
+                context: "code:coverage_support/0",
+                term: TermDescription::OtherShape,
+            },
+            CoverClientError::AnchorRequired {
+                reason: "orphaned install",
+            },
+            CoverClientError::InstrumentationFailed {
+                module: Atom::known("cov"),
+                reason: "code:get_object_code/1 returned error".to_owned(),
+            },
+        ];
+        for err in &retryable {
+            assert!(retryable_setup_error(err), "expected retryable: {err:?}");
+        }
+
+        let deterministic = [
+            CoverClientError::CoverNotAvailable {
+                reason: "coverage_support() = false".to_owned(),
+            },
+            CoverClientError::CoverModeUnsupported {
+                mode: CoverageMode::Branch,
+                path: CoverPath::Native,
+            },
+            CoverClientError::CompanionRequired { reason: "probe" },
+            CoverClientError::AlreadyCovered {
+                module: Atom::known("cov"),
+            },
+            CoverClientError::FormPatchDeferred {
+                reason: "no abstract_code",
+            },
+            CoverClientError::Cluster {
+                source: Box::from("no peers initialized"),
+            },
+        ];
+        for err in &deterministic {
+            assert!(
+                !retryable_setup_error(err),
+                "expected non-retryable: {err:?}"
+            );
+        }
+    }
+}
+
+// ---- drive_pending missing-reply classification ----
+
+#[cfg(test)]
+mod drive_pending_classification {
+    use dreamvm_test_support::otp_harness::mock::MockAdapter;
+
+    use super::*;
+    use crate::deps::erly_rpc::LocalCaller;
+
+    fn a(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("fits OTP cap")
+    }
+
+    fn test_rpc() -> Rpc {
+        let caller =
+            LocalCaller::try_from_raw(NodeName::parse("erly@host").expect("valid node name"), 7)
+                .expect("nonzero literal");
+        Rpc::new(caller, false)
+    }
+
+    /// A reply deadline with no reply is the typed `Timeout`, not a
+    /// malformed-reply `UnexpectedReply`: no reply term exists to describe.
+    #[test]
+    fn no_reply_within_deadline_is_typed_timeout() {
+        let mut rpc = test_rpc();
+        let (mut adapter, _sent) = MockAdapter::new(vec![]);
+        let (pending_id, msg) = rpc.call(a("code"), a("coverage_support"), Term::Nil);
+        adapter.send(msg).expect("send");
+
+        let err = drive_pending(
+            &mut adapter,
+            &mut rpc,
+            pending_id,
+            Duration::from_millis(50),
+            "code:coverage_support/0",
+        )
+        .expect_err("no reply must time out");
+        assert!(
+            matches!(&err, CoverClientError::Timeout { context } if *context == "code:coverage_support/0"),
+            "got {err:?}"
+        );
+    }
+
+    /// A channel close before the reply is the typed `NodeDown`, not a
+    /// malformed-reply `UnexpectedReply`.
+    #[test]
+    fn closed_channel_is_typed_node_down() {
+        let mut rpc = test_rpc();
+        let (mut adapter, _sent) = MockAdapter::dropping_after_send();
+        let (pending_id, msg) = rpc.call(a("code"), a("coverage_support"), Term::Nil);
+        adapter.send(msg).expect("send");
+
+        let err = drive_pending(
+            &mut adapter,
+            &mut rpc,
+            pending_id,
+            Duration::from_secs(2),
+            "code:coverage_support/0",
+        )
+        .expect_err("closed channel must surface NodeDown");
+        assert!(
+            matches!(&err, CoverClientError::NodeDown { context } if *context == "code:coverage_support/0"),
+            "got {err:?}"
+        );
     }
 }

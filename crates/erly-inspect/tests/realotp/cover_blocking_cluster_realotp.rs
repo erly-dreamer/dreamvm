@@ -529,6 +529,25 @@ fn three_node_survey_all_succeed() {
     }
 
     let _ = session.end(TIMEOUT);
+
+    // Fleet end must reset the peer's node-global coverage mode on the
+    // native path even without an anchor: code loaded on the peers after
+    // the session must not be instrumented. (The single-target session's
+    // native teardown does this directly; the fleet session has no Drop
+    // fallback, so `end` owns the reset.)
+    for (idx, f) in [&f1, &f2, &f3].iter().enumerate() {
+        let short = format!("covcluster1_mode_probe_{idx}");
+        let (mut conn, mut rpc) = aux_connect(f, &short).expect("mode probe connect");
+        let (pending_id, msg) = rpc.call(a("code"), a("get_coverage_mode"), Term::Nil);
+        conn.send(msg).expect("send mode probe");
+        let reply = recv_reply_or_closed(&mut rpc, &mut conn, pending_id)
+            .expect("mode probe drive")
+            .expect("mode probe reply");
+        assert!(
+            matches!(&reply, Term::Atom(atom) if atom.as_str() == "none"),
+            "coverage mode must reset to none after fleet end, got {reply:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

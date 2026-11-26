@@ -42,7 +42,7 @@ use crate::deps::erly_erl_rewrite::{
     BranchKind, BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
 };
 use crate::deps::erly_rpc::{PendingId, Rpc, take_badrpc_reason};
-use erly_etf::{Term, TermDescription, into_binary, into_tuple};
+use erly_etf::{Term, into_binary, into_tuple};
 use erly_symbols::Atom;
 
 use crate::cover::blocking::error::CoverClientError;
@@ -127,14 +127,16 @@ pub(crate) fn drive_pending<A: crate::deps::erly_erldist::Adapter>(
     context: &'static str,
 ) -> Result<Term, CoverClientError> {
     crate::deps::erly_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
-        crate::deps::erly_rpc_blocking::DriveError::Timeout => CoverClientError::UnexpectedReply {
-            context,
-            term: TermDescription::Atom("timeout".to_owned()),
-        },
-        crate::deps::erly_rpc_blocking::DriveError::NodeDown => CoverClientError::UnexpectedReply {
-            context,
-            term: TermDescription::OtherShape,
-        },
+        // No reply term exists on these outcomes, so they map to the typed
+        // missing-reply variants rather than the malformed-reply
+        // `UnexpectedReply` (same mapping as the single-target and fleet
+        // cover drivers).
+        crate::deps::erly_rpc_blocking::DriveError::Timeout => {
+            CoverClientError::Timeout { context }
+        }
+        crate::deps::erly_rpc_blocking::DriveError::NodeDown => {
+            CoverClientError::NodeDown { context }
+        }
         crate::deps::erly_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter {
             source: Box::new(e),
         },
@@ -1358,9 +1360,77 @@ pub(crate) fn fp_uncover_fire_and_forget<A: crate::deps::erly_erldist::Adapter>(
 
 #[cfg(test)]
 mod tests {
+    use dreamvm_test_support::otp_harness::mock::MockAdapter;
+    use erly_dist::Adapter as _;
     use erly_symbols::Atom;
 
     use super::*;
+    use crate::deps::erly_rpc::LocalCaller;
+
+    fn test_rpc() -> Rpc {
+        let caller = LocalCaller::try_from_raw(
+            erly_symbols::NodeName::from_atom(Atom::known("erly@host")).expect("valid node name"),
+            7,
+        )
+        .expect("nonzero literal");
+        Rpc::new(caller, false)
+    }
+
+    // ---- drive_pending missing-reply classification ----
+
+    /// A reply deadline with no reply is the typed `Timeout`, not a
+    /// malformed-reply `UnexpectedReply`: no reply term exists to describe.
+    #[test]
+    fn no_reply_within_deadline_is_typed_timeout() {
+        let mut rpc = test_rpc();
+        let (mut adapter, _sent) = MockAdapter::new(vec![]);
+        let (pending_id, msg) = rpc.call(
+            Atom::known("erly_companion"),
+            Atom::known("cover_instrument"),
+            Term::Nil,
+        );
+        adapter.send(msg).expect("send");
+
+        let err = drive_pending(
+            &mut adapter,
+            &mut rpc,
+            pending_id,
+            Duration::from_millis(50),
+            "erly_companion:cover_instrument/3",
+        )
+        .expect_err("no reply must time out");
+        assert!(
+            matches!(&err, CoverClientError::Timeout { .. }),
+            "got {err:?}"
+        );
+    }
+
+    /// A channel close before the reply is the typed `NodeDown`, not a
+    /// malformed-reply `UnexpectedReply`.
+    #[test]
+    fn closed_channel_is_typed_node_down() {
+        let mut rpc = test_rpc();
+        let (mut adapter, _sent) = MockAdapter::dropping_after_send();
+        let (pending_id, msg) = rpc.call(
+            Atom::known("erly_companion"),
+            Atom::known("cover_instrument"),
+            Term::Nil,
+        );
+        adapter.send(msg).expect("send");
+
+        let err = drive_pending(
+            &mut adapter,
+            &mut rpc,
+            pending_id,
+            Duration::from_secs(2),
+            "erly_companion:cover_instrument/3",
+        )
+        .expect_err("closed channel must surface NodeDown");
+        assert!(
+            matches!(&err, CoverClientError::NodeDown { .. }),
+            "got {err:?}"
+        );
+    }
 
     // Build a minimal site table for testing snapshot mapping (function/line modes).
     // branch_kind is None; use make_branch_sites for branch-mode tests.

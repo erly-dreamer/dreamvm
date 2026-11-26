@@ -786,7 +786,12 @@ fn native_set_coverage_mode<A: Adapter>(
     parse_set_coverage_mode(reply)
 }
 
-fn native_set_coverage_mode_none<A: Adapter>(
+/// Reset the peer's node-global coverage mode to `none`.
+///
+/// Shared with the fleet session's teardown: it is the native path's direct
+/// cleanup when no anchor is registered, and the direct rollback when an
+/// anchor action update failed before acknowledgement.
+pub(crate) fn native_set_coverage_mode_none<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
     timeout: Duration,
