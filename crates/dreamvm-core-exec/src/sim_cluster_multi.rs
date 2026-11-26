@@ -125,12 +125,6 @@ pub struct LinkPolicy {
     pub jitter_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum FlowDestKey {
-    Pid(u64),
-    Reg(u32),
-}
-
 #[derive(Clone, Debug)]
 enum WirePayload {
     SendPid {
@@ -146,6 +140,13 @@ enum WirePayload {
         sender_etf: Vec<u8>,
         seq_token: Option<DetachedSeqTraceToken>,
         causal_token: Option<Box<dreamvm_core_actor::CausalToken>>,
+    },
+    ExitPid {
+        target_id_serial: u64,
+        caller_id_serial: Option<u64>,
+        sender_etf: Vec<u8>,
+        reason_etf: Vec<u8>,
+        direct_kill: bool,
     },
 }
 
@@ -196,9 +197,10 @@ struct FabricState {
     endpoints: Vec<NodeEndpoint>,
     connected: BTreeSet<(usize, usize)>,
     links: BTreeMap<(usize, usize), LinkPolicy>,
-    /// Per-pair `(from_node, to_node, caller_pid_raw, dest_key)` last scheduled arrival (`ms`),
-    /// guaranteeing strict causal FIFO unless the link is reset!
-    flow_last_arrival_ms: BTreeMap<(usize, usize, u64, FlowDestKey), u64>,
+    /// Per-sender directed-pair `(from_node, to_node, sender_pid_raw)` last scheduled arrival (`ms`),
+    /// guaranteeing strict causal FIFO across PID sends, registered-name sends, and remote `exit/2`
+    /// signals unless the link is reset.
+    flow_last_arrival_ms: BTreeMap<(usize, usize, u64), u64>,
     in_flight: Vec<InFlightFrame>,
     /// `(watcher_node, watched_node) -> Vec<watcher_pid>` for `erlang:monitor_node/2` & `net_kernel:monitor_nodes/1`.
     node_watchers: BTreeMap<(usize, usize), Vec<RawWord>>,
@@ -219,7 +221,7 @@ pub(crate) struct FabricSnapshot {
     next_seq: u64,
     connected: BTreeSet<(usize, usize)>,
     links: BTreeMap<(usize, usize), LinkPolicy>,
-    flow_last_arrival_ms: BTreeMap<(usize, usize, u64, FlowDestKey), u64>,
+    flow_last_arrival_ms: BTreeMap<(usize, usize, u64), u64>,
     in_flight: Vec<InFlightFrame>,
     node_watchers: BTreeMap<(usize, usize), Vec<RawWord>>,
     monitor_all_nodes: BTreeMap<usize, BTreeSet<u64>>,
@@ -301,20 +303,19 @@ impl FabricState {
             !((f.from_node == a && f.to_node == b) || (f.from_node == b && f.to_node == a))
         });
         self.dropped_frames += (before - self.in_flight.len()) as u64;
-        self.flow_last_arrival_ms.retain(|&(fn_i, tn_i, _, _), _| {
-            !((fn_i == a && tn_i == b) || (fn_i == b && tn_i == a))
-        });
+        self.flow_last_arrival_ms
+            .retain(|&(fn_i, tn_i, _), _| !((fn_i == a && tn_i == b) || (fn_i == b && tn_i == a)));
 
         if was_connected {
             self.notify_nodedown_side(a, b);
             self.notify_nodedown_side(b, a);
+            self.notify_pair_link_exits(a, b);
         }
         was_connected
     }
 
     fn notify_nodedown_side(&mut self, observer_idx: usize, peer_idx: usize) {
         let peer_name = self.endpoints[peer_idx].name.clone();
-        let peer_creation = self.endpoints[peer_idx].creation;
         let obs_atoms = Arc::clone(&self.endpoints[observer_idx].atoms);
         let obs_cs = self.endpoints[observer_idx].code_view.current();
         let obs_dir = Arc::clone(&self.endpoints[observer_idx].dir);
@@ -361,51 +362,48 @@ impl FabricState {
             }
         }
         self.proc_monitors = remaining_mons;
+    }
 
-        // 4. Active remote links (`SignalEnvelope::RemoteExit` with `noconnection`):
-        let peer_slot = obs_cs.nodes.intern(&peer_name, peer_creation);
+    /// Submits the paired links' `noconnection` exit (`SignalEnvelope::RemoteExit`)
+    /// to BOTH endpoints before releasing each shared record, so the second
+    /// disconnect observer still learns its side of every link.
+    fn notify_pair_link_exits(&mut self, a: usize, b: usize) {
         let mut remaining_links = Vec::with_capacity(self.proc_links.len());
         for lnk in self.proc_links.drain(..) {
-            if lnk.node_a == observer_idx && lnk.node_b == peer_idx {
-                if let Some((num, ser)) = lnk.pid_b.local_pid_numbers()
-                    && let Some(sender_det) =
-                        decode_etf_on_endpoint(&obs_atoms, &obs_cs, &lnk.pid_b_etf)
-                {
-                    let packed = (u64::from(ser) << 32) | u64::from(num);
-                    let _ = obs_dir.send_signal(
-                        lnk.pid_a,
-                        SignalEnvelope::RemoteExit {
-                            link: RemoteLink {
-                                slot: peer_slot,
-                                id_serial: packed,
-                            },
-                            sender: sender_det,
-                            reason: DetachedTerm::immediate(RawWord::atom(noconn_a)),
-                            linked: true,
-                        },
-                    );
-                }
-            } else if lnk.node_b == observer_idx && lnk.node_a == peer_idx {
-                if let Some((num, ser)) = lnk.pid_a.local_pid_numbers()
-                    && let Some(sender_det) =
-                        decode_etf_on_endpoint(&obs_atoms, &obs_cs, &lnk.pid_a_etf)
-                {
-                    let packed = (u64::from(ser) << 32) | u64::from(num);
-                    let _ = obs_dir.send_signal(
-                        lnk.pid_b,
-                        SignalEnvelope::RemoteExit {
-                            link: RemoteLink {
-                                slot: peer_slot,
-                                id_serial: packed,
-                            },
-                            sender: sender_det,
-                            reason: DetachedTerm::immediate(RawWord::atom(noconn_a)),
-                            linked: true,
-                        },
-                    );
-                }
-            } else {
+            let matches_pair = (lnk.node_a == a && lnk.node_b == b)
+                || (lnk.node_a == b && lnk.node_b == a);
+            if !matches_pair {
                 remaining_links.push(lnk);
+                continue;
+            }
+            for (observer_idx, peer_idx, pid, peer_pid, peer_etf) in [
+                (lnk.node_a, lnk.node_b, lnk.pid_a, lnk.pid_b, &lnk.pid_b_etf),
+                (lnk.node_b, lnk.node_a, lnk.pid_b, lnk.pid_a, &lnk.pid_a_etf),
+            ] {
+                let obs_atoms = Arc::clone(&self.endpoints[observer_idx].atoms);
+                let obs_cs = self.endpoints[observer_idx].code_view.current();
+                let obs_dir = Arc::clone(&self.endpoints[observer_idx].dir);
+                let peer_name = self.endpoints[peer_idx].name.clone();
+                let peer_creation = self.endpoints[peer_idx].creation;
+                let noconn_a = obs_atoms.intern("noconnection");
+                if let Some((num, ser)) = peer_pid.local_pid_numbers()
+                    && let Some(sender_det) = decode_etf_on_endpoint(&obs_atoms, &obs_cs, peer_etf)
+                {
+                    let peer_slot = obs_cs.nodes.intern(&peer_name, peer_creation);
+                    let packed = (u64::from(ser) << 32) | u64::from(num);
+                    let _ = obs_dir.send_signal(
+                        pid,
+                        SignalEnvelope::RemoteExit {
+                            link: RemoteLink {
+                                slot: peer_slot,
+                                id_serial: packed,
+                            },
+                            sender: sender_det,
+                            reason: DetachedTerm::immediate(RawWord::atom(noconn_a)),
+                            linked: true,
+                        },
+                    );
+                }
             }
         }
         self.proc_links = remaining_links;
@@ -416,7 +414,6 @@ impl FabricState {
         from_node: usize,
         to_node: usize,
         caller_pid: RawWord,
-        dest_key: FlowDestKey,
         noconnect: bool,
         payload: WirePayload,
     ) -> &'static str {
@@ -455,8 +452,10 @@ impl FabricState {
             .saturating_add(pol.base_delay_ms)
             .saturating_add(jitter);
 
-        // Enforce strict per-(from_node, to_node, sender_pid, dest) causal FIFO!
-        let flow_key = (from_node, to_node, caller_pid.0, dest_key);
+        // Enforce strict per-sender directed-pair `(from_node, to_node, sender_pid)` causal FIFO
+        // across PID sends, registered-name sends, and remote `exit/2` signals (resolving
+        // registered names at delivery as OTP does).
+        let flow_key = (from_node, to_node, caller_pid.0);
         let prev_max = self
             .flow_last_arrival_ms
             .get(&flow_key)
@@ -538,6 +537,8 @@ impl SimNetFabric {
         for pol in st.links.values_mut() {
             pol.blocked = false;
             pol.drop_bps = 0;
+            pol.base_delay_ms = 0;
+            pol.jitter_ms = 0;
         }
     }
 
@@ -607,7 +608,7 @@ impl SimNetFabric {
         st.pending_advance_ms = st.pending_advance_ms.saturating_add(delta_ms);
     }
 
-    /// Total frames delivered and dropped across `SimNetFabric`.
+    /// Total frames admitted at a destination process and dropped across `SimNetFabric`.
     #[must_use]
     pub fn stats(&self) -> (u64, u64) {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -625,13 +626,14 @@ impl SimNetFabric {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.in_flight
             .iter()
-            .filter(|f| f.seq >= min_seq)
+            .filter(|f| f.seq >= min_seq && !matches!(f.payload, WirePayload::ExitPid { .. }))
             .map(|f| {
                 let desc = match &f.payload {
                     WirePayload::SendPid {
                         target_id_serial, ..
                     } => format!("remote_pid(0x{target_id_serial:x})"),
                     WirePayload::SendReg { reg_name, .. } => format!("{{{reg_name}, peer}}"),
+                    WirePayload::ExitPid { .. } => unreachable!("exit frames filtered above"),
                 };
                 (f.seq, f.from_node, f.to_node, desc)
             })
@@ -697,6 +699,8 @@ impl SimNetFabric {
             Arc<AtomTable>,
             Arc<CodeServer>,
             Arc<dreamvm_core_actor::PidSlotDirectory>,
+            String,
+            u32,
         );
         let due: Vec<ReadyDelivery> = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -706,26 +710,30 @@ impl SimNetFabric {
             let mut keep = Vec::with_capacity(prev_frames.len());
             for frame in prev_frames {
                 if frame.deliver_at_ms <= now_ms {
+                    let from_name = st.endpoints[frame.from_node].name.clone();
+                    let from_creation = st.endpoints[frame.from_node].creation;
                     let ep = &st.endpoints[frame.to_node];
                     ready.push((
                         frame,
                         Arc::clone(&ep.atoms),
                         ep.code_view.current(),
                         Arc::clone(&ep.dir),
+                        from_name,
+                        from_creation,
                     ));
                 } else {
                     keep.push(frame);
                 }
             }
             st.in_flight = keep;
-            ready.sort_by_key(|(f, _, _, _)| (f.deliver_at_ms, f.seq));
-            st.delivered_frames += ready.len() as u64;
+            ready.sort_by_key(|(f, _, _, _, _, _)| (f.deliver_at_ms, f.seq));
             ready
         };
 
         let count = due.len();
+        let mut admitted_frames: u64 = 0;
         let mut newly_delivered: Vec<(u64, usize, RawWord, u32)> = Vec::with_capacity(count);
-        for (frame, dst_atoms, dst_cs, dst_dir) in due {
+        for (frame, dst_atoms, dst_cs, dst_dir, from_name, from_creation) in due {
             mix_digest(trace_digest, frame.seq);
             mix_digest(trace_digest, frame.from_node as u64);
             mix_digest(trace_digest, frame.to_node as u64);
@@ -745,12 +753,17 @@ impl SimNetFabric {
                         && let Some(payload) =
                             decode_etf_on_endpoint(&dst_atoms, &dst_cs, &etf_bytes)
                     {
-                        let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
-                        newly_delivered.push((frame.seq, frame.to_node, dst_pid, msg_fp32));
+                        // The wire sender decodes as a boxed external pid
+                        // under the destination identity, which cannot ride
+                        // the envelope's `RawWord`; the live distribution
+                        // owner falls back to the peer node's name atom, and
+                        // the simulator does the same instead of dropping
+                        // the source identity.
                         let from_w = match decode_etf_on_endpoint(&dst_atoms, &dst_cs, &sender_etf)
                         {
                             Some(DetachedTerm::Immediate(w)) => w,
-                            _ => RawWord::nil(),
+                            Some(_) => RawWord::atom(dst_atoms.intern(&from_name)),
+                            None => RawWord::nil(),
                         };
                         if let Some(ref ctok) = causal_token {
                             dst_dir.causal_contexts.record_hop(
@@ -761,6 +774,7 @@ impl SimNetFabric {
                                 "dist_recv",
                             );
                         }
+                        let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
                         let sig = match (causal_token, seq_token) {
                             (Some(ctok), sq) => SignalEnvelope::CausalMessage {
                                 from: from_w,
@@ -778,7 +792,10 @@ impl SimNetFabric {
                                 payload,
                             },
                         };
-                        let _ = dst_dir.send_signal(dst_pid, sig);
+                        if dst_dir.send_signal(dst_pid, sig) {
+                            admitted_frames += 1;
+                            newly_delivered.push((frame.seq, frame.to_node, dst_pid, msg_fp32));
+                        }
                     }
                 }
                 WirePayload::SendReg {
@@ -793,12 +810,17 @@ impl SimNetFabric {
                         && let Some(payload) =
                             decode_etf_on_endpoint(&dst_atoms, &dst_cs, &etf_bytes)
                     {
-                        let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
-                        newly_delivered.push((frame.seq, frame.to_node, dst_pid, msg_fp32));
+                        // The wire sender decodes as a boxed external pid
+                        // under the destination identity, which cannot ride
+                        // the envelope's `RawWord`; the live distribution
+                        // owner falls back to the peer node's name atom, and
+                        // the simulator does the same instead of dropping
+                        // the source identity.
                         let from_w = match decode_etf_on_endpoint(&dst_atoms, &dst_cs, &sender_etf)
                         {
                             Some(DetachedTerm::Immediate(w)) => w,
-                            _ => RawWord::nil(),
+                            Some(_) => RawWord::atom(dst_atoms.intern(&from_name)),
+                            None => RawWord::nil(),
                         };
                         if let Some(ref ctok) = causal_token {
                             dst_dir.causal_contexts.record_hop(
@@ -809,6 +831,7 @@ impl SimNetFabric {
                                 "dist_recv_reg",
                             );
                         }
+                        let msg_fp32 = crate::provenance::fingerprint_detached_32(&payload);
                         let sig = match (causal_token, seq_token) {
                             (Some(ctok), sq) => SignalEnvelope::CausalMessage {
                                 from: from_w,
@@ -826,22 +849,85 @@ impl SimNetFabric {
                                 payload,
                             },
                         };
-                        let _ = dst_dir.send_signal(dst_pid, sig);
+                        if dst_dir.send_signal(dst_pid, sig) {
+                            admitted_frames += 1;
+                            newly_delivered.push((frame.seq, frame.to_node, dst_pid, msg_fp32));
+                        }
+                    }
+                }
+                WirePayload::ExitPid {
+                    target_id_serial,
+                    caller_id_serial,
+                    sender_etf,
+                    reason_etf,
+                    direct_kill,
+                } => {
+                    let id = target_id_serial as u32;
+                    let serial = (target_id_serial >> 32) as u32;
+                    if let Some(dst_pid) = RawWord::local_pid_from_numbers(id, serial)
+                        && let Some(reason_det) =
+                            decode_etf_on_endpoint(&dst_atoms, &dst_cs, &reason_etf)
+                    {
+                        let sig = if direct_kill {
+                            let from = RawWord::atom(dst_atoms.intern(&from_name));
+                            Some(SignalEnvelope::Exit {
+                                from,
+                                reason: reason_det,
+                                linked: false,
+                                direct_kill: true,
+                                seq_token: None,
+                            })
+                        } else if let Some(packed_a) = caller_id_serial
+                            && let Some(sender_det) =
+                                decode_etf_on_endpoint(&dst_atoms, &dst_cs, &sender_etf)
+                        {
+                            let slot_a_on_b = dst_cs.nodes.intern(&from_name, from_creation);
+                            Some(SignalEnvelope::RemoteExit {
+                                link: RemoteLink {
+                                    slot: slot_a_on_b,
+                                    id_serial: packed_a,
+                                },
+                                sender: sender_det,
+                                reason: reason_det,
+                                linked: false,
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(sig) = sig
+                            && dst_dir.send_signal(dst_pid, sig)
+                        {
+                            // Count admitted exit frames in fabric stats, but do not push them
+                            // into `delivered_log`: remote exit signals are not ordinary mailbox
+                            // messages and must not enter replay message-fingerprint matching.
+                            admitted_frames += 1;
+                        }
                     }
                 }
             }
         }
-        if !newly_delivered.is_empty() {
+        if admitted_frames != 0 {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if st.delivered_log.len() + newly_delivered.len() > 4_096 {
-                st.delivered_log.clear();
-            }
+            st.delivered_frames += admitted_frames;
             st.delivered_log.extend(newly_delivered);
+            if st.delivered_log.len() > 4_096 {
+                let excess = st.delivered_log.len() - 4_096;
+                st.delivered_log.drain(..excess);
+            }
         }
         count
     }
 }
 
+/// One simulated node's distribution hooks.
+///
+/// The fabric owns cross-node sends (remote pids and `{RegName, Node}`),
+/// process monitors (`proc_monitors`, including `dist_remote_monitor_target`),
+/// links (`proc_links`, `notify_pair_link_exits`), remote pid `exit/2`
+/// (`dist_exit_remote`), remote spawns, and node-monitoring/name queries.
+/// Sends and `exit/2` signals targeted at external process aliases are not
+/// modelled by the simulator fabric and fold through the inherited no-op
+/// defaults of [`CoreSubsystemHooks`].
 struct SimNodeHooks {
     node_idx: usize,
     code_view: CodeServerView,
@@ -850,6 +936,23 @@ struct SimNodeHooks {
 }
 
 impl CoreSubsystemHooks for SimNodeHooks {
+    fn dist_remote_monitor_target(&self, mon_ref_id: u64) -> Option<DetachedTerm> {
+        let fabric = self.fabric.upgrade()?;
+        let (atoms, target_etf) = {
+            let st = fabric.lock().unwrap_or_else(|e| e.into_inner());
+            let mon = st
+                .proc_monitors
+                .iter()
+                .find(|m| m.watcher_node == self.node_idx && m.mon_ref_id == mon_ref_id)?;
+            (
+                Arc::clone(&st.endpoints[self.node_idx].atoms),
+                mon.target_etf.clone(),
+            )
+        };
+        let cs = self.code_view.current();
+        decode_etf_on_endpoint(&atoms, &cs, &target_etf)
+    }
+
     fn dist_is_alive(&self) -> bool {
         self.fabric.strong_count() != 0
     }
@@ -1054,7 +1157,6 @@ impl CoreSubsystemHooks for SimNodeHooks {
             self.node_idx,
             to_node,
             caller_pid,
-            FlowDestKey::Pid(target_id_serial),
             noconnect,
             WirePayload::SendPid {
                 target_id_serial,
@@ -1105,7 +1207,6 @@ impl CoreSubsystemHooks for SimNodeHooks {
             self.node_idx,
             to_node,
             caller_pid,
-            FlowDestKey::Reg(reg_atom),
             noconnect,
             WirePayload::SendReg {
                 reg_name,
@@ -1278,6 +1379,62 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 && m.watcher_pid == caller_pid
                 && m.mon_ref_id == mon_ref_id)
         });
+    }
+
+    fn dist_exit_remote(
+        &self,
+        caller_pid: RawWord,
+        remote_pid_word: RawWord,
+        reason_word: RawWord,
+        heap: &mut RegionOwner,
+        atoms: &AtomTable,
+    ) -> Result<(), u32> {
+        let cs = self.code_view.current();
+        let Some((slot, id_ser)) = read_ext_pid(heap, remote_pid_word) else {
+            // External-alias exit is not modelled by the simulator fabric.
+            return Ok(());
+        };
+        let Some((peer_name, _)) = cs.nodes.resolve(slot) else {
+            return Ok(());
+        };
+        let Some(_) = RawWord::local_pid_from_numbers(id_ser as u32, (id_ser >> 32) as u32) else {
+            return Ok(());
+        };
+        let kill_a = atoms.intern("kill");
+        let direct_kill = reason_word.as_atom() == Some(kill_a);
+        let local_vm_id = cs.local_vm_identity();
+        let Some(reason_etf) =
+            encode_word_on_owner(heap, reason_word, atoms, &cs.nodes, &local_vm_id)
+        else {
+            return Err(ATOM_BADARG);
+        };
+        let sender_etf = encode_word_on_owner(heap, caller_pid, atoms, &cs.nodes, &local_vm_id)
+            .unwrap_or_default();
+        let caller_id_serial = caller_pid
+            .local_pid_numbers()
+            .map(|(num_a, ser_a)| (u64::from(ser_a) << 32) | u64::from(num_a));
+
+        let Some(fabric) = self.fabric.upgrade() else {
+            return Ok(());
+        };
+        let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(peer_idx) = st.node_idx_by_name(&peer_name) else {
+            return Ok(());
+        };
+        let _ = st.enqueue_wire_frame(
+            self.node_idx,
+            peer_idx,
+            caller_pid,
+            false,
+            WirePayload::ExitPid {
+                target_id_serial: id_ser,
+                caller_id_serial,
+                sender_etf,
+                reason_etf,
+                direct_kill,
+            },
+        );
+        Ok(())
     }
 
     fn dist_link_remote(
@@ -1930,7 +2087,7 @@ fn sim_badarg(
 }
 
 // ============================================================================
-// Single-OS-Thread Multi-Node `MultiNodeSimCluster` (`2..=16` Isolated Nodes)
+// Single-OS-Thread Multi-Node `MultiNodeSimCluster` (`1..=16` Isolated Nodes)
 // ============================================================================
 
 /// Summary returned after running [`MultiNodeSimCluster`].
@@ -1952,6 +2109,12 @@ pub struct MultiNodeRunSummary {
 
 /// Multi-node deterministic simulation cluster (`1..=16` isolated `SimCluster` nodes
 /// stepped on a single OS thread with `O(1)` virtual-clock timeout compression).
+///
+/// Cross-node distribution models sends to remote PIDs and `{RegName, Node}`,
+/// links, process monitors (including `process_info(_, monitors)` target readback),
+/// `exit/2` to remote PIDs, `monitor_node/2`, `net_kernel:monitor_nodes/1`, and
+/// remote spawn requests. Sends and `exit/2` signals targeted at external process
+/// aliases are not modelled by the simulator fabric and fold as no-ops.
 pub struct MultiNodeSimCluster {
     pub master_seed: u64,
     pub rng: SimHierarchyRng,
@@ -1972,9 +2135,14 @@ impl MultiNodeSimCluster {
     /// Constructs an isolated multi-node simulation cluster (`1..=MAX_SIM_NODES` nodes,
     /// each with `schedulers_per_node` schedulers) driven on one OS thread.
     ///
+    /// Node names normalize to their routing identity: an unqualified name
+    /// gains the `@sim` domain. Two endpoints naming the same normalized
+    /// identity would collapse into one routing key, so they are rejected.
+    ///
     /// # Panics
     ///
-    /// Panics if `node_names` is empty or exceeds [`MAX_SIM_NODES`].
+    /// Panics if `node_names` is empty or exceeds [`MAX_SIM_NODES`], or if two
+    /// names normalize to the same routing identity.
     #[must_use]
     pub fn new(node_names: &[&str], schedulers_per_node: usize, master_seed: u64) -> Self {
         assert!(
@@ -1982,17 +2150,27 @@ impl MultiNodeSimCluster {
             "MultiNodeSimCluster supports 1..={MAX_SIM_NODES} nodes, got {}",
             node_names.len()
         );
+        let normalize = |raw_name: &str| {
+            if raw_name.contains('@') {
+                raw_name.to_owned()
+            } else {
+                format!("{raw_name}@sim")
+            }
+        };
+        let mut seen = BTreeSet::new();
+        for &raw_name in node_names {
+            assert!(
+                seen.insert(normalize(raw_name)),
+                "duplicate node name {raw_name:?}: endpoints must have distinct routing identities"
+            );
+        }
         let rng = SimHierarchyRng::new(master_seed);
         let fabric = SimNetFabric::new(rng);
         let mut nodes = Vec::with_capacity(node_names.len());
         let mut names_vec = Vec::with_capacity(node_names.len());
 
         for (idx, &raw_name) in node_names.iter().enumerate() {
-            let full_name = if raw_name.contains('@') {
-                raw_name.to_owned()
-            } else {
-                format!("{raw_name}@sim")
-            };
+            let full_name = normalize(raw_name);
             let creation = (idx as u32) + 1;
             let atoms = Arc::new(AtomTable::with_bootstrap());
             let cs = Arc::new(CodeServer::new());
@@ -3133,5 +3311,11 @@ mod tests {
         };
         assert!(fabric.upgrade().is_none(), "simulation retained its fabric");
         assert!(dirs.iter().all(|dir| dir.upgrade().is_none()));
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate node name")]
+    fn simulator_rejects_endpoint_names_that_collapse_to_one_routing_key() {
+        let _ = MultiNodeSimCluster::new(&["left", "left@sim"], 1, 1);
     }
 }

@@ -528,8 +528,9 @@ impl SimReplayEngine {
             let mut seq_min = u64::MAX;
             let mut seq_max = 0u64;
 
-            // Move cross-node frames delivered before/during this turn from `wire_enqueued`
-            // directly into `pending_deliveries[(dst_node, resolved_dst_pid)]` with exact `msg_fp32`!
+            // Move cross-node message frames (excluding remote exit signals) delivered
+            // before/during this turn from `wire_enqueued` into
+            // `pending_deliveries[(dst_node, resolved_dst_pid)]` with exact `msg_fp32`.
             for (f_seq, dst_n, dst_pid, msg_fp32) in delivered_wire {
                 if let Some(mut edge) = self.wire_enqueued.remove(&f_seq) {
                     edge.dst_node = dst_n;

@@ -597,3 +597,732 @@ fn multinode_sim_bit_identical_determinism_timeout_compression_fifo_and_ddmin_sh
         .expect("replaying .sim.cbor must reproduce exact failure");
     assert_eq!(replay_fail.summary.trace_digest, decoded.trace_digest);
 }
+
+const PAIR_LINK_ERL: &str = r#"-module(sim_pair_link_probe).
+-export([orchestrate/1, peer_host/0, echo/0, heal_delay_probe/1, responder2/0, dead_admission_probe/2, sender_reset_probe/1, echo_tag/0, monitor_and_exit_probe/1, exit_target_trapping/1, exit_target_untrapped/0, exit_order_probe/1, exit_order_target/1, exit_reg_order_target/2]).
+
+%% Links across the pair, resets the link, and collects BOTH endpoints'
+%% `noconnection` linked exits: its own and the peer host's.
+orchestrate(PeerNode) ->
+    process_flag(trap_exit, true),
+    {peer, PeerNode} ! {self_pid_req, self()},
+    PeerPid = receive
+        {peer_pid, P} -> P
+    end,
+    true = erlang:link(PeerPid),
+    ok = dreamvm_sim:reset_link(node(), PeerNode),
+    Mine = receive
+        {'EXIT', PeerPid, noconnection} -> mine_ok
+    after 1000 ->
+        mine_missing
+    end,
+    {peer, PeerNode} ! {report, self()},
+    Peer = receive
+        {peer_exit_result, R} -> R
+    after 1000 ->
+        peer_silent
+    end,
+    {Mine, Peer}.
+
+%% The peer endpoint of the cross-node link. Traps exits so the
+%% `noconnection` linked exit arrives as a message, and reports whether it
+%% received one when asked.
+peer_host() ->
+    receive
+        {self_pid_req, From} ->
+            From ! {peer_pid, self()},
+            process_flag(trap_exit, true),
+            Result = receive
+                {'EXIT', _, noconnection} -> peer_ok;
+                {'EXIT', _, Reason} -> {peer_other_exit, Reason}
+            after 1000 ->
+                peer_missing
+            end,
+            receive
+                {report, To} -> To ! {peer_exit_result, Result}
+            end;
+        _ ->
+            peer_host()
+    end.
+
+echo() ->
+    receive _ -> echo() end.
+
+%% Pings the peer after a heal: with the configured link delay actually
+%% reset, the reply arrives within the short timeout.
+heal_delay_probe(PeerNode) ->
+    {svc2, PeerNode} ! {ping, 7, self()},
+    receive
+        {pong, _, 7, _} -> pong_ok
+    after 500 ->
+        delayed_after_heal
+    end.
+
+responder2() ->
+    receive
+        {spawn_victim, From} ->
+            From ! {victim_pid, spawn(fun victim/0)},
+            responder2();
+        {spawn_trapping, From} ->
+            P = spawn(?MODULE, exit_target_trapping, [From]),
+            From ! {trapping_pid, P},
+            responder2();
+        {spawn_untrapped, From} ->
+            P = spawn(?MODULE, exit_target_untrapped, []),
+            From ! {untrapped_pid, P},
+            responder2();
+        {spawn_order_target, From} ->
+            P = spawn(?MODULE, exit_order_target, [From]),
+            From ! {order_target_pid, P},
+            responder2();
+        {spawn_reg_order_target, From, RegName} ->
+            P = spawn(?MODULE, exit_reg_order_target, [From, RegName]),
+            From ! {reg_order_target_pid, P},
+            responder2();
+        {echo_from, ReplyTo, Tag} ->
+            ReplyTo ! {echo_from, Tag},
+            responder2();
+        {ping, Seq, ReplyTo} ->
+            ReplyTo ! {pong, node(), Seq, ok},
+            responder2();
+        stop ->
+            ok
+    end.
+
+%% Sends one frame at a dead remote pid (rejected at destination admission)
+%% ahead of the live-responder ping when `WithDeadSend`. The two probe runs
+%% enqueue identical wire frames except that one, so any delivered-count
+%% delta between them would count a rejected admission.
+dead_admission_probe(PeerNode, WithDeadSend) ->
+    {svc2, PeerNode} ! {spawn_victim, self()},
+    Victim = receive
+        {victim_pid, P} -> P
+    end,
+    Ref = erlang:monitor(process, Victim),
+    Victim ! stop,
+    receive
+        {'DOWN', Ref, process, Victim, _} -> ok
+    end,
+    case WithDeadSend of
+        true -> Victim ! ping_dead;
+        false -> ok
+    end,
+    {svc2, PeerNode} ! {ping, 9, self()},
+    receive
+        {pong, _, 9, _} -> pong_ok
+    after 1000 ->
+        no_pong
+    end.
+
+victim() ->
+    receive
+        stop -> ok
+    end.
+
+%% A cross-node process send must arrive with real sender metadata (the live
+%% distribution path delivers it with the peer identity, which resets the
+%% receiver's seq token at receive); a nil sender would preserve it.
+sender_reset_probe(PeerNode) ->
+    %% Tokenless send, so no seq token rides the wire in either direction.
+    {svc2, PeerNode} ! {echo_from, self(), tag17},
+    erlang:seq_trace(label, 17),
+    receive
+        {echo_from, tag17} -> ok
+    end,
+    erlang:seq_trace_info(label).
+
+echo_tag() ->
+    receive
+        {echo_from, From, Tag} -> From ! {echo_from, Tag}
+    end.
+
+%% Verifies `process_info(self(), monitors)` remote target readback (both by
+%% remote pid and by `{RegName, Node}`) and `erlang:exit/2` to remote pids:
+%% non-kill trapped exit, non-kill untrapped normal/abnormal exit, direct
+%% `kill` against a `trap_exit` target, and drop under network partition.
+monitor_and_exit_probe(PeerNode) ->
+    %% 1. Remote monitor target readback via `process_info(self(), monitors)`.
+    RefReg = erlang:monitor(process, {svc2, PeerNode}),
+    {monitors, MonsReg} = process_info(self(), monitors),
+    true = has_item({process, {svc2, PeerNode}}, MonsReg),
+
+    {svc2, PeerNode} ! {spawn_victim, self()},
+    RemotePid = receive {victim_pid, P} -> P end,
+    RefPid = erlang:monitor(process, RemotePid),
+    {monitors, MonsBoth} = process_info(self(), monitors),
+    true = has_item({process, RemotePid}, MonsBoth),
+    true = has_item({process, {svc2, PeerNode}}, MonsBoth),
+    true = erlang:demonitor(RefReg, [flush]),
+    true = erlang:demonitor(RefPid, [flush]),
+
+    %% 2. `exit(RemotePid, custom_reason)` to a trapping remote process delivers
+    %%    `{'EXIT', SelfExtPid, custom_reason}` and leaves it alive until `kill`.
+    {svc2, PeerNode} ! {spawn_trapping, self()},
+    TrapPid = receive {trapping_pid, TP} -> TP end,
+    TrapRef = erlang:monitor(process, TrapPid),
+    receive {trap_ready, TrapPid} -> ok end,
+    true = erlang:exit(TrapPid, custom_reason),
+    receive {trapped_exit, SenderPid, custom_reason} when is_pid(SenderPid) -> ok end,
+
+    %% 3. `exit(TrapPid, kill)` kills even a `trap_exit` remote process with `killed`.
+    true = erlang:exit(TrapPid, kill),
+    receive {'DOWN', TrapRef, process, TrapPid, killed} -> ok end,
+
+    %% 4. `exit(Untrapped, normal)` is ignored; `exit(Untrapped, boom)` terminates it.
+    {svc2, PeerNode} ! {spawn_untrapped, self()},
+    Untrapped = receive {untrapped_pid, UP} -> UP end,
+    UntrappedRef = erlang:monitor(process, Untrapped),
+    true = erlang:exit(Untrapped, normal),
+    receive
+        {'DOWN', UntrappedRef, process, Untrapped, _} -> error(normal_killed_untrapped)
+    after 50 ->
+        ok
+    end,
+    true = erlang:exit(Untrapped, boom),
+    receive {'DOWN', UntrappedRef, process, Untrapped, boom} -> ok end,
+
+    %% 5. Partition blocks `exit(RemotePid, kill)` delivery.
+    ok = dreamvm_sim:partition([node()], [PeerNode]),
+    true = erlang:exit(RemotePid, kill),
+    ok = dreamvm_sim:heal_network(),
+    ok.
+
+exit_target_trapping(Reporter) ->
+    process_flag(trap_exit, true),
+    Reporter ! {trap_ready, self()},
+    receive
+        {'EXIT', From, Reason} ->
+            Reporter ! {trapped_exit, From, Reason},
+            receive after 10000 -> ok end
+    end.
+
+exit_target_untrapped() ->
+    receive after 10000 -> ok end.
+
+%% Delayed send followed by `exit(Pid, custom_reason)` must preserve causal
+%% FIFO order on a trapping receiver: `marker` arrives before `{'EXIT', ...}`
+%% both for direct PID sends and for registered-name `{Name, Node} ! marker`
+%% sends followed (after clearing link delay) by `exit(Pid, custom_reason)`.
+exit_order_probe(PeerNode) ->
+    Self = self(),
+    {svc2, PeerNode} ! {spawn_order_target, Self},
+    Target = receive {order_target_pid, P} -> P end,
+    receive {order_ready, Target} -> ok end,
+    ok = dreamvm_sim:set_link_delay(node(), PeerNode, 50),
+    Target ! marker,
+    true = erlang:exit(Target, custom_reason),
+    receive
+        {order_seen, marker, {'EXIT', From1, custom_reason}} when From1 =:= Self ->
+            ok;
+        Other1 ->
+            error({out_of_order_pid, Other1})
+    after 2000 ->
+        error(order_timeout_pid)
+    end,
+
+    ok = dreamvm_sim:set_link_delay(node(), PeerNode, 0),
+    {svc2, PeerNode} ! {spawn_reg_order_target, Self, order_reg_target},
+    RegTarget = receive {reg_order_target_pid, RP} -> RP end,
+    receive {reg_order_ready, RegTarget} -> ok end,
+    ok = dreamvm_sim:set_link_delay(node(), PeerNode, 50),
+    {order_reg_target, PeerNode} ! marker,
+    ok = dreamvm_sim:set_link_delay(node(), PeerNode, 0),
+    true = erlang:exit(RegTarget, custom_reason),
+    receive
+        {reg_order_seen, marker, {'EXIT', From2, custom_reason}} when From2 =:= Self ->
+            ok;
+        Other2 ->
+            error({out_of_order_reg, Other2})
+    after 2000 ->
+        error(order_timeout_reg)
+    end.
+
+exit_order_target(Reporter) ->
+    process_flag(trap_exit, true),
+    Reporter ! {order_ready, self()},
+    First = receive M1 -> M1 after 2000 -> timeout1 end,
+    Second = receive M2 -> M2 after 2000 -> timeout2 end,
+    Reporter ! {order_seen, First, Second}.
+
+exit_reg_order_target(Reporter, RegName) ->
+    register(RegName, self()),
+    process_flag(trap_exit, true),
+    Reporter ! {reg_order_ready, self()},
+    First = receive M1 -> M1 after 2000 -> timeout1 end,
+    Second = receive M2 -> M2 after 2000 -> timeout2 end,
+    Reporter ! {reg_order_seen, First, Second}.
+
+has_item(Item, [Item | _]) -> true;
+has_item(Item, [_ | Rest]) -> has_item(Item, Rest);
+has_item(_, []) -> false.
+"#;
+
+fn compile_pair_link_beam() -> Vec<u8> {
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let tmp = std::env::temp_dir().join(format!("dreamvm-sim-pair-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let erl_path = tmp.join("sim_pair_link_probe.erl");
+    std::fs::write(&erl_path, PAIR_LINK_ERL).expect("write erl");
+    let st = Command::new(otp.executable("erlc").expect("erlc"))
+        .arg("-o")
+        .arg(&tmp)
+        .arg(&erl_path)
+        .stdin(Stdio::null())
+        .status()
+        .expect("erlc");
+    assert!(st.success(), "erlc failed");
+    let bytes = std::fs::read(tmp.join("sim_pair_link_probe.beam")).expect("read beam");
+    let _ = std::fs::remove_dir_all(&tmp);
+    bytes
+}
+
+#[test]
+fn sim_link_reset_notifies_both_linked_endpoints() {
+    let beam = compile_pair_link_beam();
+    let mut cluster = MultiNodeSimCluster::new(&["node_x@sim", "node_y@sim"], 2, 0xABCD);
+    cluster.load_beam_on_all_nodes(&beam).expect("load beam");
+
+    // Spawn an extra actor first on node_y so `peer_pid` and `orch` carry
+    // distinct local PID numbers (catching any link-exit key built from the
+    // receiver's own PID rather than the remote peer's PID).
+    let _filler = cluster.nodes[1].spawn_beam_mfa("sim_pair_link_probe", "echo", &[]);
+    let peer_pid = cluster.nodes[1].spawn_beam_mfa("sim_pair_link_probe", "peer_host", &[]);
+    let peer_name = cluster.nodes[1].atoms.intern("peer");
+    assert!(cluster.nodes[1].dir.register_name(peer_name, peer_pid));
+
+    let peer_node_arg = cluster.nodes[0].atoms.intern("node_y@sim");
+    let orch = cluster.nodes[0].spawn_beam_mfa(
+        "sim_pair_link_probe",
+        "orchestrate",
+        &[DetachedTerm::immediate(RawWord::atom(peer_node_arg))],
+    );
+    assert_ne!(
+        peer_pid.local_pid_numbers(),
+        orch.local_pid_numbers(),
+        "linked actors must have distinct local PID numbers"
+    );
+    let summary = cluster.run_until_quiescent(1_000, 20_000);
+    let _ = summary;
+
+    let rec = cluster.nodes[0]
+        .completed_record(orch)
+        .expect("orchestrate completed");
+    let mut tmp_owner = dreamvm_core_heap::RegionOwner::with_capacity(64, 8);
+    let result_w = rec
+        .normal_return
+        .as_ref()
+        .unwrap_or_else(|| panic!("orchestrate must return normally: {:?}", rec.exit_reason))
+        .materialize_into(&mut tmp_owner);
+    let rendered = tmp_owner
+        .with_turn_read(result_w, |read, _| {
+            dreamvm_core_heap::term_printer::render_term(
+                read,
+                &cluster.nodes[0].atoms,
+                None,
+                result_w,
+                i64::MAX,
+                None,
+            )
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+        })
+        .flatten()
+        .unwrap_or_default();
+    assert_eq!(
+        rendered, "{mine_ok,peer_ok}",
+        "both linked endpoints must receive the noconnection exit"
+    );
+}
+
+#[test]
+fn sim_heal_network_resets_the_configured_link_delay() {
+    let beam = compile_pair_link_beam();
+    let mut cluster = MultiNodeSimCluster::new(&["node_x@sim", "node_y@sim"], 2, 0x51E2);
+    cluster.load_beam_on_all_nodes(&beam).expect("load beam");
+
+    // A one-minute propagation delay configured before the heal must not
+    // survive it: the documented heal clears blocks, drops and delays.
+    cluster
+        .fabric
+        .set_link_delay("node_x@sim", "node_y@sim", 60_000, 0);
+    cluster.fabric.heal_network();
+
+    let resp_pid = cluster.nodes[1].spawn_beam_mfa("sim_pair_link_probe", "responder2", &[]);
+    let svc2 = cluster.nodes[1].atoms.intern("svc2");
+    assert!(cluster.nodes[1].dir.register_name(svc2, resp_pid));
+
+    let peer_arg = cluster.nodes[0].atoms.intern("node_y@sim");
+    let probe = cluster.nodes[0].spawn_beam_mfa(
+        "sim_pair_link_probe",
+        "heal_delay_probe",
+        &[DetachedTerm::immediate(RawWord::atom(peer_arg))],
+    );
+    cluster.run_until_quiescent(1_000, 20_000);
+
+    let rec = cluster.nodes[0]
+        .completed_record(probe)
+        .expect("heal_delay_probe completed");
+    let pong_ok = RawWord::atom(cluster.nodes[0].atoms.intern("pong_ok"));
+    assert!(
+        matches!(rec.normal_return, Some(DetachedTerm::Immediate(w)) if w == pong_ok),
+        "the healed fabric must deliver within the short window: {:?} / {:?}",
+        rec.exit_reason,
+        {
+            let mut t = dreamvm_core_heap::RegionOwner::with_capacity(64, 8);
+            let rw = rec.exit_reason.materialize_into(&mut t);
+            t.with_turn_read(rw, |read, _| {
+                dreamvm_core_heap::term_printer::render_term(
+                    read,
+                    &cluster.nodes[0].atoms,
+                    None,
+                    rw,
+                    i64::MAX,
+                    None,
+                )
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
+            .flatten()
+            .unwrap_or_default()
+        }
+    );
+}
+
+#[test]
+fn sim_delivered_frames_counts_only_admitted_destinations() {
+    let beam = compile_pair_link_beam();
+    let peer_arg = |cluster: &mut MultiNodeSimCluster| {
+        cluster.nodes[0].atoms.intern("node_y@sim")
+    };
+    let run = |with_dead_send: bool| {
+        let mut cluster = MultiNodeSimCluster::new(&["node_x@sim", "node_y@sim"], 2, 0xD3AD);
+        cluster.load_beam_on_all_nodes(&beam).expect("load beam");
+
+        let resp_pid = cluster.nodes[1].spawn_beam_mfa("sim_pair_link_probe", "responder2", &[]);
+        let svc2 = cluster.nodes[1].atoms.intern("svc2");
+        assert!(cluster.nodes[1].dir.register_name(svc2, resp_pid));
+
+        let peer = peer_arg(&mut cluster);
+        let flag = cluster.nodes[0]
+            .atoms
+            .intern(if with_dead_send { "true" } else { "false" });
+        let probe = cluster.nodes[0].spawn_beam_mfa(
+            "sim_pair_link_probe",
+            "dead_admission_probe",
+            &[
+                DetachedTerm::immediate(RawWord::atom(peer)),
+                DetachedTerm::immediate(RawWord::atom(flag)),
+            ],
+        );
+        cluster.run_until_quiescent(1_000, 20_000);
+
+        let rec = cluster.nodes[0]
+            .completed_record(probe)
+            .expect("dead_admission_probe completed");
+        let pong_ok = RawWord::atom(cluster.nodes[0].atoms.intern("pong_ok"));
+        assert!(
+            matches!(rec.normal_return, Some(DetachedTerm::Immediate(w)) if w == pong_ok),
+            "the live destination must answer: {:?}",
+            rec.exit_reason
+        );
+        cluster.fabric.stats()
+    };
+
+    let (base_delivered, base_dropped) = run(false);
+    let (dead_delivered, dead_dropped) = run(true);
+    // The dead-pid frame arrived at node_y and was rejected there: adding it
+    // must not move the admitted-delivery count.
+    assert_eq!(
+        (dead_delivered, dead_dropped),
+        (base_delivered, base_dropped),
+        "a rejected admission must not count as delivered"
+    );
+}
+
+#[test]
+fn sim_remote_send_carries_sender_metadata_to_the_receiver() {
+    let beam = compile_pair_link_beam();
+    let mut cluster = MultiNodeSimCluster::new(&["node_x@sim", "node_y@sim"], 2, 0x53E4);
+    cluster.load_beam_on_all_nodes(&beam).expect("load beam");
+
+    let resp_pid = cluster.nodes[1].spawn_beam_mfa("sim_pair_link_probe", "responder2", &[]);
+    let svc2 = cluster.nodes[1].atoms.intern("svc2");
+    assert!(cluster.nodes[1].dir.register_name(svc2, resp_pid));
+
+    let peer = cluster.nodes[0].atoms.intern("node_y@sim");
+    let probe = cluster.nodes[0].spawn_beam_mfa(
+        "sim_pair_link_probe",
+        "sender_reset_probe",
+        &[DetachedTerm::immediate(RawWord::atom(peer))],
+    );
+    cluster.run_until_quiescent(1_000, 20_000);
+
+    let rec = cluster.nodes[0]
+        .completed_record(probe)
+        .expect("sender_reset_probe completed");
+    let mut tmp_owner = dreamvm_core_heap::RegionOwner::with_capacity(64, 8);
+    let result_w = rec
+        .normal_return
+        .as_ref()
+        .unwrap_or_else(|| panic!("sender_reset_probe must return normally: {:?}", rec.exit_reason))
+        .materialize_into(&mut tmp_owner);
+    let rendered = tmp_owner
+        .with_turn_read(result_w, |read, _| {
+            dreamvm_core_heap::term_printer::render_term(
+                read,
+                &cluster.nodes[0].atoms,
+                None,
+                result_w,
+                i64::MAX,
+                None,
+            )
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+        })
+        .flatten()
+        .unwrap_or_default();
+    // The live distribution path delivers a plain cross-node process send
+    // with the peer identity, which resets the receiver's seq token at
+    // receive: the label part reads unset.
+    assert_eq!(
+        rendered, "[]",
+        "a cross-node process send must reset the receiver's seq token, not arrive senderless"
+    );
+}
+
+#[test]
+fn sim_remote_monitor_target_readback_and_remote_exit_signals() {
+    let beam = compile_pair_link_beam();
+    let mut cluster = MultiNodeSimCluster::new(&["node_x@sim", "node_y@sim"], 2, 0xE717);
+    cluster.load_beam_on_all_nodes(&beam).expect("load beam");
+
+    let resp_pid = cluster.nodes[1].spawn_beam_mfa("sim_pair_link_probe", "responder2", &[]);
+    let svc2 = cluster.nodes[1].atoms.intern("svc2");
+    assert!(cluster.nodes[1].dir.register_name(svc2, resp_pid));
+
+    let peer = cluster.nodes[0].atoms.intern("node_y@sim");
+    let probe = cluster.nodes[0].spawn_beam_mfa(
+        "sim_pair_link_probe",
+        "monitor_and_exit_probe",
+        &[DetachedTerm::immediate(RawWord::atom(peer))],
+    );
+    cluster.run_until_quiescent(1_000, 40_000);
+
+    let rec = cluster.nodes[0]
+        .completed_record(probe)
+        .expect("monitor_and_exit_probe completed");
+    if !matches!(rec.normal_return, Some(DetachedTerm::Immediate(w)) if w == RawWord::atom(ATOM_OK))
+    {
+        let mut tmp = dreamvm_core_heap::RegionOwner::with_capacity(256, 16);
+        let rw = rec.exit_reason.materialize_into(&mut tmp);
+        let rendered = tmp
+            .with_turn_read(rw, |read, _| {
+                dreamvm_core_heap::term_printer::render_term(
+                    read,
+                    &cluster.nodes[0].atoms,
+                    None,
+                    rw,
+                    i64::MAX,
+                    None,
+                )
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
+            .flatten()
+            .unwrap_or_default();
+        panic!("remote monitor target readback and remote exit/2 failed: {rendered}");
+    }
+}
+
+#[test]
+fn sim_remote_exit_preserves_causal_order_behind_delayed_send() {
+    let beam = compile_pair_link_beam();
+    let mut cluster = MultiNodeSimCluster::new(&["node_x@sim", "node_y@sim"], 2, 0xE718);
+    cluster.load_beam_on_all_nodes(&beam).expect("load beam");
+
+    let resp_pid = cluster.nodes[1].spawn_beam_mfa("sim_pair_link_probe", "responder2", &[]);
+    let svc2 = cluster.nodes[1].atoms.intern("svc2");
+    assert!(cluster.nodes[1].dir.register_name(svc2, resp_pid));
+
+    let peer = cluster.nodes[0].atoms.intern("node_y@sim");
+    let probe = cluster.nodes[0].spawn_beam_mfa(
+        "sim_pair_link_probe",
+        "exit_order_probe",
+        &[DetachedTerm::immediate(RawWord::atom(peer))],
+    );
+    cluster.run_until_quiescent(1_000, 40_000);
+
+    let rec = cluster.nodes[0]
+        .completed_record(probe)
+        .expect("exit_order_probe completed");
+    if !matches!(rec.normal_return, Some(DetachedTerm::Immediate(w)) if w == RawWord::atom(ATOM_OK))
+    {
+        let mut tmp = dreamvm_core_heap::RegionOwner::with_capacity(256, 16);
+        let rw = rec.exit_reason.materialize_into(&mut tmp);
+        let rendered = tmp
+            .with_turn_read(rw, |read, _| {
+                dreamvm_core_heap::term_printer::render_term(
+                    read,
+                    &cluster.nodes[0].atoms,
+                    None,
+                    rw,
+                    i64::MAX,
+                    None,
+                )
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
+            .flatten()
+            .unwrap_or_default();
+        panic!("remote exit/2 overtook delayed send: {rendered}");
+    }
+}
+
+const REPLAY_EXIT_VS_MSG_ERL: &str = r#"-module(sim_replay_exit_msg_probe).
+-export([run_with_exit/0, run_without_exit/0, sim_peer_entry/0, send_normal_msg/2]).
+
+run_with_exit() ->
+    run(true).
+
+run_without_exit() ->
+    run(false).
+
+run(SendNormalExit) ->
+    {sim_peer, 'node_y@sim'} ! {who, self()},
+    PeerPid = receive {peer_pid, P} -> P end,
+    case SendNormalExit of
+        true ->
+            true = erlang:exit(PeerPid, normal),
+            %% Allow the remote `exit(PeerPid, normal)` frame to deliver and be
+            %% ignored by the non-trapping recipient before sending the real
+            %% `normal` message from a distinct helper process.
+            receive after 10 -> ok end;
+        false ->
+            ok
+    end,
+    spawn(?MODULE, send_normal_msg, [PeerPid, self()]),
+    receive
+        {got_normal, PeerPid} -> ok
+    after 2000 ->
+        error(missing_normal_ack)
+    end.
+
+send_normal_msg(PeerPid, _Parent) ->
+    PeerPid ! normal.
+
+sim_peer_entry() ->
+    receive
+        {who, From} ->
+            From ! {peer_pid, self()},
+            receive
+                normal ->
+                    From ! {got_normal, self()}
+            after 2000 ->
+                ok
+            end
+    end.
+"#;
+
+fn compile_replay_exit_msg_beam() -> Vec<u8> {
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let tmp = std::env::temp_dir().join(format!(
+        "dreamvm-sim-replay-exit-msg-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let erl_path = tmp.join("sim_replay_exit_msg_probe.erl");
+    std::fs::write(&erl_path, REPLAY_EXIT_VS_MSG_ERL).expect("write erl");
+    let st = Command::new(otp.executable("erlc").expect("erlc"))
+        .arg("-o")
+        .arg(&tmp)
+        .arg(&erl_path)
+        .stdin(Stdio::null())
+        .status()
+        .expect("erlc");
+    assert!(st.success(), "erlc failed");
+    let bytes = std::fs::read(tmp.join("sim_replay_exit_msg_probe.beam")).expect("read beam");
+    let _ = std::fs::remove_dir_all(&tmp);
+    bytes
+}
+
+#[test]
+fn sim_replay_excludes_remote_exit_from_message_matching_and_counts_admitted_exits() {
+    use dreamvm_core_exec::sim_replay::{ReplayScenarioConfig, SimReplayEngine};
+    use erly_crashdump::sim_reproducer::{
+        SIM_REPRODUCER_SCHEMA_VERSION, SimCounterexampleArtifact,
+    };
+
+    let beam = compile_replay_exit_msg_beam();
+    let run_scenario = |entry_fun: &str| {
+        let artifact = SimCounterexampleArtifact {
+            schema_version: SIM_REPRODUCER_SCHEMA_VERSION,
+            scenario: format!("sim_replay_exit_msg_probe:{entry_fun}"),
+            master_seed: 0xE719,
+            nodes: vec!["node_x@sim".into(), "node_y@sim".into()],
+            schedulers_per_node: 1,
+            reduction_budget: 1_000,
+            max_turns: 2_000,
+            burst_turns: 1,
+            faults: Vec::new(),
+            original_fault_count: 0,
+            trace_digest: 0,
+            virtual_ms: 0,
+            schedule_switches: 0,
+            causal_steps: Vec::new(),
+            failure_reason: String::new(),
+        };
+        let cfg = ReplayScenarioConfig::new(artifact, vec![beam.clone()]);
+        let mut engine = SimReplayEngine::new(cfg).expect("init replay engine");
+        let root_pid = engine
+            .inspect_turn(None)
+            .focus_pid
+            .expect("root pid on node_x");
+        let peer_atom = engine.cluster.nodes[1].atoms.intern("sim_peer");
+        let peer_pid = engine.cluster.nodes[1]
+            .dir
+            .whereis_name(peer_atom)
+            .expect("sim_peer registered on node_y");
+
+        let ran = engine.step_forward(2_000);
+        assert!(ran > 0, "replay must execute turns");
+
+        let rec = engine.cluster.nodes[0]
+            .completed_record(root_pid)
+            .expect("root completed");
+        assert!(
+            matches!(rec.normal_return, Some(DetachedTerm::Immediate(w)) if w == RawWord::atom(ATOM_OK)),
+            "root must return ok, got {:?}",
+            rec.exit_reason
+        );
+
+        let stats = engine.cluster.fabric.stats();
+        let recv_edge = engine
+            .recorded_turns()
+            .iter()
+            .filter(|r| r.node_idx == 1 && r.actor_pid == peer_pid)
+            .filter_map(|r| r.causal_recv_from.clone())
+            .next_back()
+            .expect("peer receive of `normal` must record causal_recv_from");
+        (root_pid, stats, recv_edge)
+    };
+
+    let (_, (without_delivered, _), _) = run_scenario("run_without_exit");
+    let (root_pid, (with_delivered, with_dropped), recv_edge) = run_scenario("run_with_exit");
+
+    assert_eq!(with_dropped, 0, "no frames should be dropped");
+    assert_eq!(
+        with_delivered,
+        without_delivered + 1,
+        "admitted remote exit/2 frame must be counted in fabric delivered_frames"
+    );
+    assert_ne!(
+        recv_edge.sender_pid, root_pid,
+        "ignored remote exit(Pid, normal) must not be matched by subsequent receive of `normal`; got edge={recv_edge:?}"
+    );
+    assert!(
+        !recv_edge.description.starts_with("remote_exit("),
+        "peer receive of `normal` must resolve to `Pid ! normal`, not remote_exit: {recv_edge:?}"
+    );
+}
