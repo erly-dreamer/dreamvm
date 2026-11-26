@@ -68,13 +68,23 @@ impl<'a> SourceCall<'a> {
     }
 
     fn is_module_absent(&self, module: &str) -> bool {
+        let Ok(mod_atom) = module.parse::<Atom>() else {
+            return false;
+        };
+        if let Some(code_path) = self.node.core().code_path() {
+            let on_code_path = code_path
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .which(&mod_atom)
+                .is_some();
+            if on_code_path {
+                return false;
+            }
+        }
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return false;
         }
-        let Ok(mod_atom) = module.parse::<Atom>() else {
-            return false;
-        };
         matches!(
             self.node.eval_blocking::<Atom, bool>(
                 "erlang",
@@ -311,6 +321,43 @@ mod tests {
         assert!(
             matches!(missing_module, TestVmError::ModuleNotOnCodePath(ref m) if m == "no_such_source_module_xyz"),
             "absent module must map to ModuleNotOnCodePath, got {missing_module:?}"
+        );
+    }
+
+    #[test]
+    fn apply_preserves_undef_when_module_is_on_code_path_with_failing_on_load() {
+        use std::io::Write;
+
+        let beam = dreamvm_test_support::fixtures::fixture_bytes("on_load_fail");
+        let mut zip_bytes = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            zip.start_file(
+                "lib/test-1.0/ebin/on_load_fail.beam",
+                zip::write::FileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .expect("start zip entry");
+            zip.write_all(beam).expect("write on_load_fail.beam");
+            zip.finish().expect("finish zip");
+        }
+        let archive = crate::EmbeddedArchive::from_zip_bytes(zip_bytes, "/dreamvm/embedded/test");
+        let live = LiveVm::start(Vm::with_embedded_archives([archive])).expect("start LiveVm");
+        let call = SourceCall::new(live.node(), Duration::from_secs(5));
+
+        let err = call
+            .apply("on_load_fail", "answer", &[])
+            .expect_err("module with failing -on_load must fail with undef");
+        assert!(
+            matches!(
+                err,
+                TestVmError::Eval(EvalError::Undef {
+                    ref module,
+                    ref function,
+                    arity: 0,
+                }) if module == "on_load_fail" && function == "answer"
+            ),
+            "module on code path whose -on_load failed must preserve EvalError::Undef, got {err:?}"
         );
     }
 }

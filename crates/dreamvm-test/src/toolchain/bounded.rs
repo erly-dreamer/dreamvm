@@ -149,9 +149,12 @@ impl Drain {
     }
 
     fn close_capture(&self) {
-        let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.closed = true;
-        guard.bytes.clear();
+        let dropped = {
+            let mut guard = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.closed = true;
+            std::mem::take(&mut guard.bytes)
+        };
+        drop(dropped);
     }
 
     /// Raw bytes the pipe carried, once its writers close or at `deadline`.
@@ -293,9 +296,11 @@ impl BoundedChild {
     /// soon as the child's output pipes close on exit (with bounded fallback
     /// polling when a descendant keeps a pipe open). On exit the rest of its
     /// process group is killed; on the deadline the whole group is killed and
-    /// the child reaped. The drains are then given two seconds
-    /// (`DRAIN_GRACE`); a pipe a process outside the group still holds is left
-    /// open, and `stderr` ends with a line naming it.
+    /// the child reaped. Each stream retains at most 16 MiB (`MAX_DRAIN_BYTES`),
+    /// draining and discarding any excess bytes with a note appended to `stderr`.
+    /// The drains are then given two seconds (`DRAIN_GRACE`); a pipe a process
+    /// outside the group still holds is left open, and `stderr` ends with a line
+    /// naming it.
     ///
     /// # Panics
     ///
@@ -405,33 +410,54 @@ pub fn spawn_bounded(cmd: &mut Command) -> BoundedChild {
     spawn_bounded_with(cmd, Drain::start, Drain::start)
 }
 
-/// Run `cmd` to completion or until `wall`, whichever comes first.
+/// Run `cmd` to completion or until `wall`, whichever comes first. Each stream
+/// retains at most 16 MiB; excess bytes are drained and reported on `stderr`.
 pub fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
     spawn_bounded(&mut cmd).wait(wall)
 }
 
-/// Runs `cmd` in its own process group, as [`run_bounded`] does, and returns
-/// its raw captured `stdout` and `stderr` bytes once it exits; panics if it
-/// outlives `wall`, after killing the whole group, so no VM it started is left
-/// running.
-///
-/// # Panics
-///
-/// Panics when the child outlives `wall`, with everything it wrote, or when it
-/// cannot be spawned or reaped.
-pub fn output_bounded(cmd: &mut Command, wall: Duration) -> std::process::Output {
-    let raw = spawn_bounded(cmd).wait_raw(wall);
+fn output_from_raw(raw: RawRun, wall: Duration, max_bytes: usize) -> std::process::Output {
     assert!(
         !raw.timed_out,
         "command outlived {wall:?} and was killed:\n{}{}",
         String::from_utf8_lossy(&raw.stdout),
         String::from_utf8_lossy(&raw.stderr),
     );
+    assert!(
+        raw.stdout_truncated == 0 && raw.stderr_truncated == 0,
+        "command output exceeded {max_bytes}-byte stream cap \
+         (stdout truncated {} bytes, stderr truncated {} bytes)",
+        raw.stdout_truncated,
+        raw.stderr_truncated,
+    );
+    assert!(
+        !raw.stdout_open && !raw.stderr_open,
+        "command output capture was incomplete after {DRAIN_GRACE:?} \
+         (stdout still open: {}, stderr still open: {})",
+        raw.stdout_open,
+        raw.stderr_open,
+    );
     std::process::Output {
         status: raw.status,
         stdout: raw.stdout,
         stderr: raw.stderr,
     }
+}
+
+/// Runs `cmd` in its own process group, as [`run_bounded`] does, and returns
+/// its exact raw `stdout` and `stderr` bytes once it exits. Each stream is
+/// capped at 16 MiB; below that cap, captured bytes are returned verbatim with
+/// no UTF-8 transcoding or synthetic diagnostics.
+///
+/// # Panics
+///
+/// Panics when the child outlives `wall` (after killing the whole group), when
+/// either stream exceeds the 16 MiB capture cap, when a pipe remains held open
+/// past [`DRAIN_GRACE`] by a process outside the group, or when the child
+/// cannot be spawned or reaped.
+pub fn output_bounded(cmd: &mut Command, wall: Duration) -> std::process::Output {
+    let raw = spawn_bounded(cmd).wait_raw(wall);
+    output_from_raw(raw, wall, MAX_DRAIN_BYTES)
 }
 
 #[cfg(test)]
@@ -587,6 +613,78 @@ mod tests {
             buf.bytes.is_empty(),
             "detached drain must not buffer bytes after finish, found {:?}",
             buf.bytes
+        );
+        assert_eq!(buf.bytes.capacity(), 0);
+    }
+
+    #[test]
+    fn close_capture_releases_buffered_capacity() {
+        use std::io::Write;
+
+        let (reader, mut writer) = std::io::pipe().expect("create pipe");
+        let notifier = Arc::new(DrainNotifier::default());
+        let drain = Drain::start_with_limit(reader, notifier, STDOUT_DONE_BIT, 4096);
+        let shared_buf = Arc::clone(&drain.buffer);
+
+        writer.write_all(&vec![b'a'; 1024]).expect("write bytes");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared_buf
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bytes
+            .len()
+            < 1024
+        {
+            assert!(Instant::now() < deadline, "reader did not buffer bytes");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        drain.close_capture();
+        {
+            let buf = shared_buf.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(buf.closed);
+            assert!(buf.bytes.is_empty());
+            assert_eq!(buf.bytes.capacity(), 0);
+        }
+        drop(writer);
+    }
+
+    #[test]
+    fn output_bounded_panics_on_truncated_or_incomplete_capture() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf '%200s' ''"]);
+        let raw = spawn_bounded_with(
+            &mut cmd,
+            |pipe, notifier, bit| Drain::start_with_limit(pipe, notifier, bit, 64),
+            |pipe, notifier, bit| Drain::start_with_limit(pipe, notifier, bit, 64),
+        )
+        .wait_raw(Duration::from_secs(10));
+        let status = raw.status;
+        let truncated_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            output_from_raw(raw, Duration::from_secs(10), 64)
+        }));
+        assert!(
+            truncated_panic.is_err(),
+            "output_bounded must panic rather than silently return truncated bytes"
+        );
+
+        let incomplete = RawRun {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_open: true,
+            stderr_open: false,
+            stdout_truncated: 0,
+            stderr_truncated: 0,
+            timed_out: false,
+            elapsed: Duration::from_millis(1),
+        };
+        let incomplete_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            output_from_raw(incomplete, Duration::from_secs(10), MAX_DRAIN_BYTES)
+        }));
+        assert!(
+            incomplete_panic.is_err(),
+            "output_bounded must panic rather than silently return an incomplete detached capture"
         );
     }
 
