@@ -2899,17 +2899,57 @@ fn parse_uni_enc(heap: &HeapMut<'_>, atoms: &AtomTable, w: RawWord) -> Option<Un
     }
 }
 
+/// Up to 3 undecoded trailing bytes from a preceding binary leaf in a
+/// multi-byte input encoding (`utf8`, `utf16`, `utf32`).
+#[derive(Clone, Copy, Default)]
+struct PendingBytes {
+    buf: [u8; 4],
+    len: u8,
+}
+
+impl PendingBytes {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len()]
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    fn set(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.len() <= 3);
+        let n = bytes.len().min(3);
+        self.buf[..n].copy_from_slice(&bytes[..n]);
+        self.len = n as u8;
+    }
+}
+
 enum UniOutcome {
     Ok(Vec<char>),
     Error(Vec<char>, UniRest),
-    Incomplete(Vec<char>, UniRest),
+    Incomplete(Vec<char>, PendingBytes),
     BadArg,
 }
 
 /// The unconverted remainder of chardata, as `erl_unicode.c` returns it: the
 /// failing element's list cell, or a binary's undecoded bytes consed onto that
-/// list's tail, wrapped once in each enclosing list's tail.
+/// list's tail, wrapped once in each enclosing list's tail, with any preceding
+/// pending binary fragment prepended at the outside.
 struct UniRest {
+    pending_prefix: Option<PendingBytes>,
     head: UniRestHead,
     /// The tails of the enclosing lists, innermost last.
     enclosing: Vec<RawWord>,
@@ -2920,6 +2960,10 @@ enum UniRestHead {
     Cell(RawWord),
     /// Undecoded binary bytes, and the tail of the list holding them.
     Bytes(Vec<u8>, Option<RawWord>),
+    /// A split scalar that decoded validly but failed the output encoding range
+    /// (e.g., `> 255` for `latin1`), plus any remaining bytes of the second
+    /// binary and the list tail.
+    SplitBytes(Vec<u8>, Option<Vec<u8>>, Option<RawWord>),
 }
 
 impl UniRest {
@@ -2933,89 +2977,381 @@ impl UniRest {
                     None => bin,
                 }
             }
+            UniRestHead::SplitBytes(scalar_bytes, rem_bytes, tail) => {
+                let scalar_bin = alloc_binary_raw(heap, &scalar_bytes);
+                match (rem_bytes, tail) {
+                    (Some(rem), Some(t)) => {
+                        let rem_bin = alloc_binary_raw(heap, &rem);
+                        let r = heap.alloc_cons(rem_bin, t);
+                        heap.alloc_cons(scalar_bin, r)
+                    }
+                    (Some(rem), None) => {
+                        let rem_bin = alloc_binary_raw(heap, &rem);
+                        heap.alloc_cons(scalar_bin, rem_bin)
+                    }
+                    (None, Some(t)) => heap.alloc_cons(scalar_bin, t),
+                    (None, None) => scalar_bin,
+                }
+            }
         };
         for tail in self.enclosing.into_iter().rev() {
             rest = heap.alloc_cons(rest, tail);
+        }
+        if let Some(pending) = self.pending_prefix {
+            let pbin = alloc_binary_raw(heap, pending.as_slice());
+            rest = heap.alloc_cons(pbin, rest);
         }
         rest
     }
 }
 
-fn decode_binary_segment(
+/// Validates whether a short byte slice (`1..=3` bytes) can begin a valid
+/// scalar in `enc`, matching OTP `unicode:cbv/2`.
+fn is_valid_incomplete_prefix(enc: UniEnc, bytes: &[u8]) -> bool {
+    match enc {
+        UniEnc::Latin1 => false,
+        UniEnc::Utf8 => {
+            !bytes.is_empty()
+                && bytes.len() < 4
+                && matches!(
+                    core::str::from_utf8(bytes),
+                    Err(e) if e.valid_up_to() == 0 && e.error_len().is_none()
+                )
+        }
+        UniEnc::Utf16Be => match bytes {
+            [a] => !(0xDC..=0xDF).contains(a),
+            [a, _] => (a & 0xFC) == 0xD8,
+            [a, _, c] => (a & 0xFC) == 0xD8 && (c & 0xFC) == 0xDC,
+            _ => false,
+        },
+        UniEnc::Utf16Le => match bytes {
+            [_] => true,
+            [_, b] | [_, b, _] => (b & 0xFC) == 0xD8,
+            _ => false,
+        },
+        UniEnc::Utf32Be => match bytes {
+            [0] => true,
+            [0, x] => *x <= 0x10,
+            [0, x, y] => *x <= 0x10 && (*x > 0 || !(0xD8..=0xDF).contains(y)),
+            _ => false,
+        },
+        UniEnc::Utf32Le => match bytes {
+            [_] | [_, _] => true,
+            [0xFE | 0xFF, 0xFF, 0x00] => false,
+            [_, y, x] => *x <= 0x10 && (*x > 0 || !(0xD8..=0xDF).contains(y)),
+            _ => false,
+        },
+    }
+}
+
+enum OneScalar {
+    Char(char, usize),
+    Incomplete,
+    Error,
+}
+
+fn decode_one_scalar(bytes: &[u8], enc: UniEnc) -> OneScalar {
+    if bytes.is_empty() {
+        return OneScalar::Incomplete;
+    }
+    match enc {
+        UniEnc::Latin1 => OneScalar::Char(bytes[0] as char, 1),
+        UniEnc::Utf8 => match core::str::from_utf8(bytes) {
+            Ok(s) => {
+                let ch = s.chars().next().expect("non-empty utf8");
+                OneScalar::Char(ch, ch.len_utf8())
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0
+                    && let Ok(prefix) = core::str::from_utf8(&bytes[..valid])
+                    && let Some(ch) = prefix.chars().next()
+                {
+                    OneScalar::Char(ch, ch.len_utf8())
+                } else if e.error_len().is_none() {
+                    OneScalar::Incomplete
+                } else {
+                    OneScalar::Error
+                }
+            }
+        },
+        UniEnc::Utf16Be | UniEnc::Utf16Le => {
+            if bytes.len() < 2 {
+                return if is_valid_incomplete_prefix(enc, bytes) {
+                    OneScalar::Incomplete
+                } else {
+                    OneScalar::Error
+                };
+            }
+            let le = enc == UniEnc::Utf16Le;
+            let u1 = if le {
+                u16::from_le_bytes([bytes[0], bytes[1]])
+            } else {
+                u16::from_be_bytes([bytes[0], bytes[1]])
+            };
+            if (0xD800..=0xDBFF).contains(&u1) {
+                if bytes.len() < 4 {
+                    return if is_valid_incomplete_prefix(enc, bytes) {
+                        OneScalar::Incomplete
+                    } else {
+                        OneScalar::Error
+                    };
+                }
+                let u2 = if le {
+                    u16::from_le_bytes([bytes[2], bytes[3]])
+                } else {
+                    u16::from_be_bytes([bytes[2], bytes[3]])
+                };
+                if !(0xDC00..=0xDFFF).contains(&u2) {
+                    return OneScalar::Error;
+                }
+                let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                match char::from_u32(cp) {
+                    Some(ch) => OneScalar::Char(ch, 4),
+                    None => OneScalar::Error,
+                }
+            } else {
+                match char::from_u32(u1 as u32) {
+                    Some(ch) => OneScalar::Char(ch, 2),
+                    None => OneScalar::Error,
+                }
+            }
+        }
+        UniEnc::Utf32Be | UniEnc::Utf32Le => {
+            if bytes.len() < 4 {
+                return if is_valid_incomplete_prefix(enc, bytes) {
+                    OneScalar::Incomplete
+                } else {
+                    OneScalar::Error
+                };
+            }
+            let b4 = [bytes[0], bytes[1], bytes[2], bytes[3]];
+            let cp = if enc == UniEnc::Utf32Le {
+                u32::from_le_bytes(b4)
+            } else {
+                u32::from_be_bytes(b4)
+            };
+            match char::from_u32(cp) {
+                Some(ch) => OneScalar::Char(ch, 4),
+                None => OneScalar::Error,
+            }
+        }
+    }
+}
+
+enum SegmentErr {
+    /// Decoding failed at `bytes[offset..]` (with `pending` empty).
+    ErrorAt(usize),
+    /// A preceding incomplete fragment could not be completed by `bytes`.
+    PendingMismatch(PendingBytes),
+    /// A split scalar decoded validly across the boundary but exceeded `out_max_cp`.
+    PendingOutOfRange {
+        combined: [u8; 4],
+        combined_len: u8,
+        bytes_consumed: usize,
+    },
+}
+
+impl SegmentErr {
+    fn into_uni_rest(
+        self,
+        bytes: &[u8],
+        tail: Option<RawWord>,
+        enclosing: Vec<RawWord>,
+    ) -> UniRest {
+        match self {
+            SegmentErr::ErrorAt(off) => UniRest {
+                pending_prefix: None,
+                head: UniRestHead::Bytes(bytes[off..].to_vec(), tail),
+                enclosing,
+            },
+            SegmentErr::PendingMismatch(pending) => UniRest {
+                pending_prefix: Some(pending),
+                head: UniRestHead::Bytes(bytes.to_vec(), tail),
+                enclosing,
+            },
+            SegmentErr::PendingOutOfRange {
+                combined,
+                combined_len,
+                bytes_consumed,
+            } => {
+                let rem = (bytes_consumed < bytes.len()).then(|| bytes[bytes_consumed..].to_vec());
+                UniRest {
+                    pending_prefix: None,
+                    head: UniRestHead::SplitBytes(
+                        combined[..usize::from(combined_len)].to_vec(),
+                        rem,
+                        tail,
+                    ),
+                    enclosing,
+                }
+            }
+        }
+    }
+}
+
+/// Resolves any pending fragment carried from a previous binary leaf against
+/// the front of `bytes`. Returns `Ok(None)` when `bytes` was entirely absorbed
+/// into `pending`, or `Ok(Some(start))` for the remaining slice `&bytes[start..]`.
+fn resolve_pending_prefix(
+    pending: &mut PendingBytes,
     bytes: &[u8],
     enc: UniEnc,
+    out_max_cp: u32,
+    mut emit: impl FnMut(char),
+) -> Result<Option<usize>, SegmentErr> {
+    if pending.is_empty() {
+        return Ok(Some(0));
+    }
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let plen = pending.len();
+    let take = (4 - plen).min(bytes.len());
+    let mut combined = [0u8; 4];
+    combined[..plen].copy_from_slice(pending.as_slice());
+    combined[plen..plen + take].copy_from_slice(&bytes[..take]);
+    let clen = plen + take;
+    match decode_one_scalar(&combined[..clen], enc) {
+        OneScalar::Char(ch, used) => {
+            let from_bytes = used - plen;
+            if (ch as u32) > out_max_cp {
+                return Err(SegmentErr::PendingOutOfRange {
+                    combined,
+                    combined_len: used as u8,
+                    bytes_consumed: from_bytes,
+                });
+            }
+            emit(ch);
+            pending.clear();
+            Ok(Some(from_bytes))
+        }
+        OneScalar::Incomplete => {
+            pending.set(&combined[..clen]);
+            Ok(None)
+        }
+        OneScalar::Error => Err(SegmentErr::PendingMismatch(*pending)),
+    }
+}
+
+fn decode_binary_segment_checked(
+    bytes: &[u8],
+    enc: UniEnc,
+    out_max_cp: u32,
+    pending: &mut PendingBytes,
     out: &mut Vec<char>,
-) -> Result<(), (bool, Vec<u8>)> {
+) -> Result<(), SegmentErr> {
+    let Some(start) = resolve_pending_prefix(pending, bytes, enc, out_max_cp, |ch| out.push(ch))?
+    else {
+        return Ok(());
+    };
+    let rest = &bytes[start..];
+    if rest.is_empty() {
+        return Ok(());
+    }
     match enc {
         UniEnc::Latin1 => {
-            out.reserve(bytes.len());
-            out.extend(bytes.iter().map(|&b| b as char));
+            out.reserve(rest.len());
+            out.extend(rest.iter().map(|&b| b as char));
             Ok(())
         }
         UniEnc::Utf8 => {
-            if !bytes.is_empty() {
-                if is_ascii_simd(bytes) {
-                    out.reserve(bytes.len());
-                    out.extend(bytes.iter().map(|&b| b as char));
-                    return Ok(());
-                }
-                match core::str::from_utf8(bytes) {
-                    Ok(s) => {
+            if is_ascii_simd(rest) {
+                out.reserve(rest.len());
+                out.extend(rest.iter().map(|&b| b as char));
+                return Ok(());
+            }
+            match core::str::from_utf8(rest) {
+                Ok(s) => {
+                    if out_max_cp >= 0x10FFFF {
                         out.extend(s.chars());
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        let valid_up_to = e.valid_up_to();
-                        if valid_up_to > 0
-                            && let Ok(prefix) = core::str::from_utf8(&bytes[..valid_up_to])
-                        {
-                            out.extend(prefix.chars());
+                    } else {
+                        for (idx, ch) in s.char_indices() {
+                            if (ch as u32) > out_max_cp {
+                                return Err(SegmentErr::ErrorAt(start + idx));
+                            }
+                            out.push(ch);
                         }
-                        let tail = &bytes[valid_up_to..];
-                        return match e.error_len() {
-                            None => Err((true, tail.to_vec())),
-                            Some(_) => Err((false, tail.to_vec())),
-                        };
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0
+                        && let Ok(prefix) = core::str::from_utf8(&rest[..valid_up_to])
+                    {
+                        if out_max_cp >= 0x10FFFF {
+                            out.extend(prefix.chars());
+                        } else {
+                            for (idx, ch) in prefix.char_indices() {
+                                if (ch as u32) > out_max_cp {
+                                    return Err(SegmentErr::ErrorAt(start + idx));
+                                }
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    let tail = &rest[valid_up_to..];
+                    if e.error_len().is_none() {
+                        pending.set(tail);
+                        Ok(())
+                    } else {
+                        Err(SegmentErr::ErrorAt(start + valid_up_to))
                     }
                 }
             }
-            Ok(())
         }
         UniEnc::Utf16Be | UniEnc::Utf16Le => {
             let le = enc == UniEnc::Utf16Le;
             let mut i = 0;
-            while i < bytes.len() {
-                if i + 2 > bytes.len() {
-                    return Err((true, bytes[i..].to_vec()));
+            while i < rest.len() {
+                if i + 2 > rest.len() {
+                    let tail = &rest[i..];
+                    if is_valid_incomplete_prefix(enc, tail) {
+                        pending.set(tail);
+                        return Ok(());
+                    }
+                    return Err(SegmentErr::ErrorAt(start + i));
                 }
                 let u1 = if le {
-                    u16::from_le_bytes([bytes[i], bytes[i + 1]])
+                    u16::from_le_bytes([rest[i], rest[i + 1]])
                 } else {
-                    u16::from_be_bytes([bytes[i], bytes[i + 1]])
+                    u16::from_be_bytes([rest[i], rest[i + 1]])
                 };
                 if (0xD800..=0xDBFF).contains(&u1) {
-                    if i + 4 > bytes.len() {
-                        return Err((true, bytes[i..].to_vec()));
+                    if i + 4 > rest.len() {
+                        let tail = &rest[i..];
+                        if is_valid_incomplete_prefix(enc, tail) {
+                            pending.set(tail);
+                            return Ok(());
+                        }
+                        return Err(SegmentErr::ErrorAt(start + i));
                     }
                     let u2 = if le {
-                        u16::from_le_bytes([bytes[i + 2], bytes[i + 3]])
+                        u16::from_le_bytes([rest[i + 2], rest[i + 3]])
                     } else {
-                        u16::from_be_bytes([bytes[i + 2], bytes[i + 3]])
+                        u16::from_be_bytes([rest[i + 2], rest[i + 3]])
                     };
                     if !(0xDC00..=0xDFFF).contains(&u2) {
-                        return Err((false, bytes[i..].to_vec()));
+                        return Err(SegmentErr::ErrorAt(start + i));
                     }
                     let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
                     let Some(ch) = char::from_u32(cp) else {
-                        return Err((false, bytes[i..].to_vec()));
+                        return Err(SegmentErr::ErrorAt(start + i));
                     };
+                    if (ch as u32) > out_max_cp {
+                        return Err(SegmentErr::ErrorAt(start + i));
+                    }
                     out.push(ch);
                     i += 4;
                 } else if let Some(ch) = char::from_u32(u1 as u32) {
+                    if (ch as u32) > out_max_cp {
+                        return Err(SegmentErr::ErrorAt(start + i));
+                    }
                     out.push(ch);
                     i += 2;
                 } else {
-                    return Err((false, bytes[i..].to_vec()));
+                    return Err(SegmentErr::ErrorAt(start + i));
                 }
             }
             Ok(())
@@ -3023,21 +3359,29 @@ fn decode_binary_segment(
         UniEnc::Utf32Be | UniEnc::Utf32Le => {
             let le = enc == UniEnc::Utf32Le;
             let mut i = 0;
-            while i < bytes.len() {
-                if i + 4 > bytes.len() {
-                    return Err((true, bytes[i..].to_vec()));
+            while i < rest.len() {
+                if i + 4 > rest.len() {
+                    let tail = &rest[i..];
+                    if is_valid_incomplete_prefix(enc, tail) {
+                        pending.set(tail);
+                        return Ok(());
+                    }
+                    return Err(SegmentErr::ErrorAt(start + i));
                 }
-                let b4 = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]];
+                let b4 = [rest[i], rest[i + 1], rest[i + 2], rest[i + 3]];
                 let cp = if le {
                     u32::from_le_bytes(b4)
                 } else {
                     u32::from_be_bytes(b4)
                 };
                 if let Some(ch) = char::from_u32(cp) {
+                    if (ch as u32) > out_max_cp {
+                        return Err(SegmentErr::ErrorAt(start + i));
+                    }
                     out.push(ch);
                     i += 4;
                 } else {
-                    return Err((false, bytes[i..].to_vec()));
+                    return Err(SegmentErr::ErrorAt(start + i));
                 }
             }
             Ok(())
@@ -3056,16 +3400,27 @@ fn is_bignum_word(heap: &HeapMut<'_>, w: RawWord) -> bool {
         .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_BIG_INT)
 }
 
-/// Collect chardata in `in_enc`. An integer that is not a code point of the
-/// encoding ends conversion with `{error, Converted, Rest}`, as does an
-/// undecodable binary; any other element is `badarg`. OTP: `erl_unicode.c`.
-fn collect_chardata(heap: &HeapMut<'_>, root: RawWord, in_enc: UniEnc) -> UniOutcome {
+/// Collect chardata in `in_enc`, enforcing `out_max_cp` (`255` for `latin1`
+/// output, `0x10FFFF` otherwise) while streaming partial multi-byte prefixes
+/// across consecutive binary leaves. An integer outside the encoding range or
+/// an undecodable binary ends conversion with `{error, Converted, Rest}`; a
+/// valid partial prefix remaining at the end of chardata ends with
+/// `{incomplete, Converted, RestBin}`; any other element is `badarg`.
+/// OTP: `erl_unicode.c` / `unicode.erl`.
+fn collect_chardata(
+    heap: &HeapMut<'_>,
+    root: RawWord,
+    in_enc: UniEnc,
+    out_max_cp: u32,
+) -> UniOutcome {
     let max_cp = if in_enc == UniEnc::Latin1 {
-        255
+        255u32
     } else {
-        0x10FFFF
-    };
+        0x10FFFFu32
+    }
+    .min(out_max_cp);
     let mut out = Vec::new();
+    let mut pending = PendingBytes::default();
     // The tails of the lists enclosing `cur`.
     let mut enclosing: Vec<RawWord> = Vec::new();
     let mut cur = root;
@@ -3076,9 +3431,17 @@ fn collect_chardata(heap: &HeapMut<'_>, root: RawWord, in_enc: UniEnc) -> UniOut
             };
             let (h, t) = (pair[0], pair[1]);
             if let Some(cp) = h.as_small() {
+                if !pending.is_empty() {
+                    let rest = UniRest {
+                        pending_prefix: Some(pending),
+                        head: UniRestHead::Cell(cur),
+                        enclosing,
+                    };
+                    return UniOutcome::Error(out, rest);
+                }
                 match u32::try_from(cp)
                     .ok()
-                    .filter(|cp| i64::from(*cp) <= max_cp)
+                    .filter(|&cp| cp <= max_cp)
                     .and_then(char::from_u32)
                 {
                     Some(ch) => {
@@ -3087,6 +3450,7 @@ fn collect_chardata(heap: &HeapMut<'_>, root: RawWord, in_enc: UniEnc) -> UniOut
                     }
                     None => {
                         let rest = UniRest {
+                            pending_prefix: None,
                             head: UniRestHead::Cell(cur),
                             enclosing,
                         };
@@ -3095,6 +3459,7 @@ fn collect_chardata(heap: &HeapMut<'_>, root: RawWord, in_enc: UniEnc) -> UniOut
                 }
             } else if is_bignum_word(heap, h) {
                 let rest = UniRest {
+                    pending_prefix: (!pending.is_empty()).then_some(pending),
                     head: UniRestHead::Cell(cur),
                     enclosing,
                 };
@@ -3105,18 +3470,14 @@ fn collect_chardata(heap: &HeapMut<'_>, root: RawWord, in_enc: UniEnc) -> UniOut
                 enclosing.push(t);
                 cur = h;
             } else if let Some(bytes) = read_whole_binary_bytes(heap, h) {
-                if let Err((incomplete, rest_bytes)) =
-                    decode_binary_segment(&bytes, in_enc, &mut out)
-                {
-                    let rest = UniRest {
-                        head: UniRestHead::Bytes(rest_bytes, Some(t)),
-                        enclosing,
-                    };
-                    return if incomplete {
-                        UniOutcome::Incomplete(out, rest)
-                    } else {
-                        UniOutcome::Error(out, rest)
-                    };
+                if let Err(err) = decode_binary_segment_checked(
+                    &bytes,
+                    in_enc,
+                    out_max_cp,
+                    &mut pending,
+                    &mut out,
+                ) {
+                    return UniOutcome::Error(out, err.into_uni_rest(&bytes, Some(t), enclosing));
                 }
                 cur = t;
             } else {
@@ -3125,23 +3486,29 @@ fn collect_chardata(heap: &HeapMut<'_>, root: RawWord, in_enc: UniEnc) -> UniOut
         } else if cur.is_nil() {
             match enclosing.pop() {
                 Some(tail) => cur = tail,
-                None => return UniOutcome::Ok(out),
+                None => {
+                    return if pending.is_empty() {
+                        UniOutcome::Ok(out)
+                    } else {
+                        UniOutcome::Incomplete(out, pending)
+                    };
+                }
             }
         } else if let Some(bytes) = read_whole_binary_bytes(heap, cur) {
-            if let Err((incomplete, rest_bytes)) = decode_binary_segment(&bytes, in_enc, &mut out) {
-                let rest = UniRest {
-                    head: UniRestHead::Bytes(rest_bytes, None),
-                    enclosing,
-                };
-                return if incomplete {
-                    UniOutcome::Incomplete(out, rest)
-                } else {
-                    UniOutcome::Error(out, rest)
-                };
+            if let Err(err) =
+                decode_binary_segment_checked(&bytes, in_enc, out_max_cp, &mut pending, &mut out)
+            {
+                return UniOutcome::Error(out, err.into_uni_rest(&bytes, None, enclosing));
             }
             match enclosing.pop() {
                 Some(tail) => cur = tail,
-                None => return UniOutcome::Ok(out),
+                None => {
+                    return if pending.is_empty() {
+                        UniOutcome::Ok(out)
+                    } else {
+                        UniOutcome::Incomplete(out, pending)
+                    };
+                }
             }
         } else {
             return UniOutcome::BadArg;
@@ -3149,14 +3516,12 @@ fn collect_chardata(heap: &HeapMut<'_>, root: RawWord, in_enc: UniEnc) -> UniOut
     }
 }
 
-fn encode_chars_to_bytes(chars: &[char], out_enc: UniEnc) -> Result<Vec<u8>, usize> {
+fn encode_chars_to_bytes(chars: &[char], out_enc: UniEnc) -> Vec<u8> {
     let mut out = Vec::with_capacity(chars.len());
-    for (idx, &ch) in chars.iter().enumerate() {
+    for &ch in chars {
         match out_enc {
             UniEnc::Latin1 => {
-                if (ch as u32) > 255 {
-                    return Err(idx);
-                }
+                debug_assert!((ch as u32) <= 255);
                 out.push(ch as u8);
             }
             UniEnc::Utf8 => {
@@ -3183,7 +3548,7 @@ fn encode_chars_to_bytes(chars: &[char], out_enc: UniEnc) -> Result<Vec<u8>, usi
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// The binary of whole bytes that `w` is, or that `[Binary]` holds.
@@ -3214,28 +3579,20 @@ fn characters_to_binary_impl<'call>(
     {
         return BifRet::ok(BifVal::from_raw_unchecked_call(bin));
     }
-    match collect_chardata(&env.ctx.heap, data_w, in_enc) {
+    let out_max_cp = if out_enc == UniEnc::Latin1 {
+        255u32
+    } else {
+        0x10FFFFu32
+    };
+    match collect_chardata(&env.ctx.heap, data_w, in_enc, out_max_cp) {
         UniOutcome::BadArg => BifRet::err(BifErr::BadArg),
-        UniOutcome::Ok(chars) => match encode_chars_to_bytes(&chars, out_enc) {
-            Ok(bytes) => {
-                let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-                BifRet::ok(BifVal::from_raw_unchecked_call(bin))
-            }
-            Err(fail_idx) => {
-                let ok_bytes =
-                    encode_chars_to_bytes(&chars[..fail_idx], out_enc).unwrap_or_default();
-                let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &ok_bytes);
-                let rest_cps: Vec<u32> = chars[fail_idx..].iter().map(|&c| c as u32).collect();
-                let rest_list = alloc_codepoint_list_in_heap(&mut env.ctx.heap, &rest_cps);
-                let tup =
-                    env.ctx
-                        .heap
-                        .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_bin, rest_list]);
-                BifRet::ok(BifVal::from_raw_unchecked_call(tup))
-            }
-        },
+        UniOutcome::Ok(chars) => {
+            let bytes = encode_chars_to_bytes(&chars, out_enc);
+            let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
+            BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+        }
         UniOutcome::Error(prefix_chars, rest) => {
-            let ok_bytes = encode_chars_to_bytes(&prefix_chars, out_enc).unwrap_or_default();
+            let ok_bytes = encode_chars_to_bytes(&prefix_chars, out_enc);
             let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &ok_bytes);
             let rest_bin = rest.alloc(&mut env.ctx.heap);
             let tup = env
@@ -3244,10 +3601,10 @@ fn characters_to_binary_impl<'call>(
                 .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_bin, rest_bin]);
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))
         }
-        UniOutcome::Incomplete(prefix_chars, rest) => {
-            let ok_bytes = encode_chars_to_bytes(&prefix_chars, out_enc).unwrap_or_default();
+        UniOutcome::Incomplete(prefix_chars, pending) => {
+            let ok_bytes = encode_chars_to_bytes(&prefix_chars, out_enc);
             let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &ok_bytes);
-            let rest_bin = rest.alloc(&mut env.ctx.heap);
+            let rest_bin = alloc_binary_raw(&mut env.ctx.heap, pending.as_slice());
             let inc_atom = RawWord::atom(env.atoms.intern("incomplete"));
             let tup = env.ctx.heap.alloc_tuple(&[inc_atom, prefix_bin, rest_bin]);
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))
@@ -3265,79 +3622,94 @@ enum Utf8ChunkStep {
     Paused,
     BadArg,
     Error(UniRest),
-    Incomplete(UniRest),
+    Incomplete(PendingBytes),
 }
 
-/// Decodes a binary segment in `in_enc` and appends UTF-8 directly to `out`.
+/// Decodes a binary segment in `in_enc` (carrying `pending` across leaf
+/// boundaries) and appends UTF-8 directly to `out`.
 fn decode_binary_segment_to_utf8(
     bytes: &[u8],
     enc: UniEnc,
+    pending: &mut PendingBytes,
     out: &mut Vec<u8>,
-) -> Result<(), (bool, Vec<u8>)> {
+) -> Result<(), SegmentErr> {
+    let mut tmp = [0u8; 4];
+    let Some(start) = resolve_pending_prefix(pending, bytes, enc, 0x10FFFF, |ch| {
+        out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+    })?
+    else {
+        return Ok(());
+    };
+    let rest = &bytes[start..];
+    if rest.is_empty() {
+        return Ok(());
+    }
     match enc {
         UniEnc::Latin1 => {
-            if is_ascii_simd(bytes) {
-                out.extend_from_slice(bytes);
+            if is_ascii_simd(rest) {
+                out.extend_from_slice(rest);
             } else {
-                out.reserve(bytes.len());
-                let mut tmp = [0u8; 4];
-                for &b in bytes {
+                out.reserve(rest.len());
+                for &b in rest {
                     out.extend_from_slice((b as char).encode_utf8(&mut tmp).as_bytes());
                 }
             }
             Ok(())
         }
         UniEnc::Utf8 => {
-            if !bytes.is_empty() {
-                if is_ascii_simd(bytes) {
-                    out.extend_from_slice(bytes);
-                    return Ok(());
+            if is_ascii_simd(rest) {
+                out.extend_from_slice(rest);
+                return Ok(());
+            }
+            match core::str::from_utf8(rest) {
+                Ok(_) => {
+                    out.extend_from_slice(rest);
+                    Ok(())
                 }
-                match core::str::from_utf8(bytes) {
-                    Ok(_) => {
-                        out.extend_from_slice(bytes);
-                        return Ok(());
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        out.extend_from_slice(&rest[..valid_up_to]);
                     }
-                    Err(e) => {
-                        let valid_up_to = e.valid_up_to();
-                        if valid_up_to > 0 {
-                            out.extend_from_slice(&bytes[..valid_up_to]);
-                        }
-                        let tail = &bytes[valid_up_to..];
-                        return match e.error_len() {
-                            None => Err((true, tail.to_vec())),
-                            Some(_) => Err((false, tail.to_vec())),
-                        };
+                    let tail = &rest[valid_up_to..];
+                    if e.error_len().is_none() {
+                        pending.set(tail);
+                        Ok(())
+                    } else {
+                        Err(SegmentErr::ErrorAt(start + valid_up_to))
                     }
                 }
             }
-            Ok(())
         }
         UniEnc::Utf16Be | UniEnc::Utf16Le | UniEnc::Utf32Be | UniEnc::Utf32Le => {
             let mut chars = Vec::new();
-            let res = decode_binary_segment(bytes, enc, &mut chars);
-            let mut tmp = [0u8; 4];
+            let res = decode_binary_segment_checked(rest, enc, 0x10FFFF, pending, &mut chars);
             for ch in chars {
                 out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
             }
-            res
+            res.map_err(|err| match err {
+                SegmentErr::ErrorAt(off) => SegmentErr::ErrorAt(start + off),
+                other => other,
+            })
         }
     }
 }
 
 /// Encodes up to `max_elements` of chardata rooted at `roots[0]` (with
-/// enclosing tails in `roots[1..]`) directly to UTF-8 in `out_buf`.
+/// enclosing tails in `roots[1..]`) directly to UTF-8 in `out_buf`, carrying
+/// partial multi-byte prefixes in `pending` across leaves and yield slices.
 fn step_chardata_to_utf8(
     heap: &HeapMut<'_>,
     roots: &mut dreamvm_core_heap::ProcWordVec,
     out_buf: &mut Vec<u8>,
+    pending: &mut PendingBytes,
     in_enc: UniEnc,
     max_elements: usize,
 ) -> (Utf8ChunkStep, usize) {
     let max_cp = if in_enc == UniEnc::Latin1 {
-        255
+        255u32
     } else {
-        0x10FFFF
+        0x10FFFFu32
     };
     let mut cur = roots[0];
     let mut processed = 0usize;
@@ -3354,9 +3726,17 @@ fn step_chardata_to_utf8(
             let (h, t) = (pair[0], pair[1]);
             processed += 1;
             if let Some(cp) = h.as_small() {
+                if !pending.is_empty() {
+                    let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
+                    break Utf8ChunkStep::Error(UniRest {
+                        pending_prefix: Some(*pending),
+                        head: UniRestHead::Cell(cur),
+                        enclosing,
+                    });
+                }
                 match u32::try_from(cp)
                     .ok()
-                    .filter(|cp| i64::from(*cp) <= max_cp)
+                    .filter(|&cp| cp <= max_cp)
                     .and_then(char::from_u32)
                 {
                     Some(ch) => {
@@ -3366,6 +3746,7 @@ fn step_chardata_to_utf8(
                     None => {
                         let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
                         break Utf8ChunkStep::Error(UniRest {
+                            pending_prefix: None,
                             head: UniRestHead::Cell(cur),
                             enclosing,
                         });
@@ -3374,6 +3755,7 @@ fn step_chardata_to_utf8(
             } else if is_bignum_word(heap, h) {
                 let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
                 break Utf8ChunkStep::Error(UniRest {
+                    pending_prefix: (!pending.is_empty()).then_some(*pending),
                     head: UniRestHead::Cell(cur),
                     enclosing,
                 });
@@ -3384,19 +3766,9 @@ fn step_chardata_to_utf8(
                 cur = h;
             } else if let Some(bytes) = read_whole_binary_bytes(heap, h) {
                 processed = processed.saturating_add(bytes.len() >> 2);
-                if let Err((incomplete, rest_bytes)) =
-                    decode_binary_segment_to_utf8(&bytes, in_enc, out_buf)
-                {
+                if let Err(err) = decode_binary_segment_to_utf8(&bytes, in_enc, pending, out_buf) {
                     let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
-                    let rest = UniRest {
-                        head: UniRestHead::Bytes(rest_bytes, Some(t)),
-                        enclosing,
-                    };
-                    break if incomplete {
-                        Utf8ChunkStep::Incomplete(rest)
-                    } else {
-                        Utf8ChunkStep::Error(rest)
-                    };
+                    break Utf8ChunkStep::Error(err.into_uni_rest(&bytes, Some(t), enclosing));
                 }
                 cur = t;
             } else {
@@ -3404,27 +3776,25 @@ fn step_chardata_to_utf8(
             }
         } else if cur.is_nil() {
             if roots.len() <= 1 {
-                break Utf8ChunkStep::Done;
+                break if pending.is_empty() {
+                    Utf8ChunkStep::Done
+                } else {
+                    Utf8ChunkStep::Incomplete(*pending)
+                };
             }
             cur = roots.pop().unwrap_or(RawWord::nil());
         } else if let Some(bytes) = read_whole_binary_bytes(heap, cur) {
             processed = processed.saturating_add(1 + (bytes.len() >> 2));
-            if let Err((incomplete, rest_bytes)) =
-                decode_binary_segment_to_utf8(&bytes, in_enc, out_buf)
-            {
+            if let Err(err) = decode_binary_segment_to_utf8(&bytes, in_enc, pending, out_buf) {
                 let enclosing = roots.get(1..).unwrap_or(&[]).to_vec();
-                let rest = UniRest {
-                    head: UniRestHead::Bytes(rest_bytes, None),
-                    enclosing,
-                };
-                break if incomplete {
-                    Utf8ChunkStep::Incomplete(rest)
-                } else {
-                    Utf8ChunkStep::Error(rest)
-                };
+                break Utf8ChunkStep::Error(err.into_uni_rest(&bytes, None, enclosing));
             }
             if roots.len() <= 1 {
-                break Utf8ChunkStep::Done;
+                break if pending.is_empty() {
+                    Utf8ChunkStep::Done
+                } else {
+                    Utf8ChunkStep::Incomplete(*pending)
+                };
             }
             cur = roots.pop().unwrap_or(RawWord::nil());
         } else {
@@ -3440,6 +3810,7 @@ fn step_chardata_to_utf8(
 struct CharactersToUtf8 {
     in_enc: UniEnc,
     out_buf: Vec<u8>,
+    pending: PendingBytes,
 }
 
 impl dreamvm_core_bif::yielding::CoreYieldingBif for CharactersToUtf8 {
@@ -3454,8 +3825,14 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for CharactersToUtf8 {
         use dreamvm_core_bif::yielding::CoreYieldStep;
 
         let max_elems = (reductions_budget.max(1) as usize) << UNICODE_ELEMENTS_PER_RED_SHIFT;
-        let (step, processed) =
-            step_chardata_to_utf8(&ctx.heap, roots, &mut self.out_buf, self.in_enc, max_elems);
+        let (step, processed) = step_chardata_to_utf8(
+            &ctx.heap,
+            roots,
+            &mut self.out_buf,
+            &mut self.pending,
+            self.in_enc,
+            max_elems,
+        );
         let reds = u32::try_from(processed >> UNICODE_ELEMENTS_PER_RED_SHIFT).unwrap_or(u32::MAX);
         match step {
             Utf8ChunkStep::Paused => CoreYieldStep::BudgetExhausted {
@@ -3484,9 +3861,9 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for CharactersToUtf8 {
                     reductions: reds,
                 }
             }
-            Utf8ChunkStep::Incomplete(rest) => {
+            Utf8ChunkStep::Incomplete(pending) => {
                 let prefix_bin = alloc_binary_raw(&mut ctx.heap, &self.out_buf);
-                let rest_w = rest.alloc(&mut ctx.heap);
+                let rest_w = alloc_binary_raw(&mut ctx.heap, pending.as_slice());
                 let inc_atom = RawWord::atom(atoms.intern("incomplete"));
                 let tup = ctx.heap.alloc_tuple(&[inc_atom, prefix_bin, rest_w]);
                 CoreYieldStep::Complete {
@@ -3539,10 +3916,12 @@ fn characters_to_utf8_streamed<'call>(
         dreamvm_core_heap::ProcWordVec::with_capacity_in(4, dreamvm_core_heap::OriginAlloc::new());
     roots.push(data_w);
     let mut out_buf = Vec::new();
+    let mut pending = PendingBytes::default();
     let (step, processed) = step_chardata_to_utf8(
         &env.ctx.heap,
         &mut roots,
         &mut out_buf,
+        &mut pending,
         in_enc,
         INLINE_UNICODE_ELEMENTS,
     );
@@ -3559,7 +3938,11 @@ fn characters_to_utf8_streamed<'call>(
                 env.ctx.charge_work(extra);
             }
             dreamvm_core_bif::yielding::yield_core_bif(
-                Box::new(CharactersToUtf8 { in_enc, out_buf }),
+                Box::new(CharactersToUtf8 {
+                    in_enc,
+                    out_buf,
+                    pending,
+                }),
                 roots,
             )
         }
@@ -3573,9 +3956,9 @@ fn characters_to_utf8_streamed<'call>(
                 .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_bin, rest_w]);
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))
         }
-        Utf8ChunkStep::Incomplete(rest) => {
+        Utf8ChunkStep::Incomplete(pending) => {
             let prefix_bin = alloc_binary_raw(&mut env.ctx.heap, &out_buf);
-            let rest_w = rest.alloc(&mut env.ctx.heap);
+            let rest_w = alloc_binary_raw(&mut env.ctx.heap, pending.as_slice());
             let inc_atom = RawWord::atom(env.atoms.intern("incomplete"));
             let tup = env.ctx.heap.alloc_tuple(&[inc_atom, prefix_bin, rest_w]);
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))
@@ -3621,7 +4004,7 @@ fn characters_to_list_impl<'call>(
         let list = alloc_ascii_list_in_heap(&mut env.ctx.heap, &bytes);
         return BifRet::ok(BifVal::from_raw_unchecked_call(list));
     }
-    match collect_chardata(&env.ctx.heap, data_w, in_enc) {
+    match collect_chardata(&env.ctx.heap, data_w, in_enc, 0x10FFFF) {
         UniOutcome::BadArg => BifRet::err(BifErr::BadArg),
         UniOutcome::Ok(chars) => {
             let cps: Vec<u32> = chars.iter().map(|&c| c as u32).collect();
@@ -3638,10 +4021,10 @@ fn characters_to_list_impl<'call>(
                 .alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix_list, rest_bin]);
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))
         }
-        UniOutcome::Incomplete(prefix_chars, rest) => {
+        UniOutcome::Incomplete(prefix_chars, pending) => {
             let cps: Vec<u32> = prefix_chars.iter().map(|&c| c as u32).collect();
             let prefix_list = alloc_codepoint_list_in_heap(&mut env.ctx.heap, &cps);
-            let rest_bin = rest.alloc(&mut env.ctx.heap);
+            let rest_bin = alloc_binary_raw(&mut env.ctx.heap, pending.as_slice());
             let inc_atom = RawWord::atom(env.atoms.intern("incomplete"));
             let tup = env.ctx.heap.alloc_tuple(&[inc_atom, prefix_list, rest_bin]);
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))
