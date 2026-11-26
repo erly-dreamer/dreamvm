@@ -121,7 +121,12 @@ fn code_decoders_match_otp() {
                 ));
             }
             "modified_modules" => {
-                parse_modified_modules_reply(reply).expect("module atom list");
+                let modules = parse_modified_modules_reply(reply).expect("module atom list");
+                assert!(
+                    modules.is_empty(),
+                    "frozen modified_modules reply is ETF nil and must decode to an empty \
+                     list, got {modules:?}"
+                );
             }
             "get_debug_info_none" => {
                 assert_eq!(parse_get_debug_info_reply(reply).unwrap(), DebugInfo::None);
@@ -412,10 +417,14 @@ fn assert_get_mode(entry: &Entry, reply: Term) {
     );
 }
 
-/// Verify a `purge` reply for oracle_eph with no old-code slot.
+/// Verify a `purge` reply for oracle_eph captured with no old-code slot.
 ///
-/// OTP's `code:purge/1` returns `false` when there was no old-code slot
-/// to purge. The decoder maps this to `PurgeResult { did_kill: false }`.
+/// OTP's `code:purge/1` returns `false` when no process was killed. That
+/// covers both "there was no old-code slot" and "old code existed and was
+/// purged without killing a process" -- the reply does not distinguish
+/// them. The decoder surfaces only the killed flag as
+/// `PurgeResult { did_kill: false }`; the capture setup (no old slot) is
+/// provenance, not part of the reply's meaning.
 fn assert_purge_no_kill(entry: &Entry, reply: Term) {
     let result = parse_purge_reply(reply)
         .unwrap_or_else(|e| panic!("{}: parse_purge_reply failed: {e:?}", entry.description));

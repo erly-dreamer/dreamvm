@@ -532,11 +532,26 @@ proptest! {
                     "NotPurged: snapshot must be identical to input (no partial application)");
             }
             AtomicLoadOutcome::Loaded { outcomes } => {
-                for (module, sub) in outcomes {
+                prop_assert_eq!(
+                    outcomes.len(),
+                    ops.len(),
+                    "Loaded: one sub-outcome per admitted input, in input order"
+                );
+                for ((module, version), (out_module, sub)) in ops.iter().zip(outcomes) {
+                    prop_assert_eq!(
+                        module, out_module,
+                        "Loaded: sub-outcomes must follow input order"
+                    );
                     prop_assert!(
                         !matches!(sub, LoadOutcome::LoadedWithAutoPurge { .. }),
                         "Loaded: sub-outcome for {module:?} must not be LoadedWithAutoPurge \
                          (atomic_load never auto-purges)"
+                    );
+                    prop_assert_eq!(
+                        new_snap.modules.get(module).and_then(|s| s.current.as_ref()),
+                        Some(version),
+                        "Loaded: {:?} must carry the applied version in the returned snapshot",
+                        module
                     );
                 }
             }

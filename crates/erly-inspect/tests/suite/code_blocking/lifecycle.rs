@@ -28,7 +28,7 @@ fn module_status_reply() -> Term {
     atom_term("loaded")
 }
 
-/// A valid `purge` reply: `false` (no old code existed).
+/// A valid `purge` reply: `false` (no process killed).
 fn purge_reply() -> Term {
     atom_term("false")
 }

@@ -213,7 +213,7 @@ call_arg = "-"
 reply_hex = "8377026f6b"
 
 [[entry]]
-description = "purge oracle_eph returns did_kill false (no old code slot)"
+description = "purge oracle_eph returns did_kill false (captured with no old-code slot)"
 bif = "purge_no_kill"
 call_arg = "-"
 reply_hex = "83770566616c7365"
