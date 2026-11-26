@@ -1292,8 +1292,7 @@ fn runtime_identity_rendering_rejects_an_unknown_nested_node() {
 #[test]
 fn k_modifier_sorts_map_entries_by_key() {
     // The `k` modifier (`maps_order => ordered`) renders a map's entries
-    // sorted by key in Erlang standard term order (via
-    // `erly_etf::compare_terms`); without it the `Term::Map` iteration order
+    // sorted by exact Erlang key order. Without it the `Term::Map` iteration order
     // is preserved. Keys inserted out of order: integer 3, then 1, then 2.
     let map = Term::Map(vec![
         (i(3), atom("c")),
@@ -1317,4 +1316,56 @@ fn k_modifier_sorts_map_entries_by_key() {
         "#{3 => c,1 => a,2 => b}"
     );
     assert_eq!(format("~kw", &[map]).unwrap(), "#{1 => a,2 => b,3 => c}");
+}
+
+#[test]
+fn ordered_map_controls_use_exact_key_order_at_any_depth() {
+    let map = Term::Map(vec![(f(1.0), atom("float")), (i(1), atom("integer"))]);
+    for control in ["~kw", "~kp", "~kW", "~kP"] {
+        let args = if control.ends_with(['W', 'P']) {
+            vec![map.clone(), i(10)]
+        } else {
+            vec![map.clone()]
+        };
+        assert_eq!(
+            format(control, &args).unwrap(),
+            "#{1 => integer,1.0 => float}"
+        );
+    }
+}
+
+#[test]
+fn string_format_carries_utf8_across_pad_terms() {
+    let first = Term::Binary(vec![0xe2]);
+    let second = Term::Binary(vec![0x82, 0xac]);
+    let x = Term::Binary(b"x".to_vec());
+    // Precision zero makes each ~s emit only its pad term.
+    let args = [first.clone(), x.clone(), second.clone(), x];
+    assert_eq!(format("~1.0.*s~1.0.*s", &args).unwrap(), "\u{20ac}");
+    let incomplete = erly_etf::io_lib::IoLibError::InvalidOutputChardata {
+        value: first.clone(),
+    };
+    assert_eq!(format("~1.0.*sX~1.0.*s", &args), Err(incomplete.clone()));
+    assert_eq!(format("~1.0.*s", &args[..2]), Err(incomplete));
+    assert_eq!(
+        format_chardata("~1.0.*s~1.0.*s", &args).unwrap(),
+        list(vec![first, second])
+    );
+}
+
+#[test]
+fn float_precision_charges_retained_output_and_keeps_small_field_markers() {
+    for control in ['e', 'f', 'g'] {
+        let directive = format!("~3.2147483647{control}");
+        assert_eq!(format(&directive, &[f(-1.25)]).unwrap(), "***");
+    }
+    assert!(matches!(
+        format("~.2147483647f", &[f(1.0)]),
+        Err(erly_etf::io_lib::IoLibError::RenderedOutputLimitExceeded {
+            attempted: 2_147_483_649,
+            limit: 16_777_216,
+        })
+    ));
+    let padded = format("~.360e", &[f(-1.25)]).unwrap();
+    assert_eq!(padded, format!("-1.25{}e+0", "0".repeat(357)));
 }

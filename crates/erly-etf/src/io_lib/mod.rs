@@ -51,11 +51,12 @@
 //!   surface returns [`IoLibError::InvalidUnicodeCodepoint`] or
 //!   [`IoLibError::InvalidOutputChardata`] when such output cannot be
 //!   represented instead of fabricating replacement text.
-//!   Formatting is cumulatively bounded to 16,777,216 allocation units per
-//!   call; scalar text costs one unit per element and preserved terms include
-//!   their recursively cloned nodes and owned byte payloads. Exceeding the
-//!   bound returns [`IoLibError::RenderedOutputLimitExceeded`] before a
-//!   repeated arbitrary pad term is cloned.
+//!   Both formatting APIs share a budget of 16,777,216 retained output
+//!   units. Scalar text costs one unit per element. Retained terms are
+//!   charged for their nodes and owned payloads before cloning. A float
+//!   field checks its retained length before expanding large precisions.
+//!   The budget counts logical output units. Rendering scratch and final
+//!   String or list assembly consume additional storage.
 //! - [`format_with_node_channels`](fn@format_with_node_channels): as
 //!   [`format()`], but a runtime-owned resolver supplies the current-node
 //!   channel `0` and each remote node's dist-table atom index. This makes

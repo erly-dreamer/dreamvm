@@ -140,19 +140,17 @@ pub enum IoLibError {
         value: i64,
     },
 
-    /// Rendering would exceed the crate's cumulative output-allocation bound.
+    /// Rendering would exceed the cumulative budget for retained output.
     ///
-    /// The renderer permits at most 16,777,216 allocation units per call. A
+    /// The renderer permits at most 16,777,216 output units per call. A
     /// scalar text element is one unit; an exact term retained in chardata is
     /// charged for its complete recursively cloned term shape and byte
     /// payload. Repeated arbitrary pad terms are charged before cloning.
-    #[error(
-        "rendered output requires {attempted} allocation units, exceeding the {limit}-unit limit"
-    )]
+    #[error("rendered output requires {attempted} output units, exceeding the {limit}-unit limit")]
     RenderedOutputLimitExceeded {
         /// The first cumulative size that crossed the bound.
         attempted: usize,
-        /// The fixed per-render allocation-unit bound.
+        /// The fixed per-render output budget.
         limit: usize,
     },
 

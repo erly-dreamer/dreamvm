@@ -44,7 +44,7 @@ pub enum PrintableRange {
     Unicode,
 }
 
-/// Rendering mode selector.
+/// Look up a node channel in the rendering runtime.
 pub(crate) type NodeChannelResolver<'a> = &'a dyn Fn(&str) -> Option<u32>;
 
 #[derive(Clone, Copy)]
@@ -123,7 +123,7 @@ pub fn write_limited(term: &Term, depth: i32) -> String {
 /// `io_lib:write/2` with the `k` modifier (`maps_order => ordered`) exposed.
 ///
 /// Backs the `~w`/`~W` directives: `sort_map_keys` renders map entries
-/// sorted by key in Erlang term order. The public [`write_limited`] wraps
+/// sorted by exact Erlang key order. The public [`write_limited`] wraps
 /// this with `sort_map_keys = false` (the OTP default, `Term::Map`
 /// iteration order).
 pub(crate) fn write_mode(term: &Term, depth: i32, sort_map_keys: bool) -> String {
@@ -206,39 +206,6 @@ pub(crate) fn print_single_line_with_node_channels(
         },
     )?;
     Ok(out)
-}
-
-/// Dispatch between unlimited iterative rendering and caller-bounded depth.
-fn write_term(
-    out: &mut String,
-    term: &Term,
-    depth: i32,
-    mode: Mode<'_>,
-) -> Result<(), super::IoLibError> {
-    if depth < 0 {
-        write_term_unlimited(out, term, mode)
-    } else {
-        write_term_bounded(out, term, depth, mode)
-    }
-}
-
-fn write_term_bounded(
-    out: &mut String,
-    term: &Term,
-    depth: i32,
-    mode: Mode<'_>,
-) -> Result<(), super::IoLibError> {
-    if write_leaf(out, term, depth, mode)? {
-        return Ok(());
-    }
-
-    match term {
-        Term::List { elements, tail } => write_list(out, elements, tail, depth, mode),
-        Term::Tuple(elems) => write_tuple(out, elems, depth, mode),
-        Term::Map(pairs) => write_map(out, pairs, depth, mode),
-        Term::NativeRecord(rec) => write_native_record(out, rec, depth, mode),
-        _ => unreachable!("leaf terms are rendered before compound dispatch"),
-    }
 }
 
 fn write_leaf(
@@ -373,21 +340,25 @@ enum RenderFrame<'a> {
     Tuple {
         elements: &'a [Term],
         next: usize,
+        depth: i32,
     },
     List {
         elements: &'a [Term],
-        tail: &'a Term,
+        tail: Option<&'a Term>,
         next: usize,
-        tail_written: bool,
+        depth: i32,
     },
     Map {
         entries: MapEntries<'a>,
         next: usize,
-        phase: MapPhase,
+        value_next: bool,
+        child_depth: i32,
+        pretty: bool,
     },
     NativeRecord {
         fields: &'a [(erly_symbols::Atom, Term)],
         next: usize,
+        child_depth: i32,
     },
 }
 
@@ -400,7 +371,7 @@ impl<'a> MapEntries<'a> {
     fn new(pairs: &'a [(Term, Term)], sort: bool) -> Self {
         if sort {
             let mut entries: Vec<&(Term, Term)> = pairs.iter().collect();
-            entries.sort_by(|a, b| crate::compare_terms(&a.0, &b.0));
+            entries.sort_by(|a, b| crate::compare_terms_exact(&a.0, &b.0));
             Self::Sorted(entries)
         } else {
             Self::Borrowed(pairs)
@@ -413,32 +384,31 @@ impl<'a> MapEntries<'a> {
             Self::Sorted(entries) => entries.get(index).copied(),
         }
     }
-
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Borrowed(pairs) => pairs.is_empty(),
-            Self::Sorted(entries) => entries.is_empty(),
-        }
-    }
 }
 
-#[derive(Clone, Copy)]
-enum MapPhase {
-    Key,
-    Value,
-    Next,
+fn child_depth(depth: i32) -> i32 {
+    if depth < 0 { -1 } else { depth - 1 }
 }
 
 impl<'a> RenderFrame<'a> {
-    fn next_child(&mut self, out: &mut String) -> Option<&'a Term> {
+    fn next_child(&mut self, out: &mut String) -> Option<(&'a Term, i32)> {
         match self {
-            Self::Tuple { elements, next } => {
+            Self::Tuple {
+                elements,
+                next,
+                depth,
+            } => {
                 if let Some(child) = elements.get(*next) {
+                    if *depth == 1 {
+                        out.push_str(",...}");
+                        return None;
+                    }
                     if *next != 0 {
                         out.push(',');
                     }
                     *next += 1;
-                    Some(child)
+                    *depth = child_depth(*depth);
+                    Some((child, *depth))
                 } else {
                     out.push('}');
                     None
@@ -448,19 +418,27 @@ impl<'a> RenderFrame<'a> {
                 elements,
                 tail,
                 next,
-                tail_written,
+                depth,
             } => {
                 if let Some(child) = elements.get(*next) {
+                    if *depth == 1 {
+                        out.push_str("|...]");
+                        return None;
+                    }
                     if *next != 0 {
                         out.push(',');
                     }
                     *next += 1;
-                    return Some(child);
+                    *depth = child_depth(*depth);
+                    return Some((child, *depth));
                 }
-                if !*tail_written && !matches!(tail, Term::Nil) {
-                    *tail_written = true;
+                if let Some(tail) = tail.take() {
+                    if *depth == 1 {
+                        out.push_str("|...]");
+                        return None;
+                    }
                     out.push('|');
-                    return Some(*tail);
+                    return Some((tail, child_depth(*depth)));
                 }
                 out.push(']');
                 None
@@ -468,32 +446,43 @@ impl<'a> RenderFrame<'a> {
             Self::Map {
                 entries,
                 next,
-                phase,
-            } => loop {
-                match phase {
-                    MapPhase::Key => {
-                        let Some((key, _)) = entries.get(*next) else {
-                            out.push('}');
-                            return None;
-                        };
-                        if *next != 0 {
-                            out.push(',');
-                        }
-                        *phase = MapPhase::Value;
-                        return Some(key);
-                    }
-                    MapPhase::Value => {
-                        *phase = MapPhase::Next;
-                        out.push_str(" => ");
-                        return Some(&entries.get(*next).expect("key established pair").1);
-                    }
-                    MapPhase::Next => {
-                        *next += 1;
-                        *phase = MapPhase::Key;
-                    }
+                value_next,
+                child_depth,
+                pretty,
+            } => {
+                let entry = entries.get(*next);
+                // Write mode emits a marker when the countdown ends, even
+                // at the end of the map. Pretty mode checks exhaustion first.
+                if !*value_next
+                    && *child_depth >= 0
+                    && *next == *child_depth as usize
+                    && (!*pretty || entry.is_some())
+                {
+                    out.push_str(",...}");
+                    return None;
                 }
-            },
-            Self::NativeRecord { fields, next } => {
+                let Some((key, value)) = entry else {
+                    out.push('}');
+                    return None;
+                };
+                if *value_next {
+                    *value_next = false;
+                    *next += 1;
+                    out.push_str(" => ");
+                    Some((value, *child_depth))
+                } else {
+                    if *next != 0 {
+                        out.push(',');
+                    }
+                    *value_next = true;
+                    Some((key, *child_depth))
+                }
+            }
+            Self::NativeRecord {
+                fields,
+                next,
+                child_depth,
+            } => {
                 if let Some((field, value)) = fields.get(*next) {
                     if *next != 0 {
                         out.push(',');
@@ -501,7 +490,7 @@ impl<'a> RenderFrame<'a> {
                     erly_symbols::push_atom_name(out, field.as_str());
                     out.push_str(" = ");
                     *next += 1;
-                    Some(value)
+                    Some((value, *child_depth))
                 } else {
                     out.push('}');
                     None
@@ -511,24 +500,25 @@ impl<'a> RenderFrame<'a> {
     }
 }
 
-fn write_term_unlimited(
+fn write_term(
     out: &mut String,
     root: &Term,
+    depth: i32,
     mode: Mode<'_>,
 ) -> Result<(), super::IoLibError> {
-    if write_leaf(out, root, -1, mode)? {
+    if write_leaf(out, root, depth, mode)? {
         return Ok(());
     }
 
-    let Some(mut active) = begin_unlimited_compound(out, root, mode) else {
+    let Some(mut active) = begin_compound(out, root, depth, mode) else {
         return Ok(());
     };
     let mut parents = Vec::new();
 
     loop {
-        if let Some(child) = active.next_child(out) {
-            if !write_leaf(out, child, -1, mode)?
-                && let Some(child_frame) = begin_unlimited_compound(out, child, mode)
+        if let Some((child, depth)) = active.next_child(out) {
+            if !write_leaf(out, child, depth, mode)?
+                && let Some(child_frame) = begin_compound(out, child, depth, mode)
             {
                 parents.push(active);
                 active = child_frame;
@@ -541,22 +531,34 @@ fn write_term_unlimited(
     }
 }
 
-fn begin_unlimited_compound<'a>(
+fn begin_compound<'a>(
     out: &mut String,
     term: &'a Term,
+    depth: i32,
     mode: Mode<'_>,
 ) -> Option<RenderFrame<'a>> {
     match term {
         Term::Tuple(elements) => {
-            out.push('{');
             if elements.is_empty() {
-                out.push('}');
-                None
-            } else {
-                Some(RenderFrame::Tuple { elements, next: 0 })
+                out.push_str("{}");
+                return None;
             }
+            if depth == 1 {
+                out.push_str("{...}");
+                return None;
+            }
+            out.push('{');
+            Some(RenderFrame::Tuple {
+                elements,
+                next: 0,
+                depth,
+            })
         }
         Term::List { elements, tail } => {
+            if depth == 1 {
+                out.push_str("[...]");
+                return None;
+            }
             if let Mode::Print {
                 strings: true,
                 list_range,
@@ -572,22 +574,27 @@ fn begin_unlimited_compound<'a>(
             out.push('[');
             Some(RenderFrame::List {
                 elements,
-                tail,
+                tail: (!matches!(tail.as_ref(), Term::Nil)).then_some(tail.as_ref()),
                 next: 0,
-                tail_written: false,
+                depth,
             })
         }
         Term::Map(pairs) => {
             out.push_str("#{");
-            let entries = MapEntries::new(pairs, mode.sort_map_keys());
-            if entries.is_empty() {
+            let pretty = matches!(mode, Mode::Print { .. });
+            if pairs.is_empty() || depth == 1 {
+                if pretty && !pairs.is_empty() {
+                    out.push_str("...");
+                }
                 out.push('}');
                 return None;
             }
             Some(RenderFrame::Map {
-                entries,
+                entries: MapEntries::new(pairs, mode.sort_map_keys()),
                 next: 0,
-                phase: MapPhase::Key,
+                value_next: false,
+                child_depth: child_depth(depth),
+                pretty,
             })
         }
         Term::NativeRecord(record) => {
@@ -596,242 +603,18 @@ fn begin_unlimited_compound<'a>(
             out.push(':');
             erly_symbols::push_atom_name(out, record.name.as_str());
             out.push('{');
-            if record.fields.is_empty() {
-                out.push('}');
-                None
-            } else {
-                Some(RenderFrame::NativeRecord {
-                    fields: &record.fields,
-                    next: 0,
-                })
+            if depth == 1 {
+                out.push_str("...}");
+                return None;
             }
+            Some(RenderFrame::NativeRecord {
+                fields: &record.fields,
+                next: 0,
+                child_depth: child_depth(depth),
+            })
         }
         _ => unreachable!("leaf terms are rendered before compound traversal"),
     }
-}
-
-fn write_list(
-    out: &mut String,
-    elements: &[Term],
-    tail: &Term,
-    depth: i32,
-    mode: Mode<'_>,
-) -> Result<(), super::IoLibError> {
-    if depth == 1 {
-        out.push_str("[...]");
-        return Ok(());
-    }
-
-    // Print mode: printable-list detection. OTP's pretty path only treats a
-    // *proper* list (Nil tail) made of printable codepoints as a string.
-    if let Mode::Print {
-        strings: true,
-        list_range,
-        ..
-    } = mode
-        && matches!(tail, Term::Nil)
-        && elements_are_printable(elements, list_range)
-    {
-        write_quoted_terms(out, elements);
-        return Ok(());
-    }
-
-    out.push('[');
-    let mut d = depth;
-    for (i, el) in elements.iter().enumerate() {
-        if d == 1 {
-            // OTP's write_tail prints "|..." when depth runs out mid-list.
-            out.push_str("|...");
-            out.push(']');
-            return Ok(());
-        }
-        if i > 0 {
-            out.push(',');
-        }
-        write_term(out, el, d - 1, mode)?;
-        d -= 1;
-    }
-    // Improper tail.
-    if !matches!(tail, Term::Nil) {
-        if d == 1 {
-            out.push_str("|...");
-        } else {
-            out.push('|');
-            write_term(out, tail, d - 1, mode)?;
-        }
-    }
-    out.push(']');
-    Ok(())
-}
-
-fn write_tuple(
-    out: &mut String,
-    elems: &[Term],
-    depth: i32,
-    mode: Mode<'_>,
-) -> Result<(), super::IoLibError> {
-    if elems.is_empty() {
-        out.push_str("{}");
-        return Ok(());
-    }
-    if depth == 1 {
-        out.push_str("{...}");
-        return Ok(());
-    }
-    out.push('{');
-    let mut d = depth;
-    for (i, el) in elems.iter().enumerate() {
-        if d == 1 {
-            out.push_str(",...");
-            out.push('}');
-            return Ok(());
-        }
-        if i > 0 {
-            out.push(',');
-        }
-        write_term(out, el, d - 1, mode)?;
-        d -= 1;
-    }
-    out.push('}');
-    Ok(())
-}
-
-fn write_map(
-    out: &mut String,
-    pairs: &[(Term, Term)],
-    depth: i32,
-    mode: Mode<'_>,
-) -> Result<(), super::IoLibError> {
-    if matches!(mode, Mode::Print { .. }) {
-        return write_print_map(out, pairs, depth, mode);
-    }
-
-    if pairs.is_empty() {
-        out.push_str("#{}");
-        return Ok(());
-    }
-    if depth == 1 {
-        // OTP write_map: `write_map(_, 1, ...) -> "#{}"`.
-        out.push_str("#{}");
-        return Ok(());
-    }
-    // Mirrors OTP's write_map/4 + write_map_body/5:
-    // - D0 = D - 1 is the depth at which each key/value is rendered.
-    // - The first pair is rendered unconditionally (write_map renders it
-    //   before entering write_map_body).
-    // - write_map_body decrements a counter from D0; when it reaches 1 it
-    //   emits ",..." and returns WITHOUT checking whether more pairs exist.
-    // - The counter is not re-initialised per pair: one shared countdown.
-    let d0 = depth - 1;
-    // Render order: under the `k` modifier (`maps_order => ordered`) the
-    // entries sort by key in Erlang standard term order via
-    // `crate::compare_terms`; otherwise they keep the `Term::Map`
-    // iteration order (OTP's default). A map holds at most one entry per
-    // key, so the sort needs no tie-break.
-    let ordered: Vec<&(Term, Term)> = if mode.sort_map_keys() {
-        let mut v: Vec<&(Term, Term)> = pairs.iter().collect();
-        v.sort_by(|a, b| crate::compare_terms(&a.0, &b.0));
-        v
-    } else {
-        pairs.iter().collect()
-    };
-    out.push_str("#{");
-    let (first, rest) = ordered.split_first().expect("non-empty checked above");
-    write_term(out, &first.0, d0, mode)?;
-    out.push_str(" => ");
-    write_term(out, &first.1, d0, mode)?;
-    let mut d = d0;
-    for entry in rest {
-        if d == 1 {
-            // Depth counter hit 1: OTP write_map_body emits ",...".
-            // OTP checks the counter BEFORE the iterator, so ",..." is
-            // emitted regardless of whether more pairs remain.
-            out.push_str(",...");
-            out.push('}');
-            return Ok(());
-        }
-        out.push(',');
-        write_term(out, &entry.0, d0, mode)?;
-        out.push_str(" => ");
-        write_term(out, &entry.1, d0, mode)?;
-        d -= 1;
-    }
-    // OTP write_map_body checks D == 1 before maps:next/1, so ",...}" is
-    // emitted even when there are no further pairs (the counter ran out
-    // concurrently with the last pair).
-    if d == 1 {
-        out.push_str(",...");
-    }
-    out.push('}');
-    Ok(())
-}
-
-/// `io_lib_pretty:print_length_map/7` and `print_length_map_pairs/8`.
-///
-/// Pretty maps differ subtly from `io_lib:write` maps: the iterator is
-/// checked for exhaustion before the depth countdown. A one-pair map at
-/// depth 2 is therefore complete, while a second pair at that same depth is
-/// replaced by `...`.
-fn write_print_map(
-    out: &mut String,
-    pairs: &[(Term, Term)],
-    depth: i32,
-    mode: Mode<'_>,
-) -> Result<(), super::IoLibError> {
-    out.push_str("#{");
-    let entries = MapEntries::new(pairs, mode.sort_map_keys());
-    let child_depth = depth - 1;
-    let mut index = 0usize;
-    let mut remaining = depth;
-
-    loop {
-        let Some((key, value)) = entries.get(index) else {
-            out.push('}');
-            return Ok(());
-        };
-        if remaining == 1 {
-            if index != 0 {
-                out.push(',');
-            }
-            out.push_str("...}");
-            return Ok(());
-        }
-        if index != 0 {
-            out.push(',');
-        }
-        write_term(out, key, child_depth, mode)?;
-        out.push_str(" => ");
-        write_term(out, value, child_depth, mode)?;
-        index += 1;
-        remaining -= 1;
-    }
-}
-
-fn write_native_record(
-    out: &mut String,
-    rec: &crate::NativeRecord,
-    depth: i32,
-    mode: Mode<'_>,
-) -> Result<(), super::IoLibError> {
-    out.push('#');
-    erly_symbols::push_atom_name(out, rec.module.as_str());
-    out.push(':');
-    erly_symbols::push_atom_name(out, rec.name.as_str());
-    out.push('{');
-    if depth == 1 {
-        out.push_str("...}");
-        return Ok(());
-    }
-    for (i, (field, value)) in rec.fields.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        erly_symbols::push_atom_name(out, field.as_str());
-        out.push_str(" = ");
-        write_term(out, value, depth - 1, mode)?;
-    }
-    out.push('}');
-    Ok(())
 }
 
 /// OTP `io_lib_pretty`'s `?CHARS`: printable binary bytes made visible by

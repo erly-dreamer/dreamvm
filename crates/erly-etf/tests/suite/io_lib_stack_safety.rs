@@ -152,3 +152,20 @@ fn million_element_flat_tuple_uses_the_width_constant_fast_path() {
     assert!(rendered.starts_with("{7,7,7,7"));
     assert!(rendered.ends_with("7,7,7,7}"));
 }
+
+#[test]
+fn deep_finite_depth_uses_heap_continuations() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let term = wrap_mixed(Term::Atom(atom("leaf")), 8004);
+            assert_eq!(write_limited(&term, 20_000), write(&term));
+            assert_eq!(
+                format("~P", &[term.clone(), Term::Integer(20_000)]).unwrap(),
+                write(&term)
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
