@@ -480,14 +480,11 @@ fn beam_decode_named_map_fields(
     let mut stmts = Vec::with_capacity(named.len() + 1);
     let mut field_inits = Vec::with_capacity(named.len());
 
-    // Ensure non-maps fail even on a 0-field `{}` map struct!
+    // Ensure non-maps fail on a 0-field `{}` map struct without allocating a
+    // synthetic atom-key probe or inline cache.
     if named.is_empty() {
         stmts.push(quote! {
-            static __EMPTY_CHECK_KEY: dreamvm_nif::__private::CachedAtomKey =
-                dreamvm_nif::__private::CachedAtomKey::new("ok");
-            static __EMPTY_CHECK_IC: dreamvm_nif::__private::FlatMapFieldCache =
-                dreamvm_nif::__private::FlatMapFieldCache::new();
-            let _ = __dec.get_cached_map_field(#map_var, &__EMPTY_CHECK_KEY, &__EMPTY_CHECK_IC)?;
+            __dec.ensure_map(#map_var)?;
         });
     }
 

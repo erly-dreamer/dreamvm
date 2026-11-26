@@ -13,12 +13,13 @@ use dreamvm_core_bif::RegionOwnerBifExt;
 use dreamvm_core_heap::binary::{alloc_binary_raw, offheap_buffer_ptr};
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
-use dreamvm_core_heap::region::RegionOwner;
+use dreamvm_core_heap::region::{BinBacking, RegionOwner};
 use dreamvm_core_word::{AtomTable, RawWord, SMALL_MAX, SMALL_MIN};
 use dreamvm_nif::{
     BeamDecode, BeamEncode, BigInt, Bytes, CoreDecodeError, FlatMapFieldCache, HeapMutSink,
-    NifResource, Resource, TurnByteScratch, TurnDecoder, beam_decode_struct_ic_probe,
-    beam_encode_tuple_probe, encode_inline_or_slab, encode_to_bif_ctx,
+    NifResource, OwnedTerm, Resource, TermSink, TurnByteScratch, TurnDecoder,
+    beam_decode_struct_ic_probe, beam_encode_tuple_probe, encode_inline_or_slab, encode_to_bif_ctx,
+    encode_to_detached_slab,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResource};
 use erly_symbols::Atom;
@@ -386,4 +387,148 @@ fn inline_words_budget_detached_slab_enums_hamt_fallback_and_resources() {
             );
         })
         .unwrap();
+}
+
+#[test]
+fn result_payload_decode_error_records_tuple_index() {
+    // `{ok, nope}` into `Result<u64, String>`: the failing payload sits at
+    // tuple index 1, and a detailed decode must locate it.
+    let term =
+        OwnedTerm::encode(&(Atom::known("ok"), Atom::known("nope"))).expect("encode {ok, nope}");
+    let failure = term
+        .decode_detailed::<Result<u64, String>>()
+        .expect_err("payload shape mismatch");
+    assert_eq!(failure.path(), "[1]");
+    assert_eq!(failure.observed, "atom 'nope'");
+    assert_eq!(
+        failure.error,
+        CoreDecodeError::WrongType {
+            expected: "u64",
+            actual: "atom",
+        }
+    );
+    // The retained term still fallback-decodes at the boundary.
+    let raw: (Atom, Atom) = failure.fallback_decode().expect("fallback decode");
+    assert_eq!(raw.0, Atom::known("ok"));
+    assert_eq!(raw.1, Atom::known("nope"));
+}
+
+#[test]
+fn fixed_array_decode_bounds_element_work_by_extent() {
+    // `[1, 2, x]` into `[u64; 2]` decodes at most 2 elements and diagnoses the
+    // length mismatch without decoding `x`, while `[1, 2, 3 | 9]` preserves
+    // improper-list precedence and `[x]` preserves `[0]` element diagnostics.
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut region = RegionOwner::with_capacity(128, 8);
+    let (overlong, improper, bad_first) = region
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, &atoms);
+            let x = sink.intern_atom_str("x")?;
+            let three = sink.write_cons(x, RawWord::nil())?;
+            let two = sink.write_cons(RawWord::small(2), three)?;
+            let overlong = sink.write_cons(RawWord::small(1), two)?;
+
+            let imp3 = sink.write_cons(RawWord::small(3), RawWord::small(9))?;
+            let imp2 = sink.write_cons(RawWord::small(2), imp3)?;
+            let improper = sink.write_cons(RawWord::small(1), imp2)?;
+
+            let bad_first = sink.write_cons(x, RawWord::nil())?;
+            Ok::<_, dreamvm_nif::CoreEncodeError>((overlong, improper, bad_first))
+        })
+        .unwrap()
+        .0
+        .expect("build fixed-array test lists");
+    region
+        .with_turn_read(overlong, |read, bw| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms, &scratch);
+            assert_eq!(
+                dec.decode::<[u64; 2]>(bw).unwrap_err(),
+                CoreDecodeError::WrongType {
+                    expected: "fixed-length list",
+                    actual: "list of different length",
+                }
+            );
+            assert_eq!(
+                dec.decode::<[u64; 2]>(dreamvm_core_word::BrandWord::from_raw_unchecked_brand(
+                    improper
+                ))
+                .unwrap_err(),
+                CoreDecodeError::WrongType {
+                    expected: "proper list",
+                    actual: "integer",
+                }
+            );
+            assert_eq!(
+                dec.decode::<[u64; 2]>(dreamvm_core_word::BrandWord::from_raw_unchecked_brand(
+                    bad_first
+                ))
+                .unwrap_err(),
+                CoreDecodeError::WrongType {
+                    expected: "u64",
+                    actual: "atom",
+                }
+            );
+            assert_eq!(
+                dec.decode::<[u64; 2]>(dreamvm_core_word::BrandWord::from_raw_unchecked_brand(
+                    RawWord::small(7)
+                ))
+                .unwrap_err(),
+                CoreDecodeError::WrongType {
+                    expected: "proper list",
+                    actual: "integer",
+                }
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn detached_copies_share_exact_refc_backing() {
+    // Decoding a >64 B refc-binary root into an `OwnedTerm` and re-encoding it
+    // across atom tables must reuse the source `Arc` backing in both detached
+    // copies instead of re-copying the bytes into a fresh `TrackedBinBox`.
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let large: Vec<u8> = (0..200_u8).map(|i| i.wrapping_mul(7)).collect();
+    let mut region = RegionOwner::with_capacity(512, 8);
+    let bin = region
+        .with_heap_mut(|hm| alloc_binary_raw(hm, &large))
+        .unwrap()
+        .0;
+    let src_arc = region
+        .bins
+        .slots
+        .iter()
+        .find_map(|slot| match slot.backing.as_ref()? {
+            BinBacking::Shared(arc) => Some(Arc::clone(arc)),
+            BinBacking::Writable(_) => None,
+        })
+        .expect("alloc_binary_raw >64B backs a shared refc bin");
+
+    let decoded: OwnedTerm = region
+        .with_turn_read(bin, |read, bw| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms, &scratch).with_vm_arcs(&atoms, None, None);
+            dec.decode(bw)
+        })
+        .unwrap()
+        .expect("decode binary root into OwnedTerm");
+
+    let other_atoms = Arc::new(AtomTable::with_bootstrap());
+    let reslab =
+        encode_to_detached_slab(&decoded, other_atoms, None).expect("re-encode across atom tables");
+    let shared = reslab
+        .bins
+        .slots
+        .iter()
+        .find_map(|slot| match slot.backing.as_ref()? {
+            BinBacking::Shared(arc) => Some(Arc::clone(arc)),
+            BinBacking::Writable(_) => None,
+        })
+        .expect("re-encoded slab retains the refc bin");
+    assert_eq!(shared.as_ref().as_ref(), &large[..]);
+    assert!(
+        Arc::ptr_eq(&shared, &src_arc),
+        "exact refc backing must be shared across detached copies, not re-copied"
+    );
 }

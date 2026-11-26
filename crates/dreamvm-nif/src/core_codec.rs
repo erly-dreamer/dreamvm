@@ -53,8 +53,8 @@ use dreamvm_core_heap::flatmap::{
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
-    BinBacking, HeaderLayout, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TurnRead,
-    alloc_tracked_bin_box, decode_header_layout, pack_bytes_le_into_slice,
+    BinBacking, HeaderLayout, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TrackedBinBox,
+    TurnRead, alloc_tracked_bin_box, decode_header_layout, pack_bytes_le_into_slice,
 };
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
 use dreamvm_core_word::erly_bridge::{
@@ -920,6 +920,16 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
                 actual: describe_word_kind(self.read, word),
             }),
         }
+    }
+
+    /// Reject `word` unless it is a BEAM map (`HDR_FLATMAP` or `HDR_HAMT_NODE`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError::WrongType`] if `word` is not a BEAM map.
+    #[inline]
+    pub fn ensure_map(&self, word: BrandWord<'turn>) -> Result<(), CoreDecodeError> {
+        ensure_is_map(self.read, word)
     }
 
     /// Look up an atom-keyed map field using `atom_key` and `ic`, returning
@@ -4924,11 +4934,16 @@ fn copy_turn_read_to_slab_remapped(
         if layout.marks_refc_bin {
             let byte_len = RawWord::header_payload(hdr);
             let src_bin_id = obj.get(1).ok_or(CoreEncodeError::SystemLimit)?.0 as u32;
-            let bytes = read
-                .bins()
-                .get_slice(src_bin_id, byte_len)
-                .ok_or(CoreEncodeError::SystemLimit)?;
-            let new_bin_id = owner.bins.alloc_shared_bytes(bytes);
+            let new_bin_id = match shared_exact_backing(read.bins(), src_bin_id, byte_len) {
+                Some(shared) => owner.bins.alloc_shared_arc(shared),
+                None => {
+                    let bytes = read
+                        .bins()
+                        .get_slice(src_bin_id, byte_len)
+                        .ok_or(CoreEncodeError::SystemLimit)?;
+                    owner.bins.alloc_shared_bytes(bytes)
+                }
+            };
             owner.young[dst + 1] = RawWord(u64::from(new_bin_id));
         }
         if let Some(traced) = traced_override {
@@ -5161,11 +5176,16 @@ fn copy_turn_read_to_slab(
             if layout.marks_refc_bin {
                 let byte_len = RawWord::header_payload(hdr);
                 let src_bin_id = obj.get(1).ok_or(CoreEncodeError::SystemLimit)?.0 as u32;
-                let bytes = read
-                    .bins()
-                    .get_slice(src_bin_id, byte_len)
-                    .ok_or(CoreEncodeError::SystemLimit)?;
-                let new_bin_id = owner.bins.alloc_shared_bytes(bytes);
+                let new_bin_id = match shared_exact_backing(read.bins(), src_bin_id, byte_len) {
+                    Some(shared) => owner.bins.alloc_shared_arc(shared),
+                    None => {
+                        let bytes = read
+                            .bins()
+                            .get_slice(src_bin_id, byte_len)
+                            .ok_or(CoreEncodeError::SystemLimit)?;
+                        owner.bins.alloc_shared_bytes(bytes)
+                    }
+                };
                 owner.young[dst + 1] = RawWord(u64::from(new_bin_id));
             }
             let new_w = RawWord::direct(tag, dreamvm_core_word::SPACE_YOUNG, dst);
@@ -5194,6 +5214,21 @@ fn copy_turn_read_to_slab(
     }
 
     owner_into_detached_slab(owner, dst_root)
+}
+
+/// Clone the source binary's shared immutable backing when it exactly covers
+/// `byte_len`, so a detached copy reuses the source allocation instead of
+/// re-copying its bytes. `None` for writable buffers, which a writer may still
+/// mutate, and for non-exact sub-ranges.
+fn shared_exact_backing(
+    bins: &OffHeapBinTable,
+    bin_id: u32,
+    byte_len: usize,
+) -> Option<Arc<TrackedBinBox>> {
+    match bins.slots.get(bin_id as usize)?.backing.as_ref()? {
+        BinBacking::Shared(arc) if byte_len == arc.len() => Some(Arc::clone(arc)),
+        _ => None,
+    }
 }
 
 /// Copies a decoded term into its own atom table and the codec's node table.
@@ -5482,8 +5517,14 @@ impl<'a, T: BeamDecode<'a>, E: BeamDecode<'a>> BeamDecode<'a> for Result<T, E> {
         let tag = dec.read.tuple_element_1based(word, 1).unwrap();
         let payload = dec.read.tuple_element_1based(word, 2).unwrap();
         match tag.as_atom() {
-            Some(ATOM_OK) => Ok(Ok(T::decode_beam(dec, payload)?)),
-            Some(ATOM_ERROR) => Ok(Err(E::decode_beam(dec, payload)?)),
+            Some(ATOM_OK) => {
+                Ok(Ok(T::decode_beam(dec, payload)
+                    .map_err(|e| dec.record_index_err(1, payload, e))?))
+            }
+            Some(ATOM_ERROR) => {
+                Ok(Err(E::decode_beam(dec, payload)
+                    .map_err(|e| dec.record_index_err(1, payload, e))?))
+            }
             _ => Err(CoreDecodeError::WrongType {
                 expected: "{ok, V} or {error, E}",
                 actual: "2-tuple with unknown tag",
@@ -5548,11 +5589,36 @@ impl<'a, T: BeamDecode<'a>, const N: usize> BeamDecode<'a> for [T; N] {
         dec: &TurnDecoder<'a, 'turn>,
         word: BrandWord<'turn>,
     ) -> Result<Self, CoreDecodeError> {
-        let vec = Vec::<T>::decode_beam(dec, word)?;
-        vec.try_into().map_err(|_| CoreDecodeError::WrongType {
-            expected: "fixed-length list",
-            actual: "list of different length",
-        })
+        // Single-pass bounded decode: decode at most `N` elements, then walk any
+        // remaining spine to preserve improper-list precedence before reporting a
+        // fixed-length mismatch.
+        let mut out = Vec::with_capacity(N);
+        let mut cur = word;
+        let mut overflow = false;
+        while let Some((head, tail)) = dec.read.as_cons(cur) {
+            if out.len() < N {
+                let idx = out.len();
+                out.push(
+                    T::decode_beam(dec, head).map_err(|e| dec.record_index_err(idx, head, e))?,
+                );
+            } else {
+                overflow = true;
+            }
+            cur = tail;
+        }
+        if !cur.raw().is_nil() {
+            return Err(CoreDecodeError::WrongType {
+                expected: "proper list",
+                actual: describe_word_kind(dec.read, cur),
+            });
+        }
+        if overflow || out.len() != N {
+            return Err(CoreDecodeError::WrongType {
+                expected: "fixed-length list",
+                actual: "list of different length",
+            });
+        }
+        Ok(out.try_into().unwrap_or_else(|_| unreachable!()))
     }
 }
 
