@@ -4,9 +4,11 @@
 %% Regenerates the pkix_constraints differential fixtures (the constraint /
 %% verify_fun / CRL probe DERs) using OTP's OWN test-cert generator
 %% (`public_key:pkix_test_data`-style `pubkey_cert:gen_test_certs/1` +
-%% hand-built CRLs over `#'TBSCertList'{}` records). NOTHING here hand-forges
-%% DER -- every cert is signed by `public_key:pkix_sign/2` and every CRL is
-%% encoded by `public_key:der_encode/2`; we only build OTP records.
+%% hand-built CRLs over `#'TBSCertList'{}` records). OTP signs every cert
+%% (`public_key:pkix_sign/2`) and encodes every CRL
+%% (`public_key:der_encode/2`); the one hand-fed byte string is the pre-encoded
+%% DER NULL body of `unknown_critical_ext/0`, which OTP's extension encoder
+%% embeds verbatim.
 %%
 %% WHY THIS EXISTS: the original fixtures were generated with the
 %% `pkix_test_data` default validity window (now-1d .. now+7d), so they expired
@@ -14,18 +16,21 @@
 %% `pubkey_cert:validate_time/3` (which reads `calendar:universal_time/0`
 %% directly -- there is NO validation-time option on
 %% `public_key:pkix_path_validation/3`) started firing first and masking the
-%% real constraint verdict. This generator pins a FAR-FUTURE validity window
-%% (2020-01-01 .. 2048-12-31, both UTCTime) so the differential probes assert
-%% the REAL constraint as-of a date when the certs are valid, deterministically,
-%% regardless of the wall clock.
+%% real constraint verdict. This generator pins a LONG finite validity window
+%% (2020-01-01 .. 2048-12-31, both UTCTime) and a matching far-future CRL
+%% `nextUpdate`, so the probes assert the REAL constraint whenever they run
+%% inside that window. The window and the freshness cutoff are finite: past
+%% 2048-12-31 these fixtures expire like any other cert.
 %%
-%% Run against the mise-pinned OTP 29.0.1:
-%%   .../erlang/29.0.1/bin/escript gen_pkix_fixtures.escript
-%% It writes the DERs into the directory it lives in and prints, for every
-%% case, the live OTP verdict -- which MUST equal the committed expectation in
-%% the corresponding `crates/dreamvm/tests/pkix_*_diff.rs` table. If a verdict
-%% does not match, the fixture is unfaithful: fix the generator, do not weaken
-%% the test.
+%% Run under the mise-pinned OTP (`mise.toml`; `mise exec -- escript
+%% gen_pkix_fixtures.escript` from this directory). The committed fixtures were
+%% generated when the workspace pinned OTP 29.0.1. The script writes the DERs
+%% into the directory it lives in and checks each live OTP verdict against the
+%% `Expected` value in its own `constraint_cases/1` and `crl_case/1` tables
+%% (mirrored in this directory's PROVENANCE.md); the former
+%% `crates/dreamvm/tests/pkix_*_diff.rs` consumer tables no longer exist in the
+%% tree. If a verdict does not match, the fixture is unfaithful: fix the
+%% generator, do not weaken the probe.
 
 -include_lib("public_key/include/public_key.hrl").
 
@@ -121,26 +126,27 @@ chain(RootOpts, IntermediateOptsList, PeerOpts) ->
     [RootDer | ChainDers] = Ordered,
     {RootDer, ChainDers}.
 
-%% The self-signed cert (issuer == subject) is the trust anchor.
+%% The self-issued cert (issuer == subject) is the trust anchor. This is a
+%% name check within the generated roster; it verifies no signature.
 find_root(Certs) ->
-    [Root] = [C || C <- Certs, is_self_signed(C)],
+    [Root] = [C || C <- Certs, is_self_issued(C)],
     Root.
 
-is_self_signed(Der) ->
+is_self_issued(Der) ->
     #'OTPCertificate'{tbsCertificate = #'OTPTBSCertificate'{issuer = I, subject = S}} =
         public_key:pkix_decode_cert(Der, otp),
     I =:= S.
 
 %% Walk issuer->subject from the root down to the leaf.
 order_chain(RootDer, Certs) ->
-    order_chain(RootDer, subject_of(RootDer), Certs -- [RootDer], [RootDer]).
+    order_chain(subject_of(RootDer), Certs -- [RootDer], [RootDer]).
 
-order_chain(_Prev, _PrevSubject, [], Acc) ->
+order_chain(_PrevSubject, [], Acc) ->
     lists:reverse(Acc);
-order_chain(_Prev, PrevSubject, Remaining, Acc) ->
+order_chain(PrevSubject, Remaining, Acc) ->
     case [C || C <- Remaining, issuer_of(C) =:= PrevSubject] of
         [Next] ->
-            order_chain(Next, subject_of(Next), Remaining -- [Next], [Next | Acc]);
+            order_chain(subject_of(Next), Remaining -- [Next], [Next | Acc]);
         Other ->
             error({ambiguous_or_broken_chain, length(Other)})
     end.
@@ -174,6 +180,8 @@ keyusage(no_certsign) ->
                  critical = false}.
 
 %% An unknown extension marked critical on the leaf -> unknown_critical_extension.
+%% The extnValue body is the one pre-encoded DER blob in this generator (a DER
+%% NULL); OTP's extension encoder embeds it verbatim in the signed cert.
 unknown_critical_ext() ->
     #'Extension'{extnID = {1, 3, 6, 1, 4, 1, 99999, 1},
                  extnValue = <<5, 0>>,            %% DER NULL as the octet body
