@@ -9,8 +9,8 @@
 //! - `region` (`#[forbid(unsafe_code)]`): `RegionOwner`, `TurnRead<'a, 'turn>`, `HeapMut<'a>`,
 //!   `OffHeapBinTable`, `bin_vheap`, `std::mem::DropGuard` transactional young allocation, and
 //!   4-phase Cheney copying Minor GC + `OverflowScratch` DAG relocation.
-//! - `flatmap` (`#[forbid(unsafe_code)]`): `FlatMap` + shared keys tuple, 100% safe SSE4.1 value-SIMD
-//!   atom scan (`find_atom_key_simd_sse41`), 1-slot `MapKeyIC`, and XMM `update_map_exact_raw`.
+//! - `flatmap` (`#[forbid(unsafe_code)]`): `FlatMap` with a shared keys tuple, chunked
+//!   atom lookup, and a single-slot `MapKeyIC`.
 //! - `hamt` (`#[forbid(unsafe_code)]`): Dual-bitmap 32-way CHAMP large-map trie (`datamap` +
 //!   `nodemap`, inline `(K, V)` pairs, zero `TAG_CONS` leaf cells) and `FlatMap(32) -> HAMT(33)`.
 //! - `portable_hash` (`#[forbid(unsafe_code)]`): Zero-copy `TurnReadHashSource` adapter onto

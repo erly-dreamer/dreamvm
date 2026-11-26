@@ -1,10 +1,8 @@
 //! Elixir struct and small map (`<= 32` keys) representation: as on OTP, a `FlatMap` is
 //! `[header, keys, V1..Vn]` where `keys` is an ordinary tuple (`{}` when empty) that map
-//! versions with the same key set share. The header carries the keys' flags. With:
-//! - 100% `#![forbid(unsafe_code)]` value-SIMD atom-key scan (`#[target_feature(enable = "sse2,sse4.1")]`
-//!   `_mm_cmpeq_epi64` + Rust `1.97` `u32::lowest_one()` + Rust `1.88` `[RawWord]::as_chunks::<2>()`),
-//! - 1-slot `MapKeyIC` (`~12–18` x86-64 instructions on IC hit), and
-//! - Pure-XMM (`4 × movups`) zero-key-copy `update_map_exact_raw`.
+//! versions with the same key set share. The header carries the keys' flags.
+//! Atom lookups use a chunked scan and can cache a key slot in `MapKeyIC`.
+//! Updating an existing value shares the keys tuple with the original map.
 
 use core::hint::cold_path;
 
