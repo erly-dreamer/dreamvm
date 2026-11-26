@@ -681,14 +681,16 @@ impl Insn {
         ((self.0 >> 8) & 0xFF) as u8
     }
 
+    /// First byte operand in the synthetic instruction layout.
     #[inline(always)]
     pub const fn a(self) -> usize {
-        ((self.0 >> 8) as usize) & 0xF
+        self.flags_u8() as usize
     }
 
+    /// Second byte operand in the synthetic instruction layout.
     #[inline(always)]
     pub const fn b(self) -> usize {
-        ((self.0 >> 16) as usize) & 0xF
+        self.b_u8() as usize
     }
 
     #[inline(always)]
@@ -696,9 +698,10 @@ impl Insn {
         ((self.0 >> 16) & 0xFF) as u8
     }
 
+    /// Third byte operand in the synthetic instruction layout.
     #[inline(always)]
     pub const fn c(self) -> usize {
-        ((self.0 >> 24) as usize) & 0xF
+        self.c_u8() as usize
     }
 
     #[inline(always)]
@@ -7460,6 +7463,15 @@ mod code_server_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_operands_preserve_full_register_indices() {
+        assert_eq!(Insn::load_small(255, 1).a(), 255);
+        let mov = Insn::mov(254, 253);
+        assert_eq!((mov.a(), mov.b()), (254, 253));
+        let add = Insn::add_small(252, 251, 250);
+        assert_eq!((add.a(), add.b(), add.c()), (252, 251, 250));
+    }
 
     #[test]
     fn export_entry_active_retains_loaded_exports_and_staged_stubs() {
