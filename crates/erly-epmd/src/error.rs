@@ -5,15 +5,12 @@ use std::fmt;
 /// Whether a [`EpmdError::NameLengthExceeded`] was triggered by the
 /// byte-length cap or the character-count cap.
 ///
-/// OTP's daemon applies both caps independently: byte length must be
-/// <= 1020 (MAXSYMLEN) and character count must be <= 255
-/// (`verify_utf8`). The unit field lets callers and Display distinguish
-/// which cap fired.
+/// The error carries the limit for the operation that rejected the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameLimitKind {
     /// The name's byte length exceeded the 1020-byte (MAXSYMLEN) cap.
     Bytes,
-    /// The name's Unicode character count exceeded the 255-code-point cap.
+    /// The name's Unicode code-point count exceeded the operation's cap.
     Chars,
 }
 
@@ -52,17 +49,15 @@ pub enum EpmdError {
         /// The tag byte that was actually present.
         got: u8,
     },
-    /// The request builder rejected a node name that exceeded one of the
-    /// daemon's two-tier length caps.
+    /// The encoder rejected a node name that exceeded a length limit.
     ///
-    /// The `kind` field indicates whether the byte-length cap (1020
-    /// bytes, MAXSYMLEN) or the character-count cap (255 Unicode code
-    /// points, `verify_utf8`) was exceeded.
+    /// The `kind` field distinguishes byte length from Unicode
+    /// character count. The `max` field carries the applicable limit.
     ///
     /// Reference: `epmd_srv.c:1378-1380` (byte cap on `ALIVE2_REQ`);
     /// `epmd_srv.c:870` (byte cap on `PORT_PLEASE2_REQ`); `verify_utf8`
-    /// in the daemon (character cap). Rejected at encode time so a bad
-    /// input never reaches the wire.
+    /// in the daemon (character cap). The PORT2 response encoder checks
+    /// the width of the wire length field.
     NameLengthExceeded {
         /// Which cap was exceeded: bytes or characters.
         kind: NameLimitKind,
@@ -107,7 +102,8 @@ pub enum EpmdError {
     /// (`erl_epmd.erl:697`); this crate surfaces them so regressions in
     /// the format are visible to callers.
     MalformedNamesLine {
-        /// The malformed line text.
+        /// Up to 128 bytes of the malformed line, ending in `...` when
+        /// truncated at a UTF-8 character boundary.
         line: String,
     },
     /// The kill reply was neither `b"OK"` nor `b"NO"`.
@@ -139,17 +135,13 @@ pub enum EpmdError {
     /// `ALIVE2_REQ` with `bsize <= 13` (zero-length name). Rejected at
     /// encode time so a bad input never reaches the wire.
     EmptyNodeName,
-    /// The encoder rejected a `RegisterRequest` because `extra` exceeded
-    /// the daemon's MAXSYMLEN (1020 bytes; `epmd_int.h:262`).
-    ///
-    /// The daemon's `node_reg2` rejects `extralen > MAXSYMLEN` and returns
-    /// a generic rejection (`creation=99, result=1`) indistinguishable from
-    /// a duplicate-name error. Rejected at encode time so the opaque
-    /// daemon rejection is never observed.
+    /// The encoder rejected an `extra` field that exceeded its byte limit.
+    /// ALIVE2 requests use the daemon's MAXSYMLEN limit of 1020 bytes.
+    /// PORT2 responses use the width of the wire length field.
     ExtraLengthExceeded {
         /// The byte length of the rejected `extra` field.
         len: usize,
-        /// The maximum permitted byte length (1020).
+        /// The maximum permitted byte length.
         max: usize,
     },
 }

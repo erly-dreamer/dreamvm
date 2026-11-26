@@ -822,7 +822,7 @@ async fn names_mismatch_never_reads_body() {
     // Tight reply deadline: with the fix the client returns EpmdPortMismatch
     // long before this; without the fix read_to_eof times out and surfaces
     // Timeout { Read }.
-    let client = EpmdClient::with_reply_timeout(server_addr, Duration::from_millis(300));
+    let client = EpmdClient::with_timeout(server_addr, Duration::from_millis(300));
     let err = client.names().await.expect_err("mismatch should fail");
     // Release the harness thread.
     let _ = tx.send(());
@@ -839,25 +839,24 @@ async fn names_mismatch_never_reads_body() {
 // Timeout: read timeout fires when daemon accepts but never replies
 // ---------------------------------------------------------------------------
 
-/// Display smoke test for both `TimeoutStage` variants. The real timeout
-/// path is exercised by [`port_please_read_timeout`] below.
+/// Check the stage name in the client timeout message.
 #[test]
 fn timeout_error_display_renders_stage() {
     use erly_epmd::tokio::TimeoutStage;
-    let e = erly_epmd::tokio::EpmdTokioError::Timeout {
-        stage: TimeoutStage::Connect,
-    };
-    assert!(e.to_string().contains("connect"), "wrong display: {e}");
-    let e = erly_epmd::tokio::EpmdTokioError::Timeout {
-        stage: TimeoutStage::Read,
-    };
-    assert!(e.to_string().contains("read"), "wrong display: {e}");
+    for (stage, name) in [
+        (TimeoutStage::Connect, "connect"),
+        (TimeoutStage::Write, "write"),
+        (TimeoutStage::Read, "read"),
+    ] {
+        let error = EpmdTokioError::Timeout { stage };
+        assert_eq!(error.to_string(), format!("epmd {name} timed out"));
+    }
 }
 
 /// Drives the read-timeout path: the harness accepts the connection and
-/// reads the request, but holds the socket open without replying. Using a
-/// 50 ms deadline via the `with_reply_timeout` test hook, `port_please`
-/// surfaces `Timeout { Read }`.
+/// reads the request, then holds the socket open without replying. With
+/// `EpmdClient::with_timeout` set to 50 ms per stage, `port_please`
+/// returns `Timeout { Read }`.
 #[tokio::test]
 async fn port_please_read_timeout() {
     use erly_epmd::tokio::TimeoutStage;
@@ -879,7 +878,7 @@ async fn port_please_read_timeout() {
         std::thread::sleep(Duration::from_secs(2));
     });
 
-    let client = EpmdClient::with_reply_timeout(addr, Duration::from_millis(50));
+    let client = EpmdClient::with_timeout(addr, Duration::from_millis(50));
     let err = client.port_please("x").await.expect_err("should time out");
     assert!(
         matches!(

@@ -113,3 +113,29 @@ pub use types::{
     KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, PortResponse, Protocol,
     RegisterRequest, RegisterResponse,
 };
+
+// PORT2's fixed fields and two independently sized u16 fields.
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+const MAX_PORT_REPLY: usize = 14 + 2 * u16::MAX as usize;
+
+// NAMES has no length field. Leave room for 1024 maximum-width names and
+// their line framing, then cap accumulation independently of the daemon.
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+const MAX_NAMES_BODY: usize = 2 * 1024 * 1024;
+
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+fn append_reply_bytes(buf: &mut Vec<u8>, bytes: &[u8], limit: usize) -> std::io::Result<()> {
+    let needed = buf.len() + bytes.len();
+    if needed > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("EPMD reply exceeds the {limit}-byte limit"),
+        ));
+    }
+    if needed > buf.capacity() {
+        let capacity = (2 * buf.capacity()).max(needed).min(limit);
+        buf.reserve_exact(capacity - buf.len());
+    }
+    buf.extend_from_slice(bytes);
+    Ok(())
+}

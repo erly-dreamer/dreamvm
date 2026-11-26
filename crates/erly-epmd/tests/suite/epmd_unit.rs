@@ -889,9 +889,9 @@ fn decode_port_response_bad_tag() {
 
 #[test]
 fn decode_names_response_bad_utf8() {
-    // 4-byte EPMD port followed by an invalid UTF-8 byte sequence.
+    // 4-byte EPMD port followed by a complete line with invalid UTF-8.
     let mut buf: Vec<u8> = vec![0x00, 0x00, 0x11, 0x11];
-    buf.extend_from_slice(&[0xFF, 0xFE, 0x80]);
+    buf.extend_from_slice(&[0xFF, 0xFE, 0x80, b'\n']);
     let err = decode_names_response(&buf).expect_err("bad UTF-8 should fail");
     assert!(
         matches!(err, EpmdError::BadUtf8InResponse { .. }),
@@ -955,4 +955,30 @@ fn best_version_peer_low_equals_our_high() {
 fn dist_version_constants() {
     assert_eq!(OUR_DIST_LOW, 6);
     assert_eq!(OUR_DIST_HIGH, 6);
+}
+#[test]
+fn names_discards_unterminated_final_entry() {
+    let mut reply = 4369u32.to_be_bytes().to_vec();
+    reply.extend_from_slice(b"name complete at port 123\nname partial at port 456");
+    let decoded = erly_epmd::decode_names_response(&reply).unwrap();
+    assert_eq!(decoded.entries.len(), 1);
+    assert_eq!(decoded.entries[0].name, "complete");
+    reply.push(0xff);
+    assert_eq!(erly_epmd::decode_names_response(&reply).unwrap(), decoded);
+}
+
+#[test]
+fn malformed_names_line_keeps_only_a_utf8_prefix() {
+    let line = "é".repeat(1000);
+    let mut reply = 4369u32.to_be_bytes().to_vec();
+    reply.extend_from_slice(line.as_bytes());
+    reply.push(b'\n');
+    let Err(EpmdError::MalformedNamesLine { line: preview }) =
+        erly_epmd::decode_names_response(&reply)
+    else {
+        panic!("expected a malformed names line");
+    };
+    assert!(preview.ends_with("..."));
+    assert!(preview.len() <= 128);
+    assert!(line.starts_with(preview.trim_end_matches("...")));
 }

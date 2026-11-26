@@ -1,9 +1,8 @@
 //! EPMD response decoders.
 //!
 //! Each function takes a complete reply buffer (`&[u8]`) and returns a
-//! typed value. The adapter is responsible for reading until the daemon
-//! closes the socket (or until EOF for the one-shot transactions) and
-//! handing the full buffer in.
+//! typed value. Socket adapters read registration and kill replies to
+//! their fixed widths. Lookup and listing replies end at EOF.
 
 use crate::error::EpmdError;
 use crate::types::{
@@ -17,6 +16,17 @@ use crate::tags::{
     PORT2_RESP as TAG_PORT2_RESP,
 };
 
+pub(crate) fn register_reply_len(tag: u8) -> Result<usize, EpmdError> {
+    match tag {
+        TAG_ALIVE2_X_RESP => Ok(6),
+        TAG_ALIVE2_RESP => Ok(4),
+        got => Err(EpmdError::BadResponseTag {
+            expected: &[TAG_ALIVE2_X_RESP, TAG_ALIVE2_RESP],
+            got,
+        }),
+    }
+}
+
 /// Decode an `ALIVE2_X_RESP` (tag 118, 32-bit creation) or legacy
 /// `ALIVE2_RESP` (tag 121, 16-bit creation) reply into a
 /// `RegisterResponse`.
@@ -26,7 +36,8 @@ use crate::tags::{
 ///
 /// Returns `Err(EpmdError::Truncated)` if the buffer is too short,
 /// `Err(EpmdError::BadResponseTag)` if the leading tag is not 118 or
-/// 121.
+/// 121, and `Err(EpmdError::TrailingBytes)` if the buffer exceeds the
+/// reply width for its tag.
 ///
 /// Reference: `erts/epmd/src/epmd_srv.c:817-830` (daemon-side tag
 /// selection) and `lib/kernel/src/erl_epmd.erl:489-510`
@@ -41,59 +52,33 @@ pub fn decode_register_response(bytes: &[u8]) -> Result<RegisterResponse, EpmdEr
     }
 
     let tag = bytes[0];
-    match tag {
-        TAG_ALIVE2_X_RESP => {
-            // [tag:u8][result:u8][creation:u32] -- 6 bytes total.
-            // The daemon always writes replylen=6 regardless of accept/reject
-            // (epmd_srv.c:821-824).
-            if bytes.len() < 6 {
-                return Err(EpmdError::Truncated {
-                    needed: 6,
-                    got: bytes.len(),
-                });
-            }
-            if bytes.len() > 6 {
-                return Err(EpmdError::TrailingBytes {
-                    decoder: "ALIVE2_X_RESP",
-                    expected: 6,
-                    actual: bytes.len(),
-                });
-            }
-            let raw_result = bytes[1];
-            let creation = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
-            Ok(RegisterResponse {
-                raw_result,
-                creation,
-            })
-        }
-        TAG_ALIVE2_RESP => {
-            // [tag:u8][result:u8][creation:u16] -- 4 bytes total.
-            // The daemon always writes replylen=4 (epmd_srv.c:827-829).
-            if bytes.len() < 4 {
-                return Err(EpmdError::Truncated {
-                    needed: 4,
-                    got: bytes.len(),
-                });
-            }
-            if bytes.len() > 4 {
-                return Err(EpmdError::TrailingBytes {
-                    decoder: "ALIVE2_RESP",
-                    expected: 4,
-                    actual: bytes.len(),
-                });
-            }
-            let raw_result = bytes[1];
-            let creation = u32::from(u16::from_be_bytes([bytes[2], bytes[3]]));
-            Ok(RegisterResponse {
-                raw_result,
-                creation,
-            })
-        }
-        got => Err(EpmdError::BadResponseTag {
-            expected: &[TAG_ALIVE2_X_RESP, TAG_ALIVE2_RESP],
-            got,
-        }),
+    let expected = register_reply_len(tag)?;
+    if bytes.len() < expected {
+        return Err(EpmdError::Truncated {
+            needed: expected,
+            got: bytes.len(),
+        });
     }
+    if bytes.len() > expected {
+        return Err(EpmdError::TrailingBytes {
+            decoder: if tag == TAG_ALIVE2_X_RESP {
+                "ALIVE2_X_RESP"
+            } else {
+                "ALIVE2_RESP"
+            },
+            expected,
+            actual: bytes.len(),
+        });
+    }
+    let creation = if tag == TAG_ALIVE2_X_RESP {
+        u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]])
+    } else {
+        u32::from(u16::from_be_bytes([bytes[2], bytes[3]]))
+    };
+    Ok(RegisterResponse {
+        raw_result: bytes[1],
+        creation,
+    })
 }
 
 /// Decode a `PORT2_RESP` (tag 119) into a `PortResponse`.
@@ -104,7 +89,9 @@ pub fn decode_register_response(bytes: &[u8]) -> Result<RegisterResponse, EpmdEr
 /// Returns `Err(EpmdError::Truncated)` if the buffer is too short,
 /// `Err(EpmdError::BadResponseTag)` if the leading tag is not 119,
 /// `Err(EpmdError::BadUtf8InResponse)` if the node name field is not
-/// valid UTF-8.
+/// valid UTF-8, `Err(EpmdError::TrailingBytes)` if bytes follow the
+/// reply, or `Err(EpmdError::UnknownNodeType)` /
+/// `Err(EpmdError::UnknownProtocol)` for unsupported field values.
 ///
 /// Reference: `erts/epmd/src/epmd_srv.c:875-907`.
 pub fn decode_port_response(bytes: &[u8]) -> Result<PortResponse, EpmdError> {
@@ -169,8 +156,7 @@ pub fn decode_port_response(bytes: &[u8]) -> Result<PortResponse, EpmdError> {
     }
 
     let name = std::str::from_utf8(&bytes[name_start..name_end])
-        .map_err(|source| EpmdError::BadUtf8InResponse { source })?
-        .to_owned();
+        .map_err(|source| EpmdError::BadUtf8InResponse { source })?;
 
     let elen = u16::from_be_bytes([bytes[name_end], bytes[name_end + 1]]) as usize;
     let extra_start = name_end + 2;
@@ -190,8 +176,6 @@ pub fn decode_port_response(bytes: &[u8]) -> Result<PortResponse, EpmdError> {
         });
     }
 
-    let extra = bytes[extra_start..extra_end].to_vec();
-
     // Decode NodeType and Protocol via TryFrom<u8>.
     let node_type = NodeType::try_from(nodetype_byte)?;
     let protocol = Protocol::try_from(protocol_byte)?;
@@ -202,21 +186,21 @@ pub fn decode_port_response(bytes: &[u8]) -> Result<PortResponse, EpmdError> {
         protocol,
         highest_version,
         lowest_version,
-        name,
-        extra,
+        name: name.to_owned(),
+        extra: bytes[extra_start..extra_end].to_vec(),
     }))
 }
 
 /// Decode a `NAMES_RESP` reply into a `NamesResponse`.
 ///
 /// The reply starts with a 4-byte big-endian EPMD port number followed
-/// by zero or more `name <Name> at port <Port>\n` lines. Malformed
-/// lines surface as `Err(EpmdError::MalformedNamesLine)`.
+/// by zero or more `name <Name> at port <Port>\n` lines. An
+/// unterminated final fragment is discarded, as in OTP's `scan_line`.
 ///
 /// Returns `Err(EpmdError::Truncated)` if the buffer is shorter than
-/// 4 bytes, `Err(EpmdError::BadUtf8InResponse)` if the body is not
-/// valid UTF-8, `Err(EpmdError::MalformedNamesLine)` for any line that
-/// does not match the expected format.
+/// 4 bytes, `Err(EpmdError::BadUtf8InResponse)` for invalid UTF-8 in
+/// a complete line, or `Err(EpmdError::MalformedNamesLine)` for a
+/// nonempty complete line that does not match the expected format.
 ///
 /// Reference: the `parse_line` / `parse_name` loop at
 /// `lib/kernel/src/erl_epmd.erl:691-721`.
@@ -229,22 +213,32 @@ pub fn decode_names_response(bytes: &[u8]) -> Result<NamesResponse, EpmdError> {
     }
 
     let epmd_port = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    decode_names_body(epmd_port, &bytes[4..])
+}
 
-    // Remainder is zero or more `name <Name> at port <Port>\n` lines.
-    let rest = std::str::from_utf8(&bytes[4..])
+pub(crate) fn decode_names_body(epmd_port: u32, body: &[u8]) -> Result<NamesResponse, EpmdError> {
+    let complete_len = body
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |i| i + 1);
+    let rest = std::str::from_utf8(&body[..complete_len])
         .map_err(|source| EpmdError::BadUtf8InResponse { source })?;
 
     let mut entries = Vec::new();
-    for line in rest.split('\n') {
-        // Empty strings produced by trailing newlines, repeated newlines, or an
-        // entirely empty body are structural separators. Non-empty malformed
-        // lines still surface as typed errors below.
+    for line in rest.split_terminator('\n') {
         if line.is_empty() {
             continue;
         }
-        // Parse `name <Name> at port <Port>` per erl_epmd.erl:708-721.
-        // The line does not include the newline character (split consumed it).
-        let entry = parse_names_line(line)?;
+        let entry = parse_names_line(line).ok_or_else(|| {
+            const PREVIEW_BYTES: usize = 128;
+            let line = if line.len() <= PREVIEW_BYTES {
+                line.to_owned()
+            } else {
+                let end = line.floor_char_boundary(PREVIEW_BYTES - 3);
+                format!("{}...", &line[..end])
+            };
+            EpmdError::MalformedNamesLine { line }
+        })?;
         entries.push(entry);
     }
 
@@ -254,47 +248,13 @@ pub fn decode_names_response(bytes: &[u8]) -> Result<NamesResponse, EpmdError> {
 /// Parse a single line from a `NAMES_RESP` body.
 ///
 /// Expected format: `name <Name> at port <Port>` (no trailing newline;
-/// the caller strips newlines via split). Returns `MalformedNamesLine`
-/// for any deviation.
+/// the caller strips the delimiter). Returns `None` for any deviation.
 ///
 /// Reference: `erl_epmd.erl:708-726` (`parse_line` / `parse_name`).
-fn parse_names_line(line: &str) -> Result<NamesEntry, EpmdError> {
-    // Must start with "name ".
-    let rest = line
-        .strip_prefix("name ")
-        .ok_or_else(|| EpmdError::MalformedNamesLine {
-            line: line.to_owned(),
-        })?;
-
-    // Name is terminated by a space; the rest is " at port <Port>".
-    // parse_name in erl_epmd.erl scans until it hits a space character.
-    // Node names cannot contain spaces (EPMD rejects them at registration
-    // via `epmd_srv.c:807-811` and the validation in `node_reg2`), so
-    // first-space-terminates is unambiguous.
-    let space_pos = rest
-        .find(' ')
-        .ok_or_else(|| EpmdError::MalformedNamesLine {
-            line: line.to_owned(),
-        })?;
-
-    let name = &rest[..space_pos];
-    let after_name = &rest[space_pos..]; // includes the space before "at"
-
-    // after_name must be " at port <Port>".
-    let port_str =
-        after_name
-            .strip_prefix(" at port ")
-            .ok_or_else(|| EpmdError::MalformedNamesLine {
-                line: line.to_owned(),
-            })?;
-
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| EpmdError::MalformedNamesLine {
-            line: line.to_owned(),
-        })?;
-
-    Ok(NamesEntry {
+fn parse_names_line(line: &str) -> Option<NamesEntry> {
+    let (name, port) = line.strip_prefix("name ")?.split_once(' ')?;
+    let port = port.strip_prefix("at port ")?.parse().ok()?;
+    Some(NamesEntry {
         name: name.to_owned(),
         port,
     })
@@ -306,8 +266,8 @@ fn parse_names_line(line: &str) -> Result<NamesEntry, EpmdError> {
 /// `b"NO"` maps to `KillResponse::Refused`.
 ///
 /// Returns `Err(EpmdError::Truncated)` if the buffer is shorter than 2
-/// bytes, `Err(EpmdError::KillResponseUnknown)` for any other 2-byte
-/// sequence.
+/// bytes, `Err(EpmdError::TrailingBytes)` if it is longer, or
+/// `Err(EpmdError::KillResponseUnknown)` for an unrecognized 2-byte reply.
 ///
 /// Reference: `erts/epmd/src/epmd_srv.c:1018-1037`.
 pub fn decode_kill_response(bytes: &[u8]) -> Result<KillResponse, EpmdError> {

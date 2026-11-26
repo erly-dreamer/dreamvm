@@ -86,9 +86,10 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::decode::{decode_names_body, register_reply_len};
 use crate::{
-    decode_kill_response, decode_names_response, decode_port_response, decode_register_response,
-    encode_kill, encode_names, encode_port_please, encode_register,
+    MAX_NAMES_BODY, MAX_PORT_REPLY, append_reply_bytes, decode_kill_response, decode_port_response,
+    decode_register_response, encode_kill, encode_names, encode_port_please, encode_register,
 };
 
 // Re-export wire types so callers do not need to reach back to crate root
@@ -424,7 +425,7 @@ pub enum EpmdBlockingError {
     },
     /// EPMD rejected the registration (`raw_result != 0`).
     ///
-    /// There is no socket to return; the daemon closed the connection.
+    /// The client drops its socket when it returns this error.
     RegistrationRejected {
         /// The raw non-zero result byte from the registration response
         /// (`ALIVE2_X_RESP` tag 118 on OTP 23+; `ALIVE2_RESP` tag 121 on OTP 22
@@ -827,78 +828,66 @@ fn write_all(stream: &mut TcpStream, buf: &[u8]) -> Result<(), EpmdBlockingError
     })
 }
 
-/// Read exactly `n` bytes from `stream` into a new `Vec`.
+/// Fill the reply buffer. `stage` accounts for any prefix already read.
 ///
 /// Returns `Closed { BeforeReply }` if EOF or connection reset arrives before
 /// any bytes, `Closed { MidReply }` if it arrives after some bytes but before
-/// `n`.
-fn read_exact_n(stream: &mut TcpStream, n: usize) -> Result<Vec<u8>, EpmdBlockingError> {
-    let mut buf = vec![0u8; n];
-    let mut total = 0usize;
-    while total < n {
-        match stream.read(&mut buf[total..]) {
-            Ok(0) => {
-                return Err(EpmdBlockingError::Closed {
-                    stage: if total == 0 {
-                        CloseStage::BeforeReply
-                    } else {
-                        CloseStage::MidReply
-                    },
-                });
+/// the buffer is filled.
+fn read_reply_exact(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    mut stage: CloseStage,
+) -> Result<(), EpmdBlockingError> {
+    while !buf.is_empty() {
+        match stream.read(buf) {
+            Ok(0) => return Err(EpmdBlockingError::Closed { stage }),
+            Ok(k) => {
+                buf = &mut buf[k..];
+                stage = CloseStage::MidReply;
             }
-            Ok(k) => total += k,
             Err(e) if is_timeout_error(&e) => {
                 return Err(EpmdBlockingError::Timeout {
                     stage: TimeoutStage::Read,
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
-                return Err(EpmdBlockingError::Closed {
-                    stage: if total == 0 {
-                        CloseStage::BeforeReply
-                    } else {
-                        CloseStage::MidReply
-                    },
-                });
+                return Err(EpmdBlockingError::Closed { stage });
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(source) => return Err(EpmdBlockingError::Read { source }),
         }
     }
-    Ok(buf)
+    Ok(())
 }
 
-/// Read until EOF, accumulating all bytes.
-///
-/// Returns `Closed { BeforeReply }` if the first read returns 0 bytes or a
-/// connection reset before any data arrives.
-fn read_to_eof(stream: &mut TcpStream) -> Result<Vec<u8>, EpmdBlockingError> {
+/// Read a bounded reply body to EOF. `stage` accounts for a fixed header.
+fn read_to_eof(
+    stream: &mut impl Read,
+    limit: usize,
+    mut stage: CloseStage,
+) -> Result<Vec<u8>, EpmdBlockingError> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     loop {
         match stream.read(&mut tmp) {
-            Ok(0) => {
-                if buf.is_empty() {
-                    return Err(EpmdBlockingError::Closed {
-                        stage: CloseStage::BeforeReply,
-                    });
-                }
-                return Ok(buf);
+            Ok(0) if stage == CloseStage::BeforeReply => {
+                return Err(EpmdBlockingError::Closed { stage });
             }
-            Ok(k) => buf.extend_from_slice(&tmp[..k]),
+            Ok(0) => return Ok(buf),
+            Ok(k) => {
+                append_reply_bytes(&mut buf, &tmp[..k], limit)
+                    .map_err(|source| EpmdBlockingError::Read { source })?;
+                stage = CloseStage::MidReply;
+            }
             Err(e) if is_timeout_error(&e) => {
                 return Err(EpmdBlockingError::Timeout {
                     stage: TimeoutStage::Read,
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
-                // Peer reset the connection; treat as EOF.
-                if buf.is_empty() {
-                    return Err(EpmdBlockingError::Closed {
-                        stage: CloseStage::BeforeReply,
-                    });
-                }
-                return Ok(buf);
+                return Err(EpmdBlockingError::Closed { stage });
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(source) => return Err(EpmdBlockingError::Read { source }),
         }
     }
@@ -965,36 +954,13 @@ pub fn register(
     // Read the fixed-size reply. `decode_register_response` handles both
     // ALIVE2_X_RESP (6 bytes, tag 118) and ALIVE2_RESP (4 bytes, tag 121).
     // Peek at the first byte to determine which variant to expect.
-    let tag_byte = read_exact_n(&mut stream, 1)?;
-    let total = match tag_byte[0] {
-        118 => 6usize, // ALIVE2_X_RESP: tag(1) + result(1) + creation(4)
-        121 => 4usize, // ALIVE2_RESP:   tag(1) + result(1) + creation(2)
-        _ => {
-            return Err(EpmdBlockingError::Decode {
-                source: crate::EpmdError::BadResponseTag {
-                    expected: &[118, 121],
-                    got: tag_byte[0],
-                },
-            });
-        }
-    };
-    let mut reply = tag_byte;
-    // The tag byte was already received above, so if the daemon closes while
-    // we are reading the remainder, `read_exact_n` will report `BeforeReply`
-    // (it saw 0 bytes itself) -- but from register's perspective the daemon
-    // already sent 1 byte before closing, so the correct stage is `MidReply`.
-    let rest = read_exact_n(&mut stream, total - 1).map_err(|e| match e {
-        EpmdBlockingError::Closed {
-            stage: CloseStage::BeforeReply,
-        } => EpmdBlockingError::Closed {
-            stage: CloseStage::MidReply,
-        },
-        other => other,
-    })?;
-    reply.extend_from_slice(&rest);
-
-    let resp =
-        decode_register_response(&reply).map_err(|source| EpmdBlockingError::Decode { source })?;
+    let mut reply = [0; 6];
+    read_reply_exact(&mut stream, &mut reply[..1], CloseStage::BeforeReply)?;
+    let len =
+        register_reply_len(reply[0]).map_err(|source| EpmdBlockingError::Decode { source })?;
+    read_reply_exact(&mut stream, &mut reply[1..len], CloseStage::MidReply)?;
+    let resp = decode_register_response(&reply[..len])
+        .map_err(|source| EpmdBlockingError::Decode { source })?;
 
     finish_register(stream, resp, request)
 }
@@ -1022,6 +988,8 @@ fn finish_register(
 ///
 /// Opens a fresh connection to `host`, sends `PORT_PLEASE2_REQ`, reads until
 /// EOF (the daemon closes after replying), and decodes the response.
+/// Replies larger than the maximum PORT2 wire extent fail with an
+/// `InvalidData` read error.
 ///
 /// DNS resolution is bounded by `connect_timeout` (see [`ConnectOptions`]).
 pub fn port_please(
@@ -1036,14 +1004,15 @@ pub fn port_please(
     let frame = encode_port_please(name).map_err(|source| EpmdBlockingError::Encode { source })?;
     write_all(&mut stream, &frame)?;
 
-    let reply = read_to_eof(&mut stream)?;
+    let reply = read_to_eof(&mut stream, MAX_PORT_REPLY, CloseStage::BeforeReply)?;
     decode_port_response(&reply).map_err(|source| EpmdBlockingError::Decode { source })
 }
 
 /// List all nodes registered with the EPMD daemon at `host`.
 ///
 /// Opens a fresh connection, sends `NAMES_REQ`, reads until EOF, and
-/// decodes the response. The full buffer is parsed once EOF is reached.
+/// decodes the response. A body larger than 2 MiB fails with an
+/// `InvalidData` read error.
 ///
 /// DNS resolution is bounded by `connect_timeout` (see [`ConnectOptions`]).
 pub fn names(host: &str, options: &ConnectOptions) -> Result<NamesResponse, EpmdBlockingError> {
@@ -1059,8 +1028,9 @@ pub fn names(host: &str, options: &ConnectOptions) -> Result<NamesResponse, Epmd
     // erl_epmd.erl:660-671 (get_epmd_port() comparison) and closes the socket
     // immediately on mismatch, never reading the body. Matching that shape
     // avoids draining a potentially large body from a wrong-instance reply.
-    let header = read_exact_n(&mut stream, 4)?;
-    let epmd_port = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let mut header = [0; 4];
+    read_reply_exact(&mut stream, &mut header, CloseStage::BeforeReply)?;
+    let epmd_port = u32::from_be_bytes(header);
     if epmd_port != u32::from(options.port) {
         // Drop the stream: closes the socket without reading the body.
         drop(stream);
@@ -1070,20 +1040,8 @@ pub fn names(host: &str, options: &ConnectOptions) -> Result<NamesResponse, Epmd
         });
     }
 
-    // Header matches; drain the body and hand the full buffer to the decoder.
-    let body = match read_to_eof(&mut stream) {
-        Ok(body) => body,
-        // An empty NAMES_RESP body (zero registered nodes) is legal: the
-        // daemon closes immediately after the 4-byte header. read_to_eof
-        // returns Closed { BeforeReply } in that case; treat as empty body.
-        Err(EpmdBlockingError::Closed {
-            stage: CloseStage::BeforeReply,
-        }) => Vec::new(),
-        Err(e) => return Err(e),
-    };
-    let mut reply = header;
-    reply.extend_from_slice(&body);
-    decode_names_response(&reply).map_err(|source| EpmdBlockingError::Decode { source })
+    let body = read_to_eof(&mut stream, MAX_NAMES_BODY, CloseStage::MidReply)?;
+    decode_names_body(epmd_port, &body).map_err(|source| EpmdBlockingError::Decode { source })
 }
 
 /// Send a `KILL_REQ` to the EPMD daemon at `host`.
@@ -1101,8 +1059,48 @@ pub fn kill(host: &str, options: &ConnectOptions) -> Result<KillResponse, EpmdBl
     let frame = encode_kill();
     write_all(&mut stream, &frame)?;
 
-    let reply = read_exact_n(&mut stream, 2)?;
+    let mut reply = [0; 2];
+    read_reply_exact(&mut stream, &mut reply, CloseStage::BeforeReply)?;
     decode_kill_response(&reply).map_err(|source| EpmdBlockingError::Decode { source })
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn eof_reply_enforces_extent_and_distinguishes_reset() {
+        struct Reset;
+        impl Read for Reset {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+
+        for prefix in [b"".as_slice(), b"name x at port 123\n"] {
+            let mut complete = prefix;
+            assert_eq!(
+                read_to_eof(&mut complete, MAX_NAMES_BODY, CloseStage::MidReply).unwrap(),
+                prefix,
+            );
+            let mut stream = prefix.chain(Reset);
+            assert!(matches!(
+                read_to_eof(&mut stream, MAX_NAMES_BODY, CloseStage::MidReply),
+                Err(EpmdBlockingError::Closed {
+                    stage: CloseStage::MidReply
+                })
+            ));
+        }
+
+        let mut stream = io::repeat(0).take(MAX_PORT_REPLY as u64);
+        let reply = read_to_eof(&mut stream, MAX_PORT_REPLY, CloseStage::BeforeReply).unwrap();
+        assert_eq!(reply.len(), MAX_PORT_REPLY);
+        let mut stream = io::repeat(0).take(MAX_PORT_REPLY as u64 + 1);
+        assert!(matches!(
+            read_to_eof(&mut stream, MAX_PORT_REPLY, CloseStage::BeforeReply),
+            Err(EpmdBlockingError::Read { source }) if source.kind() == io::ErrorKind::InvalidData
+        ));
+    }
 }
 
 #[cfg(test)]

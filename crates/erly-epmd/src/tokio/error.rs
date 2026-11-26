@@ -25,6 +25,8 @@ impl std::fmt::Display for CloseStage {
 pub enum TimeoutStage {
     /// Timeout during TCP connect.
     Connect,
+    /// Timeout while writing the request.
+    Write,
     /// Timeout during socket read or EOF wait.
     Read,
 }
@@ -33,6 +35,7 @@ impl std::fmt::Display for TimeoutStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Connect => f.write_str("connect"),
+            Self::Write => f.write_str("write"),
             Self::Read => f.write_str("read"),
         }
     }
@@ -74,11 +77,8 @@ pub enum EpmdTokioError {
         stage: CloseStage,
     },
 
-    /// A deadline elapsed before the daemon responded.
-    ///
-    /// OTP's `erl_epmd.erl` installs a 10-second `after` clause on every
-    /// reply-wait receive (lines 514, 563, 586, 635). This crate applies the
-    /// same per-reply deadline to the TCP connect and every reply read.
+    /// The TCP connect, request write, or complete reply read exceeded
+    /// its deadline.
     #[error("epmd {stage} timed out")]
     Timeout {
         /// Which stage timed out.
@@ -99,7 +99,7 @@ pub enum EpmdTokioError {
 
     /// EPMD rejected the registration (`raw_result != 0`).
     ///
-    /// There is no socket to return; the daemon closed the connection.
+    /// The client drops its socket when it returns this error.
     #[error(
         "EPMD rejected registration (raw_result={raw_result}); \
          likely a duplicate node name"

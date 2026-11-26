@@ -12,83 +12,29 @@ use crate::types::RegisterRequest;
 use crate::tags::{ALIVE2_REQ as TAG_ALIVE2_REQ, KILL_REQ as TAG_KILL_REQ};
 use crate::tags::{NAMES_REQ as TAG_NAMES_REQ, PORT2_REQ as TAG_PORT2_REQ};
 
-/// Validate a node name for `ALIVE2_REQ` (register): reject empty names,
-/// names exceeding the daemon's two-tier length cap, and names containing
-/// NUL bytes.
-///
-/// OTP's daemon applies a two-tier check:
-/// (1) byte length <= 1020 (MAXSYMLEN = 255 * 4; 4-byte UTF-8 max for 255
-///     Unicode code points) -- `epmd_srv.c:1378-1380`.
-/// (2) character (code-point) count <= 255 -- `verify_utf8` called with the
-///     exact `namelen` (no tag byte), so the effective cap is 255.
-/// Empty names are rejected (`epmd_srv.c:771-775`; `bsize <= 13` path).
-fn validate_name_register(name: &str) -> Result<(), EpmdError> {
+/// Validate a client name against the operation's character cap and the
+/// shared MAXSYMLEN byte cap.
+fn validate_name(name: &str, max_chars: usize) -> Result<(), EpmdError> {
+    const MAX_BYTES: usize = 1020;
     if name.is_empty() {
         return Err(EpmdError::EmptyNodeName);
     }
-    let bytes = name.as_bytes();
-    let byte_len = bytes.len();
-    // Byte cap: 255 code points * 4 bytes each = 1020.
-    const MAX_BYTES: usize = 1020;
-    if byte_len > MAX_BYTES {
+    if name.len() > MAX_BYTES {
         return Err(EpmdError::NameLengthExceeded {
             kind: NameLimitKind::Bytes,
-            len: byte_len,
+            len: name.len(),
             max: MAX_BYTES,
         });
     }
-    // Character cap: 255 Unicode code points (ALIVE2_REQ passes exact namelen
-    // to verify_utf8; no off-by-one).
-    const MAX_CHARS: usize = 255;
     let char_count = name.chars().count();
-    if char_count > MAX_CHARS {
+    if char_count > max_chars {
         return Err(EpmdError::NameLengthExceeded {
             kind: NameLimitKind::Chars,
             len: char_count,
-            max: MAX_CHARS,
+            max: max_chars,
         });
     }
-    if let Some(position) = bytes.iter().position(|&b| b == 0) {
-        return Err(EpmdError::NameContainsNul { position });
-    }
-    Ok(())
-}
-
-/// Validate a node name for `PORT_PLEASE2_REQ`: same as `validate_name_register`
-/// except the character cap is 254, not 255.
-///
-/// The PORT2_REQ handler in `epmd_srv.c` does `name = &buf[1]` (skips the tag
-/// byte) but then calls `verify_utf8(name, bsize, 0)` passing `bsize` which
-/// still counts the tag byte.  `verify_utf8` returns `nsz = namelen + 1`
-/// because of the extra byte, and the guard `255 < nsz` rejects at 255 chars
-/// -- making the effective cap 254.  ALIVE2_REQ (epmd_srv.c:1378) passes the
-/// exact `namelen`, so its cap is correctly 255.
-fn validate_name_port_please(name: &str) -> Result<(), EpmdError> {
-    if name.is_empty() {
-        return Err(EpmdError::EmptyNodeName);
-    }
-    let bytes = name.as_bytes();
-    let byte_len = bytes.len();
-    const MAX_BYTES: usize = 1020;
-    if byte_len > MAX_BYTES {
-        return Err(EpmdError::NameLengthExceeded {
-            kind: NameLimitKind::Bytes,
-            len: byte_len,
-            max: MAX_BYTES,
-        });
-    }
-    // Character cap: 254 (effective cap for PORT_PLEASE2_REQ due to the
-    // tag-byte off-by-one in epmd_srv.c's verify_utf8 call).
-    const MAX_CHARS: usize = 254;
-    let char_count = name.chars().count();
-    if char_count > MAX_CHARS {
-        return Err(EpmdError::NameLengthExceeded {
-            kind: NameLimitKind::Chars,
-            len: char_count,
-            max: MAX_CHARS,
-        });
-    }
-    if let Some(position) = bytes.iter().position(|&b| b == 0) {
+    if let Some(position) = name.bytes().position(|b| b == 0) {
         return Err(EpmdError::NameContainsNul { position });
     }
     Ok(())
@@ -108,7 +54,7 @@ fn validate_name_port_please(name: &str) -> Result<(), EpmdError> {
 ///
 /// Reference: `lib/kernel/src/erl_epmd.erl:438-447`.
 pub fn encode_register(req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
-    validate_name_register(&req.name)?;
+    validate_name(&req.name, 255)?;
 
     // Validate extra against MAXSYMLEN (epmd_int.h:262). The daemon's
     // node_reg2 rejects extralen > MAXSYMLEN with a generic result=1 /
@@ -137,7 +83,7 @@ pub fn encode_register(req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
     let body_len = body_len_usize as u16;
 
     // After the body_len narrowing succeeds, both nlen and elen also fit
-    // in u16: nlen <= 1020 (validated by validate_name_register) and
+    // in u16: nlen <= 1020 (validated by validate_name) and
     // elen <= 1020 (validated by the MAX_EXTRA check above).
     let nlen = nlen_usize as u16;
     let elen = elen_usize as u16;
@@ -165,15 +111,14 @@ pub fn encode_register(req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
 /// Frame layout: 2-byte big-endian length prefix, tag byte 122, then
 /// the name as raw UTF-8 bytes (no NUL terminator on the wire).
 ///
-/// Returns `Err(EpmdError::NameLengthExceeded)` for names longer than
-/// 1020 bytes (MAXSYMLEN) or 254 characters (effective daemon cap for
-/// `PORT_PLEASE2_REQ`; see `validate_name_port_please` for the off-by-one
-/// reason), and `Err(EpmdError::NameContainsNul)` for names containing
-/// NUL bytes.
+/// Returns `Err(EpmdError::EmptyNodeName)` for an empty name,
+/// `Err(EpmdError::NameLengthExceeded)` above 1020 bytes or 254 Unicode
+/// code points, or `Err(EpmdError::NameContainsNul)` for embedded NUL.
 ///
-/// Reference: `erts/epmd/src/epmd_srv.c:845-872`.
+/// Reference: `erts/epmd/src/epmd_srv.c` (`PORT2_REQ` handler).
 pub fn encode_port_please(name: &str) -> Result<Vec<u8>, EpmdError> {
-    validate_name_port_please(name)?;
+    // OTP passes the request extent, including the tag, to verify_utf8.
+    validate_name(name, 254)?;
 
     let name_bytes = name.as_bytes();
     // Body length: tag(1) + name bytes.
