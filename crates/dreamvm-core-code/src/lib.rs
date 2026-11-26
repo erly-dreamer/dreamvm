@@ -139,6 +139,10 @@ pub const FAULT_BAD_CALL_FRAME: u32 = 106;
 pub const FAULT_BAD_BS_MATCH: u32 = 107;
 pub const FAULT_BAD_JUMP_TABLE: u32 = 108;
 pub const FAULT_UNCAUGHT_EXCEPTION: u32 = 109;
+/// An opcode the disassembler recognized but the loader has no lowering for
+/// executes as [`Opcode::BUnimplemented`], whose immediate carries the raw
+/// OTP opcode number; the loader also logs it. The interpreter and JIT fault
+/// with this fixed reason.
 pub const FAULT_UNIMPLEMENTED_BEAM_OP: u32 = 110;
 pub const FAULT_MAX_HEAP_KILLED: u32 = 111;
 
@@ -804,13 +808,19 @@ pub struct ExportIC {
 
 const _: () = assert!(core::mem::size_of::<ExportIC>() == 24);
 
+impl Default for ExportIC {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ExportIC {
     /// Byte offsets read by generated native code.
     pub const EPOCH_OFFSET: usize = core::mem::offset_of!(Self, cached_epoch);
     pub const RX_ENTRY_OFFSET: usize = core::mem::offset_of!(Self, target_rx_ptr);
     pub const MOD_AND_PC_OFFSET: usize = core::mem::offset_of!(Self, target_mod_and_pc);
 
-    pub const fn new(_mfa_packed: u64) -> Self {
+    pub const fn new() -> Self {
         Self {
             cached_epoch: AtomicU64::new(0),
             target_rx_ptr: AtomicU64::new(0),
@@ -906,6 +916,11 @@ pub const BIF_IC_PURE_BEAM: u64 = u64::MAX - 3;
 /// until the first call probes it.
 #[repr(C)]
 pub struct BifIC {
+    /// Preserved only for snapshot round-tripping: it is written at
+    /// construction, serialized, and never read during call resolution
+    /// (resolution reads [`BifSiteDesc`] and [`ExtCallDesc`]). The packed
+    /// `module << 32 | function << 8 | arity` layout overlaps for wide atom
+    /// ids, so the stored value is not a reliable decoded key.
     pub arity_and_name: u64,
     pub resolved_slot: AtomicU64,
 }
@@ -1398,6 +1413,9 @@ pub struct BifSiteDesc {
     pub mod_atom: u32,
     pub fun_atom: u32,
     pub arity: u8,
+    /// The producer's live-register count for GC, truncated to `u8`
+    /// (values the field cannot hold saturate). A consumer that tracks
+    /// fewer registers bounds the count to its own tracked window.
     pub live: u8,
     pub dst: Reg16,
     pub fail_pc: u32,
@@ -2666,7 +2684,7 @@ impl CodeModule {
             root_literals: alloc_code_slice(root_literals),
             jump_tables: jt,
             recv_markers: RecvMarkerTable::new(recv_markers),
-            export_ics: alloc_code_vec_with(0, |_| ExportIC::new(0)),
+            export_ics: alloc_code_vec_with(0, |_| ExportIC::new()),
             map_key_ics: alloc_code_vec_with(ic_count, |i| MapKeyIC::new(i as u32)),
             bif_ics: alloc_code_vec_with(0, |_| BifIC::new(0)),
             functions: alloc_code_slice(&[]),
@@ -2735,7 +2753,7 @@ impl CodeModule {
             &[],
             0,
         );
-        m.export_ics = alloc_code_vec_with(1, |_| ExportIC::new(0));
+        m.export_ics = alloc_code_vec_with(1, |_| ExportIC::new());
         m.bif_ics = alloc_code_vec_with(1, |_| BifIC::new(0));
         m.ext_calls = alloc_code_slice(&[ExtCallDesc {
             mod_atom,
@@ -2809,7 +2827,7 @@ impl CodeModule {
             root_literals: alloc_code_slice(&self.root_literals),
             jump_tables: clone_code_vec(&self.jump_tables),
             recv_markers: self.recv_markers.clone(),
-            export_ics: alloc_code_vec_with(self.export_ics.len(), |_| ExportIC::new(0)),
+            export_ics: alloc_code_vec_with(self.export_ics.len(), |_| ExportIC::new()),
             map_key_ics: alloc_code_vec_with(self.map_key_ics.len(), |i| {
                 MapKeyIC::new(self.map_key_ics[i].atom_idx as u32)
             }),
@@ -3627,7 +3645,7 @@ impl CodeModule {
             root_literals: self.root_literals.clone(),
             jump_tables: self.jump_tables.clone(),
             recv_markers: self.recv_markers.clone(),
-            export_ics: alloc_code_vec_with(self.export_ics.len(), |i| ExportIC::new(i as u64)),
+            export_ics: alloc_code_vec_with(self.export_ics.len(), |_| ExportIC::new()),
             map_key_ics: alloc_code_vec_with(self.map_key_ics.len(), |i| {
                 MapKeyIC::new(self.map_key_ics[i].atom_idx as u32)
             }),
@@ -7523,6 +7541,10 @@ mod type_table_reload_and_behaviours;
 #[cfg(test)]
 #[path = "tests/code_server.rs"]
 mod code_server_tests;
+
+#[cfg(all(test, feature = "loader"))]
+#[path = "tests/loader_source_names.rs"]
+mod loader_source_names;
 
 #[cfg(test)]
 mod tests {

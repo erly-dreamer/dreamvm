@@ -1778,7 +1778,7 @@ pub fn decode_module_meta(
         root_literals: alloc_code_slice(&root_lits),
         jump_tables,
         recv_markers: RecvMarkerTable::new(&rm_slots),
-        export_ics: alloc_code_vec_with(export_ics_len, |_| ExportIC::new(0)),
+        export_ics: alloc_code_vec_with(export_ics_len, |_| ExportIC::new()),
         map_key_ics: alloc_code_vec_with(map_key_ics_len, |i| MapKeyIC::new(map_key_atoms[i])),
         bif_ics: alloc_code_vec_with(bif_ics_len, |i| BifIC::new(bif_ic_names[i])),
         functions: alloc_code_slice(&functions),

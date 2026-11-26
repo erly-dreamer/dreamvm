@@ -1,5 +1,5 @@
-//! Real OTP 29 `.beam` loader (`#![forbid(unsafe_code)]`) over `erly-beam-format` +
-//! `erly-beam-disasm`:
+//! Real OTP 29 `.beam` loader (`#![forbid(unsafe_code)]`) over `erly-beam`'s
+//! parser and `disasm` feature:
 //! - Materializes `LitT` and inline compound literals (`Tuple`, `List`, `Binary`, `BitBinary`,
 //!   `Float`, `FlatMap` + canonical keys tuple, `HAMT` `> 32` keys, `Export`) directly into
 //!   `CodeModule`'s `SPACE_LITERAL` word buffer (`0` runtime deserialization per turn!).
@@ -134,6 +134,13 @@ pub fn beamfile_module_md5(bytes: &[u8]) -> Result<[u8; 16], BeamLoadError> {
 
 /// Probes the declared module name and MD5 digest of a `.beam` binary (plain or gzipped)
 /// without lowering its bytecode stream.
+///
+/// This is deliberately lighter than executable admission: it validates the
+/// container framing and decodes the atom table, digest, and nothing else. It
+/// neither validates executable instruction structure, literals, or the line
+/// table, checks `Recs` / `DbgB` chunks, nor rejects the obsolete atom
+/// encoding. Use [`beamfile_module_md5`] or [`load_beam_module`] when the
+/// module must pass executable admission too.
 pub fn probe_beam_module_meta(bytes: &[u8]) -> Result<(String, [u8; 16]), BeamLoadError> {
     let parsed = ParsedBeam::parse_executable(bytes)?;
     let mod_name = parsed
@@ -183,6 +190,8 @@ fn extract_executable_line_operands(insn: &DisasmInsn) -> Option<(u32, u32)> {
 /// accounted under `OriginAlloc<Code>` with `LitT` materialized in `SPACE_LITERAL`.
 /// The caller's atom admission policy applies to both atom-table entries and
 /// literal names, including the module and function names of external funs.
+/// Atom admission is not transactional: atoms interned before a later step
+/// fails stay in the table; the module itself is only published on success.
 /// Bit-syntax match instructions that need an eight-bit unit field reject
 /// larger units with [`BeamLoadError::ImplementationLimit`].
 pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, BeamLoadError> {
@@ -453,16 +462,13 @@ pub fn load_beam_module_with(
             });
     }
     let mut lambdas: Vec<LambdaDesc> = Vec::with_capacity(raw_lambdas.len());
-    for &(fun_atom, arity, num_free, entry_pc, index, old_index, old_uniq) in &raw_lambdas {
+    for &(_, arity, num_free, _, index, _, _) in &raw_lambdas {
+        // Pass 1 inserted a fold for every `(index, arity)` key these same raw
+        // rows carry, so the lookup cannot miss.
         let fold = lambda_bounds
             .get(&(index, arity))
             .copied()
-            .unwrap_or(LambdaFold {
-                old_index,
-                old_uniq,
-                fun_atom,
-                entry_pc,
-            });
+            .expect("pass 1 inserted every (index, arity) fold");
         lambdas.push(LambdaDesc {
             fun_atom: fold.fun_atom,
             arity,
@@ -581,14 +587,10 @@ pub fn load_beam_module_with(
                     let entry = lt.entries.get(usize::try_from(idx - 1).ok()?)?;
                     let file = match &entry.file {
                         LineFile::Source => default_source.as_str(),
-                        LineFile::Named(i) => {
-                            let named = lt.files.get(*i as usize)?.as_str();
-                            if named_files.contains(named) {
-                                named
-                            } else {
-                                default_source.as_str()
-                            }
-                        }
+                        // A `Named` index resolves into the same `files` the
+                        // `named_files` set was built from, so no membership
+                        // re-check is needed here.
+                        LineFile::Named(i) => lt.files.get(*i as usize)?.as_str(),
                     };
                     Some((file, entry.line))
                 })
@@ -725,19 +727,27 @@ pub fn load_beam_module_with(
     ))
 }
 
-/// Parses and lowers a Gleam `1.19.2+` `.beam` binary paired with its `.cache` `ModuleInterface`
-/// sidecar (`erly-gleam-cache`), populating `CodeModule::type_table` with custom ADT variant
-/// arities and `Int`/`Float` parameter/return types.
+/// Parses and lowers a Gleam `1.19.2` `.beam` binary paired with its `.cache` `ModuleInterface`
+/// sidecar (`erly_syntax::gleam_cache`), populating `CodeModule::type_table` with custom ADT variant
+/// arities and `Int`/`Float` parameter/return types. The atoms [`load_beam_module`] admitted
+/// stay admitted if the sidecar payload is malformed; no module value is published then.
 pub fn load_beam_module_with_gleam_cache(
     beam_bytes: &[u8],
     gleam_cache_bytes: &[u8],
     atoms: &AtomTable,
 ) -> Result<CodeModule, BeamLoadError> {
     let mut module = load_beam_module(beam_bytes, atoms)?;
-    let iface = erly_syntax::gleam_cache::parse(gleam_cache_bytes).map_err(|_| {
+    let iface = erly_syntax::gleam_cache::parse(gleam_cache_bytes).map_err(|error| {
         BeamLoadError::MalformedOperand {
             op: "gleam_cache",
-            detail: "invalid Gleam 1.19+ .cache ModuleInterface payload",
+            detail: match &error {
+                erly_syntax::gleam_cache::GleamCacheError::TooLarge { .. } => {
+                    "Gleam .cache ModuleInterface payload exceeds the size limit"
+                }
+                // `parse` rejects oversized inputs up front; everything else
+                // it returns is a decode failure.
+                _ => "malformed Gleam 1.19.2 .cache ModuleInterface payload",
+            },
         }
     })?;
     module
@@ -828,12 +838,15 @@ fn resolve_primary_source(
             }
         }
     }
-    // Ordinary `.erl` modules (`CInf` has `{source, "...erl"}` and is not a Gleam build artifact)
-    // never need `Abst` or `Dbgi` ETF decoding!
+    // Ordinary `.erl` modules carry their primary source path in `CInf` --
+    // exactly the key `erly-beam` resolves wire index 0 from (as OTP's
+    // `beam_disasm` does) -- so no `Abst` or `Dbgi` ETF decoding is needed.
+    // Gleam build artefacts keep falling through to the abstract code, whose
+    // `file` attribute names the real `.gleam` source.
     if let Some(src) = cinf_source
         && !src.contains("_gleam_artefacts")
     {
-        return None;
+        return Some(src.to_owned());
     }
     if let Some(abst_chunk) = parsed.chunk(b"Abst")
         && let Ok(Term::Tuple(ref abst)) = erly_etf::decode_with_prefix(abst_chunk.data)
@@ -903,7 +916,6 @@ fn beam_type_to_hint(typ: &BeamType) -> RegTypeHint {
     }
 }
 
-/// Exact number of `Insn` words emitted for a single `erly_beam::disasm::Instruction`.
 /// The label count of the `Code` chunk header, which the disassembler has validated.
 fn code_header_label_count(parsed: &ParsedBeam) -> Result<u32, BeamLoadError> {
     parsed
@@ -917,6 +929,7 @@ fn code_header_label_count(parsed: &ParsedBeam) -> Result<u32, BeamLoadError> {
         })
 }
 
+/// Exact number of `Insn` words emitted for a single `erly_beam::disasm::Instruction`.
 fn insn_word_count(
     insn: &DisasmInsn,
     options: LoadOptions,
@@ -997,7 +1010,10 @@ struct LowerCtx<'a> {
     ext_calls: Vec<ExtCallDesc>,
     ext_call_inline_kinds: Vec<ExtCallInlineKind>,
     ext_call_dedup: HashMap<(u32, u32, u8), u32>,
-    export_ic_mfas: Vec<u64>,
+    /// How many `ExportIC` slots this module carries. The caches carry no
+    /// construction-time identity, only the resolved destination published
+    /// at runtime.
+    export_ic_count: usize,
     bif_ic_keys: Vec<u64>,
     map_key_ic_atoms: Vec<u32>,
     bif_sites: Vec<BifSiteDesc>,
@@ -1042,7 +1058,7 @@ impl<'a> LowerCtx<'a> {
             ext_calls: Vec::new(),
             ext_call_inline_kinds: Vec::new(),
             ext_call_dedup: HashMap::new(),
-            export_ic_mfas: Vec::new(),
+            export_ic_count: 0,
             bif_ic_keys: Vec::new(),
             map_key_ic_atoms: Vec::new(),
             bif_sites: Vec::new(),
@@ -1084,16 +1100,18 @@ impl<'a> LowerCtx<'a> {
         if module_name.as_deref() != Some("erlang") {
             let mod_atom = self.mod_atom;
             for fd in &functions {
-                let declines = module_name.as_deref().is_some_and(|m| {
-                    self.atoms.resolve(fd.fun_atom).is_some_and(|f| {
-                        dreamvm_core_bif::CoreBifRegistry::declines_to_erlang(m, &f, fd.arity)
-                    })
-                });
-                let kernel_bif = module_name.as_deref().is_some_and(|m| {
-                    self.atoms
-                        .resolve(fd.fun_atom)
-                        .is_some_and(|f| crate::is_kernel_bif_stub(m, &f, fd.arity))
-                });
+                let fun_name = self.atoms.resolve(fd.fun_atom);
+                let declines =
+                    module_name
+                        .as_deref()
+                        .zip(fun_name.as_deref())
+                        .is_some_and(|(m, f)| {
+                            dreamvm_core_bif::CoreBifRegistry::declines_to_erlang(m, f, fd.arity)
+                        });
+                let kernel_bif = module_name
+                    .as_deref()
+                    .zip(fun_name.as_deref())
+                    .is_some_and(|(m, f)| crate::is_kernel_bif_stub(m, f, fd.arity));
                 if on_load_entry_pc != Some(fd.entry_pc)
                     && !declines
                     && (kernel_bif
@@ -1151,9 +1169,7 @@ impl<'a> LowerCtx<'a> {
         let mut nops = Vec::with_capacity_in(self.native_record_ops.len(), OriginAlloc::new());
         nops.extend(self.native_record_ops);
 
-        let export_ics = alloc_code_vec_with(self.export_ic_mfas.len(), |i| {
-            ExportIC::new(self.export_ic_mfas[i])
-        });
+        let export_ics = alloc_code_vec_with(self.export_ic_count, |_| ExportIC::new());
         let bif_ics =
             alloc_code_vec_with(self.bif_ic_keys.len(), |i| BifIC::new(self.bif_ic_keys[i]));
         let ic_count = self.map_key_ic_atoms.len();
@@ -1468,12 +1484,9 @@ impl<'a> LowerCtx<'a> {
             buf[..rem.len()].copy_from_slice(rem);
             limbs.push(u64::from_le_bytes(buf));
         }
-        while limbs.last().copied() == Some(0) {
-            let _ = limbs.pop();
-        }
-        if limbs.is_empty() {
-            return RawWord::small(0);
-        }
+        // The byte trim left a nonzero final byte, and little-endian packing
+        // keeps it in the highest limb (a padded final group included), so the
+        // limbs are already normalized.
         if limbs.len() == 1 {
             let mag = limbs[0];
             if !is_negative && mag <= SMALL_MAX as u64 {
@@ -1745,11 +1758,11 @@ impl<'a> LowerCtx<'a> {
         if let Some(&idx) = self.ext_call_dedup.get(&(mod_atom, fun_atom, arity)) {
             return idx;
         }
-        let export_ic_idx = self.export_ic_mfas.len() as u32;
-        let mfa_packed = ((mod_atom as u64) << 32) | ((fun_atom as u64) << 8) | (arity as u64);
-        self.export_ic_mfas.push(mfa_packed);
+        let export_ic_idx = self.export_ic_count as u32;
+        self.export_ic_count += 1;
 
         let bif_ic_idx = self.bif_ic_keys.len() as u32;
+        let mfa_packed = ((mod_atom as u64) << 32) | ((fun_atom as u64) << 8) | (arity as u64);
         self.bif_ic_keys.push(mfa_packed);
 
         let inline_kind = self
@@ -2387,7 +2400,7 @@ impl<'a> LowerCtx<'a> {
             "gc_bif1" => {
                 let fail_lbl = extract_label(args.first(), op)?;
                 let fail_pc = self.resolve_label(fail_lbl)?;
-                let live = extract_u32(args.get(1), op, "live")? as u8;
+                let live = live_count_u8(args.get(1), op)?;
                 let (m, f, _) = self.extract_ext_func(args.get(2), op)?;
                 let a0 = self.lower_src_op(args.get(3), op)?;
                 let dst = self.lower_dst_reg(args.get(4), op)?;
@@ -2407,7 +2420,7 @@ impl<'a> LowerCtx<'a> {
             "gc_bif2" => {
                 let fail_lbl = extract_label(args.first(), op)?;
                 let fail_pc = self.resolve_label(fail_lbl)?;
-                let live = extract_u32(args.get(1), op, "live")? as u8;
+                let live = live_count_u8(args.get(1), op)?;
                 let (m, f, _) = self.extract_ext_func(args.get(2), op)?;
                 let a0 = self.lower_src_op(args.get(3), op)?;
                 let a1 = self.lower_src_op(args.get(4), op)?;
@@ -2431,7 +2444,7 @@ impl<'a> LowerCtx<'a> {
             "gc_bif3" => {
                 let fail_lbl = extract_label(args.first(), op)?;
                 let fail_pc = self.resolve_label(fail_lbl)?;
-                let live = extract_u32(args.get(1), op, "live")? as u8;
+                let live = live_count_u8(args.get(1), op)?;
                 let (m, f, _) = self.extract_ext_func(args.get(2), op)?;
                 let a0 = self.lower_src_op(args.get(3), op)?;
                 let a1 = self.lower_src_op(args.get(4), op)?;
@@ -2639,7 +2652,7 @@ impl<'a> LowerCtx<'a> {
                 let fail_pc = self.resolve_label(fail_lbl)?;
                 let src = self.lower_src_op(args.get(1), op)?;
                 let dst = self.lower_dst_reg(args.get(2), op)?;
-                let live = extract_u32(args.get(3), op, "live")? as u8;
+                let live = live_count_u8(args.get(3), op)?;
                 let Some(Operand::List(items)) = args.get(4) else {
                     return Err(BeamLoadError::MalformedOperand {
                         op,
@@ -3282,6 +3295,14 @@ impl<'a> LowerCtx<'a> {
             }
 
             _ => {
+                // The raw OTP opcode number rides in the immediate so a
+                // diagnostic can name the gap; the runtimes fault with the
+                // fixed `FAULT_UNIMPLEMENTED_BEAM_OP` reason.
+                tracing::warn!(
+                    opcode = insn.op.num,
+                    mnemonic = insn.op.name,
+                    "no BEAM opcode lowering; executing it faults with FAULT_UNIMPLEMENTED_BEAM_OP"
+                );
                 self.insns.push(Insn::pack_ri32(
                     Opcode::BUnimplemented,
                     0,
@@ -4066,6 +4087,14 @@ fn extract_label(arg: Option<&Operand>, op: &'static str) -> Result<u32, BeamLoa
     }
 }
 
+/// Reads a `gc_bif` live-register count into the [`BifSiteDesc::live`] field.
+/// OTP's validator allows counts above the field's range; they saturate
+/// instead of wrapping, and consumers bound the count to their own
+/// tracked-register window.
+fn live_count_u8(arg: Option<&Operand>, op: &'static str) -> Result<u8, BeamLoadError> {
+    Ok(u8::try_from(extract_u32(arg, op, "live")?).unwrap_or(u8::MAX))
+}
+
 /// The heap words an allocation operand reserves, validated as OTP's
 /// `marshal_allocation_list` (`beam_file.c`) does: at most three entries, each count
 /// below `i32::MAX / 3`, and a total, weighted by OTP's 2-word floats and funs, of at
@@ -4436,6 +4465,49 @@ fn write_canonical_etf(out: &mut String, term: &Term) {
 mod tests {
     use super::*;
     use erly_beam::disasm::Opcode as BeamOpcode;
+    use std::process::Command;
+
+    #[test]
+    fn primary_source_resolution_keeps_the_recorded_erlang_cinf_name() {
+        // `+no_debug_info` strips the `Dbgi` fallback, so the `CInf` `source`
+        // key is the only carrier of the recorded path; a synthesized
+        // `{module}.erl` would drop it.
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src/nested");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let erl_path = src_dir.join("cinf_source_probe.erl");
+        std::fs::write(
+            &erl_path,
+            "-module(cinf_source_probe).\n-export([f/0]).\nf() -> ok.\n",
+        )
+        .unwrap();
+        let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+        let out = Command::new(otp.executable("erlc").expect("erlc"))
+            .arg("+no_debug_info")
+            .arg("-o")
+            .arg(&src_dir)
+            .arg(&erl_path)
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run erlc");
+        assert!(
+            out.status.success(),
+            "erlc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let beam = std::fs::read(src_dir.join("cinf_source_probe.beam")).unwrap();
+        let recorded = erl_path.to_str().unwrap();
+
+        let parsed = ParsedBeam::parse_executable(&beam).unwrap();
+        let cinf_source = extract_cinf_source(parsed.compile_info().transpose().unwrap().as_ref());
+        let line_table = parsed.lines().transpose().unwrap();
+        assert_eq!(
+            resolve_primary_source(&parsed, cinf_source.as_deref(), line_table.as_ref()).as_deref(),
+            Some(recorded),
+            "an ordinary `.erl` module's primary source is its recorded CInf path"
+        );
+    }
 
     fn instruction(name: &'static str, args: Vec<Operand>) -> DisasmInsn {
         DisasmInsn {
@@ -4516,6 +4588,32 @@ mod tests {
                 what: "function index"
             })
         ));
+    }
+
+    #[test]
+    fn gc_bif_live_counts_above_the_field_range_saturate() {
+        let atoms = AtomTable::with_bootstrap();
+        let labels = HashMap::from([(1, 8)]);
+        let mut ctx = LowerCtx::new(0, &atoms, &labels);
+        let insn = instruction(
+            "gc_bif1",
+            vec![
+                Operand::Label(1),
+                Operand::U(257),
+                Operand::ExtFunc {
+                    module: erly_symbols::Atom::from_utf8(b"erlang").unwrap(),
+                    function: erly_symbols::Atom::from_utf8(b"abs").unwrap(),
+                    arity: 1,
+                },
+                Operand::XReg(0),
+                Operand::XReg(1),
+            ],
+        );
+        ctx.lower_one(&insn, 0, None).unwrap();
+        assert_eq!(
+            ctx.bif_sites[0].live, 255,
+            "live 257 saturates to the field maximum instead of wrapping to 1"
+        );
     }
 
     #[test]

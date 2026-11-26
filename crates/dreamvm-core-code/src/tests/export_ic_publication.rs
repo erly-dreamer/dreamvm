@@ -19,7 +19,7 @@ fn make_synthetic_caller(mod_a: u32, mod_b: u32, callee: u32) -> CodeModule {
         0,
     );
     let mut eics = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
-    eics.push(ExportIC::new(0));
+    eics.push(ExportIC::new());
     m.export_ics = eics.into_boxed_slice();
 
     let mut exts = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
