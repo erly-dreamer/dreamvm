@@ -363,6 +363,10 @@ pub enum PreparedDistSendTarget {
     },
 }
 
+fn max_prepared_body_len() -> usize {
+    (u32::MAX as usize).min(usize::MAX - 4)
+}
+
 /// Compute the exact combined ETF token-plus-payload budget for one prepared
 /// send under a negotiated connection and the distribution protocol body limit.
 #[doc(hidden)]
@@ -385,7 +389,7 @@ pub fn prepared_dist_send_term_budget(
     let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
     let payload_version_len = usize::from(!has_dist_header);
     let control_len = control_prefix_len_parts(flags, from, target, traced);
-    let body_budget = (u32::MAX as usize)
+    let body_budget = max_prepared_body_len()
         .checked_sub(dist_prefix_len + control_len + payload_version_len)
         .ok_or(PreparedDistSendFailureKind::FrameTooLarge)?;
     Ok(body_budget)
@@ -425,7 +429,7 @@ pub fn prepared_dist_spawn_request_term_budget(
     let payload_version_len = usize::from(!has_dist_header);
     let control_len =
         spawn_control_prefix_len_parts(request_id, from, group_leader, module, function, arity);
-    let body_budget = (u32::MAX as usize)
+    let body_budget = max_prepared_body_len()
         .checked_sub(dist_prefix_len + control_len + payload_version_len)
         .ok_or(PreparedDistSpawnRequestFailureKind::FrameTooLarge)?;
     Ok(body_budget)
@@ -444,7 +448,7 @@ pub(crate) fn prepared_dist_spawn_reply_term_budget(
         flags.contains(DFlag::DistHdrAtomCache) || flags.contains(DFlag::Fragments);
     let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
     let control_len = spawn_reply_control_len(reply);
-    let body_budget = (u32::MAX as usize)
+    let body_budget = max_prepared_body_len()
         .checked_sub(dist_prefix_len + control_len)
         .ok_or(PreparedDistSpawnReplyFailureKind::FrameTooLarge)?;
     Ok(body_budget)
@@ -990,6 +994,7 @@ impl<'a> Iterator for PreparedDistFrameChunks<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self.phase {
             PreparedFramePhase::Prefix => {
+                let offset = std::mem::take(&mut self.chunk_offset);
                 self.phase = if self.frame.control_tail.is_some() {
                     PreparedFramePhase::ControlTail
                 } else if self.frame.trace_token.is_some() {
@@ -1001,7 +1006,7 @@ impl<'a> Iterator for PreparedDistFrameChunks<'a> {
                 } else {
                     PreparedFramePhase::Done
                 };
-                Some(&self.frame.prefix[self.chunk_offset..])
+                Some(&self.frame.prefix[offset..])
             }
             PreparedFramePhase::ControlTail => {
                 let tail = self
@@ -1048,6 +1053,7 @@ impl<'a> Iterator for PreparedDistFrameChunks<'a> {
                 Some(chunk)
             }
             PreparedFramePhase::PayloadVersion => {
+                self.chunk_offset = 0;
                 self.phase = if self.frame.message.is_some() {
                     PreparedFramePhase::Payload
                 } else {
@@ -1096,12 +1102,12 @@ pub(crate) fn prepare_dist_send(
     let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
     let payload_version_len = usize::from(!has_dist_header);
     let token_len = send.trace_token.as_ref().map_or(0, PreencodedEtfTerm::len);
-    let Some(body_len) = dist_prefix_len
+    let Some((body_len, remaining)) = dist_prefix_len
         .checked_add(control_len)
         .and_then(|len| len.checked_add(token_len))
         .and_then(|len| len.checked_add(payload_version_len))
         .and_then(|len| len.checked_add(send.message.len()))
-        .and_then(|len| u32::try_from(len).ok())
+        .and_then(|len| Some((u32::try_from(len).ok()?, len.checked_add(4)?)))
     else {
         return Err(PreparedDistSendFailure {
             kind: PreparedDistSendFailureKind::FrameTooLarge,
@@ -1126,7 +1132,6 @@ pub(crate) fn prepare_dist_send(
     let control = write_control_prefix(flags, &send, &mut prefix);
     debug_assert_eq!(prefix.len(), prefix_len);
 
-    let remaining = 4 + body_len as usize;
     Ok(PreparedDistFrame {
         owner,
         prefix,
@@ -1160,7 +1165,7 @@ pub(crate) fn prepare_dist_spawn_request(
     let control_len = spawn_control_prefix_len(&request);
     let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
     let payload_version_len = usize::from(!has_dist_header);
-    let Some(body_len) = dist_prefix_len
+    let Some((body_len, remaining)) = dist_prefix_len
         .checked_add(control_len)
         .and_then(|len| len.checked_add(request.options.len()))
         .and_then(|len| {
@@ -1173,7 +1178,7 @@ pub(crate) fn prepare_dist_spawn_request(
         })
         .and_then(|len| len.checked_add(payload_version_len))
         .and_then(|len| len.checked_add(request.arguments.len()))
-        .and_then(|len| u32::try_from(len).ok())
+        .and_then(|len| Some((u32::try_from(len).ok()?, len.checked_add(4)?)))
     else {
         return Err(PreparedDistSpawnRequestFailure {
             kind: PreparedDistSpawnRequestFailureKind::FrameTooLarge,
@@ -1198,7 +1203,6 @@ pub(crate) fn prepare_dist_spawn_request(
     write_spawn_control_prefix(&request, &mut prefix);
     debug_assert_eq!(prefix.len(), prefix_len);
 
-    let remaining = 4 + body_len as usize;
     Ok(PreparedDistFrame {
         owner,
         prefix,
@@ -1235,12 +1239,12 @@ pub(crate) fn prepare_dist_spawn_reply(
         flags.contains(DFlag::DistHdrAtomCache) || flags.contains(DFlag::Fragments);
     let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
     let control_len = spawn_reply_control_len(&reply);
-    let Some(body_len) = dist_prefix_len
+    let Some((body_len, remaining)) = dist_prefix_len
         .checked_add(control_len)
         .and_then(|len| {
             len.checked_add(reply.trace_token.as_ref().map_or(0, PreencodedEtfTerm::len))
         })
-        .and_then(|len| u32::try_from(len).ok())
+        .and_then(|len| Some((u32::try_from(len).ok()?, len.checked_add(4)?)))
     else {
         return Err(PreparedDistSpawnReplyFailure {
             kind: PreparedDistSpawnReplyFailureKind::FrameTooLarge,
@@ -1279,7 +1283,7 @@ pub(crate) fn prepare_dist_spawn_reply(
         phase: PreparedFramePhase::Prefix,
         chunk_index: 0,
         chunk_offset: 0,
-        remaining: 4 + body_len as usize,
+        remaining,
     })
 }
 
@@ -1648,5 +1652,56 @@ mod retained_segment_tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         drop(segments);
         assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn chunks_after_partial_prefix_advance_matches_front_chunks() {
+        let node = Atom::from_static("a@127.0.0.1");
+        let pid = Pid::new(node.clone(), 1, 0, 1);
+        let owner = Arc::new(PreparedFrameOwner);
+
+        // Exercise Prefix -> PayloadVersion -> Payload (without DistHdrAtomCache/Fragments)
+        let msg =
+            PreencodedEtfTerm::try_from_chunks(vec![vec![97, 42].into_boxed_slice()]).unwrap();
+        let send = PreparedDistSend::new(
+            pid.clone(),
+            PreparedDistSendTarget::Pid {
+                pid: pid.clone(),
+                priority: false,
+            },
+            None,
+            msg,
+        );
+        let mut frame = prepare_dist_send(DFlags::from_bits(0), Arc::clone(&owner), send).unwrap();
+        let full: Vec<u8> = frame.chunks().flat_map(|c| c.iter().copied()).collect();
+        frame.advance_front(5);
+        let via_chunks: Vec<u8> = frame.chunks().flat_map(|c| c.iter().copied()).collect();
+        assert_eq!(via_chunks, full[5..]);
+
+        // Exercise Prefix -> ControlTail -> TraceToken -> Payload
+        let req = PreparedDistSpawnRequest::new(
+            Ref::new(node, 1, &[1, 2, 3]).unwrap(),
+            pid.clone(),
+            pid,
+            Atom::from_static("erlang"),
+            Atom::from_static("self"),
+            0,
+            PreencodedEtfTerm::try_from_chunks(vec![vec![106].into_boxed_slice()]).unwrap(),
+            PreencodedEtfTerm::try_from_chunks(vec![vec![106].into_boxed_slice()]).unwrap(),
+        )
+        .with_trace_token(
+            PreencodedEtfTerm::try_from_chunks(vec![vec![97, 7].into_boxed_slice()]).unwrap(),
+        );
+        let mut spawn_frame = prepare_dist_spawn_request(DFlags::default(), owner, req).unwrap();
+        let full_spawn: Vec<u8> = spawn_frame
+            .chunks()
+            .flat_map(|c| c.iter().copied())
+            .collect();
+        spawn_frame.advance_front(6);
+        let spawn_via_chunks: Vec<u8> = spawn_frame
+            .chunks()
+            .flat_map(|c| c.iter().copied())
+            .collect();
+        assert_eq!(spawn_via_chunks, full_spawn[6..]);
     }
 }

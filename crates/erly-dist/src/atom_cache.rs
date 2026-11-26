@@ -239,8 +239,14 @@ impl AtomCache {
     /// Install `atom` in the outbound cache at `cix`.
     ///
     /// Called after the header has been built and the new-entry record emitted.
-    pub fn teach_outbound(&mut self, cix: u16, atom: Atom) {
-        self.out_arr[cix as usize] = Some(atom);
+    /// Returns [`AtomCacheError::InvalidCacheIndex`] if `cix >= 2048`.
+    pub fn teach_outbound(&mut self, cix: u16, atom: Atom) -> Result<(), AtomCacheError> {
+        let idx = usize::from(cix);
+        let Some(slot) = self.out_arr.get_mut(idx) else {
+            return Err(AtomCacheError::InvalidCacheIndex { cix });
+        };
+        *slot = Some(atom);
+        Ok(())
     }
 
     /// Apply the outbound teachings staged while encoding the last frame.
@@ -266,16 +272,20 @@ impl AtomCache {
 
     /// Apply a new-entry record from an inbound distribution header.
     ///
-    /// Returns `Err(AtomCacheError::DuplicateNewEntry)` if the same slot
-    /// is marked new twice in the same message header (the header is parsed
-    /// in a single pass before body decode, so we detect duplicates here).
+    /// Returns `Err(AtomCacheError::InvalidCacheIndex)` if `cix >= 2048`, or
+    /// `Err(AtomCacheError::DuplicateNewEntry)` if the same slot is marked new
+    /// twice in the same message header (the header is parsed in a single pass
+    /// before body decode, so we detect duplicates here).
     pub fn install_inbound(
         &mut self,
         cix: u16,
         atom: Atom,
         seen_in_this_msg: &mut SeenBitset,
     ) -> Result<(), AtomCacheError> {
-        let idx = cix as usize;
+        let idx = usize::from(cix);
+        if idx >= CACHE_SIZE {
+            return Err(AtomCacheError::InvalidCacheIndex { cix });
+        }
         if seen_in_this_msg.test_and_set(idx) {
             return Err(AtomCacheError::DuplicateNewEntry { cix });
         }
@@ -286,10 +296,14 @@ impl AtomCache {
     /// Resolve a cache-reference from the inbound table.
     ///
     /// `cix` is the full 11-bit cache index assembled from the wire nibble +
-    /// InternalSegmentIndex byte.
+    /// InternalSegmentIndex byte. Returns `Err(AtomCacheError::InvalidCacheIndex)`
+    /// if `cix >= 2048`.
     pub fn resolve_inbound(&mut self, cix: u16) -> Result<Atom, AtomCacheError> {
-        let idx = cix as usize;
-        match &self.in_arr[idx] {
+        let idx = usize::from(cix);
+        let Some(slot) = self.in_arr.get(idx) else {
+            return Err(AtomCacheError::InvalidCacheIndex { cix });
+        };
+        match slot {
             Some(atom) => {
                 self.inbound_hits += 1;
                 Ok(atom.clone())
@@ -390,8 +404,8 @@ pub enum AtomCacheError {
         /// The cache index that exceeded the valid range.
         cix: u16,
     },
-    /// A new-entry atom-cache ref carried a byte sequence that is not
-    /// valid UTF-8.  The wire did carry text; the text was corrupt.
+    /// A new-entry atom-cache ref carried text that is not valid UTF-8 or
+    /// exceeds OTP's 255-character atom length limit.
     InvalidAtomText {
         /// The full 11-bit cache slot index for the offending entry.
         cix: u16,
@@ -420,7 +434,10 @@ impl std::fmt::Display for AtomCacheError {
                 write!(f, "cache index {cix} exceeds ERTS_ATOM_CACHE_SIZE (2048)")
             }
             Self::InvalidAtomText { cix } => {
-                write!(f, "new-entry atom at cache slot {cix} is not valid UTF-8")
+                write!(
+                    f,
+                    "new-entry atom at cache slot {cix} is invalid UTF-8 or exceeds 255 characters"
+                )
             }
         }
     }
@@ -698,10 +715,11 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_slice(&mut self, n: usize) -> Result<&'a [u8], AtomCacheError> {
-        if self.pos + n > self.bytes.len() {
+        let available = self.bytes.len().saturating_sub(self.pos);
+        if n > available {
             return Err(AtomCacheError::Truncated {
                 position: self.pos,
-                needed: n,
+                needed: n - available,
             });
         }
         let s = &self.bytes[self.pos..self.pos + n];
@@ -2370,6 +2388,68 @@ mod tests {
         assert!(
             header_len2 < header_len1,
             "second encode must reuse taught slots: {header_len2} < {header_len1}"
+        );
+    }
+
+    #[test]
+    fn public_slot_operations_reject_out_of_range_cix() {
+        let mut cache = AtomCache::default();
+        let mut seen = SeenBitset::new();
+        let atom = Atom::from_static("ok");
+
+        for bad_cix in [2048u16, 4096, u16::MAX] {
+            assert_eq!(
+                cache.teach_outbound(bad_cix, atom.clone()),
+                Err(AtomCacheError::InvalidCacheIndex { cix: bad_cix })
+            );
+            assert_eq!(
+                cache.install_inbound(bad_cix, atom.clone(), &mut seen),
+                Err(AtomCacheError::InvalidCacheIndex { cix: bad_cix })
+            );
+            assert_eq!(
+                cache.resolve_inbound(bad_cix),
+                Err(AtomCacheError::InvalidCacheIndex { cix: bad_cix })
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_slice_reports_remaining_deficit() {
+        let mut cache = AtomCache::default();
+        // 1 entry, new entry at slot 0, declared atom length 5, only 2 bytes present.
+        let bytes = [
+            1u8,    // N = 1
+            0x08u8, // tix 0: is_new=1, upper_cix=0; long_atoms=0
+            0x00u8, // lower_cix = 0
+            5u8,    // declared length = 5
+            b'a', b'b',
+        ];
+        let err = decode_dist_header(&bytes, &mut cache).unwrap_err();
+        assert_eq!(
+            err,
+            AtomCacheError::Truncated {
+                position: 4,
+                needed: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn overlong_utf8_atom_returns_invalid_atom_text_describing_length() {
+        let mut cache = AtomCache::default();
+        let mut bytes = vec![
+            1u8,    // N = 1
+            0x18u8, // tix 0: is_new=1, upper_cix=0; long_atoms=1 (bit 4)
+            0x00u8, // lower_cix = 0
+            0x01u8, // declared 16-bit length = 256 (0x0100)
+            0x00u8,
+        ];
+        bytes.extend(std::iter::repeat_n(b'a', 256));
+        let err = decode_dist_header(&bytes, &mut cache).unwrap_err();
+        assert_eq!(err, AtomCacheError::InvalidAtomText { cix: 0 });
+        assert!(
+            err.to_string().contains("255"),
+            "diagnostic should explain the 255-character limit: {err}"
         );
     }
 }
