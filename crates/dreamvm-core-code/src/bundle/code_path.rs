@@ -29,10 +29,8 @@
 //! # ERL_LIBS handling
 //!
 //! `ERL_LIBS` is a platform-separated list of library directories (`:` on Unix
-//! and `;` on Windows). Each entry is not itself an `ebin`; OTP scans each
-//! entry's immediate sub-directories and keeps only those whose basename is
-//! `ebin`. DREAM mirrors that: for each `ERL_LIBS` entry, every
-//! `<entry>/<app>/ebin` directory that exists is added to the path.
+//! and `;` on Windows). Each library directory contributes the `ebin` of the
+//! highest version of each application, if that version supplies one.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -1178,16 +1176,13 @@ impl CodePath {
     /// OTP's uncached loader fallback: a later success wins, otherwise the
     /// first failure is returned. `Ok(None)` therefore means every source was
     /// checked successfully and the module was absent.
-    /// Owned embedded entries never fall through to host filesystem reads;
-    /// their errors remain retained while later path entries are checked.
+    /// Embedded roots own their namespace, including missing entries.
+    /// Host modules must be regular files and fit [`crate::MAX_ARCHIVE_ENTRY_BYTES`].
     ///
     /// # Errors
     ///
-    /// Returns [`ModuleReadError`] when every path entry that could have held
-    /// the module failed operationally: an I/O failure reading a directory
-    /// entry, an unreadable or unsupported ZIP container, or an archive whose
-    /// shared reader was unavailable. The error names the path entry that
-    /// failed first.
+    /// Returns the first [`ModuleReadError`] if any source fails and no source
+    /// supplies the module. The error includes the failing path.
     /// Zero-copy module resolution borrowing `Stored` embedded archive slices directly.
     pub fn resolve_module_name_cow<'a>(
         &'a self,
@@ -1256,7 +1251,7 @@ impl CodePath {
             }
 
             // Case 1: regular directory.
-            match std::fs::read(&candidate) {
+            match read_host_file(&candidate, crate::MAX_ARCHIVE_ENTRY_BYTES) {
                 Ok(bytes) => {
                     trace_success("filesystem", bytes.len());
                     return Ok(Some((candidate, std::borrow::Cow::Owned(bytes))));
@@ -1508,10 +1503,8 @@ fn entry_app_name(entry: &Path) -> std::borrow::Cow<'_, str> {
 /// Expand an `ERL_LIBS` value into the `<app>/ebin` directories that exist.
 ///
 /// `ERL_LIBS` uses the platform path separator. For each library directory,
-/// OTP keeps only the immediate children whose basename is `ebin`
-/// (`code_server:get_user_lib_dirs_1/1`). DREAM mirrors that: for `<lib>`,
-/// every `<lib>/<app>/ebin` that exists is added, whether it is a real
-/// directory or an `ebin` inside an `<app>.ez` archive.
+/// OTP selects one version per application and keeps its `ebin` when it
+/// exists as a real directory or an `ebin` inside an `<app>.ez` archive.
 ///
 /// Entries that do not exist or are not directories are silently skipped, as
 /// OTP does (`list_dir` returns `error`, the entry is dropped).
@@ -1541,8 +1534,8 @@ struct LibraryBundle {
     /// The application name, or the whole entry name when no numeric version
     /// could be parsed.
     name: String,
-    /// The dotted numeric version, or `[0]` when the entry carries none.
-    version: Vec<u64>,
+    /// Decimal components without leading zeroes, or `["0"]` if unversioned.
+    version: Vec<String>,
     /// The entry name exactly as it appears in the library directory.
     entry: OsString,
     /// Whether the entry is an `.ez` archive rather than a directory.
@@ -1554,54 +1547,64 @@ struct LibraryBundle {
 /// OTP's `split_base/1` splits the `.ez`-stripped basename on `-`, discarding
 /// empty tokens, and treats the last token as the version; `vsn_to_num/1`
 /// accepts it only when every `.`-separated component is a run of digits.
-/// A component that does not fit `u64` is treated as unversioned rather than
-/// truncated -- a wrong ordering key is worse than no ordering key.
+/// Components are kept as decimal text so their order has no integer width limit.
 fn create_library_bundle(entry: &OsStr) -> LibraryBundle {
     let entry_name = entry.to_string_lossy();
     let (base, is_archive) = match entry_name.strip_suffix(ez_archive::ARCHIVE_EXTENSION) {
         Some(base) => (base, true),
         None => (entry_name.as_ref(), false),
     };
-    let unversioned = |name: &str| LibraryBundle {
-        name: name.to_owned(),
-        version: vec![0],
+    let parsed = split_library_base(base).and_then(|(name, version)| {
+        let numeric: Option<Vec<_>> = version
+            .split('.')
+            .filter(|component| !component.is_empty())
+            .map(|component| {
+                component
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+                    .then(|| {
+                        let digits = component.trim_start_matches('0');
+                        if digits.is_empty() { "0" } else { digits }.to_owned()
+                    })
+            })
+            .collect();
+        Some((name, numeric?))
+    });
+    let (name, version) = parsed.unwrap_or_else(|| (entry_name.into_owned(), vec!["0".into()]));
+    LibraryBundle {
+        name,
+        version,
         entry: entry.to_owned(),
         is_archive,
-    };
-    let tokens: Vec<&str> = base.split('-').filter(|token| !token.is_empty()).collect();
-    let Some((version, name_tokens)) = tokens.split_last().filter(|(_, rest)| !rest.is_empty())
-    else {
-        return unversioned(base);
-    };
-    let numeric: Option<Vec<u64>> = version
-        .split('.')
-        .filter(|component| !component.is_empty())
-        .map(|component| component.parse::<u64>().ok())
-        .collect();
-    match numeric.filter(|parsed| !parsed.is_empty()) {
-        Some(version) => LibraryBundle {
-            name: name_tokens.join("-"),
-            version,
-            entry: entry.to_owned(),
-            is_archive,
-        },
-        None => unversioned(base),
     }
+}
+
+fn split_library_base(base: &str) -> Option<(String, &str)> {
+    let tokens: Vec<_> = base.split('-').filter(|token| !token.is_empty()).collect();
+    let (version, name) = tokens.split_last().filter(|(_, rest)| !rest.is_empty())?;
+    Some((name.join("-"), version))
 }
 
 /// Whether `candidate` should replace `chosen` as the bundle for one app name.
 ///
 /// OTP's `choose/3` walks the bundles in descending sort order and keeps the
-/// first per name, so the highest version wins. Its equal-version clause
-/// replaces an already-chosen `.ez` with a plain directory, which is the
-/// documented "the code server first chooses the regular directory if it
-/// exists and second from the archive" rule (`lib/kernel/src/code.erl` archive
-/// documentation).
+/// highest version per name. Among equal versions, the descending walk keeps
+/// the first plain name but replaces a previously chosen archive. This yields
+/// the greatest plain name, or the least archive name if all are archives.
 fn bundle_supersedes(candidate: &LibraryBundle, chosen: &LibraryBundle) -> bool {
-    match candidate.version.cmp(&chosen.version) {
+    let candidate_version = candidate
+        .version
+        .iter()
+        .map(|digits| (digits.len(), digits));
+    let chosen_version = chosen.version.iter().map(|digits| (digits.len(), digits));
+    match candidate_version.cmp(chosen_version) {
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => chosen.is_archive && !candidate.is_archive,
+        std::cmp::Ordering::Equal => match (candidate.is_archive, chosen.is_archive) {
+            (true, true) => candidate.entry < chosen.entry,
+            (false, false) => candidate.entry > chosen.entry,
+            _ => !candidate.is_archive,
+        },
     }
 }
 
@@ -1624,8 +1627,8 @@ fn bundle_ebin_dir(lib_dir: &Path, bundle: &LibraryBundle) -> Option<PathBuf> {
         .unwrap_or(entry_name.as_ref());
     let archive = lib_dir.join(format!("{base}{}", ez_archive::ARCHIVE_EXTENSION));
     let mut candidates = Vec::with_capacity(2);
-    if bundle.name != base {
-        candidates.push(archive.join(&bundle.name).join("ebin"));
+    if let Some((name, _)) = split_library_base(base) {
+        candidates.push(archive.join(name).join("ebin"));
     }
     candidates.push(archive.join(base).join("ebin"));
     let cache = ez_archive::ArchiveCache::default();
@@ -1731,6 +1734,36 @@ fn collect_ebin_dirs_from_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec
         .into_iter()
         .map(|app| format!("{app}/ebin"))
         .collect()
+}
+
+pub(super) fn read_host_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    use super::archive_entry::{ArchiveEntryReadError, read_archive_entry_with_limit};
+
+    let require_file = |metadata: &std::fs::Metadata| {
+        if metadata.is_file() {
+            Ok(())
+        } else {
+            let kind = if metadata.is_dir() {
+                io::ErrorKind::IsADirectory
+            } else {
+                io::ErrorKind::InvalidData
+            };
+            Err(io::Error::new(kind, "expected a regular file"))
+        }
+    };
+    // Reject special files before opening them, and check the handle before reading.
+    require_file(&std::fs::metadata(path)?)?;
+    let mut file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    require_file(&metadata)?;
+    read_archive_entry_with_limit(&mut file, metadata.len(), limit).map_err(|error| match error {
+        ArchiveEntryReadError::Io(error) => error,
+        ArchiveEntryReadError::TooLarge { size, limit } => io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file is {size} bytes and exceeds the {limit} byte limit"),
+        ),
+        ArchiveEntryReadError::Allocation => io::Error::other("file buffer allocation failed"),
+    })
 }
 
 fn clean_filesystem_miss(kind: io::ErrorKind) -> bool {
@@ -2096,6 +2129,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn resolve_module_rejects_a_host_file_larger_than_the_archive_entry_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let filename = dir.path().join("oversized.beam");
+        fs::File::create(&filename)
+            .unwrap()
+            .set_len(crate::MAX_ARCHIVE_ENTRY_BYTES + 1)
+            .unwrap();
+        let path = CodePath::from_dirs([dir.path().to_owned()]);
+        let Err(error) = path.resolve_module(&atom("oversized")) else {
+            panic!("oversized module was admitted");
+        };
+        assert_eq!(error.path, filename);
+        assert!(error.to_string().contains("byte limit"), "{error}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn resolve_module_reports_filesystem_failure_when_no_source_succeeds() {
@@ -2370,6 +2419,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(CodePath::from_sources(&sources).get_path(), &[other, new]);
+    }
+
+    #[test]
+    fn library_dirs_rank_unbounded_numeric_versions_and_equivalent_spellings() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "same-01.2",
+            "same-1.02",
+            "large-18446744073709551615",
+            "large-18446744073709551616",
+        ] {
+            fs::create_dir_all(root.path().join(name).join("ebin")).unwrap();
+        }
+        assert_eq!(
+            expand_library_dirs([root.path()]),
+            [
+                root.path().join("large-18446744073709551616/ebin"),
+                root.path().join("same-1.02/ebin"),
+            ]
+        );
     }
 
     /// A version with a non-numeric component is not comparable

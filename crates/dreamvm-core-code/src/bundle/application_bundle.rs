@@ -8,6 +8,7 @@ use std::sync::Arc;
 use erly_release::app_resource::Vsn;
 use sha2::{Digest, Sha256};
 
+use super::archive_entry::{ArchiveEntryReadError, read_archive_entry_with_limit};
 use crate::{EmbeddedArchive, parse_app_resource};
 
 /// The marker stored at the start of every assembled application index.
@@ -69,7 +70,7 @@ pub enum ApplicationBundleError {
     /// The archive has no generated index.
     #[error("embedded application archive has no .dreamvm/index")]
     MissingIndex,
-    /// The generated index is malformed or non-canonical.
+    /// The generated index does not satisfy the bundle index format.
     #[error("invalid embedded application index: {0}")]
     InvalidIndex(String),
     /// Manifest, index, and `.app` identity do not agree.
@@ -92,10 +93,11 @@ pub enum ApplicationBundleError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct IndexedFile {
+struct IndexedFile<'a> {
+    path: &'a str,
     size: u64,
     mode: u32,
-    sha256: String,
+    sha256: &'a str,
 }
 
 #[derive(Debug)]
@@ -108,7 +110,7 @@ struct ArchiveFileEntry {
 impl EmbeddedApplication {
     /// Validate and bind one generated application archive.
     ///
-    /// Every payload is checked against the canonical index before the handle
+    /// Every payload is checked against the index before the handle
     /// can be installed. The manifest identity, index identity, and parsed
     /// `ebin/<name>.app` name/version must agree.
     ///
@@ -171,6 +173,11 @@ impl EmbeddedApplication {
 /// This is the check used by [`EmbeddedApplication::from_zip_bytes`]. Build
 /// tooling can call it on a borrowed buffer before writing or embedding the
 /// archive, avoiding another full payload allocation.
+///
+/// Producers write a newline-terminated index with LF line endings, strictly
+/// sorted paths, decimal sizes, octal modes, and lowercase SHA-256 digests.
+/// Admission also accepts CRLF and numerically equivalent size and mode
+/// spellings. It requires regular ZIP files and compares their low permission bits.
 ///
 /// # Errors
 ///
@@ -237,6 +244,10 @@ fn validate_archive(
         let path = entry.name().to_string();
         validate_relative_path(&path)?;
         validate_application_payload_path(expected_name, &path)?;
+        let is_index = path == ".dreamvm/index";
+        if (is_index && index_file.is_some()) || files.contains_key(&path) {
+            return Err(ApplicationBundleError::DuplicatePath(path));
+        }
         let unix_mode = entry.unix_mode().unwrap_or(0);
         if unix_mode & 0o170000 != 0o100000 {
             return Err(ApplicationBundleError::InvalidArchive(format!(
@@ -265,28 +276,48 @@ fn validate_archive(
             )));
         }
         let mode = unix_mode & 0o777;
-        let read_limit = if path == app_path {
-            MAX_APP_RESOURCE_BYTES as u64
+        let (entry_size, digest) = if is_index || path == app_path {
+            let limit = if is_index {
+                MAX_APPLICATION_FILE_BYTES
+            } else {
+                MAX_APP_RESOURCE_BYTES as u64
+            };
+            let size = entry.size();
+            let payload = read_archive_entry_with_limit(&mut entry, size, limit).map_err(
+                |error| match error {
+                    ArchiveEntryReadError::TooLarge { .. } if !is_index => {
+                        ApplicationBundleError::InvalidAppResource(format!(
+                            "resource expands beyond the {limit} byte limit"
+                        ))
+                    }
+                    _ => ApplicationBundleError::InvalidArchive(error.to_string()),
+                },
+            )?;
+            let size = payload.len() as u64;
+            if is_index {
+                index_file = Some((payload, mode));
+                (size, None)
+            } else {
+                let digest = sha256_hex(&payload);
+                app_resource = Some(payload);
+                (size, Some(digest))
+            }
         } else {
-            MAX_APPLICATION_FILE_BYTES
-        };
-        let mut payload = Vec::with_capacity(entry.size() as usize);
-        (&mut entry)
-            .take(read_limit + 1)
-            .read_to_end(&mut payload)
-            .map_err(|error| ApplicationBundleError::InvalidArchive(error.to_string()))?;
-        if payload.len() as u64 > read_limit {
-            if path == app_path {
-                return Err(ApplicationBundleError::InvalidAppResource(format!(
-                    "resource expands beyond the {MAX_APP_RESOURCE_BYTES} byte limit"
+            let mut hasher = Sha256::new();
+            let size = std::io::copy(&mut entry.take(MAX_APPLICATION_FILE_BYTES + 1), &mut hasher)
+                .map_err(|error| ApplicationBundleError::InvalidArchive(error.to_string()))?;
+            if size > MAX_APPLICATION_FILE_BYTES {
+                return Err(ApplicationBundleError::InvalidArchive(format!(
+                    "entry {path:?} expands beyond the file-size limit"
                 )));
             }
-            return Err(ApplicationBundleError::InvalidArchive(format!(
-                "entry {path:?} expands beyond the file-size limit"
-            )));
-        }
+            (
+                size,
+                Some(crate::embedded::hex_lowercase(&hasher.finalize())),
+            )
+        };
         inflated_total_bytes = inflated_total_bytes
-            .checked_add(payload.len() as u64)
+            .checked_add(entry_size)
             .ok_or_else(|| {
                 ApplicationBundleError::InvalidArchive("inflated payload size overflow".to_string())
             })?;
@@ -295,30 +326,19 @@ fn validate_archive(
                 "inflated payload exceeds the {MAX_APPLICATION_TOTAL_BYTES} byte limit"
             )));
         }
-        let digest = sha256_hex(&payload);
-        let entry_size = payload.len() as u64;
-        if path == ".dreamvm/index" {
-            index_file = Some((payload, mode));
-        } else if path == app_path {
-            app_resource = Some(payload);
-        }
-        if files
-            .insert(
-                path.clone(),
+        if let Some(sha256) = digest {
+            files.insert(
+                path,
                 ArchiveFileEntry {
                     size: entry_size,
                     mode,
-                    sha256: digest,
+                    sha256,
                 },
-            )
-            .is_some()
-        {
-            return Err(ApplicationBundleError::DuplicatePath(path));
+            );
         }
     }
 
     let (index_bytes, index_mode) = index_file.ok_or(ApplicationBundleError::MissingIndex)?;
-    files.remove(".dreamvm/index");
     if index_mode != APPLICATION_FILE_MODE {
         return Err(ApplicationBundleError::InvalidIndex(format!(
             ".dreamvm/index mode {:o} is not the required {:o}",
@@ -331,32 +351,33 @@ fn validate_archive(
 
     let mut app_resource_matched = false;
 
-    for (path, expected) in &indexed {
+    for expected in indexed {
+        let path = expected.path;
         let actual = files
             .remove(path)
             .ok_or_else(|| ApplicationBundleError::PayloadMismatch {
-                path: path.clone(),
+                path: path.to_owned(),
                 reason: "indexed file is absent".to_string(),
             })?;
         if actual.size != expected.size {
             return Err(ApplicationBundleError::PayloadMismatch {
-                path: path.clone(),
+                path: path.to_owned(),
                 reason: format!("size {} != {}", actual.size, expected.size),
             });
         }
         if actual.mode != expected.mode {
             return Err(ApplicationBundleError::PayloadMismatch {
-                path: path.clone(),
+                path: path.to_owned(),
                 reason: format!("mode {:o} != {:o}", actual.mode, expected.mode),
             });
         }
         if actual.sha256 != expected.sha256 {
             return Err(ApplicationBundleError::PayloadMismatch {
-                path: path.clone(),
+                path: path.to_owned(),
                 reason: "SHA-256 digest differs".to_string(),
             });
         }
-        if path == &app_path {
+        if path == app_path {
             app_resource_matched = true;
         }
     }
@@ -461,11 +482,11 @@ fn validate_application_payload_path(
     Ok(())
 }
 
-fn parse_index(
+fn parse_index<'a>(
     expected_name: &str,
     expected_version: &str,
-    index: &str,
-) -> Result<BTreeMap<String, IndexedFile>, ApplicationBundleError> {
+    index: &'a str,
+) -> Result<Vec<IndexedFile<'a>>, ApplicationBundleError> {
     if !index.ends_with('\n') {
         return Err(ApplicationBundleError::InvalidIndex(
             "index must end with a newline".to_string(),
@@ -484,9 +505,14 @@ fn parse_index(
             "manifest and index name/version differ".to_string(),
         ));
     }
-    let mut indexed = BTreeMap::new();
-    let mut previous: Option<&str> = None;
+    let mut indexed: Vec<IndexedFile<'_>> = Vec::new();
     for line in lines {
+        // The ZIP entry limit also counts the index itself.
+        if indexed.len() == MAX_APPLICATION_FILES - 1 {
+            return Err(ApplicationBundleError::InvalidIndex(format!(
+                "file records exceed the {MAX_APPLICATION_FILES} archive entry limit"
+            )));
+        }
         let record = line.strip_prefix("file=").ok_or_else(|| {
             ApplicationBundleError::InvalidIndex(format!("unknown record {line:?}"))
         })?;
@@ -503,7 +529,7 @@ fn parse_index(
             .and_then(|value| u32::from_str_radix(value, 8).ok())
             .filter(|mode| *mode == APPLICATION_FILE_MODE)
             .ok_or_else(|| ApplicationBundleError::InvalidIndex(format!("bad mode for {path}")))?;
-        let sha256 = fields.next().unwrap_or_default().to_string();
+        let sha256 = fields.next().unwrap_or_default();
         if fields.next().is_some()
             || sha256.len() != 64
             || !sha256
@@ -514,17 +540,17 @@ fn parse_index(
                 "bad digest for {path}"
             )));
         }
-        if previous.is_some_and(|prior| prior >= path) {
+        if indexed.last().is_some_and(|prior| prior.path >= path) {
             return Err(ApplicationBundleError::InvalidIndex(
                 "file records are not strictly sorted".to_string(),
             ));
         }
-        previous = Some(path);
-        let replaced = indexed.insert(path.to_owned(), IndexedFile { size, mode, sha256 });
-        debug_assert!(
-            replaced.is_none(),
-            "strictly sorted index keys cannot collide"
-        );
+        indexed.push(IndexedFile {
+            path,
+            size,
+            mode,
+            sha256,
+        });
     }
     Ok(indexed)
 }
@@ -754,18 +780,21 @@ mod tests {
 
     #[test]
     fn rejects_tampered_payload_digest() {
-        let indexed = [("ebin/probe.app", APP)];
-        let actual = [("ebin/probe.app", b"tampered" as &[u8])];
+        let indexed = [("ebin/probe.app", APP), ("priv/payload", b"hello")];
+        let actual = [("ebin/probe.app", APP), ("priv/payload", b"world")];
         let error = EmbeddedApplication::from_zip_bytes(
             "probe",
             "1.0.0",
             indexed_zip(&indexed, &actual, "probe", "1.0.0"),
         )
         .unwrap_err();
-        assert!(matches!(
+        assert_eq!(
             error,
-            ApplicationBundleError::PayloadMismatch { .. }
-        ));
+            ApplicationBundleError::PayloadMismatch {
+                path: "priv/payload".into(),
+                reason: "SHA-256 digest differs".into(),
+            }
+        );
     }
 
     #[test]
@@ -926,6 +955,23 @@ mod tests {
     }
 
     #[test]
+    fn rejects_app_resource_that_inflates_past_the_limit() {
+        let oversized = vec![b'x'; MAX_APP_RESOURCE_BYTES + 1];
+        let mut archive = zip_with_index(b"", &[("ebin/probe.app", &oversized)]);
+        let central_header = archive
+            .windows(4)
+            .rposition(|bytes| bytes == b"PK\x01\x02")
+            .unwrap();
+        archive[central_header + 24..central_header + 28].copy_from_slice(&1_u32.to_le_bytes());
+        assert_eq!(
+            validate_application_archive("probe", "1.0.0", &archive),
+            Err(ApplicationBundleError::InvalidAppResource(format!(
+                "resource expands beyond the {MAX_APP_RESOURCE_BYTES} byte limit"
+            )))
+        );
+    }
+
+    #[test]
     fn rejects_noncanonical_index_order() {
         let index = format!(
             "{APPLICATION_INDEX_HEADER}\nname=probe\nversion=1.0.0\n\
@@ -942,6 +988,20 @@ mod tests {
         assert!(matches!(
             EmbeddedApplication::from_zip_bytes("probe", "1.0.0", archive),
             Err(ApplicationBundleError::InvalidIndex(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_index_with_more_rows_than_the_archive_can_hold() {
+        let mut index = format!("{APPLICATION_INDEX_HEADER}\nname=probe\nversion=1.0.0\n");
+        let digest = sha256_hex(b"");
+        for i in 0..MAX_APPLICATION_FILES {
+            use std::fmt::Write as _;
+            writeln!(index, "file=priv/{i:05}\t0\t644\t{digest}").unwrap();
+        }
+        assert!(matches!(
+            parse_index("probe", "1.0.0", &index),
+            Err(ApplicationBundleError::InvalidIndex(reason)) if reason.contains("entry limit")
         ));
     }
 }

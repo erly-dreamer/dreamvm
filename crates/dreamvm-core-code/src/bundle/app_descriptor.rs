@@ -24,7 +24,12 @@ pub struct AppCallback {
     pub start_args: Term,
 }
 
-/// Parsed OTP `.app` keys ready for `application_controller:start/1` packing.
+/// Startup keys projected from an OTP `.app` resource for descriptor packing.
+///
+/// The projection carries description, id, literal vsn, modules, registered
+/// names, required, optional and included applications, env, mod, start_phases,
+/// maxP, and maxT. Use [`crate::parse_app_resource`] to retain release metadata,
+/// nonliteral version tags, and other authored keys.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppKeys {
     pub description: Option<String>,
@@ -37,7 +42,8 @@ pub struct AppKeys {
     pub included_applications: Vec<String>,
     pub optional_applications: Vec<String>,
     pub dependencies: Vec<String>,
-    pub env: Vec<(Term, Term)>,
+    /// Environment entries with atom keys, in source order.
+    pub env: Vec<(Atom, Term)>,
     pub callback: Option<AppCallback>,
     pub start_phases: Option<Vec<(String, Term)>>,
 }
@@ -45,8 +51,8 @@ pub struct AppKeys {
 /// Errors surfaced while reading or packing an OTP `.app` resource.
 #[derive(Debug, Error)]
 pub enum AppKeysLoadError {
-    /// `.app` source bytes failed `erly-app-resource` parsing.
-    #[error("failed to parse `.app` resource: {0}")]
+    /// A resource could not be read or admitted as an application descriptor.
+    #[error("invalid `.app` resource: {0}")]
     Parse(String),
     /// An authored atom name violated OTP atom encoding bounds.
     #[error("invalid atom in `.app` resource: {0}")]
@@ -73,16 +79,9 @@ const fn to_erly_limit(limit: MaxLimit) -> erly_release::app_resource::MaxLimit 
 
 /// Build the external `{application, Name, Properties}` ETF tuple expected by
 /// OTP's `application_controller:start/1` (`systools_make:pack_app/1`) via
-/// [`erly_release::app_resource::App::to_packed_term`].
+/// [`erly_release::app_resource::App::to_packed_term`]. Environment keys must
+/// be atoms, as required by the controller.
 pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys) -> Result<Term, AppKeysLoadError> {
-    let mut env = Vec::with_capacity(keys.env.len());
-    let mut non_atom_env = Vec::new();
-    for (k, v) in &keys.env {
-        match k {
-            Term::Atom(atom) => env.push((atom.clone(), v.clone())),
-            other => non_atom_env.push(Term::Tuple(vec![other.clone(), v.clone()])),
-        }
-    }
     let start_phases = keys
         .start_phases
         .as_ref()
@@ -111,7 +110,7 @@ pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys) -> Result<Term, AppKe
         applications: parse_atoms(&keys.dependencies)?,
         optional_applications: parse_atoms(&keys.optional_applications)?,
         included_applications: parse_atoms(&keys.included_applications)?,
-        env,
+        env: keys.env.clone(),
         mod_callback: keys
             .callback
             .as_ref()
@@ -125,49 +124,23 @@ pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys) -> Result<Term, AppKe
         runtime_dependencies: Vec::new(),
         other: Vec::new(),
     };
-    let mut packed = app.to_packed_term();
-    if !non_atom_env.is_empty()
-        && let Term::Tuple(ref mut top) = packed
-        && let Some(Term::List {
-            elements: props, ..
-        }) = top.get_mut(2)
-    {
-        for prop in props {
-            if let Term::Tuple(kv) = prop
-                && matches!(kv.first(), Some(Term::Atom(a)) if a.as_str() == "env")
-                && let Some(env_slot) = kv.get_mut(1)
-            {
-                match env_slot {
-                    Term::Nil => {
-                        *env_slot = Term::List {
-                            elements: non_atom_env,
-                            tail: Box::new(Term::Nil),
-                        };
-                    }
-                    Term::List { elements, .. } => elements.extend(non_atom_env),
-                    _ => {}
-                }
-                break;
-            }
-        }
-    }
-    Ok(packed)
+    Ok(app.to_packed_term())
 }
 
-/// Parse an OTP `.app` or `.app.src` byte slice into `(app_name, AppKeys)`.
+/// Parse an OTP `.app` or `.app.src` into its declared name and [`AppKeys`]
+/// startup projection.
 pub fn load_app_keys_from_bytes(bytes: &[u8]) -> Result<(String, AppKeys), AppKeysLoadError> {
     let app = erly_release::app_resource::from_source_bytes(bytes)
         .map_err(|err| AppKeysLoadError::Parse(err.to_string()))?;
+    Ok((app.name.as_str().to_owned(), project_startup_keys(app)))
+}
+
+fn project_startup_keys(app: erly_release::app_resource::App) -> AppKeys {
     let atom_names = |items: &[Atom]| items.iter().map(|a| a.as_str().to_owned()).collect();
     let max_limit = |v| match v {
         Some(erly_release::app_resource::MaxLimit::Limit(n)) => MaxLimit::Limit(n),
         None | Some(erly_release::app_resource::MaxLimit::Infinity) => MaxLimit::Infinity,
     };
-    let env = app
-        .env
-        .into_iter()
-        .map(|(k, v)| (Term::Atom(k), v))
-        .collect();
     let callback = app.mod_callback.map(|cb| AppCallback {
         module: cb.module,
         start_args: cb.args,
@@ -178,43 +151,74 @@ pub fn load_app_keys_from_bytes(bytes: &[u8]) -> Result<(String, AppKeys), AppKe
             .map(|sp| (sp.phase.as_str().to_owned(), sp.args))
             .collect()
     });
-    Ok((
-        app.name.as_str().to_owned(),
-        AppKeys {
-            description: app.description,
-            id: app.id,
-            vsn: match app.vsn {
-                Some(erly_release::app_resource::Vsn::Literal(v)) => Some(v),
-                _ => None,
-            },
-            modules: atom_names(&app.modules),
-            max_p: max_limit(app.max_p),
-            max_t: max_limit(app.max_t),
-            registered: atom_names(&app.registered),
-            included_applications: atom_names(&app.included_applications),
-            optional_applications: atom_names(&app.optional_applications),
-            dependencies: atom_names(&app.applications),
-            env,
-            callback,
-            start_phases,
+    AppKeys {
+        description: app.description,
+        id: app.id,
+        vsn: match app.vsn {
+            Some(erly_release::app_resource::Vsn::Literal(v)) => Some(v),
+            _ => None,
         },
-    ))
+        modules: atom_names(&app.modules),
+        max_p: max_limit(app.max_p),
+        max_t: max_limit(app.max_t),
+        registered: atom_names(&app.registered),
+        included_applications: atom_names(&app.included_applications),
+        optional_applications: atom_names(&app.optional_applications),
+        dependencies: atom_names(&app.applications),
+        env: app.env,
+        callback,
+        start_phases,
+    }
 }
 
-/// Read and parse the first `kernel.app` found on `code_path` (embedded archives checked first).
+/// Read the first `kernel.app` from the ordered code path's embedded roots
+/// and host directories. An embedded root owns its namespace, including misses.
+///
+/// The resource must declare `kernel` and fit [`crate::MAX_APP_RESOURCE_BYTES`].
+/// A selected resource's read, parse, or identity failure reports its path.
 pub fn kernel_app_keys_from_code_path(
     code_path: &crate::CodePath,
 ) -> Result<AppKeys, AppKeysLoadError> {
+    use std::io::ErrorKind;
+
+    use super::code_path::read_host_file;
+
     for directory in code_path.get_path() {
         let path = directory.join("kernel.app");
-        let bytes = match code_path.embedded_read_file(&path) {
-            Some(bytes) => bytes,
-            None => match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
-            },
+        let invalid =
+            |reason: &str| AppKeysLoadError::Parse(format!("{}: {reason}", path.display()));
+        let bytes = if code_path.embedded_owns(&path) {
+            let Some(metadata) = code_path.embedded_metadata(&path) else {
+                continue;
+            };
+            if metadata.size > crate::MAX_APP_RESOURCE_BYTES as u64 {
+                return Err(invalid(
+                    "resource exceeds the application resource byte limit",
+                ));
+            }
+            code_path
+                .embedded_read_file_cow(&path)
+                .ok_or_else(|| invalid("could not read embedded resource"))?
+        } else {
+            match read_host_file(&path, crate::MAX_APP_RESOURCE_BYTES as u64) {
+                Ok(bytes) => std::borrow::Cow::Owned(bytes),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(invalid(&error.to_string())),
+            }
         };
-        return load_app_keys_from_bytes(&bytes).map(|(_, keys)| keys);
+        let app = erly_release::app_resource::from_source_bytes(&bytes)
+            .map_err(|error| invalid(&error.to_string()))?;
+        if app.name.as_str() != "kernel" {
+            return Err(invalid(&format!(
+                "expected application kernel, found {}",
+                app.name
+            )));
+        }
+        return Ok(project_startup_keys(app));
     }
     Err(AppKeysLoadError::NotOnPath("kernel".to_owned()))
 }
@@ -222,6 +226,64 @@ pub fn kernel_app_keys_from_code_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_resource_skips_host_files_below_an_embedded_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let embedded = dir.path().join("embedded");
+        let later = dir.path().join("later");
+        for path in [&embedded, &later] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(
+            embedded.join("kernel.app"),
+            br#"{application, kernel, [{description, "host overlay"}]}."#,
+        )
+        .unwrap();
+        std::fs::write(later.join("kernel.app"), b"{application, kernel, []}.").unwrap();
+        let mut path = crate::CodePath::from_dirs([embedded.clone(), later]);
+        let zip = super::super::ez_archive::tests::make_ez_bytes("other", "test", b"");
+        path.add_embedded_archive(crate::EmbeddedArchive::from_zip_bytes(
+            zip,
+            embedded.to_str().unwrap(),
+        ));
+        assert_eq!(
+            kernel_app_keys_from_code_path(&path).unwrap(),
+            AppKeys::default()
+        );
+    }
+
+    #[test]
+    fn kernel_resource_rejects_the_wrong_identity_at_the_selected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let filename = dir.path().join("kernel.app");
+        std::fs::write(&filename, b"{application, other, []}.").unwrap();
+        let path = crate::CodePath::from_dirs([dir.path().to_owned()]);
+        let error = kernel_app_keys_from_code_path(&path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(filename.to_str().unwrap()), "{error}");
+        assert!(error.contains("other"), "{error}");
+    }
+
+    #[test]
+    fn kernel_resource_reports_read_failure_at_the_selected_path() {
+        let broken = tempfile::tempdir().unwrap();
+        let healthy = tempfile::tempdir().unwrap();
+        let filename = broken.path().join("kernel.app");
+        std::fs::create_dir(&filename).unwrap();
+        std::fs::write(
+            healthy.path().join("kernel.app"),
+            b"{application, kernel, []}.",
+        )
+        .unwrap();
+        let path =
+            crate::CodePath::from_dirs([broken.path().to_owned(), healthy.path().to_owned()]);
+        let error = kernel_app_keys_from_code_path(&path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(filename.to_str().unwrap()), "{error}");
+    }
 
     #[test]
     fn packed_descriptor_preserves_start_phases_and_roundtrips() {
@@ -234,11 +296,28 @@ mod tests {
 "#;
         let (name, keys) = load_app_keys_from_bytes(src).expect("parse sample .app");
         assert_eq!(name, "sample");
-        assert_eq!(keys.start_phases.as_ref().map(Vec::len), Some(2));
+        let atom = |name| Term::Atom(parse_atom(name).unwrap());
+        let expected = [
+            (
+                "migrate".to_owned(),
+                Term::List {
+                    elements: vec![atom("up")],
+                    tail: Box::new(Term::Nil),
+                },
+            ),
+            ("warm".to_owned(), atom("ok")),
+        ];
+        assert_eq!(keys.start_phases.as_deref(), Some(expected.as_slice()));
         let packed = pack_app_descriptor_etf(&name, &keys).expect("pack sample app");
         let reparsed =
             erly_release::app_resource::from_term(packed).expect("reparse packed descriptor");
         assert_eq!(reparsed.name.as_str(), "sample");
-        assert_eq!(reparsed.start_phases.as_ref().map(Vec::len), Some(2));
+        let actual: Vec<_> = reparsed
+            .start_phases
+            .unwrap()
+            .into_iter()
+            .map(|phase| (phase.phase.as_str().to_owned(), phase.args))
+            .collect();
+        assert_eq!(actual, expected);
     }
 }

@@ -34,7 +34,7 @@ pub(crate) fn read_archive_entry(
     read_archive_entry_with_limit(reader, declared_size, MAX_ARCHIVE_ENTRY_BYTES)
 }
 
-fn read_archive_entry_with_limit(
+pub(super) fn read_archive_entry_with_limit(
     reader: &mut impl Read,
     declared_size: u64,
     limit: u64,
@@ -104,8 +104,14 @@ mod tests {
 
     #[test]
     fn rejects_an_oversized_declared_entry_before_reading() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("oversized entries must be rejected before reading")
+            }
+        }
         assert!(matches!(
-            read_archive_entry_with_limit(&mut Cursor::new([]), 9, 8),
+            read_archive_entry_with_limit(&mut Unreadable, 9, 8),
             Err(ArchiveEntryReadError::TooLarge { size: 9, limit: 8 })
         ));
     }
@@ -123,6 +129,10 @@ mod tests {
         assert_eq!(
             read_archive_entry_with_limit(&mut Cursor::new(b"beam"), 4, 8).unwrap(),
             b"beam"
+        );
+        assert_eq!(
+            read_archive_entry_with_limit(&mut Cursor::new(b"12345678"), 8, 8).unwrap(),
+            b"12345678"
         );
     }
 }

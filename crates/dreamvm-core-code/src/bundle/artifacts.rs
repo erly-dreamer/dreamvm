@@ -111,20 +111,49 @@ mod tests {
              {mod, {myapp_app, []}}]}."#;
         let app = parse_app_resource(src).expect(".app must parse");
         assert_eq!(app.name.as_str(), "myapp");
-        assert_eq!(app.modules.len(), 2, "two modules declared");
-        assert!(
-            app.applications.iter().any(|a| a.as_str() == "kernel"),
-            "kernel dependency present"
+        assert_eq!(
+            app.modules
+                .iter()
+                .map(erly_symbols::Atom::as_str)
+                .collect::<Vec<_>>(),
+            ["myapp_app", "myapp_sup"]
+        );
+        assert_eq!(
+            app.applications
+                .iter()
+                .map(erly_symbols::Atom::as_str)
+                .collect::<Vec<_>>(),
+            ["kernel", "stdlib"]
         );
     }
 
     #[test]
     fn sys_config_parses_app_env() {
-        // A minimal sys.config: [{myapp, [{key, val}]}].
+        use erly_etf::Term;
+
         let src = b"[{myapp, [{port, 8080}, {host, \"localhost\"}]}].";
         let cfg = parse_sys_config(src).expect("sys.config must parse");
         let merged = cfg.merged_env();
-        let myapp = erly_symbols::Atom::from_utf8(b"myapp").unwrap();
-        assert!(merged.contains_key(&myapp), "myapp env present after merge");
+        let atom = |bytes: &[u8]| erly_symbols::Atom::from_utf8(bytes).unwrap();
+        assert_eq!(
+            merged,
+            std::collections::BTreeMap::from([(
+                atom(b"myapp"),
+                std::collections::BTreeMap::from([
+                    (atom(b"port"), Term::Integer(8080)),
+                    (
+                        atom(b"host"),
+                        Term::List {
+                            elements: b"localhost"
+                                .iter()
+                                .copied()
+                                .map(Term::SmallInteger)
+                                .collect(),
+                            tail: Box::new(Term::Nil),
+                        }
+                    ),
+                ]),
+            )])
+        );
     }
 }
