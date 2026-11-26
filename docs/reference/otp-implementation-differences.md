@@ -33,7 +33,7 @@ Use this page for two purposes:
 | ETS `ordered_set` and continuations | C AVL tree with cached `static_stack`; opaque continuation tuples | Safe Rust B-tree; 8-tuple / 6-tuple continuations compatible with `ets:repair_continuation/2` | Exact BEAM arithmetic key order matches OTP; mutating private continuation elements via `setelement/3` is rejected |
 | Native fast-path stdlib BIFs | Pure-Erlang loops in `lists.beam` / `counters.beam` | Selected hot functions (`lists:seq/2,3`, `lists:reverse/2`, `counters:{add,sub,get,put}`) run natively | Exceptions still raise with the public MFA and `error_info` cause, without internal Erlang loop frames underneath |
 | Default `inet_backend` | Classic `inet` port driver (`tcp_inet` / `udp_inet`) unless overridden | `{kernel, inet_backend} = socket` (`prim_socket`), with `inet` driver retained when explicitly requested | Standard `gen_tcp` / `gen_udp` / `ssl` APIs match; explicit `{inet_backend, inet}` remains supported |
-| `prim_file:file_desc_to_ref/2` | Adopts the caller's raw descriptor integer directly and closes it on handle close | Duplicates the descriptor via `fcntl(F_DUPFD_CLOEXEC, 0)` into a fresh `OwnedFd` sharing the open file description | `-configfd` reads and close lifecycle match; `prim_file:get_handle/1` reports the duplicate fd and closing the handle leaves the caller's original fd number untouched |
+| `prim_file:file_desc_to_ref/2` and `socket:open/2` (`dup => false`) | Adopts the caller's raw descriptor integer directly | Duplicates the descriptor via `fcntl(F_DUPFD_CLOEXEC, 0)` into a fresh `OwnedFd` sharing the open file description | `-configfd` reads and socket I/O match; `prim_file:get_handle/1` and `socket:getopt(S, {otp, fd})` report the duplicate fd, DREAM's handle stays valid until closed, `socket:open/2` checks `domain`/`type` option fallbacks before surfacing `ebadf` on invalid `Fd` (while returning non-`ebadf` duplication errors immediately) |
 | Headless `io:setopts/2` malformed requests | An improper or non-list `{setopts, Opts}` request crashes the non-tty `group` server (`standard_error` answers `{error, {request, {setopts, Opts}}}` on non-list and crashes on improper list) | The headless `user` server answers `{error, enotsup}` (and `standard_error` answers `{error, {request, {setopts, Opts}}}` on non-list or `{error, enotsup}` on improper list) and keeps serving | Per-device keys, shorthand expansions, value domains, duplicate-option precedence (`user` first-wins, `standard_error` last-wins), `standard_error` `{onlcr, true}` newline translation, atomic all-or-nothing validation, and every `ok`/`{error, enotsup}` reply match pinned OTP; only malformed non-list/improper-list requests degrade cleanly instead of crashing the server |
 
 ## Detailed behavioral contracts and audit boundaries
@@ -215,18 +215,27 @@ apply strict scrutiny here.
   8-tuple (`ordered_set`) and 6-tuple (`set`/`bag`/`duplicate_bag`) external
   format accepted by `ets:repair_continuation/2`, while rejecting synthetic
   `setelement/3` corruption of internal continuation fields with `badarg`.
-- **Descriptor adoption (`prim_file:file_desc_to_ref/2` / `file_desc_to_ref_nif/1`):**
-  Rather than forming a Rust borrow over an unvalidated integer or taking
-  direct close authority over a raw descriptor number that another host owner
-  may hold, DREAM validates and duplicates the descriptor in the kernel with
-  `fcntl(F_DUPFD_CLOEXEC, 0)` and wraps only the newly allocated descriptor in
-  `OwnedFd`. The resulting file handle shares the underlying open file
-  description (cursor, flags, and pipe or file contents) and rejects negative
-  or closed descriptors with `{error, ebadf}` as OTP does, while preserving
-  Rust `OwnedFd` I/O safety. As an observable consequence,
-  `prim_file:get_handle/1` returns the duplicated descriptor number and closing
-  the handle closes only the duplicate rather than the caller's original
-  descriptor number.
+- **Descriptor adoption (`prim_file:file_desc_to_ref/2` / `file_desc_to_ref_nif/1` and `socket:open/2` with `dup => false`):**
+  Rather than forming a Rust borrow or owning handle over an unvalidated integer
+  or taking direct close authority over a raw descriptor number that another host
+  owner may hold, DREAM validates and duplicates the descriptor in the kernel
+  with `fcntl(F_DUPFD_CLOEXEC, 0)` and wraps only the newly allocated descriptor
+  in `OwnedFd`. The resulting file or socket handle shares the underlying open
+  file description (cursor, flags, socket state, and pipe or file contents)
+  while preserving Rust `OwnedFd` I/O safety. For `prim_file:file_desc_to_ref/2`,
+  negative or closed descriptors return `{error, ebadf}`. For
+  `socket:open(Fd, Opts)`, an `EBADF` duplication failure falls back to
+  validating `domain` and `type` in `Opts` first (returning `{error, {invalid, ...}}`
+  when either option is missing or invalid, matching OTP 29.1.2) and surfaces
+  `{error, ebadf}` once both options are provided; non-`EBADF` duplication
+  failures (such as `emfile` or `enfile`) are returned immediately. As an
+  observable consequence of owning a distinct duplicate descriptor for the
+  handle's lifetime, `prim_file:get_handle/1` and `socket:getopt(S, {otp, fd})`
+  report the duplicated descriptor number, closing DREAM's handle closes only
+  its duplicate rather than the caller's original descriptor, and closing the
+  caller's original descriptor leaves DREAM's handle open until it is closed.
+  For `socket:open(Fd, #{dup => false})`, `socket:info/1` still reports
+  `ctype => fromfd` (distinct from `ctype => {fromfd, Fd}` when `dup => true`).
 - **Networking backend and `inet:getstat/1,2`:** DREAM defaults
   `{kernel, inet_backend}` to `socket` (`prim_socket`) and retains classic
   `tcp_inet` / `udp_inet` port drivers when `{inet_backend, inet}` is requested

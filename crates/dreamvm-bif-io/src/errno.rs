@@ -1,6 +1,6 @@
 //! Target-qualified POSIX `errno` to OTP reason atom names (`erl_errno_id`).
 //!
-//! Single crate-local authority shared by the filesystem and port adapters.
+//! Single crate-local authority shared by the filesystem, networking, and port adapters.
 //! Mirrors `erts/emulator/beam/erl_errno_str.c` using the target platform's
 //! own `libc::E*` constants so numbers never borrow another OS's ABI:
 //! - `ENOTSUP` precedes `EOPNOTSUPP`, so Linux/Android (where both share code

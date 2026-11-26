@@ -808,6 +808,9 @@ pub(crate) fn raw_getsockopt_int_ordinal(fd: i32, level: i32, optname: i32) -> i
 /// as OTP's default `socket:open(FD, #{dup => true})` does.
 pub(crate) fn duplicate_descriptor(fd: i32) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
     // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` only reads the descriptor number; the
     // kernel validates it.
     let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
@@ -817,15 +820,4 @@ pub(crate) fn duplicate_descriptor(fd: i32) -> io::Result<std::os::fd::OwnedFd> 
     // SAFETY: the successful fcntl installed `duplicate` for this process and
     // nothing else owns it.
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) })
-}
-
-/// Wrap a caller-supplied descriptor number for `socket:open(FD, #{dup =>
-/// false})`. The caller keeps ownership: the wrapper must be released with
-/// `IntoRawFd::into_raw_fd`, never dropped, so the descriptor stays open.
-pub(crate) fn adopt_borrowed_descriptor(fd: i32) -> socket2::Socket {
-    use std::os::fd::FromRawFd;
-    // SAFETY: the socket host never closes this wrapper's descriptor; it is
-    // given back with `into_raw_fd` on close and drop. The kernel validates the
-    // number on every use.
-    unsafe { socket2::Socket::from_raw_fd(fd) }
 }
