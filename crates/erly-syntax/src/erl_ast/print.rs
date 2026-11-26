@@ -16,7 +16,7 @@ use num_bigint::BigUint;
 
 use crate::erl_ast::expr::{
     BinElement, BinOpKind, BinTypeSpec, Clause, Expr, MapEntry, MapEntryKind, Qualifier,
-    ReceiveAfter, RecordFieldInit, RecordName, UnaryOpKind,
+    ReceiveAfter, RecordFieldInit, RecordFieldInitName, RecordName, UnaryOpKind,
 };
 use crate::erl_ast::form::{
     Form, FunRef, FunctionType, Module, RecordFieldDecl, SpecTarget, TypeKind,
@@ -399,9 +399,13 @@ impl Printer {
         }
         print_atom(self, name);
         for (i, clause) in clauses.iter().enumerate() {
+            // Continuation clauses are bare signatures: the named target
+            // (`f` / `m:f`) is consumed once by the grammar, and each
+            // `;`-separated continuation is a `fun_type` starting with
+            // its parameter list (`erl_parse.yrl` `type_spec -> spec_fun
+            // type_sigs`).
             if i > 0 {
                 self.push(";\n      ");
-                print_atom(self, name);
             }
             self.print_function_type_clause(clause);
         }
@@ -1049,7 +1053,10 @@ impl Printer {
     }
 
     fn print_record_field_init(&mut self, f: &RecordFieldInit) {
-        print_atom(self, &f.name);
+        match &f.name {
+            RecordFieldInitName::Named(name) => print_atom(self, name),
+            RecordFieldInitName::Wildcard => self.push_char('_'),
+        }
         self.push(" = ");
         self.print_expr(&f.value);
     }

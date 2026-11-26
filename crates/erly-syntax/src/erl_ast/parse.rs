@@ -16,6 +16,7 @@ use crate::erl_ast::decode_helpers::{
     expect_tagged_tuple, expect_tuple_arity, expect_u32_arity, parse_atom_name_term, tuple_tag,
 };
 use crate::erl_ast::error::{ParseError, ParseMarker};
+use crate::erl_ast::expr::RecordFieldInitName;
 use crate::erl_ast::form::{Form, FunRef, Module, RecordFieldDecl, SpecTarget, TypeKind, TypeVar};
 use crate::erl_ast::parse_expr::{parse_clause, parse_expr};
 use crate::erl_ast::parse_type::{parse_function_type, parse_type_expr};
@@ -416,7 +417,7 @@ fn parse_record_field_inner(
             let name = parse_atom_name_term(e.next_field())?;
             let default_expr = parse_expr(e.next_field())?;
             let default = Some(RecordFieldInit {
-                name: name.clone(),
+                name: RecordFieldInitName::Named(name.clone()),
                 value: default_expr,
                 anno: anno.clone(),
             });

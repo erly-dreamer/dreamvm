@@ -62,6 +62,11 @@ static CASE_IF_BEAM: &[u8] = include_bytes!("../fixtures/case_if.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static COMPREHENSIONS_BEAM: &[u8] = include_bytes!("../fixtures/comprehensions.beam");
 static NESTED_BEAM: &[u8] = include_bytes!("../fixtures/nested.beam");
+// Record wildcard field initialiser plus a multi-clause spec: the printer
+// must render the wildcard as `_` (not the quoted atom `'_'`, which names
+// an undeclared field) and emit the spec's named target once, with bare
+// signatures after each `;`.
+static RECORDS_AND_SPECS_BEAM: &[u8] = include_bytes!("../fixtures/records_and_specs.beam");
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -100,6 +105,11 @@ fn comprehensions_round_trips() {
 #[test]
 fn nested_round_trips() {
     assert_round_trips(NESTED_BEAM, "nested");
+}
+
+#[test]
+fn records_and_specs_round_trips() {
+    assert_round_trips(RECORDS_AND_SPECS_BEAM, "records_and_specs");
 }
 
 /// Float literals the printer has to render so `erl_scan` reads them

@@ -15,7 +15,8 @@ use erly_symbols::Atom;
 use crate::erl_ast::anno::Anno;
 use crate::erl_ast::decode_helpers::{
     TupleFields, decode_anno, describe, expect_atom, expect_integer_i64, expect_list_proper,
-    expect_tuple_arity, expect_u32_arity, parse_atom_name_term, parse_record_name_term, tuple_tag,
+    expect_tuple_arity, expect_u32_arity, parse_atom_name_term, parse_record_field_init_name,
+    parse_record_name_term, tuple_tag,
 };
 use crate::erl_ast::error::ParseError;
 use crate::erl_ast::expr::{
@@ -518,11 +519,13 @@ fn parse_record_expr(term: Term) -> Result<Expr, ParseError> {
 }
 
 fn parse_record_field_init(term: Term) -> Result<RecordFieldInit, ParseError> {
-    // {record_field, ANNO, {atom, ANNO, FieldName}, Value}
-    // The field name is wrapped in an atom expression node by OTP's compiler.
+    // {record_field, ANNO, {atom, ANNO, FieldName}, Value} for a named
+    // field, or {record_field, ANNO, {var, ANNO, '_'}, Value} for the
+    // multi-field wildcard. The two name shapes are distinct grammar
+    // roles and stay distinct in the AST.
     let mut elems = untagged(term, 4, "record_field")?;
     let anno = decode_anno(elems.next_field())?;
-    let name = parse_atom_name_term(elems.next_field())?;
+    let name = parse_record_field_init_name(elems.next_field())?;
     let value = parse_expr(elems.next_field())?;
     Ok(RecordFieldInit { name, value, anno })
 }

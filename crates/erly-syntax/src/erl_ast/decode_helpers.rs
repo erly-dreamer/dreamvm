@@ -6,7 +6,7 @@ use erly_symbols::Atom;
 
 use crate::erl_ast::anno::{Anno, AnnoError, EndLocation};
 use crate::erl_ast::error::{ParseError, TermDescription};
-use crate::erl_ast::expr::RecordName;
+use crate::erl_ast::expr::{RecordFieldInitName, RecordName};
 
 // ---------------------------------------------------------------------------
 // Term shape summary
@@ -241,13 +241,16 @@ pub(crate) fn expect_list_proper(mut term: Term) -> Result<Vec<Term>, ParseError
 ///
 /// Used wherever the absform wraps a bare name in an `atom` expression
 /// node rather than using an untagged atom: record field names in
-/// `record_field` init / access forms, record names in `record_index`,
-/// and similar positions.
+/// declaration defaults and field-access forms, record names in
+/// `record_index`, native-record module/name positions, and similar
+/// positions.
 ///
 /// OTP also emits `{var, ANNO, '_'}` for the wildcard field position in
 /// `record_field` init forms (`#r{_ = P}`), per `erl_parse.yrl` line 490
-/// and confirmed by `erl_lint.erl` line 3690.  Both shapes are accepted
-/// here; the `_` atom is returned unchanged.
+/// and confirmed by `erl_lint.erl` line 3690. Field *initialisers* must
+/// keep that shape distinct from a field named `'_'`, so they go through
+/// [`parse_record_field_init_name`] instead; this helper maps the var
+/// shape onto the `_` atom unchanged for the atom-only positions.
 pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
     let mut elems = expect_tuple_arity(term, 3, "atom or var")?;
     let tag = expect_atom(elems.next_field())?;
@@ -264,6 +267,36 @@ pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
                 return Err(ParseError::UnknownFormTag { tag: name });
             }
             Ok(name)
+        }
+        _ => Err(ParseError::UnknownFormTag { tag }),
+    }
+}
+
+/// Extract a record field initialiser's target: `{atom, ANNO, Name}` for
+/// a named field, or `{var, ANNO, '_'}` for the multi-field wildcard.
+///
+/// The two shapes are distinct grammar roles (`erl_parse.yrl`
+/// `record_field -> atom '=' expr` vs `record_field -> var '=' expr`),
+/// and `erl_lint` expands the wildcard over the record's remaining
+/// fields while a field named `'_'` is an ordinary declared field. The
+/// AST keeps the distinction so printing a wildcard does not turn it
+/// into a quoted atom field.
+pub(crate) fn parse_record_field_init_name(term: Term) -> Result<RecordFieldInitName, ParseError> {
+    let mut elems = expect_tuple_arity(term, 3, "atom or var")?;
+    let tag = expect_atom(elems.next_field())?;
+    match tag.as_str() {
+        "atom" => {
+            elems.next_field(); // discard ANNO
+            Ok(RecordFieldInitName::Named(expect_atom(elems.next_field())?))
+        }
+        "var" => {
+            elems.next_field(); // discard ANNO
+            let name = expect_atom(elems.next_field())?;
+            if name.as_str() != "_" {
+                // Only the wildcard var is valid in a name position.
+                return Err(ParseError::UnknownFormTag { tag: name });
+            }
+            Ok(RecordFieldInitName::Wildcard)
         }
         _ => Err(ParseError::UnknownFormTag { tag }),
     }

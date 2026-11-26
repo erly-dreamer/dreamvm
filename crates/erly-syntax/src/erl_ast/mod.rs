@@ -113,7 +113,7 @@ pub use equivalence::for_equivalence;
 pub use error::{ParseError, ParseMarker, TermDescription};
 pub use expr::{
     BinElement, BinOpKind, BinTypeSpec, Clause, Expr, MapEntry, MapEntryKind, MapTypeEntry,
-    Qualifier, ReceiveAfter, RecordFieldInit, RecordName, UnaryOpKind,
+    Qualifier, ReceiveAfter, RecordFieldInit, RecordFieldInitName, RecordName, UnaryOpKind,
 };
 pub use form::{
     Form, FunRef, FunctionType, Module, RecordFieldDecl, SpecTarget, TypeKind, TypeVar,

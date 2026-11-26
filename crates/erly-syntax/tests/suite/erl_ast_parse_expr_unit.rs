@@ -11,8 +11,8 @@
 use erly_etf::Term;
 use erly_symbols::Atom;
 use erly_syntax::erl_ast::{
-    Anno, BinOpKind, BinTypeSpec, Expr, MapEntryKind, ParseError, Qualifier, RecordName,
-    UnaryOpKind,
+    Anno, BinOpKind, BinTypeSpec, Expr, MapEntryKind, ParseError, Qualifier, RecordFieldInitName,
+    RecordName, UnaryOpKind,
 };
 
 // ---------------------------------------------------------------------------
@@ -549,9 +549,39 @@ fn expr_record_field_init_wildcard_var() {
         Expr::Record { name, fields, .. } => {
             assert_eq!(name, RecordName::local(Atom::known("r")));
             assert_eq!(fields.len(), 1);
-            assert_eq!(fields[0].name.as_str(), "_");
+            assert_eq!(fields[0].name, RecordFieldInitName::Wildcard);
         }
         other => panic!("expected Record with wildcard field, got {other:?}"),
+    }
+}
+
+/// A field actually named `'_'` arrives as `{atom, ANNO, '_'}` -- an
+/// ordinary declared field, not the wildcard. The two shapes are distinct
+/// grammar roles (`erl_parse.yrl` `record_field` productions) and must
+/// stay distinct so a quoted-atom field never renders as the wildcard.
+#[test]
+fn expr_record_field_init_named_underscore_atom() {
+    // {record, 1, r, [{record_field, 1, {atom,1,'_'}, {var,1,'P'}}]}
+    let field = tuple(vec![
+        term_atom("record_field"),
+        small_int(1),
+        atom_expr(1, "_"),
+        var_expr(1, "P"),
+    ]);
+    let term = tuple(vec![
+        term_atom("record"),
+        small_int(1),
+        term_atom("r"),
+        list(vec![field]),
+    ]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::Record { name, fields, .. } => {
+            assert_eq!(name, RecordName::local(Atom::known("r")));
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].name, RecordFieldInitName::Named(Atom::known("_")));
+        }
+        other => panic!("expected Record with named field, got {other:?}"),
     }
 }
 

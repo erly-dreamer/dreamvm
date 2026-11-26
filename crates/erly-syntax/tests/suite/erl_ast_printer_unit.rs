@@ -11,8 +11,8 @@ use erly_symbols::Atom;
 use erly_syntax::erl_ast::{
     Anno, BinElement, BinOpKind, BinTypeSpec, Clause, Expr, Form, FunRef, FunctionType,
     FunctionTypeShape, ListKind, MapEntry, MapEntryKind, MapTypeEntry, Module, Qualifier,
-    ReceiveAfter, RecordFieldDecl, RecordFieldInit, RecordName, SpecTarget, TypeConstraint,
-    TypeExpr, TypeKind, TypeVar, UnaryOpKind, print_form, print_module,
+    ReceiveAfter, RecordFieldDecl, RecordFieldInit, RecordFieldInitName, RecordName, SpecTarget,
+    TypeConstraint, TypeExpr, TypeKind, TypeVar, UnaryOpKind, print_form, print_module,
 };
 
 // ---------------------------------------------------------------------------
@@ -284,7 +284,7 @@ fn print_record_with_fields() {
             RecordFieldDecl {
                 name: a("y"),
                 default: Some(RecordFieldInit {
-                    name: a("y"),
+                    name: RecordFieldInitName::Named(a("y")),
                     value: int_expr(0),
                     anno: anno(),
                 }),
@@ -491,6 +491,41 @@ fn print_spec_remote() {
     };
     let out = print_form(&form);
     assert!(out.contains("-spec lists:map("), "got: {out}");
+}
+
+/// Multiple spec clauses are one named declaration with `;`-separated
+/// bare signatures. The named target is consumed once by the grammar
+/// (`erl_parse.yrl` `type_spec -> spec_fun type_sigs`), so repeating it
+/// before a continuation is a syntax error on reparse.
+#[test]
+fn print_spec_multi_clause_bare_continuations() {
+    let form = Form::Spec {
+        target: SpecTarget::Local,
+        name: a("f"),
+        arity: 1,
+        clauses: vec![
+            FunctionType {
+                args: vec![type_call("integer", vec![])],
+                result: type_atom("ok"),
+                constraints: vec![],
+                anno: anno(),
+            },
+            FunctionType {
+                args: vec![type_call("binary", vec![])],
+                result: type_atom("error"),
+                constraints: vec![],
+                anno: anno(),
+            },
+        ],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    assert!(
+        out.contains("-spec f(integer()) -> ok;\n      (binary()) -> error."),
+        "got: {out}"
+    );
+    // The name appears exactly once, as the declared target.
+    assert_eq!(out.matches("f(").count(), 1, "got: {out}");
 }
 
 #[test]
@@ -1604,12 +1639,12 @@ fn print_expr_record_construction() {
                 name: RecordName::local(a("point")),
                 fields: vec![
                     RecordFieldInit {
-                        name: a("x"),
+                        name: RecordFieldInitName::Named(a("x")),
                         value: int_expr(1),
                         anno: anno(),
                     },
                     RecordFieldInit {
-                        name: a("y"),
+                        name: RecordFieldInitName::Named(a("y")),
                         value: int_expr(2),
                         anno: anno(),
                     },
@@ -1636,7 +1671,7 @@ fn print_expr_record_update() {
                 base: Some(Box::new(var_expr("R"))),
                 name: RecordName::local(a("point")),
                 fields: vec![RecordFieldInit {
-                    name: a("x"),
+                    name: RecordFieldInitName::Named(a("x")),
                     value: int_expr(10),
                     anno: anno(),
                 }],
@@ -1661,7 +1696,7 @@ fn print_expr_remote_record_update() {
                 base: Some(Box::new(var_expr("R"))),
                 name: RecordName::remote(a("m"), a("point")),
                 fields: vec![RecordFieldInit {
-                    name: a("x"),
+                    name: RecordFieldInitName::Named(a("x")),
                     value: int_expr(10),
                     anno: anno(),
                 }],
@@ -1685,7 +1720,7 @@ fn print_expr_wildcard_record_update() {
                 base: Some(Box::new(var_expr("R"))),
                 name: RecordName::Wildcard,
                 fields: vec![RecordFieldInit {
-                    name: a("x"),
+                    name: RecordFieldInitName::Named(a("x")),
                     value: int_expr(10),
                     anno: anno(),
                 }],
@@ -1696,6 +1731,68 @@ fn print_expr_wildcard_record_update() {
     };
     let out = print_form(&form);
     assert!(out.contains("R#_{"), "got: {out}");
+}
+
+/// The multi-field wildcard initialiser (`#r{_ = V}`) is a variable in
+/// the field-name slot. It must render as the bare `_`, not the quoted
+/// atom `'_'` -- a quoted atom names an ordinary (undeclared) field and
+/// recompiling the output would fail with `undefined_field`.
+#[test]
+fn print_expr_multi_field_wildcard_init_stays_unquoted() {
+    let form = Form::Function {
+        name: a("f"),
+        arity: 1,
+        clauses: vec![fn_clause(
+            vec![var_expr("V")],
+            vec![Expr::Record {
+                base: None,
+                name: RecordName::local(a("rec")),
+                fields: vec![
+                    RecordFieldInit {
+                        name: RecordFieldInitName::Named(a("a")),
+                        value: var_expr("V"),
+                        anno: anno(),
+                    },
+                    RecordFieldInit {
+                        name: RecordFieldInitName::Wildcard,
+                        value: atom_expr("none"),
+                        anno: anno(),
+                    },
+                ],
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    assert!(out.contains("#rec{a = V, _ = none}"), "got: {out}");
+    assert!(!out.contains("'_'"), "wildcard must not quote: {out}");
+}
+
+/// A field genuinely named `'_'` (a legal atom field) keeps its quoted
+/// rendering, distinct from the wildcard.
+#[test]
+fn print_expr_named_underscore_field_stays_quoted() {
+    let form = Form::Function {
+        name: a("f"),
+        arity: 1,
+        clauses: vec![fn_clause(
+            vec![var_expr("V")],
+            vec![Expr::Record {
+                base: None,
+                name: RecordName::local(a("rec")),
+                fields: vec![RecordFieldInit {
+                    name: RecordFieldInitName::Named(a("_")),
+                    value: var_expr("V"),
+                    anno: anno(),
+                }],
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    assert!(out.contains("#rec{'_' = V}"), "got: {out}");
 }
 
 #[test]

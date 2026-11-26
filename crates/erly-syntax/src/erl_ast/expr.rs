@@ -490,12 +490,29 @@ pub struct ReceiveAfter {
     pub anno: Anno,
 }
 
-/// A field initialiser inside a `Record` expression or pattern. The
-/// field name `_` is the special "all other fields" wildcard.
+/// The target of a record field initialiser inside a `Record`
+/// expression or pattern.
+///
+/// OTP's grammar keeps the two shapes distinct: a named field is an
+/// `{atom, ANNO, Name}` term (`erl_parse.yrl` `record_field -> atom '='
+/// expr`) while the "all other fields" wildcard is a variable,
+/// `{var, ANNO, '_'}` (`record_field -> var '=' expr`). `erl_lint`
+/// expands the wildcard over the record's remaining fields; a field
+/// actually named `'_'` is a legal atom field and must not be
+/// conflated with the wildcard.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordFieldInitName {
+    /// A declared field name (`f = V`).
+    Named(Atom),
+    /// The multi-field wildcard (`_ = V`).
+    Wildcard,
+}
+
+/// A field initialiser inside a `Record` expression or pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordFieldInit {
-    /// Field name (or `_` for the wildcard).
-    pub name: Atom,
+    /// Field target: a named field, or the "all other fields" wildcard.
+    pub name: RecordFieldInitName,
     /// Initialiser expression.
     pub value: Expr,
     /// Source position.
