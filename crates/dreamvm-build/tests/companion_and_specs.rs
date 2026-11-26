@@ -2,7 +2,9 @@
 
 #![allow(missing_docs)]
 
+use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::process::Command;
 use std::time::Duration;
 
@@ -55,7 +57,22 @@ fn companion_stub_synthesizes_writes_app_and_packs_valid_archive() {
     )
     .expect("pack app with companion");
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(packed)).expect("open zip");
-    assert!(zip.by_name("ebin/my_rust_math.beam").is_ok());
+    let mut packed_beam = Vec::new();
+    zip.by_name("ebin/my_rust_math.beam")
+        .expect("companion beam member")
+        .read_to_end(&mut packed_beam)
+        .expect("read companion member");
+    // Staging copies the source tree, so the packed member must equal the deterministic
+    // synthesis result byte for byte.
+    assert_eq!(
+        packed_beam,
+        synthesize_companion_beam(&companion).expect("resynthesize companion"),
+        "packed companion member must equal the deterministic synthesis result"
+    );
+    assert!(
+        !ebin.join("my_rust_math.beam").exists(),
+        "staged packaging must not mutate the source ebin"
+    );
 
     let written = write_companion_stubs_to_ebin(&ebin, &[companion]).expect("write to ebin");
     assert_eq!(written.len(), 1);
@@ -88,6 +105,9 @@ fn spec_check_discovers_and_stamps_clean_erlang_beams_on_disk() {
     )
     .expect("write ok impl");
 
+    // Pinned OTP `erlc` here is only the metadata producer: `ebin` is never added to the
+    // compiler's code path, so OTP's own behaviour-lookup warning is not exercised. DREAM's
+    // static checker below resolves `kv_beh` callbacks across the discovered module set.
     for erl in [&beh_erl, &ok_erl] {
         let mut cmd = Command::new(&erlc);
         cmd.arg("+debug_info").arg("-o").arg(&ebin).arg(erl);
@@ -119,9 +139,29 @@ fn spec_check_discovers_and_stamps_clean_erlang_beams_on_disk() {
             .all(|a| a.spec_verified && a.stamped_on_disk)
     );
 
-    // Re-read from disk and confirm `-dreamvm_spec_verified(true)` persisted.
+    // Re-read from disk and confirm `-dreamvm_spec_verified(true)` persisted, the report covers
+    // exactly the discovered modules, and each report row pairs its module with its input path.
+    let expected_modules: BTreeSet<&str> = artifacts.iter().map(|a| a.module.as_str()).collect();
+    let reported_modules: BTreeSet<&str> = report_stamp
+        .artifacts
+        .iter()
+        .map(|a| a.module.as_str())
+        .collect();
+    assert_eq!(reported_modules, expected_modules);
     for art in &report_stamp.artifacts {
+        assert_eq!(
+            art.path,
+            ebin.join(format!("{}.beam", art.module)),
+            "report row must pair module {} with its discovered path",
+            art.module
+        );
         let disk_bytes = fs::read(&art.path).expect("read stamped beam");
+        assert_eq!(
+            disk_bytes,
+            art.beam_bytes,
+            "stamped file at {} must equal the reported payload",
+            art.path.display()
+        );
         assert!(is_spec_verified(&disk_bytes).expect("spec verified on disk"));
     }
 }

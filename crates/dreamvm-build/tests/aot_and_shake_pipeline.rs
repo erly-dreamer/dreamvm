@@ -17,17 +17,13 @@ use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle, R
 use dreamvm_host_runtime::core_vm::CoreVm;
 use erly_beam::ParsedBeam;
 
-fn compile_erl(ebin_dir: &Path, mod_name: &str, src: &str, extra_flags: &[&str]) {
+/// Compiles `src` with the fixture's canonically checked `erlc` (resolved once per test).
+fn compile_erl(erlc: &Path, ebin_dir: &Path, mod_name: &str, src: &str, extra_flags: &[&str]) {
     let src_dir = ebin_dir.parent().unwrap().join("erl_src_tmp");
     std::fs::create_dir_all(&src_dir).unwrap();
     std::fs::create_dir_all(ebin_dir).unwrap();
     let erl_path = src_dir.join(format!("{mod_name}.erl"));
     std::fs::write(&erl_path, src).unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
-        .expect("pinned OTP installation required");
-    otp.require_canonical_beam()
-        .expect("canonical C BEAM required");
-    let erlc = otp.executable("erlc").expect("erlc executable");
     let mut cmd = Command::new(erlc);
     for flag in extra_flags {
         cmd.arg(flag);
@@ -42,10 +38,8 @@ fn compile_erl(ebin_dir: &Path, mod_name: &str, src: &str, extra_flags: &[&str])
     let _ = std::fs::remove_dir_all(&src_dir);
 }
 
-fn eval_otp(ebin: &Path, expr: &str) -> String {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
-        .expect("pinned OTP installation required");
-    let erl = otp.executable("erl").expect("erl executable");
+/// Evaluates `expr` with the fixture's canonically checked `erl` (resolved once per test).
+fn eval_otp(erl: &Path, ebin: &Path, expr: &str) -> String {
     let full = format!("io:format(\"~w\", [{expr}]), halt(0).");
     let out = Command::new(erl)
         .args(["-noshell", "-pa", ebin.to_str().unwrap(), "-eval", &full])
@@ -78,6 +72,14 @@ fn list_zip_beams(zip_bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn tree_shaking_modules_and_deep_prune_dead_code_preserve_dynamic_apply_and_emit_closed_aot() {
+    // Resolve the pinned, canonically checked toolchain once for compilation and evaluation.
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+        .expect("pinned OTP installation required");
+    otp.require_canonical_beam()
+        .expect("canonical C BEAM required");
+    let erlc = otp.executable("erlc").expect("erlc executable");
+    let erl = otp.executable("erl").expect("erl executable");
+
     let tmp = tempfile::tempdir().unwrap();
     let app_root = tmp.path().join("shake_probe");
     let ebin = app_root.join("ebin");
@@ -88,6 +90,7 @@ fn tree_shaking_modules_and_deep_prune_dead_code_preserve_dynamic_apply_and_emit
     // - Dynamically calls `apply(Target, bonus, [])` where `Target = shake_dyn_lit` lives inside a
     //   compound `LitT` tuple `{dispatch_spec, shake_dyn_lit}`!
     compile_erl(
+        &erlc,
         &ebin,
         "shake_entry",
         r#"-module(shake_entry).
@@ -111,6 +114,7 @@ unused_big_literal_holder(other) ->
     );
 
     compile_erl(
+        &erlc,
         &ebin,
         "shake_helper",
         r#"-module(shake_helper).
@@ -121,6 +125,7 @@ compute(X) -> X * 4.
     );
 
     compile_erl(
+        &erlc,
         &ebin,
         "shake_dyn_lit",
         r#"-module(shake_dyn_lit).
@@ -133,6 +138,7 @@ bonus() -> 7.
     // Referenced ONLY via `list_to_atom("shake_kept_plugin")` at runtime, so `keep_modules`
     // (`"shake_kept_*"`) is what preserves it!
     compile_erl(
+        &erlc,
         &ebin,
         "shake_kept_plugin",
         r#"-module(shake_kept_plugin).
@@ -144,6 +150,7 @@ plug_val() -> 100.
 
     // Completely unreachable module carrying large literals & debug info: MUST be pruned!
     compile_erl(
+        &erlc,
         &ebin,
         "shake_dead_unused",
         r#"-module(shake_dead_unused).
@@ -165,7 +172,7 @@ never_called() ->
     )
     .unwrap();
 
-    let otp_expected = eval_otp(&ebin, "shake_entry:run_probe()");
+    let otp_expected = eval_otp(&erl, &ebin, "shake_entry:run_probe()");
     assert_eq!(otp_expected, "147");
 
     let packed_zip = pack_application("shake_probe", "0.1.0", &app_root).unwrap();
@@ -201,6 +208,27 @@ never_called() ->
             "ebin/shake_kept_plugin.beam",
         ]
     );
+    // The rewritten descriptor must declare exactly the surviving modules.
+    let mut mod_archive = zip::ZipArchive::new(Cursor::new(&mod_report.apps[0].zip_bytes)).unwrap();
+    let mod_app_bytes = {
+        let mut f = mod_archive.by_name("ebin/shake_probe.app").unwrap();
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).unwrap();
+        buf
+    };
+    let mod_app =
+        erly_release::app_resource::from_source_bytes(&mod_app_bytes).expect("parse shaken .app");
+    let mod_declared: Vec<&str> = mod_app.modules.iter().map(|m| m.as_str()).collect();
+    assert_eq!(
+        mod_declared,
+        [
+            "shake_entry",
+            "shake_helper",
+            "shake_dyn_lit",
+            "shake_kept_plugin"
+        ],
+        "shaken descriptor must list exactly the surviving modules in declared order"
+    );
     for (_, b) in &mod_beams {
         let parsed = ParsedBeam::parse(b).unwrap();
         assert!(
@@ -233,6 +261,17 @@ never_called() ->
     );
 
     let deep_beams = list_zip_beams(&deep_report.apps[0].zip_bytes);
+    let deep_names: Vec<&str> = deep_beams.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        deep_names,
+        vec![
+            "ebin/shake_dyn_lit.beam",
+            "ebin/shake_entry.beam",
+            "ebin/shake_helper.beam",
+            "ebin/shake_kept_plugin.beam",
+        ],
+        "Deep shake must retain exactly the Modules-mode survivor set"
+    );
     for (_, b) in &deep_beams {
         let parsed = ParsedBeam::parse(b).unwrap();
         assert!(
@@ -242,7 +281,11 @@ never_called() ->
         ParsedBeam::parse_executable(b).expect("valid executable FOR1...BEAM");
     }
 
-    // 3. Snapshot + Closed-World AOT emission on the deep-shaken bundle + runtime execution parity!
+    // 3. Closed-World AOT emission and snapshot capture on the deep-shaken bundle. The checks
+    //    below are separate witnesses: object/count/generated-source assertions cover emission,
+    //    while the final in-memory snapshot restore exercises execution of the image only (it
+    //    does not register or execute the emitted AOT objects; assembled execution of linked
+    //    objects is covered by the CLI differential tests).
     let embedded_app = EmbeddedApplication::from_zip_bytes(
         "shake_probe",
         "0.1.0",
@@ -266,11 +309,11 @@ never_called() ->
     );
     assert!(
         aot_report.closed_callees >= 4,
-        "closed-world index must discover exported fast callees"
+        "closed-world index must record aggregate exported fast-callee eligibility (an aggregate count, not a per-callsite dispatch witness)"
     );
     assert!(
         aot_report.inlined_leaves >= 2,
-        "closed-world index must discover <= 8-insn pure leaf callees (`shake_helper:compute/1`, `shake_dyn_lit:bonus/0`, `shake_kept_plugin:plug_val/0`)"
+        "closed-world index must record aggregate <= 8-insn pure leaf eligibility (candidates include `shake_helper:compute/1`, `shake_dyn_lit:bonus/0`, `shake_kept_plugin:plug_val/0`); not a per-callsite inline-substitution witness"
     );
 
     let aot_rs = emit_aot_modules_rs(&aot_report.objects);
@@ -279,8 +322,49 @@ never_called() ->
     assert!(aot_rs.contains("pub static STATIC_AOT_SPECS"));
     let build_rs = emit_aot_build_rs(&aot_report.objects);
     assert!(build_rs.contains("cargo:rustc-link-arg="));
+    // Each emitted object must be paired with its own linker directive, factory symbol,
+    // module name, and BEAM SHA-256 in `StaticAotModuleSpec`.
+    for (idx, obj) in aot_report.objects.iter().enumerate() {
+        let rel = format!(".dreamvm/aot/{}.o", obj.stem);
+        let expected_link = format!(
+            "println!(\"cargo:rustc-link-arg={{}}\", manifest_dir.join({rel:?}).display());"
+        );
+        assert!(
+            build_rs.contains(&expected_link),
+            "build.rs must emit rustc-link-arg for {rel}: {build_rs}"
+        );
+        assert!(
+            aot_rs.contains(&format!("fn {}();", obj.meta.entry_symbol)),
+            "aot_modules.rs must extern-declare each object's entry symbol: {}",
+            obj.meta.entry_symbol
+        );
+        let expected_factory = format!(
+            "fn make_aot_artifact_{idx}() -> StaticNativeArtifact {{\n    let entry_addr = {} as *const () as usize;",
+            obj.meta.entry_symbol
+        );
+        assert!(
+            aot_rs.contains(&expected_factory),
+            "factory {idx} must bind {}: {aot_rs}",
+            obj.meta.entry_symbol
+        );
+        let sha_lit = obj
+            .meta
+            .beam_sha256
+            .iter()
+            .map(|b| format!("0x{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let expected_spec = format!(
+            "    StaticAotModuleSpec {{\n        module_name: {:?},\n        beam_sha256: [{sha_lit}],\n        make_artifact: make_aot_artifact_{idx},\n    }},",
+            obj.meta.module_name
+        );
+        assert!(
+            aot_rs.contains(&expected_spec),
+            "StaticAotModuleSpec[{idx}] must pair module, digest, and factory: {expected_spec}"
+        );
+    }
 
-    // `[P1-1]` `--no-snapshot` AOT frozen-atom builder: compiles all 4 modules with `0` unfrozen skips!
+    // `--no-snapshot` AOT frozen-atom builder: compiles all 4 modules with `0` unfrozen skips!
     let nosnap_frozen = build_bundle_aot_frozen_atoms(&runtime_bundle, None)
         .expect("build standalone AOT FrozenAtomBase");
     let nosnap_report = compile_bundle_aot_objects(
@@ -308,11 +392,12 @@ never_called() ->
         other => panic!("expected Value(147), got {other:?}"),
     }
 
-    // `[P1-2]` Verify runtime `.app` retention & transitive `-on_load`/NIF seeding when an
+    // Verify runtime `.app` retention & transitive `-on_load`/NIF seeding when an
     // application references `crypto` via atom closure WITHOUT listing `crypto` in `.app`!
     let rt_tmp = tmp.path().join("rt_mock");
     let rt_ebin = rt_tmp.join("ebin");
     compile_erl(
+        &erlc,
         &rt_ebin,
         "crypto",
         r#"-module(crypto).
@@ -324,6 +409,7 @@ strong_bytes(N) -> N.
         &[],
     );
     compile_erl(
+        &erlc,
         &rt_ebin,
         "crypto_unused_helper",
         r#"-module(crypto_unused_helper).
@@ -333,6 +419,7 @@ unused() -> never.
         &[],
     );
     compile_erl(
+        &erlc,
         &rt_ebin,
         "snmp_dead",
         r#"-module(snmp_dead).
@@ -342,6 +429,7 @@ dead() -> dead.
         &[],
     );
     compile_erl(
+        &erlc,
         &ebin,
         "shake_helper",
         r#"-module(shake_helper).
@@ -400,7 +488,7 @@ desired_runtime_app() -> crypto.
     )
     .expect("shake with runtime archive");
     let shaken_otp = rt_shaken.otp_zip_bytes.expect("shaken otp.zip");
-    let otp_arch = zip::ZipArchive::new(Cursor::new(shaken_otp)).unwrap();
+    let mut otp_arch = zip::ZipArchive::new(Cursor::new(shaken_otp)).unwrap();
     let otp_names: Vec<String> = otp_arch.file_names().map(str::to_owned).collect();
     assert!(
         otp_names
@@ -417,5 +505,25 @@ desired_runtime_app() -> crypto.
     assert!(
         !otp_names.iter().any(|n| n.contains("snmp")),
         "unreferenced `snmp` app and beam MUST be pruned: {otp_names:?}"
+    );
+    assert!(
+        !otp_names.iter().any(|n| n.contains("crypto_unused_helper")),
+        "unreferenced helper module inside the reached `crypto` app MUST also be pruned: {otp_names:?}"
+    );
+    let crypto_app_bytes = {
+        let mut f = otp_arch
+            .by_name("lib/crypto-5.5/ebin/crypto.app")
+            .expect("retained crypto.app");
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).unwrap();
+        buf
+    };
+    let crypto_app = erly_release::app_resource::from_source_bytes(&crypto_app_bytes)
+        .expect("parse retained crypto.app");
+    let crypto_declared: Vec<&str> = crypto_app.modules.iter().map(|m| m.as_str()).collect();
+    assert_eq!(
+        crypto_declared,
+        ["crypto"],
+        "retained descriptor must list exactly the surviving modules"
     );
 }

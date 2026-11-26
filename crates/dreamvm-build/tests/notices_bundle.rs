@@ -58,6 +58,18 @@ fn pack_application_to_dir_bundles_notices_alongside_archive() {
     assert!(packaged.archive_path.is_file());
     assert!(packaged.notices.notice_path.is_file());
     assert!(packaged.notices.third_party_notices_path.is_file());
+    // The colocated notice files must carry their role-specific content, not merely exist.
+    assert_eq!(
+        std::fs::read_to_string(&packaged.notices.notice_path).expect("read colocated NOTICE"),
+        dreamvm_build::ROOT_NOTICE,
+        "colocated NOTICE must equal the root notice text"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&packaged.notices.third_party_notices_path)
+            .expect("read colocated THIRD-PARTY-NOTICES"),
+        third_party_notices_text(),
+        "colocated THIRD-PARTY-NOTICES must equal the rendered bundle"
+    );
 
     let archive_on_disk = std::fs::read(&packaged.archive_path).expect("read archive");
     assert_eq!(archive_on_disk, packaged.archive_bytes);

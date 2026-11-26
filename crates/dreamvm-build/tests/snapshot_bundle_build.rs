@@ -1,4 +1,4 @@
-//! Integration test for `dreamvm_build::capture_bundle_snapshot` and `.rodata` codegen (`SNAP-1`).
+//! Integration test for `dreamvm_build::capture_bundle_snapshot` and `.rodata` codegen.
 
 #![forbid(unsafe_code)]
 
