@@ -8,7 +8,7 @@ use crate::deps::erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use crate::deps::erly_rpc::{LocalCaller, Rpc, RpcEnvelope, is_badrpc, take_badrpc_reason};
 use crate::deps::erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use crate::trace::blocking::{_recipe_internals as recipe, Recipe, TraceClientError};
-use crate::tracer_client::{TraceEvent, TracerClient, TracerError};
+use crate::tracer_client::{TraceEvent, TracerClient, TracerError, is_idle_timeout};
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -79,7 +79,10 @@ impl TraceReader {
                     break;
                 }
 
-                let message = match tracer.next_event() {
+                // Resumable pull: an idle read timeout must not latch the
+                // client's finished flag, or every later read would
+                // short-circuit to a closed stream.
+                let message = match tracer.next_event_resumable() {
                     Ok(Some(event)) => {
                         let stop_reason = match limits.record_event() {
                             recipe::LimitDecision::Continue => None,
@@ -95,15 +98,25 @@ impl TraceReader {
                         result: Ok(None),
                         stop_reason: Some(StopReason::RemoteClosed),
                     },
-                    Err(_)
-                        if matches!(
-                            limits.check_duration(),
-                            recipe::LimitDecision::StopMaxDuration
-                        ) =>
-                    {
-                        TraceReadMessage {
-                            result: Ok(None),
-                            stop_reason: Some(StopReason::MaxDuration),
+                    // An idle read timeout is resumable, not terminal:
+                    // the socket stays open and partial frame bytes are
+                    // retained. It ends the session cleanly only when
+                    // the wall-clock cap has elapsed. Framing, decoding,
+                    // and other transport failures keep their error
+                    // precedence and are never rewritten into a clean
+                    // duration stop.
+                    Err(TracerError::Io(error)) if is_idle_timeout(&error) => {
+                        // `check_duration` never reports StopMaxEvents.
+                        match limits.check_duration() {
+                            recipe::LimitDecision::StopMaxDuration => TraceReadMessage {
+                                result: Ok(None),
+                                stop_reason: Some(StopReason::MaxDuration),
+                            },
+                            recipe::LimitDecision::Continue
+                            | recipe::LimitDecision::StopMaxEvents => TraceReadMessage {
+                                result: Ok(None),
+                                stop_reason: None,
+                            },
                         }
                     }
                     Err(error) => TraceReadMessage {
@@ -437,7 +450,10 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
     /// bounded channel, so the async runtime is not blocked on the TCP read
     /// and no task is allocated per event. Returns `Ok(None)` on clean stop
     /// (limit reached, remote closed, or session stopped); `Err(_)` on
-    /// framing, transport, or RPC failure.
+    /// framing, transport, or RPC failure. An idle read timeout
+    /// (`read_timeout`) does not end the session: like the blocking
+    /// sibling, the read is retried until an event arrives, a limit fires,
+    /// or the remote closes.
     ///
     /// Cancellation-safe: cancelling this future does not remove a message
     /// from the channel. The persistent reader retains the in-flight socket
@@ -470,42 +486,47 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
             self.reader = Some(TraceReader::spawn(tracer, self.limits.fork()));
         }
 
-        let message_result = self
-            .reader
-            .as_mut()
-            .expect("trace reader installed above")
-            .next_message()
-            .await;
-        let message = match message_result {
-            Ok(message) => message,
-            Err(error) => {
-                self.stopped = true;
-                self.stop_reason = StopReason::Error;
-                return Err(error);
-            }
-        };
+        loop {
+            let message_result = self
+                .reader
+                .as_mut()
+                .expect("trace reader installed above")
+                .next_message()
+                .await;
+            let message = match message_result {
+                Ok(message) => message,
+                Err(error) => {
+                    self.stopped = true;
+                    self.stop_reason = StopReason::Error;
+                    return Err(error);
+                }
+            };
 
-        match message.result {
-            Ok(Some(event)) => {
-                let _ = self.limits.record_event();
-                if let Some(reason) = message.stop_reason {
+            match message.result {
+                Ok(Some(event)) => {
+                    let _ = self.limits.record_event();
+                    if let Some(reason) = message.stop_reason {
+                        self.stopped = true;
+                        self.stop_reason = reason;
+                    }
+                    return Ok(Some(event));
+                }
+                Ok(None) => {
+                    let Some(reason) = message.stop_reason else {
+                        // Idle read timeout: the reader keeps the stream
+                        // open and retains partial frame bytes; keep
+                        // waiting for the next message.
+                        continue;
+                    };
                     self.stopped = true;
                     self.stop_reason = reason;
+                    return Ok(None);
                 }
-                Ok(Some(event))
-            }
-            Ok(None) => {
-                let reason = message
-                    .stop_reason
-                    .expect("terminal reader message carries a stop reason");
-                self.stopped = true;
-                self.stop_reason = reason;
-                Ok(None)
-            }
-            Err(error) => {
-                self.stopped = true;
-                self.stop_reason = message.stop_reason.unwrap_or(StopReason::Error);
-                Err(TraceTokioClientError::TraceStream(error))
+                Err(error) => {
+                    self.stopped = true;
+                    self.stop_reason = message.stop_reason.unwrap_or(StopReason::Error);
+                    return Err(TraceTokioClientError::TraceStream(error));
+                }
             }
         }
     }
@@ -775,6 +796,7 @@ fn is_pid(t: &Term) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     /// Placeholder dbg-server pid for sessions built outside `trace()`.
     fn mock_dbg_server_pid() -> Pid {
@@ -1181,7 +1203,9 @@ mod tests {
         };
         assert!(matches!(&request[0], Term::Atom(tag) if tag.as_str() == "cast"));
         assert!(matches!(&request[1], Term::Atom(module) if module.as_str() == "dbg"));
-        assert!(matches!(&request[2], Term::Atom(function) if function.as_str() == "session_destroy"));
+        assert!(
+            matches!(&request[2], Term::Atom(function) if function.as_str() == "session_destroy")
+        );
         let Term::List { elements, tail } = &request[3] else {
             panic!("expected a one-arg list, got {:?}", request[3]);
         };
@@ -1389,5 +1413,136 @@ mod tests {
             }
             other => panic!("expected TracePatternRefused, got {other:?}"),
         }
+    }
+
+    /// Yields one `WouldBlock` (an idle read timeout), then the real
+    /// bytes, then clean EOF.
+    struct IdleOnceReader {
+        inner: Cursor<Vec<u8>>,
+        idle_armed: bool,
+    }
+
+    impl Read for IdleOnceReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.idle_armed {
+                self.idle_armed = false;
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    /// Serves a 20-byte frame header, then stalls past a wall-clock
+    /// budget before failing the incomplete body with `UnexpectedEof`.
+    struct LateTruncationReader {
+        header_sent: bool,
+    }
+
+    impl Read for LateTruncationReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.header_sent {
+                self.header_sent = true;
+                // Op 0, declared body size 20; no body bytes follow.
+                buf[..5].copy_from_slice(&[0, 0, 0, 0, 20]);
+                return Ok(5);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_read_timeout_keeps_the_session_live() {
+        let tracer = TracerClient::new(IdleOnceReader {
+            inner: Cursor::new(drop_frame(7)),
+            idle_armed: true,
+        });
+        let limits = recipe::LimitTracker::new(crate::trace::blocking::Limits::default());
+        let mut reader = TraceReader::spawn_unconfigured(tracer, limits);
+
+        let idle = reader.next_message().await.expect("idle tick message");
+        assert!(
+            matches!(
+                idle,
+                TraceReadMessage {
+                    result: Ok(None),
+                    stop_reason: None,
+                }
+            ),
+            "an idle read timeout must be a resumable tick"
+        );
+
+        let event = reader.next_message().await.expect("event after idle");
+        assert!(matches!(
+            event,
+            TraceReadMessage {
+                result: Ok(Some(TraceEvent::Drop(7))),
+                stop_reason: None,
+            }
+        ));
+
+        let terminal = reader.next_message().await.expect("terminal message");
+        assert!(matches!(
+            terminal,
+            TraceReadMessage {
+                result: Ok(None),
+                stop_reason: Some(StopReason::RemoteClosed),
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_treats_idle_ticks_as_resumable() {
+        use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
+
+        let mut frames = drop_frame(7);
+        frames.extend_from_slice(&drop_frame(9));
+        let tracer = TracerClient::new(IdleOnceReader {
+            inner: Cursor::new(frames),
+            idle_armed: true,
+        });
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+        let client = AsyncClient::spawn(adapter, mock_rpc());
+        let mut session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
+            client: &client,
+            tracer: None,
+            reader: Some(TraceReader::spawn_unconfigured(
+                tracer,
+                recipe::LimitTracker::new(crate::trace::blocking::Limits::default()),
+            )),
+            dbg_server: mock_dbg_server_pid(),
+            limits: recipe::LimitTracker::new(crate::trace::blocking::Limits::default()),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        let event = session
+            .next_event()
+            .await
+            .expect("idle tick must not error the session");
+        assert!(
+            matches!(event, Some(TraceEvent::Drop(7))),
+            "expected the event after the idle tick, got {event:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn framing_error_after_max_duration_is_still_an_error() {
+        let tracer = TracerClient::new(LateTruncationReader { header_sent: false });
+        let limits = recipe::LimitTracker::new(crate::trace::blocking::Limits {
+            max_events: None,
+            max_duration: Some(Duration::from_millis(50)),
+            read_timeout: None,
+        });
+        let mut reader = TraceReader::spawn_unconfigured(tracer, limits);
+
+        let message = reader.next_message().await.expect("terminal message");
+        let error = message.result.expect_err("truncation must stay an error");
+        assert!(
+            matches!(&error, TracerError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected the truncated-frame error, got {error:?}"
+        );
+        assert_eq!(message.stop_reason, Some(StopReason::Error));
     }
 }

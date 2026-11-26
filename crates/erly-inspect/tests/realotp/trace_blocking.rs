@@ -433,14 +433,16 @@ fn receive_events_carry_the_peer_node_discriminator() {
                     Ok(None) => {
                         return Err(
                             "session stopped before a discriminated receive event".to_string()
-                        )
+                        );
                     }
                     Err(e) => return Err(format!("read: {e:?}")),
                 }
             }
             let _ = session.stop();
             if !discriminated {
-                return Err("no receive event carried the node discriminator within 15s".to_string());
+                return Err(
+                    "no receive event carried the node discriminator within 15s".to_string()
+                );
             }
             drop(trace_live);
             Ok(())

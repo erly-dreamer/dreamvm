@@ -81,7 +81,10 @@ fn recv_flag_installs_receive_match_spec() {
     assert!(
         matches!(
             err,
-            erly_inspect::trace::blocking::TraceClientError::BadRpc { call: "dbg:tpe", .. }
+            erly_inspect::trace::blocking::TraceClientError::BadRpc {
+                call: "dbg:tpe",
+                ..
+            }
         ),
         "expected BadRpc for dbg:tpe, got {err:?}"
     );

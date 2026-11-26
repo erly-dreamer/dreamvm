@@ -1524,5 +1524,4 @@ mod tests {
             "expected UnexpectedReply for an improper match list, got {err:?}"
         );
     }
-
 }

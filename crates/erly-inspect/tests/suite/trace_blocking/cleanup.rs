@@ -78,7 +78,11 @@ fn drop_session_sends_stop_envelope() {
         panic!("expected one-arg list, got {args:?}");
     };
     assert!(matches!(tail.as_ref(), Term::Nil));
-    assert_eq!(elements.len(), 1, "session_destroy takes the dbg server pid");
+    assert_eq!(
+        elements.len(),
+        1,
+        "session_destroy takes the dbg server pid"
+    );
     assert!(matches!(&elements[0], Term::Pid(_)), "arg is a pid");
 }
 
