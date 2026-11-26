@@ -635,16 +635,13 @@ pub enum ConfigReloadRung {
         /// Keys triggering the subtree bounce.
         keys: Vec<String>,
     },
-    /// Rung 3a: recompile Elixir modules that read a changed key via `Application.compile_env`.
-    Rung3CompileEnvRecompile {
-        /// OTP application name.
-        app: String,
-        /// Keys referenced at compile time.
-        keys: Vec<String>,
-        /// Modules reading those keys.
-        modules: Vec<String>,
+    /// Rung 3: compile-time environment key recorded in `.app` `compile_env` metadata;
+    /// requires recompiling affected modules and restarting `dreamvm dev`.
+    Rung3CompileEnvRestart {
+        /// Parameter description (`app.key`).
+        parameter: String,
     },
-    /// Rung 3b: boot-only `:kernel` / VM flag changed; requires held-listener `CoreVm` swap (`[R]` / `[s]`).
+    /// Rung 3: boot-only `:kernel` / VM flag changed; requires restarting `dreamvm dev`.
     Rung3HeldListenerVmSwap {
         /// Parameter description (`app.key`).
         parameter: String,
@@ -656,8 +653,8 @@ pub enum ConfigReloadRung {
 pub struct ConfigEnvMetadata {
     /// Applications whose `.app` specification implements `Mod:config_change/3` (e.g. Phoenix apps, `logger`).
     pub apps_with_config_change: BTreeSet<String>,
-    /// Map of `(app, key) -> [ElixirModule]` recorded by `Config.compile_env`.
-    pub compile_env_readers: HashMap<(String, String), Vec<String>>,
+    /// Keys recorded in loaded `.app` `compile_env` metadata as `(app, key)`.
+    pub compile_env_keys: BTreeSet<(String, String)>,
     /// Boot-only keys on `:kernel` or `:erts` that cannot mutate in place.
     pub boot_only_keys: BTreeSet<(String, String)>,
 }
@@ -704,8 +701,8 @@ pub fn compute_three_rung_config_plan(
             .chain(removed.iter().cloned())
             .collect();
 
-        // Check Rung 3b (boot-only kernel / distribution parameters) first.
-        let mut hit_boot_only = false;
+        // Check Rung 3 (boot-only kernel/VM flags and `.app` `compile_env` keys) first.
+        let mut requires_restart = false;
         for k in &touched_keys {
             let is_builtin_boot = app == "kernel"
                 && matches!(
@@ -719,30 +716,16 @@ pub fn compute_three_rung_config_plan(
                 rungs.push(ConfigReloadRung::Rung3HeldListenerVmSwap {
                     parameter: format!("{app}.{k}"),
                 });
-                hit_boot_only = true;
+                requires_restart = true;
+            } else if meta.compile_env_keys.contains(&(app.clone(), k.clone())) {
+                rungs.push(ConfigReloadRung::Rung3CompileEnvRestart {
+                    parameter: format!("{app}.{k}"),
+                });
+                requires_restart = true;
             }
         }
-        if hit_boot_only {
+        if requires_restart {
             continue;
-        }
-
-        // Check Rung 3a (`Application.compile_env` readers).
-        let mut compile_keys = Vec::new();
-        let mut compile_mods = BTreeSet::new();
-        for k in &touched_keys {
-            if let Some(mods) = meta.compile_env_readers.get(&(app.clone(), k.clone()))
-                && !mods.is_empty()
-            {
-                compile_keys.push(k.clone());
-                compile_mods.extend(mods.iter().cloned());
-            }
-        }
-        if !compile_mods.is_empty() {
-            rungs.push(ConfigReloadRung::Rung3CompileEnvRecompile {
-                app: app.clone(),
-                keys: compile_keys,
-                modules: compile_mods.into_iter().collect(),
-            });
         }
 
         // Choose Rung 1 vs Rung 2 for runtime application env updates.
@@ -1437,60 +1420,460 @@ fn unescape_elixir_string(s: &str) -> String {
     out
 }
 
-/// Queries `node` for loaded OTP applications whose callback module exports `config_change/3`.
-#[must_use]
-pub fn discover_live_config_metadata(node: &Node) -> ConfigEnvMetadata {
+fn extract_binary_bytes(
+    node: &Node,
+    bin_term: &OwnedTerm,
+    app_str: &str,
+) -> Result<Vec<u8>, String> {
+    if let Ok(utf8) = bin_term.decode::<String>() {
+        return Ok(utf8.into_bytes());
+    }
+    node.eval_blocking::<OwnedTerm, Vec<u8>>(
+        "erlang",
+        "binary_to_list",
+        std::slice::from_ref(bin_term),
+        Duration::from_secs(1),
+    )
+    .map_err(|e| format!("failed to read binary bytes for `{app_str}.app`: {e}"))
+}
+
+fn parse_app_compile_env_keys(
+    app_str: &str,
+    bytes: &[u8],
+) -> Result<Vec<(String, String)>, String> {
+    let term = erly_etf::consult::parse_term(bytes)
+        .map_err(|err| format!("failed to parse `{app_str}.app`: {err}"))?;
+    let elems = erly_etf::into_tuple(term, 3).map_err(|got| {
+        format!("`{app_str}.app` must contain an {{application, Name, Props}} 3-tuple, got {got}")
+    })?;
+    let mut elems = elems.into_iter();
+    let tag = elems.next().expect("3-tuple tag");
+    let name = elems.next().expect("3-tuple name");
+    let props_term = elems.next().expect("3-tuple props");
+    if !matches!(tag, erly_etf::Term::Atom(ref a) if a.as_str() == "application")
+        || !matches!(name, erly_etf::Term::Atom(_))
+    {
+        return Err(format!(
+            "`{app_str}.app` has malformed application specification header"
+        ));
+    }
+    let props = erly_etf::into_list(props_term)
+        .map_err(|got| format!("`{app_str}.app` properties must be a list, got {got}"))?;
+    let mut keys = Vec::new();
+    for prop in props {
+        let mut kv = erly_etf::into_tuple(prop, 2)
+            .map_err(|got| format!("`{app_str}.app` property must be a 2-tuple, got {got}"))?
+            .into_iter();
+        let prop_key = kv.next().expect("2-tuple key");
+        let prop_val = kv.next().expect("2-tuple value");
+        let erly_etf::Term::Atom(ref prop_key) = prop_key else {
+            return Err(format!("`{app_str}.app` property key must be an atom"));
+        };
+        if prop_key.as_str() == "compile_env" {
+            let entries = erly_etf::into_list(prop_val)
+                .map_err(|got| format!("`{app_str}.app` compile_env must be a list, got {got}"))?;
+            for entry in entries {
+                let mut triple = erly_etf::into_tuple(entry, 3)
+                    .map_err(|got| {
+                        format!("`{app_str}.app` compile_env entry must be a 3-tuple, got {got}")
+                    })?
+                    .into_iter();
+                let target_app = triple.next().expect("3-tuple target_app");
+                let path_term = triple.next().expect("3-tuple path");
+                let erly_etf::Term::Atom(ref target_app) = target_app else {
+                    return Err(format!(
+                        "`{app_str}.app` compile_env target app must be an atom"
+                    ));
+                };
+                let path = erly_etf::into_list(path_term).map_err(|got| {
+                    format!("`{app_str}.app` compile_env key path must be a list, got {got}")
+                })?;
+                if let Some(erly_etf::Term::Atom(top_key)) = path.first() {
+                    keys.push((target_app.as_str().to_owned(), top_key.as_str().to_owned()));
+                }
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// Queries `node` for loaded OTP applications whose callback module exports `config_change/3`
+/// and any compile-time environment keys recorded under `.app` `compile_env` metadata.
+///
+/// # Errors
+///
+/// Returns an error string if the node's application inventory or metadata queries fail, or if a
+/// discovered `<app>.app` file (including inside `.ez` archives) is unreadable or malformed, so
+/// callers do not mistake broken metadata for an empty callback or `compile_env` set.
+pub fn discover_live_config_metadata(node: &Node) -> Result<ConfigEnvMetadata, String> {
     let mut meta = ConfigEnvMetadata::default();
-    let Ok(loaded) = node.eval_blocking::<OwnedTerm, Vec<(Atom, OwnedTerm, OwnedTerm)>>(
-        "application",
-        "loaded_applications",
-        &[],
-        Duration::from_secs(2),
-    ) else {
-        return meta;
-    };
+    let loaded = node
+        .eval_blocking::<OwnedTerm, Vec<(Atom, OwnedTerm, OwnedTerm)>>(
+            "application",
+            "loaded_applications",
+            &[],
+            Duration::from_secs(2),
+        )
+        .map_err(|e| format!("application:loaded_applications/0 failed: {e}"))?;
+
     for (app_atom, _, _) in loaded {
         let app_str = app_atom.as_str().to_owned();
-        let mod_key = Atom::known("mod");
-        if let Ok((ok_tag, (mod_atom, _start_args))) = node
-            .eval_blocking::<OwnedTerm, (Atom, (Atom, OwnedTerm))>(
+        let mod_term = node
+            .eval_blocking::<OwnedTerm, OwnedTerm>(
                 "application",
                 "get_key",
                 &[
-                    OwnedTerm::from_atom(app_atom),
-                    OwnedTerm::from_atom(mod_key),
+                    OwnedTerm::from_atom(app_atom.clone()),
+                    OwnedTerm::from_atom(Atom::known("mod")),
                 ],
                 Duration::from_secs(1),
             )
+            .map_err(|e| format!("application:get_key({app_str}, mod) failed: {e}"))?;
+        if !mod_term
+            .as_atom()
+            .is_some_and(|a| a.as_str() == "undefined")
+            && let Ok((ok_tag, (mod_atom, _start_args))) =
+                mod_term.decode::<(Atom, (Atom, OwnedTerm))>()
             && ok_tag.as_str() == "ok"
             && mod_atom.as_str() != "[]"
-            && let Ok(exported) = node.eval_blocking::<OwnedTerm, bool>(
-                "erlang",
-                "function_exported",
-                &[
-                    OwnedTerm::from_atom(mod_atom),
-                    OwnedTerm::from_atom(Atom::known("config_change")),
-                    OwnedTerm::from_i64(3),
-                ],
+        {
+            let exported = node
+                .eval_blocking::<OwnedTerm, bool>(
+                    "erlang",
+                    "function_exported",
+                    &[
+                        OwnedTerm::from_atom(mod_atom.clone()),
+                        OwnedTerm::from_atom(Atom::known("config_change")),
+                        OwnedTerm::from_i64(3),
+                    ],
+                    Duration::from_secs(1),
+                )
+                .map_err(|e| {
+                    format!(
+                        "erlang:function_exported({}, config_change, 3) failed: {e}",
+                        mod_atom.as_str()
+                    )
+                })?;
+            if exported {
+                meta.apps_with_config_change.insert(app_str.clone());
+            }
+        }
+
+        // OTP `application_controller:get_key/2` only exposes fixed standard keys, so read any
+        // Elixir `{compile_env, [{TargetApp, [Key | _], _Val}, ...]}` metadata from `<app>.app`
+        // via archive-aware `erl_prim_loader:get_file/1` (supporting both directories and `.ez`
+        // archives where `file:consult/1` fails with `{error, enotdir}`).
+        let app_file_chars: Vec<OwnedTerm> = format!("{app_str}.app")
+            .chars()
+            .map(|c| OwnedTerm::from_i64(i64::from(u32::from(c))))
+            .collect();
+        let name_term = OwnedTerm::encode(&app_file_chars)
+            .map_err(|e| format!("failed to encode `{app_str}.app` filename: {e}"))?;
+        let where_term = node
+            .eval_blocking::<OwnedTerm, OwnedTerm>(
+                "code",
+                "where_is_file",
+                &[name_term],
                 Duration::from_secs(1),
             )
-            && exported
+            .map_err(|e| format!("code:where_is_file({app_str}.app) failed: {e}"))?;
+        if where_term
+            .as_atom()
+            .is_some_and(|a| a.as_str() == "non_existing")
         {
-            meta.apps_with_config_change.insert(app_str);
+            continue;
+        }
+        let file_term = node
+            .eval_blocking::<OwnedTerm, OwnedTerm>(
+                "erl_prim_loader",
+                "get_file",
+                &[where_term],
+                Duration::from_secs(1),
+            )
+            .map_err(|e| format!("erl_prim_loader:get_file({app_str}.app) failed: {e}"))?;
+        let (ok_tag, bin_term, _full_name) = file_term
+            .decode::<(Atom, OwnedTerm, OwnedTerm)>()
+            .map_err(|_| {
+                format!("erl_prim_loader:get_file({app_str}.app) returned {file_term:?}")
+            })?;
+        if ok_tag.as_str() != "ok" {
+            return Err(format!(
+                "erl_prim_loader:get_file({app_str}.app) returned {file_term:?}"
+            ));
+        }
+        let bytes = extract_binary_bytes(node, &bin_term, &app_str)?;
+        for key in parse_app_compile_env_keys(&app_str, &bytes)? {
+            meta.compile_env_keys.insert(key);
         }
     }
-    meta
+    Ok(meta)
+}
+
+fn is_ok_atom(term: &OwnedTerm) -> bool {
+    term.as_atom().is_some_and(|a| a.as_str() == "ok")
+}
+
+fn eval_expect_ok(
+    node: &Node,
+    module: &str,
+    function: &str,
+    args: &[OwnedTerm],
+    timeout: Duration,
+) -> Result<(), String> {
+    match node.eval_blocking::<OwnedTerm, OwnedTerm>(module, function, args, timeout) {
+        Ok(resp) if is_ok_atom(&resp) => Ok(()),
+        Ok(other) => Err(format!(
+            "{module}:{function}/{} returned {other:?}",
+            args.len()
+        )),
+        Err(err) => Err(format!("{module}:{function}/{} failed: {err}", args.len())),
+    }
+}
+
+fn normalize_logger_primary_level(val: &OwnedTerm) -> OwnedTerm {
+    if val.as_atom().is_some_and(|a| a.as_str() == "warn") {
+        OwnedTerm::from_atom(Atom::known("warning"))
+    } else {
+        val.clone()
+    }
+}
+
+fn logger_default_primary_level(node: &Node, timeout: Duration) -> Result<OwnedTerm, String> {
+    let mod_term = node
+        .eval_blocking::<OwnedTerm, OwnedTerm>(
+            "application",
+            "get_key",
+            &[
+                OwnedTerm::from_atom(Atom::known("logger")),
+                OwnedTerm::from_atom(Atom::known("mod")),
+            ],
+            timeout,
+        )
+        .map_err(|err| format!("application:get_key(logger, mod) failed: {err}"))?;
+
+    let uses_elixir_logger = match mod_term.as_atom() {
+        Some(a) if a.as_str() == "undefined" => false,
+        _ => match mod_term.decode::<(Atom, (Atom, OwnedTerm))>() {
+            Ok((tag, (mod_atom, _))) if tag.as_str() == "ok" => {
+                mod_atom.as_str() == "Elixir.Logger.App"
+            }
+            _ => {
+                return Err(format!(
+                    "application:get_key(logger, mod) returned unexpected {mod_term:?}"
+                ));
+            }
+        },
+    };
+
+    if uses_elixir_logger {
+        // Elixir 1.20.5 `Logger.App.default_level/0` defaults to `:debug`.
+        return Ok(OwnedTerm::from_atom(Atom::known("debug")));
+    }
+
+    // On bare OTP, restore the configured `kernel` `logger_level` env when set,
+    // falling back to OTP 29.1.2 `logger:get_logger_level/0` (`info`) when unset.
+    let kernel_level = node
+        .eval_blocking::<OwnedTerm, OwnedTerm>(
+            "application",
+            "get_env",
+            &[
+                OwnedTerm::from_atom(Atom::known("kernel")),
+                OwnedTerm::from_atom(Atom::known("logger_level")),
+            ],
+            timeout,
+        )
+        .map_err(|err| format!("application:get_env(kernel, logger_level) failed: {err}"))?;
+
+    if kernel_level
+        .as_atom()
+        .is_some_and(|a| a.as_str() == "undefined")
+    {
+        return Ok(OwnedTerm::from_atom(Atom::known("info")));
+    }
+    match kernel_level.decode::<(Atom, OwnedTerm)>() {
+        Ok((tag, level)) if tag.as_str() == "ok" => Ok(level),
+        _ => Err(format!(
+            "application:get_env(kernel, logger_level) returned unexpected {kernel_level:?}"
+        )),
+    }
+}
+
+fn update_logger_primary_level(
+    node: &Node,
+    new_level: Option<&OwnedTerm>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let level_term = match new_level {
+        Some(v) => normalize_logger_primary_level(v),
+        None => logger_default_primary_level(node, timeout)?,
+    };
+    eval_expect_ok(
+        node,
+        "logger",
+        "set_primary_config",
+        &[OwnedTerm::from_atom(Atom::known("level")), level_term],
+        timeout,
+    )
+}
+
+fn is_not_started_error(term: &OwnedTerm) -> bool {
+    term.decode::<(Atom, (Atom, Atom))>()
+        .is_ok_and(|(tag, (reason, _))| tag.as_str() == "error" && reason.as_str() == "not_started")
+}
+
+fn eval_ensure_all_started(
+    node: &Node,
+    app_term: &OwnedTerm,
+    timeout: Duration,
+) -> Result<Vec<Atom>, String> {
+    match node.eval_blocking::<OwnedTerm, OwnedTerm>(
+        "application",
+        "ensure_all_started",
+        std::slice::from_ref(app_term),
+        timeout,
+    ) {
+        Ok(resp) => match resp.decode::<(Atom, Vec<Atom>)>() {
+            Ok((tag, started)) if tag.as_str() == "ok" => Ok(started),
+            _ => Err(format!(
+                "application:ensure_all_started/1 returned {resp:?}"
+            )),
+        },
+        Err(err) => Err(format!("application:ensure_all_started/1 failed: {err}")),
+    }
+}
+
+enum ConfigChangeCallbackOutcome {
+    Applied,
+    Skipped(String),
+    Failed(String),
+}
+
+struct EnvApplyOutcome {
+    value: Option<OwnedTerm>,
+    logger_sync_err: Option<String>,
+}
+
+fn apply_env_mutation(
+    node: &Node,
+    app: &str,
+    app_term: &OwnedTerm,
+    key: &str,
+    value_expr: Option<&str>,
+    timeout: Duration,
+) -> Result<EnvApplyOutcome, String> {
+    let ka = Atom::from_utf8(key.as_bytes()).map_err(|err| format!("invalid atom: {err}"))?;
+    let kt = OwnedTerm::from_atom(ka);
+    match value_expr {
+        Some(v_expr) => {
+            let vt = config_expr_to_owned_term(v_expr, Some(node));
+            eval_expect_ok(
+                node,
+                "application",
+                "set_env",
+                &[app_term.clone(), kt, vt.clone()],
+                timeout,
+            )
+            .map(|()| {
+                let logger_sync_err = if app == "logger" && key == "level" {
+                    update_logger_primary_level(node, Some(&vt), timeout).err()
+                } else {
+                    None
+                };
+                EnvApplyOutcome {
+                    value: Some(vt),
+                    logger_sync_err,
+                }
+            })
+        }
+        None => eval_expect_ok(
+            node,
+            "application",
+            "unset_env",
+            &[app_term.clone(), kt],
+            timeout,
+        )
+        .map(|()| {
+            let logger_sync_err = if app == "logger" && key == "level" {
+                update_logger_primary_level(node, None, timeout).err()
+            } else {
+                None
+            };
+            EnvApplyOutcome {
+                value: None,
+                logger_sync_err,
+            }
+        }),
+    }
+}
+
+struct ConfigPlanApplyResult {
+    actions: Vec<String>,
+    applied_apps: BTreeSet<String>,
+}
+
+/// Advances the configuration baseline per application only for apps untouched by `plan` or
+/// confirmed in `applied_apps`. Applications deferred to restart (Rung 3) or whose live apply
+/// failed retain their previous baseline so subsequent saves continue diffing unapplied keys.
+fn advance_config_baseline(
+    prev: &BTreeMap<String, BTreeMap<String, String>>,
+    next: &BTreeMap<String, BTreeMap<String, String>>,
+    plan: &[ConfigReloadRung],
+    applied_apps: &BTreeSet<String>,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut planned_apps: BTreeSet<&str> = BTreeSet::new();
+    for step in plan {
+        match step {
+            ConfigReloadRung::Rung1LiveConfigChange { app, .. }
+            | ConfigReloadRung::Rung2TargetedAppBounce { app, .. } => {
+                planned_apps.insert(app.as_str());
+            }
+            ConfigReloadRung::Rung3CompileEnvRestart { parameter }
+            | ConfigReloadRung::Rung3HeldListenerVmSwap { parameter } => {
+                if let Some((app, _)) = parameter.split_once('.') {
+                    planned_apps.insert(app);
+                }
+            }
+        }
+    }
+
+    let mut updated = prev.clone();
+    let mut all_apps: BTreeSet<&str> = prev.keys().map(String::as_str).collect();
+    all_apps.extend(next.keys().map(String::as_str));
+
+    for app in all_apps {
+        if !planned_apps.contains(app) || applied_apps.contains(app) {
+            match next.get(app) {
+                Some(next_kv) => {
+                    updated.insert(app.to_owned(), next_kv.clone());
+                }
+                None => {
+                    updated.remove(app);
+                }
+            }
+        }
+    }
+    updated
 }
 
 /// Executes a computed 3-rung `config/*.exs` reload plan against a live [`Node`], applying
-/// `application:set_env/3`, `application:unset_env/2`, `Mod:config_change/3`, targeted
-/// `application:stop` + `application:ensure_all_started` bounces, and module recompilation.
+/// confirmed `application:set_env/3`, `application:unset_env/2`, `Mod:config_change/3`, and
+/// local per-application `application:stop` + `application:ensure_all_started` bounces while
+/// reporting restart diagnostics for compile-time or boot-only parameters.
 pub fn apply_three_rung_config_plan_on_node(
     node: &Node,
     new_cfg: &BTreeMap<String, BTreeMap<String, String>>,
     plan: &[ConfigReloadRung],
 ) -> Vec<String> {
-    let mut actions = Vec::new();
+    apply_three_rung_config_plan_on_node_with_status(node, new_cfg, plan).actions
+}
+
+fn apply_three_rung_config_plan_on_node_with_status(
+    node: &Node,
+    new_cfg: &BTreeMap<String, BTreeMap<String, String>>,
+    plan: &[ConfigReloadRung],
+) -> ConfigPlanApplyResult {
+    let mut actions = Vec::with_capacity(plan.len());
+    let mut applied_apps = BTreeSet::new();
     let timeout = Duration::from_secs(5);
 
     for step in plan {
@@ -1501,202 +1884,310 @@ pub fn apply_three_rung_config_plan_on_node(
                 added,
                 removed,
             } => {
-                let Ok(app_atom) = Atom::from_utf8(app.as_bytes()) else {
-                    continue;
+                let app_atom = match Atom::from_utf8(app.as_bytes()) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        actions.push(format!(
+                            "rung 1 live config_change failed for `{app}`: invalid app atom ({err})"
+                        ));
+                        continue;
+                    }
                 };
-                let app_term = OwnedTerm::from_atom(app_atom.clone());
+                let app_term = OwnedTerm::from_atom(app_atom);
                 let mut changed_pairs: Vec<OwnedTerm> = Vec::new();
                 let mut added_pairs: Vec<OwnedTerm> = Vec::new();
                 let mut removed_atoms: Vec<OwnedTerm> = Vec::new();
+                let mut failures: Vec<String> = Vec::new();
 
                 for (k, v_expr) in changed {
-                    if let Ok(ka) = Atom::from_utf8(k.as_bytes()) {
-                        let kt = OwnedTerm::from_atom(ka);
-                        let vt = config_expr_to_owned_term(v_expr, Some(node));
-                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                            "application",
-                            "set_env",
-                            &[app_term.clone(), kt.clone(), vt.clone()],
-                            timeout,
-                        );
-                        if app == "logger" && k == "level" {
-                            let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                                "logger",
-                                "set_primary_config",
-                                &[kt.clone(), vt.clone()],
-                                timeout,
-                            );
+                    match apply_env_mutation(
+                        node,
+                        app,
+                        &app_term,
+                        k,
+                        Some(v_expr.as_str()),
+                        timeout,
+                    ) {
+                        Ok(outcome) => {
+                            if let Some(err) = outcome.logger_sync_err {
+                                failures.push(format!("logger primary level: {err}"));
+                            }
+                            if let (Ok(ka), Some(vt)) =
+                                (Atom::from_utf8(k.as_bytes()), outcome.value)
+                            {
+                                let kt = OwnedTerm::from_atom(ka);
+                                match OwnedTerm::encode(&(kt, vt)) {
+                                    Ok(pair) => changed_pairs.push(pair),
+                                    Err(err) => {
+                                        failures.push(format!("encode changed `{k}` failed: {err}"))
+                                    }
+                                }
+                            }
                         }
-                        if let Ok(pair) = OwnedTerm::encode(&(kt, vt)) {
-                            changed_pairs.push(pair);
-                        }
+                        Err(err) => failures.push(format!("changed `{k}`: {err}")),
                     }
                 }
                 for (k, v_expr) in added {
-                    if let Ok(ka) = Atom::from_utf8(k.as_bytes()) {
-                        let kt = OwnedTerm::from_atom(ka);
-                        let vt = config_expr_to_owned_term(v_expr, Some(node));
-                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                            "application",
-                            "set_env",
-                            &[app_term.clone(), kt.clone(), vt.clone()],
-                            timeout,
-                        );
-                        if let Ok(pair) = OwnedTerm::encode(&(kt, vt)) {
-                            added_pairs.push(pair);
+                    match apply_env_mutation(
+                        node,
+                        app,
+                        &app_term,
+                        k,
+                        Some(v_expr.as_str()),
+                        timeout,
+                    ) {
+                        Ok(outcome) => {
+                            if let Some(err) = outcome.logger_sync_err {
+                                failures.push(format!("logger primary level: {err}"));
+                            }
+                            if let (Ok(ka), Some(vt)) =
+                                (Atom::from_utf8(k.as_bytes()), outcome.value)
+                            {
+                                let kt = OwnedTerm::from_atom(ka);
+                                match OwnedTerm::encode(&(kt, vt)) {
+                                    Ok(pair) => added_pairs.push(pair),
+                                    Err(err) => {
+                                        failures.push(format!("encode added `{k}` failed: {err}"))
+                                    }
+                                }
+                            }
                         }
+                        Err(err) => failures.push(format!("added `{k}`: {err}")),
                     }
                 }
                 for k in removed {
-                    if let Ok(ka) = Atom::from_utf8(k.as_bytes()) {
-                        let kt = OwnedTerm::from_atom(ka);
-                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                            "application",
-                            "unset_env",
-                            &[app_term.clone(), kt.clone()],
-                            timeout,
-                        );
-                        removed_atoms.push(kt);
+                    match apply_env_mutation(node, app, &app_term, k, None, timeout) {
+                        Ok(outcome) => {
+                            if let Some(err) = outcome.logger_sync_err {
+                                failures.push(format!("logger primary level reset: {err}"));
+                            }
+                            if let Ok(ka) = Atom::from_utf8(k.as_bytes()) {
+                                removed_atoms.push(OwnedTerm::from_atom(ka));
+                            }
+                        }
+                        Err(err) => failures.push(format!("removed `{k}`: {err}")),
                     }
                 }
 
-                // Invoke `Mod:config_change(Changed, New, Removed)` when the app defines a callback module!
-                if let Ok((ok_tag, (mod_atom, _))) = node
-                    .eval_blocking::<OwnedTerm, (Atom, (Atom, OwnedTerm))>(
+                // Invoke `Mod:config_change(Changed, New, Removed)` ONLY with confirmed updates.
+                let callback_outcome = if changed_pairs.is_empty()
+                    && added_pairs.is_empty()
+                    && removed_atoms.is_empty()
+                {
+                    ConfigChangeCallbackOutcome::Skipped("no confirmed env updates".to_owned())
+                } else {
+                    match node.eval_blocking::<OwnedTerm, OwnedTerm>(
                         "application",
                         "get_key",
                         &[app_term, OwnedTerm::from_atom(Atom::known("mod"))],
                         timeout,
-                    )
-                    && ok_tag.as_str() == "ok"
-                    && mod_atom.as_str() != "[]"
-                    && let (Ok(c_list), Ok(a_list), Ok(r_list)) = (
-                        OwnedTerm::encode(&changed_pairs),
-                        OwnedTerm::encode(&added_pairs),
-                        OwnedTerm::encode(&removed_atoms),
-                    )
-                {
-                    let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                        mod_atom.as_str(),
-                        "config_change",
-                        &[c_list, a_list, r_list],
-                        timeout,
-                    );
-                }
+                    ) {
+                        Err(err) => {
+                            ConfigChangeCallbackOutcome::Failed(format!("get_key(mod): {err}"))
+                        }
+                        Ok(term) if term.as_atom().is_some_and(|a| a.as_str() == "undefined") => {
+                            ConfigChangeCallbackOutcome::Skipped("no callback module".to_owned())
+                        }
+                        Ok(term) => {
+                            if let Ok((ok_tag, (mod_atom, _))) =
+                                term.decode::<(Atom, (Atom, OwnedTerm))>()
+                                && ok_tag.as_str() == "ok"
+                                && mod_atom.as_str() != "[]"
+                            {
+                                match (
+                                    OwnedTerm::encode(&changed_pairs),
+                                    OwnedTerm::encode(&added_pairs),
+                                    OwnedTerm::encode(&removed_atoms),
+                                ) {
+                                    (Ok(c_list), Ok(a_list), Ok(r_list)) => match eval_expect_ok(
+                                        node,
+                                        mod_atom.as_str(),
+                                        "config_change",
+                                        &[c_list, a_list, r_list],
+                                        timeout,
+                                    ) {
+                                        Ok(()) => ConfigChangeCallbackOutcome::Applied,
+                                        Err(err) => ConfigChangeCallbackOutcome::Failed(err),
+                                    },
+                                    (c_res, a_res, r_res) => {
+                                        let err = c_res
+                                            .err()
+                                            .or_else(|| a_res.err())
+                                            .or_else(|| r_res.err())
+                                            .map(|e| e.to_string())
+                                            .unwrap_or_else(|| "encode error".to_owned());
+                                        ConfigChangeCallbackOutcome::Failed(format!(
+                                            "callback argument encode failed: {err}"
+                                        ))
+                                    }
+                                }
+                            } else {
+                                ConfigChangeCallbackOutcome::Skipped(format!(
+                                    "unsupported mod entry {term:?}"
+                                ))
+                            }
+                        }
+                    }
+                };
 
-                actions.push(format!(
-                    "rung 1 live config_change applied to `{app}` ({} changed, {} added, {} removed)",
-                    changed.len(),
-                    added.len(),
-                    removed.len()
-                ));
+                let confirmed_summary = format!(
+                    "{} changed, {} added, {} removed",
+                    changed_pairs.len(),
+                    added_pairs.len(),
+                    removed_atoms.len()
+                );
+                let msg = match (&callback_outcome, failures.is_empty()) {
+                    (ConfigChangeCallbackOutcome::Applied, true) => format!(
+                        "rung 1 live config_change applied to `{app}` ({confirmed_summary})"
+                    ),
+                    (ConfigChangeCallbackOutcome::Skipped(reason), true) => format!(
+                        "rung 1 live config_change updated `{app}` ({confirmed_summary}; callback skipped: {reason})"
+                    ),
+                    (ConfigChangeCallbackOutcome::Failed(reason), true) => format!(
+                        "rung 1 live config_change failed for `{app}` ({confirmed_summary}; callback failed: {reason})"
+                    ),
+                    (cb, false) => {
+                        let cb_note = match cb {
+                            ConfigChangeCallbackOutcome::Applied => "callback applied".to_owned(),
+                            ConfigChangeCallbackOutcome::Skipped(r) => {
+                                format!("callback skipped: {r}")
+                            }
+                            ConfigChangeCallbackOutcome::Failed(r) => {
+                                format!("callback failed: {r}")
+                            }
+                        };
+                        format!(
+                            "rung 1 live config_change failed for `{app}` ({confirmed_summary}; {cb_note}; errors: {})",
+                            failures.join("; ")
+                        )
+                    }
+                };
+                let rung_succeeded = failures.is_empty()
+                    && !matches!(callback_outcome, ConfigChangeCallbackOutcome::Failed(_));
+                if rung_succeeded {
+                    applied_apps.insert(app.clone());
+                }
+                actions.push(msg);
             }
             ConfigReloadRung::Rung2TargetedAppBounce { app, keys } => {
-                let Ok(app_atom) = Atom::from_utf8(app.as_bytes()) else {
-                    continue;
-                };
-                let app_term = OwnedTerm::from_atom(app_atom);
-                let was_running = node
+                // Execute each application's checked bounce locally from start to finish so
+                // unrelated applications' Rung 1 callbacks never observe another app stopped.
+                let running_apps = match node
                     .eval_blocking::<OwnedTerm, Vec<(Atom, OwnedTerm, OwnedTerm)>>(
                         "application",
                         "which_applications",
                         &[],
                         timeout,
-                    )
-                    .is_ok_and(|apps| apps.iter().any(|(a, _, _)| a.as_str() == app));
+                    ) {
+                    Ok(apps) => apps,
+                    Err(err) => {
+                        actions.push(format!(
+                            "rung 2 targeted bounce aborted for `{app}`: failed to query running applications ({err})"
+                        ));
+                        continue;
+                    }
+                };
 
-                if was_running {
-                    let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                let app_atom = match Atom::from_utf8(app.as_bytes()) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        actions.push(format!(
+                            "rung 2 targeted bounce failed for `{app}`: invalid app atom ({err}) (restarted: false)"
+                        ));
+                        continue;
+                    }
+                };
+                let app_term = OwnedTerm::from_atom(app_atom);
+                let was_running = running_apps.iter().any(|(a, _, _)| a.as_str() == app);
+                let stopped = if !was_running {
+                    false
+                } else {
+                    match node.eval_blocking::<OwnedTerm, OwnedTerm>(
                         "application",
                         "stop",
                         std::slice::from_ref(&app_term),
                         timeout,
-                    );
-                }
-                let app_kv = new_cfg.get(app);
-                for k in keys {
-                    let Ok(ka) = Atom::from_utf8(k.as_bytes()) else {
-                        continue;
-                    };
-                    let kt = OwnedTerm::from_atom(ka);
-                    if let Some(v_expr) = app_kv.and_then(|m| m.get(k)) {
-                        let vt = config_expr_to_owned_term(v_expr, Some(node));
-                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                            "application",
-                            "set_env",
-                            &[app_term.clone(), kt, vt],
-                            timeout,
-                        );
-                    } else {
-                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                            "application",
-                            "unset_env",
-                            &[app_term.clone(), kt],
-                            timeout,
-                        );
-                    }
-                }
-                if was_running {
-                    let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                        "application",
-                        "ensure_all_started",
-                        &[app_term],
-                        timeout,
-                    );
-                }
-                actions.push(format!(
-                    "rung 2 targeted bounce applied to `{app}` (keys: {}, restarted: {was_running})",
-                    keys.join(", ")
-                ));
-            }
-            ConfigReloadRung::Rung3CompileEnvRecompile { app, keys, modules } => {
-                if let Ok(app_atom) = Atom::from_utf8(app.as_bytes()) {
-                    let app_term = OwnedTerm::from_atom(app_atom);
-                    let app_kv = new_cfg.get(app);
-                    for k in keys {
-                        if let Ok(ka) = Atom::from_utf8(k.as_bytes()) {
-                            let kt = OwnedTerm::from_atom(ka);
-                            if let Some(v_expr) = app_kv.and_then(|m| m.get(k)) {
-                                let vt = config_expr_to_owned_term(v_expr, Some(node));
-                                let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                                    "application",
-                                    "set_env",
-                                    &[app_term.clone(), kt, vt],
-                                    timeout,
-                                );
-                            }
+                    ) {
+                        Ok(resp) if is_ok_atom(&resp) => true,
+                        Ok(resp) if is_not_started_error(&resp) => false,
+                        Ok(other) => {
+                            actions.push(format!(
+                                "rung 2 targeted bounce failed for `{app}`: application:stop/1 returned {other:?} (restarted: false)"
+                            ));
+                            continue;
+                        }
+                        Err(err) => {
+                            actions.push(format!(
+                                "rung 2 targeted bounce failed for `{app}`: application:stop/1 failed ({err}) (restarted: false)"
+                            ));
+                            continue;
                         }
                     }
-                }
-                let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                    "Elixir.IEx.Helpers",
-                    "recompile",
-                    &[],
-                    timeout,
-                );
-                for m in modules {
-                    if let Ok(ma) = Atom::from_utf8(m.as_bytes()) {
-                        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                            "code",
-                            "load_file",
-                            &[OwnedTerm::from_atom(ma)],
-                            timeout,
-                        );
+                };
+
+                let app_kv = new_cfg.get(app);
+                let mut updated_keys = Vec::new();
+                let mut env_failures = Vec::new();
+                for k in keys {
+                    let val_expr = app_kv.and_then(|m| m.get(k)).map(String::as_str);
+                    match apply_env_mutation(node, app, &app_term, k, val_expr, timeout) {
+                        Ok(_) => updated_keys.push(k.clone()),
+                        Err(err) => env_failures.push(format!("`{k}`: {err}")),
                     }
                 }
+
+                let mut restarted = false;
+                let mut restart_err: Option<String> = None;
+                if stopped {
+                    match eval_ensure_all_started(node, &app_term, timeout) {
+                        Ok(started) => {
+                            restarted = started.iter().any(|a| a.as_str() == app);
+                        }
+                        Err(err) => restart_err = Some(err),
+                    }
+                }
+
+                let msg = if env_failures.is_empty() && restart_err.is_none() {
+                    if !stopped || restarted {
+                        applied_apps.insert(app.clone());
+                    }
+                    format!(
+                        "rung 2 targeted bounce applied to `{app}` (keys: {}, restarted: {restarted})",
+                        updated_keys.join(", ")
+                    )
+                } else {
+                    let mut notes = Vec::new();
+                    if !env_failures.is_empty() {
+                        notes.push(format!("env errors: {}", env_failures.join("; ")));
+                    }
+                    if let Some(err) = restart_err {
+                        notes.push(format!("restart error: {err}"));
+                    }
+                    format!(
+                        "rung 2 targeted bounce failed for `{app}` (updated keys: {}, restarted: {restarted}; {})",
+                        updated_keys.join(", "),
+                        notes.join("; ")
+                    )
+                };
+                actions.push(msg);
+            }
+            ConfigReloadRung::Rung3CompileEnvRestart { parameter } => {
                 actions.push(format!(
-                    "rung 3a compile_env recompile triggered for `{app}` ({})",
-                    modules.join(", ")
+                    "rung 3 compile-time parameter `{parameter}` changed; recompile affected modules and restart `dreamvm dev`"
                 ));
             }
             ConfigReloadRung::Rung3HeldListenerVmSwap { parameter } => {
                 actions.push(format!(
-                    "rung 3b boot-only parameter `{parameter}` changed; press [R] for zero-drop VM swap"
+                    "rung 3 boot-only parameter `{parameter}` changed; restart `dreamvm dev` to apply"
                 ));
             }
         }
     }
-    actions
+
+    ConfigPlanApplyResult {
+        actions,
+        applied_apps,
+    }
 }
 
 /// Mounts a newly compiled dependency `ebin` directory onto a running VM (`CodePath`,
@@ -2770,22 +3261,47 @@ fn beam_outer_watch_loop(
                         ov.clear();
                     }
                     let live = session.live_vm_handle();
-                    let meta = live
-                        .as_ref()
-                        .map(|l| discover_live_config_metadata(&l.node))
-                        .unwrap_or_default();
-                    let plan = compute_three_rung_config_plan(&config_values, &next_vals, &meta);
                     if let Some(ref l) = live {
-                        for msg in apply_three_rung_config_plan_on_node(&l.node, &next_vals, &plan)
-                        {
-                            eprintln!("[dreamvm dev] {msg}");
+                        match discover_live_config_metadata(&l.node) {
+                            Ok(meta) => {
+                                let plan = compute_three_rung_config_plan(
+                                    &config_values,
+                                    &next_vals,
+                                    &meta,
+                                );
+                                let result = apply_three_rung_config_plan_on_node_with_status(
+                                    &l.node, &next_vals, &plan,
+                                );
+                                for msg in result.actions {
+                                    eprintln!("[dreamvm dev] {msg}");
+                                }
+                                config_values = advance_config_baseline(
+                                    &config_values,
+                                    &next_vals,
+                                    &plan,
+                                    &result.applied_apps,
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[dreamvm dev] config reload skipped: failed to inspect live application metadata ({err})"
+                                );
+                            }
                         }
                     } else {
+                        let meta = ConfigEnvMetadata::default();
+                        let plan =
+                            compute_three_rung_config_plan(&config_values, &next_vals, &meta);
                         for step in &plan {
                             eprintln!("[dreamvm dev] config reload: {step:?}");
                         }
+                        config_values = advance_config_baseline(
+                            &config_values,
+                            &next_vals,
+                            &plan,
+                            &BTreeSet::new(),
+                        );
                     }
-                    config_values = next_vals;
                 }
                 Err(err) => {
                     let diag = DevCompileDiagnostic {
@@ -3397,7 +3913,9 @@ fn retire_prior_child(
             let grace_deadline = Instant::now() + grace;
             loop {
                 match child.try_wait() {
-                    Ok(Some(status)) => return PriorChildRetirement::ExitedAfterTerm(status.code()),
+                    Ok(Some(status)) => {
+                        return PriorChildRetirement::ExitedAfterTerm(status.code());
+                    }
                     Ok(None) => {
                         if Instant::now() >= grace_deadline {
                             break;
@@ -4840,13 +5358,6 @@ mod rust_outer_supervisor_tests {
             std::fs::read(root.join("gen3.payload")).expect("read gen3.payload"),
             b"zero-drop!"
         );
-
-        let _ = retire_prior_child(
-            &mut state.current_child,
-            Duration::from_millis(200),
-            Duration::from_secs(1),
-        );
-        shutdown_unreaped_children(&mut state.unreaped_children, "srv", Duration::from_secs(1));
     }
 
     #[test]
@@ -4881,7 +5392,7 @@ mod rust_outer_supervisor_tests {
 
     #[test]
     fn attempt_outer_generation_swap_aborts_when_serving_child_registers_new_listener_during_handoff()
-    {
+     {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
 
@@ -4996,6 +5507,135 @@ mod rust_outer_supervisor_tests {
                 && state.held_listeners.contains_key(&p_late_label),
             "held_listeners must retain both initial and late-registered listeners, got {:?}",
             state.held_listeners.keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[cfg(test)]
+mod config_reload_baseline_tests {
+    use super::*;
+
+    #[test]
+    fn advance_config_baseline_preserves_deferred_compile_env_and_failed_apps() {
+        let mut meta = ConfigEnvMetadata::default();
+        meta.apps_with_config_change.insert("my_app".to_owned());
+        meta.compile_env_keys
+            .insert(("my_app".to_owned(), "feature_flag".to_owned()));
+
+        let initial = parse_elixir_config_snapshot(
+            "config :my_app, feature_flag: false, rate: 10\nconfig :other_app, pool_size: 2\n",
+        )
+        .expect("parse initial");
+
+        // Save 1: edit compile_env key + live key on `my_app` together, plus `other_app`.
+        let save1 = parse_elixir_config_snapshot(
+            "config :my_app, feature_flag: true, rate: 25\nconfig :other_app, pool_size: 8\n",
+        )
+        .expect("parse save1");
+        let plan1 = compute_three_rung_config_plan(&initial, &save1, &meta);
+        assert!(
+            plan1.contains(&ConfigReloadRung::Rung3CompileEnvRestart {
+                parameter: "my_app.feature_flag".to_owned(),
+            }),
+            "expected Rung3CompileEnvRestart for my_app.feature_flag, got {plan1:?}"
+        );
+        assert!(
+            plan1.contains(&ConfigReloadRung::Rung2TargetedAppBounce {
+                app: "other_app".to_owned(),
+                keys: vec!["pool_size".to_owned()],
+            }),
+            "expected Rung2TargetedAppBounce for other_app, got {plan1:?}"
+        );
+
+        // `other_app` applied cleanly; `my_app` was deferred to restart so it retains `initial`.
+        let applied1: BTreeSet<String> = ["other_app".to_owned()].into_iter().collect();
+        let baseline1 = advance_config_baseline(&initial, &save1, &plan1, &applied1);
+        assert_eq!(baseline1.get("other_app"), save1.get("other_app"));
+        assert_eq!(
+            baseline1.get("my_app"),
+            initial.get("my_app"),
+            "deferred compile_env app must retain its previous baseline"
+        );
+
+        // Save 2: user reverts only `feature_flag` back to `false` while keeping `rate: 25`.
+        // Because `my_app` retained its previous baseline, `rate: 10 -> 25` still diffs and runs!
+        let save2 = parse_elixir_config_snapshot(
+            "config :my_app, feature_flag: false, rate: 25\nconfig :other_app, pool_size: 8\n",
+        )
+        .expect("parse save2");
+        let plan2 = compute_three_rung_config_plan(&baseline1, &save2, &meta);
+        assert_eq!(
+            plan2,
+            vec![ConfigReloadRung::Rung1LiveConfigChange {
+                app: "my_app".to_owned(),
+                changed: vec![("rate".to_owned(), "25".to_owned())],
+                added: Vec::new(),
+                removed: Vec::new(),
+            }],
+            "reverting compile_env key must leave live rate change pending for Rung 1"
+        );
+
+        let applied2: BTreeSet<String> = ["my_app".to_owned()].into_iter().collect();
+        let baseline2 = advance_config_baseline(&baseline1, &save2, &plan2, &applied2);
+        assert_eq!(baseline2, save2);
+
+        // Save 3: `my_app` succeeds while `other_app` fails live apply -> only `my_app` advances.
+        let save3 = parse_elixir_config_snapshot(
+            "config :my_app, feature_flag: false, rate: 30\nconfig :other_app, pool_size: 999\n",
+        )
+        .expect("parse save3");
+        let plan3 = compute_three_rung_config_plan(&baseline2, &save3, &meta);
+        let applied3: BTreeSet<String> = ["my_app".to_owned()].into_iter().collect();
+        let baseline3 = advance_config_baseline(&baseline2, &save3, &plan3, &applied3);
+        assert_eq!(baseline3.get("my_app"), save3.get("my_app"));
+        assert_eq!(
+            baseline3.get("other_app"),
+            baseline2.get("other_app"),
+            "failed live apply must retain prior baseline for retry on next save"
+        );
+
+        // Save 4: boot-only `kernel` flag + normal `kernel` key together defers `kernel` baseline.
+        let save4 = parse_elixir_config_snapshot(
+            "config :my_app, feature_flag: false, rate: 30\nconfig :other_app, pool_size: 8\nconfig :kernel, start_distribution: false, logger_level: :debug\n",
+        )
+        .expect("parse save4");
+        let plan4 = compute_three_rung_config_plan(&baseline3, &save4, &meta);
+        assert!(plan4.contains(&ConfigReloadRung::Rung3HeldListenerVmSwap {
+            parameter: "kernel.start_distribution".to_owned(),
+        }));
+        let baseline4 = advance_config_baseline(&baseline3, &save4, &plan4, &BTreeSet::new());
+        assert!(
+            !baseline4.contains_key("kernel"),
+            "deferred boot-only kernel app must not advance into baseline"
+        );
+    }
+
+    #[test]
+    fn parse_app_compile_env_keys_extracts_valid_and_rejects_malformed_specs() {
+        let valid = br#"{application, demo_app, [
+            {vsn, "0.1.0"},
+            {modules, []},
+            {compile_env, [{target_app, [flag, nested], true}, {other_app, [mode], dev}]}
+        ]}."#;
+        let keys = parse_app_compile_env_keys("demo_app", valid).expect("parse valid .app");
+        assert_eq!(
+            keys,
+            vec![
+                ("target_app".to_owned(), "flag".to_owned()),
+                ("other_app".to_owned(), "mode".to_owned()),
+            ]
+        );
+
+        let broken_syntax = b"{application, demo_app, [";
+        assert!(
+            parse_app_compile_env_keys("demo_app", broken_syntax).is_err(),
+            "malformed .app syntax must return Err"
+        );
+
+        let broken_compile_env = b"{application, demo_app, [{compile_env, not_a_list}]}.";
+        assert!(
+            parse_app_compile_env_keys("demo_app", broken_compile_env).is_err(),
+            "malformed compile_env shape must return Err"
         );
     }
 }

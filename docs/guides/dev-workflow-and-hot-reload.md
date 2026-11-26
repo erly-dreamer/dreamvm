@@ -123,9 +123,11 @@ required action:
    only during startup, `dreamvm dev` stops and restarts just that OTP
    application while leaving `iex`, unrelated applications, and open sockets
    running.
-3. **Compile-time environment or boot parameters:** keys read through
-   `Application.compile_env` trigger incremental recompilation of the affected
-   modules; boot-only kernel flags prompt for a zero-drop VM swap.
+3. **Compile-time environment or boot parameters:** keys recorded in `.app`
+   `compile_env` metadata or boot-only `:kernel` flags cannot be applied in
+   place. `dreamvm dev` reports the affected `app.key` parameter so you can
+   recompile affected modules (for example, `mix compile --force`) and restart
+   `dreamvm dev` to pick up the new compile-time or boot configuration.
 
 Saving `mix.exs`, `gleam.toml`, or `rebar.config` fetches and compiles new
 dependencies in the background, appends newly built `ebin` directories to the
@@ -156,7 +158,19 @@ Outside `dreamvm dev`, `take_or_bind_listener` calls `TcpListener::bind`
 directly. Under `dreamvm dev`, the supervisor retains the open descriptor,
 builds the next binary generation in the background while the current process
 continues serving requests, transfers the descriptor over a Unix control
-socket, and drains the old process only after the new one claims the listener.
+socket, and retires the old process only after the new one claims the listener.
+Retirement sends `SIGTERM` with a bounded termination grace period during which
+the application can finish in-flight requests, escalating to `SIGKILL` if it
+does not exit in time.
+
+Automatic Rust-outer rebuilds watch `Cargo.toml`, `Cargo.lock`, `build.rs`
+(plus any custom `[package].build` script), `src/**/*.rs`, and custom
+`[lib].path` or selected `[[bin]].path` targets (including shallow root-level
+`*.rs` siblings when a target lives at the crate root). Changes outside that
+scope, such as edits in local path-dependency crates or nested module
+directories at the crate root, do not trigger automatic rebuilds; press
+**`[R]`** in the `dreamvm dev` terminal to trigger a manual rebuild and
+listener handoff.
 
 ## Recover calmly from broken saves and precompiled NIFs
 

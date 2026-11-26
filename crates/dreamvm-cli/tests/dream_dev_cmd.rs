@@ -2,8 +2,8 @@
 
 //! End-to-end tests for `dreamvm dev` (`dev_cmd.rs`):
 //! - CLI `--help` and `--once` execution across BEAM-outer and Rust-outer topologies,
-//! - 3-rung `config/*.exs` diffing (`config_change/3`, targeted app bounce, `compile_env` recompile,
-//!   and boot-only held-listener swap) + syntax error resilience,
+//! - 3-rung `config/*.exs` diffing (`config_change/3`, targeted app bounce, `compile_env` and
+//!   boot-only restart diagnostics) + syntax error resilience,
 //! - Live `deps` `ebin` discovery,
 //! - Loopback **Polyglot Dev Error Overlay** HTTP server (`/overlay.js`, `/status.json`, HTML
 //!   root-cause rendering, and auto-clear on clean save), and
@@ -110,14 +110,12 @@ config :kernel, inet_dist_listen_min: 9200
 
     let mut meta = ConfigEnvMetadata::default();
     meta.apps_with_config_change.insert("my_web".to_owned());
-    meta.compile_env_readers.insert(
-        ("my_web".to_owned(), "feature_flag".to_owned()),
-        vec!["Elixir.MyWeb.Router".to_owned()],
-    );
+    meta.compile_env_keys
+        .insert(("my_web".to_owned(), "feature_flag".to_owned()));
 
     let rungs = compute_three_rung_config_plan(&old_cfg, &new_cfg, &meta);
 
-    // 1. `:kernel.inet_dist_listen_min` -> Rung 3b held-listener VM swap
+    // 1. `:kernel.inet_dist_listen_min` -> Rung 3 boot-only restart diagnostic
     assert!(rungs.contains(&ConfigReloadRung::Rung3HeldListenerVmSwap {
         parameter: "kernel.inet_dist_listen_min".to_owned(),
     }));
@@ -136,12 +134,19 @@ config :kernel, inet_dist_listen_min: 9200
         keys: vec!["pool_size".to_owned()],
     }));
 
-    // 4. `:my_web.feature_flag` -> Rung 3a `compile_env` module recompile + Rung 1 live update
-    assert!(rungs.contains(&ConfigReloadRung::Rung3CompileEnvRecompile {
-        app: "my_web".to_owned(),
-        keys: vec!["feature_flag".to_owned()],
-        modules: vec!["Elixir.MyWeb.Router".to_owned()],
+    // 4. `:my_web.feature_flag` -> Rung 3 `compile_env` restart diagnostic (without partial live mutation)
+    assert!(rungs.contains(&ConfigReloadRung::Rung3CompileEnvRestart {
+        parameter: "my_web.feature_flag".to_owned(),
     }));
+    assert!(
+        !rungs.iter().any(|r| matches!(
+            r,
+            ConfigReloadRung::Rung1LiveConfigChange { app, .. }
+                | ConfigReloadRung::Rung2TargetedAppBounce { app, .. }
+                if app == "my_web"
+        )),
+        "compile_env key change must emit restart diagnostic without partial live update: {rungs:?}"
+    );
 
     // Bad save with unbalanced brackets returns a clean error without panicking!
     let broken = parse_elixir_config_snapshot("config :my_app, opts: [1, 2\n");
@@ -398,8 +403,22 @@ start(_Type, _Args) ->
     {ok, Pid}.
 stop(_State) -> ok.
 config_change(Changed, New, Removed) ->
-    persistent_term:put(live_cfg_change_log, {Changed, New, Removed}),
-    ok.
+    %% Verify bounced_app's registered service is running (local per-app bounce finished before
+    %% invoking live_cfg_app's callback rather than stopping all bounced apps across the plan).
+    case whereis(bounced_srv) of
+        undefined ->
+            {error, bounced_service_stopped};
+        SrvPid ->
+            SrvPid ! {get_pool, self()},
+            receive
+                {pool, Pool} ->
+                    persistent_term:put(live_cfg_saw_bounced_pool, Pool),
+                    persistent_term:put(live_cfg_change_log, {Changed, New, Removed}),
+                    ok
+            after 2000 ->
+                {error, bounced_service_timeout}
+            end
+    end.
 "#,
     )
     .unwrap();
@@ -426,9 +445,24 @@ start(_Type, _Args) ->
     Count = persistent_term:get(bounced_starts, 0),
     persistent_term:put(bounced_starts, Count + 1),
     persistent_term:put(bounced_seen_pool, Pool),
-    Pid = spawn(fun() -> receive stop -> ok end end),
+    Pid = spawn(fun Loop() ->
+        receive
+            {get_pool, From} ->
+                From ! {pool, Pool},
+                Loop();
+            stop -> ok
+        end
+    end),
+    register(bounced_srv, Pid),
     {ok, Pid}.
-stop(_State) -> ok.
+stop(_State) ->
+    case whereis(bounced_srv) of
+        undefined -> ok;
+        Pid ->
+            unregister(bounced_srv),
+            Pid ! stop,
+            ok
+    end.
 "#,
     )
     .unwrap();
@@ -476,7 +510,7 @@ stop(_State) -> ok.
     .expect("start VM");
     let node = vm.node();
 
-    let meta = discover_live_config_metadata(node);
+    let meta = discover_live_config_metadata(node).expect("discover live config metadata");
     assert!(
         meta.apps_with_config_change.contains("live_cfg_app"),
         "discover_live_config_metadata must detect live_cfg_cb:config_change/3"
@@ -524,6 +558,20 @@ stop(_State) -> ok.
         .expect("persistent_term live_cfg_change_log");
     assert_eq!(changed_list, vec![(Atom::known("rate"), 25)]);
     assert_eq!(added_list, vec![(Atom::known("burst"), 50)]);
+    let saw_bounced_pool: i64 = node
+        .eval_blocking(
+            "persistent_term",
+            "get",
+            &[OwnedTerm::from_atom(Atom::known(
+                "live_cfg_saw_bounced_pool",
+            ))],
+            Duration::from_secs(2),
+        )
+        .expect("live_cfg_saw_bounced_pool");
+    assert_eq!(
+        saw_bounced_pool, 16,
+        "bounced_app must complete its local restart before live_cfg_app config_change/3 runs"
+    );
 
     // Verify Rung 2 bounced `bounced_app` (`bounced_starts == 2`) and observed `pool_size == 16`!
     let starts: i64 = node
@@ -564,4 +612,831 @@ stop(_State) -> ok.
     assert_eq!(greeting, "hot-mounted-ok");
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn live_config_handles_logger_transitions_callback_failures_bounce_errors_and_compile_env() {
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => {
+            eprintln!("skip: requires mise-pinned OTP ({e})");
+            return;
+        }
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let erlc = otp.executable("erlc").expect("erlc");
+
+    let compile_erl = |ebin: &std::path::Path, name: &str, src: &str| {
+        std::fs::create_dir_all(ebin).unwrap();
+        let erl_path = tmp.path().join(format!("{name}.erl"));
+        std::fs::write(&erl_path, src).unwrap();
+        let mut cmd = std::process::Command::new(&erlc);
+        cmd.arg("-o").arg(ebin).arg(&erl_path);
+        assert!(
+            output_bounded(&mut cmd, Duration::from_secs(10))
+                .status
+                .success(),
+            "failed to compile {name}.erl"
+        );
+    };
+
+    // App 1: callback module whose `config_change/3` returns `{error, rejected}`.
+    let fail_cb_ebin = tmp.path().join("fail_cb_app/ebin");
+    compile_erl(
+        &fail_cb_ebin,
+        "fail_cb_mod",
+        r#"-module(fail_cb_mod).
+-export([start/2, stop/1, config_change/3]).
+start(_Type, _Args) ->
+    Pid = spawn(fun() -> receive stop -> ok end end),
+    {ok, Pid}.
+stop(_State) -> ok.
+config_change(_Changed, _New, _Removed) ->
+    {error, rejected}.
+"#,
+    );
+    std::fs::write(
+        fail_cb_ebin.join("fail_cb_app.app"),
+        "{application, fail_cb_app, [{vsn, \"0.1.0\"}, {modules, [fail_cb_mod]}, {mod, {fail_cb_mod, []}}, {env, [{k, 1}]}]}.\n",
+    )
+    .unwrap();
+
+    // App 2: library app with no callback module, plus `{compile_env, ...}` metadata.
+    let lib_cfg_ebin = tmp.path().join("lib_cfg_app/ebin");
+    compile_erl(
+        &lib_cfg_ebin,
+        "lib_cfg_reader",
+        "-module(lib_cfg_reader).\n-export([v/0]).\nv() -> ok.\n",
+    );
+    std::fs::write(
+        lib_cfg_ebin.join("lib_cfg_app.app"),
+        "{application, lib_cfg_app, [{vsn, \"0.1.0\"}, {modules, [lib_cfg_reader]}, {compile_env, [{target_cfg_app, [feature_flag], false}]}, {env, []}]}.\n",
+    )
+    .unwrap();
+
+    // App 3: starts once when `pool_size =:= 2`, fails on restart when `pool_size =:= 999`.
+    let fail_bounce_ebin = tmp.path().join("fail_bounce_app/ebin");
+    compile_erl(
+        &fail_bounce_ebin,
+        "fail_bounce_cb",
+        r#"-module(fail_bounce_cb).
+-export([start/2, stop/1]).
+start(_Type, _Args) ->
+    case application:get_env(fail_bounce_app, pool_size) of
+        {ok, 999} -> {error, bad_pool_size};
+        _ ->
+            Pid = spawn(fun() -> receive stop -> ok end end),
+            {ok, Pid}
+    end.
+stop(_State) -> ok.
+"#,
+    );
+    std::fs::write(
+        fail_bounce_ebin.join("fail_bounce_app.app"),
+        "{application, fail_bounce_app, [{vsn, \"0.1.0\"}, {modules, [fail_bounce_cb]}, {mod, {fail_bounce_cb, []}}, {env, [{pool_size, 2}]}]}.\n",
+    )
+    .unwrap();
+
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(tmp.path())
+            .start_application("fail_cb_app")
+            .start_application("fail_bounce_app"),
+    )
+    .expect("start VM");
+    let node = vm.node();
+
+    // Load `lib_cfg_app` so `application:loaded_applications/0` includes its `compile_env`.
+    let load_res: OwnedTerm = node
+        .eval_blocking(
+            "application",
+            "load",
+            &[OwnedTerm::from_atom(Atom::known("lib_cfg_app"))],
+            Duration::from_secs(2),
+        )
+        .expect("load lib_cfg_app");
+    assert_eq!(load_res.as_atom().as_deref(), Some("ok"));
+
+    // 1. Live metadata discovers `config_change/3` callbacks and `.app` `compile_env` keys
+    // (strictly as restart-required keys, never guessed module readers).
+    let meta = discover_live_config_metadata(node).expect("discover live config metadata");
+    assert!(
+        meta.apps_with_config_change.contains("fail_cb_app"),
+        "live discovery must detect fail_cb_mod:config_change/3"
+    );
+    assert!(
+        meta.compile_env_keys
+            .contains(&("target_cfg_app".to_owned(), "feature_flag".to_owned())),
+        "live discovery must detect compile_env keys from loaded .app metadata, got {:?}",
+        meta.compile_env_keys
+    );
+
+    // 2. Logger primary level updates on added, changed (including :warn -> :warning), and removed
+    // (restoring configured `kernel` `logger_level` on bare OTP, falling back to `info` when unset).
+    let get_primary_level = || -> Atom {
+        let cfg: std::collections::HashMap<Atom, OwnedTerm> = node
+            .eval_blocking(
+                "logger",
+                "get_primary_config",
+                &[] as &[OwnedTerm],
+                Duration::from_secs(2),
+            )
+            .expect("logger:get_primary_config/0");
+        cfg.get(&Atom::known("level"))
+            .and_then(OwnedTerm::as_atom)
+            .expect("primary level atom")
+    };
+
+    // Configure bare OTP `kernel` `logger_level` to `error` so removal must restore `error`.
+    let set_kernel_level: OwnedTerm = node
+        .eval_blocking(
+            "application",
+            "set_env",
+            &[
+                OwnedTerm::from_atom(Atom::known("kernel")),
+                OwnedTerm::from_atom(Atom::known("logger_level")),
+                OwnedTerm::from_atom(Atom::known("error")),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("set_env kernel logger_level");
+    assert_eq!(set_kernel_level.as_atom().as_deref(), Some("ok"));
+
+    // Added `:logger.level = :debug`
+    let add_logger_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
+        app: "logger".to_owned(),
+        changed: Vec::new(),
+        added: vec![("level".to_owned(), ":debug".to_owned())],
+        removed: Vec::new(),
+    }];
+    let _ = apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &add_logger_plan);
+    assert_eq!(
+        get_primary_level().as_str(),
+        "debug",
+        "adding logger.level must update OTP logger primary level"
+    );
+
+    // Changed `:logger.level = :warn` -> normalized to `warning`
+    let warn_logger_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
+        app: "logger".to_owned(),
+        changed: vec![("level".to_owned(), ":warn".to_owned())],
+        added: Vec::new(),
+        removed: Vec::new(),
+    }];
+    let _ = apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &warn_logger_plan);
+    assert_eq!(
+        get_primary_level().as_str(),
+        "warning",
+        "changing logger.level to :warn must normalize to warning"
+    );
+
+    // Removed `:logger.level` -> restores configured bare-OTP `kernel` `logger_level` (`error`).
+    let remove_logger_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
+        app: "logger".to_owned(),
+        changed: Vec::new(),
+        added: Vec::new(),
+        removed: vec!["level".to_owned()],
+    }];
+    let _ = apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &remove_logger_plan);
+    assert_eq!(
+        get_primary_level().as_str(),
+        "error",
+        "removing logger.level on bare OTP must restore configured kernel logger_level"
+    );
+
+    // When `kernel` `logger_level` is unset, removing `:logger.level` falls back to `info`
+    // (matching OTP 29.1.2 `logger:get_logger_level/0`).
+    let unset_kernel_level: OwnedTerm = node
+        .eval_blocking(
+            "application",
+            "unset_env",
+            &[
+                OwnedTerm::from_atom(Atom::known("kernel")),
+                OwnedTerm::from_atom(Atom::known("logger_level")),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("unset_env kernel logger_level");
+    assert_eq!(unset_kernel_level.as_atom().as_deref(), Some("ok"));
+    let _ = apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &add_logger_plan);
+    let _ = apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &remove_logger_plan);
+    assert_eq!(
+        get_primary_level().as_str(),
+        "info",
+        "removing logger.level with unset kernel logger_level must fall back to info"
+    );
+
+    // Invalid `:logger.level` must report failure rather than applied.
+    let bad_logger_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
+        app: "logger".to_owned(),
+        changed: vec![("level".to_owned(), ":not_a_level".to_owned())],
+        added: Vec::new(),
+        removed: Vec::new(),
+    }];
+    let bad_logger_actions =
+        apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &bad_logger_plan);
+    assert!(
+        bad_logger_actions[0].contains("failed"),
+        "invalid logger primary level must report failure, got: {:?}",
+        bad_logger_actions
+    );
+
+    // 3. Rung 1 callback returning `{error, rejected}` and missing callback must not report applied.
+    let fail_cb_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
+        app: "fail_cb_app".to_owned(),
+        changed: vec![("k".to_owned(), "2".to_owned())],
+        added: Vec::new(),
+        removed: Vec::new(),
+    }];
+    let fail_cb_actions =
+        apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &fail_cb_plan);
+    assert!(
+        fail_cb_actions[0].contains("failed"),
+        "failing config_change/3 must report failure, got: {:?}",
+        fail_cb_actions
+    );
+
+    let no_cb_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
+        app: "lib_cfg_app".to_owned(),
+        changed: Vec::new(),
+        added: vec![("flag".to_owned(), "true".to_owned())],
+        removed: Vec::new(),
+    }];
+    let no_cb_actions = apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &no_cb_plan);
+    assert!(
+        no_cb_actions[0].contains("skipped"),
+        "missing callback module must report skipped callback, got: {:?}",
+        no_cb_actions
+    );
+
+    // 4. Rung 2 bounce where `ensure_all_started/1` fails must not report `restarted: true`.
+    let mut bad_bounce_cfg = BTreeMap::new();
+    let mut app_kv = BTreeMap::new();
+    app_kv.insert("pool_size".to_owned(), "999".to_owned());
+    bad_bounce_cfg.insert("fail_bounce_app".to_owned(), app_kv);
+    let bounce_plan = vec![ConfigReloadRung::Rung2TargetedAppBounce {
+        app: "fail_bounce_app".to_owned(),
+        keys: vec!["pool_size".to_owned()],
+    }];
+    let bounce_actions = apply_three_rung_config_plan_on_node(node, &bad_bounce_cfg, &bounce_plan);
+    assert!(
+        bounce_actions[0].contains("failed") && bounce_actions[0].contains("restarted: false"),
+        "failed restart must report failure and restarted: false, got: {:?}",
+        bounce_actions
+    );
+
+    // 5. `.app` `compile_env` keys emit a clear restart diagnostic without mutating app env.
+    let old_ce = parse_elixir_config_snapshot("config :target_cfg_app, feature_flag: false\n")
+        .expect("parse old compile_env");
+    let new_ce = parse_elixir_config_snapshot("config :target_cfg_app, feature_flag: true\n")
+        .expect("parse new compile_env");
+    let compile_plan = compute_three_rung_config_plan(&old_ce, &new_ce, &meta);
+    assert_eq!(
+        compile_plan,
+        vec![ConfigReloadRung::Rung3CompileEnvRestart {
+            parameter: "target_cfg_app.feature_flag".to_owned(),
+        }]
+    );
+    let compile_actions = apply_three_rung_config_plan_on_node(node, &new_ce, &compile_plan);
+    assert!(
+        compile_actions[0].contains("target_cfg_app.feature_flag")
+            && compile_actions[0].contains("restart `dreamvm dev`"),
+        "compile_env key change must report restart diagnostic, got: {:?}",
+        compile_actions
+    );
+    let env_after: OwnedTerm = node
+        .eval_blocking(
+            "application",
+            "get_env",
+            &[
+                OwnedTerm::from_atom(Atom::known("target_cfg_app")),
+                OwnedTerm::from_atom(Atom::known("feature_flag")),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("get_env target_cfg_app feature_flag");
+    assert_eq!(
+        env_after.as_atom().as_deref(),
+        Some("undefined"),
+        "compile_env restart diagnostic must not mutate env in place"
+    );
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn live_config_preserves_env_and_status_failures_without_mutating_on_abort() {
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => {
+            eprintln!("skip: requires mise-pinned OTP ({e})");
+            return;
+        }
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let erlc = otp.executable("erlc").expect("erlc");
+    let probe_ebin = tmp.path().join("probe_app/ebin");
+    std::fs::create_dir_all(&probe_ebin).unwrap();
+
+    let compile_probe = |name: &str, src: &str| {
+        let erl_path = tmp.path().join(format!("{name}.erl"));
+        std::fs::write(&erl_path, src).unwrap();
+        let mut cmd = std::process::Command::new(&erlc);
+        cmd.arg("-o").arg(&probe_ebin).arg(&erl_path);
+        assert!(
+            output_bounded(&mut cmd, Duration::from_secs(10))
+                .status
+                .success(),
+            "failed to compile {name}.erl"
+        );
+    };
+
+    // DREAM VM running probe `.beam` fixtures compiled with pinned OTP `erlc` to exercise failed
+    // inventory discovery, partial `set_env`/`unset_env` failures, failed `get_key(logger, mod)`,
+    // Rung 2 prerequisite failure before env mutation, and `ensure_all_started` membership.
+    compile_probe(
+        "application",
+        r#"-module(application).
+-export([set_env/3, unset_env/2, get_key/2, get_env/2, loaded_applications/0, which_applications/0, stop/1, ensure_all_started/1]).
+set_env(App, bad_key, _Val) ->
+    record_op({set_env, App, bad_key}),
+    {error, denied};
+set_env(App, Key, Val) ->
+    record_op({set_env, App, Key, Val}),
+    ok.
+unset_env(App, bad_removed) ->
+    record_op({unset_env, App, bad_removed}),
+    {error, denied};
+unset_env(App, Key) ->
+    record_op({unset_env, App, Key}),
+    ok.
+get_key(partial_app, mod) -> {ok, {partial_cb, []}};
+get_key(logger, mod) -> error(logger_lookup_failed);
+get_key(_App, _Key) -> undefined.
+get_env(_App, _Key) -> undefined.
+loaded_applications() -> error(controller_down).
+which_applications() ->
+    case persistent_term:get(probe_which_mode, fail) of
+        fail -> error(controller_down);
+        running_empty_start -> [{empty_start_app, "", "0.1.0"}]
+    end.
+stop(_App) -> ok.
+ensure_all_started(empty_start_app) -> {ok, []};
+ensure_all_started(App) -> {ok, [App]}.
+record_op(Op) ->
+    Prev = persistent_term:get(probe_env_ops, []),
+    persistent_term:put(probe_env_ops, Prev ++ [Op]).
+"#,
+    );
+    compile_probe(
+        "partial_cb",
+        r#"-module(partial_cb).
+-export([config_change/3]).
+config_change(Changed, New, Removed) ->
+    persistent_term:put(partial_cb_log, {Changed, New, Removed}),
+    ok.
+"#,
+    );
+
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(tmp.path())
+            .start_application("stdlib"),
+    )
+    .expect("start VM");
+    let node = vm.node();
+
+    // Load the OTP-compiled probe beams explicitly on the running DREAM VM.
+    for mod_file in ["application.beam", "partial_cb.beam"] {
+        let bytes = std::fs::read(probe_ebin.join(mod_file)).unwrap();
+        node.load_beam_bytes(&bytes).expect("load probe beam");
+    }
+
+    // 0. Unknown application inventory (`loaded_applications/0` failure) must return Err,
+    // not an empty `ConfigEnvMetadata`.
+    let meta_err = discover_live_config_metadata(node)
+        .expect_err("failed loaded_applications/0 must return Err");
+    assert!(
+        meta_err.contains("loaded_applications"),
+        "expected loaded_applications error context, got: {meta_err}"
+    );
+
+    // 1. Rung 1 passes ONLY confirmed env updates to `config_change/3`.
+    let partial_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
+        app: "partial_app".to_owned(),
+        changed: vec![
+            ("good_key".to_owned(), "10".to_owned()),
+            ("bad_key".to_owned(), "20".to_owned()),
+        ],
+        added: vec![("good_added".to_owned(), "30".to_owned())],
+        removed: vec!["bad_removed".to_owned(), "good_removed".to_owned()],
+    }];
+    let partial_actions =
+        apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &partial_plan);
+    assert!(
+        partial_actions[0].contains("failed"),
+        "partial set_env/unset_env failure must be reported, got: {:?}",
+        partial_actions
+    );
+    type PartialLog = (Vec<(Atom, i64)>, Vec<(Atom, i64)>, Vec<Atom>);
+    let (changed_seen, added_seen, removed_seen): PartialLog = node
+        .eval_blocking(
+            "persistent_term",
+            "get",
+            &[OwnedTerm::from_atom(Atom::known("partial_cb_log"))],
+            Duration::from_secs(2),
+        )
+        .expect("partial_cb_log");
+    assert_eq!(changed_seen, vec![(Atom::known("good_key"), 10)]);
+    assert_eq!(added_seen, vec![(Atom::known("good_added"), 30)]);
+    assert_eq!(removed_seen, vec![Atom::known("good_removed")]);
+
+    // 1b. Failed `application:get_key(logger, mod)` when removing `:logger.level` must propagate
+    // an error instead of silently assuming bare OTP.
+    let logger_remove_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
+        app: "logger".to_owned(),
+        changed: Vec::new(),
+        added: Vec::new(),
+        removed: vec!["level".to_owned()],
+    }];
+    let logger_remove_actions =
+        apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &logger_remove_plan);
+    assert!(
+        logger_remove_actions[0].contains("failed")
+            && logger_remove_actions[0].contains("get_key(logger, mod)"),
+        "failed logger identity query must be propagated, got: {:?}",
+        logger_remove_actions
+    );
+
+    // 2. Rung 2 bounce where `which_applications/0` fails must abort BEFORE mutating any env keys.
+    let _: OwnedTerm = node
+        .eval_blocking(
+            "persistent_term",
+            "put",
+            &[
+                OwnedTerm::from_atom(Atom::known("probe_env_ops")),
+                OwnedTerm::encode(&Vec::<OwnedTerm>::new()).unwrap(),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("reset probe_env_ops");
+    let mut cfg = BTreeMap::new();
+    let mut app_kv = BTreeMap::new();
+    app_kv.insert("good_key".to_owned(), "99".to_owned());
+    cfg.insert("abort_app".to_owned(), app_kv);
+    let abort_plan = vec![ConfigReloadRung::Rung2TargetedAppBounce {
+        app: "abort_app".to_owned(),
+        keys: vec!["good_key".to_owned()],
+    }];
+    let abort_actions = apply_three_rung_config_plan_on_node(node, &cfg, &abort_plan);
+    assert!(
+        abort_actions[0].contains("aborted"),
+        "which_applications failure must abort bounce, got: {:?}",
+        abort_actions
+    );
+    let ops_after_abort: Vec<OwnedTerm> = node
+        .eval_blocking(
+            "persistent_term",
+            "get",
+            &[OwnedTerm::from_atom(Atom::known("probe_env_ops"))],
+            Duration::from_secs(2),
+        )
+        .expect("probe_env_ops after abort");
+    assert!(
+        ops_after_abort.is_empty(),
+        "aborted bounce must perform zero env mutations, got: {:?}",
+        ops_after_abort
+    );
+
+    // 2b. When `ensure_all_started/1` returns `{ok, []}` (app not in `Started`), `restarted`
+    // must be reported as `false`.
+    let _: OwnedTerm = node
+        .eval_blocking(
+            "persistent_term",
+            "put",
+            &[
+                OwnedTerm::from_atom(Atom::known("probe_which_mode")),
+                OwnedTerm::from_atom(Atom::known("running_empty_start")),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("set running_empty_start");
+    let empty_start_plan = vec![ConfigReloadRung::Rung2TargetedAppBounce {
+        app: "empty_start_app".to_owned(),
+        keys: vec!["good_key".to_owned()],
+    }];
+    let empty_start_actions =
+        apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &empty_start_plan);
+    assert!(
+        empty_start_actions[0].contains("restarted: false"),
+        "ensure_all_started returning {{ok, []}} must report restarted: false, got: {:?}",
+        empty_start_actions
+    );
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn discover_live_config_metadata_handles_ez_archives_non_existing_and_unreadable_app() {
+    use std::io::Write;
+
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => {
+            eprintln!("skip: requires mise-pinned OTP ({e})");
+            return;
+        }
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Real `.ez` archive containing `ez_cfg_app-0.1.0/ebin/ez_cfg_app.app` with `compile_env`.
+    // On OTP 29.1.2, `code:where_is_file/1` returns the archive member path on which
+    // `file:consult/1` fails with `{error, enotdir}`, whereas `erl_prim_loader:get_file/1` reads it.
+    let ez_path = tmp.path().join("ez_cfg_app-0.1.0.ez");
+    {
+        let file = std::fs::File::create(&ez_path).expect("create ez archive");
+        let mut zip = zip::ZipWriter::new(file);
+        let opts =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("ez_cfg_app-0.1.0/ebin/ez_cfg_app.app", opts)
+            .expect("start ez .app entry");
+        zip.write_all(
+            br#"{application, ez_cfg_app, [
+                {vsn, "0.1.0"},
+                {modules, []},
+                {compile_env, [{archived_target_app, [archived_flag], true}]},
+                {env, []}
+            ]}.
+"#,
+        )
+        .expect("write ez .app entry");
+        zip.finish().expect("finish ez archive");
+    }
+
+    let broken_ebin = tmp.path().join("broken_meta_app/ebin");
+    std::fs::create_dir_all(&broken_ebin).expect("create broken_meta_app/ebin");
+    std::fs::write(
+        broken_ebin.join("broken_meta_app.app"),
+        "{application, broken_meta_app, [",
+    )
+    .expect("write malformed .app");
+
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(tmp.path())
+            .start_application("stdlib"),
+    )
+    .expect("start VM");
+    let node = vm.node();
+
+    let encode_charlist = |s: &str| -> OwnedTerm {
+        let chars: Vec<OwnedTerm> = s
+            .chars()
+            .map(|c| OwnedTerm::from_i64(i64::from(u32::from(c))))
+            .collect();
+        OwnedTerm::encode(&chars).expect("encode charlist")
+    };
+
+    // Add the `.ez` archive's ebin directory to the code path and load `ez_cfg_app`.
+    let ez_ebin_str = format!("{}/ez_cfg_app-0.1.0/ebin", ez_path.display());
+    let add_ez: OwnedTerm = node
+        .eval_blocking(
+            "code",
+            "add_pathz",
+            &[encode_charlist(&ez_ebin_str)],
+            Duration::from_secs(2),
+        )
+        .expect("code:add_pathz ez");
+    assert_eq!(
+        add_ez.as_atom().as_deref(),
+        Some("true"),
+        "expected code:add_pathz on .ez archive ebin to succeed, got {add_ez:?}"
+    );
+    let load_ez: OwnedTerm = node
+        .eval_blocking(
+            "application",
+            "load",
+            &[OwnedTerm::from_atom(Atom::known("ez_cfg_app"))],
+            Duration::from_secs(2),
+        )
+        .expect("application:load ez_cfg_app");
+    assert_eq!(load_ez.as_atom().as_deref(), Some("ok"));
+
+    // Verify `code:where_is_file/1` resolved `ez_cfg_app.app` inside the `.ez` archive.
+    let where_ez: OwnedTerm = node
+        .eval_blocking(
+            "code",
+            "where_is_file",
+            &[encode_charlist("ez_cfg_app.app")],
+            Duration::from_secs(2),
+        )
+        .expect("where_is_file ez_cfg_app.app");
+    assert_ne!(
+        where_ez.as_atom().as_deref(),
+        Some("non_existing"),
+        "expected ez_cfg_app.app to resolve inside .ez archive"
+    );
+
+    // 2. Load an in-memory-only app with NO `.app` file on disk (`code:where_is_file` -> `non_existing`).
+    let mem_app_spec = OwnedTerm::encode(&(
+        Atom::known("application"),
+        Atom::known("in_mem_only_app"),
+        vec![
+            (Atom::known("vsn"), encode_charlist("0.1.0")),
+            (
+                Atom::known("modules"),
+                OwnedTerm::encode(&Vec::<OwnedTerm>::new()).unwrap(),
+            ),
+        ],
+    ))
+    .expect("encode mem app spec");
+    let load_mem: OwnedTerm = node
+        .eval_blocking(
+            "application",
+            "load",
+            &[mem_app_spec],
+            Duration::from_secs(2),
+        )
+        .expect("load in_mem_only_app");
+    assert_eq!(load_mem.as_atom().as_deref(), Some("ok"));
+
+    let meta =
+        discover_live_config_metadata(node).expect("ez archive + non_existing .app must succeed");
+    assert!(
+        meta.compile_env_keys
+            .contains(&("archived_target_app".to_owned(), "archived_flag".to_owned())),
+        "discover_live_config_metadata must read compile_env from .ez archive, got {:?}",
+        meta.compile_env_keys
+    );
+
+    // 3. Load an app whose discovered `.app` file on the code path is malformed -> must return Err!
+    let broken_app_spec = OwnedTerm::encode(&(
+        Atom::known("application"),
+        Atom::known("broken_meta_app"),
+        vec![
+            (Atom::known("vsn"), encode_charlist("0.1.0")),
+            (
+                Atom::known("modules"),
+                OwnedTerm::encode(&Vec::<OwnedTerm>::new()).unwrap(),
+            ),
+        ],
+    ))
+    .expect("encode broken app spec");
+    let load_broken: OwnedTerm = node
+        .eval_blocking(
+            "application",
+            "load",
+            &[broken_app_spec],
+            Duration::from_secs(2),
+        )
+        .expect("load broken_meta_app");
+    assert_eq!(load_broken.as_atom().as_deref(), Some("ok"));
+
+    let broken_err = discover_live_config_metadata(node)
+        .expect_err("malformed discovered .app must return Err instead of empty compile_env");
+    assert!(
+        broken_err.contains("broken_meta_app.app"),
+        "expected broken_meta_app.app context in error, got: {broken_err}"
+    );
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+
+    // 4. OTP-compiled `.beam` probe reproducing OTP 29.1.2's `file:consult/1 -> {error, enotdir}`
+    // on `.ez` archive member paths, verifying `discover_live_config_metadata` reads via
+    // `erl_prim_loader:get_file/1` and distinguishes `non_existing` from unreadable `error`.
+    let erlc = otp.executable("erlc").expect("erlc");
+    let probe_ebin = tmp.path().join("ez_probe_mod/ebin");
+    std::fs::create_dir_all(&probe_ebin).expect("create ez_probe_mod/ebin");
+    let compile_probe = |name: &str, src: &str| {
+        let erl_path = tmp.path().join(format!("{name}.erl"));
+        std::fs::write(&erl_path, src).unwrap();
+        let mut cmd = std::process::Command::new(&erlc);
+        cmd.arg("-o").arg(&probe_ebin).arg(&erl_path);
+        assert!(
+            output_bounded(&mut cmd, Duration::from_secs(10))
+                .status
+                .success(),
+            "failed to compile {name}.erl"
+        );
+    };
+    compile_probe(
+        "application",
+        r#"-module(application).
+-export([loaded_applications/0, get_key/2]).
+loaded_applications() -> [{ez_probe_app, "probe", "0.1.0"}].
+get_key(_App, _Key) -> undefined.
+"#,
+    );
+    compile_probe(
+        "code",
+        r#"-module(code).
+-export([where_is_file/1]).
+where_is_file("ez_probe_app.app") ->
+    case persistent_term:get(ez_probe_mode, ez_ok) of
+        non_existing -> non_existing;
+        _ -> "/virtual/ez_probe_app-0.1.0.ez/ez_probe_app-0.1.0/ebin/ez_probe_app.app"
+    end;
+where_is_file(_) -> non_existing.
+"#,
+    );
+    compile_probe(
+        "file",
+        r#"-module(file).
+-export([consult/1]).
+consult(_Path) -> {error, enotdir}.
+"#,
+    );
+    compile_probe(
+        "erl_prim_loader",
+        r#"-module(erl_prim_loader).
+-export([get_file/1]).
+get_file(Path) ->
+    case persistent_term:get(ez_probe_mode, ez_ok) of
+        ez_ok ->
+            Bin = <<"{application, ez_probe_app, [{vsn, \"0.1.0\"}, {compile_env, [{ez_target, [ez_key], true}]}]}.">>,
+            {ok, Bin, Path};
+        unreadable ->
+            error
+    end.
+"#,
+    );
+
+    let probe_vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(tmp.path())
+            .start_application("stdlib"),
+    )
+    .expect("start probe VM");
+    let probe_node = probe_vm.node();
+    for mod_file in [
+        "application.beam",
+        "code.beam",
+        "file.beam",
+        "erl_prim_loader.beam",
+    ] {
+        let bytes = std::fs::read(probe_ebin.join(mod_file)).unwrap();
+        probe_node.load_beam_bytes(&bytes).expect("load probe beam");
+    }
+
+    // 4a. `file:consult/1` returns `{error, enotdir}` while `erl_prim_loader:get_file/1` succeeds.
+    let ez_meta =
+        discover_live_config_metadata(probe_node).expect("archive-aware get_file must succeed");
+    assert!(
+        ez_meta
+            .compile_env_keys
+            .contains(&("ez_target".to_owned(), "ez_key".to_owned())),
+        "expected ez_target.ez_key from erl_prim_loader:get_file/1, got {:?}",
+        ez_meta.compile_env_keys
+    );
+
+    // 4b. `erl_prim_loader:get_file/1` returns `error` -> must surface Err, not empty compile_env.
+    let _: OwnedTerm = probe_node
+        .eval_blocking(
+            "persistent_term",
+            "put",
+            &[
+                OwnedTerm::from_atom(Atom::known("ez_probe_mode")),
+                OwnedTerm::from_atom(Atom::known("unreadable")),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("set unreadable mode");
+    let unread_err = discover_live_config_metadata(probe_node)
+        .expect_err("unreadable .app from erl_prim_loader:get_file/1 must return Err");
+    assert!(
+        unread_err.contains("ez_probe_app.app"),
+        "expected ez_probe_app.app context in unreadable error, got: {unread_err}"
+    );
+
+    // 4c. `code:where_is_file/1` returns `non_existing` -> ok with empty compile_env.
+    let _: OwnedTerm = probe_node
+        .eval_blocking(
+            "persistent_term",
+            "put",
+            &[
+                OwnedTerm::from_atom(Atom::known("ez_probe_mode")),
+                OwnedTerm::from_atom(Atom::known("non_existing")),
+            ],
+            Duration::from_secs(2),
+        )
+        .expect("set non_existing mode");
+    let absent_meta = discover_live_config_metadata(probe_node)
+        .expect("non_existing .app must succeed with empty compile_env");
+    assert!(absent_meta.compile_env_keys.is_empty());
+
+    assert_eq!(probe_vm.stop_blocking(), ShutdownOutcome::Drained);
 }
