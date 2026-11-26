@@ -33,7 +33,7 @@
 //! of truth for generated reference docs, editor hover text, and
 //! doc-coverage checks.
 //!
-//! This crate reads those attributes straight from source text via
+//! This module reads those attributes straight from source text via
 //! tree-sitter-elixir. It surfaces what is literally written, without
 //! running the Elixir compiler: a `@doc` set dynamically through
 //! `Module.put_attribute/3` at compile time is not visible here, only the
@@ -54,18 +54,13 @@
 //!   `@doc false`; and [`AttributeBody::Other`] for everything else
 //!   (keyword lists, `@spec` signatures, sigils, complex expressions).
 //!
-//! ## Related crates
-//!
-//! - `erly-source` - the tree-sitter parser this crate builds on. It
-//!   supplies `Language::Elixir` and the `ByteRange` span type carried by
-//!   [`DocAttribute`].
-//!
 //! ## Runtime stance and limitations
 //!
 //! Sans-io: no sockets, no runtime, no threads. The input is a `&str` and
-//! the output is owned typed data.
+//! the output is owned typed data, built on `crate::parse(Language::Elixir, ...)`
+//! and carrying [`ByteRange`] spans into the scanned source.
 //!
-//! What this crate does not do:
+//! What this module does not do:
 //!
 //! - Parse Markdown bodies. ExDoc bodies are Markdown; rendering or
 //!   validating them is a caller concern.
@@ -83,8 +78,8 @@ mod scanner;
 mod types;
 
 // `DocAttribute::span` and the sibling span fields are `ByteRange`s into
-// the scanned source, so a caller reading a span needs to be able to
-// name the type without a direct `erly-source` dependency.
+// the scanned source, so a caller reading a span can name the type
+// directly from `erly_source::exdoc`.
 pub use crate::ByteRange;
 
 pub use scanner::{extract_docs, probe};

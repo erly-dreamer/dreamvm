@@ -213,6 +213,56 @@ fn string_body_from_charlist() {
     );
 }
 
+#[test]
+fn string_body_from_charlist_heredoc_strips_delimiters_and_indent() {
+    let src = "@typedoc '''\n  hello\n  world\n  '''";
+    let attrs = extract_docs(src);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::String("hello\nworld\n".to_owned())
+    );
+
+    let empty = "@typedoc '''\n'''";
+    let empty_attrs = extract_docs(empty);
+    assert_eq!(
+        empty_attrs.attributes[0].body,
+        AttributeBody::String(String::new())
+    );
+}
+
+#[test]
+fn heredoc_strips_opening_horizontal_whitespace_and_crlf() {
+    let ws_lf = "@doc \"\"\"   \t\n  hello\n  \"\"\"";
+    assert_eq!(
+        extract_docs(ws_lf).attributes[0].body,
+        AttributeBody::String("hello\n".to_owned())
+    );
+
+    let crlf = "@doc \"\"\"\r\n  hello\r\n  \"\"\"";
+    assert_eq!(
+        extract_docs(crlf).attributes[0].body,
+        AttributeBody::String("hello\r\n".to_owned())
+    );
+
+    let ws_crlf = "@doc \"\"\" \t \r\n  hello\r\n  \"\"\"";
+    assert_eq!(
+        extract_docs(ws_crlf).attributes[0].body,
+        AttributeBody::String("hello\r\n".to_owned())
+    );
+
+    let empty_ws_crlf = "@doc \"\"\" \t \r\n\"\"\"";
+    assert_eq!(
+        extract_docs(empty_ws_crlf).attributes[0].body,
+        AttributeBody::String(String::new())
+    );
+
+    let charlist_crlf = "@typedoc '''  \r\n  hello\r\n  '''";
+    assert_eq!(
+        extract_docs(charlist_crlf).attributes[0].body,
+        AttributeBody::String("hello\r\n".to_owned())
+    );
+}
+
 // ---------------------------------------------------------------------------
 // AttributeBody::Hidden
 // ---------------------------------------------------------------------------

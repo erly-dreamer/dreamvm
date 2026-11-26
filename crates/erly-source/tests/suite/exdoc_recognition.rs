@@ -164,3 +164,64 @@ fn probe_rejects_candidate_spellings_in_comments_and_strings() {
     assert!(!probe("# @doc \"comment\"\nvalue = :ok"));
     assert!(!probe(r#"value = "@moduledoc in a string""#));
 }
+
+#[test]
+fn non_attribute_unary_calls_are_rejected_by_probe_and_extract() {
+    for src in [
+        r#"!doc("hello")"#,
+        r#"not doc("hello")"#,
+        r#"-spec("hello")"#,
+        r#"&moduledoc("hello")"#,
+        r#"~~~typedoc("hello")"#,
+        "@other 1\n!doc(\"hello\")",
+        "@other 1\nnot doc(\"hello\")",
+    ] {
+        assert!(!probe(src), "probe must reject non-attribute unary: {src}");
+        let attrs = extract_docs(src);
+        assert!(
+            attrs.attributes.is_empty(),
+            "extract_docs must reject non-attribute unary {src}: got {:?}",
+            attrs.attributes
+        );
+    }
+}
+
+#[test]
+fn empty_argument_attribute_calls_are_rejected_by_probe_and_extract() {
+    for src in [
+        "@doc()",
+        "@moduledoc()",
+        "@typedoc()",
+        "@spec()",
+        "@doc(\n  # only a comment\n)",
+    ] {
+        assert!(!probe(src), "probe must reject empty call: {src}");
+        let attrs = extract_docs(src);
+        assert!(
+            attrs.attributes.is_empty(),
+            "extract_docs must reject empty call {src}: got {:?}",
+            attrs.attributes
+        );
+    }
+}
+
+#[test]
+fn leading_comment_in_arguments_is_skipped() {
+    let src = "@doc(\n  # comment before body\n  \"real body\"\n)";
+    let attrs = extract_docs(src);
+    assert_eq!(attrs.attributes.len(), 1);
+    assert_eq!(attrs.attributes[0].name, AttributeName::Doc);
+    assert_eq!(
+        attrs.attributes[0].body,
+        erly_source::exdoc::AttributeBody::String("real body".to_owned())
+    );
+
+    let spec_src = "@spec(\n  # comment before signature\n  foo() :: :ok\n)";
+    let spec_attrs = extract_docs(spec_src);
+    assert_eq!(spec_attrs.attributes.len(), 1);
+    assert_eq!(spec_attrs.attributes[0].name, AttributeName::Spec);
+    assert_eq!(
+        spec_attrs.attributes[0].body,
+        erly_source::exdoc::AttributeBody::Other("foo() :: :ok".to_owned())
+    );
+}

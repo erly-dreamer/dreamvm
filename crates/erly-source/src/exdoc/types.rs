@@ -70,11 +70,12 @@ impl AttributeName {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttributeBody {
     /// String-literal argument: `@doc "text"`, `@moduledoc """heredoc"""`,
-    /// `@typedoc 'charlist'`.
+    /// `@typedoc 'charlist'`, `@typedoc '''heredoc'''`.
     ///
     /// Content of the literal with quotation delimiters stripped. Heredocs
-    /// have their leading indentation removed per Elixir's rule (the
-    /// indentation of the closing `"""` is stripped from every line).
+    /// have their opening header and leading indentation removed per
+    /// Elixir's rule (the indentation of the closing `"""` or `'''` is
+    /// stripped from every line).
     ///
     /// Escape sequences (`\n`, `\"`, `\x41`, ...) are NOT processed.
     /// Sigils (`~S"..."`, `~s"..."`) fall through to `Other`.

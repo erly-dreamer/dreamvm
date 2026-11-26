@@ -107,39 +107,37 @@ fn probe_node(node: tree_sitter::Node<'_>, source: &str) -> bool {
     false
 }
 
-/// Quick check: is this `unary_operator` a recognised attribute call?
+/// Quick check: is this `unary_operator` a recognised attribute call with an
+/// extractable argument?
 fn is_recognised_attribute(unary: tree_sitter::Node<'_>, source: &str) -> bool {
-    let Some(call) = first_named_call_child(unary) else {
-        return false;
-    };
-    let Some(ident) = call.named_child(0) else {
-        return false;
-    };
-    if ident.kind() != "identifier" {
-        return false;
-    }
-    let name_text = &source[ident.start_byte()..ident.end_byte()];
-    matches!(name_text, "doc" | "moduledoc" | "typedoc" | "spec")
+    extract_attribute_call(unary, source).is_some()
 }
 
 // ---------------------------------------------------------------------------
 // Attribute extraction
 // ---------------------------------------------------------------------------
 
-/// Attempt to extract a [`DocAttribute`] from a `unary_operator` node.
-///
-/// Returns `None` if the node is not a recognised attribute call (wrong inner
-/// call identifier, missing arguments, etc.).
-fn try_extract_attribute(unary: tree_sitter::Node<'_>, source: &str) -> Option<DocAttribute> {
-    // The unary_operator node must have a `call` named child (after the `@` token).
-    let call = first_named_call_child(unary)?;
-
-    // First named child of the call is the identifier.
-    let ident = call.named_child(0)?;
-    if ident.kind() != "identifier" {
+/// Extract the attribute name and first non-extra argument node from an
+/// `@<name>(...)` `unary_operator` node.
+fn extract_attribute_call<'a>(
+    unary: tree_sitter::Node<'a>,
+    source: &str,
+) -> Option<(AttributeName, tree_sitter::Node<'a>)> {
+    let op = unary.child_by_field_name("operator")?;
+    if op.kind() != "@" {
         return None;
     }
-    let name_text = &source[ident.start_byte()..ident.end_byte()];
+
+    let call = unary.child_by_field_name("operand")?;
+    if call.kind() != "call" {
+        return None;
+    }
+
+    let target = call.child_by_field_name("target")?;
+    if target.kind() != "identifier" {
+        return None;
+    }
+    let name_text = &source[target.start_byte()..target.end_byte()];
     let attr_name = match name_text {
         "doc" => AttributeName::Doc,
         "moduledoc" => AttributeName::Moduledoc,
@@ -148,15 +146,25 @@ fn try_extract_attribute(unary: tree_sitter::Node<'_>, source: &str) -> Option<D
         _ => return None,
     };
 
-    // Second named child of the call is the arguments node.
-    let arguments = call.named_child(1)?;
-    if arguments.kind() != "arguments" {
-        return None;
-    }
+    let mut call_cursor = call.walk();
+    let arguments = call
+        .named_children(&mut call_cursor)
+        .find(|child| !child.is_extra() && child.kind() == "arguments")?;
 
-    // The arguments node contains the actual argument expression as its first
-    // named child.
-    let arg = arguments.named_child(0)?;
+    let mut args_cursor = arguments.walk();
+    let arg = arguments
+        .named_children(&mut args_cursor)
+        .find(|child| !child.is_extra())?;
+
+    Some((attr_name, arg))
+}
+
+/// Attempt to extract a [`DocAttribute`] from a `unary_operator` node.
+///
+/// Returns `None` if the node is not a recognised attribute call (wrong
+/// operator, wrong inner call identifier, missing arguments, etc.).
+fn try_extract_attribute(unary: tree_sitter::Node<'_>, source: &str) -> Option<DocAttribute> {
+    let (attr_name, arg) = extract_attribute_call(unary, source)?;
     let body = classify_argument(arg, source);
 
     let start_line = unary.start_position().row as u32 + 1;
@@ -173,19 +181,6 @@ fn try_extract_attribute(unary: tree_sitter::Node<'_>, source: &str) -> Option<D
         end_line,
         span,
     })
-}
-
-/// The `unary_operator`'s first named child that has kind `"call"`.
-///
-/// The `@` token is an unnamed child; the call is the first (and only) named
-/// child of the `unary_operator`.
-fn first_named_call_child(unary: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    let child = unary.named_child(0)?;
-    if child.kind() == "call" {
-        Some(child)
-    } else {
-        None
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -214,26 +209,21 @@ fn classify_argument(arg: tree_sitter::Node<'_>, source: &str) -> AttributeBody 
 
 /// Extract the inner text of a `string` or `charlist` node.
 ///
-/// For single-line strings: strips the outer delimiter characters and returns
-/// the raw inner bytes (escape sequences remain unprocessed).
+/// For single-line strings and charlists: strips the outer delimiter characters
+/// and returns the raw inner bytes (escape sequences remain unprocessed).
 ///
-/// For triple-quoted heredocs (`"""`): strips the opening and closing `"""`
-/// delimiters, then strips the leading indentation from each line per Elixir's
-/// rule. The indentation of the closing `"""` determines how many leading
-/// spaces are stripped from each content line.
+/// For triple-quoted heredocs (`"""` or `'''`): strips the opening and closing
+/// delimiters, removes the opening header (optional horizontal whitespace plus
+/// `\r\n` or `\n`), then strips the leading indentation from each line per
+/// Elixir's rule. The indentation of the closing delimiter determines how many
+/// leading horizontal-space characters are stripped from each content line.
 ///
 /// The `quoted_content` node's text contains the raw source bytes between the
 /// delimiters, including `\n` escapes as literal two-character sequences.
 fn extract_string_body(string_node: tree_sitter::Node<'_>, source: &str) -> String {
-    // Determine delimiter: `"""` for heredoc, `"` for regular string, `'` for charlist.
-    let raw = &source[string_node.start_byte()..string_node.end_byte()];
-    let is_heredoc = raw.starts_with("\"\"\"");
-
-    // Collect the raw inner bytes between delimiters by taking the text of
-    // ALL children except the opening and closing delimiter tokens.
-    // This preserves escape_sequence bytes as-is (unprocessed), which is what
-    // the scope doc requires.
-    let inner = extract_inner_bytes(string_node, source);
+    // Collect the raw inner bytes between delimiters, preserving escape_sequence
+    // bytes verbatim as documented on `AttributeBody::String`.
+    let (inner, is_heredoc) = extract_inner_bytes(string_node, source);
 
     if is_heredoc {
         strip_heredoc_indent(inner)
@@ -242,31 +232,31 @@ fn extract_string_body(string_node: tree_sitter::Node<'_>, source: &str) -> Stri
     }
 }
 
-/// Collect the source bytes between the opening and closing delimiter tokens,
+/// Collect the source bytes between the opening and closing delimiter tokens
+/// and report whether the node is a triple-quoted heredoc (`"""` or `'''`),
 /// preserving escape sequences as raw text.
-///
-/// The `string` or `charlist` node's children are:
-///   - opening delimiter token (unnamed, e.g. `"`, `"""`, `'`)
-///   - zero or more `quoted_content` and `escape_sequence` named children
-///   - closing delimiter token (unnamed)
-///
-/// We take the whole node's source bytes, then strip exactly the opening
-/// delimiter length from the front and closing delimiter length from the back.
-fn extract_inner_bytes<'a>(string_node: tree_sitter::Node<'_>, source: &'a str) -> &'a str {
-    let raw = &source[string_node.start_byte()..string_node.end_byte()];
+fn extract_inner_bytes<'a>(string_node: tree_sitter::Node<'_>, source: &'a str) -> (&'a str, bool) {
+    if let (Some(open), Some(close)) = (
+        string_node.child_by_field_name("quoted_start"),
+        string_node.child_by_field_name("quoted_end"),
+    ) {
+        let open_text = &source[open.start_byte()..open.end_byte()];
+        let is_heredoc = matches!(open_text, "\"\"\"" | "'''");
+        let start = open.end_byte();
+        let end = close.start_byte();
+        if start <= end && end <= source.len() {
+            return (&source[start..end], is_heredoc);
+        }
+    }
 
-    // Determine delimiter widths. Both single-quoted charlist and double-quoted
-    // string use width 1; triple-quoted heredoc uses width 3.
-    let (open_len, close_len) = if raw.starts_with("\"\"\"") {
-        (3usize, 3usize)
-    } else {
-        (1, 1)
-    };
+    let raw = &source[string_node.start_byte()..string_node.end_byte()];
+    let is_heredoc = raw.starts_with("\"\"\"") || raw.starts_with("'''");
+    let (open_len, close_len) = if is_heredoc { (3usize, 3usize) } else { (1, 1) };
 
     if raw.len() < open_len + close_len {
-        return "";
+        return ("", is_heredoc);
     }
-    &raw[open_len..raw.len() - close_len]
+    (&raw[open_len..raw.len() - close_len], is_heredoc)
 }
 
 /// Count the number of leading horizontal-space characters (`' '` or `'\t'`)
@@ -320,13 +310,26 @@ fn trim_space_into(line: &str, count: usize, has_newline: bool, out: &mut String
     }
 }
 
+/// Remove the opening heredoc header (`[' ' | '\t']* ("\r\n" | "\n")`) if
+/// present, matching `elixir_tokenizer.erl`'s heredoc opening header rule.
+fn strip_opening_heredoc_header(s: &str) -> &str {
+    let after_ws = s.trim_start_matches([' ', '\t']);
+    if let Some(rest) = after_ws.strip_prefix("\r\n") {
+        rest
+    } else if let Some(rest) = after_ws.strip_prefix('\n') {
+        rest
+    } else {
+        s
+    }
+}
+
 /// Strip heredoc leading indentation per Elixir's rule.
 ///
 /// The raw inner bytes for a heredoc are:
 ///   `"\n  content line 1\n  content line 2\n  "`
 ///
 /// The portion after the final `'\n'` is the indent-only line (spaces before
-/// the closing `"""`). Its character count is the indent level.
+/// the closing `"""` or `'''`). Its character count is the indent level.
 ///
 /// Algorithm (mirrors `elixir_tokenizer.erl` bin_heredoc + trim_space):
 /// 1. Split at the last `'\n'`: the content is everything up to AND INCLUDING
@@ -334,7 +337,7 @@ fn trim_space_into(line: &str, count: usize, has_newline: bool, out: &mut String
 ///    The closing indent follows after it.
 /// 2. Count horizontal-space characters in the closing indent (`indent_count`).
 ///    Tabs and spaces are interchangeable per `elixir_tokenizer.hrl:21`.
-/// 3. Strip the leading `'\n'` (the one immediately after the opening `"""`).
+/// 3. Strip the opening header (optional horizontal space + `\r\n` or `\n`).
 /// 4. For each line, apply `trim_space` up to `indent_count` chars: consume
 ///    horizontal space, stop at non-space or end-of-content. Blank lines with
 ///    partial indentation get the partial stripped down to the newline.
@@ -359,10 +362,8 @@ fn strip_heredoc_indent(inner: &str) -> String {
     // Content = everything up to and INCLUDING the last '\n'.
     let content_with_leading_nl = &inner[..=last_nl];
 
-    // Drop the leading '\n' (the one after the opening `"""`).
-    let content = content_with_leading_nl
-        .strip_prefix('\n')
-        .unwrap_or(content_with_leading_nl);
+    // Drop the opening header (horizontal spaces/tabs + CRLF/LF after `"""` or `'''`).
+    let content = strip_opening_heredoc_header(content_with_leading_nl);
 
     if indent_count == 0 {
         // No indentation to strip.
@@ -406,8 +407,8 @@ fn classify_boolean(boolean_node: tree_sitter::Node<'_>, source: &str) -> Attrib
 
 /// Classify an `atom` node: `:false` -> `Hidden`, anything else -> `Other`.
 ///
-/// The scope doc specifies: `@doc :false` (explicit colon form) also maps to
-/// `Hidden`. All other atom literals fall through to `Other`.
+/// `AttributeBody::Hidden` specifies: `@doc :false` (explicit colon form) also
+/// maps to `Hidden`. All other atom literals fall through to `Other`.
 fn classify_atom(atom_node: tree_sitter::Node<'_>, source: &str) -> AttributeBody {
     let text = &source[atom_node.start_byte()..atom_node.end_byte()];
     if text == ":false" {
