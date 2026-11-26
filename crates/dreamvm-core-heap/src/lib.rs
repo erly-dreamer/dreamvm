@@ -57,9 +57,12 @@ pub mod clock {
         static VIRTUAL_LAST_NOW_US: Cell<i64> = const { Cell::new(0) };
     }
 
-    /// RAII guard restoring the previous virtual-clock state on drop.
+    /// Thread-bound (`!Send`, `!Sync`) RAII guard restoring the originating thread's
+    /// previous virtual-clock state on drop. Nested guards on the same thread must unwind
+    /// in LIFO order.
     pub struct VirtualClockGuard {
         prev: Option<u64>,
+        _not_send: core::marker::PhantomData<*const ()>,
     }
 
     impl Drop for VirtualClockGuard {
@@ -79,7 +82,10 @@ pub mod clock {
             }
             old
         });
-        VirtualClockGuard { prev }
+        VirtualClockGuard {
+            prev,
+            _not_send: core::marker::PhantomData,
+        }
     }
 
     /// Updates the current thread's active virtual clock when already inside [`enter_virtual_clock_ns`].
@@ -103,10 +109,15 @@ pub mod clock {
     pub enum ClockRealmMode {
         /// Direct host OS monotonic + wall clock (`TrustedNode` default).
         Host,
-        /// Quantizes both monotonic and system time to `quantum_ns` (`>= 1_000` ns) to
-        /// mitigate Spectre/cache-timing microarchitectural side channels in untrusted isolates.
+        /// Quantizes both monotonic and system time to `quantum_ns` to mitigate
+        /// Spectre/cache-timing microarchitectural side channels in untrusted isolates.
+        /// Raw non-positive `quantum_ns` values (`<= 0`) are clamped to `1` ns at read time;
+        /// prefer [`ClockEntropyRealm::coarsened`] to enforce a `>= 1_000` ns microsecond floor
+        /// with saturating conversion.
         Coarsened { quantum_ns: i64 },
         /// Fully deterministic simulated clock (`0` host clock reads).
+        /// Callers constructing this variant directly should pass a non-negative `step_ns`
+        /// for monotonic progression.
         DeterministicSim {
             current_ns: Arc<AtomicI64>,
             epoch_offset_ns: i64,
@@ -142,11 +153,13 @@ pub mod clock {
             }
         }
 
-        /// Coarsened host clock (`quantum_us >= 1`, e.g. `100 µs` default for `SandboxedIsolate`)
-        /// paired with host OS CSPRNG entropy.
+        /// Coarsened host clock (`quantum_us >= 1`, e.g. `100 µs` default for `SandboxedIsolate`),
+        /// saturating `quantum_us` into `1_000..=i64::MAX` ns, paired with host OS CSPRNG entropy.
         #[must_use]
         pub fn coarsened(quantum_us: u64) -> Self {
-            let q_ns = (quantum_us.max(1) as i64).saturating_mul(1_000);
+            let q_ns = i64::try_from(quantum_us.max(1))
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000);
             Self {
                 clock: ClockRealmMode::Coarsened { quantum_ns: q_ns },
                 entropy: EntropyRealmMode::HostOsRng,
@@ -407,6 +420,60 @@ pub mod clock {
             {
                 Ok(_) => return next,
                 Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        trait IsNotSend {
+            const IS_SEND: bool = false;
+        }
+        struct CheckSend<T: ?Sized>(core::marker::PhantomData<T>);
+        impl<T: ?Sized> IsNotSend for CheckSend<T> {}
+        impl<T: Send + ?Sized> CheckSend<T> {
+            const IS_SEND: bool = true;
+        }
+
+        #[test]
+        fn virtual_clock_guard_is_thread_bound_and_restores_nested_scopes() {
+            const { assert!(CheckSend::<u64>::IS_SEND) };
+            const { assert!(!CheckSend::<VirtualClockGuard>::IS_SEND) };
+            assert!(!is_virtual_clock_active());
+            {
+                let _outer = enter_virtual_clock_ns(1_000);
+                assert!(is_virtual_clock_active());
+                assert_eq!(elapsed_monotonic_ns(), 1_000);
+                {
+                    let _inner = enter_virtual_clock_ns(5_000);
+                    assert_eq!(elapsed_monotonic_ns(), 5_000);
+                }
+                assert_eq!(elapsed_monotonic_ns(), 1_000);
+            }
+            assert!(!is_virtual_clock_active());
+        }
+
+        #[test]
+        fn coarsened_clock_saturates_large_unsigned_quanta() {
+            let cases = [
+                (0u64, 1_000i64),
+                (1u64, 1_000i64),
+                (100u64, 100_000i64),
+                (i64::MAX as u64, i64::MAX),
+                ((i64::MAX as u64) + 1, i64::MAX),
+                (u64::MAX, i64::MAX),
+            ];
+            for (quantum_us, expected_ns) in cases {
+                let realm = ClockEntropyRealm::coarsened(quantum_us);
+                match realm.clock {
+                    ClockRealmMode::Coarsened { quantum_ns } => {
+                        assert_eq!(quantum_ns, expected_ns, "quantum_us={quantum_us}");
+                        assert!(quantum_ns >= 1_000);
+                    }
+                    other => panic!("expected Coarsened, got {other:?}"),
+                }
             }
         }
     }
