@@ -23,6 +23,51 @@ use crate::core_engine::{
     build_core_vm_from_boot_snapshot, install_core_vm_subsystems,
 };
 
+const ERROR_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn abort_and_join_task(
+    runtime: &tokio::runtime::Runtime,
+    handle: Option<tokio::task::JoinHandle<()>>,
+) {
+    if let Some(handle) = handle {
+        handle.abort();
+        let _ = runtime.block_on(handle);
+    }
+}
+
+struct ForegroundTasks<'a> {
+    readiness: tokio::task::JoinHandle<()>,
+    jit_grace: Option<tokio::task::JoinHandle<()>>,
+    health_ready: &'a ReadyFlag,
+    health_listener: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Runs the blocking foreground VM wait and unconditionally executes terminal
+/// daemon teardown (aborting background tasks, clearing `/readyz`, emitting
+/// `STOPPING=1`, running the shutdown drain, and stopping the health listener)
+/// whether the wait returns `Ok` or `Err`.
+fn run_foreground_wait_with_teardown<C, W, S>(
+    runtime: &tokio::runtime::Runtime,
+    ctx: &mut C,
+    tasks: ForegroundTasks<'_>,
+    wait: W,
+    on_stopping: S,
+) -> Result<Option<i32>, DaemonError>
+where
+    W: FnOnce(&mut C) -> Result<Option<i32>, DaemonError>,
+    S: FnOnce(&mut C, &Result<Option<i32>, DaemonError>),
+{
+    let wait_result = wait(ctx);
+    tasks.health_ready.set_not_ready();
+    abort_and_join_task(runtime, Some(tasks.readiness));
+    abort_and_join_task(runtime, tasks.jit_grace);
+    tasks.health_ready.set_not_ready();
+    sd_notify_stopping();
+    on_stopping(ctx, &wait_result);
+    abort_and_join_task(runtime, tasks.health_listener);
+    wait_result
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_node_on_core_vm(
     runtime: tokio::runtime::Runtime,
@@ -48,7 +93,7 @@ pub(super) fn run_node_on_core_vm(
                 mode,
             );
             if result.is_err() {
-                std::mem::forget(runtime);
+                runtime.shutdown_timeout(ERROR_RUNTIME_SHUTDOWN_TIMEOUT);
             } else {
                 drop(runtime);
             }
@@ -461,12 +506,22 @@ fn run_core_node_inner(
     }
     boot_args.splice(0..0, code_server_path_groups(&config.code_paths, &bundle));
 
+    let seeds: Vec<NodeName> = config
+        .cluster
+        .seed_nodes
+        .iter()
+        .map(|name| {
+            NodeName::parse(name)
+                .map_err(|e| DaemonError::usage(format!("invalid cluster seed node {name:?}: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     let health_ready = ReadyFlag::new();
-    if config.health.enabled
+    let health_listener = if config.health.enabled
         && let Some(bind_addr) = config.health.bind
     {
         let ready_clone = health_ready.clone();
-        tokio_handle.spawn(async move {
+        let handle = tokio_handle.spawn(async move {
             if let Err(e) = serve_health_probe(bind_addr, ready_clone, None).await {
                 tracing::warn!(
                     bind = %bind_addr,
@@ -476,7 +531,10 @@ fn run_core_node_inner(
             }
         });
         daemon_note!("dreamvm daemon: health probe binding on {bind_addr}");
-    }
+        Some(handle)
+    } else {
+        None
+    };
 
     set_undelivered_sigterm(UndeliveredSigterm::CancelBoot);
 
@@ -515,19 +573,12 @@ fn run_core_node_inner(
                 && effective_vm_args.is_none()
                 && config.code_paths.is_empty(),
         );
-        vm.boot_through_init(&boot_args)
-            .map_err(|e| DaemonError::load(format!("boot: {e}")))?;
+        if let Err(e) = vm.boot_through_init(&boot_args) {
+            abort_and_join_task(runtime, health_listener);
+            return Err(DaemonError::load(format!("boot: {e}")));
+        }
     }
 
-    let seeds: Vec<NodeName> = config
-        .cluster
-        .seed_nodes
-        .iter()
-        .map(|name| {
-            NodeName::parse(name)
-                .map_err(|e| DaemonError::usage(format!("invalid cluster seed node {name:?}: {e}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     if config.node.is_none() {
         if std::env::var("RELEASE_DISTRIBUTION").as_deref() == Ok("none") {
             daemon_enote!("note: RELEASE_DISTRIBUTION=none -- running non-distributed");
@@ -554,7 +605,7 @@ fn run_core_node_inner(
     // Readiness follows OTP's boot: `dreamvm_boot` records when its applications run and
     // `init` reports `started`. Boot lasts until then, kernel's `erl_signal_server` included.
     let boot_code_server = vm.code_server();
-    if let Some(grace) = jit_startup_grace {
+    let jit_grace_task = jit_startup_grace.map(|grace| {
         let grace_cs = Arc::clone(&boot_code_server);
         tokio_handle.spawn(async move {
             for _ in 0..30 {
@@ -564,10 +615,11 @@ fn run_core_node_inner(
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             grace.store(false, std::sync::atomic::Ordering::Release);
-        });
-    }
+        })
+    });
     #[cfg(feature = "distribution")]
     let node_hooks = Arc::clone(&hooks.node);
+    let readiness_flag = health_ready.clone();
     let readiness = tokio_handle.spawn(async move {
         while !boot_code_server.boot_started() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -593,7 +645,7 @@ fn run_core_node_inner(
         #[cfg(not(feature = "distribution"))]
         let _ = &seeds;
         set_undelivered_sigterm(served_sigterm);
-        health_ready.set_ready();
+        readiness_flag.set_ready();
         sd_notify_ready();
         tokio::time::sleep(Duration::from_millis(500)).await;
         boot_code_server.clear_prelowered_modules();
@@ -611,38 +663,50 @@ fn run_core_node_inner(
         }
     });
 
-    let halt_res = vm
-        .park_daemon_until_halt_or_stop(&stop_flag)
-        .map_err(|e| DaemonError::load(e.to_string()))?;
-    readiness.abort();
-    sd_notify_stopping();
-    drop(interrupt);
-
-    let exit_code = match halt_res {
-        Some(code) => halt_code_for_exit(&vm, code),
-        None => EXIT_SUCCESS,
-    };
-
-    #[cfg(feature = "distribution")]
-    if let Some(embedded) = runtime.block_on(hooks.node.finish_shutdown()) {
-        let epmd_shutdown_note = if embedded {
-            " + embedded EPMD stopped"
-        } else {
-            ""
-        };
-        let shutdown_msg = if config.dist.erl_dist_port.is_some() {
-            "dreamvm daemon: shutdown complete (peers closed)".to_owned()
-        } else {
-            format!(
-                "dreamvm daemon: shutdown complete (EPMD unregistered, peers closed{epmd_shutdown_note})"
-            )
-        };
-        daemon_note!("{shutdown_msg}");
-    } else {
-        daemon_note!("dreamvm daemon: shutdown complete");
-    }
-    #[cfg(not(feature = "distribution"))]
-    daemon_note!("dreamvm daemon: shutdown complete");
+    let mut exit_code = EXIT_SUCCESS;
+    let _ = run_foreground_wait_with_teardown(
+        runtime,
+        &mut vm,
+        ForegroundTasks {
+            readiness,
+            jit_grace: jit_grace_task,
+            health_ready: &health_ready,
+            health_listener,
+        },
+        |vm| {
+            vm.park_daemon_until_halt_or_stop(&stop_flag)
+                .map_err(|e| DaemonError::load(e.to_string()))
+        },
+        |vm, res| {
+            drop(interrupt);
+            if let Ok(halt_res) = res {
+                exit_code = match halt_res {
+                    Some(code) => halt_code_for_exit(vm, *code),
+                    None => EXIT_SUCCESS,
+                };
+            }
+            #[cfg(feature = "distribution")]
+            if let Some(embedded) = runtime.block_on(hooks.node.finish_shutdown()) {
+                let epmd_shutdown_note = if embedded {
+                    " + embedded EPMD stopped"
+                } else {
+                    ""
+                };
+                let shutdown_msg = if config.dist.erl_dist_port.is_some() {
+                    "dreamvm daemon: shutdown complete (peers closed)".to_owned()
+                } else {
+                    format!(
+                        "dreamvm daemon: shutdown complete (EPMD unregistered, peers closed{epmd_shutdown_note})"
+                    )
+                };
+                daemon_note!("{shutdown_msg}");
+            } else {
+                daemon_note!("dreamvm daemon: shutdown complete");
+            }
+            #[cfg(not(feature = "distribution"))]
+            daemon_note!("dreamvm daemon: shutdown complete");
+        },
+    )?;
 
     Ok(exit_code)
 }
@@ -2236,4 +2300,142 @@ pub(crate) fn halt_code_for_exit(vm: &CoreVm, code: i32) -> u8 {
         write_halt_crashdump(&slogan);
     }
     if code < 0 { 1 } else { code as u8 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn run_node_on_core_vm_shuts_down_runtime_tasks_on_error() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let dropped = Arc::new(AtomicBool::new(false));
+        let sentinel = DropFlag(Arc::clone(&dropped));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_clone = Arc::clone(&started);
+        runtime.spawn(async move {
+            let _sentinel = sentinel;
+            started_clone.notify_one();
+            std::future::pending::<()>().await;
+        });
+        runtime.block_on(started.notified());
+
+        let config = VmConfig {
+            node: Some("bad@127.0.0.1".to_owned()),
+            node_name_mode: NodeNameMode::Short,
+            ..VmConfig::default()
+        };
+        let err = run_node_on_core_vm(
+            runtime,
+            DaemonArgs::default(),
+            DaemonLaunchState::default(),
+            config,
+            None,
+            RuntimeBundle::minimal(dreamvm_core_code::ApplicationBundle::default()),
+            CoreEngineMode::Interp,
+        )
+        .expect_err("short node name with dotted host must fail before boot");
+        assert_eq!(err.code, EXIT_EXCEPTION);
+
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "run_node_on_core_vm error path must shut down the Tokio runtime instead of leaking it"
+        );
+    }
+
+    #[test]
+    fn run_foreground_wait_with_teardown_clears_readiness_runs_stopping_and_stops_listener_on_error()
+     {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let health_ready = ReadyFlag::new();
+        health_ready.set_ready();
+
+        let readiness_dropped = Arc::new(AtomicBool::new(false));
+        let readiness_sentinel = DropFlag(Arc::clone(&readiness_dropped));
+        let readiness = runtime.spawn(async move {
+            let _s = readiness_sentinel;
+            std::future::pending::<()>().await;
+        });
+
+        let jit_grace_dropped = Arc::new(AtomicBool::new(false));
+        let jit_grace_sentinel = DropFlag(Arc::clone(&jit_grace_dropped));
+        let jit_grace = Some(runtime.spawn(async move {
+            let _s = jit_grace_sentinel;
+            std::future::pending::<()>().await;
+        }));
+
+        let listener_dropped = Arc::new(AtomicBool::new(false));
+        let listener_sentinel = DropFlag(Arc::clone(&listener_dropped));
+        let health_listener = Some(runtime.spawn(async move {
+            let _s = listener_sentinel;
+            std::future::pending::<()>().await;
+        }));
+
+        let mut stopping_called = false;
+        let mut stopping_saw_ready = Some(true);
+        let mut listener_still_live_during_stopping = None;
+        let mut ctx = ();
+        let outcome = run_foreground_wait_with_teardown(
+            &runtime,
+            &mut ctx,
+            ForegroundTasks {
+                readiness,
+                jit_grace,
+                health_ready: &health_ready,
+                health_listener,
+            },
+            |_| Err(DaemonError::load("jit wait failure")),
+            |_, _| {
+                stopping_called = true;
+                stopping_saw_ready = Some(health_ready.is_ready());
+                listener_still_live_during_stopping =
+                    Some(!listener_dropped.load(Ordering::Acquire));
+            },
+        );
+
+        let err = outcome.expect_err("wait error must propagate after teardown");
+        assert_eq!(err.code, EXIT_LOAD_ERROR);
+        assert!(
+            stopping_called,
+            "stopping drain must run even on wait error"
+        );
+        assert_eq!(
+            stopping_saw_ready,
+            Some(false),
+            "readiness must be cleared before shutdown drain"
+        );
+        assert_eq!(
+            listener_still_live_during_stopping,
+            Some(true),
+            "health listener stays alive during stopping drain and is stopped right after"
+        );
+        assert!(
+            readiness_dropped.load(Ordering::Acquire),
+            "readiness task must be stopped on wait error"
+        );
+        assert!(
+            jit_grace_dropped.load(Ordering::Acquire),
+            "jit grace task must be stopped on wait error"
+        );
+        assert!(
+            listener_dropped.load(Ordering::Acquire),
+            "health listener task must be stopped at terminal boundary"
+        );
+    }
 }

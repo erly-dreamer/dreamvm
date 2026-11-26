@@ -541,6 +541,10 @@ pub(super) fn sd_notify_send(socket_path: &str, payload: &[u8], label: &str) {
             return;
         }
     };
+    if let Err(e) = sock.set_nonblocking(true) {
+        tracing::warn!("sd_notify: cannot set Unix datagram socket nonblocking: {e}");
+        return;
+    }
     let result = if let Some(name) = socket_path.strip_prefix('@') {
         #[cfg(target_os = "linux")]
         {

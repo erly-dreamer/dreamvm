@@ -192,7 +192,7 @@ zero value fails startup. Omitting both writes to a single unbounded file.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `health_bind` | `"host:port"` string | disabled | Enables the HTTP probe listener (`GET /healthz` returns `200` once bound; `GET /readyz` returns `503` during boot and `200` once `start_apps` and distribution readiness complete). Overridden by `--healthz-addr` and `DREAM_HEALTH_BIND`. |
+| `health_bind` | `"host:port"` string | disabled | Enables the HTTP probe listener (`GET /healthz` returns `200` once bound; `GET /readyz` returns `503` during boot, `200` once `start_apps` and distribution readiness complete, and `503` again during shutdown). Overridden by `--healthz-addr` and `DREAM_HEALTH_BIND`. |
 | `flight_ring_events` | `0` or power of two | `65536` | Per-scheduler flight-recorder ring buffer event count (`0` disables recording). |
 | `shadow_stack_on_crash` | boolean | `true` | Automatically arm tail-call shadow-stack recording on crash fingerprints. |
 | `crashdump` | table (`[observability.crashdump]`) | enabled (`"both"`) | Crashdump settings (see below). |

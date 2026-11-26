@@ -674,32 +674,8 @@ fn run_inner(
         );
     }
 
-    let panic_dump_path = config.crashdump.path.clone();
-    let panic_dump_seconds = config.crashdump.dump_seconds;
-    let panic_dump_format = config.crashdump.format;
     let panic_capture = Arc::new(PanicCapture::default());
-    let hook_capture = Arc::clone(&panic_capture);
-    std::panic::set_hook(Box::new(move |info| {
-        let payload = info
-            .payload()
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
-            .unwrap_or("<non-string panic payload>");
-        let Some(reason) = daemon_crash_reason(payload) else {
-            return;
-        };
-        let location = info.location().map(|l| format!("{l}")).unwrap_or_default();
-        eprintln!("dreamvm daemon: PANIC at {location}: {reason}");
-
-        write_crashdump_now(
-            &reason,
-            hook_capture.logging_backend.get().map(Arc::as_ref),
-            panic_dump_path.as_deref(),
-            panic_dump_seconds,
-            panic_dump_format,
-        );
-    }));
+    install_fatal_panic_hook(&config.crashdump, Arc::clone(&panic_capture));
 
     install_oom_hook(
         config.crashdump.path.as_deref(),
@@ -760,4 +736,144 @@ fn run_inner(
         bundle,
         crate::core_engine::default_engine_mode(),
     )
+}
+
+fn install_fatal_panic_hook(
+    crashdump: &dreamvm_host_runtime::config::CrashdumpConfig,
+    hook_capture: Arc<PanicCapture>,
+) {
+    let panic_dump_enabled = crashdump.enabled;
+    let panic_dump_path = crashdump.path.clone();
+    let panic_dump_seconds = crashdump.dump_seconds;
+    let panic_dump_format = crashdump.format;
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("<non-string panic payload>");
+        let Some(reason) = daemon_crash_reason(payload) else {
+            return;
+        };
+        let location = info.location().map(|l| format!("{l}")).unwrap_or_default();
+        eprintln!("dreamvm daemon: PANIC at {location}: {reason}");
+
+        if panic_dump_enabled {
+            write_crashdump_now(
+                &reason,
+                hook_capture.logging_backend.get().map(Arc::as_ref),
+                panic_dump_path.as_deref(),
+                panic_dump_seconds,
+                panic_dump_format,
+            );
+        }
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CRASHDUMP_HOOK_CHILD_CASE_ENV: &str = "DREAM_RUNNER_TEST_CRASHDUMP_HOOK_CASE";
+    const CRASHDUMP_HOOK_CHILD_TOML_ENV: &str = "DREAM_RUNNER_TEST_CRASHDUMP_HOOK_TOML";
+
+    fn run_crashdump_hook_probe_subprocess(case: &str, cfg_path: &std::path::Path) {
+        let output = std::process::Command::new(std::env::current_exe().expect("current test exe"))
+            .args([
+                "--exact",
+                "daemon_cmd::tests::installed_fatal_panic_hook_honors_resolved_crashdump_enabled",
+                "--nocapture",
+            ])
+            .env_remove("ERL_CRASH_DUMP")
+            .env(CRASHDUMP_HOOK_CHILD_CASE_ENV, case)
+            .env(CRASHDUMP_HOOK_CHILD_TOML_ENV, cfg_path)
+            .output()
+            .expect("spawn crashdump hook probe subprocess");
+        assert!(
+            output.status.success(),
+            "crashdump hook subprocess ({case}) failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn installed_fatal_panic_hook_honors_resolved_crashdump_enabled() {
+        if let Ok(case) = std::env::var(CRASHDUMP_HOOK_CHILD_CASE_ENV) {
+            let cfg_path = std::path::PathBuf::from(
+                std::env::var_os(CRASHDUMP_HOOK_CHILD_TOML_ENV).expect("child toml path"),
+            );
+            let args = DaemonArgs {
+                config: Some(cfg_path),
+                check: true,
+                ..DaemonArgs::default()
+            };
+            assert_eq!(
+                run_inner(
+                    args,
+                    DaemonLaunchState::default(),
+                    RuntimeBundle::minimal(dreamvm_core_code::ApplicationBundle::default()),
+                )
+                .expect("daemon --check in crashdump hook child"),
+                EXIT_SUCCESS
+            );
+            let _ = std::panic::catch_unwind(|| panic!("fatal crashdump probe ({case})"));
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let disabled_dump = dir.path().join("disabled.dump.cbor");
+        let disabled_cfg = dir.path().join("disabled.toml");
+        std::fs::write(
+            &disabled_cfg,
+            format!(
+                "[observability.crashdump]\nenabled = false\nformat = \"cbor\"\npath = {:?}\n",
+                disabled_dump
+            ),
+        )
+        .expect("write disabled dream.toml");
+        run_crashdump_hook_probe_subprocess("disabled", &disabled_cfg);
+        assert!(
+            !disabled_dump.exists(),
+            "installed fatal panic hook must not create crashdump when crashdump.enabled = false"
+        );
+
+        let enabled_dump = dir.path().join("enabled.dump.cbor");
+        let enabled_cfg = dir.path().join("enabled.toml");
+        std::fs::write(
+            &enabled_cfg,
+            format!(
+                "[observability.crashdump]\nenabled = true\nformat = \"cbor\"\npath = {:?}\n",
+                enabled_dump
+            ),
+        )
+        .expect("write enabled dream.toml");
+        run_crashdump_hook_probe_subprocess("enabled", &enabled_cfg);
+        assert!(
+            enabled_dump.exists(),
+            "installed fatal panic hook must create crashdump when crashdump.enabled = true"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sd_notify_send_does_not_block_when_receiver_queue_is_full() {
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("notify.sock");
+        let receiver = UnixDatagram::bind(&sock_path).expect("bind notify receiver");
+        let filler = UnixDatagram::unbound().expect("unbound filler");
+        filler
+            .set_nonblocking(true)
+            .expect("set filler nonblocking");
+        let chunk = [b'x'; 2048];
+        while filler.send_to(&chunk, &sock_path).is_ok() {}
+
+        signals::sd_notify_send(&sock_path.to_string_lossy(), b"READY=1\n", "READY=1");
+        drop(receiver);
+    }
 }

@@ -14,7 +14,9 @@
 //!   Service Unavailable + body `"not ready"` when it is not. Readiness is
 //!   signalled by the daemon calling [`ReadyFlag::set_ready`] after all
 //!   `start_apps` have been started (or after boot completes when no
-//!   `start_apps` are configured). The probe stays at 503 until that call.
+//!   `start_apps` are configured), and cleared with [`ReadyFlag::set_not_ready`]
+//!   when explicit daemon shutdown begins. The probe stays at 503 before boot
+//!   completes and again during shutdown.
 //!
 //! # Design
 //!
@@ -30,7 +32,8 @@
 //!
 //! # Readiness contract
 //!
-//! The daemon calls [`ReadyFlag::set_ready`] once. The flag is a
+//! The daemon calls [`ReadyFlag::set_ready`] once boot completes and
+//! [`ReadyFlag::set_not_ready`] when shutdown starts. The flag is a
 //! `std::sync::Arc<AtomicBool>` so it crosses async task boundaries without
 //! requiring a lock.
 
@@ -48,11 +51,11 @@ use crate::accounted_future::AccountedFuture;
 // ReadyFlag
 // ---------------------------------------------------------------------------
 
-/// A one-shot readiness flag shared between the daemon and the probe server.
+/// A readiness flag shared between the daemon and the probe server.
 ///
-/// The daemon calls [`ReadyFlag::set_ready`] once, after all applications
-/// have started. The probe server polls [`ReadyFlag::is_ready`] on each
-/// incoming request.
+/// The daemon calls [`ReadyFlag::set_ready`] once all applications have
+/// started, and [`ReadyFlag::set_not_ready`] when explicit shutdown begins.
+/// The probe server polls [`ReadyFlag::is_ready`] on each incoming request.
 #[derive(Clone)]
 pub struct ReadyFlag(Arc<AtomicBool>);
 
@@ -67,6 +70,12 @@ impl ReadyFlag {
     /// Idempotent: calling more than once is safe (the flag is already set).
     pub fn set_ready(&self) {
         self.0.store(true, Ordering::Release);
+    }
+
+    /// Mark the VM as not ready (for example during shutdown). Subsequent
+    /// `/readyz` requests will return 503.
+    pub fn set_not_ready(&self) {
+        self.0.store(false, Ordering::Release);
     }
 
     /// Returns `true` when the VM has been marked ready.
@@ -310,5 +319,20 @@ mod tests {
         assert!(!clone.is_ready());
         flag.set_ready();
         assert!(clone.is_ready(), "cloned flag must see the state change");
+        flag.set_not_ready();
+        assert!(!clone.is_ready(), "cloned flag must observe clearing");
+    }
+
+    #[tokio::test]
+    async fn readyz_returns_503_after_set_not_ready() {
+        let (addr, ready) = start_probe().await;
+        ready.set_ready();
+        let (status, _) = get(addr, "/readyz").await;
+        assert_eq!(status, 200);
+
+        ready.set_not_ready();
+        let (status, body) = get(addr, "/readyz").await;
+        assert_eq!(status, 503, "/readyz must return 503 once cleared");
+        assert!(body.contains("not ready"));
     }
 }
