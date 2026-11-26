@@ -2369,8 +2369,11 @@ impl<'a> LowerCtx<'a> {
 
             "update_record" => {
                 // args: [hint_atom, size_u, src, dst, {list, [offset_1based, val, ...]}].
-                // The compiler-emitted size is validator-established metadata the
-                // engines never read: both read the source tuple's actual shape.
+                // `Size` is `u` per OTP's `genop.tab`. The engines read the
+                // source tuple's actual shape, so the descriptor keeps no
+                // size, but the loader validates the command grammar: every
+                // update offset must name a field of a `Size`-tuple.
+                let size = extract_u32(args.get(1), op, "size")?;
                 let src = self.lower_src_op(args.get(2), op)?;
                 let dst = self.lower_dst_reg(args.get(3), op)?;
                 let Some(Operand::List(items)) = args.get(4) else {
@@ -2382,6 +2385,12 @@ impl<'a> LowerCtx<'a> {
                 let mut updates = Vec::with_capacity(items.len() / 2);
                 for [off_op, val_item] in operand_pairs(items, op)? {
                     let offset_1based = extract_u32(Some(off_op), op, "offset")?;
+                    if offset_1based == 0 || offset_1based > size {
+                        return Err(BeamLoadError::MalformedOperand {
+                            op,
+                            detail: "update offset outside the record size",
+                        });
+                    }
                     let val_op = self.lower_operand_ref(val_item, op)?;
                     updates.push((offset_1based, val_op));
                 }
@@ -4615,6 +4624,51 @@ mod tests {
             ctx.bif_sites[0].live, 255,
             "live 257 saturates to the field maximum instead of wrapping to 1"
         );
+    }
+
+    #[test]
+    fn update_record_rejects_non_unsigned_size_and_out_of_range_offsets() {
+        let atoms = AtomTable::with_bootstrap();
+        let labels = HashMap::new();
+        let update_record = |size: Operand, offsets: &[u32]| {
+            let mut ctx = LowerCtx::new(0, &atoms, &labels);
+            let items = offsets
+                .iter()
+                .flat_map(|&off| [Operand::U(u64::from(off)), Operand::XReg(2)])
+                .collect();
+            ctx.lower_one(
+                &instruction(
+                    "update_record",
+                    vec![
+                        Operand::Atom(Some(erly_symbols::Atom::from_utf8(b"reuse").unwrap())),
+                        size,
+                        Operand::XReg(0),
+                        Operand::XReg(1),
+                        Operand::List(items),
+                    ],
+                ),
+                0,
+                None,
+            )
+        };
+        // `Size` is typed `u` per OTP's `genop.tab`: an atom is malformed.
+        assert!(matches!(
+            update_record(
+                Operand::Atom(Some(erly_symbols::Atom::from_utf8(b"two").unwrap())),
+                &[1]
+            ),
+            Err(BeamLoadError::MalformedOperand { detail: "size", .. })
+        ));
+        // Every update offset must name a field of a `Size`-tuple.
+        assert!(matches!(
+            update_record(Operand::U(2), &[0]),
+            Err(BeamLoadError::MalformedOperand { .. })
+        ));
+        assert!(matches!(
+            update_record(Operand::U(2), &[3]),
+            Err(BeamLoadError::MalformedOperand { .. })
+        ));
+        assert!(update_record(Operand::U(2), &[1, 2]).is_ok());
     }
 
     #[test]
