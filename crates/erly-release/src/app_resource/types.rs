@@ -72,15 +72,12 @@ pub struct App {
     /// start-time dependencies.
     pub included_applications: Vec<Atom>,
 
-    /// Maximum number of processes the application is allowed to have.
-    /// OTP spec: `pos_integer | infinity` (default `infinity`).
+    /// Legacy `maxP` process limit. OTP retains the property for compatibility.
+    /// `None` means the descriptor omits it and OTP defaults to `infinity`.
     pub max_p: Option<MaxLimit>,
 
-    /// Maximum time, in milliseconds, that the application is allowed to run.
-    /// After the specified time the application terminates automatically.
-    /// OTP spec: `pos_integer | infinity` (default `infinity`).
-    /// Distinct from `maxR` (restart intensity); this is the OTP `app(5)`
-    /// `maxT` definition.
+    /// `maxT` run time limit in milliseconds.
+    /// `None` means the descriptor omits it and OTP defaults to `infinity`.
     pub max_t: Option<MaxLimit>,
 
     /// Minimum-version runtime dependency strings (OTP-26+
@@ -91,7 +88,7 @@ pub struct App {
 
     /// All other properties not pulled into a typed field. Keys are atoms,
     /// values are arbitrary `erly_etf::Term` values. Order is preserved from
-    /// the source. Vendor-specific keys flow here.
+    /// the source. Both serializers omit names owned by typed properties.
     pub other: Vec<(Atom, Term)>,
 }
 
@@ -99,10 +96,10 @@ pub struct App {
 // Sub-types
 // ---------------------------------------------------------------------------
 
-/// OTP `pos_integer | infinity` shape used by `maxP` and `maxT`.
+/// A descriptor limit for `maxP` or `maxT`, as a `u64` or `infinity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaxLimit {
-    /// A positive integer limit.
+    /// A finite limit. Zero is accepted.
     Limit(u64),
     /// The atom `infinity`.
     Infinity,
@@ -320,7 +317,9 @@ impl App {
             props.push(kv("runtime_dependencies", proper_list(deps)));
         }
         for (k, v) in &self.other {
-            props.push(Term::Tuple(vec![Term::Atom(k.clone()), v.clone()]));
+            if !is_reserved_key(k.as_str()) {
+                props.push(Term::Tuple(vec![Term::Atom(k.clone()), v.clone()]));
+            }
         }
 
         Term::Tuple(vec![
@@ -329,6 +328,27 @@ impl App {
             proper_list(props),
         ])
     }
+}
+
+/// Property names owned by the typed application fields.
+pub(super) fn is_reserved_key(name: &str) -> bool {
+    matches!(
+        name,
+        "description"
+            | "id"
+            | "vsn"
+            | "modules"
+            | "registered"
+            | "applications"
+            | "optional_applications"
+            | "env"
+            | "mod"
+            | "start_phases"
+            | "included_applications"
+            | "maxP"
+            | "maxT"
+            | "runtime_dependencies"
+    )
 }
 
 #[cfg(test)]

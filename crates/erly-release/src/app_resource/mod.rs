@@ -63,9 +63,8 @@
 //!   from.
 //! - [`erly_symbols`] - identity types ([`erly_symbols::Atom`]) carried by
 //!   [`App`].
-//! - `erly-erl-term` - the source-text parser used by [`from_source_bytes`].
-//! - `erly-appup`, `erly-relup`, `erly-release` - sibling view crates over
-//!   other OTP release-shape files.
+//! - [`erly_etf::consult`] - the source-text parser used by [`from_source_bytes`].
+//! - [`crate::appup`] and [`crate::relup`] - parsers for OTP upgrade files.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -89,10 +88,7 @@ pub use error::{AppResourceError, TermDescription};
 
 // Re-export the typed `#[source]` carried by
 // `AppResourceError::SourceParse` so callers can name it without taking a
-// direct dependency on `erly-erl-term`. Aliased to the format it belongs
-// to, following `erly-project-lock`: bare `ParseError` at this root would
-// read as "the .app resource failed to parse", when what failed is the
-// Erlang term syntax underneath it.
+// direct dependency on `erly-etf`.
 pub use erly_etf::consult::ParseError as ErlTermParseError;
 
 // The term vocabulary this crate parses over and hands back:
@@ -116,7 +112,7 @@ pub use types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 /// keeps -- `env`, `start_phases` args, the `mod` callback args, and
 /// everything landing in [`App::other`] are arbitrary user terms -- rather
 /// than deep-copying each one. Callers who need the input term afterwards
-/// clone before calling. Same contract as `erly_erl_ast::parse_forms`.
+/// clone before calling.
 ///
 /// Errors carry no source positions; `.app` terms have none.
 pub fn from_term(term: erly_etf::Term) -> Result<App, AppResourceError> {

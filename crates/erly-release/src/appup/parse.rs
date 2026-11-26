@@ -95,20 +95,24 @@ fn parse_version_string(term: &Term) -> Option<Version> {
 /// Consumes the term: the regex arm carries the binary's bytes through
 /// into [`VersionRegex`].
 fn parse_version_match(mut term: Term, side: VersionSide) -> Result<VersionMatch, AppupError> {
-    // Two-way dispatch where only the binary arm consumes, so
-    // `erly_etf::into_binary` alone cannot express it: take the buffer in
-    // place and leave the charlist arm its borrow.
-    if let Term::Binary(bytes) = &mut term {
-        return Ok(VersionMatch::Regex(VersionRegex(std::mem::take(bytes))));
+    match &mut term {
+        Term::Binary(bytes) => return Ok(VersionMatch::Regex(VersionRegex(std::mem::take(bytes)))),
+        Term::BitBinary(bits) if matches!(bits.bits_in_last_byte(), 0 | 8) => {
+            return Ok(VersionMatch::Regex(VersionRegex(
+                std::mem::take(bits).into_parts().0,
+            )));
+        }
+        _ => {}
     }
-    let v = parse_version_string(&term).ok_or_else(|| AppupError::MalformedVersionMatch {
-        side,
-        detail: format!(
-            "expected a string() (charlist) or binary(), found {:?}",
-            term_type_name(&term)
-        ),
-    })?;
-    Ok(VersionMatch::Exact(v))
+    parse_version_string(&term)
+        .map(VersionMatch::Exact)
+        .ok_or_else(|| AppupError::MalformedVersionMatch {
+            side,
+            detail: format!(
+                "expected a string() (charlist) or binary(), found {:?}",
+                term_type_name(&term)
+            ),
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -296,7 +300,6 @@ fn parse_update(elems: Vec<Term>) -> Result<Instruction, AppupError> {
                 pre_purge: defaults.pre_purge,
                 post_purge: defaults.post_purge,
                 dep_modules: defaults.dep_modules,
-                supervisor: false,
             }))
         }
         3 => {
@@ -314,7 +317,6 @@ fn parse_update(elems: Vec<Term>) -> Result<Instruction, AppupError> {
                     pre_purge: defaults.pre_purge,
                     post_purge: defaults.post_purge,
                     dep_modules: defaults.dep_modules,
-                    supervisor: true,
                 }))
             } else if is_change_term(&third) {
                 let change = parse_change(third, "update")?;
@@ -326,7 +328,6 @@ fn parse_update(elems: Vec<Term>) -> Result<Instruction, AppupError> {
                     pre_purge: defaults.pre_purge,
                     post_purge: defaults.post_purge,
                     dep_modules: defaults.dep_modules,
-                    supervisor: false,
                 }))
             } else if is_proper_list(&third) {
                 let dep_modules = parse_atom_list(&third, "update", "dep_modules")?;
@@ -338,7 +339,6 @@ fn parse_update(elems: Vec<Term>) -> Result<Instruction, AppupError> {
                     pre_purge: defaults.pre_purge,
                     post_purge: defaults.post_purge,
                     dep_modules,
-                    supervisor: false,
                 }))
             } else {
                 Err(AppupError::BadInstructionField {
@@ -364,7 +364,6 @@ fn parse_update(elems: Vec<Term>) -> Result<Instruction, AppupError> {
                 pre_purge: defaults.pre_purge,
                 post_purge: defaults.post_purge,
                 dep_modules,
-                supervisor: false,
             }))
         }
         6 => {
@@ -381,7 +380,6 @@ fn parse_update(elems: Vec<Term>) -> Result<Instruction, AppupError> {
                 pre_purge,
                 post_purge,
                 dep_modules,
-                supervisor: false,
             }))
         }
         7 => {
@@ -399,7 +397,6 @@ fn parse_update(elems: Vec<Term>) -> Result<Instruction, AppupError> {
                 pre_purge,
                 post_purge,
                 dep_modules,
-                supervisor: false,
             }))
         }
         8 => {
@@ -418,7 +415,6 @@ fn parse_update(elems: Vec<Term>) -> Result<Instruction, AppupError> {
                 pre_purge,
                 post_purge,
                 dep_modules,
-                supervisor: false,
             }))
         }
         _ => unreachable!("arity already checked above"),

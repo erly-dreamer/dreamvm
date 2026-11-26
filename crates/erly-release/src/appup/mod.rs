@@ -53,7 +53,7 @@
 //! - [`from_term`] - parse an [`erly_etf::Term`] into an [`Appup`],
 //!   consuming the term.
 //! - [`from_source_bytes`] - parse `.appup` source bytes directly
-//!   (composes `erly-erl-term`'s source parser with [`from_term`]).
+//!   (composes [`erly_etf::consult`] with [`from_term`]).
 //! - [`print_appup`] / [`print_instruction`] - render an [`Appup`] or a
 //!   single [`Instruction`] back to source-level Erlang.
 //! - [`Instruction`] - every documented high- and low-level `.appup`
@@ -65,8 +65,6 @@
 //! - [`erly_etf`] - the [`erly_etf::Term`] type this crate parses from.
 //! - [`erly_symbols`] - the [`erly_symbols::Atom`] identity type carried
 //!   by module and application names.
-//! - `erly-erl-term` - the source-text parser [`from_source_bytes`]
-//!   composes with for the bytes path.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -90,10 +88,7 @@ pub use error::{AppupError, ToplevelDetail, VersionSide};
 
 // Re-export the typed `#[source]` carried by `AppupError::SourceParse` so
 // callers can name it without taking a direct dependency on
-// `erly-erl-term`. Aliased to the format it belongs to, following
-// `erly-project-lock`: bare `ParseError` at this root would read as "the
-// appup failed to parse", when what failed is the Erlang term syntax
-// underneath it.
+// `erly-etf`.
 pub use erly_etf::consult::ParseError as ErlTermParseError;
 
 // The term vocabulary this crate parses over and hands back:
@@ -121,8 +116,7 @@ pub use types::{
 /// -- `{advanced, Extra}` change payloads, `code_change` extras,
 /// `sync_nodes` ids, and `sync_nodes` / `apply` argument lists are all
 /// arbitrary user terms -- rather than deep-copying each one. Callers who
-/// need the input term afterwards clone before calling. Same contract as
-/// `erly_erl_ast::parse_forms`.
+/// need the input term afterwards clone before calling.
 ///
 /// Errors do not carry source positions; `.appup` terms have none.
 pub fn from_term(term: erly_etf::Term) -> Result<Appup, AppupError> {

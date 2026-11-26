@@ -442,25 +442,18 @@ fn parse_start_phases(val: Term) -> Result<Option<Vec<StartPhase>>, AppResourceE
     Ok(Some(phases))
 }
 
-/// Parse a `pos_integer | infinity` value (used by `maxP` and `maxT`).
-///
-/// Accepts:
-/// - The atom `infinity` -> `MaxLimit::Infinity`
-/// - A positive `SmallInteger` or `Integer` -> `MaxLimit::Limit(n as u64)`
-/// - `BigInt` is out-of-domain for this slot (a `pos_integer` that does not
-///   fit in u64 is not a realistic maxP/maxT value); surfaces `PropertyValueShape`.
-/// - Any other shape -> `PropertyValueShape`.
+/// Read a descriptor limit in the range supported by `MaxLimit`.
 fn parse_max_limit(val: &Term, property: &'static str) -> Result<MaxLimit, AppResourceError> {
-    match val {
-        Term::Atom(a) if a.as_str() == "infinity" => Ok(MaxLimit::Infinity),
-        Term::SmallInteger(n) if *n > 0 => Ok(MaxLimit::Limit(*n as u64)),
-        Term::Integer(n) if *n > 0 => Ok(MaxLimit::Limit(*n as u64)),
-        _ => Err(AppResourceError::PropertyValueShape {
-            property,
-            detail: "expected `infinity` or a positive integer",
-            got: erly_etf::describe_term(val),
-        }),
+    if matches!(val, Term::Atom(a) if a.as_str() == "infinity") {
+        return Ok(MaxLimit::Infinity);
     }
+    erly_etf::term_to_u64(val)
+        .map(MaxLimit::Limit)
+        .ok_or_else(|| AppResourceError::PropertyValueShape {
+            property,
+            detail: "expected `infinity` or a non-negative integer that fits in u64",
+            got: erly_etf::describe_term(val),
+        })
 }
 
 /// Parse a list of charlist strings (e.g. `runtime_dependencies`).
@@ -519,27 +512,4 @@ pub(crate) fn as_proper_list(term: &Term) -> Option<&[Term]> {
 /// `PropertyValueShape { property, got }`, which names the property too.
 pub(crate) fn parse_charlist(term: &Term) -> Option<String> {
     erly_etf::decode_string(term).ok()
-}
-
-/// Human-readable name for a `Term` variant, for error messages.
-pub(crate) fn term_type_name(term: &Term) -> &'static str {
-    match term {
-        Term::Atom(_) => "atom",
-        Term::SmallInteger(_) => "integer",
-        Term::Integer(_) => "integer",
-        Term::BigInt(_) => "bigint",
-        Term::Float(_) => "float",
-        Term::Nil => "[]",
-        Term::List { .. } => "list",
-        Term::Tuple(_) => "tuple",
-        Term::Binary(_) => "binary",
-        Term::BitBinary(_) => "bitstring",
-        Term::Map(_) => "map",
-        Term::NativeRecord(_) => "native-record",
-        Term::Pid(_) => "pid",
-        Term::Port(_) => "port",
-        Term::Reference(_) => "reference",
-        Term::Export(_) => "export",
-        Term::NewFun(_) => "fun",
-    }
 }

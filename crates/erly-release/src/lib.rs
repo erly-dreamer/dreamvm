@@ -83,9 +83,8 @@
 //! - [`parse_releases`] / [`from_releases_term`] / [`releases_to_term`] /
 //!   [`print_releases`] - sans-io core over [`ReleaseEntry`].
 //! - [`read_releases`] / [`write_releases`] / [`write_releases_atomic`] /
-//!   [`ensure_releases`] - thin `std::fs` wrappers. The atomic writer
-//!   reproduces the backup-and-rename steps of OTP's
-//!   `release_handler:write_releases_m/3`.
+//!   [`ensure_releases`] - filesystem access. Atomic writes stage the
+//!   complete registry in the destination directory before replacing it.
 //!
 //! ## Related modules and crates
 //!
@@ -141,6 +140,7 @@ pub mod relup;
 mod registry;
 mod registry_io;
 mod rel;
+mod source_text;
 mod types;
 #[cfg(feature = "tarball")]
 mod walk;

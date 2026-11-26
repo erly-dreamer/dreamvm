@@ -115,7 +115,6 @@ fn test_update_2tuple() {
         assert_eq!(u.pre_purge, PurgeKind::BrutalPurge);
         assert_eq!(u.post_purge, PurgeKind::BrutalPurge);
         assert!(u.dep_modules.is_empty());
-        assert!(!u.supervisor);
     } else {
         panic!("expected Update, got {instr:?}");
     }
@@ -138,7 +137,6 @@ fn test_update_3tuple_supervisor() {
         assert_eq!(u.pre_purge, PurgeKind::BrutalPurge);
         assert_eq!(u.post_purge, PurgeKind::BrutalPurge);
         assert!(u.dep_modules.is_empty());
-        assert!(u.supervisor);
     } else {
         panic!("expected Update, got {instr:?}");
     }
@@ -150,7 +148,6 @@ fn test_update_3tuple_change_soft() {
     let t = appup_with_upgrade(tuple(vec![atom("update"), atom("mymod"), atom("soft")]));
     let instr = first_upgrade(t);
     if let Instruction::Update(u) = instr {
-        assert!(!u.supervisor);
         assert!(matches!(u.change, Change::Soft));
         assert!(u.dep_modules.is_empty());
     } else {
@@ -168,7 +165,6 @@ fn test_update_3tuple_change_advanced() {
     ]));
     let instr = first_upgrade(t);
     if let Instruction::Update(u) = instr {
-        assert!(!u.supervisor);
         assert!(matches!(u.change, Change::Advanced(_)));
     } else {
         panic!("expected Update, got {instr:?}");
@@ -185,7 +181,6 @@ fn test_update_3tuple_dep_modules() {
     ]));
     let instr = first_upgrade(t);
     if let Instruction::Update(u) = instr {
-        assert!(!u.supervisor);
         assert!(matches!(u.change, Change::Soft));
         assert_eq!(u.dep_modules, vec![sym("other_mod")]);
     } else {

@@ -1,12 +1,10 @@
 //! Regression tests for printer round-trip safety.
 //!
-//! These cover renderer paths whose previous output failed to round-trip
-//! faithfully: the non-printable-fallback placeholder (must not lex as a
-//! valid Erlang term) and the BigInt printer's `u128` shift overflow.
+//! Source literals must preserve their values across a print and parse.
 
 use erly_etf::consult::parse_term;
 use erly_etf::{BigInt, EtfFloat, Sign, Term};
-use erly_release::appup::{Instruction, print_instruction};
+use erly_release::appup::{Instruction, from_source_bytes, print_appup, print_instruction};
 use erly_symbols::Atom;
 
 fn sym(s: &str) -> Atom {
@@ -14,33 +12,18 @@ fn sym(s: &str) -> Atom {
 }
 
 #[test]
-fn render_apply_with_map_arg_does_not_silently_round_trip() {
-    // A `Term::Map` cannot appear in well-formed appup source. The
-    // previous `<non-printable:map>` placeholder risked re-parsing
-    // to a different term shape under more-lenient lexers; the new
-    // `@@non_printable_map@@` placeholder is unambiguously invalid.
-    let instr = Instruction::Apply {
-        module: sym("m"),
-        function: sym("f"),
-        args: vec![Term::Map(vec![(
-            Term::Atom(sym("k")),
-            Term::Atom(sym("v")),
-        )])],
-    };
-    let rendered = print_instruction(&instr);
-    assert!(
-        parse_term(rendered.as_bytes()).is_err()
-            && parse_term(format!("{rendered}.").as_bytes()).is_err(),
-        "non-printable placeholder must not round-trip; got:\n{rendered}"
+fn render_apply_with_map_and_bitstring_round_trips() {
+    let appup =
+        from_source_bytes(br#"{"2", [{"1", [{apply,{m,f,[#{k=><<5:3>>}]}}]}], []}."#).unwrap();
+    assert_eq!(
+        from_source_bytes(print_appup(&appup).as_bytes()).unwrap(),
+        appup
     );
 }
 
 #[test]
 fn render_apply_with_oversized_bignum_does_not_silently_truncate() {
-    // 17 little-endian base-256 digits is one past `u128`'s width.
-    // The historical printer shifted `(b as u128) << (8 * i)` for
-    // `i = 16`, panicking in debug and silently truncating in
-    // release. The guard emits an unparseable placeholder instead.
+    // Seventeen base-256 digits exceed the width of a u128.
     let big = BigInt {
         sign: Sign::Positive,
         digits: vec![0xFFu8; 17],
@@ -51,10 +34,62 @@ fn render_apply_with_oversized_bignum_does_not_silently_truncate() {
         args: vec![Term::BigInt(big)],
     };
     let rendered = print_instruction(&instr);
-    assert!(
-        parse_term(rendered.as_bytes()).is_err()
-            && parse_term(format!("{rendered}.").as_bytes()).is_err(),
-        "oversized bignum placeholder must not round-trip; got:\n{rendered}"
+    assert_eq!(
+        parse_term(format!("{rendered}.").as_bytes()).unwrap(),
+        parse_term(b"{apply,{m,f,[87112285931760246646623899502532662132735]}}.").unwrap(),
+    );
+}
+
+#[test]
+fn render_deep_apply_argument_on_a_small_stack() {
+    let depth = 4096;
+    let source = format!(
+        "{{\"2\", [{{\"1\", [{{apply,{{m,f,[{}ok{}]}}}}]}}], []}}.",
+        "{".repeat(depth),
+        "}".repeat(depth)
+    );
+    let appup = from_source_bytes(source.as_bytes()).unwrap();
+    let (rendered, appup) = std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || (print_appup(&appup), appup))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(from_source_bytes(rendered.as_bytes()).unwrap(), appup);
+}
+
+#[test]
+fn byte_aligned_etf_version_match_is_a_regex() {
+    let lookup = |bits| {
+        let mut term = parse_term(br#"{"2", [{<<"1">>, []}], []}."#).unwrap();
+        if let Term::Tuple(top) = &mut term
+            && let Term::List { elements, .. } = &mut top[1]
+            && let Term::Tuple(entry) = &mut elements[0]
+        {
+            entry[0] = Term::BitBinary(erly_etf::BitBinary::new(vec![b'1'], bits).unwrap());
+        } else {
+            panic!("unexpected appup term");
+        }
+        erly_release::appup::from_term(term)
+    };
+    assert_eq!(
+        lookup(8).unwrap(),
+        from_source_bytes(br#"{"2", [{<<"1">>, []}], []}."#).unwrap()
+    );
+    assert!(lookup(7).is_err());
+}
+
+#[test]
+fn render_edited_supervisor_update_preserves_fields() {
+    let mut appup =
+        from_source_bytes(br#"{"2", [{"1", [{update, m, supervisor}]}], []}."#).unwrap();
+    let Instruction::Update(update) = &mut appup.upgrades[0].instructions[0] else {
+        panic!("expected update");
+    };
+    update.dep_modules.push(sym("dependency"));
+    assert_eq!(
+        from_source_bytes(print_appup(&appup).as_bytes()).unwrap(),
+        appup
     );
 }
 

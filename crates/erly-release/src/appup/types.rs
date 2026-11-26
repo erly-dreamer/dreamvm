@@ -215,8 +215,6 @@ pub struct UpdateInstruction {
     pub post_purge: PurgeKind,
     /// Dependent modules (default: `[]`).
     pub dep_modules: Vec<Atom>,
-    /// `true` iff the value is the supervisor shorthand form.
-    pub supervisor: bool,
 }
 
 /// Whether a module uses dynamic or static code replacement.

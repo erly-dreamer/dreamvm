@@ -686,18 +686,16 @@ fn from_source_bytes_minimal() {
 }
 
 // ---------------------------------------------------------------------------
-// Renderer regression: non-printable placeholder must not re-parse cleanly
+// Renderer regression: runtime-only payloads must not re-parse cleanly
 // ---------------------------------------------------------------------------
 
 #[test]
-fn render_map_in_other_does_not_silently_round_trip() {
-    // A consumer that places a `Term::Map` into `App.other` would have
-    // historically produced `<non-printable:map>` -- a string with no
-    // defined Erlang term shape. The renderer must emit a placeholder
-    // whose re-parse fails loud rather than silently materialising a
-    // different term.
+fn render_runtime_only_payload_does_not_silently_change_value() {
     let key = Atom::from_utf8(b"weird").unwrap();
-    let map_term = Term::Map(vec![(atom("k"), atom("v"))]);
+    let payload = Term::Map(vec![(
+        atom("k"),
+        Term::Pid(erly_symbols::Pid::new(Atom::known("node"), 1, 0, 0)),
+    )]);
     let app = erly_release::app_resource::App {
         name: Atom::from_utf8(b"foo").unwrap(),
         description: None,
@@ -714,7 +712,7 @@ fn render_map_in_other_does_not_silently_round_trip() {
         max_p: None,
         max_t: None,
         runtime_dependencies: vec![],
-        other: vec![(key, map_term)],
+        other: vec![(key, payload)],
     };
     let rendered = render(&app);
     assert!(
@@ -750,10 +748,7 @@ fn app_with_other_bigint(big: erly_etf::BigInt) -> erly_release::app_resource::A
 
 #[test]
 fn render_bignum_larger_than_u128_does_not_silently_truncate() {
-    // 17 little-endian base-256 digits is one past `u128`'s width.
-    // The historical printer shifted `(b as u128) << (8 * i)` for
-    // `i = 16`, which panics in debug and silently truncates in
-    // release. The renderer must surface this loud instead.
+    // Seventeen base-256 digits exceed the width of a u128.
     let big_digits = vec![0xFFu8; 17];
     let big = erly_etf::BigInt {
         sign: erly_etf::Sign::Positive,
@@ -761,10 +756,39 @@ fn render_bignum_larger_than_u128_does_not_silently_truncate() {
     };
     let app = app_with_other_bigint(big);
     let rendered = render(&app);
-    assert!(
-        from_source_bytes(rendered.as_bytes()).is_err(),
-        "render of oversized bignum must not round-trip; got:\n{rendered}"
-    );
+    assert_eq!(from_source_bytes(rendered.as_bytes()).unwrap(), app);
+}
+
+#[test]
+fn rewrite_preserves_maps_and_bitstrings() {
+    let mut app =
+        from_source_bytes(b"{application,foo,[{env,[{k,#{answer=>{42,<<5:3>>}}}]}]}.").unwrap();
+    app.modules.push(Atom::known("new_module"));
+    assert_eq!(from_source_bytes(render(&app).as_bytes()).unwrap(), app);
+}
+
+#[test]
+fn limits_round_trip_through_text_and_packed_terms() {
+    for limit in [u64::MAX, 0] {
+        let mut app = from_source_bytes(b"{application,foo,[]}.").unwrap();
+        app.max_p = Some(MaxLimit::Limit(limit));
+        app.max_t = Some(MaxLimit::Limit(limit));
+        for parsed in [
+            from_source_bytes(render(&app).as_bytes()).unwrap(),
+            from_term(app.to_packed_term()).unwrap(),
+        ] {
+            assert_eq!(parsed.max_p, app.max_p);
+            assert_eq!(parsed.max_t, app.max_t);
+        }
+    }
+}
+
+#[test]
+fn packed_reserved_key_cannot_supply_absent_typed_field() {
+    let mut app = from_source_bytes(b"{application,foo,[]}.").unwrap();
+    app.other
+        .push((Atom::known("mod"), tuple(vec![atom("wrong"), nil()])));
+    assert_eq!(from_term(app.to_packed_term()).unwrap().mod_callback, None);
 }
 
 #[test]
@@ -944,17 +968,6 @@ fn happy_max_p_positive_integer() {
     let term = app_tuple("foo", vec![kv("maxP", Term::SmallInteger(100))]);
     let app = from_term(term).expect("maxP positive integer parses");
     assert_eq!(app.max_p, Some(MaxLimit::Limit(100)));
-}
-
-#[test]
-fn err_max_p_zero() {
-    let term = app_tuple("foo", vec![kv("maxP", Term::SmallInteger(0))]);
-    match from_term(term) {
-        Err(AppResourceError::PropertyValueShape { property, .. }) => {
-            assert_eq!(property, "maxP");
-        }
-        other => panic!("expected PropertyValueShape for maxP=0, got {other:?}"),
-    }
 }
 
 #[test]

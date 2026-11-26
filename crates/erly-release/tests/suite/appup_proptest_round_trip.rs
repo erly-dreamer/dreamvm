@@ -245,13 +245,6 @@ fn instruction_to_term(instr: &Instruction) -> Term {
 /// so we always emit the fully-explicit form here (the parser normalises
 /// all forms to the same struct, so any valid form round-trips).
 fn update_to_term(u: &UpdateInstruction) -> Term {
-    if u.supervisor {
-        return Term::Tuple(vec![
-            atom_term("update"),
-            Term::Atom(u.module.clone()),
-            atom_term("supervisor"),
-        ]);
-    }
     let mod_type_atom = match u.mod_type {
         ModType::Dynamic => "dynamic",
         ModType::Static => "static",
@@ -398,7 +391,6 @@ fn arb_update() -> impl Strategy<Value = Instruction> {
                         post_purge
                     },
                     dep_modules: if supervisor { vec![] } else { dep_modules },
-                    supervisor,
                 })
             },
         )
@@ -916,7 +908,6 @@ proptest! {
                     pre_purge: PurgeKind::BrutalPurge,
                     post_purge: PurgeKind::BrutalPurge,
                     dep_modules: vec![],
-                    supervisor: false,
                 });
                 prop_assert_eq!(&instr, &expected, "update 2-tuple mismatch");
             }
@@ -932,7 +923,6 @@ proptest! {
                     pre_purge: PurgeKind::BrutalPurge,
                     post_purge: PurgeKind::BrutalPurge,
                     dep_modules: vec![],
-                    supervisor: true,
                 });
                 prop_assert_eq!(&instr, &expected, "update 3-tuple supervisor mismatch");
             }
@@ -948,7 +938,6 @@ proptest! {
                     pre_purge: PurgeKind::BrutalPurge,
                     post_purge: PurgeKind::BrutalPurge,
                     dep_modules: vec![],
-                    supervisor: false,
                 });
                 prop_assert_eq!(&instr, &expected, "update 3-tuple change mismatch");
             }
@@ -964,7 +953,6 @@ proptest! {
                     pre_purge: PurgeKind::BrutalPurge,
                     post_purge: PurgeKind::BrutalPurge,
                     dep_modules: dep_modules.clone(),
-                    supervisor: false,
                 });
                 prop_assert_eq!(&instr, &expected, "update 4-tuple mismatch");
             }
@@ -982,7 +970,6 @@ proptest! {
                     pre_purge,
                     post_purge,
                     dep_modules: dep_modules.clone(),
-                    supervisor: false,
                 });
                 prop_assert_eq!(&instr, &expected, "update 6-tuple mismatch");
             }
@@ -1000,7 +987,6 @@ proptest! {
                     pre_purge,
                     post_purge,
                     dep_modules: dep_modules.clone(),
-                    supervisor: false,
                 });
                 prop_assert_eq!(&instr, &expected, "update 7-tuple mismatch");
             }

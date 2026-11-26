@@ -11,6 +11,8 @@
 use erly_etf::Term;
 use erly_symbols::Atom;
 
+use crate::source_text::push_term;
+
 use super::types::{
     AddApplicationInstruction, AddModuleInstruction, ApplicationStartType, Change, CodeChangeMode,
     DeleteModuleInstruction, Instruction, LoadLowInstruction, LoadModuleInstruction, ModType,
@@ -28,6 +30,7 @@ use super::{Appup, VersionedInstructions};
 /// The output is a single Erlang term `{Vsn, [{UpFromVsn, Instructions}],
 /// [{DownToVsn, Instructions}]}` terminated by a period, suitable for
 /// writing to a `.appup` file.
+/// A runtime-only payload or noncanonical bignum is marked as invalid syntax.
 pub fn print_appup(appup: &Appup) -> String {
     let mut out = String::new();
     out.push('{');
@@ -41,6 +44,8 @@ pub fn print_appup(appup: &Appup) -> String {
 }
 
 /// Pretty-print a single [`Instruction`] as a source-level Erlang term.
+///
+/// Uses the same payload rules as [`print_appup`].
 pub fn print_instruction(instr: &Instruction) -> String {
     let mut out = String::new();
     push_instruction(&mut out, instr);
@@ -202,19 +207,19 @@ fn push_instruction(out: &mut String, instr: &Instruction) {
 }
 
 // ---------------------------------------------------------------------------
-// update -- shortest-equivalent-form emission
+// Shortest equivalent update forms
 //
 // Emit the shortest wire form that round-trips through from_term to
 // an equal UpdateInstruction:
 //
-//   {update, Mod}                     -- all defaults, not supervisor
-//   {update, Mod, supervisor}         -- supervisor flag
-//   {update, Mod, Change}             -- only Change differs from default
-//   {update, Mod, DepMods}            -- only dep_modules differs
-//   {update, Mod, Change, DepMods}    -- Change + dep_modules differ
-//   {update, Mod, Change, Pre, Post, DepMods}  -- no mod_type/timeout
-//   {update, Mod, Timeout, Change, Pre, Post, DepMods}  -- has timeout
-//   {update, Mod, ModType, Timeout, Change, Pre, Post, DepMods} -- explicit all
+//   {update, Mod} (all defaults)
+//   {update, Mod, supervisor} (fields match OTP's supervisor expansion)
+//   {update, Mod, Change} (only Change differs from default)
+//   {update, Mod, DepMods} (only dep_modules differs)
+//   {update, Mod, Change, DepMods} (Change and dep_modules differ)
+//   {update, Mod, Change, Pre, Post, DepMods} (default type and timeout)
+//   {update, Mod, Timeout, Change, Pre, Post, DepMods} (default type)
+//   {update, Mod, ModType, Timeout, Change, Pre, Post, DepMods} (all fields)
 // ---------------------------------------------------------------------------
 
 fn is_default_mod_type(mt: ModType) -> bool {
@@ -241,7 +246,13 @@ fn push_update(out: &mut String, u: &UpdateInstruction) {
         && is_default_purge(u.post_purge)
         && is_default_dep(&u.dep_modules);
 
-    if u.supervisor {
+    if u.mod_type == ModType::Static
+        && is_default_timeout(&u.timeout)
+        && matches!(u.change, Change::Advanced(Term::Nil))
+        && is_default_purge(u.pre_purge)
+        && is_default_purge(u.post_purge)
+        && is_default_dep(&u.dep_modules)
+    {
         // {update, Mod, supervisor}
         out.push_str("{update, ");
         push_atom(out, &u.module);
@@ -613,119 +624,6 @@ fn push_term_list_inner(out: &mut String, terms: &[Term]) {
 // through ETF is non-deterministic so maps are out of scope (see scope
 // doc Open Q4).
 // ---------------------------------------------------------------------------
-
-fn push_term(out: &mut String, term: &Term) {
-    match term {
-        Term::Atom(a) => push_atom(out, a),
-        Term::SmallInteger(n) => push_display(out, n),
-        Term::Integer(n) => push_display(out, n),
-        Term::BigInt(big) => {
-            use erly_etf::Sign;
-            // `u128` holds 16 little-endian base-256 digits. Beyond that,
-            // `(b as u128) << (8 * i)` for `i = 16` would shift past the
-            // integer's width -- panicking in debug, silently truncating
-            // in release. Emit a placeholder that fails to lex as a valid
-            // Erlang term so a re-parse cannot silently materialise a
-            // truncated value.
-            if big.digits.len() > 16 {
-                out.push_str("@@bignum_overflow@@");
-            } else {
-                // Reconstruct decimal from little-endian base-256 digits.
-                let mut val: u128 = 0;
-                for (i, &b) in big.digits.iter().enumerate() {
-                    val |= (b as u128) << (8 * i);
-                }
-                // A `BigInt` small enough to fit an `i32`, or carrying a
-                // non-canonical trailing zero digit, re-parses as
-                // `SmallInteger` / `Integer` or as a shorter digit vector --
-                // either way a different `Term` than the one printed. OTP's
-                // encoder never emits `SMALL_BIG_EXT` in that range, so such
-                // a term came from our own construction; emit the same kind
-                // of unparseable placeholder used for the overflow case
-                // rather than let the round trip silently narrow it.
-                let reparses_as_small_or_integer = match big.sign {
-                    Sign::Positive => val <= i32::MAX as u128,
-                    Sign::Negative => val <= (i32::MAX as u128) + 1,
-                };
-                let has_noncanonical_digits = big.digits.last().copied() == Some(0);
-                if reparses_as_small_or_integer || has_noncanonical_digits {
-                    out.push_str("@@bignum_narrow@@");
-                } else {
-                    if big.sign == Sign::Negative {
-                        out.push('-');
-                    }
-                    push_display(out, val);
-                }
-            }
-        }
-        Term::Float(f) => erly_etf::push_float_literal(out, *f),
-        Term::Nil => out.push_str("[]"),
-        Term::List { elements, tail } => {
-            // ETF allows `LIST_EXT` with zero elements and a non-nil tail.
-            // Erlang syntax requires at least one element before `|`, so
-            // `[ | foo]` does not lex. Print the tail on its own instead:
-            // an empty list prepended to X is X, so the rendering is exact
-            // rather than a fallback. Mirrors `erly-relup`.
-            if elements.is_empty() && !matches!(tail.as_ref(), Term::Nil) {
-                push_term(out, tail);
-            } else {
-                out.push('[');
-                let mut first = true;
-                for elem in elements {
-                    if !first {
-                        out.push_str(", ");
-                    }
-                    first = false;
-                    push_term(out, elem);
-                }
-                if !matches!(tail.as_ref(), Term::Nil) {
-                    out.push_str(" | ");
-                    push_term(out, tail);
-                }
-                out.push(']');
-            }
-        }
-        Term::Tuple(elems) => {
-            out.push('{');
-            let mut first = true;
-            for elem in elems {
-                if !first {
-                    out.push_str(", ");
-                }
-                first = false;
-                push_term(out, elem);
-            }
-            out.push('}');
-        }
-        Term::Binary(bytes) => {
-            // Emit as a binary literal `<<"...">>` using the same escaping
-            // as version regex.
-            out.push_str("<<\"");
-            for &byte in bytes {
-                match byte {
-                    b'"' => out.push_str("\\\""),
-                    b'\\' => out.push_str("\\\\"),
-                    b'\n' => out.push_str("\\n"),
-                    b'\r' => out.push_str("\\r"),
-                    b'\t' => out.push_str("\\t"),
-                    32..=126 => out.push(byte as char),
-                    other => push_display(out, format_args!("\\x{other:02X}")),
-                }
-            }
-            out.push_str("\">>");
-        }
-        // For other term shapes (Pid, Port, Ref, Export, NewFun, BitBinary,
-        // Map) we emit a placeholder that does NOT lex as a valid Erlang
-        // term -- `@` is not a valid token start -- so a re-parse fails
-        // loud at the format boundary instead of silently materialising
-        // a different `Term`. These shapes do not appear in real appups.
-        other => {
-            out.push_str("@@non_printable_");
-            out.push_str(super::parse::term_type_name(other));
-            out.push_str("@@");
-        }
-    }
-}
 
 /// Append `value`'s `Display` rendering directly to `out`.
 ///
