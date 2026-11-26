@@ -53,6 +53,126 @@ fn make_port_atoms() -> PortAtomIds {
 }
 
 #[test]
+fn over_limit_framed_port_command_is_rejected_before_receive_trace() {
+    let atoms = make_port_atoms();
+    let host = LocalIoTrapHost::new(1);
+    let owner = RawWord::local_pid(0, 0, 1);
+    let table = PortTable::new(1, 8, atoms.noproc, atoms.closed);
+    let driver = Arc::new(TcpSocketSimDriver::new());
+    let port = table
+        .open_port(
+            0,
+            owner,
+            PortDriverKind::TcpSocketSim(Arc::clone(&driver)),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    table
+        .set_tracing(
+            port,
+            None,
+            true,
+            dreamvm_core_actor::port_trace::flags::RECEIVE,
+            owner,
+            |_| true,
+        )
+        .unwrap()
+        .unwrap();
+    host.take_events();
+
+    assert_eq!(
+        table.port_command(port, owner, Some(b"1234567"), 2, 0, &host),
+        Err(PortError::SystemLimit)
+    );
+    assert!(host.take_events().is_empty());
+    assert!(driver.take_written_bytes().is_empty());
+    assert_eq!(
+        table.port_command(port, owner, Some(b"123456"), 2, 0, &host),
+        Ok(PortCmdResult::SyncOk)
+    );
+    assert_eq!(driver.take_written_bytes(), b"\0\x06123456");
+}
+
+#[derive(Default)]
+struct CallerRecordingDriver {
+    calls: Arc<std::sync::Mutex<Vec<DriverCall>>>,
+}
+
+type DriverCall = (RawWord, Vec<u8>);
+
+impl PortDriver for CallerRecordingDriver {
+    fn driver_name(&self) -> &'static str {
+        "caller_recording"
+    }
+
+    fn try_write_now(&self, _data: &[u8]) -> SyncWriteOutcome {
+        unreachable!()
+    }
+
+    fn command_from(
+        &self,
+        caller: RawWord,
+        data: &[u8],
+        _: &[dreamvm_core_actor::port_trace::PortTracer],
+    ) -> SyncWriteOutcome {
+        let mut calls = self.calls.lock().unwrap();
+        calls.push((caller, data.to_vec()));
+        match calls.len() {
+            1 => SyncWriteOutcome::Partial { written: 1 },
+            3 => SyncWriteOutcome::WouldBlock,
+            _ => SyncWriteOutcome::Completed,
+        }
+    }
+
+    fn control(&self, _: u32, _: &[u8]) -> Result<Vec<u8>, u32> {
+        unreachable!()
+    }
+    fn call(&self, _: u32, _: &[u8]) -> Result<Vec<u8>, u32> {
+        unreachable!()
+    }
+    fn close(&self) {}
+}
+
+#[test]
+fn queued_port_command_keeps_caller_only_until_its_first_driver_call() {
+    let atoms = make_port_atoms();
+    let host = LocalIoTrapHost::new(1);
+    let owner = RawWord::local_pid(0, 0, 1);
+    let second = RawWord::local_pid(0, 0, 2);
+    let table = PortTable::new(1, 64, atoms.noproc, atoms.closed);
+    let driver = CallerRecordingDriver::default();
+    let calls = Arc::clone(&driver.calls);
+    let port = table
+        .open_port(
+            0,
+            owner,
+            PortDriverKind::Custom(Box::new(driver)),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    table
+        .port_command(port, owner, Some(b"ab"), 0, 0, &host)
+        .unwrap();
+    table
+        .port_command(port, second, Some(b"cd"), 0, 0, &host)
+        .unwrap();
+    assert_eq!(*calls.lock().unwrap(), [(owner, b"ab".to_vec())]);
+    assert_eq!(table.on_io_writable(port, &host), Ok(1));
+    assert_eq!(table.on_io_writable(port, &host), Ok(2));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            (owner, b"ab".to_vec()),
+            (RawWord::NIL, b"b".to_vec()),
+            (second, b"cd".to_vec()),
+            (RawWord::NIL, b"cd".to_vec()),
+        ]
+    );
+}
+
+#[test]
 fn cr5_mpsc_doorbell_schedule_permutation_and_envelope_conservation() {
     // Part A: Deterministic schedule-permutation interleaving across 512 producer/consumer
     // race windows (producer enqueue+notify vs consumer drain+park) — 0 lost wakeups.

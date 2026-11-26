@@ -11,22 +11,22 @@
 //!   slot's first port has generation `0`, so the port number
 //!   (`gen << 32 | local_id`) that `#Port<0.N>` and the external format carry
 //!   is the slot number until the slot is reused.
-//! - Explicit `SystemLimit` caps (`MAX_PORTS`, `MAX_PORT_BUFFER_BYTES`) checked before allocation.
-//! - Synchronous fast-path `port_command` completes inline (`0` trap, `0` future, immediate
-//!   `{inet_reply, Port, ok}` delivery) when `pending_output_bytes == 0` and `try_write_now`
-//!   returns `SyncWriteOutcome::Completed`.
+//! - `SystemLimit` caps slot count and bytes admitted to the table's port buffers.
+//!   The caller supplies flattened command data.
+//! - `port_command` completes inline when the output queue is empty and `command_from`
+//!   returns `SyncWriteOutcome::Completed`, delivering `{inet_reply, Port, ok}`
+//!   immediately when configured.
 //! - `PORT_CMD_FLAG_NOSUSPEND` returns `BusyFalse` immediately when busy; `PORT_CMD_FLAG_FORCE`
 //!   bypasses busy suspension while preserving strict FIFO output queue ordering.
-//! - Active `connect_owner` and `set_active_mode` atomically update state, drain eligible
-//!   buffered packets in FIFO order, and wake the target owner's `sched_home` doorbell.
-//! - Zero `panic_bounds_check` / `slice_index_fail` across all functions and zero `sret` spills
-//!   on `PortTable::lookup_probe` and `PortTable::port_command_sync_probe`.
+//! - `connect_owner` and `set_active_mode` update the slot and take eligible buffered
+//!   packets under its lock before delivering the batch in FIFO order.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use dreamvm_core_heap::region::alloc_tracked_bin_box;
+use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
+use dreamvm_core_heap::region::{alloc_tracked_bin_box, pack_bytes_le_into_proc_vec};
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_NORMAL, ATOM_OK, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_TUPLE,
@@ -157,11 +157,15 @@ impl Default for PortConfig {
     }
 }
 
-/// Synchronous nonblocking write outcome returned by [`PortDriver::try_write_now`].
+/// Synchronous nonblocking write outcome from a port driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncWriteOutcome {
+    /// The entire input was accepted and the command can retire.
     Completed,
-    Partial { written: usize },
+    /// The accepted prefix leaves a nonempty suffix for the next writable notification.
+    Partial {
+        written: usize,
+    },
     WouldBlock,
     Closed(u32),
 }
@@ -307,7 +311,11 @@ pub trait PortDriver: Send + Sync {
         self.control(command, data)
     }
 
-    /// `port_command/2,3` from `caller`. The table invokes this while it holds the
+    /// `port_command/2,3` from `caller`. Retries after a partial or blocked
+    /// write pass `RawWord::NIL` and the remaining bytes. A command queued
+    /// before its first driver call still passes its original caller.
+    ///
+    /// The table invokes this while it holds the
     /// port, and `tracers` is the port's trace-session snapshot captured under that
     /// hold, so a driver that reports its sends during the command traces them from
     /// the snapshot instead of re-entering the held port (`PortTable::tracing` would
@@ -611,7 +619,7 @@ impl PortDriverKind {
 }
 
 // ============================================================================
-// IoTrapHost Seam (`05-peripheral-rehosting-and-cutover-seam.md` §3.1)
+// Port host notifications and write ticket registration
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,6 +642,8 @@ pub struct IoTrapTicket {
 /// active inbound packets, monitor `'DOWN'` / link `'EXIT'` signals, and single-scheduler
 /// `SchedulerDoorbell` wakeups (`0` `Box<dyn Future>`, `0` broadcast wakeups).
 pub trait IoTrapHost: Send + Sync {
+    /// Registers a ticket before the slot can retire it. Runs under the slot
+    /// lock and must not reenter the port table for this port.
     fn register_io_trap(&self, ticket: IoTrapTicket);
     fn complete_io_trap(
         &self,
@@ -681,7 +691,9 @@ pub trait IoTrapHost: Send + Sync {
             self.deliver_port_exit(linked_pid, port_word, reason_atom);
         }
     }
-    /// Sends the port's half of a link; `false` when no such process exists.
+    /// Enqueues the port's half of a link. Returns `false` when the process is gone.
+    /// Owner transfer calls this under the slot lock. Implementations must not
+    /// reenter the port table for this port.
     fn deliver_port_link(&self, linked_pid: RawWord, port_word: RawWord) -> bool;
     fn deliver_port_unlink(&self, linked_pid: RawWord, port_word: RawWord);
     fn deliver_port_status(&self, target_pid: RawWord, port_word: RawWord, status_atom: u32);
@@ -700,20 +712,10 @@ pub(crate) fn build_bytes_into_slab(
     words: &mut Vec<RawWord, OriginAlloc<Processes>>,
     shared_bins: &mut ProcBinVec,
 ) -> RawWord {
-    if bytes.len() <= 64 {
+    if bytes.len() <= ON_HEAP_BIN_LIMIT {
         let idx = words.len();
         words.push(RawWord::heap_bin_header(bytes.len()));
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            words.push(RawWord(u64::from_le_bytes(*chunk)));
-        }
-        if !rem.is_empty() {
-            let mut tail = [0u8; 8];
-            for (d, s) in tail.iter_mut().zip(rem.iter()) {
-                *d = *s;
-            }
-            words.push(RawWord(u64::from_le_bytes(tail)));
-        }
+        pack_bytes_le_into_proc_vec(words, bytes);
         RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
     } else {
         let bin_id = shared_bins.len() as u64;
@@ -1428,18 +1430,15 @@ impl IoTrapHost for LocalIoTrapHost {
 const ATOM_EINVAL: u32 = dreamvm_core_word::static_atom("einval");
 const ATOM_CONTROL: u32 = dreamvm_core_word::static_atom("control");
 
-/// `data` behind its `{packet, N}` header (`packet` is `0` for none), or `None`
-/// when `data` is too long for the header.
-fn frame_packet(packet: u8, data: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
-    let header = match packet {
-        0 => return Some(std::borrow::Cow::Borrowed(data)),
-        1 => u8::try_from(data.len()).ok()?.to_be_bytes().to_vec(),
-        2 => u16::try_from(data.len()).ok()?.to_be_bytes().to_vec(),
-        _ => u32::try_from(data.len()).ok()?.to_be_bytes().to_vec(),
+/// A right-aligned `{packet, N}` header and the index where it starts.
+fn packet_header(packet: u8, len: usize) -> Option<([u8; 4], usize)> {
+    let (len, start) = match packet {
+        0 => (0, 4),
+        1 => (u32::from(u8::try_from(len).ok()?), 3),
+        2 => (u32::from(u16::try_from(len).ok()?), 2),
+        _ => (u32::try_from(len).ok()?, 0),
     };
-    let mut framed = header;
-    framed.extend_from_slice(data);
-    Some(std::borrow::Cow::Owned(framed))
+    Some((len.to_be_bytes(), start))
 }
 
 /// Reports `{trace, Port, What, Args...}` to the sessions among `tracers` that trace `flag`.
@@ -1540,6 +1539,7 @@ struct PendingChunk {
     bytes: Vec<u8>,
     offset: usize,
     caller_pid: RawWord,
+    started: bool,
     emit_inet_reply: bool,
 }
 
@@ -1796,6 +1796,7 @@ impl PortTable {
                     bytes: data.to_vec(),
                     offset: 0,
                     caller_pid: RawWord(owner_raw),
+                    started: true,
                     emit_inet_reply: wants_inet,
                 });
                 inner.pending_output_bytes = inner.pending_output_bytes.saturating_add(data.len());
@@ -1825,6 +1826,7 @@ impl PortTable {
                         bytes: rem.to_vec(),
                         offset: 0,
                         caller_pid: RawWord(owner_raw),
+                        started: true,
                         emit_inet_reply: wants_inet,
                     });
                     if inner.pending_output_bytes >= inner.high_watermark {
@@ -1841,6 +1843,7 @@ impl PortTable {
                         bytes: data.to_vec(),
                         offset: 0,
                         caller_pid: RawWord(owner_raw),
+                        started: true,
                         emit_inet_reply: wants_inet,
                     });
                     if inner.pending_output_bytes >= inner.high_watermark {
@@ -2225,6 +2228,8 @@ impl PortTable {
     /// for an exiting or busy port first, then the iodata (`badarg`). The driver then
     /// receives the command (the `'receive'` trace). A command too long for its
     /// packet header fails the port with `einval` (`sys_drivers.c` `outputv`).
+    /// A command that fits its header but exceeds the byte limit is rejected
+    /// before framing or receive tracing.
     #[allow(clippy::too_many_arguments)]
     pub fn port_command(
         &self,
@@ -2245,8 +2250,8 @@ impl PortTable {
         let mut close_reason: Option<u32> = None;
         let mut staged_trap: Option<IoTrapTicket> = None;
         let mut send_sync_inet_reply = false;
+        let mut inner = lock_mutex(&slot.inner);
         let outcome = 'out: {
-            let mut inner = lock_mutex(&slot.inner);
             let sched_home = inner.sched_home;
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
@@ -2264,6 +2269,16 @@ impl PortTable {
             let Some(data) = data else {
                 return Err(PortError::BadArg);
             };
+            let header = packet_header(packet, data.len());
+            if let Some((_, start)) = header
+                && inner
+                    .pending_output_bytes
+                    .saturating_add(data.len())
+                    .saturating_add(4 - start)
+                    > self.max_buffer_bytes
+            {
+                return Err(PortError::SystemLimit);
+            }
             // The driver receives the command before it writes a byte, so the
             // `'receive'` event precedes anything the write makes the child send
             // back (`call_driver_output`). Delivering it under the slot lock is
@@ -2286,66 +2301,24 @@ impl PortTable {
             if let Some(event) = received {
                 host.deliver_port_trace(event);
             }
-            let Some(data) = frame_packet(packet, data) else {
+            let Some((header, start)) = header else {
                 close_reason = Some(ATOM_EINVAL);
                 break 'out Ok(PortCmdResult::SyncOk);
             };
-            let data = &*data;
-            if inner.pending_output_bytes.saturating_add(data.len()) > self.max_buffer_bytes {
-                return Err(PortError::SystemLimit);
-            }
+            let framed;
+            let data = if start == header.len() {
+                data
+            } else {
+                let header = header.get(start..).unwrap_or_default();
+                let mut bytes = Vec::with_capacity(header.len() + data.len());
+                bytes.extend_from_slice(header);
+                bytes.extend_from_slice(data);
+                framed = bytes;
+                framed.as_slice()
+            };
             let wants_inet_reply = inner.emit_inet_reply || (flags & PORT_CMD_FLAG_INET_REPLY) != 0;
 
-            if inner.busy {
-                // `FORCE` bypasses busy suspension while preserving strict FIFO output order!
-                if !inner.pending_queue.is_empty() {
-                    let ticket_id = match inner.active_write_ticket {
-                        Some(id) => id,
-                        None => {
-                            let id = self.next_ticket_id.fetch_add(1, Ordering::Relaxed);
-                            inner.active_write_ticket = Some(id);
-                            let owner_pid = RawWord(inner.connected_owner);
-                            let owner_home =
-                                owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
-                            staged_trap = Some(IoTrapTicket {
-                                ticket_id: id,
-                                port_word: port,
-                                owner_pid,
-                                sched_home: owner_home,
-                                interest: IoInterest::Write,
-                            });
-                            id
-                        }
-                    };
-                    inner.pending_queue.push_back(PendingChunk {
-                        bytes: data.to_vec(),
-                        offset: 0,
-                        caller_pid,
-                        emit_inet_reply: wants_inet_reply,
-                    });
-                    inner.pending_output_bytes =
-                        inner.pending_output_bytes.saturating_add(data.len());
-                    inner.output_msgs = inner.output_msgs.saturating_add(1);
-                    slot.sync_probe(&inner);
-                    Ok(PortCmdResult::QueuedAsync {
-                        ticket_id,
-                        pending_bytes: inner.pending_output_bytes,
-                    })
-                } else {
-                    self.try_or_queue_write_locked(
-                        &slot,
-                        &mut inner,
-                        port,
-                        sched_home,
-                        caller_pid,
-                        data,
-                        wants_inet_reply,
-                        &mut staged_trap,
-                        &mut send_sync_inet_reply,
-                        &mut close_reason,
-                    )
-                }
-            } else if inner.pending_output_bytes == 0 && inner.pending_queue.is_empty() {
+            if inner.pending_queue.is_empty() {
                 self.try_or_queue_write_locked(
                     &slot,
                     &mut inner,
@@ -2359,7 +2332,7 @@ impl PortTable {
                     &mut close_reason,
                 )
             } else {
-                // Pending bytes already queued (`!busy` or `FORCE` with non-empty queue) -> FIFO append!
+                // Append behind queued work, including when `FORCE` bypassed a busy port.
                 let ticket_id = match inner.active_write_ticket {
                     Some(id) => id,
                     None => {
@@ -2382,6 +2355,7 @@ impl PortTable {
                     bytes: data.to_vec(),
                     offset: 0,
                     caller_pid,
+                    started: false,
                     emit_inet_reply: wants_inet_reply,
                 });
                 inner.pending_output_bytes = inner.pending_output_bytes.saturating_add(data.len());
@@ -2397,11 +2371,12 @@ impl PortTable {
             }
         };
 
-        if let Some(reason) = close_reason {
-            let _ = self.close_port(port, reason, host);
-        }
         if let Some(ticket) = staged_trap {
             host.register_io_trap(ticket);
+        }
+        drop(inner);
+        if let Some(reason) = close_reason {
+            let _ = self.close_port(port, reason, host);
         }
         if send_sync_inet_reply {
             host.deliver_inet_reply(caller_pid, port, true, None);
@@ -2449,6 +2424,7 @@ impl PortTable {
                     bytes: rem.to_vec(),
                     offset: 0,
                     caller_pid,
+                    started: true,
                     emit_inet_reply: wants_inet_reply,
                 });
                 if inner.pending_output_bytes >= inner.high_watermark {
@@ -2478,6 +2454,7 @@ impl PortTable {
                     bytes: data.to_vec(),
                     offset: 0,
                     caller_pid,
+                    started: true,
                     emit_inet_reply: wants_inet_reply,
                 });
                 if inner.pending_output_bytes >= inner.high_watermark {
@@ -2510,8 +2487,11 @@ impl PortTable {
     }
 
     /// Reactor readiness callback draining queued outbound writes in strict FIFO order,
-    /// resuming FIFO `busy_waiters` once `pending_output_bytes == 0 || pending_output_bytes < low_watermark`,
-    /// and waking **only** the owner's `sched_home` doorbell upon trap completion.
+    /// resuming FIFO `busy_waiters` when the remaining bytes reach zero or fall
+    /// below the low watermark. The byte ceiling bounds queued bytes. Each pass
+    /// can call the driver for every queued command while holding the slot lock.
+    /// Ticket completion wakes the scheduler encoded in the owner PID sampled
+    /// at retirement, or the port's home if the slot has no PID owner.
     pub fn on_io_writable(&self, port: RawWord, host: &dyn IoTrapHost) -> Result<usize, PortError> {
         let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
@@ -2521,7 +2501,7 @@ impl PortTable {
         };
 
         let mut flushed_bytes = 0usize;
-        let mut completed_replies: Vec<(RawWord, bool)> = Vec::new();
+        let mut completed_replies = Vec::new();
         let mut resumed_waiters: Vec<RawWord> = Vec::new();
         let mut completed_ticket: Option<(u64, RawWord, u16)> = None;
         let mut close_reason: Option<u32> = None;
@@ -2532,10 +2512,23 @@ impl PortTable {
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
-            while let (Some(front), Some(drv)) =
-                (inner.pending_queue.front(), inner.driver.as_ref())
-            {
-                let write_res = drv.command_from(RawWord::NIL, front.remaining(), &inner.tracers);
+            loop {
+                let PortSlotInner {
+                    pending_queue,
+                    driver,
+                    tracers,
+                    ..
+                } = &mut *inner;
+                let (Some(front), Some(drv)) = (pending_queue.front_mut(), driver.as_ref()) else {
+                    break;
+                };
+                let caller = if front.started {
+                    RawWord::NIL
+                } else {
+                    front.caller_pid
+                };
+                let write_res = drv.command_from(caller, front.remaining(), tracers);
+                front.started = true;
                 match write_res {
                     SyncWriteOutcome::Completed => {
                         if let Some(chunk) = inner.pending_queue.pop_front() {
@@ -2545,7 +2538,7 @@ impl PortTable {
                                 inner.pending_output_bytes.saturating_sub(rem_len);
                             flushed_bytes = flushed_bytes.saturating_add(rem_len);
                             if chunk.emit_inet_reply {
-                                completed_replies.push((chunk.caller_pid, true));
+                                completed_replies.push(chunk.caller_pid);
                             }
                         }
                     }
@@ -2589,42 +2582,29 @@ impl PortTable {
             slot.sync_probe(&inner);
         }
 
-        if let Some(reason) = close_reason {
-            // The port failed mid-drain: the completions this drain staged and the
-            // waiters the low-watermark transition took still get their release
-            // before the close, and the close resumes whatever waiters it still
-            // holds itself.
-            for (caller_pid, ok) in completed_replies {
-                host.deliver_inet_reply(caller_pid, port, ok, None);
-            }
-            for waiter_pid in resumed_waiters {
-                host.resume_busy_waiter(waiter_pid, port);
-            }
-            if let Some((tid, owner_pid, owner_home)) = completed_ticket {
-                host.complete_io_trap(tid, port, owner_pid, owner_home);
-            }
-            let _ = self.close_port(port, reason, host);
-            return Err(PortError::Closed);
-        }
-
-        for (caller_pid, ok) in completed_replies {
-            host.deliver_inet_reply(caller_pid, port, ok, None);
+        // Staged replies and waiters are released before any driver-requested close.
+        for caller_pid in completed_replies {
+            host.deliver_inet_reply(caller_pid, port, true, None);
         }
         for waiter_pid in resumed_waiters {
             host.resume_busy_waiter(waiter_pid, port);
         }
         if let Some((tid, owner_pid, owner_home)) = completed_ticket {
             host.complete_io_trap(tid, port, owner_pid, owner_home);
-        } else if flushed_bytes > 0 {
-            // Even partial drain delivers progress; if owner has no ticket completion yet, do not spuriously wake other homes.
+        }
+        if let Some(reason) = close_reason {
+            let _ = self.close_port(port, reason, host);
+            return Err(PortError::Closed);
         }
         Ok(flushed_bytes)
     }
 
     /// Transfers port ownership (`erlang:port_connect/2` / `gen_tcp:controlling_process`) to
-    /// `new_owner_pid`; as in OTP, any process may set the owner. Atomically updates `connected_owner`, bidirectionally links
-    /// `new_owner_pid <-> port`, drains any buffered inbound packets eligible under `active_mode`
-    /// after releasing `slot.inner`, and wakes `new_owner_home` so no packet is ever stranded!
+    /// `new_owner_pid`. As in OTP, any process may set the owner. With the slot
+    /// locked, it enqueues any new reciprocal link, commits the owner and link
+    /// in the slot, and takes the inbound packets eligible under `active_mode`.
+    /// After unlocking it emits the connect traces, delivers the captured batch
+    /// to the new owner, and wakes an already linked active owner if the batch is empty.
     pub fn connect_owner(
         &self,
         port: RawWord,
@@ -2642,31 +2622,29 @@ impl PortTable {
             return Err(PortError::BadArg);
         };
 
-        let newly_linked = {
-            let inner = lock_mutex(&slot.inner);
-            if !inner.alive || inner.generation != generation {
-                return Err(PortError::BadArg);
-            }
-            !inner.links.contains(&new_owner_pid.0)
-        };
-        // `set_port_connected`: the new owner is linked first, and a link nobody
-        // receives leaves the port as it was.
-        if newly_linked && !host.deliver_port_link(new_owner_pid, port) {
-            return Err(PortError::BadArg);
-        }
-        let (staged_packets, format, had_active, tracers) = {
+        let (newly_linked, staged_packets, format, had_active, tracers) = {
             let mut inner = lock_mutex(&slot.inner);
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
             }
-            inner.connected_owner = new_owner_pid.0;
-            if !inner.links.contains(&new_owner_pid.0) {
+            let newly_linked = !inner.links.contains(&new_owner_pid.0);
+            if newly_linked {
+                if !host.deliver_port_link(new_owner_pid, port) {
+                    return Err(PortError::BadArg);
+                }
                 inner.links.push(new_owner_pid.0);
             }
+            inner.connected_owner = new_owner_pid.0;
             let (staged_packets, format, had_active) =
                 Self::collect_active_inbound_locked(&mut inner);
             slot.sync_probe(&inner);
-            (staged_packets, format, had_active, inner.tracers.clone())
+            (
+                newly_linked,
+                staged_packets,
+                format,
+                had_active,
+                inner.tracers.clone(),
+            )
         };
         if newly_linked {
             trace(
@@ -3437,5 +3415,109 @@ impl PortTable {
             drv
         };
         drv.call(cmd, data).map_err(|_| PortError::BadArg)
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    struct CloseWhenUnlocked<'a> {
+        table: &'a PortTable,
+        local: LocalIoTrapHost,
+    }
+
+    impl CloseWhenUnlocked<'_> {
+        fn close_when_unlocked(&self, port: RawWord) {
+            let (_, id) = unpack_local_port(port).unwrap();
+            let slot = self.table.slot_arc(id).unwrap();
+            if let Ok(guard) = slot.inner.try_lock() {
+                drop(guard);
+                self.table
+                    .close_port(port, ATOM_NORMAL, &self.local)
+                    .unwrap();
+            }
+        }
+    }
+
+    impl IoTrapHost for CloseWhenUnlocked<'_> {
+        fn register_io_trap(&self, ticket: IoTrapTicket) {
+            self.close_when_unlocked(ticket.port_word);
+            self.local.register_io_trap(ticket);
+        }
+
+        fn deliver_port_link(&self, pid: RawWord, port: RawWord) -> bool {
+            self.close_when_unlocked(port);
+            self.local.deliver_port_link(pid, port)
+        }
+
+        fn complete_io_trap(&self, id: u64, port: RawWord, pid: RawWord, home: u16) {
+            self.local.complete_io_trap(id, port, pid, home);
+        }
+
+        fn wake_home(&self, _: u16) {}
+        fn deliver_inet_reply(&self, _: RawWord, _: RawWord, _: bool, _: Option<u32>) {}
+        fn deliver_port_data(&self, _: RawWord, _: RawWord, _: PortPacketFormat, _: &[u8]) {}
+        fn deliver_port_down(&self, _: RawWord, _: u64, _: RawWord, _: u32, _: &DetachedTerm) {}
+        fn deliver_port_exit(&self, _: RawWord, _: RawWord, _: u32) {}
+        fn deliver_port_unlink(&self, _: RawWord, _: RawWord) {}
+        fn deliver_port_status(&self, _: RawWord, _: RawWord, _: u32) {}
+        fn resume_busy_waiter(&self, _: RawWord, _: RawWord) {}
+        fn deliver_port_trace(&self, _: PortTraceEvent) {}
+    }
+
+    #[test]
+    fn port_write_ticket_is_registered_before_close_can_retire_it() {
+        let table = PortTable::new(1, 64, ATOM_NORMAL, ATOM_NORMAL);
+        let host = CloseWhenUnlocked {
+            table: &table,
+            local: LocalIoTrapHost::new(1),
+        };
+        let owner = RawWord::local_pid(0, 0, 1);
+        let driver = Arc::new(TcpSocketSimDriver::new());
+        driver.set_would_block(true);
+        let port = table
+            .open_port(
+                0,
+                owner,
+                PortDriverKind::TcpSocketSim(driver),
+                PortConfig::default(),
+                &host.local,
+            )
+            .unwrap();
+        assert!(matches!(
+            table.port_command(port, owner, Some(b"data"), 0, 0, &host),
+            Ok(PortCmdResult::QueuedAsync { .. })
+        ));
+        if table.port_info(port).is_some() {
+            table.close_port(port, ATOM_NORMAL, &host).unwrap();
+        }
+        assert_eq!(host.local.active_trap_count(), 0);
+    }
+
+    #[test]
+    fn port_connect_publishes_its_link_before_close_can_retire_the_port() {
+        let table = PortTable::new(1, 64, ATOM_NORMAL, ATOM_NORMAL);
+        let host = CloseWhenUnlocked {
+            table: &table,
+            local: LocalIoTrapHost::new(1),
+        };
+        let owner = RawWord::local_pid(0, 0, 1);
+        let new_owner = RawWord::local_pid(0, 0, 2);
+        let port = table
+            .open_port(
+                0,
+                owner,
+                PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
+                PortConfig::default(),
+                &host.local,
+            )
+            .unwrap();
+        assert_eq!(table.connect_owner(port, owner, new_owner, &host), Ok(()));
+        assert_eq!(table.port_info(port).unwrap().connected_owner, new_owner);
+        table.close_port(port, ATOM_NORMAL, &host.local).unwrap();
+        assert!(host.local.take_events().iter().any(
+            |e| matches!(e, LocalPortEvent::PortExit { linked_pid, .. } if *linked_pid == new_owner)
+        ));
     }
 }

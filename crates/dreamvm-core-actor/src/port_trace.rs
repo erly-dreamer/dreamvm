@@ -9,6 +9,7 @@
 
 use std::sync::Mutex;
 
+use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm_core_heap::{OriginAlloc, RegionOwner};
 use dreamvm_core_word::{RawWord, SPACE_DETACHED, SPACE_YOUNG, TAG_TUPLE, static_atom};
 
@@ -254,7 +255,12 @@ pub fn tuple_term(parts: &[DetachedTerm]) -> DetachedTerm {
 
 /// The binary holding `bytes`.
 pub fn binary_term(bytes: &[u8]) -> DetachedTerm {
-    let mut words = Vec::with_capacity_in(2 + bytes.len() / 8, OriginAlloc::new());
+    let word_count = if bytes.len() <= ON_HEAP_BIN_LIMIT {
+        1 + bytes.len().div_ceil(8)
+    } else {
+        2
+    };
+    let mut words = Vec::with_capacity_in(word_count, OriginAlloc::new());
     let mut shared_bins = Vec::new_in(OriginAlloc::new());
     let root = build_bytes_into_slab(bytes, &mut words, &mut shared_bins);
     debug_assert_eq!(root.ptr_space(), SPACE_DETACHED);
@@ -414,6 +420,18 @@ mod tests {
 
     const TRACER_A: RawWord = RawWord::pid(10, 0);
     const TRACER_B: RawWord = RawWord::pid(11, 0);
+
+    #[test]
+    fn port_trace_binary_reserves_only_the_selected_word_extent() {
+        for len in [0, 1, ON_HEAP_BIN_LIMIT, ON_HEAP_BIN_LIMIT + 1, 4096] {
+            let bytes = vec![42; len];
+            let DetachedTerm::Slab(slab) = binary_term(&bytes) else {
+                panic!("expected a binary slab");
+            };
+            assert_eq!(slab.words.capacity(), slab.words.len());
+            assert_eq!(slab.shared_bins.len(), usize::from(len > ON_HEAP_BIN_LIMIT));
+        }
+    }
 
     #[test]
     fn set_tracing_follows_start_trace() {
