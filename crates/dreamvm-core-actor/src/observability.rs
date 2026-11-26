@@ -3,6 +3,7 @@
 //! and crash-frozen `IncidentId(u64)` registry (`100%` `#![forbid(unsafe_code)]`).
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
 use dreamvm_core_word::RawWord;
@@ -248,16 +249,17 @@ struct AtomicFlightSlot {
 
 const _: () = assert!(core::mem::size_of::<AtomicFlightSlot>() == 32);
 
-/// Epistemic honesty status for crash-frozen `FlightRing` recent-senders mining (`D2`).
+/// What the captured flight history can establish about an incident's senders.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub enum RecentSendersStatus {
     /// At least one sender event targeting `crashed_pid` was captured in the ring window.
     Found,
-    /// Zero senders were found and no scheduler `FlightRing` had wrapped since boot.
+    /// The captured history was complete and contained no sender events for the actor.
     #[default]
     NoneWithinFullHistory,
-    /// Zero senders were found in the retained tail, AND at least one scheduler `FlightRing`
-    /// had wrapped/exhausted its retention window (so earlier sends may have rolled off).
+    /// No sender was found in the captured history, which may have omitted events.
+    /// `window_ns` describes the recorded time span, and `earliest_seq` is the first
+    /// observed sequence (zero if no event was observed).
     InconclusiveWindowExhausted { window_ns: u64, earliest_seq: u64 },
 }
 
@@ -269,7 +271,7 @@ impl RecentSendersStatus {
             Self::NoneWithinFullHistory => "none (complete FlightRing history)".to_string(),
             Self::InconclusiveWindowExhausted { window_ns, .. } => {
                 let secs = (window_ns as f64) / 1_000_000_000.0;
-                format!("inconclusive (FlightRing window exhausted at {secs:.2}s)")
+                format!("inconclusive (incomplete FlightRing history, recorded span {secs:.2}s)")
             }
         }
     }
@@ -1096,7 +1098,11 @@ impl FlightRing {
         seq
     }
 
-    /// Returns `(total_written_events, first_ts_ns, last_ts_ns)` coverage metadata for snapshots.
+    /// Returns `(sequence_count, first_ts_ns, last_ts_ns)` for snapshot metadata.
+    /// The count includes reserved shared-writer sequences and sequences outside
+    /// retention. The timestamps describe local appends over the ring's lifetime.
+    /// The first is zero if sequence one had no timestamp, and the last is the
+    /// most recent nonzero timestamp. Shared appends supply neither timestamp.
     #[must_use]
     pub fn coverage_bounds(&self) -> (u64, u64, u64) {
         let written = self.write_seq.load(Ordering::Relaxed).saturating_sub(1);
@@ -1107,7 +1113,8 @@ impl FlightRing {
         )
     }
 
-    /// Returns all coherent recorded events ordered monotonically by `seq`.
+    /// Returns observed, coherently published events ordered by `seq`.
+    /// A slot can be missed if a writer is publishing or replacing it.
     #[must_use]
     pub fn snapshot(&self) -> Vec<FlightEvent> {
         let Some(slots) = self.slots.get() else {
@@ -1147,35 +1154,27 @@ impl FlightRing {
 
     /// Extracts a crash-time `IncidentSnapshot` listing recent unique senders (`Send` events
     /// whose `peer_or_aux == crashed_pid.0`) and all recent events involving `crashed_pid`,
-    /// reporting `InconclusiveWindowExhausted` when the ring wrapped and no senders remain.
+    /// reporting `InconclusiveWindowExhausted` when no sender was found and the
+    /// snapshot fails to cover every sequence through the sampled count.
     #[must_use]
     pub fn extract_incident(&self, crashed_pid: RawWord) -> IncidentSnapshot {
         let (written, first_ts, last_ts) = self.coverage_bounds();
-        let wrapped = written > self.capacity() as u64;
         let window_ns = last_ts.saturating_sub(first_ts);
         let snap = self.snapshot();
+        let incomplete = snap.len() as u64 != written
+            || snap.iter().zip(1..).any(|(event, seq)| event.seq != seq);
         let earliest_seq = snap.first().map_or(0, |e| e.seq);
-        Self::extract_incident_with_window(snap, crashed_pid, wrapped, window_ns, earliest_seq)
+        Self::extract_incident_with_window(snap, crashed_pid, incomplete, window_ns, earliest_seq)
     }
 
-    /// Extracts a crash-time [`IncidentSnapshot`] across a merged list of events from
-    /// multiple per-scheduler rings.
-    #[must_use]
-    pub fn extract_incident_from_events(
-        events: Vec<FlightEvent>,
-        crashed_pid: RawWord,
-    ) -> IncidentSnapshot {
-        let earliest_seq = events.first().map_or(0, |e| e.seq);
-        Self::extract_incident_with_window(events, crashed_pid, earliest_seq > 1, 0, earliest_seq)
-    }
-
-    /// Extracts a crash-time [`IncidentSnapshot`] with explicit `FlightRing` window-exhaustion
-    /// metadata so crash reports never print a misleading `"none"` when sends rolled off.
+    /// Extracts a crash-time [`IncidentSnapshot`] from a captured event window.
+    /// The caller sets `history_incomplete` if capture can omit events, including
+    /// events outside retention or slots missed during publication.
     #[must_use]
     pub fn extract_incident_with_window(
         events: Vec<FlightEvent>,
         crashed_pid: RawWord,
-        window_exhausted: bool,
+        history_incomplete: bool,
         window_ns: u64,
         earliest_seq: u64,
     ) -> IncidentSnapshot {
@@ -1196,7 +1195,7 @@ impl FlightRing {
         actor_events.reverse();
         let recent_senders_status = if !recent_senders.is_empty() {
             RecentSendersStatus::Found
-        } else if window_exhausted {
+        } else if history_incomplete {
             RecentSendersStatus::InconclusiveWindowExhausted {
                 window_ns,
                 earliest_seq,
@@ -1222,36 +1221,41 @@ pub const SHADOW_HEAD_CAP: usize = 16;
 /// Default rolling tail-frame capacity in [`ShadowRing`] ("what just happened?").
 pub const SHADOW_TAIL_CAP: usize = 48;
 
-/// One elided tail-call frame recorded when `gate_bits::SHADOW_STACK` is armed (`20 B`).
+/// One elided tail-call frame recorded when `gate_bits::SHADOW_STACK` is armed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(C)]
 pub struct ShadowFrame {
     pub module_atom: u32,
     pub fun_atom: u32,
     pub arity: u16,
+    /// Low bits of the code module ID exposed to diagnostic readers.
     pub mod_id_low16: u16,
     pub insn_pc: u32,
     pub repeat: u32,
+    mod_id_high16: u16,
 }
 
-const _: () = assert!(core::mem::size_of::<ShadowFrame>() == 20);
+const _: () = assert!(core::mem::size_of::<ShadowFrame>() == 24);
 
 impl ShadowFrame {
     #[inline(always)]
     #[must_use]
-    pub const fn same_mfa(self, module_atom: u32, fun_atom: u32, arity: u16) -> bool {
-        self.module_atom == module_atom && self.fun_atom == fun_atom && self.arity == arity
+    const fn same_function_version(self, other: Self) -> bool {
+        self.module_atom == other.module_atom
+            && self.fun_atom == other.fun_atom
+            && self.arity == other.arity
+            && self.mod_id_low16 == other.mod_id_low16
+            && self.mod_id_high16 == other.mod_id_high16
     }
 }
 
-/// Bounded ShadowChicken-style tail-call log (`0 B` when disarmed; `~1.3 KiB` when armed).
+/// Bounded tail-call log, allocated only when shadow-stack recording is armed.
 #[derive(Clone, Debug)]
 pub struct ShadowRing {
     pub head: Vec<ShadowFrame>,
-    pub head_cap: usize,
-    pub tail: Vec<ShadowFrame>,
-    pub tail_cap: usize,
-    pub tail_cursor: usize,
+    head_cap: usize,
+    pub tail: VecDeque<ShadowFrame>,
+    tail_cap: usize,
     pub dropped: u64,
     /// When `true` (explicit `dreamvm_debug:shadow_stack/2`), elided shadow frames are
     /// stitched directly into BEAM `try ... catch` stacktraces; when `false` (automatic
@@ -1289,9 +1293,8 @@ impl ShadowRing {
         Self {
             head: Vec::with_capacity(hc),
             head_cap: hc,
-            tail: Vec::with_capacity(tc),
+            tail: VecDeque::with_capacity(tc),
             tail_cap: tc,
-            tail_cursor: 0,
             dropped: 0,
             include_in_beam_stacktrace,
         }
@@ -1308,10 +1311,18 @@ impl ShadowRing {
         mod_id: u32,
         insn_pc: u32,
     ) {
-        let mod_id_low16 = (mod_id & 0xFFFF) as u16;
+        let frame = ShadowFrame {
+            module_atom,
+            fun_atom,
+            arity,
+            mod_id_low16: mod_id as u16,
+            mod_id_high16: (mod_id >> 16) as u16,
+            insn_pc,
+            repeat: 1,
+        };
         // 1. Self-recursion (`A -> A`): increment `repeat` on the most recent frame.
         if let Some(last) = self.last_mut_frame()
-            && last.same_mfa(module_atom, fun_atom, arity)
+            && last.same_function_version(frame)
         {
             last.repeat = last.repeat.saturating_add(1);
             last.insn_pc = insn_pc;
@@ -1319,105 +1330,51 @@ impl ShadowRing {
         }
 
         // 2. Mutual-recursion pair (`[..., A, B, A]` + incoming `B` -> `[..., A(r+1), B(r+1)]`).
-        if self.try_collapse_mutual_pair(module_atom, fun_atom, arity, insn_pc) {
+        if self.try_collapse_mutual_pair(frame) {
             return;
         }
 
-        let frame = ShadowFrame {
-            module_atom,
-            fun_atom,
-            arity,
-            mod_id_low16,
-            insn_pc,
-            repeat: 1,
-        };
         if self.head.len() < self.head_cap {
             self.head.push(frame);
-        } else if self.tail.len() < self.tail_cap {
-            self.tail.push(frame);
         } else {
-            let slot = self.tail_cursor % self.tail_cap;
-            self.tail[slot] = frame;
-            self.tail_cursor = self.tail_cursor.wrapping_add(1);
-            self.dropped = self.dropped.saturating_add(1);
+            if self.tail.len() == self.tail_cap {
+                self.tail.pop_front();
+                self.dropped = self.dropped.saturating_add(1);
+            }
+            self.tail.push_back(frame);
         }
     }
 
-    fn total_stored(&self) -> usize {
-        self.head.len() + self.tail.len()
+    fn chronological_index(&self, rev_offset: usize) -> Option<usize> {
+        (self.head.len() + self.tail.len()).checked_sub(1 + rev_offset)
     }
 
     fn get_chronological_mut(&mut self, rev_offset: usize) -> Option<&mut ShadowFrame> {
-        let total = self.total_stored();
-        if rev_offset >= total {
-            return None;
-        }
-        let chrono_idx = total - 1 - rev_offset;
-        if chrono_idx < self.head.len() {
-            return self.head.get_mut(chrono_idx);
-        }
-        let tail_rel = chrono_idx - self.head.len();
-        let tail_len = self.tail.len();
-        let phys = if tail_len < self.tail_cap {
-            tail_rel
+        let index = self.chronological_index(rev_offset)?;
+        if let Some(tail_index) = index.checked_sub(self.head.len()) {
+            self.tail.get_mut(tail_index)
         } else {
-            (self.tail_cursor + tail_rel) % self.tail_cap
-        };
-        self.tail.get_mut(phys)
+            self.head.get_mut(index)
+        }
     }
 
     fn get_chronological(&self, rev_offset: usize) -> Option<ShadowFrame> {
-        let total = self.total_stored();
-        if rev_offset >= total {
-            return None;
-        }
-        let chrono_idx = total - 1 - rev_offset;
-        if chrono_idx < self.head.len() {
-            return self.head.get(chrono_idx).copied();
-        }
-        let tail_rel = chrono_idx - self.head.len();
-        let tail_len = self.tail.len();
-        let phys = if tail_len < self.tail_cap {
-            tail_rel
+        let index = self.chronological_index(rev_offset)?;
+        if let Some(tail_index) = index.checked_sub(self.head.len()) {
+            self.tail.get(tail_index).copied()
         } else {
-            (self.tail_cursor + tail_rel) % self.tail_cap
-        };
-        self.tail.get(phys).copied()
+            self.head.get(index).copied()
+        }
     }
 
     fn last_mut_frame(&mut self) -> Option<&mut ShadowFrame> {
         self.get_chronological_mut(0)
     }
 
-    fn pop_newest_unwrapped(&mut self) -> bool {
-        if !self.tail.is_empty() {
-            if self.dropped == 0 {
-                self.tail.pop();
-                return true;
-            }
-            // Ring already wrapped: rewind cursor by 1 without losing `dropped`.
-            self.tail_cursor = if self.tail_cursor == 0 {
-                self.tail_cap - 1
-            } else {
-                self.tail_cursor - 1
-            };
-            self.dropped = self.dropped.saturating_sub(1);
-            return true;
+    fn try_collapse_mutual_pair(&mut self, incoming: ShadowFrame) -> bool {
+        if self.dropped != 0 && self.tail.len() < 3 {
+            return false;
         }
-        if !self.head.is_empty() {
-            self.head.pop();
-            return true;
-        }
-        false
-    }
-
-    fn try_collapse_mutual_pair(
-        &mut self,
-        module_atom: u32,
-        fun_atom: u32,
-        arity: u16,
-        insn_pc: u32,
-    ) -> bool {
         // Pattern at end of chronological log: `[..., f2=A, f1=B, f0=A(repeat==1)]` + incoming `B`.
         let (Some(f0), Some(f1), Some(f2)) = (
             self.get_chronological(0),
@@ -1426,18 +1383,18 @@ impl ShadowRing {
         ) else {
             return false;
         };
-        if f0.repeat == 1
-            && f0.same_mfa(f2.module_atom, f2.fun_atom, f2.arity)
-            && f1.same_mfa(module_atom, fun_atom, arity)
-            && self.pop_newest_unwrapped()
-        {
+        if f0.repeat == 1 && f0.same_function_version(f2) && f1.same_function_version(incoming) {
+            if self.tail.pop_back().is_none() {
+                self.head.pop();
+            }
             // Now chronological end is `[..., f2=A, f1=B]`: increment both!
             if let Some(b_slot) = self.get_chronological_mut(0) {
                 b_slot.repeat = b_slot.repeat.saturating_add(1);
-                b_slot.insn_pc = insn_pc;
+                b_slot.insn_pc = incoming.insn_pc;
             }
             if let Some(a_slot) = self.get_chronological_mut(1) {
                 a_slot.repeat = a_slot.repeat.saturating_add(1);
+                a_slot.insn_pc = f0.insn_pc;
             }
             return true;
         }
@@ -1447,15 +1404,11 @@ impl ShadowRing {
     /// Returns `(head_oldest_first, dropped_middle_count, tail_oldest_first)`.
     #[must_use]
     pub fn ordered_frames(&self) -> (Vec<ShadowFrame>, u64, Vec<ShadowFrame>) {
-        let mut tail_ordered = Vec::with_capacity(self.tail.len());
-        if self.tail.len() < self.tail_cap || self.dropped == 0 {
-            tail_ordered.extend_from_slice(&self.tail);
-        } else {
-            let start = self.tail_cursor % self.tail_cap;
-            tail_ordered.extend_from_slice(&self.tail[start..]);
-            tail_ordered.extend_from_slice(&self.tail[..start]);
-        }
-        (self.head.clone(), self.dropped, tail_ordered)
+        (
+            self.head.clone(),
+            self.dropped,
+            self.tail.iter().copied().collect(),
+        )
     }
 }
 
@@ -1608,7 +1561,7 @@ pub struct FreezeLease {
     pub expires_at_ms: u64,
 }
 
-/// Self-explaining runtime guardrail notification (`discussion.md` §6).
+/// Runtime guardrail notification for debugger operations.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DebugGuardrailEvent {
     pub kind: &'static str,
@@ -1691,8 +1644,9 @@ impl DebugFreezeTable {
         Some(lease)
     }
 
-    /// Collects all expired leases (`now_ms >= expires_at_ms`) and emits self-explaining
-    /// guardrail events so forgotten debugger pauses auto-thaw deterministically.
+    /// Removes expired leases and reports their release. The caller routes the
+    /// thaw signals. Each actor releases this hold when it processes its signal
+    /// and resumes when all suspension holds have cleared.
     pub fn take_expired(&self, now_ms: u64) -> Vec<FreezeLease> {
         if !self.has_active_leases() {
             return Vec::new();
@@ -1701,15 +1655,9 @@ impl DebugFreezeTable {
             .leases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut expired = Vec::new();
-        let mut i = 0;
-        while i < guard.len() {
-            if now_ms >= guard[i].expires_at_ms {
-                expired.push(guard.remove(i));
-            } else {
-                i += 1;
-            }
-        }
+        let expired: Vec<_> = guard
+            .extract_if(.., |lease| now_ms >= lease.expires_at_ms)
+            .collect();
         self.active_count
             .store(guard.len() as u64, Ordering::Relaxed);
         drop(guard);
@@ -1725,10 +1673,10 @@ impl DebugFreezeTable {
                 evs.push(DebugGuardrailEvent {
                     kind: "freeze_auto_thaw",
                     detail: format!(
-                        "auto-thawed {} actor(s) in {} freeze lease #{} after {}ms lease expiry",
-                        l.frozen_pids.len(),
+                        "expired {} freeze lease #{} for {} actor(s) after {}ms",
                         l.scope.as_str(),
                         l.lease_id,
+                        l.frozen_pids.len(),
                         l.expires_at_ms.saturating_sub(l.armed_at_ms),
                     ),
                     remediation_verb: "dreamvm debug thaw <lease_id>",
@@ -1764,5 +1712,80 @@ impl DebugFreezeTable {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flight_ring_incomplete_snapshot_cannot_prove_no_recent_senders() {
+        let ring = FlightRing::with_capacity_pow2(16);
+        let victim = RawWord::local_pid(0, 0, 1);
+        let sender = RawWord::local_pid(0, 0, 2);
+        ring.record(0, sender, 0, FlightKind::Send, 0, victim.0);
+        ring.record(0, sender, 0, FlightKind::SchedOut, 0, 0);
+        // Model a reserved slot whose publication the snapshot misses.
+        ring.ensure_slots()[1].words[0].store(0, Ordering::Relaxed);
+        let snapshot = ring.extract_incident(victim);
+        assert!(snapshot.recent_senders.is_empty());
+        assert!(snapshot.recent_senders_status.is_inconclusive());
+    }
+
+    #[test]
+    fn shadow_ring_collapses_a_wrapped_pair_without_restoring_dropped_frames() {
+        let mut ring = ShadowRing::with_capacities(1, 3);
+        for fun in [0, 9, 1, 2, 1, 2] {
+            ring.record_tail_call(1, fun, 0, 3, fun);
+        }
+        let (head, dropped, tail) = ring.ordered_frames();
+        assert_eq!(head[0].fun_atom, 0);
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            tail.iter()
+                .map(|f| (f.fun_atom, f.repeat))
+                .collect::<Vec<_>>(),
+            [(1, 2), (2, 2)]
+        );
+
+        ring.record_tail_call(1, 4, 0, 3, 0);
+        let (_, dropped, tail) = ring.ordered_frames();
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            tail.iter().map(|f| f.fun_atom).collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+    }
+
+    #[test]
+    fn shadow_ring_does_not_merge_frames_from_distinct_module_generations() {
+        let mut ring = ShadowRing::with_capacities(1, 6);
+        for (fun, generation, pc) in [
+            (0, 2, 10),
+            (0, 3, 20),
+            (1, 2, 30),
+            (0, 3, 40),
+            (1, 3, 50),
+            (1, 0x1_0003, 60),
+        ] {
+            ring.record_tail_call(1, fun, 0, generation, pc);
+        }
+        let (head, _, tail) = ring.ordered_frames();
+        let sites = head
+            .iter()
+            .chain(&tail)
+            .map(|f| (f.mod_id_low16, f.insn_pc, f.repeat));
+        assert_eq!(
+            sites.collect::<Vec<_>>(),
+            [
+                (2, 10, 1),
+                (3, 20, 1),
+                (2, 30, 1),
+                (3, 40, 1),
+                (3, 50, 1),
+                (3, 60, 1)
+            ]
+        );
     }
 }

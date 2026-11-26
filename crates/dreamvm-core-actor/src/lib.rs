@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! # `dreamvm-core-actor` (Layer 7)
+//! # `dreamvm-core-actor` (Layer 13)
+//!
+//! The `native-processes` feature enables Rust service and grain protocols,
+//! including the GenServer, supervisor, and substrate APIs. The default `beam`
+//! feature also enables BEAM execution homes and code loading support.
 //!
 //! Cache-line-split unified `Actor`:
 //! - Exact **`128 B` `#[repr(C, align(64))] ActorHot`** (`2 × 64 B` cache lines) +
@@ -5549,7 +5553,7 @@ mod tests {
         assert!(snap.recent_senders_status.is_inconclusive());
         let verdict = snap.recent_senders_status.verdict_label();
         assert!(
-            verdict.starts_with("inconclusive (FlightRing window exhausted at "),
+            verdict.starts_with("inconclusive (incomplete FlightRing history, recorded span "),
             "got verdict: {verdict}"
         );
     }
