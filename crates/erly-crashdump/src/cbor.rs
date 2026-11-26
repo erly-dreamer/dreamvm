@@ -140,20 +140,20 @@ pub struct CrashDump {
     /// Native Rust process attribution, `#[derive(Inspect)]` states, and panic backtraces.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_actors: Vec<NativeActorEntry>,
-    /// Tail-call-preserving `ShadowRing` stack frames (`DBG-2`).
+    /// Stack frames with tail-call history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadow_stacks: Vec<ShadowStackEntry>,
     /// Explicit `{dreamvm_truncated, Reason, OmittedBytes}` markers emitted during capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truncations: Vec<TruncationMarker>,
-    /// Optional sandboxed-isolate forensic section (`ISO-1`), partitioned strictly to the
+    /// Optional sandboxed-isolate forensic section, partitioned to the
     /// owning isolate and redacting heap/stack/dictionary/mailbox details to `"<redacted>"`
     /// for processes with `process_flag(sensitive, true)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolate_forensics: Option<IsolateForensicsSection>,
 }
 
-/// Partitioned forensic metadata for a single process in an isolate crashdump (`ISO-1`).
+/// Partitioned forensic metadata for a single process in an isolate crashdump.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolateProcessForensics {
     /// Process identifier string (`<0.N.0>`).
@@ -168,7 +168,7 @@ pub struct IsolateProcessForensics {
     pub messages_dump: String,
 }
 
-/// Isolate-partitioned forensic summary embedded in [`CrashDump`] (`ISO-1`).
+/// Forensic summary for one isolate embedded in [`CrashDump`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolateForensicsSection {
     /// Numeric `IsolateId` when captured from a `VmProfile::SandboxedIsolate`.
@@ -422,27 +422,31 @@ pub struct LogEntry {
     pub meta: Vec<(String, String)>,
 }
 
-/// Serialise a [`CrashDump`] to CBOR (RFC 8949) on `w`.
+/// Serialise a [`CrashDump`] to CBOR (RFC 8949) on `w`, then flush `w`.
 ///
 /// # Errors
 ///
 /// Any I/O or serialisation failure is returned as a `String` so the
 /// fatal-fault writer can log it without a heavyweight error type on the path.
-pub fn write_crashdump<W: Write>(dump: &CrashDump, w: W) -> Result<(), String> {
-    ciborium::into_writer(dump, w).map_err(|e| format!("crashdump CBOR encode failed: {e}"))
+pub fn write_crashdump<W: Write>(dump: &CrashDump, mut w: W) -> Result<(), String> {
+    ciborium::into_writer(dump, &mut w)
+        .map_err(|e| format!("crashdump CBOR encode failed: {e}"))?;
+    w.flush()
+        .map_err(|e| format!("crashdump CBOR flush failed: {e}"))
 }
 
-/// Read a [`CrashDump`] back from CBOR on `r`, validating the magic tag and
-/// schema version.
+/// Read one complete CBOR crashdump from `r` through EOF, validating the
+/// magic tag and schema version.
 ///
 /// # Errors
 ///
 /// Rejects a file that is not a DREAM crashdump ([`CrashDumpError::BadMagic`])
 /// or one written by a newer, incompatible schema
-/// ([`CrashDumpError::UnsupportedVersion`]).
-pub fn read_crashdump<R: Read>(r: R) -> Result<CrashDump, CrashDumpError> {
+/// ([`CrashDumpError::UnsupportedVersion`]). Trailing bytes and I/O failures
+/// are reported as [`CrashDumpError::Decode`].
+pub fn read_crashdump<R: Read>(mut r: R) -> Result<CrashDump, CrashDumpError> {
     let dump: CrashDump =
-        ciborium::from_reader(r).map_err(|e| CrashDumpError::Decode(e.to_string()))?;
+        ciborium::from_reader(&mut r).map_err(|e| CrashDumpError::Decode(e.to_string()))?;
     if dump.magic != CRASHDUMP_MAGIC {
         return Err(CrashDumpError::BadMagic { found: dump.magic });
     }
@@ -452,7 +456,13 @@ pub fn read_crashdump<R: Read>(r: R) -> Result<CrashDump, CrashDumpError> {
             supported: CRASHDUMP_VERSION,
         });
     }
-    Ok(dump)
+    match r.read_exact(&mut [0]) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(dump),
+        Err(e) => Err(CrashDumpError::Decode(e.to_string())),
+        Ok(()) => Err(CrashDumpError::Decode(
+            "trailing bytes after crashdump".into(),
+        )),
+    }
 }
 
 /// Tiered query granularity shared across `dreamvm:snapshot/1`, `dreamvm crashdump query`, and `dreamvm mcp`.
@@ -650,7 +660,7 @@ pub struct NativeActorEntry {
     pub panic_backtrace: Option<String>,
 }
 
-/// Serializable `ShadowRing` tail-call history entry (`DBG-2`).
+/// Serializable tail-call history for one process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShadowStackEntry {
     /// Process PID string.
@@ -667,23 +677,13 @@ pub struct ShadowStackEntry {
 pub struct TruncationMarker {
     /// Section or field where truncation occurred (e.g. `"max_procs"`, `"max_bytes"`).
     pub reason: String,
-    /// Exact byte or item count omitted.
+    /// Omission magnitude. The reason identifies whether this is a byte
+    /// count, a byte estimate, or an item count.
     pub omitted_bytes: u64,
 }
 
-impl TruncationMarker {
-    /// Formats the canonical BEAM diagnostic marker string `{dreamvm_truncated, Reason, OmittedBytes}`.
-    #[must_use]
-    pub fn to_beam_marker_string(&self) -> String {
-        format!(
-            "{{dreamvm_truncated, {}, {}}}",
-            self.reason, self.omitted_bytes
-        )
-    }
-}
-
-/// Truncate a UTF-8 diagnostic string to `max_bytes` on a character boundary, returning
-/// an explicit [`TruncationMarker`] when bytes were omitted.
+/// Retain at most `max_bytes` of UTF-8 diagnostic text on a character
+/// boundary. The separate [`TruncationMarker`] reports any omitted bytes.
 #[must_use]
 pub fn truncate_diagnostic_str(
     input: &str,
@@ -702,6 +702,47 @@ pub fn truncate_diagnostic_str(
         reason: reason.to_string(),
         omitted_bytes: omitted,
     };
-    let rendered = format!("{}...{}", &input[..cut], marker.to_beam_marker_string());
-    (rendered, Some(marker))
+    (input[..cut].to_owned(), Some(marker))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, BufWriter, Write};
+
+    struct FailsOnWrite;
+
+    impl Write for FailsOnWrite {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk full"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn buffered_delivery_errors_reach_the_caller() {
+        let dump = CrashDump::new("test", "", "");
+        let error = write_crashdump(&dump, BufWriter::new(FailsOnWrite)).unwrap_err();
+        assert!(error.contains("disk full"));
+    }
+
+    #[test]
+    fn cbor_reader_requires_one_complete_artifact() {
+        let dump = CrashDump::new("test", "", "");
+        let mut bytes = Vec::new();
+        write_crashdump(&dump, &mut bytes).unwrap();
+        assert!(read_crashdump(bytes.as_slice()).is_ok());
+        bytes.push(0xf6);
+        assert!(read_crashdump(bytes.as_slice()).is_err());
+    }
+
+    #[test]
+    fn returned_diagnostic_text_fits_its_byte_budget() {
+        let (text, marker) = truncate_diagnostic_str("aébc", 2, "budget");
+        assert_eq!(text, "a");
+        assert_eq!(marker.unwrap().omitted_bytes, 4);
+    }
 }
