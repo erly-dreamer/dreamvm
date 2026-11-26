@@ -21,8 +21,9 @@ pub const BINDIR_PROGRAM: &str = "inet_gethost";
 /// no release metadata, the root must contain exactly one usable ERTS bin.
 /// An embedded archive can identify its ERTS version through release metadata
 /// or the bundled `erts.app`. With neither, it must have one usable candidate.
-/// On Unix the embedded program is copied beneath `XDG_CACHE_HOME` or
-/// `HOME/.cache` when one of those cache locations is available.
+/// On Unix the embedded program is copied beneath `XDG_CACHE_HOME`,
+/// `HOME/.cache`, or a private per-user temporary directory fallback when
+/// neither cache location is set or writable.
 /// Returns `None` when no usable program is found.
 #[must_use]
 pub fn otp_bindir(root: &Path, embedded_otp: Option<&EmbeddedArchive>) -> Option<PathBuf> {
@@ -96,9 +97,34 @@ fn usable_program(bin: &Path) -> bool {
 
 #[cfg(unix)]
 fn embedded_bindir(archive: &EmbeddedArchive) -> Option<PathBuf> {
-    let cache = cache_root()?;
     let bytes = embedded_program(archive)?;
-    materialised_bindir(&cache, &bytes)
+    embedded_bindir_with_cache(cache_root().as_deref(), &temp_dir_base(), &bytes)
+}
+
+#[cfg(unix)]
+fn embedded_bindir_with_cache(
+    primary_cache: Option<&Path>,
+    temp_base: &Path,
+    bytes: &[u8],
+) -> Option<PathBuf> {
+    if let Some(cache) = primary_cache
+        && let Ok(dir) = try_materialised_bindir(cache, bytes)
+    {
+        return Some(dir);
+    }
+    let (dir, error) = match temp_cache_root_in(temp_base, current_uid(temp_base)) {
+        Ok(temp_cache) => match try_materialised_bindir(&temp_cache, bytes) {
+            Ok(dir) => return Some(dir),
+            Err(failure) => failure,
+        },
+        Err(error) => (temp_base.to_path_buf(), error),
+    };
+    tracing::warn!(
+        dir = %dir.display(),
+        %error,
+        "cannot write the embedded inet_gethost; native host lookups are unavailable"
+    );
+    None
 }
 
 #[cfg(unix)]
@@ -111,6 +137,117 @@ fn cache_root() -> Option<PathBuf> {
     absolute("XDG_CACHE_HOME")
         .or_else(|| absolute("HOME").map(|home| home.join(".cache")))
         .map(|base| base.join("dreamvm/erts-bin"))
+}
+
+#[cfg(unix)]
+fn temp_dir_base() -> PathBuf {
+    let dir = std::env::temp_dir();
+    if dir.is_absolute() {
+        dir
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
+#[cfg(unix)]
+fn current_uid(probe_dir: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        return Some(meta.uid());
+    }
+    static CACHED_UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Some(uid);
+    }
+    let uid = tempfile::NamedTempFile::new_in(probe_dir)
+        .ok()
+        .and_then(|file| file.as_file().metadata().ok())
+        .map(|meta| meta.uid())?;
+    let _ = CACHED_UID.set(uid);
+    Some(uid)
+}
+
+#[cfg(unix)]
+fn is_private_owned_dir(dir: &Path, expected_uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Ok(metadata) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    metadata.is_dir()
+        && metadata.uid() == expected_uid
+        && metadata.permissions().mode() & 0o777 == 0o700
+}
+
+#[cfg(unix)]
+struct FallbackTempCacheStore {
+    dirs: std::sync::Mutex<std::collections::HashMap<PathBuf, tempfile::TempDir>>,
+}
+
+#[cfg(unix)]
+impl FallbackTempCacheStore {
+    fn new() -> std::sync::Arc<Self> {
+        let store = std::sync::Arc::new(Self {
+            dirs: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+        dreamvm_resources::process_exit::register(&store);
+        store
+    }
+
+    fn get_or_create(&self, base: &Path, expected_uid: Option<u32>) -> std::io::Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut dirs = self.dirs.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = dirs.get(base) {
+            let path = existing.path();
+            let valid = expected_uid
+                .or_else(|| current_uid(path))
+                .is_some_and(|uid| is_private_owned_dir(path, uid));
+            if valid {
+                return Ok(path.to_path_buf());
+            }
+            dirs.remove(base);
+        }
+        let created = tempfile::Builder::new()
+            .prefix("dreamvm-erts-bin-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(base)?;
+        let path = created.path().to_path_buf();
+        dirs.insert(base.to_path_buf(), created);
+        Ok(path)
+    }
+}
+
+#[cfg(unix)]
+impl dreamvm_resources::process_exit::ProcessExitCleanup for FallbackTempCacheStore {
+    fn cleanup_before_process_exit(&self) {
+        let dirs =
+            std::mem::take(&mut *self.dirs.lock().unwrap_or_else(|error| error.into_inner()));
+        for (_, dir) in dirs {
+            let _ = dir.close();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fallback_temp_cache_store() -> &'static std::sync::Arc<FallbackTempCacheStore> {
+    static STORE: std::sync::OnceLock<std::sync::Arc<FallbackTempCacheStore>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(FallbackTempCacheStore::new)
+}
+
+#[cfg(unix)]
+fn temp_cache_root_in(base: &Path, uid: Option<u32>) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    if let Some(uid) = uid {
+        let per_uid = base.join(format!("dreamvm-erts-bin-u{uid}"));
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&per_uid);
+        if is_private_owned_dir(&per_uid, uid) {
+            return Ok(per_uid);
+        }
+    }
+    fallback_temp_cache_store().get_or_create(base, uid)
 }
 
 #[cfg(unix)]
@@ -164,35 +301,52 @@ fn embedded_program(archive: &EmbeddedArchive) -> Option<std::borrow::Cow<'_, [u
 }
 
 #[cfg(unix)]
-fn materialised_bindir(cache: &Path, bytes: &[u8]) -> Option<PathBuf> {
+fn try_materialised_bindir(
+    cache: &Path,
+    bytes: &[u8],
+) -> Result<PathBuf, (PathBuf, std::io::Error)> {
     use sha2::{Digest, Sha256};
 
     let dir = cache.join(crate::embedded::hex_lowercase(&Sha256::digest(bytes)));
     match write_program(&dir, bytes) {
-        Ok(()) => Some(dir),
-        Err(error) => {
-            tracing::warn!(
-                dir = %dir.display(),
-                %error,
-                "cannot write the embedded inet_gethost; native host lookups are unavailable"
-            );
-            None
-        }
+        Ok(()) => Ok(dir),
+        Err(error) => Err((dir, error)),
     }
+}
+
+#[cfg(all(test, unix))]
+fn materialised_bindir(cache: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    try_materialised_bindir(cache, bytes).ok()
 }
 
 /// Reuse a verified executable or atomically replace it from the archive.
 #[cfg(unix)]
 fn write_program(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::{Read, Write};
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
 
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    let metadata = std::fs::symlink_metadata(dir)?;
-    if !metadata.is_dir() || metadata.permissions().mode() & 0o777 != 0o700 {
+    write_program_with_uid(dir, bytes, current_uid(dir))
+}
+
+#[cfg(unix)]
+fn write_program_with_uid(
+    dir: &Path,
+    bytes: &[u8],
+    expected_uid: Option<u32>,
+) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Some(expected_uid) = expected_uid else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "cannot determine current user for embedded ERTS bindir",
+        ));
+    };
+    if !is_private_owned_dir(dir, expected_uid) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "embedded ERTS bindir must be a private directory",
@@ -202,6 +356,7 @@ fn write_program(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let program = dir.join(BINDIR_PROGRAM);
     if let Ok(metadata) = std::fs::symlink_metadata(&program)
         && metadata.is_file()
+        && metadata.uid() == expected_uid
         && metadata.permissions().mode() & 0o7777 == 0o755
         && metadata.len() == bytes.len() as u64
     {
@@ -349,6 +504,107 @@ mod tests {
         let error = write_program(&dir, b"#!/bin/sh\n").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(!dir.join(BINDIR_PROGRAM).exists());
+    }
+
+    #[test]
+    fn embedded_cache_allows_a_0755_parent_cache_directory() {
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(cache.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bytes = b"#!/bin/sh\n";
+        let dir = materialised_bindir(cache.path(), bytes).expect("bindir");
+        let dir_meta = std::fs::symlink_metadata(&dir).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::read(dir.join(BINDIR_PROGRAM)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn temp_cache_fallback_creates_and_reuses_a_private_per_uid_dir() {
+        let temp_base = tempfile::tempdir().unwrap();
+        let bytes = b"#!/bin/sh\n";
+        let first = embedded_bindir_with_cache(None, temp_base.path(), bytes).expect("first");
+        let second = embedded_bindir_with_cache(None, temp_base.path(), bytes).expect("second");
+        assert_eq!(first, second);
+        let parent = first.parent().expect("per-uid cache parent");
+        assert_eq!(parent.parent(), Some(temp_base.path()));
+        let parent_meta = std::fs::symlink_metadata(parent).unwrap();
+        assert_eq!(parent_meta.permissions().mode() & 0o777, 0o700);
+        let dir_meta = std::fs::symlink_metadata(&first).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        let program_meta = std::fs::symlink_metadata(first.join(BINDIR_PROGRAM)).unwrap();
+        assert_eq!(program_meta.permissions().mode() & 0o7777, 0o755);
+    }
+
+    #[test]
+    fn temp_cache_fallback_avoids_a_squatted_nonprivate_per_uid_dir() {
+        let temp_base = tempfile::tempdir().unwrap();
+        let uid = current_uid(temp_base.path()).expect("current uid");
+        let squatted = temp_base.path().join(format!("dreamvm-erts-bin-u{uid}"));
+        std::fs::create_dir(&squatted).unwrap();
+        std::fs::set_permissions(&squatted, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bytes = b"#!/bin/sh\n";
+        let first = embedded_bindir_with_cache(None, temp_base.path(), bytes).expect("first");
+        let second = embedded_bindir_with_cache(None, temp_base.path(), bytes).expect("second");
+        assert_eq!(first, second);
+        assert!(!first.starts_with(&squatted));
+        assert!(first.starts_with(temp_base.path()));
+        let dir_meta = std::fs::symlink_metadata(&first).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::read(first.join(BINDIR_PROGRAM)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn write_program_rejects_mismatched_or_undetermined_uid() {
+        let cache = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let uid = current_uid(cache.path()).expect("current uid");
+        let wrong_uid = uid.wrapping_add(1);
+        assert!(is_private_owned_dir(cache.path(), uid));
+        assert!(!is_private_owned_dir(cache.path(), wrong_uid));
+
+        let mismatch =
+            write_program_with_uid(cache.path(), b"#!/bin/sh\n", Some(wrong_uid)).unwrap_err();
+        assert_eq!(mismatch.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!cache.path().join(BINDIR_PROGRAM).exists());
+
+        let unknown = write_program_with_uid(cache.path(), b"#!/bin/sh\n", None).unwrap_err();
+        assert_eq!(unknown.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!cache.path().join(BINDIR_PROGRAM).exists());
+    }
+
+    #[test]
+    fn fallback_temp_cache_store_cleans_up_on_process_exit() {
+        use dreamvm_resources::process_exit::ProcessExitCleanup;
+
+        let temp_base = tempfile::tempdir().unwrap();
+        let uid = current_uid(temp_base.path()).expect("current uid");
+        let store = FallbackTempCacheStore::new();
+        let first = store
+            .get_or_create(temp_base.path(), Some(uid))
+            .expect("first");
+        let second = store
+            .get_or_create(temp_base.path(), Some(uid))
+            .expect("second");
+        assert_eq!(first, second);
+        assert!(is_private_owned_dir(&first, uid));
+
+        store.cleanup_before_process_exit();
+        assert!(!first.exists());
+    }
+
+    #[test]
+    fn embedded_bindir_falls_back_when_primary_cache_is_unwritable() {
+        let primary = tempfile::tempdir().unwrap();
+        let blocked = primary.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let temp_base = tempfile::tempdir().unwrap();
+        let bytes = b"#!/bin/sh\n";
+        let dir = embedded_bindir_with_cache(Some(&blocked), temp_base.path(), bytes)
+            .expect("temp fallback");
+        assert!(dir.starts_with(temp_base.path()));
+        assert_eq!(std::fs::read(dir.join(BINDIR_PROGRAM)).unwrap(), bytes);
     }
 
     #[test]
