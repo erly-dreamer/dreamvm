@@ -1054,7 +1054,15 @@ impl JumpTableDesc {
                 if v < *min_val {
                     return *fail_pc;
                 }
-                let off = (v - *min_val) as usize;
+                // A `min_val` from outside the TAG_SMALL domain (the public
+                // constructor and the snapshot decoder accept a full `i64`)
+                // makes the difference overflow; such a value selects nothing.
+                let Some(off) = v
+                    .checked_sub(*min_val)
+                    .and_then(|diff| usize::try_from(diff).ok())
+                else {
+                    return *fail_pc;
+                };
                 targets.get(off).copied().unwrap_or(*fail_pc)
             }
             Self::SortedWord {
@@ -7557,6 +7565,22 @@ mod tests {
         assert_eq!(sorted.resolve(RawWord::atom(2)), 20);
         assert_eq!(sorted.resolve(RawWord::atom(5)), 50);
         assert_eq!(sorted.resolve(RawWord::atom(3)), 888);
+    }
+
+    #[test]
+    fn dense_int_offsets_beyond_the_span_fail_without_overflow() {
+        // A `min_val` from outside the TAG_SMALL domain (public constructor,
+        // snapshot decoder) must not wrap the offset arithmetic; the lookup
+        // answers the fail target instead.
+        let extreme = JumpTableDesc::dense_int(i64::MIN, &[100, 101], 999);
+        assert_eq!(extreme.resolve(RawWord::small(0)), 999);
+        assert_eq!(extreme.resolve(RawWord::small(1 << 59)), 999);
+
+        let negative_base = JumpTableDesc::dense_int(-4, &[100, 101, 102, 103, 104], 999);
+        assert_eq!(negative_base.resolve(RawWord::small(-4)), 100);
+        assert_eq!(negative_base.resolve(RawWord::small(-1)), 103);
+        assert_eq!(negative_base.resolve(RawWord::small(0)), 104);
+        assert_eq!(negative_base.resolve(RawWord::small(1)), 999);
     }
 
     #[test]

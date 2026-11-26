@@ -2847,6 +2847,11 @@ impl<'a> LowerCtx<'a> {
                         let resolved = self.resolve_label(*lbl)?;
                         if resolved == NO_FAIL_PC {
                             BS_START_PC24_NO_FAIL
+                        } else if resolved >= BS_START_PC24_RESUME {
+                            // The top two pc24 values are the `no_fail` and
+                            // `resume` sentinels; a real label at or above the
+                            // lower one would alias them or truncate.
+                            return Err(BeamLoadError::PcOverflow);
                         } else {
                             resolved
                         }
@@ -4511,5 +4516,39 @@ mod tests {
                 what: "function index"
             })
         ));
+    }
+
+    #[test]
+    fn bs_start_match_fall_labels_reject_the_reserved_pc24_sentinels() {
+        let atoms = AtomTable::with_bootstrap();
+        let start_match = |labels: &HashMap<u32, u32>| {
+            let mut ctx = LowerCtx::new(0, &atoms, labels);
+            let insn = instruction(
+                "bs_start_match4",
+                vec![
+                    Operand::Label(1),
+                    Operand::U(1),
+                    Operand::XReg(0),
+                    Operand::XReg(1),
+                ],
+            );
+            ctx.lower_one(&insn, 0, None)
+        };
+        // The two top pc24 values are the `no_fail`/`resume` sentinels: a label
+        // at or above the lower one (or past the 24-bit field) must fail the
+        // load instead of aliasing a sentinel or truncating.
+        for pc in [
+            BS_START_PC24_RESUME,
+            BS_START_PC24_NO_FAIL,
+            BS_START_PC24_NO_FAIL + 1,
+        ] {
+            let labels = HashMap::from([(1, pc)]);
+            assert!(
+                matches!(start_match(&labels), Err(BeamLoadError::PcOverflow)),
+                "label pc {pc:#010x} must reject, not alias a reserved pc24 sentinel"
+            );
+        }
+        let labels = HashMap::from([(1, BS_START_PC24_RESUME - 1)]);
+        assert!(start_match(&labels).is_ok());
     }
 }

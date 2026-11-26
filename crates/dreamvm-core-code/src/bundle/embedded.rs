@@ -962,8 +962,9 @@ impl EmbeddedArchive {
     ///
     /// Regular files use their central-directory size and permission bits.
     /// Directories may be explicit ZIP entries or may exist only because a
-    /// file is stored below them. The archive does not invent timestamps,
-    /// inode numbers, owners, or device identifiers.
+    /// file is stored below them. The archive root reports directory metadata
+    /// for every successfully indexed archive. The archive does not invent
+    /// timestamps, inode numbers, owners, or device identifiers.
     pub fn metadata(&self, path: &Path) -> Option<EmbeddedFileMetadata> {
         let rel = self.strip_root_cow(path)?;
         let idx = self.ensure_index().as_ref().ok()?;
@@ -1011,16 +1012,24 @@ impl EmbeddedArchive {
 
     /// List the immediate children of the virtual directory `dir` (the
     /// `erl_prim_loader:list_dir/1` shape), or `None` if `dir` is not an
-    /// embedded directory. Returns bare entry names (no path), de-duplicated and
+    /// embedded directory. The archive root is a directory for every
+    /// successfully indexed archive, so it lists even when the archive has no
+    /// members at all (answering empty, matching [`Self::metadata`]).
+    /// Returns bare entry names (no path), de-duplicated and
     /// sorted, covering both files and subdirectories. `code_server:init/3`
     /// drives interactive boot off `list_dir("<Root>/lib")`.
     pub fn list_dir(&self, dir: &Path) -> Option<Vec<String>> {
         let rel = self.strip_root_cow(dir)?;
         let idx = self.ensure_index().as_ref().ok()?;
         let key = rel.trim_end_matches('/');
-        idx.dir_children
-            .get(key)
-            .map(|children| children.iter().map(|s| s.as_ref().to_owned()).collect())
+        let children = match idx.dir_children.get(key) {
+            Some(children) => &children[..],
+            // No member created a root child record, but the root itself is a
+            // directory whenever the index built.
+            None if key.is_empty() => &[],
+            None => return None,
+        };
+        Some(children.iter().map(|s| s.as_ref().to_owned()).collect())
     }
 
     /// The `.beam` module stems present in the virtual ebin dir `dir`, or an
@@ -1476,6 +1485,27 @@ mod tests {
         assert_eq!(a, b, "clone shares the Arc -> equal");
         let c = EmbeddedArchive::from_zip_bytes(make_zip(&[]), EMBEDDED_OTP_ROOT);
         assert_ne!(a, c, "distinct allocations compare unequal");
+    }
+
+    #[test]
+    fn an_archive_root_lists_as_a_directory_even_without_members() {
+        let root = Path::new(EMBEDDED_OTP_ROOT);
+        let directory = EmbeddedFileMetadata {
+            size: 0,
+            file_type: EmbeddedFileType::Directory,
+            mode: 0o040755,
+        };
+
+        let empty = EmbeddedArchive::from_zip_bytes(make_zip(&[]), EMBEDDED_OTP_ROOT);
+        assert_eq!(empty.metadata(root), Some(directory));
+        assert_eq!(empty.list_dir(root), Some(Vec::new()));
+
+        let populated = EmbeddedArchive::from_zip_bytes(
+            make_zip(&[("lib/kernel-11.0.1/ebin/kernel.beam", b"K")]),
+            EMBEDDED_OTP_ROOT,
+        );
+        assert_eq!(populated.metadata(root), Some(directory));
+        assert_eq!(populated.list_dir(root), Some(vec!["lib".to_owned()]));
     }
 
     #[test]
