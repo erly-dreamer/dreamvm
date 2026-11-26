@@ -378,3 +378,250 @@ fn version_orders_pre_releases_below_their_release() {
     let with_build = Version::parse("1.0.0+build").expect("parse");
     assert_eq!(release.cmp(&with_build), std::cmp::Ordering::Equal);
 }
+
+// ---------------------------------------------------------------------------
+// BigInt: zero-sign states answer consistently
+// ---------------------------------------------------------------------------
+
+/// `NoSign` means zero. Whatever magnitude digits ride along with a
+/// hand-built zero-sign state, every numeric view must agree: `to_i64`
+/// answers `Some(0)` without scanning the limbs, so `Display` must
+/// render `0` too (not the stored digits).
+#[test]
+fn bigint_zero_sign_state_renders_zero_consistently() {
+    let value = BigInt::new(Sign::NoSign, vec![5]);
+    assert_eq!(value.to_i64(), Some(0));
+    assert_eq!(value.to_string(), "0");
+
+    // The limbs are never consulted for a zero-sign value, however many
+    // nonzero limbs ride along.
+    let limb_loaded = BigInt::new(Sign::NoSign, vec![0, 0, 0, 0, 1]);
+    assert_eq!(limb_loaded.to_i64(), Some(0));
+    assert_eq!(limb_loaded.to_string(), "0");
+
+    // The canonical zero keeps its usual form, and a nonzero magnitude
+    // under a real sign is untouched.
+    assert_eq!(BigInt::new(Sign::NoSign, vec![]).to_string(), "0");
+    assert_eq!(BigInt::new(Sign::Plus, vec![5]).to_string(), "5");
+    assert_eq!(BigInt::new(Sign::Minus, vec![5]).to_string(), "-5");
+}
+
+// ---------------------------------------------------------------------------
+// encode: the successful domain matches what decode accepts
+// ---------------------------------------------------------------------------
+
+/// Gleam keeps the two local naming maps as bijective maps, so two keys
+/// sharing one alias would silently lose pairs when the compiler reads
+/// the cache back. The encoder refuses such a value instead.
+#[test]
+fn encode_rejects_duplicate_aliases_in_bijection_maps() {
+    let names = |local_types: std::collections::BTreeMap<(String, String), String>| {
+        Box::new(erly_syntax::gleam_cache::types::Names {
+            local_types,
+            ..Default::default()
+        })
+    };
+    let module = |names: Box<erly_syntax::gleam_cache::types::Names>| {
+        let mut module = common::minimal_module();
+        module.warnings = vec![erly_syntax::gleam_cache::types::Warning::Todo {
+            kind: erly_syntax::gleam_cache::types::TodoKind::Keyword,
+            location: erly_syntax::gleam_cache::types::SrcSpan { start: 0, end: 4 },
+            type_: erly_syntax::gleam_cache::types::Type::Named {
+                publicity: erly_syntax::gleam_cache::types::Publicity::Public,
+                package: "pkg".into(),
+                module: "gleam".into(),
+                name: "Int".into(),
+                arguments: vec![],
+                inferred_variant: None,
+            },
+            names,
+        }];
+        module
+    };
+
+    let duplicate = module(names(
+        [("m".into(), "t1".into()), ("m".into(), "t2".into())]
+            .into_iter()
+            .map(|(m, t)| ((m, t), "alias".to_string()))
+            .collect(),
+    ));
+    match encode(&duplicate) {
+        Err(GleamCacheError::DuplicateAlias { field, alias }) => {
+            assert_eq!(field, "local_types");
+            assert_eq!(alias, "alias");
+        }
+        other => panic!("expected DuplicateAlias, got {other:?}"),
+    }
+
+    let duplicate_values = module(names(
+        [
+            (("m".into(), "t1".into()), "a".to_string()),
+            (("m".into(), "t2".into()), "a".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+    ));
+    // The value-constructor map is checked by the same rule.
+    let mut with_dup_values = duplicate_values;
+    if let Some(erly_syntax::gleam_cache::types::Warning::Todo { names, .. }) =
+        with_dup_values.warnings.first_mut()
+    {
+        names.local_types = Default::default();
+        names.local_value_constructors = [
+            (("m".into(), "f1".into()), "same".to_string()),
+            (("m".into(), "f2".into()), "same".to_string()),
+        ]
+        .into_iter()
+        .collect();
+    }
+    match encode(&with_dup_values) {
+        Err(GleamCacheError::DuplicateAlias { field, .. }) => {
+            assert_eq!(field, "local_value_constructors");
+        }
+        other => panic!("expected DuplicateAlias, got {other:?}"),
+    }
+
+    // Distinct aliases encode and round-trip.
+    let ok = module(names(
+        [
+            (("m".into(), "t1".into()), "one".to_string()),
+            (("m".into(), "t2".into()), "two".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+    ));
+    let bytes = encode(&ok).expect("distinct aliases must encode");
+    let decoded = parse(&bytes).expect("round trip");
+    assert_eq!(ok, decoded);
+}
+
+// ---------------------------------------------------------------------------
+// FloatValue: hashing agrees with numeric equality
+// ---------------------------------------------------------------------------
+
+/// `+0.0 == -0.0`, so the two signed zeroes must hash identically; two
+/// distinct values must hash differently.
+#[test]
+fn float_value_signed_zeroes_are_equal_and_hash_equal() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let hash = |value: &erly_syntax::gleam_cache::types::FloatValue| {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    };
+
+    let plus = erly_syntax::gleam_cache::types::FloatValue::new(0.0).unwrap();
+    let minus = erly_syntax::gleam_cache::types::FloatValue::new(-0.0).unwrap();
+    assert_eq!(plus, minus);
+    assert_eq!(hash(&plus), hash(&minus));
+
+    let one = erly_syntax::gleam_cache::types::FloatValue::new(1.0).unwrap();
+    let neg_one = erly_syntax::gleam_cache::types::FloatValue::new(-1.0).unwrap();
+    assert_ne!(one, neg_one);
+    assert_ne!(hash(&one), hash(&neg_one));
+}
+
+// ---------------------------------------------------------------------------
+// Version: one identity across Eq, Hash, and Ord
+// ---------------------------------------------------------------------------
+
+/// Versions that differ only in build metadata are the same precedence
+/// value, so equality, hashing, and ordering must all agree on them.
+#[test]
+fn version_collection_laws_hold_across_build_metadata() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let release = Version::parse("1.0.0").expect("parse");
+    let with_build = Version::parse("1.0.0+build").expect("parse");
+
+    assert_eq!(release, with_build);
+    assert_eq!(release.cmp(&with_build), std::cmp::Ordering::Equal);
+
+    let hash = |value: &Version| {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    };
+    assert_eq!(hash(&release), hash(&with_build));
+
+    // The build text still renders, so the wire form keeps it.
+    assert_eq!(with_build.to_string(), "1.0.0+build");
+
+    // Pre-release identity still distinguishes values.
+    let pre = Version::parse("1.0.0-rc1").expect("parse");
+    assert_ne!(release, pre);
+    assert_ne!(hash(&release), hash(&pre));
+}
+
+/// hexpm's lexer falls back to `AlphaNumeric` when a numeric token does
+/// not fit `u32`, and its serialiser writes the identifier back as text,
+/// so a cache carrying such a version must decode instead of failing.
+#[test]
+fn version_accepts_over_range_numeric_prerelease_like_hexpm() {
+    let parsed = Version::parse("1.0.0-4294967296").expect("hexpm accepts this identifier");
+    assert_eq!(
+        parsed.pre,
+        vec![Identifier::AlphaNumeric("4294967296".into())]
+    );
+    assert_eq!(parsed.to_string(), "1.0.0-4294967296");
+
+    // A leading-zero digit run is still rejected, as hexpm rejects it.
+    assert!(Version::parse("1.0.0-01").is_err());
+
+    // The value survives the wire form.
+    let mut module = common::minimal_module();
+    module.minimum_required_version = parsed;
+    let bytes = encode(&module).expect("encode");
+    let decoded = parse(&bytes).expect("decode");
+    assert_eq!(
+        decoded.minimum_required_version.to_string(),
+        "1.0.0-4294967296"
+    );
+}
+
+/// The serialiser renders through the wire grammar and refuses values
+/// that would not read back identically, so an interface carrying a
+/// hand-built version outside the grammar fails `encode` (mapped to
+/// `GleamCacheError::Encode`) instead of producing bytes that decode
+/// differently or not at all.
+#[test]
+fn encode_rejects_versions_that_do_not_survive_the_wire_grammar() {
+    let module_with = |version: Version| {
+        let mut module = common::minimal_module();
+        module.minimum_required_version = version;
+        module
+    };
+
+    // An empty build string renders `1.0.0+`, which the parser rejects.
+    let empty_build = module_with(Version {
+        build: Some(String::new()),
+        ..Version::new(1, 0, 0)
+    });
+    assert!(
+        matches!(encode(&empty_build), Err(GleamCacheError::Encode { .. })),
+        "an empty build string cannot round-trip the wire grammar"
+    );
+
+    // An alphanumeric identifier carrying canonical numeric text reparses
+    // as Numeric, changing the identifier identity.
+    let numeric_alnum = module_with(Version {
+        pre: vec![Identifier::AlphaNumeric("42".into())],
+        ..Version::new(1, 0, 0)
+    });
+    assert!(
+        matches!(encode(&numeric_alnum), Err(GleamCacheError::Encode { .. })),
+        "an all-digit alphanumeric identifier cannot round-trip identity"
+    );
+
+    // Grammar-conforming values still encode and round-trip.
+    let fine = module_with(Version::parse("1.2.0-rc1+build.7").expect("parse"));
+    let bytes = encode(&fine).expect("a well-formed version encodes");
+    let decoded = parse(&bytes).expect("round trip");
+    assert_eq!(
+        decoded.minimum_required_version,
+        fine.minimum_required_version
+    );
+}

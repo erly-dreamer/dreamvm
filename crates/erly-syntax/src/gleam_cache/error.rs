@@ -34,4 +34,19 @@ pub enum GleamCacheError {
         #[source]
         source: bitcode::Error,
     },
+
+    /// A warning's pretty-printer naming map carries two distinct keys
+    /// under one alias. Gleam stores the two "local naming" maps as
+    /// bijective maps (`bimap`), so reading such a cache back would
+    /// silently keep only the last pair for that alias; the encoder
+    /// refuses instead of emitting bytes whose meaning the compiler
+    /// would quietly change.
+    #[error("duplicate alias {alias:?} in the bijective {field} naming map")]
+    DuplicateAlias {
+        /// Which naming map held the duplicate (`local_types` or
+        /// `local_value_constructors`).
+        field: &'static str,
+        /// The alias that appeared under more than one key.
+        alias: String,
+    },
 }

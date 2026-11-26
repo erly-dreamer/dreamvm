@@ -656,8 +656,10 @@ pub struct LabelKey {
 ///
 /// Gleam's `LiteralFloatValue` is an `f64` newtype that serialises with
 /// `serialize_f64` and refuses NaN on the way back in
-/// (`compiler-core/src/parse.rs`). `Eq` and `Hash` are therefore well-defined
-/// over the bit pattern, which is what Gleam relies on too.
+/// (`compiler-core/src/parse.rs`). Equality is numeric, mirroring the
+/// derived `PartialEq`; `Hash` canonicalises the two signed zeroes onto
+/// `+0.0` so equal values hash equal (NaN never reaches `Hash` --
+/// [`FloatValue::new`] rejects it).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FloatValue(f64);
 
@@ -679,7 +681,10 @@ impl Eq for FloatValue {}
 
 impl std::hash::Hash for FloatValue {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.to_bits().hash(state);
+        // +0.0 and -0.0 compare equal, so they must hash equal; every
+        // other value's bit pattern is already equality-distinct.
+        let canonical = if self.0 == 0.0 { 0.0 } else { self.0 };
+        canonical.to_bits().hash(state);
     }
 }
 

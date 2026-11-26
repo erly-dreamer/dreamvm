@@ -16,7 +16,9 @@
 //!   zero (`01.0.0` is rejected),
 //! - each dot-separated pre-release identifier is `[0-9A-Za-z-]`, non-empty,
 //!   and numeric only when it has no leading zero -- `1.0.0-01` is rejected
-//!   rather than read as `1.0.0-1`,
+//!   rather than read as `1.0.0-1`; an all-digit run beyond `u32` is
+//!   alphanumeric, matching hexpm's lexer fallback (`component()` in
+//!   `version/lexer.rs`),
 //! - build metadata is `[0-9A-Za-z.]`, non-empty, and appears at most once.
 //!
 //! Those are hexpm's rules, from `hexpm/src/version/lexer.rs` (`component`
@@ -47,6 +49,14 @@ pub enum Identifier {
     /// A purely numeric identifier, compared numerically.
     Numeric(u32),
     /// An alphanumeric identifier, compared lexically.
+    ///
+    /// Hand-built values must satisfy the grammar [`Version::parse`]
+    /// accepts: a nonempty run of `[0-9A-Za-z-]` that is not an
+    /// all-digit canonical number. An all-digit run is semver-numeric,
+    /// so a hand-built `AlphaNumeric` carrying canonical numeric text
+    /// serialises to a string that reparses as
+    /// [`Identifier::Numeric`] -- the wire form cannot tell the two
+    /// spellings apart, and semver says the digits-only one is numeric.
     AlphaNumeric(String),
 }
 
@@ -60,7 +70,12 @@ impl std::fmt::Display for Identifier {
 }
 
 /// A semantic version as Hex (and therefore Gleam) writes it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// Identity is precedence: build metadata does not take part in
+/// equality, hashing, or ordering, so `1.0.0` and `1.0.0+build` are the
+/// same value in collections. The text is retained and rendered, so the
+/// wire form never loses it.
+#[derive(Debug, Clone)]
 pub struct Version {
     /// Major version.
     pub major: u32,
@@ -70,7 +85,13 @@ pub struct Version {
     pub patch: u32,
     /// Pre-release identifiers, in order (the `-alpha.3` tail).
     pub pre: Vec<Identifier>,
-    /// Build metadata (the `+20130417` tail), ignored for ordering.
+    /// Build metadata (the `+20130417` tail): kept for display and the
+    /// wire, ignored by equality, hashing, and ordering.
+    ///
+    /// Hand-built values must satisfy the grammar [`Version::parse`]
+    /// accepts -- a nonempty run of `[0-9A-Za-z.]`. A value outside it
+    /// (an empty string, say) serialises to text the parser rejects, so
+    /// it cannot round-trip through the wire form.
     pub build: Option<String>,
 }
 
@@ -163,8 +184,19 @@ impl Version {
                         if !is_canonical_number(part) {
                             return Err(malformed());
                         }
-                        identifiers
-                            .push(Identifier::Numeric(part.parse().map_err(|_| malformed())?));
+                        match part.parse::<u32>() {
+                            Ok(value) => identifiers.push(Identifier::Numeric(value)),
+                            Err(_) => {
+                                // hexpm's lexer falls back to
+                                // `AlphaNumeric` when a numeric token does
+                                // not fit `u32` (`component()` in
+                                // `version/lexer.rs`), and its serialiser
+                                // writes the identifier back as text. A
+                                // digit run beyond u32 is therefore
+                                // alphanumeric, not malformed.
+                                identifiers.push(Identifier::AlphaNumeric(part.to_string()));
+                            }
+                        }
                     } else {
                         identifiers.push(Identifier::AlphaNumeric(part.to_string()));
                     }
@@ -212,6 +244,24 @@ impl std::fmt::Display for Version {
     }
 }
 
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Version {}
+
+impl std::hash::Hash for Version {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Identity is precedence: hash exactly what `cmp` compares, so
+        // versions that differ only in build metadata are one value in
+        // both ordered and hashed collections.
+        (self.major, self.minor, self.patch).hash(state);
+        self.pre.hash(state);
+    }
+}
+
 impl PartialOrd for Version {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
@@ -220,7 +270,7 @@ impl PartialOrd for Version {
 
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Build metadata is excluded from ordering, matching hexpm's
+        // Build metadata is excluded from precedence, matching hexpm's
         // `Version::tuple`.
         (self.major, self.minor, self.patch)
             .cmp(&(other.major, other.minor, other.patch))
@@ -243,7 +293,21 @@ pub struct VersionParseError {
 
 impl Serialize for Version {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+        let rendered = self.to_string();
+        // The wire form is the rendered text, and the reader reparses it
+        // through [`Version::parse`]'s grammar. A hand-built value
+        // outside that grammar (an empty build string, or an
+        // alphanumeric identifier carrying canonical numeric text) would
+        // encode fine and then fail or change identity on the way back,
+        // breaking the documented encode/decode round trip; refuse at
+        // the serializer instead.
+        let reparsed = Version::parse(&rendered).map_err(serde::ser::Error::custom)?;
+        if reparsed.pre != self.pre || reparsed.build != self.build {
+            return Err(serde::ser::Error::custom(
+                "version identifier does not round-trip",
+            ));
+        }
+        serializer.serialize_str(&rendered)
     }
 }
 

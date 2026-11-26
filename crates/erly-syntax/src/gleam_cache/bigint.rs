@@ -31,8 +31,16 @@ pub enum Sign {
 /// An arbitrary-precision signed integer.
 ///
 /// Held as a sign plus base-2^32 magnitude digits, least-significant first,
-/// exactly as `num-bigint` writes them. [`Display`](std::fmt::Display)
-/// renders the decimal form.
+/// exactly as `num-bigint` writes them. This is a *wire mirror*: the sign
+/// and magnitude surface as written, so a hand-built non-canonical state
+/// (say `NoSign` over a nonzero magnitude) is preserved byte for byte
+/// rather than silently rewritten the way `num_bigint::BigInt::from_biguint`
+/// rewrites it. Real Gleam caches only ever carry the canonical form, where
+/// zero is `(NoSign, [])`.
+///
+/// Numeric views are sign-driven, so every state answers consistently:
+/// a `NoSign` value is zero for [`Display`](std::fmt::Display) and
+/// [`BigInt::to_i64`] regardless of what magnitude digits ride along.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BigInt {
     sign: Sign,
@@ -62,6 +70,11 @@ impl BigInt {
     /// The value as an `i64`, or `None` if it does not fit.
     #[must_use]
     pub fn to_i64(&self) -> Option<i64> {
+        // The sign decides the value: `NoSign` is zero, whatever
+        // magnitude digits ride along, matching the `Display` view.
+        if self.sign == Sign::NoSign {
+            return Some(0);
+        }
         let mut value: u128 = 0;
         for (index, digit) in self.magnitude.iter().enumerate() {
             if index >= 4 {
@@ -85,6 +98,14 @@ impl BigInt {
 
 impl std::fmt::Display for BigInt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The sign decides the value: `NoSign` is zero, so it renders "0"
+        // (and converts to `Some(0)` in `to_i64`) whatever magnitude
+        // digits were stored with it. Rendering those digits would make
+        // the two numeric views of the same state disagree.
+        if self.sign == Sign::NoSign {
+            return f.write_str("0");
+        }
+
         // Repeated division of the base-2^32 magnitude by 10^9, collecting
         // nine decimal digits per pass.
         const CHUNK: u64 = 1_000_000_000;
