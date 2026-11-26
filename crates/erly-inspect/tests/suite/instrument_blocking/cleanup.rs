@@ -29,8 +29,10 @@ fn valid_allocations_reply() -> Term {
 
 fn valid_carriers_reply() -> Term {
     // histogram_start must lie in [1, 268435456] per
-    // instrument:overview/0 (OTP enforces this since v25); 128 is the
-    // OTP default and matches the allocations fixture.
+    // instrument:overview/0 (OTP enforces this since v25). 128 is a valid
+    // *explicit* value here, not OTP's carriers default (OTP 29 defaults
+    // carriers to 512 and allocations to 128); the peer echoes whichever
+    // HistStart it gathered with, and the decoder accepts any in-range one.
     Term::Tuple(vec![
         atom_term("ok"),
         Term::Tuple(vec![Term::SmallInteger(128), Term::Nil]),

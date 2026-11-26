@@ -157,7 +157,13 @@ async fn set_lock_true_reply_returns_true() {
     assert!(result);
 }
 
-/// `set_lock_nodes` with `false` decodes to `Ok(false)`.
+/// `set_lock_nodes` decodes a canned `false` reply to `Ok(false)`.
+///
+/// Local decoder check: the `false` wire atom is synthetic. OTP's
+/// `set_lock/2` with an empty explicit node list returns `true`
+/// immediately without contacting any peer, so a real peer never pairs
+/// these operands with `false`; this test only pins the arity-2 client
+/// path's `false` projection.
 #[tokio::test]
 async fn set_lock_nodes_false_reply_returns_false() {
     let live = build_live(vec![atom_term("false")]);
@@ -422,17 +428,19 @@ async fn disconnect_bad_node_reply_is_unexpected_reply() {
 
 /// Adapter send error surfaces as `NodeDown` in the async tier.
 ///
-/// When `send` fails, the driver calls `drain_wakers_closed` which fires
-/// `Status::Unknown` on all pending wakers before returning
-/// `StepResult::AdapterError`. The client receives `Status::Unknown` on
-/// the reply oneshot, which maps to `NodeDown`.
+/// The fatal `enqueue` fails the driver's `issue_call`; the drive loop
+/// resolves the connection as node-down (`Rpc::on_disconnect`) and drains
+/// the pending waker with `CallOutcome::Closed` carrying the default
+/// connection-closed reason (no prior `Closed` event set one). The client
+/// maps that outcome to `NodeDown`; a literal `Status::Unknown` reply has
+/// a separate client arm with the same variant.
 #[tokio::test]
 async fn adapter_send_error_surfaces_as_node_down() {
     let live = build_failing_live();
     let err = live.registered_names().await.unwrap_err();
     assert!(
         matches!(err, GlobalClientError::NodeDown { .. }),
-        "expected NodeDown (async: adapter send error drains wakers with Unknown), got {err:?}"
+        "expected NodeDown (async: failed send closes the call with the default connection-closed reason), got {err:?}"
     );
 }
 

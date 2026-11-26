@@ -31,8 +31,10 @@ fn valid_carriers_term() -> Term {
     Term::Tuple(vec![
         atom_term("ok"),
         Term::Tuple(vec![
-            Term::SmallInteger(128), // histogram_start (OTP default, range [1, 268435456])
-            Term::Nil,               // empty carriers list
+            // histogram_start: valid explicit in-range value
+            // ([1, 268435456]); OTP's carriers default is 512, not 128.
+            Term::SmallInteger(128),
+            Term::Nil, // empty carriers list
         ]),
     ])
 }

@@ -279,8 +279,10 @@ async fn node_down_surfaces_node_down() {
         .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .await
         .unwrap_err();
-    // Adapter send error: the driver drains wakers with Status::Unknown
-    // before exiting, so this surfaces as NodeDown rather than Adapter.
+    // Adapter send error: the driver resolves the connection as node-down
+    // and drains the pending waker with CallOutcome::Closed (the default
+    // connection-closed reason), so this surfaces as NodeDown rather than
+    // Adapter.
     assert!(
         matches!(err, FprofTokioClientError::NodeDown { .. }),
         "expected NodeDown on adapter send failure, got {err:?}"

@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use dreamvm_test_support::otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use dreamvm_test_support::otp_harness::mock::{
+    MockAdapter, MockError, atom_term, mock_peer_info, mock_rpc,
+};
 use erly_dist::DistMessage;
 use erly_etf::Term;
 
@@ -130,14 +132,19 @@ fn decode_error_connection_remains_usable() {
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `GlobalClientError::Adapter`.
+/// `MockAdapter::failing()` surfaces as `GlobalClientError::Adapter`,
+/// retaining the typed mock cause as the variant's source.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.registered_names().unwrap_err();
-    assert!(
-        matches!(err, GlobalClientError::Adapter(_)),
-        "expected Adapter error, got {err:?}"
+    let GlobalClientError::Adapter(cause) = &err else {
+        panic!("expected Adapter error, got {err:?}");
+    };
+    assert_eq!(
+        cause.downcast_ref::<MockError>().map(|m| m.0),
+        Some("send failure"),
+        "Adapter should retain the original typed mock send error, got {err:?}"
     );
 }
 
@@ -149,14 +156,19 @@ fn peer_returns_constructed_peer_info() {
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
 }
 
-/// `whereis_name` send failure also surfaces as `GlobalClientError::Adapter`.
+/// `whereis_name` send failure also surfaces as `GlobalClientError::Adapter`
+/// and retains the typed mock cause.
 #[test]
 fn whereis_name_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.whereis_name(atom_term("my_server")).unwrap_err();
-    assert!(
-        matches!(err, GlobalClientError::Adapter(_)),
-        "expected Adapter error, got {err:?}"
+    let GlobalClientError::Adapter(cause) = &err else {
+        panic!("expected Adapter error, got {err:?}");
+    };
+    assert_eq!(
+        cause.downcast_ref::<MockError>().map(|m| m.0),
+        Some("send failure"),
+        "Adapter should retain the original typed mock send error, got {err:?}"
     );
 }
 

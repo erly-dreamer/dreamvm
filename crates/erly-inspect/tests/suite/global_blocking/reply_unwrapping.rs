@@ -1,5 +1,5 @@
 use dreamvm_test_support::otp_harness::mock::{
-    MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list,
+    MockAdapter, MockError, atom, atom_term, mock_peer_info, mock_rpc, proper_list,
 };
 use erly_etf::Term;
 use erly_symbols::{NodeName, Pid};
@@ -132,7 +132,13 @@ fn set_lock_true_reply_returns_true() {
     assert!(result);
 }
 
-/// `set_lock_nodes` with `false` decodes to `Ok(false)`.
+/// `set_lock_nodes` decodes a canned `false` reply to `Ok(false)`.
+///
+/// Local decoder check: the `false` wire atom is synthetic. OTP's
+/// `set_lock/2` with an empty explicit node list returns `true`
+/// immediately without contacting any peer, so a real peer never pairs
+/// these operands with `false`; this test only pins the arity-2 client
+/// path's `false` projection.
 #[test]
 fn set_lock_nodes_false_reply_returns_false() {
     let mut live = build_live(vec![atom_term("false")]);
@@ -385,14 +391,19 @@ fn disconnect_bad_node_reply_is_unexpected_reply() {
 // Live-only failure paths
 // ---------------------------------------------------------------------------
 
-/// `Adapter` error: the adapter's `send` returns an Err.
+/// `Adapter` error: the adapter's `send` returns an Err, and the facade
+/// retains that typed cause as the variant's source.
 #[test]
 fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.registered_names().unwrap_err();
-    assert!(
-        matches!(err, GlobalClientError::Adapter(_)),
-        "expected Adapter error, got {err:?}"
+    let GlobalClientError::Adapter(cause) = &err else {
+        panic!("expected Adapter error, got {err:?}");
+    };
+    assert_eq!(
+        cause.downcast_ref::<MockError>().map(|m| m.0),
+        Some("send failure"),
+        "Adapter should retain the original typed mock send error, got {err:?}"
     );
 }
 
