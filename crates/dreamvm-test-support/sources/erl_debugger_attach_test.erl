@@ -57,7 +57,10 @@ debugger_loop(Parent) ->
     end.
 
 %% Normalize random session values while preserving each registration verdict.
-%% OTP erl_debugger.c accepts a dead local target, then permits replacement.
+%% Re-registration checks only the replacement token's integer type: token
+%% values are runtime-generated, so token equality can be neither asserted
+%% nor denied. OTP erl_debugger.c accepts a dead local target, then permits
+%% replacement.
 registration_probe() ->
     {ok, Session} = erl_debugger:register(self()),
     SmallSession = is_integer(Session),
@@ -71,7 +74,7 @@ registration_probe() ->
     ok = erl_debugger:unregister(self(), Session),
     Cleared = erl_debugger:whereis() =:= undefined,
     {ok, Again} = erl_debugger:register(self()),
-    Fresh = is_integer(Again),
+    ReRegistered = is_integer(Again),
     ok = erl_debugger:unregister(self(), Again),
     Other ! stop,
     receive {'DOWN', Ref, process, Other, normal} -> ok end,
@@ -80,7 +83,7 @@ registration_probe() ->
     {ok, Replacement} = erl_debugger:register(self()),
     Replaced = is_integer(Replacement) andalso erl_debugger:whereis() =:= self(),
     ok = erl_debugger:unregister(self(), Replacement),
-    {SmallSession, Already, Wrong, Noop, Cleared, Fresh, Dead, Replaced}.
+    {SmallSession, Already, Wrong, Noop, Cleared, ReRegistered, Dead, Replaced}.
 
 registration_badarg(Fun) ->
     try Fun() of _ -> false

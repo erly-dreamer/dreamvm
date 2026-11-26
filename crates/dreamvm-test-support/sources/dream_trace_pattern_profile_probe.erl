@@ -289,7 +289,7 @@ profile_wildcard_exclusion(Class) ->
                    fun() -> erlang:trace_pattern(
                               Exact, pause, [Class]) end),
     PauseKeepsExactInstalled = profile_present(Exact, Class),
-    PauseKeepsSiblingActive = profile_present(Sibling, Class),
+    PauseKeepsSiblingPresent = profile_present(Sibling, Class),
     ExactRestart = reason(
                      fun() -> erlang:trace_pattern(
                                 Exact, restart, [Class]) end),
@@ -315,7 +315,7 @@ profile_wildcard_exclusion(Class) ->
     {Class, SetForGlobal, GlobalSet, GlobalClearsExact,
      GlobalKeepsSibling, GlobalOrdinary, SetForFalse, ExactFalse,
      FalseClearsExact, FalseKeepsSibling, SetForPause, ExactPause,
-     PauseKeepsExactInstalled, PauseKeepsSiblingActive, ExactRestart,
+     PauseKeepsExactInstalled, PauseKeepsSiblingPresent, ExactRestart,
      RestartKeepsExact, RestartKeepsSibling, LocalSet,
      LocalKeepsProfile, LocalIsLocal, MetaSet, MetaKeepsProfile,
      MetaKeepsOrdinaryAbsent, FinalGlobal, FinalGlobalClearsProfile,
@@ -559,7 +559,7 @@ main() ->
             end)),
     Session = trace:session_create(profile_diff, self(), []),
     print("erts_internal_4", session_funnel(Session, MFA4)),
-    trace:session_destroy(Session),
+    true = trace:session_destroy(Session),
 
     MFA5 = {?MODULE, target_e, 1},
     print("ordinary_scope_erlang_2",
@@ -598,7 +598,7 @@ main() ->
                 erts_internal:trace_pattern(Session2, MFA8, Pattern, Flags)
             end,
             fun(Item) -> trace:info(Session2, MFA8, Item) end)),
-    trace:session_destroy(Session2),
+    true = trace:session_destroy(Session2),
 
     print("subject_suffix_shapes", subject_suffix_shapes(false)),
     print("subject_suffix_precedence",

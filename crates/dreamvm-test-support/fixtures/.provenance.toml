@@ -4,11 +4,13 @@
 # compiler inputs are caught without re-running erlc.
 # [sources] records the SHA-256 of each .erl / .S source file so changed
 # source inputs are detected without re-running the OTP compiler.
+# [outputs] records the SHA-256 of each escript-recipe .beam so committed
+# recipe-output bytes that drifted from the last recorded state are caught.
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-26T18:23:44Z"
-git_commit       = "2e97dcf86eb4c8b7cb3b442744e8ba9bd352cebc"
+generated_at     = "2026-11-26T21:39:22Z"
+git_commit       = "56f25cf9bf5d5000908e24284a61bdfd89689056"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -56,7 +58,7 @@ convergence_fun_identity = "a0d9ee0b978985454a5d70a8f54ef7b067304a288a70cc9dbe49
 convergence_fun_lifecycle = "c6438aec2b2e8d1370ac71014881f479cadc20b2c87f79f438ea86042b54d0cc"
 convergence_mixed_target = "6d0e3ab3d5b7dd03bfd4a1c6f5a1528408ea4266ca62abc4504dbb25606a3703"
 corpus_cookie_SUITE = "b72649c550d7c9267f233cb2152cd466d61b1a63b527b83de5b30208e2435917"
-cover_compiled = "a5d63377d4a4492bfb8125794f939c74aa8ee8ec49250bcdcb2057c5630521b2"
+cover_compiled = "326a3d097d0743db78d75b9906f6773fc1f4d3f8c65b19e567591cd8902c0f57"
 cpc_self_probe = "4412803fcd35e623e1290f7aa2abd021dd4fc73b25eb6f07729fe2507ae48f85"
 cpc_self_probe_v2 = "435dc802eb35e8c984d82e02852424d06d600cad33952ba5718dbd8957b5eb24"
 cross_module_ho_fun_callee = "144ef10a27230d5beca8e41c570bd8f424aedea77a021acfd92395853aba54a4"
@@ -69,7 +71,7 @@ ct_hooks_cth = "1e8a81444df89486116ab1cb894cebcfe95e49b9894f76e0196403a1c6bb8f5e
 ct_util_probe = "bd1e0dc0dfd8a7bffdaf13d9c487b1159b6d09e2dc0f7a47f2a37af3666e7905"
 d1c_stub = "c1ae529fe1e9e387a4794a3dcf8175d048b3f8257c6890a69e165d9f30dc7c4b"
 dbg_trace_smoke = "e89069eca643817f49070bafc20db511b6abbb5e523217ea8eab4f16c3d6a965"
-debug_line_compiled = "a5d63377d4a4492bfb8125794f939c74aa8ee8ec49250bcdcb2057c5630521b2"
+debug_line_compiled = "326a3d097d0743db78d75b9906f6773fc1f4d3f8c65b19e567591cd8902c0f57"
 debugger_inspection_probe = "21dae8b21963290d67d217c99b8fbcee206707d24d9d937780c176ffddcf85a7"
 deep_SUITE = "c31c2a35ae16e6d8974bf6e2e0292177927ae9205e368e1c724830fe4075b67e"
 delete_reload_target = "938cb212b54dcf91dd622fe301ad68d43f6da5fb3e82ada6fca744fe9e876e00"
@@ -88,12 +90,12 @@ dream_reduction_model_probe = "98419f11b9198904c6d00611a47b21af4a5512739d7b0c45b
 dream_socket_ip_structured_opts_probe = "2579499609b5843a2ee0638d0ef530d7026095b8d482e282016eb1d426eb0e73"
 dream_socket_option_table_probe = "96a556eeffbde994c38cf3f6337747519a0c23e793d0b27a2038ba6657222254"
 dream_socket_sockaddr_ctype_probe = "8a8992d623a4bfe2cf86012067db1044294b61e50883c423e53b46b5a1592184"
-dream_trace_pattern_profile_probe = "6e6960c90acda72e7e83fc7aa86d85bccd69e20b8c6b5aae77200e75f14561cc"
+dream_trace_pattern_profile_probe = "c70165234f84ab56204e8abe98f0c7f7f17d2fce81c263b8d35286408d3dd61a"
 eep76_priority_msg_test = "7454baf35560d45cbab1650175b59e8904415be4f128297d0bdc4cc0d0050cce"
 elixir_uri_path_override = "806352da782d816df76902ec4b8f560c645c607afe5fc5163b554e8b30a74b04"
-erl_debugger_attach_test = "eece1bbaea97928e281c6b61cf8ffd9391681d18d6db2d5e7dc12e7d19ffb714"
-erl_debugger_autohit_test = "638a2f86d6404f5557a369c107ff8dfc90ff612c7af0510262f07e5cb1c7f186"
-erl_debugger_breakpoints_test = "638a2f86d6404f5557a369c107ff8dfc90ff612c7af0510262f07e5cb1c7f186"
+erl_debugger_attach_test = "9680460899ffe672b54819115471b48e85df09e42accc81774e9190edd6663a0"
+erl_debugger_autohit_test = "819725f8b3ee2e25d3bfea942e1a5afa227bfc60fe77b4c5bcb6bbb2f3a17678"
+erl_debugger_breakpoints_test = "819725f8b3ee2e25d3bfea942e1a5afa227bfc60fe77b4c5bcb6bbb2f3a17678"
 error_info_frames = "25784b6a58129ab122c92e79d72e50e874a5cbdd7e9ecce925939539a07f2c22"
 erts_debug_breakpoint_target = "1e2e24dcdf9fa3f6eb0073ce1db7630255cb916eb8128524e8fdb7d723c926b1"
 erts_debug_breakpoint_test = "6d91a66da31bd1b5aac8d1c823f15b96eec8b73d62b5fef7b3322b7ad1a55785"
@@ -163,7 +165,7 @@ loader_candidate_oracle = "f0d8b9e0e389f9018caeb12a9fcf4eb7e74eedd852cddab326bcb
 logger_calls = "ca8242261a190aba43783c4b840818974d3b47d62fbedf99a95d17e96a185a9f"
 logger_olp_probe = "96c254663e9c15dd2be144cc7438f475a04037dcc08642231b01376c974116e1"
 map_enum_tuplekey = "571208893f0610c4512929a6c0c7effc1d13911deae184195d14eaf03e889f59"
-map_ops_test = "bb9ba934a6cf5dc85c65ed8591fb1ccf02393bbc7adcb31d6ed9f074b95f916e"
+map_ops_test = "35bbf4124046a81d887efaa113dcfa6d919e9836774ab0483a5193955745d05f"
 maps_fold_throw_probe = "810b306608ed4157765dcd6c808f70e8947d2d12285a26ec78afb7567e33a7de"
 maps_iterator_fun = "8ad0e7b2e66a9c32121cdedb1659e767dadd5a681cfb9366c1e9a027480cb3c5"
 maps_yielding = "196bc9ffdff0e51b8f3a1f0ff98e2152f1bc80e31efca38d24192eec03b09fb9"
@@ -235,7 +237,7 @@ soak_ets_churn = "3d61a343981636da6cd90459ace6add74fdf8cc13628aaaabcfc1e71bec64d
 soak_gc_churn = "14b7a47b92f7980bd0a6705d1f8acff4b5cf40ffc13df308a928d5496bbd1dde"
 soak_mailbox = "9d0243b1c4a5f0a20157bd61ad9e159b494fdfa5ee1fdfc0260831157b835272"
 soak_spawn_churn = "85e86938c052ca4755309f13bec3964ac8d9bd65ef8872287a54c7369f4decb1"
-spawn_idle = "a903e89e4bed276ee1606926e99af3b27dd129d12981926855b35752e7dedeb2"
+spawn_idle = "498d19215ac8f254533b4ad3e42e271126d51b904dc340fef111a6616be5610e"
 ssh_kexinit_decode = "742e8a20d88346aeb9a0a22a69994273de5068102b99d2e4d299a73831acfc11"
 standalone_entry_status = "ea982f4f08df726f16e0ab9219746897663e005f7c1045fb86b6a4e4889da839"
 string_differential = "67f3e65ac86b494b0ba725c0ee612171a76df0ecb9d21436c183c34cc63d3bc1"
@@ -262,7 +264,7 @@ trace_self_gc = "499a15b08ef219daa5bf5a794bd6cd2ec3694e259ef0896bf2024b10b84ce54
 trim_test = "299b18911d74a6176a94361d2a635ff6ed33b1fd7e4b174805a5fddd24992ee0"
 trivial_SUITE = "b2275937436fa98545f1792079244aaaadf9691dba06b18cd430735cf646888b"
 try_after_reraise_class = "a2fda2bf5addbcafbea081d421d35176be68a0f851a3da4a882431e63fc4bf9d"
-try_catch_test = "896530565da4ceed5c8897029f12ceea19753bc3eae9ee0e23924b0eb7bd19a5"
+try_catch_test = "9d47be80262b14e0885149bfd7c23a518dab3d0f7d8a3342772d9d7477aff40e"
 typed_stop_contract = "94f0f03097fb6cbb502282c97066bd8e278cccc80f21cc63393151298d0d66de"
 undefined_lambda_loaded = "53ed682098a10e1a924cb1834a8140bb9aefb89646c978025e82a16ca30625af"
 undefined_lambda_probe = "a9ed4d8547ce7eed4995d5849cb2a6025586bd8da8c730da45fa2fbba218b67c"
@@ -277,3 +279,11 @@ xcache_target_gen1 = "5f45451f50e3af4270d37e16bb942433caa528b7ce029ef0e43ba5e02a
 xcache_target_gen2 = "b0af7e5debfe1b4c0cb90ecc2de8cfe9718aa783ba12863be4b92b33ddbd20b2"
 xrec_defs = "853eb223088969dc1a3e66ca5b09e2599e83295803188d8c9a1dc0802d933510"
 xrec_user = "4bb873e88df4e7730144731229bb2085813dfbcd083bfb1386bd8c728bf6dee7"
+
+[outputs]
+cover_compiled = "cd7ab918d61dd584c22086afdde98100191dc80755f1192d582841dc68ce80f9"
+debug_line_compiled = "d5992bdbe2abe3e54f0355ef37ed09bbd97c1532bd67aa0a2f81c572f42070cd"
+erl_debugger_autohit_test = "151168be277e6baed5efe8fd880d6af7a507b7f89ccb17adabbd6877677e03d9"
+erl_debugger_breakpoints_test = "f27f17611c926875e01fc108cf4ca89901fd49ea587625541ce4828a458cee39"
+iso_probe_a = "76023f2309fad34802bb07fc91d01b509ebcf816e87d847a60cf73c4079d95ad"
+iso_probe_b = "508d1122d0b984e0152cf094e26fba43d888e6bfd0002333773de130dda94c90"

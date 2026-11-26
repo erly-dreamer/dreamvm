@@ -138,14 +138,18 @@ hold(Target, HoldMs) ->
     Target.
 
 %% Spawn workers sequentially. There is only one outstanding acknowledgement,
-%% so an immediate atom is unambiguous. The status probe proves the worker has
-%% reached its wait before it contributes to a progress marker. Tail recursion
-%% keeps the coordinator's retained live state independent of the population.
+%% so an immediate atom is unambiguous. The readiness acknowledgement carries
+%% its own deadline with a distinct terminal reason, so a missing worker reply
+%% is diagnosed before the parking-status phase begins. The status probe proves
+%% the worker has reached its wait before it contributes to a progress marker.
+%% Tail recursion keeps the coordinator's retained live state independent of
+%% the population.
 spawn_ready(0) ->
     ok;
 spawn_ready(N) when N > 0 ->
     Pid = spawn(spawn_idle, idle_worker, [self()]),
-    receive dreamvm_process_density_worker_ready -> ok end,
+    receive dreamvm_process_density_worker_ready -> ok
+            after 2000 -> erlang:error(worker_ready_timeout) end,
     ok = wait_until_waiting(Pid, 2000),
     spawn_ready(N - 1).
 
@@ -178,7 +182,8 @@ spawn_payload_ready(0, _Mode, _Seed) ->
     ok;
 spawn_payload_ready(N, Mode, Seed) when N > 0 ->
     Pid = spawn(spawn_idle, payload_worker, [self(), Mode, Seed]),
-    receive dreamvm_process_density_worker_ready -> ok end,
+    receive dreamvm_process_density_worker_ready -> ok
+            after 2000 -> erlang:error(worker_ready_timeout) end,
     ok = wait_until_waiting(Pid, 2000),
     Pid ! {probe, self()},
     case Mode of
@@ -188,6 +193,12 @@ spawn_payload_ready(N, Mode, Seed) when N > 0 ->
                 {dreamvm_process_density_payload, Pid, 0, ExpectedDigest} -> ok
             end;
         _ ->
+            %% Neither non-map payload pins an exact digest ahead of time:
+            %% `float_payload/3` holds 256 boxed floats, while
+            %% `mixed_payload/3` embeds fresh references, so payload contents
+            %% vary per run. The reply pins the retained length and, via
+            %% phash2/1 in the worker, proves the payload was fully
+            %% traversed; element values are not compared here.
             ExpectedLength = case Mode of floats -> 256; mixed -> 64 end,
             receive
                 {dreamvm_process_density_payload, Pid, ExpectedLength, Digest}

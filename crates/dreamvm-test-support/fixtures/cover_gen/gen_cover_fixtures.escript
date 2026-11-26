@@ -24,10 +24,14 @@
 %%% fixtures, so they deliberately live outside sources/ (which
 %%% `cargo xtask gen-fixtures` would recompile with plain erlc, erasing the
 %%% coverage opcodes).
+%%%
+%%% Both compile calls pass `deterministic`, so the committed bytes carry no
+%%% build-local source path or option list and are reproducible by this recipe
+%%% under the pinned toolchain.
 main(_) ->
     %% cover:compile_beam needs a debug_info-bearing .beam on disk first.
     {ok, cover_target} = compile:file("cover_target",
-                                      [debug_info, report_errors]),
+                                      [deterministic, debug_info, report_errors]),
     {ok, cover_target} = cover:compile_beam(cover_target),
     [{cover_target, Bin}] = ets:lookup(cover_binary_code_table, cover_target),
     ok = file:write_file("cover_compiled.beam", Bin),
@@ -35,7 +39,8 @@ main(_) ->
     %% debug_line variant: the line-level debugger instrumentation. Distinct
     %% module (debug_line_target) so both fixtures coexist in one registry.
     {ok, debug_line_target, DbgBin} =
-        compile:file("debug_line_target", [beam_debug_info, binary, report_errors]),
+        compile:file("debug_line_target",
+                     [deterministic, beam_debug_info, binary, report_errors]),
     ok = file:write_file("debug_line_compiled.beam", DbgBin),
 
     io:format("wrote cover_compiled.beam (~p bytes) + "

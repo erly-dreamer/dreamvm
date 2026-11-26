@@ -177,3 +177,84 @@ fn global_pool_is_reusable_when_otp_is_installed() {
         Err(err) => panic!("unexpected global pool failure: {err}"),
     }
 }
+
+/// The spawn_idle density fixture's readiness acknowledgement carries its own
+/// deadline: a coordinator spawned against a worker that never acknowledges
+/// terminates with `worker_ready_timeout` right after that deadline instead of
+/// parking forever before the useful parking-status diagnosis. The unmutated
+/// fixture still completes on the same deadline machinery.
+#[test]
+fn non_acking_density_worker_hits_the_readiness_deadline() {
+    let Some(pool) = pool_or_skip(1) else {
+        return;
+    };
+
+    let source_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dreamvm-test-support/sources/spawn_idle.erl"
+    );
+    let source =
+        std::fs::read_to_string(source_path).expect("reading the spawn_idle fixture source");
+
+    // Control: the committed fixture's readiness path completes well inside
+    // the deadline (worker acknowledges, parking status passes, hold elapses).
+    let healthy = pool
+        .compile_erl(&source, Duration::from_secs(20))
+        .expect("compile_erl of the unmutated spawn_idle fixture");
+    let run = pool
+        .apply_etf(
+            &[("spawn_idle", healthy.bytes.as_slice())],
+            "spawn_idle",
+            "run",
+            &[vec![131, 97, 1], vec![131, 97, 100]],
+            Duration::from_secs(15),
+        )
+        .expect("apply run/2 on the unmutated fixture");
+    assert_eq!(
+        run,
+        OtpOracleOutcome::Value(vec![131, 97, 1]),
+        "run(1, 100) must return the spawned count 1"
+    );
+
+    // Failure path: a worker that acknowledges with the wrong atom never
+    // satisfies the coordinator's readiness receive, so the fixture's
+    // `after 2000` clause terminates it with worker_ready_timeout. Only the
+    // senders are mutated; the coordinator's receive pattern stays intact.
+    let non_acking = source.replace(
+        "Parent ! dreamvm_process_density_worker_ready,",
+        "Parent ! dreamvm_process_density_worker_absent,",
+    );
+    assert_ne!(non_acking, source, "the ack-atom mutation must apply");
+    let compiled = pool
+        .compile_erl(&non_acking, Duration::from_secs(20))
+        .expect("compile_erl of the non-acking spawn_idle mutant");
+    let started = Instant::now();
+    let outcome = pool
+        .apply_etf(
+            &[("spawn_idle", compiled.bytes.as_slice())],
+            "spawn_idle",
+            "run",
+            &[vec![131, 97, 1], vec![131, 97, 100]],
+            Duration::from_secs(15),
+        )
+        .expect("apply run/2 on the non-acking mutant");
+    let elapsed = started.elapsed();
+
+    let OtpOracleOutcome::Raised { class, reason_etf } = outcome else {
+        panic!("a non-acking worker must crash the coordinator, got: {outcome:?}");
+    };
+    assert_eq!(class, "error", "the deadline fires as an error exit");
+    let reason = String::from_utf8_lossy(&reason_etf);
+    assert!(
+        reason.contains("worker_ready_timeout"),
+        "the crash reason must name the readiness deadline: {reason}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(2000),
+        "the deadline must actually wait for the readiness acknowledgement: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the readiness deadline must terminate the coordinator promptly, not hang: {elapsed:?}"
+    );
+}

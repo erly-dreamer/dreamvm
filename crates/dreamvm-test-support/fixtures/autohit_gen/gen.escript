@@ -11,6 +11,7 @@
 %%%
 %%% This is NOT a plain-erlc fixture (plain erlc would drop the debug_line
 %%% opcodes), so it lives here under an escript recipe rather than in sources/.
+%%% `deterministic` keeps build-local source paths out of the committed bytes.
 %%%
 %%% Regenerate with the mise-pinned OTP, from this directory:
 %%%   mise exec -- escript gen.escript

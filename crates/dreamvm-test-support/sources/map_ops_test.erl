@@ -79,7 +79,6 @@
     is_tuple_pid_result/0,
     list_to_atom_result/1,
     list_to_atom_gc_bif/1,
-    list_to_atom_repeat/1,
     is_function_arity_result/2,
     is_function_arity_guard/2,
     is_function_arity_fixed_guard/1,
@@ -758,24 +757,6 @@ list_to_atom_gc_bif(Value) when is_list(Value) ->
     end;
 list_to_atom_gc_bif(Value) ->
     list_to_atom_result(Value).
-
-%% A dynamic name is deliberately absent from this module's atom literals.
-%% Both create calls must publish and return one canonical VM-local identity.
-%% The scheduler oracle observes the same table directly after this real BEAM
-%% route returns, without broadening this fixture into a sibling BIF cut.
-list_to_atom_repeat(Value) when is_list(Value) ->
-    Chars = lists:reverse(lists:reverse(Value)),
-    First = try list_to_atom(Chars) of
-        FirstAtom when is_atom(FirstAtom) -> FirstAtom
-    catch _ : _ ->
-        invalid_atom
-    end,
-    Second = try list_to_atom(Chars) of
-        SecondAtom when is_atom(SecondAtom) -> SecondAtom
-    catch _ : _ ->
-        invalid_atom
-    end,
-    {First, Second}.
 
 %% Keep the value-producing is_function/2 form as a real fixed Bif2. Its arity
 %% operand is validated before the candidate function, including when the
@@ -1644,7 +1625,9 @@ map_update_effective_operands_workload('runtime-smallint') ->
     2 = maps:size(Base),
     Key = 42,
     Value = 99,
-    Expected = Base#{Key => Value},
+    %% Independent reference: spelled from the row's intended associations
+    %% rather than derived through the update operation under test.
+    Expected = #{fixed_base_a => 11, fixed_base_b => 22, Key => Value},
     {fun() -> map_ops_test:assoc_key(Base, Key, Value) end, Expected, 2,
      maps:size(Expected)}.
 
