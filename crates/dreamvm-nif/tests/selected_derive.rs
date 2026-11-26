@@ -16,6 +16,9 @@ fn selected_derives_choose_the_dependency_owned_backend() {
     cases.compile_fail("tests/ui-selected/term_untagged_removed.rs");
     cases.compile_fail("tests/ui-selected/term_wire_name_too_long.rs");
     cases.compile_fail("tests/ui-selected/term_inferred_wire_name_too_long.rs");
+    cases.compile_fail("tests/ui-selected/inspect_container_attr_removed.rs");
+    cases.compile_fail("tests/ui-selected/inspect_unnamed_field_rename_removed.rs");
+    cases.compile_fail("tests/ui-selected/inspect_variant_redact_removed.rs");
 }
 
 #[derive(Debug, PartialEq, Encode, Decode)]

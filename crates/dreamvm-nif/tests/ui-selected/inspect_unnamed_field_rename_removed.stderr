@@ -1,0 +1,5 @@
+error: `#[inspect(rename = "...")]` has no effect on unnamed fields; it applies to named struct fields and enum variants
+ --> tests/ui-selected/inspect_unnamed_field_rename_removed.rs:4:17
+  |
+4 | pub struct Pair(#[inspect(rename = "first")] u64, u64);
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

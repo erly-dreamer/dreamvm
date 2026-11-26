@@ -1,0 +1,5 @@
+error: `#[inspect(redact)]` and `#[inspect(skip)]` apply to fields, not enum variants; enum variants only support `#[inspect(rename = "...")]`
+ --> tests/ui-selected/inspect_variant_redact_removed.rs:5:5
+  |
+5 |     #[inspect(redact)]
+  |     ^^^^^^^^^^^^^^^^^^

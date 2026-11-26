@@ -60,6 +60,42 @@ fn parse_inspect_field_attrs(attrs: &[syn::Attribute]) -> syn::Result<InspectFie
     Ok(out)
 }
 
+/// Like [`parse_inspect_field_attrs`], but rejects `rename`, which never renders
+/// on unnamed (tuple) fields: their elements are positional values.
+fn parse_inspect_unnamed_field_attrs(attrs: &[syn::Attribute]) -> syn::Result<InspectFieldAttrs> {
+    let out = parse_inspect_field_attrs(attrs)?;
+    if out.rename.is_some() {
+        let attr = attrs
+            .iter()
+            .find(|a| a.path().is_ident("inspect"))
+            .expect("`rename` implies an `#[inspect(...)]` attribute");
+        return Err(syn::Error::new_spanned(
+            attr,
+            "`#[inspect(rename = \"...\")]` has no effect on unnamed fields; \
+             it applies to named struct fields and enum variants",
+        ));
+    }
+    Ok(out)
+}
+
+/// Parse `#[inspect(...)]` on an enum variant: only `rename = "..."` is
+/// supported on variants (`redact` and `skip` apply to fields).
+fn parse_inspect_variant_attrs(attrs: &[syn::Attribute]) -> syn::Result<InspectFieldAttrs> {
+    let out = parse_inspect_field_attrs(attrs)?;
+    if out.redact || out.skip {
+        let attr = attrs
+            .iter()
+            .find(|a| a.path().is_ident("inspect"))
+            .expect("`redact` or `skip` implies an `#[inspect(...)]` attribute");
+        return Err(syn::Error::new_spanned(
+            attr,
+            "`#[inspect(redact)]` and `#[inspect(skip)]` apply to fields, not enum variants; \
+             enum variants only support `#[inspect(rename = \"...\")]`",
+        ));
+    }
+    Ok(out)
+}
+
 pub(crate) fn expand_inspect(
     input: DeriveInput,
     target: ExpansionTarget,
@@ -69,6 +105,19 @@ pub(crate) fn expand_inspect(
             input.span(),
             "`Inspect` cannot be derived for unions",
         ));
+    }
+
+    // `inspect` is a helper attribute for fields and enum variants only; the
+    // derive defines no container-level options, so reject any such settings
+    // instead of silently ignoring them.
+    for attr in &input.attrs {
+        if attr.path().is_ident("inspect") {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "`#[inspect(...)]` has no container-level options; place `redact` or `skip` \
+                 on fields, or `rename = \"...\"` on named fields and enum variants",
+            ));
+        }
     }
 
     let ident = &input.ident;
@@ -167,7 +216,7 @@ fn inspect_struct_body(ident: &Ident, fields: &Fields) -> syn::Result<TokenStrea
             let tag = checked_wire_name(ident)?;
             let mut elems = Vec::new();
             for (index, field) in unnamed.unnamed.iter().enumerate() {
-                let attrs = parse_inspect_field_attrs(&field.attrs)?;
+                let attrs = parse_inspect_unnamed_field_attrs(&field.attrs)?;
                 if attrs.skip {
                     continue;
                 }
@@ -257,7 +306,7 @@ fn inspect_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
     let mut arms = Vec::with_capacity(data.variants.len());
     for variant in &data.variants {
         let v_ident = &variant.ident;
-        let v_attrs = parse_inspect_field_attrs(&variant.attrs)?;
+        let v_attrs = parse_inspect_variant_attrs(&variant.attrs)?;
         let tag = match v_attrs.rename {
             Some(k) => k,
             None => checked_wire_name(v_ident)?,
@@ -278,7 +327,7 @@ fn inspect_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
                     .collect();
                 let mut elems = Vec::new();
                 for (field, var) in unnamed.unnamed.iter().zip(&bindings) {
-                    let attrs = parse_inspect_field_attrs(&field.attrs)?;
+                    let attrs = parse_inspect_unnamed_field_attrs(&field.attrs)?;
                     if attrs.skip {
                         elems.push(quote! { let _ = #var; });
                         continue;

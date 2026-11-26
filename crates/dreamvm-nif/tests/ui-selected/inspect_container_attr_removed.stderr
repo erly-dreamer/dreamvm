@@ -1,0 +1,5 @@
+error: `#[inspect(...)]` has no container-level options; place `redact` or `skip` on fields, or `rename = "..."` on named fields and enum variants
+ --> tests/ui-selected/inspect_container_attr_removed.rs:4:1
+  |
+4 | #[inspect(skip)]
+  | ^^^^^^^^^^^^^^^^
