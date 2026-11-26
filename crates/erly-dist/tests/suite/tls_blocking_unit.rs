@@ -2048,7 +2048,7 @@ fn error_display_tls_handshake_io_distinguishes_protocol_vs_socket() {
 }
 
 // ---------------------------------------------------------------------------
-// 0: Cookie-mismatch test
+// Cookie-mismatch test
 // ---------------------------------------------------------------------------
 
 /// When initiator and acceptor use different cookies, the dist handshake must
@@ -2122,7 +2122,7 @@ fn cookie_mismatch_returns_auth_failed() {
 }
 
 // ---------------------------------------------------------------------------
-// 1: Peer disconnect mid-TLS-handshake test
+// Peer disconnect mid-TLS-handshake test
 // ---------------------------------------------------------------------------
 
 /// When the peer closes the TCP socket immediately after accepting it (before
@@ -2175,7 +2175,7 @@ fn peer_disconnect_mid_tls_handshake_returns_typed_error() {
 }
 
 // ---------------------------------------------------------------------------
-// 2: try_extract_verify_error downcast regression test
+// try_extract_verify_error downcast regression test
 // ---------------------------------------------------------------------------
 
 /// Drive the cert-verify path with a `RejectAllVerifier` (known-bad outcome)
@@ -2275,7 +2275,7 @@ fn try_extract_verify_error_downcast_chain_survives_rustls_wrap() {
 }
 
 // ---------------------------------------------------------------------------
-// 7: OCSP staple narrow assertion
+// OCSP staple narrow assertion
 // ---------------------------------------------------------------------------
 
 /// When `require_ocsp_staple = true` and the server does NOT staple an OCSP
@@ -2654,7 +2654,7 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
 }
 
 // ---------------------------------------------------------------------------
-// 1: helper defaults for allowed_versions are TLS 1.2 only
+// helper defaults for allowed_versions are TLS 1.2 only
 // ---------------------------------------------------------------------------
 
 /// All config-builder helpers must produce `allowed_versions = [TLSv1.2]`,
@@ -2692,7 +2692,7 @@ fn helper_allowed_versions_default_is_tls12_only() {
 }
 
 // ---------------------------------------------------------------------------
-// 1: not_allowed status surfaces as PeerStatusNotAllowed
+// not_allowed status surfaces as PeerStatusNotAllowed
 // ---------------------------------------------------------------------------
 
 /// When the acceptor rejects a dynamic-name (`DFLAG_NAME_ME`) initiator with a

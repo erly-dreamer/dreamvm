@@ -943,7 +943,7 @@ async fn enqueue_tick_rejected_when_buffer_full() {
 }
 
 // ---------------------------------------------------------------------------
-// 3: health_check does not consume or discard application messages
+// health_check does not consume or discard application messages
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1038,7 +1038,7 @@ async fn peer_certificate_returns_server_cert_in_server_auth_mode() {
 }
 
 // ---------------------------------------------------------------------------
-// 5: check_ip rejects peers outside the local subnet
+// check_ip rejects peers outside the local subnet
 // ---------------------------------------------------------------------------
 
 /// A test IfaceProvider that reports a single interface: 10.0.0.1/24.
@@ -1125,7 +1125,7 @@ async fn check_ip_rejects_peer_outside_local_subnet() {
 }
 
 // ---------------------------------------------------------------------------
-// 1: default allowed_versions is TLS 1.2 only (matches OTP inet_tls_dist)
+// default allowed_versions is TLS 1.2 only (matches OTP inet_tls_dist)
 // ---------------------------------------------------------------------------
 
 /// `TlsConnectOptions::default()` must produce `allowed_versions = [TLSv1.2]`,
@@ -1168,7 +1168,7 @@ fn default_tls_accept_options_allowed_versions_is_tls12_only() {
 }
 
 // ---------------------------------------------------------------------------
-// 2: DynamicNameProposed captured on the initiator handshake path
+// DynamicNameProposed captured on the initiator handshake path
 // ---------------------------------------------------------------------------
 
 /// Verifies that the sans-io `Handshake` layer emits `DynamicNameProposed`
@@ -1407,7 +1407,7 @@ fn verify_error_new_has_no_source() {
 }
 
 // ---------------------------------------------------------------------------
-// 1: DynamicPeerName wired through the tokio acceptor event loop
+// DynamicPeerName wired through the tokio acceptor event loop
 // ---------------------------------------------------------------------------
 
 /// An initiator with `DFLAG_NAME_ME` connects to a tokio TLS acceptor that
@@ -1694,7 +1694,7 @@ async fn dynamic_peer_name_rejected_without_assigner() {
 }
 
 // ---------------------------------------------------------------------------
-// 2: alive_resolution: Decline causes ConnectionAliveDeclined
+// alive_resolution: Decline causes ConnectionAliveDeclined
 // ---------------------------------------------------------------------------
 
 /// When `alive_resolution` is `Decline`, the initiator calls
@@ -1780,7 +1780,7 @@ fn alive_resolution_decline_sends_false_reply() {
 }
 
 // ---------------------------------------------------------------------------
-// 3: send flush failure calls signal_closed
+// send flush failure calls signal_closed
 // ---------------------------------------------------------------------------
 
 /// A `send` that fails during the TLS flush must call `signal_closed` so
@@ -1876,7 +1876,7 @@ async fn send_flush_failure_signals_closed() {
 }
 
 // ---------------------------------------------------------------------------
-// 6: EOF in poll returns Ok([Closed]) -- adapter-level close path
+// EOF in poll returns Ok([Closed]) -- adapter-level close path
 // ---------------------------------------------------------------------------
 
 /// When `poll()` observes EOF (n == 0 after a graceful peer close), it must

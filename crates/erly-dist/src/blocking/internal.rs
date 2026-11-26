@@ -94,10 +94,10 @@ fn accept_before_deadline_inner(
 /// remaining time rather than returning; every other `poll` failure is
 /// returned, so a persistently failing wait surfaces instead of spinning.
 ///
-/// `poll(2)` rather than the `select(2)` the steady-state data path uses:
-/// `select` cannot represent a descriptor at or above `FD_SETSIZE` (`nix`'s
-/// `FdSet` panics on one), and a process holding many descriptors can land
-/// there. `poll` has no such ceiling.
+/// `poll(2)`, the same readiness primitive the steady-state data path now
+/// uses: `select` cannot represent a descriptor at or above `FD_SETSIZE`
+/// (`nix`'s `FdSet` panics on one), and a process holding many descriptors
+/// can land there. `poll` has no such ceiling.
 ///
 /// `pub` because it is how a non-blocking socket waits: sibling adapters
 /// ([`crate::blocking::tls`]) need the same bounded wait to drain a peer's

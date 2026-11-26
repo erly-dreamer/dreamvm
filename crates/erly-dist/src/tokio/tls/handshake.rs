@@ -61,7 +61,7 @@ pub async fn connect(
 
     // Step 1: EPMD lookup.
     let epmd = EpmdClient::new(options.epmd_address);
-    // 4: EPMD timeout is an `EpmdLookup` failure, not a `Connect`
+    // EPMD timeout is an `EpmdLookup` failure, not a `Connect`
     // failure.  `Connect` describes a TCP connect to the *peer* node;
     // `EpmdLookup` describes all EPMD-client failures including timeouts.
     // OTP's `erl_epmd.erl` surfaces EPMD failures as distinct error atoms
@@ -523,7 +523,7 @@ where
                     return Err(TlsDistTokioError::CookieResolution { source });
                 }
             }
-            // 1: DynamicPeerName fires from AwaitingName when the
+            // DynamicPeerName fires from AwaitingName when the
             // initiator sets DFLAG_NAME_ME. The SM pauses in
             // AwaitingDynamicNameAssignment until assign_dynamic_peer is
             // called. Silently discarding the event leaves the SM permanently

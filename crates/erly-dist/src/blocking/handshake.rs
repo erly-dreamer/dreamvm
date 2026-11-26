@@ -1444,7 +1444,7 @@ mod tests {
     use crate::blocking::error::DistBlockingError;
     use crate::{CloseReason, DFlags, DistError};
 
-    /// 1: a close caused by `DistError::MandatoryFlagsMissing` must route
+    /// a close caused by `DistError::MandatoryFlagsMissing` must route
     /// to the typed `MissingMandatoryFlags` variant carrying the `missing`
     /// bitmask, not the generic `ClosedDuringHandshake` fallthrough (which
     /// discards the bitmask). Mirrors OTP `dist_util.erl` `check_dflags`
@@ -1466,7 +1466,7 @@ mod tests {
         }
     }
 
-    /// 6: a close caused by `DistError::UnknownStatus` must route to the
+    /// a close caused by `DistError::UnknownStatus` must route to the
     /// typed `UnknownPeerStatus` variant carrying the raw status bytes, not the
     /// generic `ClosedDuringHandshake` fallthrough. Mirrors OTP
     /// `dist_util.erl:1081-1083`

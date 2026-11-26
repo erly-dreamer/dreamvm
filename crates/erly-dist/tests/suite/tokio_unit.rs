@@ -926,7 +926,7 @@ async fn poll_with_timeout_still_services_overdue_ticks() {
 }
 
 // ---------------------------------------------------------------------------
-// 4: DNS resolution failure surfaces as typed Resolve variant
+// DNS resolution failure surfaces as typed Resolve variant
 //
 // When the peer hostname cannot be resolved, connect() must return
 // DistTokioError::Resolve (carrying the host string and port) rather than
@@ -1028,7 +1028,7 @@ async fn dns_failure_surfaces_as_resolve_variant() {
 }
 
 // ---------------------------------------------------------------------------
-// 5: validate() rejects net_ticktime / tick_intensity combos yielding ZERO
+// validate() rejects net_ticktime / tick_intensity combos yielding ZERO
 //
 // Integer division net_ticktime / tick_intensity rounds toward zero. When
 // net_ticktime is smaller than tick_intensity (in ms), the result is
@@ -1101,7 +1101,7 @@ async fn accept_options_validate_rejects_zero_tick_interval() {
 }
 
 // ---------------------------------------------------------------------------
-// 6: accept_with_timeout actually waits for a permit
+// accept_with_timeout actually waits for a permit
 //
 // accept_handshake uses try_acquire_owned: fails immediately when all permits
 // are in use (fail-fast semantics; erly-node-tokio relies on this). The old
@@ -1191,7 +1191,7 @@ async fn accept_with_timeout_waits_for_permit_not_immediate_error() {
 }
 
 // ---------------------------------------------------------------------------
-// 1: Malformed input propagates as typed errors, not panics
+// Malformed input propagates as typed errors, not panics
 //
 // The trust model declares "decode errors surface as typed errors, not panics."
 // These tests verify the tokio adapter propagates the sans-io codec's typed

@@ -35,7 +35,7 @@ pub struct DistConnection {
     pub(crate) socket: Option<TcpStream>,
     pub(crate) state: BlockingDistState,
     /// Read end of the wakeup descriptor (eventfd on Linux/Android/FreeBSD;
-    /// socketpair read end elsewhere). Watched by `select(2)` inside
+    /// socketpair read end elsewhere). Watched by the readiness wait inside
     /// `Adapter::poll` so `wake()` calls interrupt a blocked poll promptly.
     pub(crate) wakeup_rx: std::os::unix::io::OwnedFd,
     /// Write end of the wakeup descriptor, shared with [`PipeWaker`] clones via
@@ -134,10 +134,10 @@ impl DistConnection {
     /// `tick_intensity` is preserved and the tick interval is re-derived from
     /// it, exactly as OTP's `net_kernel:set_net_ticktime/2` does. The change
     /// takes effect on the next [`DistConnection::poll`] iteration: the tick
-    /// decision, the `select(2)` slice, and the dead-peer deadline all read
+    /// decision, the readiness-wait slice, and the dead-peer deadline all read
     /// the new value. Because the method takes `&mut self` it can only be
     /// called between polls, so no poll in flight can observe a half-applied
-    /// change; a poll already parked in `select(2)` does not return early, so
+    /// change; a poll already parked in the readiness wait does not return early, so
     /// the new cadence begins from the next call. A caller that needs a
     /// shortened cadence to take hold sooner than the current poll timeout can
     /// interrupt the parked poll through the adapter's `waker()`.
@@ -352,8 +352,8 @@ impl Adapter for DistConnection {
     /// Poll for inbound events, blocking until `timeout` elapses, inbound
     /// data arrives, or `waker().wake()` is called.
     ///
-    /// `select(2)` watches both the TCP socket and the wakeup pipe. A
-    /// `wake()` call writes to the pipe, which causes `select` to return
+    /// The readiness wait watches both the TCP socket and the wakeup pipe. A
+    /// `wake()` call writes to the pipe, which causes the wait to return
     /// immediately; the driver drains the pipe and returns empty events so
     /// the caller (e.g. the dist pool's worker loop) can service pending
     /// commands without waiting out the full timeout.

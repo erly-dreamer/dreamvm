@@ -39,9 +39,9 @@ use crate::pool::blocking::types::{
 /// How long the worker blocks in `adapter.poll` before returning to drain
 /// commands.
 ///
-/// `DistConnection::poll` (and its TLS sibling) use `select(2)` over the
+/// `DistConnection::poll` (and its TLS sibling) watch the wakeup fd alongside
 /// socket and the wakeup pipe. A `waker.wake()` call writes to the pipe,
-/// causing `select` to return immediately. For those adapters this constant
+/// causing the readiness wait to return immediately. For those adapters this constant
 /// is a safety-net ceiling, not a latency bound: the worker returns promptly
 /// on `wake()` under any normal load.
 ///
@@ -50,7 +50,7 @@ use crate::pool::blocking::types::{
 ///   actually sleeps for the full timeout on each idle poll cycle. Bumping
 ///   this above ~100 ms would proportionally slow those tests.
 /// - For production `DistConnection` adapters the value is immaterial:
-///   `wake()` interrupts the select immediately regardless.
+///   `wake()` interrupts the wait immediately regardless.
 /// - A 100 ms ceiling bounds worst-case latency for any hypothetical future
 ///   adapter that does not honour the waker.
 const WORKER_POLL_TIMEOUT: Duration = Duration::from_millis(100);

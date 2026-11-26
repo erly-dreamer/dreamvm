@@ -16,7 +16,7 @@ use std::os::unix::io::BorrowedFd;
 /// "Blocking" in the name describes the *caller-facing* API -- `poll` and
 /// `send` are synchronous calls on the caller's own thread -- not the socket
 /// mode. The socket itself is in **non-blocking mode for the whole
-/// post-handshake life of the connection**: the driver parks in `select(2)`
+/// post-handshake life of the connection**: the driver parks in `poll(2)`
 /// for readiness and then issues reads and writes that never sleep in the
 /// kernel. Construction sites call [`set_nonblocking(true)`] exactly once,
 /// after the handshake and before the first driver call, and must surface a
@@ -25,7 +25,7 @@ use std::os::unix::io::BorrowedFd;
 ///
 /// This replaced a simulated non-blocking layer: a `getsockopt(SO_SNDTIMEO)`
 /// plus two `setsockopt(SO_SNDTIMEO)` calls wrapped every flush, and a
-/// `setsockopt(SO_RCVTIMEO)` preceded every post-`select` read, to fake with
+/// `setsockopt(SO_RCVTIMEO)` preceded every post-wait read, to fake with
 /// 1 ns / 1 ms deadlines what `O_NONBLOCK` provides for free. The simulation
 /// also forced `WouldBlock` and `TimedOut` to be treated alike, which hid a
 /// genuine `ETIMEDOUT` (a dead TCP connection) behind "no data yet".
@@ -50,11 +50,11 @@ pub trait BlockingTransport: io::Read + io::Write {
     /// The underlying socket file descriptor.
     ///
     /// Used by `driver::poll` to pass the socket alongside the wakeup-pipe fd
-    /// to `select(2)`. The returned `BorrowedFd` must remain valid for the
-    /// duration of the `select` call; it is not stored beyond it.
+    /// to the readiness wait. The returned `BorrowedFd` must remain valid for
+    /// the duration of the wait; it is not stored beyond it.
     ///
     /// For TLS transports the fd is the underlying TCP socket (the TLS layer
-    /// is transparent to `select`; once the TCP socket is readable, the
+    /// is transparent to the wait; once the TCP socket is readable, the
     /// transport's `read` drives the TLS handshake and decryption internally).
     fn socket_fd(&self) -> BorrowedFd<'_>;
 }

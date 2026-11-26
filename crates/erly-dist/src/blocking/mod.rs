@@ -80,7 +80,7 @@
 //! than one caller needs access.
 //!
 //! Unix-only: the wakeup mechanism uses `eventfd` (Linux / Android /
-//! FreeBSD) or `socketpair` plus `select(2)` elsewhere, so interrupting a
+//! FreeBSD) or `socketpair` plus a readiness wait elsewhere, so interrupting a
 //! blocked poll from another thread is cheap. For an async runtime, build on
 //! a tokio-based adapter instead.
 

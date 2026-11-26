@@ -560,7 +560,7 @@ impl TlsDistState {
     /// The check therefore lives at the `health_check` call site, which is the
     /// only caller that ticks on demand regardless of queued data and has no
     /// OTP analogue. This mirrors the plaintext sibling
-    /// (`erly_erldist_tokio`), which has always placed it there for the same
+    /// ([`crate::tokio`]), which has always placed it there for the same
     /// reason.
     ///
     /// OTP itself answers "is there room" before composing a tick rather than
@@ -1178,7 +1178,7 @@ where
         self.state.enqueue_message(msg)?;
 
         let stream = self.tls_stream.as_mut().ok_or(TlsDistTokioError::Closed)?;
-        // 3: on flush failure, signal the connection closed so that
+        // on flush failure, signal the connection closed so that
         // lifecycle_events() surfaces PeerClosed+Closed and subsequent calls
         // see TlsDistTokioError::Closed. OTP's dist_util.erl:con_loop tears
         // down on any write error (?shutdown2, lines 660-661).
@@ -1374,7 +1374,7 @@ where
             let mut out = Vec::with_capacity(raw_events.len());
             for event in raw_events {
                 match event {
-                    // 6: BadFrame must surface DistEvent::Closed (via
+                    // BadFrame must surface DistEvent::Closed (via
                     // signal_closed) in the Ok return, mirroring the EOF and
                     // NetTickTimeout paths. OTP's dist_util.erl:con_loop surfaces
                     // all disconnection reasons as nodedown signals regardless of
@@ -1800,7 +1800,7 @@ mod tests {
             .expect("exact owner admits returned frame");
     }
 
-    /// 3: a `DistEvent::Tick` in `event_queue` is counted in
+    /// a `DistEvent::Tick` in `event_queue` is counted in
     /// `ticks_received` and emits a `TickReceived` lifecycle event when
     /// drained via `drain_event_queue_counted`.
     ///
@@ -2116,7 +2116,7 @@ mod tests {
             .expect("the periodic tick must never be refused by the watermark");
     }
 
-    /// 3: non-tick events in `event_queue` are surfaced to the caller
+    /// non-tick events in `event_queue` are surfaced to the caller
     /// and counted as `messages_received`.
     #[test]
     fn message_in_event_queue_is_surfaced_on_drain() {

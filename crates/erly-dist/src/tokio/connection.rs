@@ -39,7 +39,7 @@ use crate::tokio::transport::{AsyncDistState, flush_write_buf, try_flush_write_b
 /// wrapper, or a future QUIC stream.
 ///
 /// Owns the stream and delegates all post-handshake protocol logic to an
-/// internal state wrapper around the sans-io [`Connection`]
+/// internal state wrapper around the sans-io [`Connection`](crate::Connection)
 /// state machine.
 ///
 /// `DistConnection<S>` is `Send` whenever `S: Send` (which the bound already
