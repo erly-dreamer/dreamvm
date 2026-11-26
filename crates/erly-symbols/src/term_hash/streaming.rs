@@ -1,4 +1,13 @@
 //! Work-bounded event-stream portable hashing.
+//!
+//! Frame storage is bounded by [`PortableHashStream::try_reserve_events`]:
+//! once a reservation succeeds, accepting that many events performs no
+//! host allocation. Work within one event is still proportional to the
+//! bytes it carries: atom, closure, and native-record name events hash
+//! the whole supplied byte slice synchronously. Supplied name bytes must
+//! already be canonical atom names -- valid UTF-8 within OTP's
+//! 255-character cap, as [`Atom::from_utf8`](crate::Atom::from_utf8)
+//! proves upstream -- and are hashed as given.
 
 use alloc::vec::Vec;
 
@@ -9,6 +18,7 @@ use super::{
     HCONST_10, HCONST_11, HCONST_12, HCONST_13, HCONST_14, HCONST_15, HCONST_16, HCONST_19,
     HCONST_23, Hash2Accumulator, HashError, LegacyAccumulator, NIL_DEF, NIL_SEED,
     SelectedBlockHash, atom_hash, hash_small_integer, hashable_record_field_count, invalid,
+    legacy_hash_integer,
 };
 
 /// One of OTP's two portable term hash algorithms.
@@ -48,6 +58,12 @@ pub enum PortableHashEvent<'a> {
     /// Finish the current arbitrary-precision integer.
     EndBigInteger,
     /// One finite IEEE-754 double.
+    ///
+    /// The engines here do not check finiteness: a producer must reject
+    /// non-finite values at its own admission boundary (as the ETF float
+    /// type and the VM ETF decoder do) before emitting this event.
+    /// Signed zero is canonicalized to `+0.0` and the bit pattern is
+    /// hashed.
     Float(f64),
     /// One atom's UTF-8 name bytes.
     Atom(&'a [u8]),
@@ -77,6 +93,12 @@ pub enum PortableHashEvent<'a> {
         bit_len: u64,
     },
     /// One MSB-first bitstring chunk, held in the high bits of `bits`.
+    ///
+    /// `width` must be in `1..=64`, and every chunk except the final
+    /// one must carry a multiple of 8 bits: only the chunk that
+    /// reaches the declared
+    /// [`BeginBitString`][Self::BeginBitString] `bit_len` may end
+    /// mid-byte. Anything else is a terminal `Hash` rejection.
     BitStringChunk {
         /// Chunk bits.
         bits: u64,
@@ -116,12 +138,10 @@ pub enum PortableHashEvent<'a> {
         /// Exact field count.
         field_count: usize,
     },
-    /// One definition-order native-record field name and atom-table index.
+    /// One definition-order native-record field name.
     NativeRecordField {
         /// Field-name atom bytes.
         name: &'a [u8],
-        /// Runtime atom-table index.
-        atom_table_index: u32,
     },
     /// Announce the atom-table index for the next native-record value.
     ///
@@ -142,7 +162,9 @@ pub enum PortableHashEvent<'a> {
 pub enum PortableHashCapacityRejection {
     /// The requested event allowance overflowed the host index type.
     Overflow,
-    /// The host allocator rejected the work-stack growth.
+    /// The work-stack reservation failed: either the byte layout of
+    /// the requested capacity is unrepresentable or the host allocator
+    /// refused the growth.
     Storage,
     /// The stream already completed or failed.
     Terminal,
@@ -151,10 +173,18 @@ pub enum PortableHashCapacityRejection {
 /// Why one event could not be accepted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PortableHashEventRejection {
-    /// The caller must reserve this total frame capacity and retry the same
-    /// event. No stream state changed.
+    /// The stream needs one more frame than its active frame stack
+    /// holds. No stream state changed: reserve and retry the same
+    /// event.
+    ///
+    /// `required` is the live depth plus one of the stack the event
+    /// pushes to. A legacy stream owns one stack itself and a second,
+    /// nested stack while a map is open, so the same `required` value
+    /// can refer to either; no selector is exposed. Passing `required`
+    /// as the allowance to [`PortableHashStream::try_reserve_events`]
+    /// always satisfies it.
     NeedCapacity {
-        /// Required total frame capacity.
+        /// Required total frame capacity of the selected stack.
         required: usize,
     },
     /// The semantic stream was malformed or the value is unsupported.
@@ -195,7 +225,9 @@ impl PortableHashStream {
     ///
     /// Each event can open at most one structural frame. A successful call
     /// therefore makes the next allowance allocation-free even if every event
-    /// begins a nested compound.
+    /// begins a nested compound. A legacy stream pushes onto two stacks --
+    /// its own and, while a map is open, a nested Hash2 stack -- so the
+    /// reservation provisions both against the full allowance.
     pub fn try_reserve_events(
         &mut self,
         event_allowance: usize,
@@ -241,11 +273,14 @@ impl PortableHashStream {
     }
 
     /// Consume a complete stream and return its full 32-bit hash word.
-    pub fn finish(mut self) -> Result<u32, HashError> {
+    ///
+    /// A stream whose `accept` returned a `Hash` rejection is terminal
+    /// and reports the same incomplete error here; the original
+    /// rejection was returned by `accept`.
+    pub fn finish(self) -> Result<u32, HashError> {
         if self.terminal || !self.is_complete() {
             return Err(invalid("portable hash event stream is incomplete"));
         }
-        self.terminal = true;
         Ok(match self.state {
             StreamState::Hash2(state) => state.hash.hash,
             StreamState::Legacy(state) => state.hash.hash,
@@ -289,6 +324,24 @@ fn reserve_vec<T>(
             .map_err(|_| PortableHashCapacityRejection::Storage)?;
     }
     Ok(())
+}
+
+/// Fold one list-head byte into a cons frame's pending byte pack,
+/// mixing each complete 4-byte group into the running hash.
+fn pack_list_head_byte(
+    packed: &mut u32,
+    packed_len: &mut u8,
+    hash: &mut Hash2Accumulator,
+    byte: u32,
+) {
+    *packed = (*packed << 8).wrapping_add(byte);
+    if *packed_len == 3 {
+        hash.uint32_hash(*packed, HCONST_4);
+        *packed = 0;
+        *packed_len = 0;
+    } else {
+        *packed_len += 1;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -396,10 +449,9 @@ impl Hash2Stream {
                 return self.bit_string_chunk(bits, width);
             }
             PortableHashEvent::EndBitString => return self.end_bit_string(),
-            PortableHashEvent::NativeRecordField {
-                name,
-                atom_table_index: _,
-            } => return self.native_record_field(name),
+            PortableHashEvent::NativeRecordField { name } => {
+                return self.native_record_field(name);
+            }
             PortableHashEvent::NativeRecordValue { atom_table_index } => {
                 return self.native_record_value(atom_table_index);
             }
@@ -409,7 +461,7 @@ impl Hash2Stream {
 
         let list_head_big =
             matches!(event, PortableHashEvent::BeginBigInteger { .. }) && self.cons_expects_head();
-        let prepared = self.prepare_child(&event, list_head_big)?;
+        let prepared = self.prepare_child(&event, list_head_big);
         if prepared.suppress {
             return Ok(());
         }
@@ -637,39 +689,32 @@ impl Hash2Stream {
         &mut self,
         event: &PortableHashEvent<'_>,
         defer_big_integer_head: bool,
-    ) -> Result<PreparedHash2Child, PortableHashEventRejection> {
+    ) -> PreparedHash2Child {
         let Some(Hash2Frame::Cons {
             stage,
             packed,
             packed_len,
         }) = self.frames.last_mut()
         else {
-            return Ok(PreparedHash2Child::normal());
+            return PreparedHash2Child::normal();
         };
         match stage {
             ChildStage::Head => {
                 if let PortableHashEvent::Integer(value) = event
                     && (0..=255).contains(value)
                 {
-                    *packed = (*packed << 8).wrapping_add(*value as u32);
-                    if *packed_len == 3 {
-                        self.hash.uint32_hash(*packed, HCONST_4);
-                        *packed = 0;
-                        *packed_len = 0;
-                    } else {
-                        *packed_len += 1;
-                    }
+                    pack_list_head_byte(packed, packed_len, &mut self.hash, *value as u32);
                     *stage = ChildStage::Tail;
-                    return Ok(PreparedHash2Child {
+                    return PreparedHash2Child {
                         inherited_pack: (0, 0),
                         suppress: true,
-                    });
+                    };
                 }
                 if defer_big_integer_head {
-                    return Ok(PreparedHash2Child {
+                    return PreparedHash2Child {
                         inherited_pack: (*packed, *packed_len),
                         suppress: false,
-                    });
+                    };
                 }
                 if *packed_len != 0 {
                     self.hash.uint32_hash(*packed, HCONST_4);
@@ -682,10 +727,10 @@ impl Hash2Stream {
                     let inherited = (*packed, *packed_len);
                     *packed = 0;
                     *packed_len = 0;
-                    return Ok(PreparedHash2Child {
+                    return PreparedHash2Child {
                         inherited_pack: inherited,
                         suppress: false,
-                    });
+                    };
                 }
                 if *packed_len != 0 {
                     self.hash.uint32_hash(*packed, HCONST_4);
@@ -695,7 +740,7 @@ impl Hash2Stream {
             }
             ChildStage::Done => {}
         }
-        Ok(PreparedHash2Child::normal())
+        PreparedHash2Child::normal()
     }
 
     fn complete_term(&mut self) -> Result<(), PortableHashEventRejection> {
@@ -822,32 +867,22 @@ impl Hash2Stream {
 
     fn append_hash2_list_byte(&mut self, byte: u8) -> Result<(), PortableHashEventRejection> {
         let Some(Hash2Frame::Cons {
-            stage: ChildStage::Head,
+            stage: stage @ ChildStage::Head,
             packed,
             packed_len,
         }) = self.frames.last_mut()
         else {
             return Err(stream_error("byte-list head lost its cons frame"));
         };
-        *packed = (*packed << 8).wrapping_add(u32::from(byte));
-        if *packed_len == 3 {
-            self.hash.uint32_hash(*packed, HCONST_4);
-            *packed = 0;
-            *packed_len = 0;
-        } else {
-            *packed_len += 1;
-        }
-        *self
-            .frames
-            .last_mut()
-            .and_then(|frame| match frame {
-                Hash2Frame::Cons { stage, .. } => Some(stage),
-                _ => None,
-            })
-            .expect("cons exists") = ChildStage::Tail;
+        pack_list_head_byte(packed, packed_len, &mut self.hash, u32::from(byte));
+        *stage = ChildStage::Tail;
         Ok(())
     }
 
+    /// Clear the deferred list-head byte pack. The bignum head already
+    /// folded these bytes into its candidate hash when it began, so
+    /// clearing must not mix them into the live hash again; the next
+    /// branch replaces the live hash wholesale.
     fn clear_hash2_list_pack(&mut self) -> Result<(), PortableHashEventRejection> {
         let Some(Hash2Frame::Cons {
             packed, packed_len, ..
@@ -855,11 +890,8 @@ impl Hash2Stream {
         else {
             return Err(stream_error("bignum list head lost its cons frame"));
         };
-        if *packed_len != 0 {
-            self.hash.uint32_hash(*packed, HCONST_4);
-            *packed = 0;
-            *packed_len = 0;
-        }
+        *packed = 0;
+        *packed_len = 0;
         Ok(())
     }
 
@@ -882,11 +914,24 @@ impl Hash2Stream {
             return Err(stream_error("bitstring supplied too many bits"));
         }
         let mut remaining = width;
+        let mut batch = [0_u8; 8];
+        let mut batched = 0;
         while remaining >= 8 {
             let byte = (bits >> 56) as u8;
-            state.accept_byte(byte);
             bits <<= 8;
             remaining -= 8;
+            if state.accepted_full + batched as u64 >= state.full_len {
+                if state.tail_bits != 0 && state.tail_value.is_none() {
+                    state.tail_value = Some(byte >> (8 - state.tail_bits));
+                }
+            } else {
+                batch[batched] = byte;
+                batched += 1;
+            }
+        }
+        if batched > 0 {
+            state.block_hasher.push(&batch[..batched]);
+            state.accepted_full += batched as u64;
         }
         if remaining != 0 {
             // The partial chunk must land exactly on the declared bit
@@ -1046,19 +1091,6 @@ impl PreparedHash2Child {
     }
 }
 
-impl Hash2BitString {
-    fn accept_byte(&mut self, byte: u8) {
-        if self.accepted_full >= self.full_len {
-            if self.tail_bits != 0 && self.tail_value.is_none() {
-                self.tail_value = Some(byte >> (8 - self.tail_bits));
-            }
-            return;
-        }
-        self.block_hasher.push(&[byte]);
-        self.accepted_full += 1;
-    }
-}
-
 fn hash_atom_stream(hash: &mut Hash2Accumulator, name: &[u8]) {
     let value = atom_hash(name);
     if hash.hash == 0 {
@@ -1186,14 +1218,14 @@ impl LegacyStream {
 
         let list_head_big =
             matches!(event, PortableHashEvent::BeginBigInteger { .. }) && self.cons_expects_head();
-        let suppress_byte = self.prepare_child(&event, list_head_big)?;
+        let suppress_byte = self.prepare_child(&event);
         if suppress_byte {
             return Ok(());
         }
         self.start_term()?;
         match event {
             PortableHashEvent::Integer(value) => {
-                legacy_hash_integer_stream(&mut self.hash, value);
+                legacy_hash_integer(&mut self.hash, value);
                 self.complete_term()
             }
             PortableHashEvent::BeginBigInteger {
@@ -1389,17 +1421,13 @@ impl LegacyStream {
         )
     }
 
-    fn prepare_child(
-        &mut self,
-        event: &PortableHashEvent<'_>,
-        defer_big_integer_head: bool,
-    ) -> Result<bool, PortableHashEventRejection> {
+    fn prepare_child(&mut self, event: &PortableHashEvent<'_>) -> bool {
         let Some(LegacyFrame::Cons {
             stage,
             tail_is_cons,
         }) = self.frames.last_mut()
         else {
-            return Ok(false);
+            return false;
         };
         match stage {
             ChildStage::Head => {
@@ -1412,10 +1440,7 @@ impl LegacyStream {
                         .wrapping_mul(FUNNY_NUMBER2)
                         .wrapping_add(*value as u32);
                     *stage = ChildStage::Tail;
-                    return Ok(true);
-                }
-                if defer_big_integer_head {
-                    return Ok(false);
+                    return true;
                 }
             }
             ChildStage::Tail => {
@@ -1423,7 +1448,7 @@ impl LegacyStream {
             }
             ChildStage::Done => {}
         }
-        Ok(false)
+        false
     }
 
     fn complete_term(&mut self) -> Result<(), PortableHashEventRejection> {
@@ -1512,8 +1537,8 @@ impl LegacyStream {
         }
         self.hash.hash = state.base_hash;
         if let Some(value) = small {
-            legacy_hash_integer_stream(&mut self.hash, value);
-        } else if state.last_nonzero_index.is_some() {
+            legacy_hash_integer(&mut self.hash, value);
+        } else {
             self.hash = state.prefix_before_last;
             legacy_hash_last_limb(&mut self.hash, state.last_nonzero);
             self.hash.hash = self.hash.hash.wrapping_mul(if state.negative {
@@ -1521,11 +1546,6 @@ impl LegacyStream {
             } else {
                 FUNNY_NUMBER3
             });
-        } else {
-            for _ in 0..4 {
-                self.hash.hash = self.hash.hash.wrapping_mul(FUNNY_NUMBER2);
-            }
-            self.hash.hash = self.hash.hash.wrapping_mul(FUNNY_NUMBER3);
         }
         self.complete_term()
     }
@@ -1582,7 +1602,6 @@ impl LegacyStream {
         if state.tail_bits != 0 {
             let tail = state
                 .tail_value
-                .take()
                 .ok_or_else(|| stream_error("bitstring tail bits are missing"))?;
             state.hash.hash = state
                 .hash
@@ -1638,19 +1657,6 @@ impl Hash2Stream {
         self.started = false;
         self.complete = false;
     }
-}
-
-fn legacy_hash_integer_stream(hash: &mut LegacyAccumulator, value: i64) {
-    let magnitude = value.unsigned_abs();
-    hash.uint32_hash_step(magnitude as u32, FUNNY_NUMBER2);
-    if magnitude >> 32 != 0 {
-        hash.uint32_hash_step((magnitude >> 32) as u32, FUNNY_NUMBER2);
-    }
-    hash.hash = hash.hash.wrapping_mul(if value < 0 {
-        FUNNY_NUMBER4
-    } else {
-        FUNNY_NUMBER3
-    });
 }
 
 fn legacy_hash_full_limb(hash: &mut LegacyAccumulator, limb: u64) {
@@ -1864,7 +1870,8 @@ mod tests {
 
     #[test]
     fn streamed_binary_hash_matches_otp_29_sendfile_vectors() {
-        // Pinned OTP 29.0.5 erlang:phash2(Binary, 1 bsl 32). The short
+        // Recorded from an OTP 29.0.5 capture and re-verified against the
+        // pinned OTP 29.1.2: erlang:phash2(Binary, 1 bsl 32). The short
         // payloads exercise c's final bytes in erl_term_hashing.c.
         let payload = b"sendfile-payload-0123456789ABCDEF";
         let cases: &[(&[u8], u32)] = &[
@@ -1897,6 +1904,126 @@ mod tests {
         direct.uint32_hash(1, HCONST_9);
         hash_small_integer(&mut direct, 7);
         assert_eq!(stream.finish().unwrap(), direct.hash);
+    }
+
+    #[test]
+    fn capacity_retry_works_from_a_populated_parent() {
+        // Hash2: fill to actual Vec capacity (which an allocator may round up
+        // past 2), verify the refusal reports live depth + 1, then reserve and retry.
+        let mut stream = PortableHashStream::new(PortableHashAlgorithm::Hash2);
+        stream.try_reserve_events(2).unwrap();
+        let cap = match &stream.state {
+            StreamState::Hash2(s) => s.frames.capacity(),
+            StreamState::Legacy(_) => unreachable!(),
+        };
+        assert!(cap >= 2);
+        let extra = cap - 2;
+        let mut tuple_events = vec![
+            PortableHashEvent::BeginTuple { arity: 1 },
+            PortableHashEvent::BeginCons,
+        ];
+        stream
+            .accept(PortableHashEvent::BeginTuple { arity: 1 })
+            .unwrap();
+        stream.accept(PortableHashEvent::BeginCons).unwrap();
+        for _ in 0..extra {
+            tuple_events.push(PortableHashEvent::BeginTuple { arity: 1 });
+            stream
+                .accept(PortableHashEvent::BeginTuple { arity: 1 })
+                .unwrap();
+        }
+        assert_eq!(
+            stream.accept(PortableHashEvent::BeginTuple { arity: 1 }),
+            Err(PortableHashEventRejection::NeedCapacity { required: cap + 1 })
+        );
+        stream.try_reserve_events(cap + 1).unwrap();
+        for ev in [
+            PortableHashEvent::BeginTuple { arity: 1 },
+            PortableHashEvent::Integer(7),
+            PortableHashEvent::End,
+        ] {
+            tuple_events.push(ev);
+            stream.accept(ev).unwrap();
+        }
+        for _ in 0..extra {
+            tuple_events.push(PortableHashEvent::End);
+            stream.accept(PortableHashEvent::End).unwrap();
+        }
+        for ev in [
+            PortableHashEvent::Nil,
+            PortableHashEvent::End,
+            PortableHashEvent::End,
+        ] {
+            tuple_events.push(ev);
+            stream.accept(ev).unwrap();
+        }
+        // A complete (but not finished) stream refuses further
+        // reservations outright.
+        assert_eq!(
+            stream.try_reserve_events(1),
+            Err(PortableHashCapacityRejection::Terminal)
+        );
+
+        // Legacy: inside a map the refusal comes from the nested Hash2
+        // stack, filled to its actual allocated capacity.
+        let mut legacy = PortableHashStream::new(PortableHashAlgorithm::Legacy);
+        legacy.try_reserve_events(1).unwrap();
+        let ncap = match &legacy.state {
+            StreamState::Legacy(s) => s.nested_hash2.frames.capacity(),
+            StreamState::Hash2(_) => unreachable!(),
+        };
+        assert!(ncap >= 1);
+        let nextra = ncap - 1;
+        let mut map_events = vec![
+            PortableHashEvent::BeginMap { pair_count: 1 },
+            PortableHashEvent::Atom(b"k"),
+        ];
+        legacy
+            .accept(PortableHashEvent::BeginMap { pair_count: 1 })
+            .unwrap();
+        legacy.accept(PortableHashEvent::Atom(b"k")).unwrap();
+        for _ in 0..nextra {
+            map_events.push(PortableHashEvent::BeginTuple { arity: 1 });
+            legacy
+                .accept(PortableHashEvent::BeginTuple { arity: 1 })
+                .unwrap();
+        }
+        assert_eq!(
+            legacy.accept(PortableHashEvent::BeginTuple { arity: 1 }),
+            Err(PortableHashEventRejection::NeedCapacity { required: ncap + 1 })
+        );
+        legacy.try_reserve_events(ncap + 1).unwrap();
+        for ev in [
+            PortableHashEvent::BeginTuple { arity: 1 },
+            PortableHashEvent::Integer(4),
+            PortableHashEvent::End,
+        ] {
+            map_events.push(ev);
+            legacy.accept(ev).unwrap();
+        }
+        for _ in 0..nextra {
+            map_events.push(PortableHashEvent::End);
+            legacy.accept(PortableHashEvent::End).unwrap();
+        }
+        map_events.push(PortableHashEvent::End);
+        legacy.accept(PortableHashEvent::End).unwrap();
+        assert_eq!(
+            legacy.try_reserve_events(1),
+            Err(PortableHashCapacityRejection::Terminal)
+        );
+
+        assert_eq!(
+            stream.finish().unwrap(),
+            run(
+                PortableHashAlgorithm::Hash2,
+                &tuple_events,
+                tuple_events.len()
+            )
+        );
+        assert_eq!(
+            legacy.finish().unwrap(),
+            run(PortableHashAlgorithm::Legacy, &map_events, map_events.len())
+        );
     }
 
     #[test]
@@ -1995,6 +2122,101 @@ mod tests {
         }
     }
 
+    struct BigListHeadSource {
+        negative: bool,
+        bytes: Vec<u8>,
+    }
+
+    impl<'a> TermSource<'a> for BigListHeadSource {
+        type Node = u8;
+
+        fn root(&'a self) -> Self::Node {
+            0
+        }
+
+        fn view(&'a self, node: Self::Node) -> Result<TermView<'a, Self::Node>, HashError> {
+            Ok(match node {
+                0 => TermView::Cons { head: 1, tail: 2 },
+                1 => TermView::Integer(1),
+                2 => TermView::Cons { head: 3, tail: 6 },
+                3 => TermView::BigInteger(BigInteger {
+                    negative: self.negative,
+                    magnitude_le: Cow::Borrowed(&self.bytes),
+                }),
+                6 => TermView::Nil,
+                _ => return Err(invalid("unknown list-head bignum node")),
+            })
+        }
+    }
+
+    #[test]
+    fn streamed_bignum_list_heads_match_direct_normalized_terms() {
+        // The deferred list-head bignum path: byte-eligible heads join the
+        // cons byte pack, everything else folds the pending pack exactly
+        // once. Compare both engines against direct hashing of [1, Big],
+        // whose leading integer keeps a nonempty pack open at the head.
+        let cases = [
+            (false, vec![]),
+            (true, vec![0_u8; 8]),
+            (false, 42_u64.to_le_bytes().to_vec()),
+            (true, 42_u64.to_le_bytes().to_vec()),
+            (false, 300_u64.to_le_bytes().to_vec()),
+            (
+                false,
+                [7_u64, 0, 3]
+                    .into_iter()
+                    .flat_map(u64::to_le_bytes)
+                    .collect(),
+            ),
+            (
+                true,
+                [7_u64, 3, 0]
+                    .into_iter()
+                    .flat_map(u64::to_le_bytes)
+                    .collect(),
+            ),
+        ];
+        for (negative, bytes) in cases {
+            let limbs = bytes
+                .chunks(8)
+                .map(|chunk| {
+                    let mut value = [0; 8];
+                    value[..chunk.len()].copy_from_slice(chunk);
+                    u64::from_le_bytes(value)
+                })
+                .collect::<Vec<_>>();
+            let mut events = vec![
+                PortableHashEvent::BeginCons,
+                PortableHashEvent::Integer(1),
+                PortableHashEvent::BeginCons,
+                PortableHashEvent::BeginBigInteger {
+                    negative,
+                    limb_count: limbs.len(),
+                },
+            ];
+            events.extend(limbs.iter().copied().map(PortableHashEvent::BigIntegerLimb));
+            events.push(PortableHashEvent::EndBigInteger);
+            events.push(PortableHashEvent::Nil);
+            events.push(PortableHashEvent::End);
+            events.push(PortableHashEvent::End);
+
+            let source = BigListHeadSource {
+                negative,
+                bytes: bytes.clone(),
+            };
+            assert_eq!(
+                run(PortableHashAlgorithm::Hash2, &events, 1),
+                make_hash2(&source).unwrap().hash,
+                "hash2 list-head bignum {negative} {bytes:?}"
+            );
+            assert_eq!(
+                run(PortableHashAlgorithm::Legacy, &events, 1),
+                make_hash(&source).unwrap(),
+                "legacy list-head bignum {negative} {bytes:?}"
+            );
+        }
+    }
+
     #[test]
     fn native_record_values_require_atom_table_index_order() {
         let events = [
@@ -2006,11 +2228,9 @@ mod tests {
             },
             PortableHashEvent::NativeRecordField {
                 name: b"hash_probe_late",
-                atom_table_index: 9,
             },
             PortableHashEvent::NativeRecordField {
                 name: b"hash_probe_early",
-                atom_table_index: 2,
             },
             PortableHashEvent::NativeRecordValue {
                 atom_table_index: 2,
@@ -2133,16 +2353,13 @@ mod tests {
             exported: false,
             field_count: 4,
         }];
-        for (name, atom_table_index) in [
-            (b"dream_native_record_dup_g".as_slice(), 9),
-            (b"dream_native_record_dup_f".as_slice(), 2),
-            (b"dream_native_record_dup_g".as_slice(), 9),
-            (b"dream_native_record_dup_f".as_slice(), 2),
+        for name in [
+            b"dream_native_record_dup_g".as_slice(),
+            b"dream_native_record_dup_f".as_slice(),
+            b"dream_native_record_dup_g".as_slice(),
+            b"dream_native_record_dup_f".as_slice(),
         ] {
-            events.push(PortableHashEvent::NativeRecordField {
-                name,
-                atom_table_index,
-            });
+            events.push(PortableHashEvent::NativeRecordField { name });
         }
         for (atom_table_index, value) in [(2, 22), (2, 44), (9, 11), (9, 33)] {
             events.push(PortableHashEvent::NativeRecordValue { atom_table_index });
