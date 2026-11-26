@@ -8,6 +8,7 @@ use std::time::Duration;
 use dreamvm_core_actor::{DetachedTerm, PidSlotDirectory, SignalEnvelope};
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_exec::sim_cluster_multi::MultiNodeSimCluster;
 use dreamvm_core_exec::{MultiSchedulerPool, SimCluster};
 use dreamvm_core_heap::{AllocCategory, Processes};
 use dreamvm_core_word::{AtomTable, RawWord};
@@ -503,4 +504,112 @@ trapping_victim(Sup) ->
     assert_eq!(Processes::live_bytes(), baseline_proc_bytes);
 
     let _ = std::fs::remove_dir_all(&scratch_dir);
+}
+
+#[test]
+fn multinode_priority_remote_link_exit_orders_ahead_and_clears_flag() {
+    struct ScratchGuard(std::path::PathBuf);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch_dir = std::env::temp_dir().join(format!(
+        "dreamvm_multinode_prio_link_{}_{}",
+        std::process::id(),
+        dreamvm_core_actor::alloc_kernel_ref_id()
+    ));
+    std::fs::create_dir(&scratch_dir).unwrap();
+    let _guard = ScratchGuard(scratch_dir.clone());
+
+    let erl_src = r#"-module(remote_prio_link_probe).
+-export([remote_worker/0, run_observer/0]).
+-compile({no_inline, [id/1]}).
+
+id(X) -> X.
+
+remote_worker() ->
+    receive
+        {hello, Observer} ->
+            Observer ! {worker_pid, self()},
+            receive
+                crash ->
+                    erlang:exit(id({remote_boom, 42}))
+            end
+    end.
+
+run_observer() ->
+    false = erlang:process_flag(trap_exit, true),
+    {priority_messages, false} = erlang:process_info(self(), priority_messages),
+    {remote_worker, 'node_b@sim'} ! {hello, self()},
+    RemotePid = receive
+        {worker_pid, Pid} -> Pid
+    end,
+    true = erlang:link(RemotePid, [priority]),
+    {priority_messages, true} = erlang:process_info(self(), priority_messages),
+    self() ! {ordinary, 1},
+    self() ! {ordinary, 2},
+    RemotePid ! crash,
+    %% Wait for the remote exit signal to arrive without consuming mailbox entries.
+    receive after 50 -> ok end,
+    M1 = receive A -> A end,
+    M2 = receive B -> B end,
+    M3 = receive C -> C end,
+    {priority_messages, false} = erlang:process_info(self(), priority_messages),
+    case {M1, M2, M3} of
+        {{'EXIT', RemotePid, {remote_boom, 42}}, {ordinary, 1}, {ordinary, 2}} ->
+            ok;
+        Other ->
+            {unexpected, Other}
+    end.
+"#;
+
+    let src_path = scratch_dir.join("remote_prio_link_probe.erl");
+    std::fs::write(&src_path, erl_src).unwrap();
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+        .expect("pinned OTP installation required");
+    let erlc = otp.executable("erlc").expect("erlc executable");
+    let status = Command::new(erlc)
+        .args([
+            "-o",
+            scratch_dir.to_str().unwrap(),
+            src_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "erlc must compile remote_prio_link_probe.erl"
+    );
+    let beam = std::fs::read(scratch_dir.join("remote_prio_link_probe.beam")).unwrap();
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+
+    let mut cluster = MultiNodeSimCluster::new(&["node_a@sim", "node_b@sim"], 2, 0x9120_7144);
+    cluster.load_beam_on_all_nodes(&beam).expect("load beam");
+
+    let worker_pid =
+        cluster.nodes[1].spawn_beam_mfa("remote_prio_link_probe", "remote_worker", &[]);
+    let worker_name = cluster.nodes[1].atoms.intern("remote_worker");
+    assert!(cluster.nodes[1].dir.register_name(worker_name, worker_pid));
+
+    let observer_pid =
+        cluster.nodes[0].spawn_beam_mfa("remote_prio_link_probe", "run_observer", &[]);
+    let _summary = cluster.run_until_quiescent(1_000, 5_000);
+
+    let rec = cluster.nodes[0]
+        .completed_record(observer_pid)
+        .expect("observer must complete");
+    assert!(
+        rec.uncaught_exception.is_none(),
+        "run_observer crashed: {:?}",
+        rec.exit_reason
+    );
+    assert!(
+        matches!(
+            rec.normal_return,
+            Some(DetachedTerm::Immediate(w)) if w == RawWord::atom(dreamvm_core_word::ATOM_OK)
+        ),
+        "expected ok from run_observer, got {:?}",
+        rec.normal_return
+    );
 }

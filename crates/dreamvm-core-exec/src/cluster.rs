@@ -1473,11 +1473,17 @@ fn eval_link_bif(
                 RawWord::atom(err_a),
             ));
         }
-        let links = &mut ensure_cold_state(env.cold_suspended).remote_links;
-        if !links.contains(&link) {
-            links.push(link);
+        let cold = ensure_cold_state(env.cold_suspended);
+        if !cold.remote_links.contains(&link) {
+            cold.remote_links.push(link);
         }
-        set_prio(env);
+        if priority {
+            if !cold.prio_remote_links.contains(&link) {
+                cold.prio_remote_links.push(link);
+            }
+        } else {
+            cold.prio_remote_links.retain(|&l| l != link);
+        }
         return Ok(RawWord::atom(ATOM_TRUE));
     }
     if target.as_pid().is_none() {
@@ -2121,6 +2127,7 @@ pub fn try_eval_kernel_bif<'code>(
             if let Some(link) = remote_link_of(env.heap, target) {
                 if let Some(cold) = env.cold_suspended.as_mut() {
                     cold.remote_links.retain(|&l| l != link);
+                    cold.prio_remote_links.retain(|&l| l != link);
                 }
                 if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                     let _ = subs.dist_unlink_remote(env.self_pid, target, env.heap, atoms);
@@ -2266,12 +2273,14 @@ pub fn try_eval_kernel_bif<'code>(
                         )));
                     };
                     let profile = crate::trace_ops::before_port_signal(env, kctx, port);
-                    if let Some(subs) = kctx.dir.subsystems()
-                        && subs.monitor_port(port, env.self_pid, mon_ref_id, name)
-                    {
-                        if let Some(profile) = profile {
+                    if let Some(subs) = kctx.dir.subsystems() {
+                        if subs.monitor_port(port, env.self_pid, mon_ref_id, name)
+                            && let Some(profile) = profile
+                        {
                             profile.report(env, kctx, Some(pc));
                         }
+                        // Both live and already-closed ports route a `Down` signal back to
+                        // `env.self_pid`, so register the outbound entry for ownership checks.
                         ensure_cold_state(env.cold_suspended)
                             .outbound_monitors
                             .push(OriginMonitor {
@@ -7621,6 +7630,7 @@ fn eval_one_process_info_item(
             "trap_exit" => bool_word(*kctx.trap_exit),
             "priority_messages" => bool_word(env.cold_suspended.as_ref().is_some_and(|c| {
                 !c.prio_links.is_empty()
+                    || !c.prio_remote_links.is_empty()
                     || !c.prio_monitors.is_empty()
                     || c.active_aliases
                         .iter()

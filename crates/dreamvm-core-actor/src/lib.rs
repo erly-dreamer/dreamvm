@@ -2572,6 +2572,9 @@ pub struct ColdSuspendedState {
     /// Links created with `link/2`'s `priority` option (`ERTS_ML_FLG_PRIO_ML`): a
     /// trapped exit arriving over one of them becomes a priority message.
     pub prio_links: Vec<RawWord, OriginAlloc<Processes>>,
+    /// Remote links created with `link/2`'s `priority` option, keyed by stable
+    /// [`RemoteLink`] identity rather than a heap-boxed external PID word.
+    pub prio_remote_links: Vec<RemoteLink, OriginAlloc<Processes>>,
     /// Monitors whose `DOWN` is a priority message (`monitor/3` with `priority`).
     pub prio_monitors: Vec<u64, OriginAlloc<Processes>>,
     /// Dynamic trace sessions tracing this process, newest entry first: OTP
@@ -2707,6 +2710,7 @@ impl ColdSuspendedState {
                 save_calls: 0,
                 last_calls: VecDeque::new(),
                 prio_links: Vec::new_in(OriginAlloc::new()),
+                prio_remote_links: Vec::new_in(OriginAlloc::new()),
                 prio_monitors: Vec::new_in(OriginAlloc::new()),
                 session_tracers: Vec::new_in(OriginAlloc::new()),
                 tracer_entries_made: 0,
@@ -2810,6 +2814,7 @@ impl ColdSuspendedState {
                 save_calls: self.save_calls,
                 last_calls: self.last_calls.clone(),
                 prio_links: clone_proc_vec(&self.prio_links),
+                prio_remote_links: clone_proc_vec(&self.prio_remote_links),
                 prio_monitors: clone_proc_vec(&self.prio_monitors),
                 session_tracers: clone_proc_vec(&self.session_tracers),
                 tracer_entries_made: self.tracer_entries_made,
@@ -4126,6 +4131,7 @@ impl Actor {
     pub fn priority_messages(&self) -> bool {
         self.exec.cold_suspended.as_ref().is_some_and(|c| {
             !c.prio_links.is_empty()
+                || !c.prio_remote_links.is_empty()
                 || !c.prio_monitors.is_empty()
                 || c.active_aliases
                     .iter()
@@ -4834,6 +4840,100 @@ mod tests {
         );
         assert_eq!(actor.hot.status, ActorStatus::Runnable);
     }
+
+    #[test]
+    fn remote_priority_link_exit_delivers_priority_and_clears_flag() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let code = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let mut actor = Actor::new_beam(pid, code, 64, 0);
+        actor.hot.trap_exit = true;
+        let mut wheel = LocalTimerWheel::new(0);
+
+        // Queue a normal message first so we can verify the trapped EXIT lands ahead of it.
+        actor.exec.mailbox.push_back(RawWord::small(11));
+
+        let link = RemoteLink {
+            slot: dreamvm_core_word::NodeSlot(7),
+            id_serial: 42,
+        };
+        let cold = actor.cold_mut();
+        cold.remote_links.push(link);
+        cold.prio_remote_links.push(link);
+        assert!(actor.priority_messages());
+
+        let fold = fold_signal_into_actor(
+            &mut actor,
+            SignalEnvelope::RemoteExit {
+                link,
+                sender: DetachedTerm::immediate(RawWord::small(99)),
+                reason: DetachedTerm::immediate(RawWord::atom(ATOM_DOWN)),
+                linked: true,
+            },
+            &dir,
+            &mut wheel,
+        );
+        assert!(matches!(fold, SignalFoldResult::KeepRunning { .. }));
+        assert!(!actor.priority_messages());
+        assert!(actor.exec.cold_suspended.as_ref().unwrap().remote_links.is_empty());
+        assert!(actor.exec.cold_suspended.as_ref().unwrap().prio_remote_links.is_empty());
+
+        // Priority EXIT must pop BEFORE the earlier normal message `11`.
+        let first = actor
+            .exec
+            .mailbox
+            .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
+            .expect("priority EXIT message");
+        assert_eq!(first.tag(), dreamvm_core_word::TAG_TUPLE);
+        let second = actor
+            .exec
+            .mailbox
+            .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
+            .expect("earlier normal message");
+        assert_eq!(second, RawWord::small(11));
+    }
+
+    #[test]
+    fn beam_down_requires_owned_outbound_monitor() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, obs, _) = dir.reserve_pid_on(0);
+        let (_, tgt, _) = dir.reserve_pid_on(0);
+        let code = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let mut actor = Actor::new_beam(obs, code, 64, 0);
+        let mut wheel = LocalTimerWheel::new(0);
+
+        // Unowned monitor ref (e.g. demonitored and evicted from flushed_monitors) is dropped.
+        fold_signal_into_actor(
+            &mut actor,
+            SignalEnvelope::Down {
+                monitor_ref: 500,
+                dead_pid: tgt,
+                named_target_atom: 0,
+                reason: DetachedTerm::immediate(RawWord::atom(3)),
+            },
+            &dir,
+            &mut wheel,
+        );
+        assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 0);
+
+        // Owned monitor delivers once and drops a duplicate DOWN.
+        actor.register_outbound_monitor(501, tgt);
+        for _ in 0..2 {
+            fold_signal_into_actor(
+                &mut actor,
+                SignalEnvelope::Down {
+                    monitor_ref: 501,
+                    dead_pid: tgt,
+                    named_target_atom: 0,
+                    reason: DetachedTerm::immediate(RawWord::atom(3)),
+                },
+                &dir,
+                &mut wheel,
+            );
+        }
+        assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 1);
+    }
+
 
     #[test]
     fn removing_a_stale_mailbox_cursor_preserves_positions() {

@@ -1315,6 +1315,10 @@ pub enum SignalEnvelope {
         arity: u8,
     },
     /// The answer to a [`Self::ProcessInfoRequest`], or `undefined` if the target exited.
+    ///
+    /// Single-parked-caller invariant: a process parks on at most one outstanding
+    /// `ProcessInfoRequest` (`process_info_wait`) and stays parked until its single
+    /// matching reply arrives.
     ProcessInfoReply {
         result: DetachedTerm,
     },
@@ -5973,6 +5977,9 @@ pub fn fold_signal_into_actor(
             let Some(wait) = cold.trace_change_wait.as_mut() else {
                 return SignalFoldResult::KeepRunning { woke: false };
             };
+            // Single-parked-caller invariant: at most one `trace/3` wait can be
+            // active on a process at a time, and each targeted tracee emits one ack.
+            debug_assert!(wait.pending > 0);
             wait.pending -= 1;
             if wait.pending > 0 {
                 return SignalFoldResult::KeepRunning { woke: false };
@@ -6062,10 +6069,18 @@ pub fn fold_signal_into_actor(
             reason,
         } => {
             actor.deactivate_alias(monitor_ref);
+            let owned = actor.remove_outbound_monitor(monitor_ref).is_some();
             if actor.take_flushed_monitor(monitor_ref) {
                 return SignalFoldResult::KeepRunning { woke: false };
             }
-            actor.remove_outbound_monitor(monitor_ref);
+            // OTP converts an incoming `MONITOR_DOWN` signal into a mailbox message only
+            // while its origin monitor is still registered on the observer
+            // (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c). BEAM processes
+            // register every outbound monitor in `outbound_monitors`, so checking ownership
+            // here drops late/duplicate DOWNs even if `flushed_monitors` evicted older keys.
+            if actor.hot.home_tag == crate::HomeTag::Beam && !owned {
+                return SignalFoldResult::KeepRunning { woke: false };
+            }
             let reason_word = reason.materialize_into(&mut actor.exec.heap);
             let dead_obj = if named_target_atom != 0 {
                 let node_atom = dir.local_node_atom();
@@ -6132,23 +6147,30 @@ pub fn fold_signal_into_actor(
             reason,
             linked,
         } => {
-            if linked {
-                let cold = actor.exec.cold_suspended.as_mut();
-                let Some(links) = cold.map(|c| &mut c.remote_links) else {
+            let priority = if linked {
+                let Some(cold) = actor.exec.cold_suspended.as_mut() else {
                     return SignalFoldResult::KeepRunning { woke: false };
                 };
-                let Some(pos) = links.iter().position(|&l| l == link) else {
+                let Some(pos) = cold.remote_links.iter().position(|&l| l == link) else {
                     // Already unlinked before this linked exit arrived.
                     return SignalFoldResult::KeepRunning { woke: false };
                 };
-                links.swap_remove(pos);
-            }
+                cold.remote_links.swap_remove(pos);
+                if let Some(ppos) = cold.prio_remote_links.iter().position(|&l| l == link) {
+                    cold.prio_remote_links.swap_remove(ppos);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             fold_explicit_exit(
                 actor,
                 RawWord::nil(),
                 Some(sender),
                 reason,
-                false,
+                priority,
                 None,
                 wheel,
             )
@@ -6167,6 +6189,7 @@ pub fn fold_signal_into_actor(
         SignalEnvelope::RemoteUnlinked { link } => {
             if let Some(cold) = actor.exec.cold_suspended.as_mut() {
                 cold.remote_links.retain(|&l| l != link);
+                cold.prio_remote_links.retain(|&l| l != link);
             }
             SignalFoldResult::KeepRunning { woke: false }
         }
@@ -6213,10 +6236,14 @@ pub fn fold_signal_into_actor(
             SignalFoldResult::KeepRunning { woke: false }
         }
         SignalEnvelope::ProcessInfoReply { result } => {
-            let cold = actor
-                .exec
-                .cold_suspended
-                .get_or_insert_with(crate::ColdSuspendedState::new_empty);
+            // Single-parked-caller invariant: only one `ProcessInfoRequest` can be
+            // in flight while the requester is parked on `process_info_wait`.
+            let Some(cold) = actor.exec.cold_suspended.as_mut() else {
+                return SignalFoldResult::KeepRunning { woke: false };
+            };
+            if cold.process_info_wait.is_none() {
+                return SignalFoldResult::KeepRunning { woke: false };
+            }
             cold.process_info_wait = None;
             cold.process_info_reply = Some(result);
             let woke = matches!(

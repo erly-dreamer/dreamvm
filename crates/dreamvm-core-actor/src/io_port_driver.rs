@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm_core_heap::region::{alloc_tracked_bin_box, pack_bytes_le_into_proc_vec};
-use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
+use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_NORMAL, ATOM_OK, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_TUPLE,
 };
@@ -3029,19 +3029,21 @@ impl PortTable {
         false
     }
 
-    /// Registers `erlang:monitor(port, Port)` using a caller-heap boxed `HDR_LOCAL_REF` `RawWord`.
+    /// Registers `erlang:monitor(port, Port)` using a caller-heap boxed `HDR_LOCAL_REF` `RawWord`
+    /// and records origin ownership in `watcher`'s `outbound_monitors` so BEAM watchers accept the
+    /// resulting `DOWN` signal (whether the port is live or already closed).
     pub fn monitor_port_ref(
         &self,
         port: RawWord,
-        watcher_heap: &RegionOwner,
-        watcher_pid: RawWord,
+        watcher: &mut Actor,
         ref_word: RawWord,
         host: &dyn IoTrapHost,
     ) -> Result<bool, PortError> {
-        let Some(mon_ref_id) = read_local_ref_id(watcher_heap, ref_word) else {
+        let Some(mon_ref_id) = read_local_ref_id(&watcher.exec.heap, ref_word) else {
             return Err(PortError::BadArg);
         };
-        Ok(self.monitor_port(port, watcher_pid, mon_ref_id, 0, host))
+        watcher.register_outbound_monitor(mon_ref_id, port);
+        Ok(self.monitor_port(port, watcher.hot.pid, mon_ref_id, 0, host))
     }
 
     pub fn demonitor_port(&self, port: RawWord, watcher_pid: RawWord, mon_ref_id: u64) -> bool {
@@ -3062,8 +3064,9 @@ impl PortTable {
         inner.monitors.len() < before
     }
 
-    /// Removes a port monitor identified by a caller-heap boxed `HDR_LOCAL_REF` (`ref_word`) and,
-    /// when `flush` is `true`, flushes any matching unread `'DOWN'` 5-tuple from `watcher.exec.mailbox`.
+    /// Removes a port monitor identified by a caller-heap boxed `HDR_LOCAL_REF` (`ref_word`),
+    /// retires its `outbound_monitors` origin entry on `watcher`, and when `flush` is `true`,
+    /// flushes any matching unread `'DOWN'` 5-tuple from `watcher.exec.mailbox`.
     pub fn demonitor_port_flush(
         &self,
         port: RawWord,
@@ -3074,9 +3077,14 @@ impl PortTable {
         let Some(mon_ref_id) = read_local_ref_id(&watcher.exec.heap, ref_word) else {
             return Err(PortError::BadArg);
         };
+        let _ = watcher.remove_outbound_monitor(mon_ref_id);
         let removed = self.demonitor_port(port, watcher.hot.pid, mon_ref_id);
         let flushed = if flush {
-            flush_monitor_down_from_mailbox(watcher, mon_ref_id)
+            let flushed_mbox = flush_monitor_down_from_mailbox(watcher, mon_ref_id);
+            if !flushed_mbox && !removed {
+                watcher.mark_monitor_flushed(mon_ref_id);
+            }
+            flushed_mbox
         } else {
             false
         };

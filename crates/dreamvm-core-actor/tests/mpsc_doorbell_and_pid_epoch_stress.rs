@@ -1089,7 +1089,7 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     watcher_actor.hot.young_top = watcher_actor.exec.heap.young_used() as u32;
     assert!(
         table
-            .monitor_port_ref(p1, &watcher_actor.exec.heap, watcher_pid, ref_word_1, &host)
+            .monitor_port_ref(p1, &mut watcher_actor, ref_word_1, &host)
             .unwrap()
     );
 
@@ -1152,7 +1152,7 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     watcher_actor.hot.young_top = watcher_actor.exec.heap.young_used() as u32;
     assert!(
         table
-            .monitor_port_ref(p2, &watcher_actor.exec.heap, watcher_pid, ref_word_2, &host)
+            .monitor_port_ref(p2, &mut watcher_actor, ref_word_2, &host)
             .unwrap()
     );
     table.close_port(p2, atoms.normal, &host).unwrap();
@@ -1951,4 +1951,129 @@ fn an_owner_message_close_keeps_a_flushing_driver_until_its_queue_empties() {
     assert!(table.port_info(port).is_none());
 
     dir.release_pid(owner_pid);
+}
+
+#[cfg(feature = "beam")]
+#[test]
+fn beam_watcher_receives_port_down_via_monitor_port_ref_and_retires_on_demonitor() {
+    let atoms = make_port_atoms();
+    let atom_boom = 200_u32;
+    let dir = PidSlotDirectory::new(2, 10, 11, atoms.noproc);
+    let host = DirectoryIoTrapHost::new(Arc::clone(&dir), atoms);
+    let table = Arc::new(PortTable::new(
+        MAX_PORTS,
+        MAX_PORT_BUFFER_BYTES,
+        atoms.noproc,
+        atoms.closed,
+    ));
+    let mut wheel = LocalTimerWheel::new(0);
+
+    let (_, owner_pid, _) = dir.reserve_pid_on(0);
+    let (_, watcher_pid, _) = dir.reserve_pid_on(1);
+    let code = Arc::new(dreamvm_core_code::CodeModule::new(1, &[], [], &[], 0));
+    let mut watcher_actor = Actor::new_beam(watcher_pid, code, 256, 64);
+
+    // 1. Live port monitored by a BEAM watcher via `monitor_port_ref` must deliver `DOWN`.
+    let p_live = table
+        .open_port(
+            0,
+            owner_pid,
+            PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    let mon_live = alloc_kernel_ref_id();
+    let ref_live = alloc_local_ref_on_owner(&mut watcher_actor.exec.heap, mon_live);
+    watcher_actor.hot.young_top = watcher_actor.exec.heap.young_used() as u32;
+    assert!(
+        table
+            .monitor_port_ref(p_live, &mut watcher_actor, ref_live, &host)
+            .unwrap()
+    );
+    table.close_port(p_live, atom_boom, &host).unwrap();
+
+    assert!(drain_and_fold_signals(&mut watcher_actor, &dir, &mut wheel).is_none());
+    let down_live = watcher_actor
+        .exec
+        .mailbox
+        .pop_front(
+            &mut watcher_actor.hot.msg_head,
+            &mut watcher_actor.hot.save_cursor,
+        )
+        .expect("BEAM watcher must receive port DOWN tuple");
+    let elems = read_tuple_words(&watcher_actor, down_live);
+    assert_eq!(elems.len(), 5);
+    assert_eq!(elems[0], RawWord::atom(ATOM_DOWN));
+    assert_eq!(
+        read_local_ref_id(&watcher_actor.exec.heap, elems[1]),
+        Some(mon_live)
+    );
+    assert_eq!(elems[2], RawWord::atom(ATOM_PORT));
+    assert_eq!(elems[3], p_live);
+    assert_eq!(elems[4], RawWord::atom(atom_boom));
+
+    // 2. Monitoring an already-closed port via `monitor_port_ref` must deliver `noproc` DOWN.
+    let mon_closed = alloc_kernel_ref_id();
+    let ref_closed = alloc_local_ref_on_owner(&mut watcher_actor.exec.heap, mon_closed);
+    watcher_actor.hot.young_top = watcher_actor.exec.heap.young_used() as u32;
+    assert!(
+        !table
+            .monitor_port_ref(p_live, &mut watcher_actor, ref_closed, &host)
+            .unwrap()
+    );
+    assert!(drain_and_fold_signals(&mut watcher_actor, &dir, &mut wheel).is_none());
+    let down_closed = watcher_actor
+        .exec
+        .mailbox
+        .pop_front(
+            &mut watcher_actor.hot.msg_head,
+            &mut watcher_actor.hot.save_cursor,
+        )
+        .expect("BEAM watcher must receive immediate noproc port DOWN tuple");
+    let elems = read_tuple_words(&watcher_actor, down_closed);
+    assert_eq!(elems[0], RawWord::atom(ATOM_DOWN));
+    assert_eq!(
+        read_local_ref_id(&watcher_actor.exec.heap, elems[1]),
+        Some(mon_closed)
+    );
+    assert_eq!(elems[2], RawWord::atom(ATOM_PORT));
+    assert_eq!(elems[3], p_live);
+    assert_eq!(elems[4], RawWord::atom(atoms.noproc));
+
+    // 3. `demonitor_port_flush` retires `outbound_monitors` so an in-flight DOWN is dropped.
+    let p_dem = table
+        .open_port(
+            0,
+            owner_pid,
+            PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    let mon_dem = alloc_kernel_ref_id();
+    let ref_dem = alloc_local_ref_on_owner(&mut watcher_actor.exec.heap, mon_dem);
+    watcher_actor.hot.young_top = watcher_actor.exec.heap.young_used() as u32;
+    assert!(
+        table
+            .monitor_port_ref(p_dem, &mut watcher_actor, ref_dem, &host)
+            .unwrap()
+    );
+    table.close_port(p_dem, ATOM_NORMAL, &host).unwrap();
+    // Demonitor BEFORE folding the queued DOWN signal: origin entry is retired.
+    let _ = table
+        .demonitor_port_flush(p_dem, &mut watcher_actor, ref_dem, false)
+        .unwrap();
+    assert!(drain_and_fold_signals(&mut watcher_actor, &dir, &mut wheel).is_none());
+    assert!(
+        watcher_actor
+            .exec
+            .mailbox
+            .pop_front(
+                &mut watcher_actor.hot.msg_head,
+                &mut watcher_actor.hot.save_cursor,
+            )
+            .is_none(),
+        "retired port monitor must suppress queued DOWN for BEAM watcher"
+    );
 }
