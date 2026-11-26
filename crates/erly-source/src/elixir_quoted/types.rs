@@ -21,14 +21,18 @@ pub struct ModuleDef {
     /// not the resolved fully-qualified form; callers compose
     /// nested-module names themselves.
     pub name: ModuleName,
-    /// Byte range of the full `defmodule ... end` block.
+    /// Byte range of the whole `defmodule` call: the full
+    /// `defmodule ... end` block for the long form, or the whole
+    /// `defmodule ..., do: ...` call for the short form.
     pub span: ByteRange,
-    /// Byte range of the `do ... end` body interior, exclusive
-    /// of the `do` and `end` keywords.
+    /// Byte range of the body interior. For the long form this is the
+    /// `do ... end` interior, exclusive of the `do` and `end` keywords;
+    /// for the short form it is the span of the `do:` value expression.
     pub body_span: ByteRange,
     /// Line of `defmodule` (1-based).
     pub start_line: u32,
-    /// Line of the matching `end` (1-based).
+    /// Line of the definition end (1-based): the matching `end` for the
+    /// long form, or the line where the call ends for the short form.
     pub end_line: u32,
     /// Function-flavored definitions inside this module's body.
     pub functions: Vec<FunctionDef>,
@@ -44,12 +48,19 @@ pub struct ModuleDef {
     pub nested: Vec<ModuleDef>,
 }
 
-/// A dotted module name as written in source.
+/// A module name as written in source.
+///
+/// `defmodule` definitions always surface literal dotted-path (alias)
+/// names. The relationship calls (`use`, `import`, `alias`, `require`)
+/// additionally surface Erlang-style atoms as a single component: an
+/// unquoted atom without its leading colon (`:lists` -> `["lists"]`) or a
+/// quoted atom's inner spelling (`:"my-module"` -> `["my-module"]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleName {
-    /// Dotted path segments. `A.B.C` -> `["A", "B", "C"]`.
-    /// Elixir source allows macro-expression module names; only
-    /// literal dotted-path (alias) names are surfaced here.
+    /// Dotted path segments. `A.B.C` -> `["A", "B", "C"]`; an atom
+    /// module name is a single segment. Elixir source allows
+    /// macro-expression module names; only literal alias paths and
+    /// static atom names are surfaced here.
     pub parts: Vec<String>,
 }
 
@@ -73,9 +84,11 @@ pub struct FunctionDef {
     /// Byte range of the function head (name + args + guard),
     /// exclusive of the body.
     pub head_span: ByteRange,
-    /// Byte range of the body interior, or `None` for forms
-    /// where the body is a `do:` short-form keyword (in which
-    /// case the body is one expression captured in `span`).
+    /// Byte range of the `do ... end` body interior, or `None` for
+    /// every definition without a `do` block: short-form `do:` bodies
+    /// (the body is one expression captured in `span`) and guarded
+    /// `defguard`/`defguardp` heads (the guard expression is the body,
+    /// inside `head_span`).
     pub body_span: Option<ByteRange>,
     /// Line of the definition start (1-based).
     pub start_line: u32,
@@ -119,9 +132,11 @@ pub struct UseCall {
 pub struct ImportCall {
     /// Module name as written in `import Foo.Bar`.
     pub module: ModuleName,
-    /// Byte range of the full `import ...` call.
+    /// Byte range of the full `import ...` call, or of the specific
+    /// alias within a brace expansion (`import Foo.{Bar, Baz}` yields
+    /// one entry per path, anchored at that path's alias).
     pub span: ByteRange,
-    /// Line of the call (1-based).
+    /// Line of the call, or of the brace-group entry's alias (1-based).
     pub line: u32,
 }
 
@@ -131,7 +146,7 @@ pub struct ImportCall {
 /// (`Foo.Bar`, `Foo.Baz`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AliasCall {
-    /// The resolved module name for this alias entry.
+    /// Module name as written in `alias Foo.Bar`.
     pub module: ModuleName,
     /// Optional `:as` rename, e.g. `alias Foo, as: F` ->
     /// `Some(["F"])`. The default name (last segment) is not
@@ -141,7 +156,8 @@ pub struct AliasCall {
     /// Byte range of the full `alias ...` call (or the specific
     /// identifier within a multi-alias brace expansion).
     pub span: ByteRange,
-    /// Line of the alias call (1-based).
+    /// Line of the alias call, or of the brace-group entry's alias
+    /// (1-based).
     pub line: u32,
 }
 
@@ -158,11 +174,17 @@ pub struct RequireCall {
     /// Byte range of the full `require ...` call (or the specific
     /// identifier within a multi-require brace expansion).
     pub span: ByteRange,
-    /// Line of the call (1-based).
+    /// Line of the call, or of the brace-group entry's alias (1-based).
     pub line: u32,
 }
 
 /// A top-level form outside any `defmodule`.
+///
+/// The walk surfaces every named root child that is not a recognised
+/// module definition. Besides ordinary expressions this includes
+/// comments (named grammar extras) and any named recovery nodes
+/// tree-sitter produces for malformed regions; `kind_string` carries
+/// the tree-sitter node kind so callers can tell them apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopLevelForm {
     /// A top-level expression (not a defmodule). Span anchors the
