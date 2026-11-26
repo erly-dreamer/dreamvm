@@ -75,13 +75,25 @@ impl QuicClientEndpoint {
         self.endpoint.local_addr()
     }
 
-    /// Total number of TLS 1.3 session tickets cached across all peer `NodeName`s.
+    /// Cumulative count of TLS 1.3 session tickets stored across currently
+    /// retained peer cache entries.
+    ///
+    /// Incremented only after insertion into the backing store completes.
+    /// Because this sums per-entry counters across retained entries, evicting
+    /// an older peer entry when the cache reaches capacity removes its
+    /// contribution from the returned total.
     #[must_use]
     pub fn session_tickets_stored(&self) -> u64 {
         self.session_stores.total_tickets_stored()
     }
 
-    /// Number of TLS 1.3 session tickets cached specifically for `peer`.
+    /// Cumulative count of TLS 1.3 session tickets stored across currently
+    /// retained cache entries for `peer`.
+    ///
+    /// Incremented only after insertion into the backing store completes.
+    /// Because this sums per-entry counters across retained entries, evicting
+    /// a cache entry for `peer` removes its contribution from the returned
+    /// total.
     #[must_use]
     pub fn session_tickets_stored_for(&self, peer: &NodeName) -> u64 {
         self.session_stores.tickets_stored_for(peer)
@@ -293,19 +305,25 @@ async fn connect_with_endpoint(
     cookie: &str,
     options: &QuicConnectOptions,
 ) -> Result<QuicDistConnection, QuicDistError> {
-    let _ = take_captured_verify_error(&cached_tls.captured_err);
-    let tickets_before = cached_tls.session_store.tickets_taken();
-    let full_verifies_before = cached_tls.full_handshakes_verified.load(Ordering::Acquire);
-    let client_cfg =
-        build_quinn_client_config(Arc::clone(&cached_tls.rustls_config), &options.transport)?;
     let server_name = sni_hostname(options, peer)?;
-
-    let connecting = endpoint
-        .connect_with(client_cfg, peer_addr, &server_name)
-        .map_err(|source| QuicDistError::Connect {
-            addr: peer_addr,
-            source,
-        })?;
+    // Use the cached TLS state when its handshake observation gate is free; if
+    // another dial for the same `(NodeName, TlsConfig)` is already in flight
+    // (for example, stalled on an unreachable address), build a fresh isolated
+    // TLS config so this attempt never waits on the other call's timeout.
+    let (active_tls, tls_guard) = match Arc::clone(&cached_tls.tls_handshake_gate).try_lock_owned()
+    {
+        Ok(guard) => (cached_tls, Some(guard)),
+        Err(_) => (
+            crate::tokio::quic::config::PerNodeSessionStores::build_isolated(
+                peer,
+                &options.tls,
+                options.transport.allow_0rtt_handshake,
+            )?,
+            None,
+        ),
+    };
+    let client_cfg =
+        build_quinn_client_config(Arc::clone(&active_tls.rustls_config), &options.transport)?;
 
     let (mut hs, initial_out) =
         Handshake::initiate(local.clone(), peer.clone(), cookie, 0, Framing::Packet4);
@@ -313,13 +331,33 @@ async fn connect_with_endpoint(
     let mut stage = TimeoutStage::Connect;
     let res = {
         let stage_ref = &mut stage;
-        let captured_verify_err = Arc::clone(&cached_tls.captured_err);
-        let full_handshakes_verified = Arc::clone(&cached_tls.full_handshakes_verified);
-        let session_store = Arc::clone(&cached_tls.session_store);
+        let captured_verify_err = Arc::clone(&active_tls.captured_err);
+        let full_handshakes_verified = Arc::clone(&active_tls.full_handshakes_verified);
+        let session_store = Arc::clone(&active_tls.session_store);
         let handshake_fut = async move {
-            let mut used_0rtt = false;
-            let (quinn_conn, mut ctrl_send, mut ctrl_recv) =
-                if options.transport.allow_0rtt_handshake {
+            let (quinn_conn, ctrl_stream_0rtt, session_resumed, used_0rtt) = {
+                let _tls_guard = tls_guard;
+                let _ = take_captured_verify_error(&captured_verify_err);
+                let tickets_before = session_store.tickets_taken();
+                let full_verifies_before = full_handshakes_verified.load(Ordering::Acquire);
+
+                let connecting = endpoint
+                    .connect_with(client_cfg, peer_addr, &server_name)
+                    .map_err(|source| QuicDistError::Connect {
+                        addr: peer_addr,
+                        source,
+                    })?;
+
+                let map_verify_or = |err: QuicDistError| {
+                    if let Some(ve) = take_captured_verify_error(&captured_verify_err) {
+                        QuicDistError::TlsCertVerification(ve)
+                    } else {
+                        err
+                    }
+                };
+
+                let mut used_0rtt = false;
+                let (conn, ctrl_stream_0rtt) = if options.transport.allow_0rtt_handshake {
                     match connecting.into_0rtt() {
                         Ok((conn_0rtt, zero_rtt_accepted)) => {
                             // The cached `rustls::ClientConfig` is keyed by
@@ -330,10 +368,18 @@ async fn connect_with_endpoint(
                             // so re-verify the pin right after `zero_rtt_accepted`
                             // before any challenge/secret exchange.
                             *stage_ref = TimeoutStage::HandshakeWrite;
-                            let (mut send, recv) = conn_0rtt.open_bi().await?;
-                            send.write_all(&initial_out).await?;
+                            let (mut send, recv) = conn_0rtt
+                                .open_bi()
+                                .await
+                                .map_err(|e| map_verify_or(QuicDistError::Connection(e)))?;
+                            send.write_all(&initial_out)
+                                .await
+                                .map_err(|e| map_verify_or(QuicDistError::Write(e)))?;
                             *stage_ref = TimeoutStage::Connect;
                             let accepted = zero_rtt_accepted.await;
+                            if let Some(ve) = take_captured_verify_error(&captured_verify_err) {
+                                return Err(QuicDistError::TlsCertVerification(ve));
+                            }
                             let full_verified = full_handshakes_verified.load(Ordering::Acquire)
                                 > full_verifies_before;
                             if !full_verified {
@@ -341,60 +387,56 @@ async fn connect_with_endpoint(
                             }
                             if accepted {
                                 used_0rtt = true;
-                                (conn_0rtt, send, recv)
+                                (conn_0rtt, Some((send, recv)))
                             } else {
-                                // Server declined 0-RTT; reopen Stream 0 on the 1-RTT connection.
-                                *stage_ref = TimeoutStage::HandshakeWrite;
-                                let (mut send_1rtt, recv_1rtt) = conn_0rtt.open_bi().await?;
-                                send_1rtt.write_all(&initial_out).await?;
-                                (conn_0rtt, send_1rtt, recv_1rtt)
+                                // Server declined 0-RTT; reopen Stream 0 on 1-RTT
+                                // after releasing the TLS handshake gate.
+                                (conn_0rtt, None)
                             }
                         }
                         Err(connecting) => {
                             *stage_ref = TimeoutStage::Connect;
-                            let conn = connecting.await.map_err(|e| {
-                                if let Some(ve) = take_captured_verify_error(&captured_verify_err) {
-                                    QuicDistError::TlsCertVerification(ve)
-                                } else {
-                                    QuicDistError::Connection(e)
-                                }
-                            })?;
+                            let conn = connecting
+                                .await
+                                .map_err(|e| map_verify_or(QuicDistError::Connection(e)))?;
                             let full_verified = full_handshakes_verified.load(Ordering::Acquire)
                                 > full_verifies_before;
                             if !full_verified {
                                 verify_resumed_server_cert(&conn, options, peer)?;
                             }
-                            *stage_ref = TimeoutStage::HandshakeWrite;
-                            let (mut send, recv) = conn.open_bi().await?;
-                            send.write_all(&initial_out).await?;
-                            (conn, send, recv)
+                            (conn, None)
                         }
                     }
                 } else {
                     *stage_ref = TimeoutStage::Connect;
-                    let conn = connecting.await.map_err(|e| {
-                        if let Some(ve) = take_captured_verify_error(&captured_verify_err) {
-                            QuicDistError::TlsCertVerification(ve)
-                        } else {
-                            QuicDistError::Connection(e)
-                        }
-                    })?;
+                    let conn = connecting
+                        .await
+                        .map_err(|e| map_verify_or(QuicDistError::Connection(e)))?;
                     let full_verified =
                         full_handshakes_verified.load(Ordering::Acquire) > full_verifies_before;
                     if !full_verified {
                         verify_resumed_server_cert(&conn, options, peer)?;
                     }
-                    *stage_ref = TimeoutStage::HandshakeWrite;
-                    let (mut send, recv) = conn.open_bi().await?;
-                    send.write_all(&initial_out).await?;
-                    (conn, send, recv)
+                    (conn, None)
                 };
 
-            let full_handshake_ran =
-                full_handshakes_verified.load(Ordering::Acquire) > full_verifies_before;
-            let tickets_after = session_store.tickets_taken();
-            let session_resumed =
-                used_0rtt || ((tickets_after > tickets_before) && !full_handshake_ran);
+                let full_handshake_ran =
+                    full_handshakes_verified.load(Ordering::Acquire) > full_verifies_before;
+                let tickets_after = session_store.tickets_taken();
+                let session_resumed =
+                    used_0rtt || ((tickets_after > tickets_before) && !full_handshake_ran);
+                (conn, ctrl_stream_0rtt, session_resumed, used_0rtt)
+            };
+
+            let (mut ctrl_send, mut ctrl_recv) = match ctrl_stream_0rtt {
+                Some(streams) => streams,
+                None => {
+                    *stage_ref = TimeoutStage::HandshakeWrite;
+                    let (mut send, recv) = quinn_conn.open_bi().await?;
+                    send.write_all(&initial_out).await?;
+                    (send, recv)
+                }
+            };
 
             let mut scratch = [0u8; 4096];
             let mut assigned_identity: Option<(NodeName, u32)> = None;
@@ -523,21 +565,7 @@ async fn connect_with_endpoint(
         time::timeout(options.handshake_timeout, handshake_fut).await
     };
 
-    let res = res.map_err(|_| {
-        let _ = take_captured_verify_error(&cached_tls.captured_err);
-        QuicDistError::Timeout { stage }
-    })?;
-    res.map_err(|err| {
-        if matches!(
-            err,
-            QuicDistError::Connection(_) | QuicDistError::Read(_) | QuicDistError::Write(_)
-        ) && let Some(ve) = take_captured_verify_error(&cached_tls.captured_err)
-        {
-            QuicDistError::TlsCertVerification(ve)
-        } else {
-            err
-        }
-    })
+    res.map_err(|_| QuicDistError::Timeout { stage })?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -660,6 +688,8 @@ pub(crate) async fn run_acceptor_handshake(
                 bulk_threshold_bytes: options.transport.bulk_threshold_bytes,
                 max_inflight_bulk_bytes: options.transport.max_inflight_bulk_bytes,
                 peer_cert,
+                // Quinn's rustls integration does not expose server-side TLS
+                // resumption or 0-RTT acceptance metadata on `quinn::Connection`.
                 session_resumed: false,
                 used_0rtt_handshake: false,
             })

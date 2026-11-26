@@ -143,7 +143,10 @@ impl AsyncDistState {
             backpressure_recover_pct: options.backpressure_recover_pct,
             last_write_at: now,
             last_read_at: now,
-            not_responding_at: now + options.net_ticktime,
+            not_responding_at: crate::tokio::options::saturating_deadline(
+                now,
+                options.net_ticktime,
+            ),
             event_queue: VecDeque::new(),
             pending_bad_frame: None,
             lifecycle_queue,
@@ -413,7 +416,8 @@ impl AsyncDistState {
         };
         self.bytes_received += data.len() as u64;
         self.last_read_at = Instant::now();
-        self.not_responding_at = self.last_read_at + self.net_ticktime;
+        self.not_responding_at =
+            crate::tokio::options::saturating_deadline(self.last_read_at, self.net_ticktime);
         self.last_event_at = Some(self.last_read_at);
         conn.feed_bytes(data)
     }
@@ -574,8 +578,19 @@ impl AsyncDistState {
         }
 
         let now = Instant::now();
+        if !crate::tokio::options::is_representable_deadline(now, net_ticktime) {
+            return Err(DistTokioError::InvalidConfig {
+                reason: "net_ticktime is too large to represent as a deadline instant",
+            });
+        }
         let remaining = self.not_responding_at.saturating_duration_since(now);
-        self.not_responding_at = now + rescale(remaining, self.net_ticktime, net_ticktime);
+        let rescaled = rescale(remaining, self.net_ticktime, net_ticktime);
+        let Some(not_responding_at) = now.checked_add(rescaled) else {
+            return Err(DistTokioError::InvalidConfig {
+                reason: "net_ticktime is too large to represent as a deadline instant",
+            });
+        };
+        self.not_responding_at = not_responding_at;
         self.net_ticktime = net_ticktime;
         self.tick_intensity = tick_intensity;
         self.tick_interval = tick_interval;
@@ -1548,6 +1563,43 @@ mod tests {
             state.not_responding_at, deadline,
             "the deadline must not be rescaled by a refused change"
         );
+    }
+
+    #[test]
+    fn set_tick_configuration_rejects_unrepresentable_net_ticktime_and_feed_bytes_saturates() {
+        let mut state = make_state_with_flags(DFlags::default().set(DFlag::Published));
+        let before = (
+            state.net_ticktime,
+            state.tick_intensity,
+            state.tick_interval,
+            state.not_responding_at,
+        );
+
+        let err = state
+            .set_tick_configuration(Duration::MAX, 4)
+            .expect_err("Duration::MAX net_ticktime must be rejected");
+        assert!(
+            matches!(
+                err,
+                crate::tokio::error::DistTokioError::InvalidConfig { .. }
+            ),
+            "expected InvalidConfig, got {err:?}"
+        );
+        assert_eq!(
+            (
+                state.net_ticktime,
+                state.tick_intensity,
+                state.tick_interval,
+                state.not_responding_at,
+            ),
+            before
+        );
+
+        // Even if clock advancement pushes a near-ceiling ticktime past the
+        // platform Instant ceiling, `feed_bytes` must saturate instead of panicking.
+        state.net_ticktime = Duration::MAX;
+        let _ = state.feed_bytes(&[]);
+        assert!(state.not_responding_at >= state.last_read_at);
     }
 
     // -----------------------------------------------------------------------

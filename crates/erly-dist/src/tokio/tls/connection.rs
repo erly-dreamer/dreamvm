@@ -133,7 +133,7 @@ impl TlsDistState {
             backpressure_recover_pct,
             last_write_at: now,
             last_read_at: now,
-            not_responding_at: now + net_ticktime,
+            not_responding_at: crate::tokio::options::saturating_deadline(now, net_ticktime),
             event_queue: VecDeque::new(),
             lifecycle_queue,
             closed_signaled: false,
@@ -379,7 +379,8 @@ impl TlsDistState {
         };
         self.bytes_received += data.len() as u64;
         self.last_read_at = Instant::now();
-        self.not_responding_at = self.last_read_at + self.net_ticktime;
+        self.not_responding_at =
+            crate::tokio::options::saturating_deadline(self.last_read_at, self.net_ticktime);
         self.last_event_at = Some(self.last_read_at);
         conn.feed_bytes(data)
     }
@@ -494,8 +495,19 @@ impl TlsDistState {
         }
 
         let now = Instant::now();
+        if !crate::tokio::options::is_representable_deadline(now, net_ticktime) {
+            return Err(TlsDistTokioError::InvalidConfig {
+                reason: "net_ticktime is too large to represent as a deadline instant",
+            });
+        }
         let remaining = self.not_responding_at.saturating_duration_since(now);
-        self.not_responding_at = now + rescale(remaining, self.net_ticktime, net_ticktime);
+        let rescaled = rescale(remaining, self.net_ticktime, net_ticktime);
+        let Some(not_responding_at) = now.checked_add(rescaled) else {
+            return Err(TlsDistTokioError::InvalidConfig {
+                reason: "net_ticktime is too large to represent as a deadline instant",
+            });
+        };
+        self.not_responding_at = not_responding_at;
         self.net_ticktime = net_ticktime;
         self.tick_intensity = tick_intensity;
         self.tick_interval = tick_interval;
@@ -2044,6 +2056,7 @@ mod tests {
             (Duration::from_secs(20), 0),
             (Duration::from_secs(20), 1001),
             (Duration::from_millis(99), 100),
+            (Duration::MAX, 4),
         ] {
             assert!(matches!(
                 state.set_tick_configuration(time, intensity),
@@ -2059,6 +2072,13 @@ mod tests {
                 before
             );
         }
+        // `feed_bytes` must saturate instead of panicking if `last_read_at + net_ticktime`
+        // exceeds the platform Instant ceiling.
+        let saved_ticktime = state.net_ticktime;
+        state.net_ticktime = Duration::MAX;
+        let _ = state.feed_bytes(&[]);
+        assert!(state.not_responding_at >= state.last_read_at);
+        state.net_ticktime = saved_ticktime;
         state
             .set_net_ticktime(Duration::from_secs(10))
             .expect("change only the time");

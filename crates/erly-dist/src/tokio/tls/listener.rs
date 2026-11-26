@@ -550,6 +550,14 @@ fn validate_accept_options(opts: &TlsAcceptOptions) -> Result<(), TlsDistTokioEr
             reason: "net_ticktime / tick_intensity must be at least 1ms; increase net_ticktime or decrease tick_intensity",
         });
     }
+    if !crate::tokio::options::is_representable_deadline(
+        std::time::Instant::now(),
+        opts.net_ticktime,
+    ) {
+        return Err(TlsDistTokioError::InvalidConfig {
+            reason: "net_ticktime is too large to represent as a deadline instant",
+        });
+    }
     let warn = opts.backpressure_warn_pct;
     let recover = opts.backpressure_recover_pct;
     if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
@@ -583,5 +591,32 @@ fn client_cert_verifier(tls: &TlsServerConfig) -> Option<&dyn ClientCertVerifier
             ..
         } => Some(client_cert_verifier.as_ref()),
         TlsServerMode::ServerAuth | TlsServerMode::Insecure => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokio::tls::TlsConnectOptions;
+
+    #[test]
+    fn tls_options_reject_unrepresentable_net_ticktime() {
+        let accept = TlsAcceptOptions {
+            net_ticktime: Duration::MAX,
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_accept_options(&accept),
+            Err(TlsDistTokioError::InvalidConfig { .. })
+        ));
+
+        let connect = TlsConnectOptions {
+            net_ticktime: Duration::MAX,
+            ..Default::default()
+        };
+        assert!(matches!(
+            connect.validate(),
+            Err(TlsDistTokioError::InvalidConfig { .. })
+        ));
     }
 }

@@ -715,6 +715,12 @@ where
     let cipher_suite = get_cipher_suite(&stream)
         .expect("cipher suite invariant: connection only built after handshake completes");
 
+    if !crate::tokio::options::is_representable_deadline(now, options.net_ticktime) {
+        return Err(TlsDistTokioError::InvalidConfig {
+            reason: "net_ticktime is too large to represent as a deadline instant",
+        });
+    }
+
     let mut state = TlsDistState::new(
         connection,
         peer_info,

@@ -729,8 +729,11 @@ where
             }
             HandshakeEvent::WaitPending { peer_name } => {
                 if let Some(resolver) = options.wait_pending_resolver.as_ref() {
-                    resolver(peer_name)
+                    time::timeout(hs_timeout, resolver(peer_name))
                         .await
+                        .map_err(|_| DistTokioError::Timeout {
+                            stage: TimeoutStage::AcceptHandshakeWrite,
+                        })?
                         .map_err(|source| DistTokioError::WaitPendingRejected { source })?;
                 }
                 pending.extend(handshake.resolve_pending());
@@ -801,6 +804,12 @@ async fn build_dist_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    if !crate::tokio::options::is_representable_deadline(now, options.net_ticktime) {
+        return Err(DistTokioError::InvalidConfig {
+            reason: "net_ticktime is too large to represent as a deadline instant",
+        });
+    }
+
     let mut state = AsyncDistState::new(
         connection,
         peer_info,
@@ -869,7 +878,9 @@ mod refusal_write_tests {
     //! handshake budget.
 
     use super::*;
+    use crate::HandshakeRole;
     use std::pin::Pin;
+    use std::sync::Arc;
     use std::task::{Context, Poll};
     use std::time::Duration;
 
@@ -894,6 +905,16 @@ mod refusal_write_tests {
         }
     }
 
+    impl AsyncRead for StalledWriter {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ::tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
     #[tokio::test]
     async fn refusal_write_is_bounded_by_the_handshake_timeout() {
         let started = Instant::now();
@@ -908,5 +929,44 @@ mod refusal_write_tests {
             started.elapsed() < Duration::from_secs(5),
             "the refusal write must return at the handshake bound, not park forever"
         );
+    }
+
+    #[tokio::test]
+    async fn wait_pending_resolver_is_bounded_by_handshake_timeout() {
+        let local = HandshakeIdentity::new(
+            NodeName::parse("acc@127.0.0.1").unwrap(),
+            1,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut hs = Handshake::accept(local, "cookie", Framing::Packet2);
+        let options = AcceptOptions {
+            handshake_timeout: Duration::from_millis(30),
+            wait_pending_resolver: Some(Arc::new(|_peer| Box::pin(std::future::pending()))),
+            ..Default::default()
+        };
+        let mut missing = DFlags::from_bits(0);
+        let peer_name = NodeName::parse("init@127.0.0.1").unwrap();
+        let started = Instant::now();
+        let err = dispatch_acceptor_events(
+            &mut StalledWriter,
+            &mut hs,
+            &options,
+            &|_| AcceptDecision::Accept,
+            vec![HandshakeEvent::WaitPending { peer_name }],
+            &mut missing,
+        )
+        .await
+        .expect_err("stalled wait_pending_resolver must time out");
+        assert!(
+            matches!(
+                err,
+                DistTokioError::Timeout {
+                    stage: TimeoutStage::AcceptHandshakeWrite
+                }
+            ),
+            "expected Timeout(AcceptHandshakeWrite), got {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

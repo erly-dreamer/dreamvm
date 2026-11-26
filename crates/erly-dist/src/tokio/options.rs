@@ -11,6 +11,24 @@ use erly_symbols::NodeName;
 
 use crate::tokio::error::DistTokioError;
 
+/// Fallback horizon (~10 years) when `base + delta` exceeds the platform
+/// `Instant` ceiling.
+const MAX_DEADLINE_HORIZON: Duration = Duration::from_secs(60 * 60 * 24 * 365 * 10);
+
+/// Add `delta` to `base`, clamping at [`MAX_DEADLINE_HORIZON`] if the sum
+/// would exceed the platform `Instant` ceiling.
+pub(crate) fn saturating_deadline(base: std::time::Instant, delta: Duration) -> std::time::Instant {
+    base.checked_add(delta)
+        .or_else(|| base.checked_add(MAX_DEADLINE_HORIZON))
+        .unwrap_or(base)
+}
+
+/// Whether `delta` can be added to both `std::time::Instant` (`now`) and
+/// `tokio::time::Instant::now()` without overflowing.
+pub(crate) fn is_representable_deadline(now: std::time::Instant, delta: Duration) -> bool {
+    now.checked_add(delta).is_some() && ::tokio::time::Instant::now().checked_add(delta).is_some()
+}
+
 /// How the initiator resolves a simultaneous-connect `"alive"` status reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AliveResolution {
@@ -139,6 +157,11 @@ impl ConnectOptions {
                          increase net_ticktime or decrease tick_intensity",
             });
         }
+        if !is_representable_deadline(std::time::Instant::now(), self.net_ticktime) {
+            return Err(DistTokioError::InvalidConfig {
+                reason: "net_ticktime is too large to represent as a deadline instant",
+            });
+        }
         let warn = self.backpressure_warn_pct;
         let recover = self.backpressure_recover_pct;
         if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
@@ -239,6 +262,9 @@ pub struct AcceptOptions {
     pub max_simultaneous_handshakes: u32,
     /// Hook called before completing the up_pending path.
     ///
+    /// Bounded by [`Self::handshake_timeout`]; exceeding it fails the handshake
+    /// with [`DistTokioError::Timeout`].
+    ///
     /// Default: `None`, which auto-resolves immediately.
     pub wait_pending_resolver: Option<WaitPendingResolver>,
     /// Assign a full name to an inbound dynamic-name peer.
@@ -312,6 +338,19 @@ impl AcceptOptions {
                          increase net_ticktime or decrease tick_intensity",
             });
         }
+        if !is_representable_deadline(std::time::Instant::now(), self.net_ticktime) {
+            return Err(DistTokioError::InvalidConfig {
+                reason: "net_ticktime is too large to represent as a deadline instant",
+            });
+        }
+        if usize::try_from(self.max_simultaneous_handshakes)
+            .ok()
+            .is_none_or(|n| n > ::tokio::sync::Semaphore::MAX_PERMITS)
+        {
+            return Err(DistTokioError::InvalidConfig {
+                reason: "max_simultaneous_handshakes exceeds tokio Semaphore::MAX_PERMITS",
+            });
+        }
         let warn = self.backpressure_warn_pct;
         let recover = self.backpressure_recover_pct;
         if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
@@ -320,5 +359,31 @@ impl AcceptOptions {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_reject_unrepresentable_net_ticktime() {
+        let connect = ConnectOptions {
+            net_ticktime: Duration::MAX,
+            ..Default::default()
+        };
+        assert!(matches!(
+            connect.validate(),
+            Err(DistTokioError::InvalidConfig { .. })
+        ));
+
+        let accept = AcceptOptions {
+            net_ticktime: Duration::MAX,
+            ..Default::default()
+        };
+        assert!(matches!(
+            accept.validate(),
+            Err(DistTokioError::InvalidConfig { .. })
+        ));
     }
 }

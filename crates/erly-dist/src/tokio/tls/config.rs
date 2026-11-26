@@ -393,6 +393,14 @@ impl TlsConnectOptions {
                 reason: "net_ticktime / tick_intensity must be at least 1ms; increase net_ticktime or decrease tick_intensity",
             });
         }
+        if !crate::tokio::options::is_representable_deadline(
+            std::time::Instant::now(),
+            self.net_ticktime,
+        ) {
+            return Err(crate::tokio::tls::error::TlsDistTokioError::InvalidConfig {
+                reason: "net_ticktime is too large to represent as a deadline instant",
+            });
+        }
         let warn = self.backpressure_warn_pct;
         let recover = self.backpressure_recover_pct;
         if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {

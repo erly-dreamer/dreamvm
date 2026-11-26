@@ -48,8 +48,12 @@ pub struct QuicTransportTuning {
     ///
     /// Default: [`DEFAULT_BULK_THRESHOLD_BYTES`] (`256 KiB`).
     pub bulk_threshold_bytes: usize,
-    /// Connection-wide inbound byte budget across active Stream Class 2 bulk
-    /// reads and unclaimed `BulkRendezvous` entries.
+    /// Connection-wide inbound received-frame byte budget across active Stream
+    /// Class 2 bulk reads and unclaimed `BulkRendezvous` entries.
+    ///
+    /// Accounts for received wire frame bytes (`4`-byte length prefix plus
+    /// body bytes), not allocator spare capacity, per-stream read scratch
+    /// buffers (up to `64 KiB`), or decoded `Term` heap expansion.
     ///
     /// Default: [`DEFAULT_MAX_INFLIGHT_BULK_BYTES`] (`64 MiB`).
     pub max_inflight_bulk_bytes: usize,
@@ -127,6 +131,21 @@ impl QuicTransportTuning {
         if self.max_concurrent_bidi_streams == 0 {
             return Err(QuicDistError::InvalidConfig {
                 reason: "max_concurrent_bidi_streams must be at least 1 for Stream Class 0",
+            });
+        }
+        if self.stream_receive_window_bytes == 0 {
+            return Err(QuicDistError::InvalidConfig {
+                reason: "stream_receive_window_bytes must be greater than zero",
+            });
+        }
+        if self.receive_window_bytes == 0 {
+            return Err(QuicDistError::InvalidConfig {
+                reason: "receive_window_bytes must be greater than zero",
+            });
+        }
+        if self.send_window_bytes == 0 {
+            return Err(QuicDistError::InvalidConfig {
+                reason: "send_window_bytes must be greater than zero",
             });
         }
         Ok(())
@@ -256,6 +275,7 @@ impl QuicConnectOptions {
             self.backpressure_warn_pct,
             self.backpressure_recover_pct,
         )?;
+        validate_quic_tls_versions(&self.tls.allowed_versions)?;
         self.transport.validate()
     }
 
@@ -350,12 +370,29 @@ impl QuicAcceptOptions {
             self.backpressure_warn_pct,
             self.backpressure_recover_pct,
         )?;
+        validate_quic_tls_versions(&self.tls.allowed_versions)?;
         self.transport.validate()
     }
 
     pub(crate) fn tick_interval(&self) -> Duration {
         self.net_ticktime / self.tick_intensity
     }
+}
+
+fn validate_quic_tls_versions(
+    allowed_versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<(), QuicDistError> {
+    if !allowed_versions
+        .iter()
+        .any(|v| v.version == rustls::ProtocolVersion::TLSv1_3)
+    {
+        return Err(QuicDistError::TlsConfiguration(
+            ConfigError::InvalidPolicy {
+                reason: "QUIC requires TLS 1.3 in allowed_versions",
+            },
+        ));
+    }
+    Ok(())
 }
 
 fn validate_common_timings(
@@ -508,6 +545,15 @@ fn hash_private_key(key: &PrivateKeyDer<'_>) -> [u8; 16] {
     h.finalize().into()
 }
 
+fn build_isolated_client_tls(
+    peer: &NodeName,
+    tls: &TlsConfig,
+    allow_0rtt_handshake: bool,
+) -> Result<CachedClientTls, QuicDistError> {
+    let session_store = RecordingClientSessionStore::new(PER_NODE_SESSION_CAPACITY);
+    build_client_tls(tls, peer.clone(), allow_0rtt_handshake, session_store)
+}
+
 /// Cached TLS 1.3 client state for one `(NodeName, TlsConfig policy)` entry.
 #[derive(Clone)]
 pub(crate) struct CachedClientTls {
@@ -515,6 +561,11 @@ pub(crate) struct CachedClientTls {
     pub(crate) session_store: Arc<RecordingClientSessionStore>,
     pub(crate) captured_err: CapturedVerifyError,
     pub(crate) full_handshakes_verified: Arc<AtomicU64>,
+    /// Isolates the QUIC/TLS handshake observation window per cache entry so
+    /// concurrent handshakes sharing the same cached verifier and session
+    /// store cannot perturb each other's resumption detection, resumed-cert
+    /// verification check, or captured verifier error.
+    pub(crate) tls_handshake_gate: Arc<::tokio::sync::Mutex<()>>,
 }
 
 impl fmt::Debug for CachedClientTls {
@@ -573,8 +624,7 @@ impl PerNodeSessionStores {
             }
         }
 
-        let session_store = RecordingClientSessionStore::new(PER_NODE_SESSION_CAPACITY);
-        let built = build_client_tls(tls, peer.clone(), allow_0rtt_handshake, session_store)?;
+        let built = build_isolated_client_tls(peer, tls, allow_0rtt_handshake)?;
 
         let mut guard = self
             .inner
@@ -595,6 +645,18 @@ impl PerNodeSessionStores {
         Ok(built)
     }
 
+    /// Build an isolated one-shot TLS 1.3 client config when the shared cache
+    /// entry's handshake gate is currently held by another in-flight dial.
+    pub(crate) fn build_isolated(
+        peer: &NodeName,
+        tls: &TlsConfig,
+        allow_0rtt_handshake: bool,
+    ) -> Result<CachedClientTls, QuicDistError> {
+        build_isolated_client_tls(peer, tls, allow_0rtt_handshake)
+    }
+
+    /// Sum cumulative stored-ticket counts across currently retained cache
+    /// entries. Evicting an older entry removes its contribution from this sum.
     pub(crate) fn total_tickets_stored(&self) -> u64 {
         let guard = self
             .inner
@@ -607,6 +669,8 @@ impl PerNodeSessionStores {
             .sum()
     }
 
+    /// Sum cumulative taken-ticket counts across currently retained cache
+    /// entries. Evicting an older entry removes its contribution from this sum.
     pub(crate) fn total_tickets_taken(&self) -> u64 {
         let guard = self
             .inner
@@ -619,6 +683,9 @@ impl PerNodeSessionStores {
             .sum()
     }
 
+    /// Sum cumulative stored-ticket counts across currently retained cache
+    /// entries matching `peer`. Evicting an older entry removes its
+    /// contribution from this sum.
     pub(crate) fn tickets_stored_for(&self, peer: &NodeName) -> u64 {
         let guard = self
             .inner
@@ -691,8 +758,8 @@ impl rustls::client::ClientSessionStore for RecordingClientSessionStore {
         server_name: ServerName<'static>,
         value: rustls::client::Tls13ClientSessionValue,
     ) {
-        self.tickets_stored.fetch_add(1, Ordering::AcqRel);
         self.inner.insert_tls13_ticket(server_name, value);
+        self.tickets_stored.fetch_add(1, Ordering::AcqRel);
     }
 
     fn take_tls13_ticket(
@@ -744,6 +811,7 @@ pub(crate) fn build_client_tls(
     allow_0rtt_handshake: bool,
     session_store: Arc<RecordingClientSessionStore>,
 ) -> Result<CachedClientTls, QuicDistError> {
+    validate_quic_tls_versions(&tls.allowed_versions)?;
     let captured_err: CapturedVerifyError = Arc::new(Mutex::new(None));
     let full_handshakes_verified = Arc::new(AtomicU64::new(0));
     let provider = ensure_ring_provider();
@@ -830,6 +898,7 @@ pub(crate) fn build_client_tls(
         session_store,
         captured_err,
         full_handshakes_verified,
+        tls_handshake_gate: Arc::new(::tokio::sync::Mutex::new(())),
     })
 }
 
@@ -848,6 +917,7 @@ pub(crate) fn build_quic_server_config(
     tls: &TlsServerConfig,
     tuning: &QuicTransportTuning,
 ) -> Result<(quinn::ServerConfig, Option<Arc<dyn ClientCertVerifier>>), QuicDistError> {
+    validate_quic_tls_versions(&tls.allowed_versions)?;
     let provider = ensure_ring_provider();
     let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -1198,5 +1268,76 @@ impl RustlsClientVerifier for NoOpClientVerifier {
 
     fn client_auth_mandatory(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod config_unit_tests {
+    use super::*;
+
+    #[test]
+    fn tuning_rejects_zero_flow_control_windows() {
+        let t1 = QuicTransportTuning {
+            stream_receive_window_bytes: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            t1.validate(),
+            Err(QuicDistError::InvalidConfig { .. })
+        ));
+
+        let t2 = QuicTransportTuning {
+            receive_window_bytes: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            t2.validate(),
+            Err(QuicDistError::InvalidConfig { .. })
+        ));
+
+        let t3 = QuicTransportTuning {
+            send_window_bytes: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            t3.validate(),
+            Err(QuicDistError::InvalidConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn quic_options_reject_tls_policies_excluding_tls13() {
+        let mut connect = QuicConnectOptions::default();
+        connect.tls.allowed_versions = vec![&rustls::version::TLS12];
+        assert!(matches!(
+            connect.validate(),
+            Err(QuicDistError::TlsConfiguration(
+                ConfigError::InvalidPolicy { .. }
+            ))
+        ));
+
+        let mut accept = QuicAcceptOptions::default();
+        accept.tls.allowed_versions = vec![];
+        assert!(matches!(
+            accept.validate(),
+            Err(QuicDistError::TlsConfiguration(
+                ConfigError::InvalidPolicy { .. }
+            ))
+        ));
+
+        let peer = NodeName::parse("peer@127.0.0.1").unwrap();
+        let store = RecordingClientSessionStore::new(4);
+        assert!(matches!(
+            build_client_tls(&connect.tls, peer, true, store),
+            Err(QuicDistError::TlsConfiguration(
+                ConfigError::InvalidPolicy { .. }
+            ))
+        ));
+        assert!(matches!(
+            build_quic_server_config(&accept.tls, &accept.transport),
+            Err(QuicDistError::TlsConfiguration(
+                ConfigError::InvalidPolicy { .. }
+            ))
+        ));
     }
 }
