@@ -99,11 +99,15 @@
 //! type is `Send + Sync + 'static`. The surface is std-only plus
 //! `erly-symbols` and `erly-erl-ast`.
 //!
-//! The validator checks `-export` membership only. It does not verify
-//! that an exported callback is actually defined (an exported but
-//! undefined function fails at compile time and never reaches a `.beam`
-//! file), nor that a callback's body matches its declared type signature
-//! (Dialyzer-style type checking is separate work).
+//! The validator checks the compiler's *effective* exports: the union
+//! of the `-export` attributes, or every defined function when the
+//! module carries `-compile(export_all)` (matching `erl_lint`'s
+//! behaviour-callback check, `erl_lint.erl:1523-1537,2100-2106`). It
+//! does not verify that an exported callback is actually defined (an
+//! exported but undefined function fails at compile time and never
+//! reaches a `.beam` file), nor that a callback's body matches its
+//! declared type signature (Dialyzer-style type checking is separate
+//! work).
 
 mod discovery;
 mod surface;
@@ -147,12 +151,15 @@ pub fn extract_callback_surface(behaviour_module: &Module) -> CallbackSurface {
 
 /// Validate an implementation module against a behaviour's callback surface.
 ///
-/// Checks which required callbacks are present in (or absent from) the impl's
-/// `-export` attributes, and which optional callbacks are present or absent.
-/// The validator does not check that functions are actually defined: the
-/// `-export` attribute is the load-time contract, and an exported but
-/// undefined function fails at compile time and never reaches a compiled
-/// `.beam` file.
+/// Checks which required callbacks are present in (or absent from) the
+/// impl's effective export set, and which optional callbacks are present
+/// or absent. The effective set is the union of the `-export` attributes,
+/// or every defined function under `-compile(export_all)` (matching the
+/// compiler's behaviour-callback check, `erl_lint.erl:1523-1537`,
+/// `2100-2106`). The validator does not check that functions are actually
+/// defined: the export surface is the load-time contract, and an exported
+/// but undefined function fails at compile time and never reaches a
+/// compiled `.beam` file.
 ///
 /// Use [`Validation::is_complete`] for a simple yes/no completeness check.
 pub fn validate(impl_module: &Module, surface: &CallbackSurface) -> Validation {

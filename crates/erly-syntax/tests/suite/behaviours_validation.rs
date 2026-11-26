@@ -288,3 +288,106 @@ fn validate_against_extracted_surface() {
     assert_eq!(v.absent_optional.len(), 1);
     assert_eq!(v.absent_optional[0].name.as_str(), "terminate");
 }
+
+// ----------------------------------------------------------------
+// -compile(export_all) effective exports
+// ----------------------------------------------------------------
+
+/// The compiler checks behaviour callbacks against the *effective*
+/// exports: under `-compile(export_all)` every defined function is
+/// exported (`erl_lint.erl:1523-1537,2100-2106`), even though no
+/// `-export` attribute exists. The validator must not report a
+/// required callback missing for such a module.
+#[test]
+fn export_all_satisfies_required_callbacks() {
+    let s = surface("gen_server", &[("init", 1)], &[]);
+    let impl_m = Module {
+        name: a("export_all_server"),
+        forms: vec![
+            Form::Module {
+                name: a("export_all_server"),
+                anno: anno(),
+            },
+            // -compile(export_all).
+            Form::Compile {
+                options: erly_etf::Term::Atom(a("export_all")),
+                anno: anno(),
+            },
+            Form::Function {
+                name: a("init"),
+                arity: 1,
+                clauses: vec![],
+                anno: anno(),
+            },
+        ],
+    };
+    let v = validate(&impl_m, &s);
+    assert!(
+        v.is_complete(),
+        "export_all must make init/1 effectively exported: {v:?}"
+    );
+    assert!(v.missing_required.is_empty());
+    assert_eq!(v.present_required.len(), 1);
+}
+
+/// `-compile([export_all, debug_info]).` (option list shape) behaves
+/// the same as the bare atom form.
+#[test]
+fn export_all_in_option_list_satisfies_required_callbacks() {
+    let s = surface("gen_server", &[("init", 1)], &[]);
+    let impl_m = Module {
+        name: a("export_all_list_server"),
+        forms: vec![
+            Form::Module {
+                name: a("export_all_list_server"),
+                anno: anno(),
+            },
+            Form::Compile {
+                options: erly_etf::Term::List {
+                    elements: vec![
+                        erly_etf::Term::Atom(a("debug_info")),
+                        erly_etf::Term::Atom(a("export_all")),
+                    ],
+                    tail: Box::new(erly_etf::Term::Nil),
+                },
+                anno: anno(),
+            },
+            Form::Function {
+                name: a("init"),
+                arity: 1,
+                clauses: vec![],
+                anno: anno(),
+            },
+        ],
+    };
+    let v = validate(&impl_m, &s);
+    assert!(v.is_complete(), "list-shaped export_all must work: {v:?}");
+}
+
+/// Without export_all the module still needs the explicit `-export`:
+/// a defined-but-unexported callback stays missing.
+#[test]
+fn defined_but_unexported_stays_missing_without_export_all() {
+    let s = surface("gen_server", &[("init", 1)], &[]);
+    let impl_m = Module {
+        name: a("quiet_server"),
+        forms: vec![
+            Form::Module {
+                name: a("quiet_server"),
+                anno: anno(),
+            },
+            Form::Function {
+                name: a("init"),
+                arity: 1,
+                clauses: vec![],
+                anno: anno(),
+            },
+        ],
+    };
+    let v = validate(&impl_m, &s);
+    assert!(
+        !v.is_complete(),
+        "a defined function with no export and no export_all stays missing"
+    );
+    assert_eq!(v.missing_required.len(), 1);
+}
