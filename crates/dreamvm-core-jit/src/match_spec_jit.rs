@@ -115,18 +115,7 @@ impl MatchSpecJitCompiler {
         spec: &MsIrSpec,
         want_disasm: bool,
     ) -> Result<(Vec<u8>, Option<String>), JitCompileError> {
-        if spec.slots > MS_JIT_MAX_SLOTS || spec.clauses.is_empty() {
-            return Err(JitCompileError::CodegenError(
-                "MatchSpec IR exceeds slot limit or has zero clauses".to_owned(),
-            ));
-        }
-        if spec.clauses.iter().any(|clause| {
-            matches!(&clause.body, MsIrBody::FlatTuple(elems) if elems.len() > MS_JIT_MAX_SLOTS)
-        }) {
-            return Err(JitCompileError::CodegenError(
-                "MatchSpec tuple projection exceeds native result slots".to_owned(),
-            ));
-        }
+        validate_ir_spec(spec)?;
         let ptr_ty = self.isa.pointer_type();
         if ptr_ty != types::I64 {
             return Err(JitCompileError::CodegenError(
@@ -233,6 +222,140 @@ impl MatchSpecJitCompiler {
         let code = compiled.buffer.data().to_vec();
         let disasm = compiled.vcode.clone();
         Ok((code, disasm))
+    }
+}
+
+fn validate_ir_spec(spec: &MsIrSpec) -> Result<(), JitCompileError> {
+    if spec.slots > MS_JIT_MAX_SLOTS || spec.clauses.is_empty() {
+        return Err(JitCompileError::CodegenError(
+            "MatchSpec IR exceeds slot limit or has zero clauses".to_owned(),
+        ));
+    }
+    for clause in &spec.clauses {
+        validate_ir_pat(&clause.head, spec.slots)?;
+        for guard in &clause.guards {
+            validate_ir_guard(guard, spec.slots)?;
+        }
+        validate_ir_body(&clause.body, spec.slots)?;
+    }
+    Ok(())
+}
+
+fn validate_ir_slot(slot: u16, slots: usize) -> Result<(), JitCompileError> {
+    if usize::from(slot) >= slots {
+        return Err(JitCompileError::CodegenError(format!(
+            "MatchSpec IR variable slot {slot} out of bounds for {slots} slots"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ir_pat(pat: &MsIrPat, slots: usize) -> Result<(), JitCompileError> {
+    match pat {
+        MsIrPat::Wildcard
+        | MsIrPat::Nil
+        | MsIrPat::Imm(_)
+        | MsIrPat::BoxedFloat(_)
+        | MsIrPat::CompoundTagFallback(_) => Ok(()),
+        MsIrPat::Var(slot) => validate_ir_slot(*slot, slots),
+        MsIrPat::Tuple(elems) => {
+            let max_off = elems
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(8))
+                .and_then(|b| i32::try_from(b).ok());
+            if max_off.is_none() {
+                return Err(JitCompileError::CodegenError(
+                    "MatchSpec IR tuple pattern exceeds native offset range".to_owned(),
+                ));
+            }
+            for elem in elems {
+                validate_ir_pat(elem, slots)?;
+            }
+            Ok(())
+        }
+        MsIrPat::Cons(hd, tl) => {
+            validate_ir_pat(hd, slots)?;
+            validate_ir_pat(tl, slots)
+        }
+    }
+}
+
+fn validate_ir_operand(op: &MsIrOperand, slots: usize) -> Result<(), JitCompileError> {
+    match op {
+        MsIrOperand::Var(slot) => validate_ir_slot(*slot, slots),
+        MsIrOperand::Imm(_) | MsIrOperand::ConstFloat(_) | MsIrOperand::WholeRow => Ok(()),
+        MsIrOperand::TupleElem1Based {
+            tuple,
+            index_1based,
+        } => {
+            let valid_off = *index_1based >= 1
+                && index_1based
+                    .checked_add(1)
+                    .and_then(|n| i64::try_from(n).ok())
+                    .is_some()
+                && index_1based
+                    .checked_mul(8)
+                    .and_then(|b| i32::try_from(b).ok())
+                    .is_some();
+            if !valid_off {
+                return Err(JitCompileError::CodegenError(format!(
+                    "MatchSpec IR tuple element index {index_1based} out of range"
+                )));
+            }
+            validate_ir_operand(tuple, slots)
+        }
+    }
+}
+
+fn validate_ir_guard(guard: &MsIrGuard, slots: usize) -> Result<(), JitCompileError> {
+    match guard {
+        MsIrGuard::BoolConst(_) | MsIrGuard::FallbackInterp => Ok(()),
+        MsIrGuard::OperandBool(op) | MsIrGuard::IsType { arg: op, .. } => {
+            validate_ir_operand(op, slots)
+        }
+        MsIrGuard::Cmp { lhs, rhs, .. } => {
+            validate_ir_operand(lhs, slots)?;
+            validate_ir_operand(rhs, slots)
+        }
+        MsIrGuard::Not(inner) => validate_ir_guard(inner, slots),
+        MsIrGuard::AndAlso(items) | MsIrGuard::OrElse(items) => {
+            if items.is_empty() {
+                return Err(JitCompileError::CodegenError(
+                    "MatchSpec IR short-circuit boolean group cannot be empty".to_owned(),
+                ));
+            }
+            for item in items {
+                validate_ir_guard(item, slots)?;
+            }
+            Ok(())
+        }
+        MsIrGuard::And(items) | MsIrGuard::Or(items) => {
+            for item in items {
+                validate_ir_guard(item, slots)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_ir_body(body: &MsIrBody, slots: usize) -> Result<(), JitCompileError> {
+    match body {
+        MsIrBody::True | MsIrBody::WholeRow | MsIrBody::AllBindings | MsIrBody::FallbackInterp => {
+            Ok(())
+        }
+        MsIrBody::Operand(op) => validate_ir_operand(op, slots),
+        MsIrBody::FlatTuple(elems) => {
+            if elems.len() > MS_JIT_MAX_SLOTS {
+                return Err(JitCompileError::CodegenError(
+                    "MatchSpec tuple projection exceeds native result slots".to_owned(),
+                ));
+            }
+            for elem in elems {
+                validate_ir_operand(elem, slots)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1293,6 +1416,87 @@ mod tests {
             compiler.compile_ir_raw(&spec, false),
             Err(JitCompileError::CodegenError(message))
                 if message == "MatchSpec tuple projection exceeds native result slots"
+        ));
+    }
+
+    #[test]
+    fn public_ir_compiler_rejects_invalid_slots_empty_short_circuit_and_zero_tuple_elem() {
+        let triple = Triple::host();
+
+        // Out-of-bounds variable in head pattern.
+        let bad_head = MsIrSpec {
+            slots: 1,
+            clauses: vec![MsIrClause {
+                head: MsIrPat::Var(1),
+                guards: vec![],
+                body: MsIrBody::True,
+            }],
+        };
+        assert!(matches!(
+            MatchSpecJitCompiler::compile_ir_for_triple(triple.clone(), false, &bad_head),
+            Err(JitCompileError::CodegenError(msg)) if msg.contains("slot 1 out of bounds")
+        ));
+
+        // Out-of-bounds variable in guard operand.
+        let bad_guard_var = MsIrSpec {
+            slots: 0,
+            clauses: vec![MsIrClause {
+                head: MsIrPat::Wildcard,
+                guards: vec![MsIrGuard::OperandBool(MsIrOperand::Var(0))],
+                body: MsIrBody::True,
+            }],
+        };
+        assert!(matches!(
+            MatchSpecJitCompiler::compile_ir_for_triple(triple.clone(), false, &bad_guard_var),
+            Err(JitCompileError::CodegenError(msg)) if msg.contains("slot 0 out of bounds")
+        ));
+
+        // Out-of-bounds variable in body operand.
+        let bad_body_var = MsIrSpec {
+            slots: 2,
+            clauses: vec![MsIrClause {
+                head: MsIrPat::Wildcard,
+                guards: vec![],
+                body: MsIrBody::Operand(MsIrOperand::Var(2)),
+            }],
+        };
+        assert!(matches!(
+            MatchSpecJitCompiler::compile_ir_for_triple(triple.clone(), false, &bad_body_var),
+            Err(JitCompileError::CodegenError(msg)) if msg.contains("slot 2 out of bounds")
+        ));
+
+        // Empty short-circuit boolean groups.
+        for empty_guard in [MsIrGuard::AndAlso(vec![]), MsIrGuard::OrElse(vec![])] {
+            let bad_group = MsIrSpec {
+                slots: 0,
+                clauses: vec![MsIrClause {
+                    head: MsIrPat::Wildcard,
+                    guards: vec![empty_guard],
+                    body: MsIrBody::True,
+                }],
+            };
+            assert!(matches!(
+                MatchSpecJitCompiler::compile_ir_for_triple(triple.clone(), false, &bad_group),
+                Err(JitCompileError::CodegenError(msg))
+                    if msg.contains("short-circuit boolean group cannot be empty")
+            ));
+        }
+
+        // Invalid 0-based tuple element index.
+        let bad_elem = MsIrSpec {
+            slots: 0,
+            clauses: vec![MsIrClause {
+                head: MsIrPat::Wildcard,
+                guards: vec![],
+                body: MsIrBody::Operand(MsIrOperand::TupleElem1Based {
+                    tuple: Box::new(MsIrOperand::WholeRow),
+                    index_1based: 0,
+                }),
+            }],
+        };
+        assert!(matches!(
+            MatchSpecJitCompiler::compile_ir_for_triple(triple, false, &bad_elem),
+            Err(JitCompileError::CodegenError(msg)) if msg.contains("tuple element index 0")
         ));
     }
 }

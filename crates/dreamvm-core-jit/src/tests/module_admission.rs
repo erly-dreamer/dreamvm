@@ -40,6 +40,70 @@ fn host_mfa_rejects_compound_arguments_before_starting_a_turn() {
     ));
 }
 
+#[test]
+fn host_mfa_rejects_arity_above_u8_max_without_wrapping() {
+    let beam = compile_beam_src(
+        "mfa_arity_u8",
+        "mfa_arity_u8.erl",
+        "-module(mfa_arity_u8).\n-export([zero/0]).\nzero() -> ok.\n",
+    );
+    let atoms = AtomTable::with_bootstrap();
+    let mut cs = CodeServer::new();
+    let module = load_beam_module(&beam, &atoms).expect("load fixture");
+    cs.register_module(module);
+
+    let args = vec![RawWord::small(1); 256];
+    let mut jit = JitEngine::new(false).expect("host JitEngine");
+
+    let res = jit
+        .execute_beam_mfa(&cs, &atoms, "mfa_arity_u8", "zero", &args, 64, 64)
+        .expect("execute_beam_mfa");
+    assert!(
+        res.is_none(),
+        "256 arguments must not wrap to arity 0 and match zero/0"
+    );
+
+    let (res, _) = jit
+        .execute_tiered_mfa(&cs, &atoms, "mfa_arity_u8", "zero", &args, 64, 64)
+        .expect("execute_tiered_mfa");
+    assert!(
+        res.is_none(),
+        "256 arguments must not wrap to arity 0 in execute_tiered_mfa"
+    );
+
+    let (res, _) = crate::AotRuntimeEngine::new()
+        .execute_beam_mfa_with_stats(&cs, &atoms, "mfa_arity_u8", "zero", &args, 64, 64)
+        .expect("AotRuntimeEngine::execute_beam_mfa_with_stats");
+    assert!(
+        res.is_none(),
+        "256 arguments must not wrap to arity 0 in AotRuntimeEngine"
+    );
+}
+
+#[test]
+fn not_admitted_display_distinguishes_rejection_reasons() {
+    let empty = crate::JitCompileError::NotAdmitted { insns: 0 }.to_string();
+    assert!(
+        empty.contains("0 instructions") && !empty.contains("exceeds"),
+        "empty rejection should not claim limit overflow: {empty}"
+    );
+
+    let instrumented = crate::JitCompileError::NotAdmitted { insns: 12 }.to_string();
+    assert!(
+        instrumented.contains("debug breakpoints or coverage") && !instrumented.contains("exceeds"),
+        "small-unit rejection should not claim limit overflow: {instrumented}"
+    );
+
+    let oversized = crate::JitCompileError::NotAdmitted {
+        insns: JIT_UNIT_INSN_LIMIT + 1,
+    }
+    .to_string();
+    assert!(
+        oversized.contains("exceeds"),
+        "oversized rejection should report limit overflow: {oversized}"
+    );
+}
+
 fn fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../dreamvm-test-support/fixtures/otp")

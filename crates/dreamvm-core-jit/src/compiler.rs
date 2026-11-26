@@ -4,7 +4,7 @@
 //! over `dreamvm-core-code`'s 64-bit `BytecodeStream` (`Insn(u64)`), implementing:
 //! - Register-pinned SSA state (`young_top`, `reds`, `X[0..5]`, and XMM `FR[0..15]`),
 //! - Branchless `space_ptrs[(w & 0x18)]` direct heap/literal reads across `Young`/`Old`/`Literal`,
-//! - Inline 60-bit `Small` `sadd_overflow`/`ssub_overflow`/`smul_overflow` & bitwise fast paths,
+//! - Inline 61-bit `Small` `sadd_overflow`/`ssub_overflow`/`smul_overflow` & bitwise fast paths,
 //! - Inline `Young` bump-pointer `Cons` / `Tuple2` / `Tuple` / `Float` allocations,
 //! - Inline `MapKeyIC` (`decode_ic`) `FlatMap` struct field loads,
 //! - Intra-module zero-frame `BCallOnly` tail-call SSA loops and `DenseInt` `br_table` switches,
@@ -16763,7 +16763,7 @@ impl<'m> LowerState<'m> {
                                 one,
                             );
                         } else {
-                            bx.ins().store(MemFlags::trusted(), one, addr, 0);
+                            bx.ins().atomic_store(MemFlags::trusted(), one, addr);
                         }
                     }
                 }
@@ -17335,10 +17335,11 @@ impl JitEngine {
         )
     }
 
-    /// Executes `mod_name:fun_name(args...)` under lock-free `AtomicU8` warmup tier-up:
-    /// runs in the interpreter while `FuncJitSlot.state < 8`, automatically claims `CAS(8 -> 9)`
-    /// on the 8th call (`JIT_WARMUP_THRESHOLD = 8`), compiles + publishes `rx_entry_ptr` (`state = 10`),
-    /// and runs all subsequent turns natively. Arguments must be immediate BEAM words.
+    /// Executes `mod_name:fun_name(args...)` under lock-free warmup tier-up:
+    /// runs in the interpreter until [`CodeModule::try_claim_tierup`] wins its CAS
+    /// (`state >= 8` for whole-module units, weighted `hotness >= 256` for per-function units),
+    /// compiles and publishes `rx_entry_ptr`, and runs subsequent turns natively. Arguments must
+    /// be immediate BEAM words.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_tiered_mfa(
         &mut self,
@@ -17376,12 +17377,14 @@ impl JitEngine {
     ) -> Result<(Option<BeamExecResult>, TieredExecStats), JitCompileError> {
         crate::runtime::check_mfa_args(args)?;
         let mut stats = TieredExecStats::default();
+        let Ok(arity) = u8::try_from(args.len()) else {
+            return Ok((None, stats));
+        };
         atoms.attach_node_table(Arc::clone(&code_server.nodes));
         atoms.attach_fun_table(Arc::clone(&code_server.fun_identities));
         let mod_atom = atoms.intern(mod_name);
         let fun_atom = atoms.intern(fun_name);
-        let Some((start_mod_id, entry_pc)) =
-            code_server.resolve_export(mod_atom, fun_atom, args.len() as u8)
+        let Some((start_mod_id, entry_pc)) = code_server.resolve_export(mod_atom, fun_atom, arity)
         else {
             return Ok((None, stats));
         };
@@ -18086,7 +18089,7 @@ impl JitEngine {
 /// Thread-safe multi-scheduler Cranelift JIT service:
 /// - Hot turns borrow `CompiledModule` directly from `CodeModule::jit_keepalive_ref()` with **zero**
 ///   locks and **zero** `Arc` reference-count operations across all `<N>` OS scheduler threads.
-/// - A module that wins its one-time `try_claim_cluster_tierup()` CAS is compiled on the engine's
+/// - A unit that wins its one-time `try_claim_tierup()` CAS is compiled on the engine's
 ///   `dream-jit` thread, never on a scheduler: compiling can take far longer than a time slice,
 ///   and every process on that scheduler, timers included, would wait for it. Turns keep
 ///   interpreting the module until its native entry is published.

@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Cranelift-free, `memmap2`-free runtime types, error definitions, static AOT binding,
-//! and `.text` AOT execution driver (`feature = "aot-runtime"`).
+//! and `.text` AOT execution driver (built unconditionally and selected via the `aot-runtime`
+//! marker feature).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -92,7 +93,9 @@ pub enum JitCompileError {
     HostIsaUnavailable(&'static str),
     CodegenError(String),
     LoaderError(SafeLoaderError),
-    /// The compilation unit is larger than [`JIT_FUNC_INSN_LIMIT`]; it stays interpreted.
+    /// The compilation unit was not admitted by native compilation (empty, larger than
+    /// [`JIT_FUNC_INSN_LIMIT`], or carrying debug-breakpoint or coverage instrumentation
+    /// disallowed for that compilation path); it stays interpreted.
     NotAdmitted {
         insns: usize,
     },
@@ -121,10 +124,21 @@ impl core::fmt::Display for JitCompileError {
             Self::HostIsaUnavailable(msg) => write!(f, "host ISA unavailable: {msg}"),
             Self::CodegenError(msg) => write!(f, "Cranelift codegen failed: {msg}"),
             Self::LoaderError(e) => write!(f, "safe loader error: {e}"),
-            Self::NotAdmitted { insns } => write!(
-                f,
-                "unit of {insns} instructions exceeds the JIT's per-function limit {JIT_FUNC_INSN_LIMIT}"
-            ),
+            Self::NotAdmitted { insns } => {
+                if *insns == 0 {
+                    f.write_str("unit has 0 instructions and is not admitted by native compilation")
+                } else if *insns > JIT_FUNC_INSN_LIMIT {
+                    write!(
+                        f,
+                        "unit of {insns} instructions exceeds the JIT's per-function limit {JIT_FUNC_INSN_LIMIT}"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "unit of {insns} instructions is not admitted by native compilation (debug breakpoints or coverage instrumentation active)"
+                    )
+                }
+            }
             Self::NonImmediateMfaArgument { index } => {
                 write!(
                     f,
@@ -664,8 +678,10 @@ impl AotRuntimeEngine {
         atoms.attach_fun_table(Arc::clone(&code_server.fun_identities));
         let mod_atom = atoms.intern(mod_name);
         let fun_atom = atoms.intern(fun_name);
-        let Some((start_mod_id, entry_pc)) =
-            code_server.resolve_export(mod_atom, fun_atom, args.len() as u8)
+        let Ok(arity) = u8::try_from(args.len()) else {
+            return Ok((None, stats));
+        };
+        let Some((start_mod_id, entry_pc)) = code_server.resolve_export(mod_atom, fun_atom, arity)
         else {
             return Ok((None, stats));
         };

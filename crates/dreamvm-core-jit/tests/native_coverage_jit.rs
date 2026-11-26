@@ -80,8 +80,8 @@ sum_loop(N, Acc) ->
         compiled_none.inline_fast_ops
     );
     assert!(
-        !compiled_default.disasm.contains("lock "),
-        "CoverageMode::None must emit zero atomic coverage RMWs:\n{}",
+        !compiled_default.disasm.contains("lock ") && !compiled_default.disasm.contains("mfence"),
+        "CoverageMode::None must emit zero atomic coverage RMWs or stores:\n{}",
         compiled_default.disasm
     );
     assert!(compile_module_aot_object(&mod_default, &frozen, None).is_ok());
@@ -244,6 +244,80 @@ sum_loop(N, Acc) ->
         5_001,
         "sum_loop/2 must record 5000 recursive entries + 1 base entry in native JIT under FunctionCounters"
     );
+
+    // 5. Verify boolean flag modes (`Line` and `Function`) lower to atomic stores and mark slots.
+    for (mode, label) in [
+        (CoverageMode::Line, "Line"),
+        (CoverageMode::Function, "Function"),
+    ] {
+        let mod_flag = load_beam_module_with(
+            &beam_bytes,
+            &atoms,
+            LoadOptions {
+                line_breakpoints: false,
+                coverage_mode: mode,
+            },
+        )
+        .unwrap();
+        let compiled_flag = compiler.compile_module(&mod_flag).unwrap();
+        let has_atomic_store = if cfg!(target_arch = "x86_64") {
+            compiled_flag.disasm.contains("mfence")
+        } else if cfg!(target_arch = "aarch64") {
+            compiled_flag.disasm.contains("stlr")
+        } else {
+            true
+        };
+        assert!(
+            has_atomic_store,
+            "CoverageMode::{label} must emit atomic store instructions in native codegen:\n{}",
+            compiled_flag.disasm
+        );
+
+        let mut cs_flag = CodeServer::new();
+        cs_flag.set_coverage_mode(mode);
+        cs_flag.register_module(mod_flag);
+        let mod_id = cs_flag.active_id_of(mod_atom).unwrap();
+        let mut jit = dreamvm_core_jit::JitEngine::new(false).unwrap();
+        jit.get_or_compile(&cs_flag, mod_id).unwrap();
+        let active_flag = cs_flag.get_by_id(mod_id).unwrap();
+        let cov_flag = active_flag.coverage.as_ref().unwrap();
+        cov_flag.reset();
+
+        let res = jit
+            .execute_beam_mfa(
+                &cs_flag,
+                &atoms,
+                "cov_jit_hot",
+                "sum_loop",
+                &[RawWord::small(10), RawWord::small(0)],
+                256,
+                256,
+            )
+            .unwrap();
+        assert!(matches!(
+            res,
+            Some(dreamvm_core_exec::beam_ops::BeamExecResult::Ok { value, .. })
+                if value == RawWord::small(55)
+        ));
+        if mode == CoverageMode::Line {
+            let flags: Vec<u64> = cov_flag
+                .line_counters
+                .iter()
+                .map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
+                .collect();
+            assert_eq!(
+                flags,
+                vec![1, 1],
+                "Line flag mode must set executed line slots to 1"
+            );
+        } else {
+            assert_eq!(
+                cov_flag.func_counters[0].load(core::sync::atomic::Ordering::Relaxed),
+                1,
+                "Function flag mode must set executed function slot to 1"
+            );
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&scratch_dir);
 }
