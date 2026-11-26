@@ -1,22 +1,22 @@
-//! Real-OTP integration tests for the tokio client.
+//! Live-OTP integration tests for the tokio EPMD client.
 //!
-//! Tests self-skip when `epmd` is absent on PATH. Run directly:
+//! Each test starts its own `epmd` daemon as a foreground child, either
+//! straight from PATH (self-skipping if unavailable) or through
+//! `mise exec erlang@$ERLY_OTP_VERSION` when a matrix row is required
+//! (panicking if startup fails). Run with the crate's `tokio` feature:
 //!   cargo test -p erly-epmd --test realotp --features tokio
 //!
-//! Requires `epmd` on PATH (from the `mise.toml`-pinned OTP toolchain).
-//! If the binary is absent the tests print a hint and return without failing.
-//!
-//! The live-differential surface is this test. The tokio adapter drives
-//! the same sans-io state machine as the blocking adapter; correctness
-//! of the codec is established by the crate's own oracle. This file
-//! confirms that the tokio I/O wiring delivers the same lifecycle
-//! outcomes as the blocking sibling.
+//! The lifecycle tests mirror `blocking_realotp.rs` against this file's
+//! own daemon instances: they confirm the tokio I/O wiring delivers the
+//! same lifecycle outcomes as the blocking sibling. Codec correctness
+//! is established by the crate's committed wire oracle.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use erly_epmd::tokio::{EpmdClient, KillResponse, PortResponse, RegisterRequest};
+use erly_epmd::{NodeType, Protocol};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -51,22 +51,46 @@ fn matrix_row_required() -> bool {
         .unwrap_or(false)
 }
 
-/// RAII guard that starts a private `epmd` instance and kills it on drop.
-///
-/// Started with `-relaxed_command_check` so `KILL_REQ` is honoured even when
-/// nodes are registered; needed for lifecycle tear-down paths in tests.
+/// RAII guard owning a foreground `epmd` daemon child (started via
+/// [`Self::start_relaxed`] or [`Self::start_ordinary`]).
 struct EpmdGuard {
     child: Child,
     port: u16,
 }
 
 impl EpmdGuard {
-    fn start(port: u16) -> Option<Self> {
-        let child = otp_command("epmd")
-            .arg("-daemon")
-            .arg("-relaxed_command_check")
+    /// Start a relaxed-mode daemon for the lifecycle fixtures: KILL_REQ
+    /// is honoured even while nodes are registered, so tear-down paths
+    /// run mid-lifecycle.
+    fn start_relaxed(port: u16) -> Option<Self> {
+        Self::start_with(port, true)
+    }
+
+    /// Start an ordinary daemon (OTP's default profile: KILL_REQ is
+    /// refused while nodes are registered).
+    fn start_ordinary(port: u16) -> Option<Self> {
+        Self::start_with(port, false)
+    }
+
+    fn start_with(port: u16, relaxed: bool) -> Option<Self> {
+        // Without `-daemon`, epmd serves in the foreground of the spawned
+        // process itself, so this guard owns the daemon process directly:
+        // readiness is a TCP probe that only counts while our child is
+        // alive, and cleanup is kill + wait on that child.
+        let mut cmd = otp_command("epmd");
+        if relaxed {
+            cmd.arg("-relaxed_command_check");
+        } else {
+            // OTP also enables relaxed mode from an inherited
+            // ERL_EPMD_RELAXED_COMMAND_CHECK (`epmd.c` `check_relaxed`);
+            // drop it so the ordinary profile is what actually starts.
+            cmd.env_remove("ERL_EPMD_RELAXED_COMMAND_CHECK");
+        }
+        let mut child = cmd
             .arg("-port")
             .arg(port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .ok()?;
         // Poll until the daemon accepts TCP connections.
@@ -75,15 +99,21 @@ impl EpmdGuard {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
-                break;
+            // Owned-process readiness: a foreign listener that stole the
+            // port means our child failed to bind and exited.
+            let ours = matches!(child.try_wait(), Ok(None));
+            if ours && TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+                return Some(Self { child, port });
             }
-            if Instant::now() >= deadline {
+            if !ours || Instant::now() >= deadline {
+                // The guard does not exist yet, so clean up the launcher
+                // here; every startup failure path kills and reaps.
+                let _ = child.kill();
+                let _ = child.wait();
                 return None;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Some(Self { child, port })
     }
 
     fn client(&self) -> EpmdClient {
@@ -94,22 +124,28 @@ impl EpmdGuard {
 
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
-        // Best-effort: send KILL_REQ, then hard-kill the launcher pid.
-        let _ = otp_command("epmd")
-            .arg("-port")
-            .arg(self.port.to_string())
-            .arg("-kill")
-            .output();
+        // The daemon is the owned foreground child: killing it closes its
+        // listen socket and every registration connection it holds.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-/// Check that `epmd` is on PATH. Returns `false` and prints a hint if not.
+/// Check that a real `epmd` is reachable. Returns `false` and prints a
+/// hint if not.
+///
+/// A real `epmd` rejects `-version` with its usage text on stderr and a
+/// non-success status (`epmd.c` `get_args` -> `usage`), so that exact
+/// response is the expected proof of presence. Any other failing output
+/// -- a `mise exec` launcher that cannot resolve the tool, a foreign
+/// program -- counts as absence so the tests skip instead of passing on
+/// a broken launcher.
 fn epmd_available() -> bool {
     match otp_command("epmd").arg("-version").output() {
         Ok(out) => {
-            if out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty() {
+            let diagnostic = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || diagnostic.contains("usage: epmd") {
                 true
             } else {
                 if matrix_row_required() {
@@ -139,8 +175,8 @@ fn epmd_available() -> bool {
 /// Full lifecycle: register -> port_please -> names -> drop -> names -> kill.
 ///
 /// Mirrors `register_port_please_names_kill_lifecycle` in
-/// `blocking_realotp.rs`, confirming the tokio adapter produces
-/// identical results against the same live daemon.
+/// `blocking_realotp.rs` step for step, confirming the tokio adapter
+/// produces identical results against its own live daemon instance.
 #[tokio::test]
 async fn register_port_please_names_kill_lifecycle() {
     if !epmd_available() {
@@ -148,8 +184,11 @@ async fn register_port_please_names_kill_lifecycle() {
     }
 
     let port = free_port();
-    let daemon = match EpmdGuard::start(port) {
+    let daemon = match EpmdGuard::start_relaxed(port) {
         Some(d) => d,
+        None if matrix_row_required() => {
+            panic!("epmd daemon failed to start for the selected OTP row");
+        }
         None => {
             eprintln!("hint: could not start epmd on port {port}; skipping");
             return;
@@ -183,6 +222,14 @@ async fn register_port_please_names_kill_lifecycle() {
         PortResponse::Found(node_reg) => {
             assert_eq!(node_reg.port, 12345);
             assert_eq!(node_reg.name, "erly_tokio_test");
+            // The lookup record must echo the ordinary registration
+            // request: Normal node type, TCP/IPv4 protocol, the 6/6
+            // distribution version range, and no extra bytes.
+            assert_eq!(node_reg.node_type, NodeType::Normal);
+            assert_eq!(node_reg.protocol, Protocol::TcpIpv4);
+            assert_eq!(node_reg.highest_version, 6);
+            assert_eq!(node_reg.lowest_version, 6);
+            assert!(node_reg.extra.is_empty());
         }
         PortResponse::NotFound { .. } => {
             panic!("port_please returned NotFound; expected Found for erly_tokio_test");
@@ -201,8 +248,9 @@ async fn register_port_please_names_kill_lifecycle() {
     // --- Drop registration: daemon unregisters the node ---
     drop(reg);
 
-    // Poll until the daemon has processed the socket close.
-    // Budget: 3 seconds with 50ms inter-poll cadence.
+    // Poll until the daemon has processed the socket close. The deadline
+    // is a retry budget: each names poll runs to completion inside its
+    // own socket timeouts before the deadline is re-checked.
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let nr_poll = client.names().await.expect("names poll should succeed");
@@ -257,8 +305,11 @@ async fn port_please_not_found_real_epmd() {
     }
 
     let port = free_port();
-    let daemon = match EpmdGuard::start(port) {
+    let daemon = match EpmdGuard::start_relaxed(port) {
         Some(d) => d,
+        None if matrix_row_required() => {
+            panic!("epmd daemon failed to start for the selected OTP row");
+        }
         None => return,
     };
 
@@ -281,8 +332,11 @@ async fn names_empty_real_epmd() {
     }
 
     let port = free_port();
-    let daemon = match EpmdGuard::start(port) {
+    let daemon = match EpmdGuard::start_relaxed(port) {
         Some(d) => d,
+        None if matrix_row_required() => {
+            panic!("epmd daemon failed to start for the selected OTP row");
+        }
         None => return,
     };
 
@@ -295,11 +349,15 @@ async fn names_empty_real_epmd() {
     );
 }
 
-/// Verify `kill` returns `Refused` when a node is registered (default mode).
+/// Verify `kill` returns `Refused` while a node is registered, and `Ok`
+/// once the ordinary daemon's table is empty again.
 ///
 /// EPMD rejects KILL_REQ when nodes are registered unless started with
-/// `-relaxed_command_check`. This test uses a daemon started WITHOUT that
-/// flag to confirm the `Refused` path surfaces correctly.
+/// `-relaxed_command_check`. This fixture starts a daemon WITHOUT that
+/// flag: the first kill confirms the `Refused` path, and after the
+/// registration is gone the same ordinary daemon honours the kill --
+/// the empty-table acceptance branch the relaxed lifecycle fixtures
+/// cannot reach.
 #[tokio::test]
 async fn kill_refused_with_registered_node() {
     if !epmd_available() {
@@ -307,40 +365,32 @@ async fn kill_refused_with_registered_node() {
     }
 
     let port = free_port();
-    // Start WITHOUT -relaxed_command_check so KILL_REQ with nodes registered
-    // returns "NO".
-    let child = otp_command("epmd")
-        .arg("-daemon")
-        .arg("-port")
-        .arg(port.to_string())
-        .spawn();
-    let mut child = match child {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-
-    // Wait for daemon to be ready.
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
-            break;
+    // Ordinary daemon from spawn onward: the drop guard owns the child
+    // (readiness binds to its lifetime, and an assertion panic below
+    // still kills and reaps it). No `-relaxed_command_check`, and no
+    // inherited ERL_EPMD_RELAXED_COMMAND_CHECK either.
+    let daemon = match EpmdGuard::start_ordinary(port) {
+        Some(d) => d,
+        None if matrix_row_required() => {
+            panic!("ordinary epmd daemon failed to start for the selected OTP row");
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
+        None => {
+            eprintln!("hint: could not start epmd on port {port}; skipping");
             return;
         }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    };
 
-    let client = EpmdClient::new(addr);
+    let client = daemon.client();
 
     // Register a node to prevent KILL_REQ from being accepted.
     let req = RegisterRequest::new("kill_guard_node".to_owned(), 9999);
     let reg = client.register(&req).await;
     if reg.is_err() {
-        // Daemon came up but refused register -- skip.
-        let _ = child.kill();
+        // Daemon came up but refused register -- skip (panic under a
+        // selected matrix row: a live daemon must accept a registration).
+        if matrix_row_required() {
+            panic!("live epmd refused a registration for the selected OTP row");
+        }
         return;
     }
     let _reg = reg.unwrap(); // keep registration alive
@@ -355,13 +405,30 @@ async fn kill_refused_with_registered_node() {
         "kill should be refused while a node is registered"
     );
 
-    // Clean up: drop registration, then kill daemon.
+    // With the registration gone, the ordinary (non-relaxed) daemon's
+    // table is empty and the same kill is accepted: OTP honours KILL_REQ
+    // only against an empty table unless started with
+    // -relaxed_command_check (epmd_srv.c).
     drop(_reg);
-    let _ = otp_command("epmd")
-        .arg("-port")
-        .arg(port.to_string())
-        .arg("-kill")
-        .output();
-    let _ = child.kill();
-    let _ = child.wait();
+    let empty_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let nr = client.names().await.expect("names poll should succeed");
+        if nr.entries.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < empty_deadline,
+            "kill_guard_node still registered 3s after drop"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kr_empty = client.kill().await.expect("kill should succeed");
+    assert_eq!(
+        kr_empty,
+        KillResponse::Ok,
+        "an ordinary daemon with an empty table accepts the kill"
+    );
+
+    // The accepted kill already stopped the daemon; the guard's Drop
+    // reaps the owned child at scope exit.
 }

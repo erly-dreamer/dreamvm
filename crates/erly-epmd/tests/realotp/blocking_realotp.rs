@@ -1,17 +1,18 @@
-//! Real-OTP integration tests for the blocking client.
+//! Live-OTP integration tests for the blocking EPMD client.
 //!
-//! Tests self-skip via `OtpFixture::start` returning `None` when
-//! `epmd`/`erl` are absent. Run directly:
+//! Each test starts its own `epmd` daemon as a foreground child, either
+//! straight from PATH (self-skipping if unavailable) or through
+//! `mise exec erlang@$ERLY_OTP_VERSION` when a matrix row is required
+//! (panicking if startup fails). Run with the crate's `blocking` feature:
 //!   cargo test -p erly-epmd --test realotp --features blocking
 //!
-//! Requires `epmd` on PATH (from the `mise.toml`-pinned OTP toolchain).
-//! If the binary is absent the test prints a hint and returns without failing.
-//!
-//! Per ADR 0008's adapter-crate carve-out: adapters do not commit oracle
-//! files. The live-differential surface is this test.
+//! Per ADR 0008's differential policy for erly format crates (the
+//! format crates carry the oracles; adapter wrappers do not duplicate
+//! them), no oracle files are committed here. This live test is the
+//! adapter's differential surface.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use erly_epmd::blocking::{
     AddressFamily, ConnectOptions, KillResponse, PortResponse, RegisterRequest, kill, names,
     port_please, register,
 };
+use erly_epmd::{NodeType, Protocol};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -53,7 +55,7 @@ fn matrix_row_required() -> bool {
         .unwrap_or(false)
 }
 
-/// RAII guard that kills `epmd` when dropped.
+/// RAII guard owning a foreground `epmd` daemon child.
 struct EpmdGuard {
     child: Child,
     port: u16,
@@ -61,19 +63,24 @@ struct EpmdGuard {
 
 impl EpmdGuard {
     fn start(port: u16) -> Option<Self> {
-        // epmd -daemon -port <port> forks and exits immediately; the daemon
-        // runs in the background. We keep a `Child` for the launcher process.
+        // Without `-daemon`, epmd serves in the foreground of the spawned
+        // process itself (`epmd.c` runs `run(g)` instead of forking a
+        // detached daemon), so this guard owns the daemon process
+        // directly: readiness is a TCP probe that only counts while our
+        // child is alive, and cleanup is kill + wait on that child.
         //
-        // `-relaxed_command_check`: EPMD refuses TCP-borne KILL_REQ when any
-        // node is registered (a deliberate security guard). The test daemon
-        // exists to be torn down mid-lifecycle while a registration is held,
-        // so the relaxed mode is what we want. Without it, `kill()` returns
-        // `Ok(Refused)` and the daemon-close path is never exercised.
-        let child = otp_command("epmd")
-            .arg("-daemon")
+        // `-relaxed_command_check`: EPMD refuses TCP-borne KILL_REQ when
+        // any node is registered (a deliberate security guard). The test
+        // daemon exists to be torn down mid-lifecycle while a registration
+        // is held, so the relaxed mode is what we want. Without it,
+        // `kill()` returns `Ok(Refused)` and the daemon-close path is
+        // never exercised.
+        let mut child = otp_command("epmd")
             .arg("-relaxed_command_check")
             .arg("-port")
             .arg(port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .ok()?;
         // Poll until the daemon is accepting TCP connections. A fixed sleep
@@ -82,15 +89,22 @@ impl EpmdGuard {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
-                break;
+            // Owned-process readiness: if a foreign listener stole the
+            // port, our child failed to bind and exited, so the probe
+            // must not succeed on it.
+            let ours = matches!(child.try_wait(), Ok(None));
+            if ours && TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+                return Some(Self { child, port });
             }
-            if Instant::now() >= deadline {
-                return None; // daemon never came up; caller skips the test
+            if !ours || Instant::now() >= deadline {
+                // The guard does not exist yet, so clean up the launcher
+                // here; every startup failure path kills and reaps.
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        Some(Self { child, port })
     }
 
     fn opts(&self) -> ConnectOptions {
@@ -118,23 +132,28 @@ impl EpmdGuard {
 
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
-        // Try a graceful kill first, then hard-kill the launcher child.
-        // The daemon process itself is separate; we kill it via `epmd -kill`.
-        let _ = otp_command("epmd")
-            .arg("-port")
-            .arg(self.port.to_string())
-            .arg("-kill")
-            .output();
+        // The daemon is the owned foreground child: killing it closes its
+        // listen socket and every registration connection it holds.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-/// Check that `epmd` is on PATH. Returns `false` and prints a hint if not.
+/// Check that a real `epmd` is reachable. Returns `false` and prints a
+/// hint if not.
+///
+/// A real `epmd` rejects `-version` with its usage text on stderr and a
+/// non-success status (`epmd.c` `get_args` -> `usage`), so that exact
+/// response is the expected proof of presence. Any other failing output
+/// -- a `mise exec` launcher that cannot resolve the tool, a foreign
+/// program -- counts as absence so the tests skip instead of passing on
+/// a broken launcher.
 fn epmd_available() -> bool {
     match otp_command("epmd").arg("-version").output() {
         Ok(out) => {
-            if out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty() {
+            let diagnostic = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || diagnostic.contains("usage: epmd") {
                 true
             } else {
                 if matrix_row_required() {
@@ -171,6 +190,9 @@ fn register_port_please_names_kill_lifecycle() {
     let port = free_port();
     let daemon = match EpmdGuard::start(port) {
         Some(d) => d,
+        None if matrix_row_required() => {
+            panic!("epmd daemon failed to start for the selected OTP row");
+        }
         None => {
             eprintln!("hint: could not start epmd on port {port}; skipping");
             return;
@@ -201,6 +223,14 @@ fn register_port_please_names_kill_lifecycle() {
         PortResponse::Found(node_reg) => {
             assert_eq!(node_reg.port, 12345);
             assert_eq!(node_reg.name, "erly_test");
+            // The lookup record must echo the ordinary registration
+            // request: Normal node type, TCP/IPv4 protocol, the 6/6
+            // distribution version range, and no extra bytes.
+            assert_eq!(node_reg.node_type, NodeType::Normal);
+            assert_eq!(node_reg.protocol, Protocol::TcpIpv4);
+            assert_eq!(node_reg.highest_version, 6);
+            assert_eq!(node_reg.lowest_version, 6);
+            assert!(node_reg.extra.is_empty());
         }
         PortResponse::NotFound { .. } => {
             panic!("port_please returned NotFound; expected Found for erly_test");
@@ -217,8 +247,9 @@ fn register_port_please_names_kill_lifecycle() {
 
     // Poll until the daemon has processed the socket close and removed the
     // node from the registry. A fixed 100ms sleep raced under parallel load;
-    // querying names() until the entry is absent is deterministic.
-    // Budget: 3 seconds with 50ms inter-poll cadence.
+    // querying names() until the entry is absent is deterministic. The
+    // deadline is a retry budget: each names poll runs to completion inside
+    // its own socket timeouts before the deadline is re-checked.
     let unregister_deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let nr_poll = names("127.0.0.1", &opts).expect("names poll should succeed");
@@ -249,12 +280,17 @@ fn register_port_please_names_kill_lifecycle() {
         "expected NotFound after Drop; got {pr2:?}"
     );
 
-    // --- kill: no nodes registered, should be accepted ---
+    // --- kill: the daemon runs with -relaxed_command_check, which
+    // honours KILL_REQ regardless of registered nodes, so this asserts
+    // relaxed-profile client transport. The ordinary empty-table
+    // acceptance branch is covered live by the tokio refusal fixture
+    // (kill_refused_with_registered_node) once its registration is
+    // gone, and by the typed-daemon unit tests. ---
     let kr = kill("127.0.0.1", &opts).expect("kill should succeed");
     assert_eq!(
         kr,
         KillResponse::Ok,
-        "kill should be accepted with no nodes"
+        "kill should be accepted by the relaxed daemon"
     );
 
     // EpmdGuard::drop cleans up.
@@ -270,6 +306,9 @@ fn poll_alive_detects_daemon_close() {
     let port = free_port();
     let daemon = match EpmdGuard::start(port) {
         Some(d) => d,
+        None if matrix_row_required() => {
+            panic!("epmd daemon failed to start for the selected OTP row");
+        }
         None => return,
     };
 
@@ -304,6 +343,7 @@ fn poll_alive_detects_daemon_close() {
     }
     assert!(!alive, "should report dead after daemon exit within budget");
 
-    // Drop guard already called; no double-kill issue because EpmdGuard::drop
-    // will attempt kill again and ignore the error.
+    // The daemon accepted the shutdown above; the guard is still alive
+    // until the end of this scope and then performs its cleanup (kill +
+    // wait on the owned daemon child).
 }
