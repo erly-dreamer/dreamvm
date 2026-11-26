@@ -109,6 +109,17 @@ impl IntRange {
             high: IntBound::PosInf,
         }
     }
+
+    /// Whether the interval is empty: concrete `low` greater than
+    /// concrete `high`. A reversed range contains no integers (OTP maps
+    /// reversed finite bounds to bottom, `erl_types.erl`), so it must
+    /// never become a leaf the lattice treats as inhabited.
+    pub(crate) fn is_empty_interval(&self) -> bool {
+        matches!(
+            (self.low, self.high),
+            (IntBound::Value(low), IntBound::Value(high)) if low > high
+        )
+    }
 }
 
 /// Map type shape: required entries, optional entries, and a catch-all

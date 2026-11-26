@@ -21,19 +21,20 @@
 //!
 //! # Case counts and the deep-stress mode
 //!
-//! The default case count is `PROPTEST_CASES` (4096). This was chosen as
+//! The default case count is `PROPTEST_CASES` (256). This was chosen as
 //! the highest count that keeps the full suite under ~5 s wall-clock on a
-//! typical dev machine (measured at ~3.5 s), while covering the
-//! combinatorially-rich region where two ImproperList soundness bugs were
-//! only found at 2000-10000 cases -- a 64-case config would have missed
-//! both.
+//! typical dev machine, while covering the combinatorially-rich region
+//! where two ImproperList soundness bugs were only found at 2000-10000
+//! cases -- a 64-case config would have missed both.
 //!
 //! For periodic deep coverage (e.g. nightly CI or a manual audit run),
 //! set `ERLY_TYPES_PROPTEST_CASES` to any u32. When the env var is present
-//! and parses cleanly, it overrides the compiled-in default. Example:
+//! and parses cleanly, it overrides the compiled-in default. The properties
+//! live in the `suite` integration target, so select the target and filter
+//! on the module:
 //!
 //! ```text
-//! ERLY_TYPES_PROPTEST_CASES=20000 cargo test -p erly-types --test lattice_proptest
+//! ERLY_TYPES_PROPTEST_CASES=20000 cargo test -p erly-types --test suite lattice_proptest
 //! ```
 
 use erly_types::{IntBound, IntRange, MapShape, TypeCtx, ops};

@@ -15,7 +15,9 @@ use crate::bdd::apply::{atom_top_kind, bdd_and, bdd_not};
 use crate::bdd::node::BddNode;
 use crate::bdd::order::{cmp_atom, cmp_int_bound};
 use crate::ctx::{Type, TypeCtx};
-use crate::kind::{AtomKind, ImproperListAtom, IntBound, IntRange, MapShape, NamedTypeArgs};
+use crate::kind::{
+    AtomKind, FloatLit, ImproperListAtom, IntBound, IntRange, MapShape, NamedTypeArgs,
+};
 
 /// Decide emptiness for a BDD-encoded type.
 ///
@@ -261,6 +263,11 @@ fn check_int_range_kind(line: &Line) -> bool {
     let mut positive_range: Option<IntRange> = None;
     for p in &line.positive {
         if let AtomKind::IntRange(r) = p {
+            // A reversed interval is the empty set: the contradiction is
+            // local to the operand, independent of the other positives.
+            if r.is_empty_interval() {
+                return true;
+            }
             positive_range = Some(match positive_range {
                 None => *r,
                 Some(acc) => match int_range_intersection(acc, *r) {
@@ -324,11 +331,16 @@ fn int_range_minus_negatives_is_empty(p: IntRange, negatives: &mut [IntRange]) -
 // ---------------------------------------------------------------------
 
 fn check_float_lit_kind(line: &Line) -> bool {
-    let mut positive_floats: Vec<f64> = Vec::new();
+    // Equality here must be the canonical `FloatLit` equality (bitwise,
+    // NaN-canonical), not raw `f64` comparison: the BDD distinguishes
+    // +0.0 from -0.0 as separate literals, so a line claiming both is a
+    // contradiction, and a line claiming +0.0 while excluding -0.0 is
+    // satisfiable by +0.0.
+    let mut positive_floats: Vec<FloatLit> = Vec::new();
     let mut has_float = false;
     for p in &line.positive {
         match p {
-            AtomKind::FloatLit(f) => positive_floats.push(f.0),
+            AtomKind::FloatLit(f) => positive_floats.push(*f),
             AtomKind::Float => has_float = true,
             _ => {}
         }
@@ -348,7 +360,7 @@ fn check_float_lit_kind(line: &Line) -> bool {
         && line
             .negative
             .iter()
-            .any(|n| matches!(n, AtomKind::FloatLit(f) if f.0 == *lit))
+            .any(|n| matches!(n, AtomKind::FloatLit(f) if f == lit))
     {
         return true;
     }
@@ -1955,6 +1967,37 @@ mod tests {
         assert!(line_is_empty(&ctx, &line, &HashMap::new(), None));
     }
 
+    /// A reversed (empty) interval in the positive set is a contradiction
+    /// on its own, even as the first and only positive operand.
+    #[test]
+    fn int_range_empty_interval_line_empty() {
+        let ctx = TypeCtx::new();
+        let reversed = || {
+            AtomKind::IntRange(IntRange {
+                low: IntBound::Value(5),
+                high: IntBound::Value(3),
+            })
+        };
+        let line = Line {
+            positive: vec![reversed()],
+            negative: vec![],
+        };
+        assert!(line_is_empty(&ctx, &line, &HashMap::new(), None));
+
+        // It also empties a line it shares with a well-formed range.
+        let mixed = Line {
+            positive: vec![
+                AtomKind::IntRange(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(2),
+                }),
+                reversed(),
+            ],
+            negative: vec![],
+        };
+        assert!(line_is_empty(&ctx, &mixed, &HashMap::new(), None));
+    }
+
     #[test]
     fn int_range_disjoint_lines_empty() {
         let ctx = TypeCtx::new();
@@ -1971,6 +2014,43 @@ mod tests {
             negative: vec![],
         };
         assert!(line_is_empty(&ctx, &line, &HashMap::new(), None));
+    }
+
+    /// Float literal comparisons on a line use the canonical `FloatLit`
+    /// equality, not raw `f64` comparison: the BDD distinguishes `+0.0`
+    /// from `-0.0` as separate literals.
+    #[test]
+    fn float_lit_signed_zero_lines() {
+        let ctx = TypeCtx::new();
+        let plus0 = || AtomKind::FloatLit(FloatLit(0.0));
+        let minus0 = || AtomKind::FloatLit(FloatLit(-0.0));
+
+        // Two distinct signed-zero positives are a contradiction: no value
+        // is both literal `+0.0` and literal `-0.0`.
+        let both = Line {
+            positive: vec![plus0(), minus0()],
+            negative: vec![],
+        };
+        assert!(line_is_empty(&ctx, &both, &HashMap::new(), None));
+
+        // Positive +0.0 excluding -0.0 is satisfiable: +0.0 itself.
+        let exclude_other_zero = Line {
+            positive: vec![plus0()],
+            negative: vec![minus0()],
+        };
+        assert!(!line_is_empty(
+            &ctx,
+            &exclude_other_zero,
+            &HashMap::new(),
+            None
+        ));
+
+        // Same literal on both sides is still a contradiction.
+        let exclude_self = Line {
+            positive: vec![plus0()],
+            negative: vec![plus0()],
+        };
+        assert!(line_is_empty(&ctx, &exclude_self, &HashMap::new(), None));
     }
 
     #[test]

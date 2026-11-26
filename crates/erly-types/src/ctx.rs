@@ -443,6 +443,17 @@ impl TypeCtx {
     /// The canonical "single positive atom" node `Branch { atom, any,
     /// none }`.
     pub(crate) fn positive_atom(&self, atom: AtomKind) -> Type {
+        // A reversed integer range is the empty set, not a rigid leaf:
+        // normalise to none() so every IntRange leaf is inhabited by
+        // construction. (OTP maps reversed finite bounds to bottom,
+        // `erl_types.erl::from_range`.) Without this the emptiness walk
+        // and the rigid-leaf subtype shortcut would both treat the
+        // value-less interval as a concrete integer type.
+        if let AtomKind::IntRange(range) = &atom
+            && range.is_empty_interval()
+        {
+            return FALSE;
+        }
         self.intern(BddNode::Branch {
             atom,
             if_in: TRUE,

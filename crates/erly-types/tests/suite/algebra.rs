@@ -777,3 +777,23 @@ fn function_any_arity_with_proper_range_still_constrains() {
          proper range must not be treated as top"
     );
 }
+
+/// A reversed integer range (`5..3`) contains no integers: OTP maps
+/// reversed finite bounds to bottom (`erl_types.erl`). The lattice must
+/// normalise it to `none()` at construction so the emptiness walk and the
+/// rigid-leaf subtype shortcut never treat it as an inhabited concrete
+/// integer type.
+#[test]
+fn a_reversed_integer_range_is_empty() {
+    let ctx = TypeCtx::new();
+    let reversed = ctx.int_range(IntRange {
+        low: IntBound::Value(5),
+        high: IntBound::Value(3),
+    });
+    assert!(ops::is_empty(&ctx, reversed), "5..3 has no inhabitants");
+    assert_eq!(reversed, ctx.none(), "reversed range normalises to none()");
+    // `none()` is a subtype of everything, so the rigid-leaf shortcut no
+    // longer mis-classes the empty interval as a rigid concrete kind.
+    assert!(ops::is_subtype(&ctx, reversed, ctx.atom_any()));
+    assert!(ops::is_subtype(&ctx, reversed, ctx.integer()));
+}

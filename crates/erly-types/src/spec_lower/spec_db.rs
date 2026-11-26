@@ -329,10 +329,21 @@ fn lower_clause(ctx: &TypeCtx, clause: &FunctionType, local: &LocalScope) -> Low
             // `B` linking domain/element/result, not the lossy
             // `(fun((any()) -> any()), [any()]) -> [any()]`. Substituting a
             // non-top bound (`X :: integer()`) still happens: there the var
-            // *is* an alias for that concrete type.
-            if bound_ty != ctx.any() {
-                map.insert(id, bound_ty);
+            // *is* an alias for that concrete type. (Intersecting with the
+            // top type is the identity operation, so skipping top bounds is
+            // consistent with the narrowing below.)
+            if bound_ty == ctx.any() {
+                continue;
             }
+            // OTP admits several bounds for the same variable in one clause
+            // (`erl_parse.yrl` constraint lists; `dialyzer_contracts`
+            // intersects them by name), so a second bound narrows the
+            // first instead of replacing it.
+            let narrowed = match map.get(&id) {
+                Some(prev) => crate::ops::inf(ctx, *prev, bound_ty),
+                None => bound_ty,
+            };
+            map.insert(id, narrowed);
         }
     }
 
@@ -667,6 +678,79 @@ mod tests {
         assert!(is_subtype(&ctx, ctx.integer(), clause.args[0]));
         assert!(is_subtype(&ctx, clause.ret, ctx.integer()));
         assert!(is_subtype(&ctx, ctx.integer(), clause.ret));
+    }
+
+    /// Several bounds on the same variable in one clause are OTP-legal
+    /// (`erl_parse.yrl` constraint lists), and `dialyzer_contracts`
+    /// intersects them by name. The lowered signature must narrow to the
+    /// intersection regardless of the order the constraints appear in.
+    #[test]
+    fn two_bounds_on_the_same_var_intersect() {
+        let ctx = TypeCtx::new();
+        let range = |lo: i64, hi: i64| TypeExpr::Range {
+            low: Box::new(TypeExpr::Integer {
+                value: lo,
+                anno: Anno::default(),
+            }),
+            high: Box::new(TypeExpr::Integer {
+                value: hi,
+                anno: Anno::default(),
+            }),
+            anno: Anno::default(),
+        };
+        let expected = ctx.int_range(crate::IntRange {
+            low: crate::IntBound::Value(3),
+            high: crate::IntBound::Value(5),
+        });
+
+        // -spec k(T) -> T when T :: 1..5, T :: 3..10.
+        let db = build(vec![spec_form_when(
+            "k",
+            vec![var("T")],
+            var("T"),
+            vec![constraint("T", range(1, 5)), constraint("T", range(3, 10))],
+        )]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "k", 1).clauses[0];
+        assert!(
+            is_subtype(&ctx, clause.args[0], expected)
+                && is_subtype(&ctx, expected, clause.args[0]),
+            "the two bounds must narrow to 3..5, not let the last one win"
+        );
+        assert!(is_subtype(&ctx, clause.ret, expected) && is_subtype(&ctx, expected, clause.ret));
+
+        // ... and the same clause written in the other order.
+        let db = build(vec![spec_form_when(
+            "k",
+            vec![var("T")],
+            var("T"),
+            vec![constraint("T", range(3, 10)), constraint("T", range(1, 5))],
+        )]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "k", 1).clauses[0];
+        assert!(
+            is_subtype(&ctx, clause.args[0], expected)
+                && is_subtype(&ctx, expected, clause.args[0]),
+            "constraint order must not change the bound"
+        );
+
+        // A top bound mixed in is the identity on the intersection.
+        let db = build(vec![spec_form_when(
+            "k",
+            vec![var("T")],
+            var("T"),
+            vec![
+                constraint("T", range(3, 10)),
+                constraint("T", builtin("term")),
+                constraint("T", range(1, 5)),
+            ],
+        )]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "k", 1).clauses[0];
+        assert!(
+            is_subtype(&ctx, clause.args[0], expected)
+                && is_subtype(&ctx, expected, clause.args[0])
+        );
     }
 
     #[test]
