@@ -62,7 +62,12 @@ async fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeClient<DistConnec
     }
 }
 
-/// Connect, exercise every public method per the DoD.
+/// Connect to a live OTP peer and exercise the ready-peer read paths:
+/// running/loaded application listings, both `which_applications` timeout
+/// forms, environment and key reads, a negative pid lookup, then close
+/// and observe the driver's clean shutdown. Mutation verbs
+/// (load/unload/start/stop and env writes) are covered by the immutable
+/// reply oracle in `tests/suite/app_runtime/oracle.rs`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_runtime_tokio_live_against_real_otp() {
     let Some(fixture) = crate::shared_default_fixture() else {
@@ -106,7 +111,11 @@ async fn app_runtime_tokio_live_against_real_otp() {
         "stdlib should be in loaded_applications"
     );
 
-    // -- which_applications_with_timeout(Millis(5000)) -> contains kernel --
+    // -- which_applications_with_timeout: ready-reply smoke for both
+    //    timeout forms. The peer is ready, so these pin the successful
+    //    round trip (the finite argument's wire encoding is pinned in
+    //    tests/suite/app_runtime/encoding.rs); expiry behaviour belongs
+    //    to the application controller's own gen_server timeout.
     let apps_millis = live
         .which_applications_with_timeout(AppTimeout::Millis(5000))
         .await
@@ -159,21 +168,27 @@ async fn app_runtime_tokio_live_against_real_otp() {
         "kernel vsn should start with a digit, got: {vsn}"
     );
 
-    // -- maxP / maxT typed-key probe. The kernel `.app` file declares
-    //    `{maxT, infinity}`. If the wire-atom case slips back to
-    //    `max_t`, the value lands in `AppKeys::other` instead of the
-    //    typed field, and this assert catches it.
+    // -- maxP / maxT typed-key probe. kernel.app declares neither key,
+    //    so the application controller supplies its defaults: both
+    //    resolve to `infinity` (`application_controller.erl`: `MaxP =
+    //    get_opt(maxP, Opts, infinity)`, same for `maxT`) and
+    //    `get_all_key` projects both keys unconditionally. If the
+    //    wire-atom case slips back to `max_t`, the value lands in
+    //    `AppKeys::other` instead of the typed field, and these asserts
+    //    catch it.
+    eprintln!("kernel maxP: {:?}", keys.max_p);
     eprintln!("kernel maxT: {:?}", keys.max_t);
-    let max_t = keys
-        .max_t
-        .as_ref()
-        .expect("kernel maxT should be present and typed");
-    assert!(
-        matches!(
-            max_t,
-            IntegerOrInfinity::Infinity | IntegerOrInfinity::Integer(_)
-        ),
-        "kernel maxT should decode to IntegerOrInfinity, got {max_t:?}"
+    assert_eq!(
+        keys.max_p.as_ref(),
+        Some(&IntegerOrInfinity::Infinity),
+        "kernel maxP should default to infinity, got {:?}",
+        keys.max_p
+    );
+    assert_eq!(
+        keys.max_t.as_ref(),
+        Some(&IntegerOrInfinity::Infinity),
+        "kernel maxT should default to infinity, got {:?}",
+        keys.max_t
     );
     assert!(
         !keys
@@ -190,16 +205,22 @@ async fn app_runtime_tokio_live_against_real_otp() {
         .expect("get_all_key(no_such_app)");
     assert!(missing.is_none(), "non-existent app should return None");
 
-    // -- get_key(kernel, Vsn) -> Some(String(_)) --
+    // -- get_key(kernel, Vsn) -> Some(String(_)) agreeing with
+    //    get_all_key's vsn. Both routes read the same loaded-application
+    //    record field (`application_controller.erl get_all_key/1`), so
+    //    the versions must agree.
     let vsn_val = live
         .get_key(Atom::known("kernel"), ApplicationKey::Vsn)
         .await
         .expect("get_key(kernel, Vsn)");
     let vsn_val = vsn_val.expect("Vsn should be present for kernel");
     eprintln!("get_key kernel vsn: {vsn_val:?}");
-    assert!(
-        matches!(vsn_val, ApplicationKeyValue::String(_)),
-        "expected String for Vsn, got {vsn_val:?}"
+    let ApplicationKeyValue::String(single_vsn) = vsn_val else {
+        panic!("expected String for Vsn, got {vsn_val:?}");
+    };
+    assert_eq!(
+        single_vsn, vsn,
+        "get_key(kernel, Vsn) disagrees with get_all_key(kernel) vsn"
     );
 
     // -- get_key(stdlib, Applications) -> Some(AtomList(_)) containing kernel.
@@ -231,25 +252,30 @@ async fn app_runtime_tokio_live_against_real_otp() {
         .expect("get_key(no_such_app, Vsn)");
     assert!(missing_key.is_none(), "non-existent app key should be None");
 
-    // -- get_application(<bogus pid>) -> Ok(None) --
-    // Construct a pid with the peer's node atom and a process number that
-    // almost certainly doesn't belong to any application (process 0 on the
-    // peer doesn't exist as a real process, so the BIF returns `undefined`).
+    // -- get_application(<0.0.0>, the peer's init process) -> Ok(None) --
+    // `<0.0.0>` is live: it is the peer's `init` process (verified on the
+    // pinned OTP 29.1.2 via `whereis(init)`). It belongs to no
+    // application -- `init` runs outside every application master -- so
+    // `application:get_application/1` returns `undefined`, which decodes
+    // to `None`. The pid carries the peer's negotiated creation (read
+    // from the wire during the handshake, exposed by `peer()`) so it
+    // decodes against the current incarnation.
     let peer_atom = Atom::from_utf8(fixture.peer_node_name().as_str().as_bytes())
         .expect("peer node name fits OTP atom cap");
-    let bogus_pid = Pid::new(
-        peer_atom, 0, // process number
-        0, // serial
-        1, // creation
+    let init_pid = Pid::new(
+        peer_atom,
+        0,                    // process number
+        0,                    // serial
+        live.peer().creation, // negotiated peer incarnation
     );
-    let app_of_pid = live
-        .get_application(PidOrModule::Pid(bogus_pid))
+    let app_of_init = live
+        .get_application(PidOrModule::Pid(init_pid))
         .await
-        .expect("get_application(bogus_pid)");
-    eprintln!("get_application(bogus_pid): {app_of_pid:?}");
+        .expect("get_application(init_pid)");
+    eprintln!("get_application(<0.0.0> init): {app_of_init:?}");
     assert!(
-        app_of_pid.is_none(),
-        "bogus pid should return None from get_application"
+        app_of_init.is_none(),
+        "init (<0.0.0>) belongs to no application; get_application should return None"
     );
 
     let shutdown = live.close().await;

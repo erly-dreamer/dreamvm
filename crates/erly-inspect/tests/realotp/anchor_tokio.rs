@@ -149,8 +149,9 @@ fn ets_table_exists(fixture: &OtpFixture, table_name: Atom) -> bool {
 // Scenario 1: DeleteEtsTable fires on disconnect
 // ---------------------------------------------------------------------------
 
-/// Install an anchor with `DeleteEtsTable`; drop the async client (closing
-/// the dist channel); reconnect; assert the table is gone.
+/// Install an anchor with `DeleteEtsTable`; explicitly close the async
+/// client (graceful driver shutdown that closes the dist channel);
+/// probe until the table is gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_ets_table_fires_on_async_disconnect() {
     let _guard = SERIAL_LOCK.lock().await;
@@ -188,9 +189,15 @@ async fn delete_ets_table_fires_on_async_disconnect() {
         .await
         .expect("install anchor");
 
-    // Drop the client: closes the driver task -> closes the TCP connection
-    // -> delivers `{nodedown, _}` to the anchor process -> runs `ets:delete`.
-    client.close().await;
+    // Explicit close: sends the shutdown command, joins the driver task,
+    // and closes the TCP connection -> delivers `{nodedown, _}` to the
+    // anchor process -> runs `ets:delete`. The shutdown result also
+    // witnesses the driver task exiting cleanly.
+    let shutdown = client.close().await;
+    assert!(
+        shutdown.clean,
+        "async anchor driver should shut down cleanly"
+    );
 
     // Poll until the table is deleted or the budget expires.
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -228,6 +235,13 @@ async fn cleanup_now_runs_actions_synchronously() {
     assert!(
         fixture.wait_for_registered_name("erly_anchor_tokio_owner2", Duration::from_secs(10)),
         "eval did not complete"
+    );
+
+    // Establish the table's presence independently of the anchor's own
+    // install acknowledgement, mirroring the blocking cleanup fixture.
+    assert!(
+        ets_table_exists(&fixture, table_name.clone()),
+        "table should exist after fixture startup"
     );
 
     let local_node = fixture.local_identity("anchorasynclocal2").node_name;

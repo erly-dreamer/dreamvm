@@ -20,8 +20,11 @@ use erly_symbols::Atom;
 /// `Session::probe`: under load, BEAM's `net_kernel` accepts handshakes
 /// a beat before the dist control plane is fully stable; the first RPC
 /// can see `Status::Unknown`. `connect_live_with_retry` retries the
-/// whole `connect + probe` sequence until probe returns Ready, giving
-/// every caller a stable transport.
+/// whole `connect + probe` sequence -- `NodeDown` and `Timeout` are
+/// retryable, any other probe error is fatal -- until one probe
+/// round-trips a `node/0` reply or the budget elapses. The returned
+/// pair has therefore completed a single readiness probe; that is a
+/// warm-handshake witness, not a stability guarantee for later calls.
 ///
 /// Returns the `(DistConnection, Rpc)` pair ready for `Session::new`.
 fn warmed_dist_session(
