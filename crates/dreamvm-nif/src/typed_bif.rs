@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::term_ops::alloc_tuple_in_heap;
-use dreamvm_core_bif::yielding::{await_dirty_bif_ret, trap_to};
+use dreamvm_core_bif::yielding::{ExcClass, await_dirty_bif_ret, raise_cold_raw, trap_to};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_heap::TurnRead;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
@@ -216,6 +216,48 @@ pub enum DirtyTypedOutcome {
     Err(BifErr),
 }
 
+/// Internal worker completion transport, keeping caught native panics distinct
+/// from user-returned `BifErr` outcomes without expanding [`DirtyTypedOutcome`].
+enum DirtyWorkerResult {
+    Outcome(DirtyTypedOutcome),
+    Panic,
+}
+
+/// Disposes of a caught panic payload without unwinding even when the
+/// payload's own `Drop` (or a nested panic payload's `Drop`) panics.
+fn dispose_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || drop(payload)))
+        && let Err(tertiary) = catch_unwind(AssertUnwindSafe(move || drop(secondary)))
+    {
+        std::mem::forget(tertiary);
+    }
+}
+
+/// Runs `f` inside a panic boundary, disposing of any caught payload without
+/// allowing secondary destructors to unwind.
+fn catch_and_discard(f: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+        dispose_panic_payload(payload);
+    }
+}
+
+/// Invokes a dirty worker closure inside a contained panic boundary and
+/// disposes of any caught panic payload before returning a terminal result.
+fn run_dirty_worker_contained(
+    worker: TypedDirtyWorkerFn,
+    slabs: &[DetachedTermSlab],
+    atoms: &Arc<AtomTable>,
+    resources: &Arc<SharedColdResourceTable>,
+) -> DirtyWorkerResult {
+    match catch_unwind(AssertUnwindSafe(|| worker(slabs, atoms, resources))) {
+        Ok(out) => DirtyWorkerResult::Outcome(out),
+        Err(payload) => {
+            dispose_panic_payload(payload);
+            DirtyWorkerResult::Panic
+        }
+    }
+}
+
 fn encode_dirty_value_to_slab<T: BeamEncode>(
     val: &T,
     atoms: &Arc<AtomTable>,
@@ -315,50 +357,80 @@ pub fn decode_dirty_slab_arg<T: for<'a> BeamDecode<'a>>(
 
 enum DirtyCallSlot {
     Running,
-    Finished(DirtyTypedOutcome),
+    Finished(DirtyWorkerResult),
 }
 
 struct RegisteredDirtyVm {
     atoms: Arc<AtomTable>,
     resources: Arc<SharedColdResourceTable>,
     wake: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
-    in_flight: Mutex<HashMap<(RawWord, u64), DirtyCallSlot>>,
+    in_flight: Mutex<HashMap<RawWord, HashMap<u64, DirtyCallSlot>>>,
 }
 
 static DIRTY_VM_WAKERS: LazyLock<Mutex<HashMap<usize, Arc<RegisteredDirtyVm>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Removes one job slot for `pid`, pruning the per-pid map when it empties.
+fn take_dirty_job_slot(vm: &RegisteredDirtyVm, pid: RawWord, job_id: u64) -> Option<DirtyCallSlot> {
+    let mut map = vm
+        .in_flight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let taken = map.get_mut(&pid).and_then(|slots| slots.remove(&job_id));
+    if map.get(&pid).is_some_and(HashMap::is_empty) {
+        map.remove(&pid);
+    }
+    taken
+}
+
 /// RAII guard unregistering a VM's dirty `#[bif(typed)]` waker on teardown.
 pub struct DirtyBifWakerGuard {
     resources_key: usize,
+    entry: Arc<RegisteredDirtyVm>,
 }
 
 impl Drop for DirtyBifWakerGuard {
     fn drop(&mut self) {
-        let removed = DIRTY_VM_WAKERS
+        // Retire only the registration this guard owns.
+        let removed = {
+            let mut wakers = DIRTY_VM_WAKERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match wakers
+                .get(&self.resources_key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.entry))
+            {
+                true => wakers.remove(&self.resources_key),
+                false => None,
+            }
+        };
+        let vm = removed.unwrap_or_else(|| Arc::clone(&self.entry));
+        let drained: Vec<DirtyCallSlot> = vm
+            .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.resources_key);
-        if let Some(vm) = removed {
-            let drained: Vec<DirtyCallSlot> = vm
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .drain()
-                .map(|(_, slot)| slot)
-                .collect();
-            if !drained.is_empty() {
-                let _caught = CaughtDispatch::new();
-                drop(drained);
-                let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
-                    &vm.resources,
-                );
-            }
+            .drain()
+            .flat_map(|(_, mut slots)| slots.drain().map(|(_, slot)| slot).collect::<Vec<_>>())
+            .collect();
+        if !drained.is_empty() {
+            let _caught = CaughtDispatch::new();
+            // A panicking resource `Drop` inside a retired slot must not skip
+            // the finalizer sweep or unwind out of this guard.
+            catch_and_discard(move || drop(drained));
+            let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
+                &vm.resources,
+            );
         }
     }
 }
 
 /// Register a per-VM `dirty_done` signal waker keyed by `resources.table_id()`.
+///
+/// # Panics
+///
+/// Panics if a live registration already exists for `resources_key`, leaving
+/// the existing registration intact so parked continuations cannot lose their
+/// in-flight result table.
 #[must_use]
 pub fn register_dirty_bif_waker(
     resources_key: usize,
@@ -372,11 +444,26 @@ pub fn register_dirty_bif_waker(
         wake,
         in_flight: Mutex::new(HashMap::new()),
     });
-    DIRTY_VM_WAKERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(resources_key, entry);
-    DirtyBifWakerGuard { resources_key }
+    let already_live = {
+        let mut wakers = DIRTY_VM_WAKERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match wakers.entry(resources_key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Arc::clone(&entry));
+                false
+            }
+            std::collections::hash_map::Entry::Occupied(_) => true,
+        }
+    };
+    assert!(
+        !already_live,
+        "dirty typed BIF waker already registered for resource table {resources_key}"
+    );
+    DirtyBifWakerGuard {
+        resources_key,
+        entry,
+    }
 }
 
 /// Clean up any in-flight or completed dirty `#[bif(typed)]` call slots belonging to
@@ -391,26 +478,18 @@ pub fn on_actor_exit_dirty_bif(resources_key: usize, dead_pid: RawWord) {
     let Some(vm) = vm_opt else {
         return;
     };
-    let mut extracted = Vec::new();
-    {
-        let mut map = vm
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dead_keys: Vec<(RawWord, u64)> = map
-            .keys()
-            .filter(|(pid, _)| *pid == dead_pid)
-            .copied()
-            .collect();
-        for k in dead_keys {
-            if let Some(slot) = map.remove(&k) {
-                extracted.push(slot);
-            }
-        }
-    }
+    // Only the exiting actor's own call slots are touched; unrelated in-flight
+    // work elsewhere in the VM is neither scanned nor removed.
+    let extracted: Vec<DirtyCallSlot> = vm
+        .in_flight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&dead_pid)
+        .map(|slots| slots.into_values().collect())
+        .unwrap_or_default();
     if !extracted.is_empty() {
         let _caught = CaughtDispatch::new();
-        drop(extracted);
+        catch_and_discard(move || drop(extracted));
     }
 }
 
@@ -427,30 +506,71 @@ pub fn in_flight_dirty_bif_count(resources_key: usize) -> usize {
         vm.in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+            .values()
+            .map(HashMap::len)
+            .sum()
     })
 }
 
+/// Hard bound on queued, not-yet-started jobs per typed dirty worker pool.
+///
+/// Bounds retained detached-argument closures when callers queue faster than
+/// workers drain or exit while parked.
+const MAX_DIRTY_POOL_PENDING: usize = 1_024;
+
 type DirtyJob = Box<dyn FnOnce() + Send + 'static>;
 
+#[derive(Default)]
+struct DirtyPoolQueue {
+    jobs: VecDeque<DirtyJob>,
+    shutdown: bool,
+}
+
 struct DirtyPoolState {
-    queue: Mutex<VecDeque<DirtyJob>>,
+    queue: Mutex<DirtyPoolQueue>,
     ready: Condvar,
+    max_pending: usize,
 }
 
 struct DirtyPool {
     state: Arc<DirtyPoolState>,
+    #[cfg(test)]
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl Drop for DirtyPool {
+    fn drop(&mut self) {
+        {
+            let mut q = self
+                .state
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.shutdown = true;
+            q.jobs.clear();
+        }
+        self.state.ready.notify_all();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl DirtyPool {
-    fn new(prefix: &'static str, workers: usize) -> Self {
+    fn new(prefix: &'static str, workers: usize, max_pending: usize) -> Self {
         let state = Arc::new(DirtyPoolState {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(DirtyPoolQueue::default()),
             ready: Condvar::new(),
+            max_pending,
         });
+        // Startup owns its workers until the whole pool is established, so a
+        // partial spawn failure can retire the started workers instead of
+        // leaking them into the process.
+        let mut handles = Vec::with_capacity(workers);
         for idx in 0..workers {
             let st = Arc::clone(&state);
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name(format!("{prefix}-{idx}"))
                 .spawn(move || {
                     loop {
@@ -459,33 +579,63 @@ impl DirtyPool {
                                 .queue
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            while q.is_empty() {
-                                q = st
-                                    .ready
-                                    .wait(q)
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            loop {
+                                if q.shutdown {
+                                    return;
+                                }
+                                match q.jobs.pop_front() {
+                                    Some(job) => break job,
+                                    None => {
+                                        q = st
+                                            .ready
+                                            .wait(q)
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    }
+                                }
                             }
-                            q.pop_front()
                         };
-                        if let Some(job) = job {
-                            let _ = catch_unwind(AssertUnwindSafe(job));
-                        }
+                        catch_and_discard(job);
                     }
-                })
-                .expect("spawning typed dirty BIF worker succeeded");
+                });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    {
+                        let mut q = state
+                            .queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        q.shutdown = true;
+                    }
+                    state.ready.notify_all();
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    panic!("spawning typed dirty BIF worker failed");
+                }
+            }
         }
-        Self { state }
+        Self {
+            state,
+            #[cfg(test)]
+            handles,
+        }
     }
 
-    fn submit(&self, job: DirtyJob) {
+    fn try_submit(&self, job: DirtyJob) -> Result<(), DirtyJob> {
         let mut q = self
             .state
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.push_back(job);
+        if q.shutdown || q.jobs.len() >= self.state.max_pending {
+            drop(q);
+            return Err(job);
+        }
+        q.jobs.push_back(job);
         drop(q);
         self.state.ready.notify_one();
+        Ok(())
     }
 }
 
@@ -499,11 +649,10 @@ fn pool_for(schedule: TypedDirtySchedule) -> &'static DirtyPool {
                 .map(core::num::NonZeroUsize::get)
                 .unwrap_or(4)
                 .clamp(1, 64);
-            DirtyPool::new("dream-typed-dirty-cpu", n)
+            DirtyPool::new("dream-typed-dirty-cpu", n, MAX_DIRTY_POOL_PENDING)
         }),
-        TypedDirtySchedule::Io => {
-            TYPED_DIRTY_IO.get_or_init(|| DirtyPool::new("dream-typed-dirty-io", 16))
-        }
+        TypedDirtySchedule::Io => TYPED_DIRTY_IO
+            .get_or_init(|| DirtyPool::new("dream-typed-dirty-io", 16, MAX_DIRTY_POOL_PENDING)),
     }
 }
 
@@ -570,6 +719,14 @@ fn dirty_typed_park_await_slot<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
+    dirty_typed_park_await_slot_with_pool(env, args, pool_for)
+}
+
+fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    select_pool: impl FnOnce(TypedDirtySchedule) -> &'p DirtyPool,
+) -> BifRet<'call> {
     if args.len() != 3 {
         return BifRet::err(BifErr::BadArity);
     }
@@ -593,22 +750,34 @@ fn dirty_typed_park_await_slot<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArg);
     };
 
-    let key = (env.self_pid, job_id);
+    let key_pid = env.self_pid;
     let ready_outcome = {
         let mut map = vm
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match map.remove(&key) {
-            Some(DirtyCallSlot::Finished(out)) => Some(out),
-            Some(DirtyCallSlot::Running) => {
-                map.insert(key, DirtyCallSlot::Running);
-                return await_dirty_bif_ret();
+        if let Some(slots) = map.get_mut(&key_pid) {
+            match slots.get(&job_id) {
+                Some(DirtyCallSlot::Running) => return await_dirty_bif_ret(),
+                Some(DirtyCallSlot::Finished(_)) => {
+                    let Some(DirtyCallSlot::Finished(out)) = slots.remove(&job_id) else {
+                        unreachable!();
+                    };
+                    if slots.is_empty() {
+                        map.remove(&key_pid);
+                    }
+                    Some(out)
+                }
+                None => {
+                    slots.insert(job_id, DirtyCallSlot::Running);
+                    None
+                }
             }
-            None => {
-                map.insert(key, DirtyCallSlot::Running);
-                None
-            }
+        } else {
+            map.entry(key_pid)
+                .or_default()
+                .insert(job_id, DirtyCallSlot::Running);
+            None
         }
     };
 
@@ -635,20 +804,14 @@ fn dirty_typed_park_await_slot<'ctx, 'call, 'vm>(
                 Some(tail.get(1..1 + arity)?.to_vec())
             });
         let Some(elem_words) = elem_words else {
-            vm.in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
+            take_dirty_job_slot(&vm, key_pid, job_id);
             return BifRet::err(BifErr::BadArg);
         };
         for raw in elem_words {
             match DetachedTermSlab::from_heap(&env.ctx.heap, raw) {
                 Ok(s) => slabs.push(s),
                 Err(_) => {
-                    vm.in_flight
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&key);
+                    take_dirty_job_slot(&vm, key_pid, job_id);
                     return BifRet::err(BifErr::SystemLimit);
                 }
             }
@@ -657,47 +820,70 @@ fn dirty_typed_park_await_slot<'ctx, 'call, 'vm>(
 
     let caller = env.self_pid;
     let worker = entry.worker;
-    pool_for(entry.schedule).submit(Box::new(move || {
+    let vm_bg = Arc::clone(&vm);
+    if let Err(refused_job) = select_pool(entry.schedule).try_submit(Box::new(move || {
         let _caught = CaughtDispatch::new();
-        let outcome = match catch_unwind(AssertUnwindSafe(|| {
-            worker(&slabs, &vm.atoms, &vm.resources)
-        })) {
-            Ok(out) => out,
-            Err(_) => DirtyTypedOutcome::Err(BifErr::BadArg),
-        };
-        let unclaimed = {
-            let mut map = vm
+        let still_running = {
+            let map = vm_bg
                 .in_flight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(slot @ DirtyCallSlot::Running) = map.get_mut(&key) {
-                *slot = DirtyCallSlot::Finished(outcome);
-                None
-            } else {
-                Some(outcome)
-            }
+            matches!(
+                map.get(&caller).and_then(|slots| slots.get(&job_id)),
+                Some(DirtyCallSlot::Running)
+            )
         };
-        if let Some(dropped_out) = unclaimed {
-            drop(dropped_out);
+        if !still_running {
+            catch_and_discard(move || drop(slabs));
             let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
-                &vm.resources,
+                &vm_bg.resources,
             );
             return;
         }
-        if !(vm.wake)(caller) {
-            let orphan = vm
+        let outcome = run_dirty_worker_contained(worker, &slabs, &vm_bg.atoms, &vm_bg.resources);
+        let unclaimed = {
+            let mut map = vm_bg
                 .in_flight
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match map
+                .get_mut(&caller)
+                .and_then(|slots| slots.get_mut(&job_id))
+            {
+                Some(slot @ DirtyCallSlot::Running) => {
+                    *slot = DirtyCallSlot::Finished(outcome);
+                    None
+                }
+                _ => Some(outcome),
+            }
+        };
+        if let Some(dropped_out) = unclaimed {
+            // The caller already took its outcome or left; retiring the
+            // orphaned result must survive a panicking resource `Drop` so the
+            // slot retirement below always completes.
+            catch_and_discard(move || drop(dropped_out));
+            catch_and_discard(move || drop(slabs));
+            let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
+                &vm_bg.resources,
+            );
+            return;
+        }
+        if !(vm_bg.wake)(caller) {
+            let orphan = take_dirty_job_slot(&vm_bg, caller, job_id);
             if let Some(orphan_slot) = orphan {
-                drop(orphan_slot);
+                catch_and_discard(move || drop(orphan_slot));
                 let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
-                    &vm.resources,
+                    &vm_bg.resources,
                 );
             }
         }
-    }));
+        catch_and_discard(move || drop(slabs));
+    })) {
+        take_dirty_job_slot(&vm, key_pid, job_id);
+        let _caught = CaughtDispatch::new();
+        catch_and_discard(move || drop(refused_job));
+        return BifRet::err(BifErr::SystemLimit);
+    }
     await_dirty_bif_ret()
 }
 
@@ -741,20 +927,35 @@ pub fn run_typed_dirty_bif<'ctx, 'call, 'vm>(
     if has_vm_waker && env.self_pid.as_pid().is_some() {
         // Side-effect-free export trap into `__dreamvm_dirty_typed_park:await_slot/3`,
         // safe even if Cranelift's fast BIF probe runs before the general call path.
+        // Both identities travel as small immediates, so publish them in the
+        // checked signed immediate domain rather than an unchecked cast.
         let job_id = next_dirty_job_id();
+        let (Some(callsite_id), Some(job_id)) = (
+            i64::try_from(callsite_id)
+                .ok()
+                .and_then(RawWord::try_from_i64),
+            i64::try_from(job_id).ok().and_then(RawWord::try_from_i64),
+        ) else {
+            return BifRet::err(BifErr::SystemLimit);
+        };
         let raw_args: Vec<RawWord> = args.iter().map(|v| v.raw()).collect();
         let built_tup = alloc_tuple_in_heap(&mut env.ctx.heap, &raw_args);
         return trap_to(
             DIRTY_TYPED_PARK_MOD,
             DIRTY_TYPED_PARK_FUN,
-            &[
-                RawWord::small(callsite_id as i64),
-                RawWord::small(job_id as i64),
-                built_tup,
-            ],
+            &[callsite_id, job_id, built_tup],
         );
     }
 
+    run_typed_dirty_bif_standalone_on(env, args, entry, pool_for(entry.schedule))
+}
+
+fn run_typed_dirty_bif_standalone_on<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    entry: DirtyCallsiteEntry,
+    pool: &DirtyPool,
+) -> BifRet<'call> {
     // Standalone / stepped-simulation (`dreamvm::CoreVm` / `SimCluster`) fallback:
     // detach args into `SPACE_DETACHED`, preserve `FrozenAtomBase` + dynamic delta atoms
     // + `NodeIdentityTable` + `SharedColdResourceTable`, run on the dirty pool thread,
@@ -771,20 +972,22 @@ pub fn run_typed_dirty_bif<'ctx, 'call, 'vm>(
     let atoms_bg = Arc::clone(&atoms_arc);
     let res_bg = Arc::clone(&res_arc);
     let worker = entry.worker;
-    let pair = Arc::new((Mutex::new(None::<DirtyTypedOutcome>), Condvar::new()));
+    let pair = Arc::new((Mutex::new(None::<DirtyWorkerResult>), Condvar::new()));
     let pair_bg = Arc::clone(&pair);
-    pool_for(entry.schedule).submit(Box::new(move || {
+    if let Err(refused_job) = pool.try_submit(Box::new(move || {
         let _caught = CaughtDispatch::new();
-        let outcome = match catch_unwind(AssertUnwindSafe(|| worker(&slabs, &atoms_bg, &res_bg))) {
-            Ok(out) => out,
-            Err(_) => DirtyTypedOutcome::Err(BifErr::BadArg),
-        };
+        let outcome = run_dirty_worker_contained(worker, &slabs, &atoms_bg, &res_bg);
         *pair_bg
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
         pair_bg.1.notify_one();
-    }));
+        catch_and_discard(move || drop(slabs));
+    })) {
+        let _caught = CaughtDispatch::new();
+        catch_and_discard(move || drop(refused_job));
+        return BifRet::err(BifErr::SystemLimit);
+    }
 
     let mut guard = pair
         .0
@@ -826,13 +1029,13 @@ fn copy_atom_table_for_standalone(src: &AtomTable) -> Arc<AtomTable> {
 }
 
 fn materialize_dirty_outcome<'call>(
-    outcome: DirtyTypedOutcome,
+    outcome: DirtyWorkerResult,
     src_atoms: &AtomTable,
     src_resources: &SharedColdResourceTable,
     env: &mut CoreBifEnv<'_, 'call, '_>,
 ) -> BifRet<'call> {
     match outcome {
-        DirtyTypedOutcome::Value(slab) => {
+        DirtyWorkerResult::Outcome(DirtyTypedOutcome::Value(slab)) => {
             let local_info = env.atoms.node_table().and_then(NodeIdentityTable::local);
             let mut sink =
                 BifCtxSink::new(env.ctx, env.atoms).with_shared_cold_table(env.resources);
@@ -847,6 +1050,517 @@ fn materialize_dirty_outcome<'call>(
                 Err(err) => BifRet::err(err.into_bif_err()),
             }
         }
-        DirtyTypedOutcome::Err(err) => BifRet::err(err),
+        DirtyWorkerResult::Outcome(DirtyTypedOutcome::Err(err)) => BifRet::err(err),
+        DirtyWorkerResult::Panic => raise_cold_raw(
+            ExcClass::Error,
+            RawWord::atom(env.atoms.intern("rust_panic")),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_bif::RegionOwnerBifExt;
+    use dreamvm_core_bif::registry::{CoreBifEnv, fallback_ets_registry};
+    use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
+    use dreamvm_core_heap::region::RegionOwner;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn test_waker() -> Arc<dyn Fn(RawWord) -> bool + Send + Sync> {
+        Arc::new(|_pid| false)
+    }
+
+    fn make_env_with_resources<'ctx, 'call, 'vm>(
+        ctx: &'ctx mut dreamvm_core_bif::BifCtx<'call>,
+        self_pid: RawWord,
+        atoms: &'vm AtomTable,
+        resources: &'vm SharedColdResourceTable,
+    ) -> CoreBifEnv<'ctx, 'call, 'vm> {
+        let mut env = CoreBifEnv::with_defaults(ctx, self_pid, atoms, fallback_ets_registry());
+        env.resources = resources;
+        env
+    }
+
+    #[test]
+    fn dirty_waker_refuses_replacement_while_live_and_preserves_parked_result() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counting_worker(
+            _slabs: &[DetachedTermSlab],
+            _atoms: &Arc<AtomTable>,
+            _resources: &Arc<SharedColdResourceTable>,
+        ) -> DirtyTypedOutcome {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            DirtyTypedOutcome::Err(BifErr::BadArg)
+        }
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = Arc::new(SharedColdResourceTable::new());
+        let key = resources.table_id();
+        let callsite = register_dirty_callsite(TypedDirtySchedule::Cpu, 0, counting_worker);
+
+        let guard_a = register_dirty_bif_waker(
+            key,
+            Arc::clone(&atoms),
+            Arc::clone(&resources),
+            test_waker(),
+        );
+        let entry_a = DIRTY_VM_WAKERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .expect("first registration");
+        let pid = RawWord::small(7);
+        let job_id = 41_u64;
+        entry_a
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                pid,
+                HashMap::from([(
+                    job_id,
+                    DirtyCallSlot::Finished(DirtyWorkerResult::Outcome(DirtyTypedOutcome::Err(
+                        BifErr::BadArg,
+                    ))),
+                )]),
+            );
+
+        // Registering a second waker while `guard_a` is live must be refused
+        // without displacing `entry_a`.
+        let duplicate = catch_unwind(AssertUnwindSafe(|| {
+            register_dirty_bif_waker(
+                key,
+                Arc::clone(&atoms),
+                Arc::clone(&resources),
+                test_waker(),
+            )
+        }));
+        assert!(
+            duplicate.is_err(),
+            "a second registration for the same live key must be refused"
+        );
+        {
+            let wakers = DIRTY_VM_WAKERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = wakers
+                .get(&key)
+                .expect("original registration must stay live");
+            assert!(Arc::ptr_eq(current, &entry_a));
+        }
+
+        // The parked continuation must consume the existing finished result
+        // without resubmitting the job, and prune the now-empty PID bucket.
+        let mut region = RegionOwner::with_capacity(4096, 256);
+        let (err_code, _) = region
+            .with_bif_ctx(|ctx| {
+                let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
+                let args = [
+                    BifVal::from_raw_unchecked_call(RawWord::small(callsite as i64)),
+                    BifVal::from_raw_unchecked_call(RawWord::small(job_id as i64)),
+                    BifVal::from_raw_unchecked_call(RawWord::NIL),
+                ];
+                dirty_typed_park_await_slot(&mut env, &args).err_code()
+            })
+            .expect("bif ctx");
+        assert_eq!(err_code, Some(BifErr::BadArg as u8));
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            0,
+            "finished slot must be consumed rather than resubmitted"
+        );
+        assert!(
+            entry_a
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "consuming the last finished slot must prune the empty PID bucket"
+        );
+
+        drop(guard_a);
+        assert!(
+            DIRTY_VM_WAKERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .is_none(),
+            "dropping the live guard removes the registration"
+        );
+
+        // Once the first guard has dropped, registering again for the key succeeds.
+        let guard_b = register_dirty_bif_waker(key, atoms, resources, test_waker());
+        drop(guard_b);
+    }
+
+    #[test]
+    fn actor_exit_removes_only_the_exiting_pid_bucket() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = Arc::new(SharedColdResourceTable::new());
+        let key = resources.table_id();
+        let _guard = register_dirty_bif_waker(key, Arc::clone(&atoms), resources, test_waker());
+        let entry = DIRTY_VM_WAKERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .expect("registered");
+        let pid_a = RawWord::small(11);
+        let pid_b = RawWord::small(22);
+        let pid_c = RawWord::small(33);
+        {
+            let mut map = entry
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.insert(
+                pid_a,
+                HashMap::from([
+                    (1_u64, DirtyCallSlot::Running),
+                    (
+                        2_u64,
+                        DirtyCallSlot::Finished(DirtyWorkerResult::Outcome(
+                            DirtyTypedOutcome::Err(BifErr::BadArg),
+                        )),
+                    ),
+                ]),
+            );
+            map.insert(
+                pid_b,
+                HashMap::from([
+                    (10_u64, DirtyCallSlot::Running),
+                    (
+                        20_u64,
+                        DirtyCallSlot::Finished(DirtyWorkerResult::Outcome(
+                            DirtyTypedOutcome::Err(BifErr::SystemLimit),
+                        )),
+                    ),
+                ]),
+            );
+            map.insert(pid_c, HashMap::from([(30_u64, DirtyCallSlot::Running)]));
+        }
+
+        on_actor_exit_dirty_bif(key, pid_a);
+
+        let remaining = entry
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !remaining.contains_key(&pid_a),
+            "exiting pid bucket must be removed"
+        );
+        assert_eq!(remaining.len(), 2, "other pid buckets must remain");
+        let b_slots = remaining.get(&pid_b).expect("pid_b bucket intact");
+        assert!(matches!(b_slots.get(&10), Some(DirtyCallSlot::Running)));
+        assert!(matches!(
+            b_slots.get(&20),
+            Some(DirtyCallSlot::Finished(DirtyWorkerResult::Outcome(
+                DirtyTypedOutcome::Err(BifErr::SystemLimit)
+            )))
+        ));
+        let c_slots = remaining.get(&pid_c).expect("pid_c bucket intact");
+        assert!(matches!(c_slots.get(&30), Some(DirtyCallSlot::Running)));
+        drop(remaining);
+        assert_eq!(in_flight_dirty_bif_count(key), 3);
+    }
+
+    #[test]
+    fn dirty_pool_refuses_pending_overflow_with_system_limit_on_both_paths() {
+        let pool = DirtyPool::new("test-dirty-bound", 1, 1);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        // Occupy the single worker thread.
+        let release_bg = Arc::clone(&release_rx);
+        assert!(
+            pool.try_submit(Box::new(move || {
+                let _ = started_tx.send(());
+                let _ = release_bg
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv_timeout(Duration::from_secs(5));
+            }))
+            .is_ok(),
+            "occupy worker"
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+
+        // Fill the single pending queue slot.
+        assert!(
+            pool.try_submit(Box::new(|| {})).is_ok(),
+            "fill pending queue slot"
+        );
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = Arc::new(SharedColdResourceTable::new());
+        let key = resources.table_id();
+        let callsite = register_dirty_callsite(TypedDirtySchedule::Cpu, 0, dirty_ok_worker);
+        let entry = lookup_dirty_callsite(callsite).expect("registered callsite");
+
+        // Path 1: parked continuation submission returns SystemLimit and
+        // cleans up its in-flight slot and PID bucket.
+        let _guard = register_dirty_bif_waker(
+            key,
+            Arc::clone(&atoms),
+            Arc::clone(&resources),
+            test_waker(),
+        );
+        let vm = DIRTY_VM_WAKERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .expect("registered");
+        let pid = RawWord::small(99);
+        let mut region = RegionOwner::with_capacity(4096, 256);
+        let (parked_err, _) = region
+            .with_bif_ctx(|ctx| {
+                let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
+                let args = [
+                    BifVal::from_raw_unchecked_call(RawWord::small(callsite as i64)),
+                    BifVal::from_raw_unchecked_call(RawWord::small(1)),
+                    BifVal::from_raw_unchecked_call(RawWord::NIL),
+                ];
+                dirty_typed_park_await_slot_with_pool(&mut env, &args, |_| &pool).err_code()
+            })
+            .expect("bif ctx");
+        assert_eq!(
+            parked_err,
+            Some(BifErr::SystemLimit as u8),
+            "parked submission must return system_limit when queue is full"
+        );
+        assert_eq!(
+            in_flight_dirty_bif_count(key),
+            0,
+            "refused parked submission must clean up its in-flight slot"
+        );
+        assert!(
+            vm.in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "refused parked submission must prune empty PID bucket"
+        );
+
+        // Path 2: standalone submission returns SystemLimit without blocking.
+        let (standalone_err, _) = region
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(
+                    ctx,
+                    RawWord::small(1),
+                    &atoms,
+                    fallback_ets_registry(),
+                );
+                run_typed_dirty_bif_standalone_on(&mut env, &[], entry, &pool).err_code()
+            })
+            .expect("bif ctx");
+        assert_eq!(
+            standalone_err,
+            Some(BifErr::SystemLimit as u8),
+            "standalone submission must return system_limit when queue is full"
+        );
+
+        let _ = release_tx.send(());
+        drop(pool);
+    }
+
+    fn dirty_panic_worker(
+        _slabs: &[DetachedTermSlab],
+        _atoms: &Arc<AtomTable>,
+        _resources: &Arc<SharedColdResourceTable>,
+    ) -> DirtyTypedOutcome {
+        panic!("worker boom");
+    }
+
+    fn dirty_nested_drop_panic_worker(
+        _slabs: &[DetachedTermSlab],
+        _atoms: &Arc<AtomTable>,
+        _resources: &Arc<SharedColdResourceTable>,
+    ) -> DirtyTypedOutcome {
+        struct InnerBoom;
+        impl Drop for InnerBoom {
+            fn drop(&mut self) {
+                panic!("inner payload drop boom");
+            }
+        }
+        struct OuterBoom;
+        impl Drop for OuterBoom {
+            fn drop(&mut self) {
+                std::panic::panic_any(InnerBoom);
+            }
+        }
+        std::panic::panic_any(OuterBoom);
+    }
+
+    fn dirty_ok_worker(
+        _slabs: &[DetachedTermSlab],
+        _atoms: &Arc<AtomTable>,
+        _resources: &Arc<SharedColdResourceTable>,
+    ) -> DirtyTypedOutcome {
+        DirtyTypedOutcome::Err(BifErr::BadArg)
+    }
+
+    #[test]
+    fn parked_dirty_worker_wakes_caller_when_panic_payload_drop_panics() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = Arc::new(SharedColdResourceTable::new());
+        let key = resources.table_id();
+        let callsite =
+            register_dirty_callsite(TypedDirtySchedule::Cpu, 0, dirty_nested_drop_panic_worker);
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let woke_tx = Mutex::new(woke_tx);
+        let _guard = register_dirty_bif_waker(
+            key,
+            Arc::clone(&atoms),
+            Arc::clone(&resources),
+            Arc::new(move |pid| {
+                let _ = woke_tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send(pid);
+                true
+            }),
+        );
+        let vm = DIRTY_VM_WAKERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .expect("registered");
+        let pid = RawWord::small(77);
+        let job_id = 777_i64;
+        let mut region = RegionOwner::with_capacity(4096, 256);
+
+        // First call submits and parks on AwaitDirty.
+        let (first_cold, _) = region
+            .with_bif_ctx(|ctx| {
+                let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
+                let args = [
+                    BifVal::from_raw_unchecked_call(RawWord::small(callsite as i64)),
+                    BifVal::from_raw_unchecked_call(RawWord::small(job_id)),
+                    BifVal::from_raw_unchecked_call(RawWord::NIL),
+                ];
+                let ret = dirty_typed_park_await_slot(&mut env, &args);
+                let stash = take_pending_cold_outcome();
+                assert!(matches!(stash.as_deref(), Some(BifColdOutcome::AwaitDirty)));
+                ret.is_cold_outcome()
+            })
+            .expect("bif ctx");
+        assert!(first_cold);
+
+        // Worker must contain panic payload disposal and still publish + wake.
+        let woken_pid = woke_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("parked caller must wake even when panic payload Drop panics");
+        assert_eq!(woken_pid, pid);
+
+        // Second call materializes error:rust_panic and prunes the empty PID bucket.
+        let ((second_cold, raises_rust_panic), _) = region
+            .with_bif_ctx(|ctx| {
+                let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
+                let args = [
+                    BifVal::from_raw_unchecked_call(RawWord::small(callsite as i64)),
+                    BifVal::from_raw_unchecked_call(RawWord::small(job_id)),
+                    BifVal::from_raw_unchecked_call(RawWord::NIL),
+                ];
+                let ret = dirty_typed_park_await_slot(&mut env, &args);
+                let stash = take_pending_cold_outcome();
+                let panic_atom = RawWord::atom(atoms.intern("rust_panic"));
+                let raises_rust_panic = matches!(
+                    stash.as_deref(),
+                    Some(BifColdOutcome::Exception {
+                        class: ExcClass::Error,
+                        reason_raw,
+                        is_nif_error: false,
+                    }) if *reason_raw == panic_atom
+                );
+                (ret.is_cold_outcome(), raises_rust_panic)
+            })
+            .expect("bif ctx");
+        assert!(second_cold);
+        assert!(raises_rust_panic, "expected error:rust_panic");
+        assert!(
+            vm.in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "empty PID bucket must be pruned after consuming Finished"
+        );
+    }
+
+    #[test]
+    fn dirty_worker_panic_raises_rust_panic_on_the_standalone_path() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        for worker in [
+            dirty_panic_worker as TypedDirtyWorkerFn,
+            dirty_nested_drop_panic_worker as TypedDirtyWorkerFn,
+        ] {
+            let callsite = register_dirty_callsite(TypedDirtySchedule::Cpu, 0, worker);
+
+            let mut region = RegionOwner::with_capacity(4096, 256);
+            let ((is_cold, raises_rust_panic), _) = region
+                .with_bif_ctx(|ctx| {
+                    let mut env = CoreBifEnv::with_defaults(
+                        ctx,
+                        RawWord::small(1),
+                        &atoms,
+                        fallback_ets_registry(),
+                    );
+                    let ret = run_typed_dirty_bif(&mut env, &[], callsite);
+                    let stash = take_pending_cold_outcome();
+                    let panic_atom = RawWord::atom(atoms.intern("rust_panic"));
+                    let raises_rust_panic = matches!(
+                        stash.as_deref(),
+                        Some(BifColdOutcome::Exception {
+                            class: ExcClass::Error,
+                            reason_raw,
+                            is_nif_error: false,
+                        }) if *reason_raw == panic_atom
+                    );
+                    (ret.is_cold_outcome(), raises_rust_panic)
+                })
+                .expect("bif ctx");
+
+            assert!(is_cold, "a worker panic raises, not badarg");
+            assert!(raises_rust_panic, "expected error:rust_panic");
+        }
+    }
+
+    #[test]
+    fn dirty_worker_bif_err_stays_a_sentinel_error() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let callsite = register_dirty_callsite(TypedDirtySchedule::Cpu, 0, dirty_ok_worker);
+
+        let mut region = RegionOwner::with_capacity(4096, 256);
+        let ((is_cold, err_code), _) = region
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(
+                    ctx,
+                    RawWord::small(1),
+                    &atoms,
+                    fallback_ets_registry(),
+                );
+                let ret = run_typed_dirty_bif(&mut env, &[], callsite);
+                let stash = take_pending_cold_outcome();
+                let is_cold = ret.is_cold_outcome();
+                let err_code = ret.err_code();
+                assert!(
+                    stash.is_none(),
+                    "a BifErr outcome is not a cold raise: {stash:?}"
+                );
+                (is_cold, err_code)
+            })
+            .expect("bif ctx");
+
+        assert!(!is_cold);
+        assert_eq!(err_code, Some(BifErr::BadArg as u8));
     }
 }
