@@ -254,7 +254,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// Reference: `eprof.erl` `start/0` (line 93).
     pub async fn start(&self) -> Result<(), EprofTokioClientError> {
         let reply = self.0.run_rpc(encode_eprof_start_call()).await?;
-        extract_start_reply(reply)
+        extract_start_reply(reply).map(|_| ())
     }
 
     /// Redirect eprof output to the per-instance temp file via `eprof:log(Path)`.
@@ -543,27 +543,39 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             ));
         }
 
-        // Step 1: ensure gen_server is running.
+        // Step 1: ensure gen_server is running. The disposition decides
+        // teardown custody: a server this call created is always this
+        // sample's to stop; a pre-existing singleton is only torn down if
+        // this sample acquires the profile (step 3 succeeds).
         let start_reply = self.0.run_rpc(encode_eprof_start_call()).await?;
-        extract_start_reply(start_reply)?;
+        let custody = extract_start_reply(start_reply)?;
 
-        // From here on the gen_server is running; any error must attempt
-        // eprof:stop so the gen_server does not leak.
-        let analysis_result = self
+        // Steps 2-8; the first component reports whether this sample
+        // acquired the profile.
+        let (profiling_acquired, analysis_result) = self
             .sample_after_eprof_start(scope, pattern, duration)
             .await;
 
-        // Step 9: stop gen_server -- always attempted.
-        let _ = self.0.run_rpc(encode_eprof_stop_call()).await;
-        // Ignore stop errors; the analysis result is more informative.
+        // Step 9: stop gen_server -- only when this sample owns the
+        // session. An `already_profiling` refusal means the running
+        // singleton is another session's: `eprof:stop/0` would tear that
+        // session down and close its output handle (eprof.erl handle_call
+        // `stop` -> `{stop, normal, stopped, S}`, terminate closes `fd`).
+        if custody == StartCustody::Created || profiling_acquired {
+            let _ = self.0.run_rpc(encode_eprof_stop_call()).await;
+            // Ignore stop errors; the analysis result is more informative.
+        }
 
         analysis_result
     }
 
     /// Steps 2-8 of `sample`, executed after the eprof gen_server is running.
     ///
-    /// Extracted so `sample` can call `eprof:stop` unconditionally after
-    /// this helper returns.
+    /// Returns whether this sample acquired the profile (step 3
+    /// `start_profiling` succeeded) alongside the step outcome, so the
+    /// caller can decide whether the session is its to tear down.
+    /// Extracted so `sample` can issue `eprof:stop` after this helper
+    /// returns regardless of outcome.
     // erly-no-badrpc-check: the first match is on Result<Term,_>; is_badrpc is
     // called inside the Ok arm before any term-level match -- ordering correct.
     async fn sample_after_eprof_start(
@@ -571,14 +583,27 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         scope: &EprofScope,
         pattern: &EprofPattern,
         duration: Duration,
-    ) -> Result<EprofAnalysis, EprofTokioClientError> {
+    ) -> (bool, Result<EprofAnalysis, EprofTokioClientError>) {
         // Step 2: redirect output to per-instance temp file.
         let path = self.log_path();
-        let log_reply = self.0.run_rpc(encode_log_call(&path)).await?;
-        extract_log_reply(log_reply)?;
+        if let Err(e) = self
+            .0
+            .run_rpc(encode_log_call(&path))
+            .await
+            .and_then(extract_log_reply)
+        {
+            return (false, Err(e));
+        }
 
-        // Step 3: start profiling (expands AllProcesses if needed).
-        self.start_profiling_inner(scope, pattern).await?;
+        // Step 3: start profiling (expands AllProcesses if needed). A
+        // refusal here (typically `{error, already_profiling}`) means the
+        // running singleton is not ours to proceed against.
+        let profiling_acquired = match self.start_profiling_inner(scope, pattern).await {
+            Ok(()) => true,
+            // A refusal (typically `{error, already_profiling}`) means the
+            // running singleton is not ours to proceed against.
+            Err(e) => return (false, Err(e)),
+        };
 
         // Step 4: sleep remotely for the measurement window.
         let duration_ms = duration_to_ms(duration);
@@ -613,10 +638,11 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         };
 
         // Steps 6+7+8: analyze, read file, parse -- only if sleep succeeded.
-        match sleep_ok {
+        let result = match sleep_ok {
             Ok(()) => self.analyze_and_collect().await,
             Err(e) => Err(e),
-        }
+        };
+        (profiling_acquired, result)
     }
 
     // -------------------------------------------------------------------------
@@ -784,8 +810,24 @@ async fn drive_one_rpc<A: AsyncAdapter>(
 // Reply decoding helpers
 // ---------------------------------------------------------------------------
 
+/// Whether `eprof:start/0` created a fresh server or found one running.
+///
+/// OTP returns `{ok, Pid}` (fresh start) or
+/// `{error, {already_started, Pid}}` (already running). Both leave the
+/// server available; the difference decides teardown custody in
+/// `sample` -- a created server is always this sample's to stop, while a
+/// pre-existing singleton may belong to another operator's active session
+/// and is only torn down once this sample acquires the profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartCustody {
+    /// This call created the server.
+    Created,
+    /// The singleton was already registered.
+    AlreadyRunning,
+}
+
 /// Decode an `eprof:start/0` reply.
-fn extract_start_reply(mut reply: Term) -> Result<(), EprofTokioClientError> {
+fn extract_start_reply(mut reply: Term) -> Result<StartCustody, EprofTokioClientError> {
     if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofTokioClientError::BadRpc {
             call: "eprof:start/0",
@@ -794,13 +836,13 @@ fn extract_start_reply(mut reply: Term) -> Result<(), EprofTokioClientError> {
     }
     match &reply {
         Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
-            Term::Atom(a) if a.as_str() == "ok" => return Ok(()),
+            Term::Atom(a) if a.as_str() == "ok" => return Ok(StartCustody::Created),
             Term::Atom(a) if a.as_str() == "error" => {
                 if let Term::Tuple(inner) = &fields[1]
                     && let Some(Term::Atom(reason)) = inner.first()
                     && reason.as_str() == "already_started"
                 {
-                    return Ok(());
+                    return Ok(StartCustody::AlreadyRunning);
                 }
             }
             _ => {}

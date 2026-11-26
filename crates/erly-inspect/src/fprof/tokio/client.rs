@@ -327,10 +327,14 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     /// - A transport error from `run_rpc` (driver gone, RPC timeout, adapter
     ///   failure, node down) means the RPC did not complete, so no cleanup is
     ///   attempted and the error propagates immediately.
-    /// - A reply-shape error means the remote may have started tracing despite
-    ///   the malformed reply. `trace_stop` is attempted defensively before the
-    ///   step-1 error is returned. If cleanup also fails, the original step-1
-    ///   error is what the caller sees.
+    /// - A typed `{error, _}` refusal (`OperationFailed`, typically
+    ///   `{error, already_tracing}`) is a definite no-start: the
+    ///   running trace is another caller's, so no cleanup is attempted and
+    ///   the error propagates immediately.
+    /// - Any other reply-shape error means the remote may have started
+    ///   tracing despite the malformed reply. `trace_stop` is attempted
+    ///   defensively before the step-1 error is returned. If cleanup also
+    ///   fails, the original step-1 error is what the caller sees.
     ///
     /// If `trace_start` succeeds and the sleep, stop, or profile step fails,
     /// `trace_stop` is attempted before returning that leg error. If both the
@@ -363,9 +367,18 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
             .0
             .run_rpc(encode_trace_start_call(filename, procs, false))
             .await?;
-        if let Err(e) = expect_ok(start_reply, "fprof:trace/1 start") {
-            let _ = self.0.run_rpc(encode_trace_stop_call()).await;
-            return Err(e);
+        match expect_ok(start_reply, "fprof:trace/1 start") {
+            Ok(()) => {}
+            // A typed `{error, Reason}` refusal is a definite no-start: the
+            // running trace (if any) is another caller's, and a stop here
+            // would tear it down. Leave the server untouched.
+            Err(e @ FprofTokioClientError::OperationFailed { .. }) => return Err(e),
+            // Reply shape unknown -- tracing may have started; attempt
+            // trace_stop defensively before returning the original error.
+            Err(e) => {
+                let _ = self.0.run_rpc(encode_trace_stop_call()).await;
+                return Err(e);
+            }
         }
 
         // Step 2: remote sleep for the measurement window.

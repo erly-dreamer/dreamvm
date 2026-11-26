@@ -818,3 +818,74 @@ fn analyze_procs_with_timeout_short_deadline_times_out() {
         "expected RpcTimeout from analyze_procs_with_timeout, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// sample teardown custody
+// ---------------------------------------------------------------------------
+
+/// A `sample` whose `eprof:start/0` found an already-running singleton and
+/// whose `start_profiling` was refused (`{error, already_profiling}`) must
+/// NOT dispatch `eprof:stop/0`: the running singleton is another session's,
+/// and `eprof:stop/0` tears that server down and closes its output handle
+/// (eprof.erl `handle_call(stop)` -> `{stop, normal, stopped, S}`).
+#[test]
+fn sample_refused_profile_does_not_stop_a_foreign_server() {
+    let already_started = {
+        let pid = Term::Pid(erly_symbols::Pid::new(
+            Atom::known("nonode@nohost"),
+            1,
+            0,
+            1,
+        ));
+        Term::Tuple(vec![
+            atom_term("error"),
+            Term::Tuple(vec![atom_term("already_started"), pid]),
+        ])
+    };
+    let replies = vec![
+        already_started,                                                       // step 1
+        atom_term("ok"),                                                       // step 2: eprof:log
+        Term::Tuple(vec![atom_term("error"), atom_term("already_profiling")]), // step 3 refusal
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .expect_err("refused profile must fail the sample");
+    assert!(
+        matches!(err, EprofClientError::AlreadyProfiling),
+        "expected AlreadyProfiling, got {err:?}"
+    );
+
+    let targets: Vec<(String, String)> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let DistMessage::RegSend { message, .. } = m else {
+                panic!("expected RegSend, got {m:?}");
+            };
+            let Term::Tuple(envelope) = message else {
+                panic!("expected envelope tuple");
+            };
+            let Term::Tuple(request) = &envelope[2] else {
+                panic!("expected request tuple");
+            };
+            let Term::Atom(mo) = &request[1] else {
+                panic!("expected module atom");
+            };
+            let Term::Atom(fu) = &request[2] else {
+                panic!("expected function atom");
+            };
+            (mo.as_str().to_owned(), fu.as_str().to_owned())
+        })
+        .collect();
+    assert!(
+        !targets.iter().any(|(mo, fu)| mo == "eprof" && fu == "stop"),
+        "sample must not stop a foreign singleton on a refused profile; sent {targets:?}"
+    );
+}

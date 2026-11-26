@@ -359,9 +359,13 @@ impl<A: Adapter> FprofClient<A> {
     ///   RPC timeout, adapter failure). The RPC never reached the remote
     ///   node, so no tracer was started. The error propagates
     ///   immediately; no cleanup is attempted.
-    /// - A *reply-shape* error: the RPC round-trip completed but the
-    ///   reply term was unexpected. The remote may have started tracing
-    ///   despite the malformed reply. `trace_stop` is attempted
+    /// - A typed `{error, _}` refusal (`OperationFailed`, typically
+    ///   `{error, already_tracing}`) is a definite no-start: the
+    ///   running trace is another caller's, so no cleanup is attempted
+    ///   and the error propagates immediately.
+    /// - Any other *reply-shape* error: the RPC round-trip completed but
+    ///   the reply term was unexpected. The remote may have started
+    ///   tracing despite the malformed reply. `trace_stop` is attempted
     ///   defensively before the step-1 error is returned. If the cleanup
     ///   `trace_stop` itself fails, that error is dropped and the
     ///   original step-1 error is what the caller sees.
@@ -396,12 +400,12 @@ impl<A: Adapter> FprofClient<A> {
         }
 
         // Step 1: trace start. The RPC round-trip completes before expect_ok
-        // inspects the reply, so the tracer may be running even when
-        // expect_ok rejects a malformed reply. A transport error (run_rpc
-        // returning Err) means the RPC never reached the remote node, so no
-        // tracer was started; propagate immediately. A reply that expect_ok
-        // rejects means the remote did respond but the shape was unexpected;
-        // attempt trace_stop defensively before returning.
+        // inspects the reply. A transport error (run_rpc returning Err)
+        // means the RPC never reached the remote node, so no tracer was
+        // started; propagate immediately. A typed `{error, _}` refusal is a
+        // definite no-start (see the match below); an unexpected reply shape
+        // leaves the tracer state unknown, and trace_stop is attempted
+        // defensively before returning.
         //
         // `sample` always traces in wallclock time (cpu_time = false):
         // CPU-time measurement is only reliable on a single-scheduler
@@ -410,10 +414,22 @@ impl<A: Adapter> FprofClient<A> {
         let start_reply = self
             .0
             .run_rpc(encode_trace_start_call(filename, procs, false))?;
-        if let Err(e) = expect_ok(start_reply, "fprof:trace/1 start") {
-            // Best-effort cleanup; preserve the original error.
-            let _ = self.0.run_rpc(encode_trace_stop_call());
-            return Err(e);
+        match expect_ok(start_reply, "fprof:trace/1 start") {
+            Ok(()) => {}
+            // A typed `{error, Reason}` refusal (typically
+            // `{error, already_tracing}` -- fprof.erl
+            // `handle_req(#trace_start{})` replies without touching the
+            // running trace) is a definite no-start: the running trace is
+            // another caller's, and a stop here would tear it down
+            // (fprof.erl `handle_req(#trace_stop{})` switches the running
+            // trace off unconditionally). Leave the server untouched.
+            Err(e @ FprofClientError::OperationFailed { .. }) => return Err(e),
+            // Reply shape unknown -- tracing may have started; attempt
+            // trace_stop defensively before returning the original error.
+            Err(e) => {
+                let _ = self.0.run_rpc(encode_trace_stop_call());
+                return Err(e);
+            }
         }
 
         // Step 2: sleep remotely for the measurement window. The sleep leg

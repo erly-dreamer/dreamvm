@@ -575,3 +575,41 @@ async fn with_adapter_defaults_rpc_timeout_to_fprof_budget() {
         "with_adapter should install FPROF_RPC_TIMEOUT for parity with connect()"
     );
 }
+
+// ---------------------------------------------------------------------------
+// sample teardown custody
+// ---------------------------------------------------------------------------
+
+/// A typed `{error, already_tracing}` start refusal is a definite
+/// no-start: the running trace is another caller's, and fprof's
+/// `trace_stop` switches the running trace off unconditionally
+/// (fprof.erl `handle_req(#trace_stop{})`). `sample` must therefore not
+/// dispatch its defensive cleanup for a refused acquisition.
+#[tokio::test]
+async fn sample_refused_start_does_not_stop_a_foreign_trace() {
+    let replies = vec![Term::Tuple(vec![
+        atom_term("error"),
+        atom_term("already_tracing"),
+    ])];
+    let (adapter, sent) = MockAsyncAdapter::new(replies);
+    let live = FprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let err = live
+        .sample(
+            "other.trace",
+            &FprofProcs::CallerSpawned,
+            Duration::from_millis(1),
+        )
+        .await
+        .expect_err("a refused trace start must fail the sample");
+    assert!(
+        matches!(err, FprofTokioClientError::OperationFailed { .. }),
+        "expected OperationFailed, got {err:?}"
+    );
+    let msgs = sent.lock().unwrap();
+    assert_eq!(
+        msgs.len(),
+        1,
+        "only the trace_start may be dispatched on a refused acquisition; got {:?}",
+        msgs
+    );
+}

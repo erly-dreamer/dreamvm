@@ -1116,3 +1116,45 @@ async fn analyze_with_timeout_nothing_to_analyze_returns_error() {
         "expected NothingToAnalyze for analyze_with_timeout, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// sample teardown custody
+// ---------------------------------------------------------------------------
+
+/// A `sample` whose `eprof:start/0` found an already-running singleton and
+/// whose `start_profiling` was refused (`{error, already_profiling}`) must
+/// NOT dispatch `eprof:stop/0`: the running singleton is another session's,
+/// and `eprof:stop/0` tears that server down and closes its output handle
+/// (eprof.erl `handle_call(stop)` -> `{stop, normal, stopped, S}`).
+#[tokio::test]
+async fn sample_refused_profile_does_not_stop_a_foreign_server() {
+    let replies = vec![
+        already_started_reply(), // step 1
+        atom_term("ok"),         // step 2: eprof:log
+        Term::Tuple(vec![atom_term("error"), atom_term("already_profiling")]), // step 3 refusal
+    ];
+    let (live, sent) = build_live_with_sent(replies);
+
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .await
+        .expect_err("refused profile must fail the sample");
+    assert!(
+        matches!(err, EprofTokioClientError::AlreadyProfiling),
+        "expected AlreadyProfiling, got {err:?}"
+    );
+
+    assert!(
+        !sent_log_contains(&sent, "eprof", "stop"),
+        "sample must not stop a foreign singleton on a refused profile; sent calls were {:?}",
+        sent.lock()
+            .unwrap()
+            .iter()
+            .map(extract_call_target)
+            .collect::<Vec<_>>()
+    );
+}
