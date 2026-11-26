@@ -611,6 +611,14 @@ fn run_cipher_state_and_publish<'call>(
     }
 }
 
+fn check_update_input_len(len: usize) -> Result<(), CipherFailure> {
+    if len > i32::MAX as usize {
+        Err(api_badarg(748, 1, "too long data"))
+    } else {
+        Ok(())
+    }
+}
+
 fn impl_ng_crypto_update_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -618,8 +626,8 @@ fn impl_ng_crypto_update_nif<'call>(
     let Some(data) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
         return raise_cipher(env, api_badarg(745, 1, "expected binary"));
     };
-    if data.len() > i32::MAX as usize {
-        return raise_cipher(env, api_badarg(745, 1, "too long data"));
+    if let Err(err) = check_update_input_len(data.len()) {
+        return raise_cipher(env, err);
     }
     let Some(state_v) = args.first() else {
         return raise_cipher(env, api_badarg(729, 0, "Bad State"));
@@ -3837,5 +3845,14 @@ mod zero_copy_aead_tests {
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn ng_crypto_update_length_limit_uses_line_748() {
+        assert!(check_update_input_len(i32::MAX as usize).is_ok());
+        assert_eq!(
+            check_update_input_len(i32::MAX as usize + 1),
+            Err(api_badarg(748, 1, "too long data"))
+        );
     }
 }
