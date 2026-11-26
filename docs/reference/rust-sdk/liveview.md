@@ -61,6 +61,13 @@ time, reject unsupported constructs during macro expansion, and produce a
 
 - Every dynamic slot must have the exact form `{@field}` naming a field on the
   declared `Assigns` struct.
+- Braces are reserved in ordinary text: `{` begins a `{@field}` slot and a
+  bare `}` is rejected at expansion time. Literal brace text is accepted only
+  inside the `<!-- text -->` comment subset and raw-text element bodies
+  (`<textarea>`), or spelled in ordinary text with HTML character references
+  (`&#123;` for `{`, `&#125;` for `}`). Quoted and unquoted attribute values
+  reject braces either way, because a dynamic attribute must occupy the
+  complete value.
 - There is no template expression language, no `if`/`for` syntax, no attribute
   spreads, no dynamic attribute names, no dynamic `phx-*` event names, and no
   raw-HTML escape hatch.

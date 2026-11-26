@@ -29,6 +29,10 @@ impl Parse for TemplateInput {
 /// attributes select an encoder for escaped text, boolean presence, local routes
 /// or checked SVG geometry. Quoted/interpolated values, arbitrary expressions,
 /// dynamic event names and executable contexts are rejected at expansion time.
+/// In ordinary text `{` starts a slot and a bare `}` is rejected; literal
+/// braces are accepted only in `<!-- text -->` comments and raw-text element
+/// bodies (`textarea`), or spelled with character references (`&#123;`,
+/// `&#125;`) in ordinary text.
 /// Unknown fields and incompatible field types fail ordinary Rust type checking.
 /// Script/style and legacy raw-text elements are rejected even when static; load
 /// assets in the application layout. SVG uses an explicit geometry/text element
@@ -221,13 +225,24 @@ fn parse_slot(
     attribute: String,
     slot_start: usize,
 ) -> Result<TemplateSlot, String> {
-    let end = text[start..].find('}').ok_or("unclosed template slot")? + start;
+    let at = || format!(" at {}", position(text, start));
+    let end = text[start..]
+        .find('}')
+        .ok_or_else(|| format!("unclosed template slot{}", at()))?
+        + start;
     let expression = text[start + 1..end].trim();
-    let field = expression
-        .strip_prefix('@')
-        .ok_or("only {@field} slots are supported; use typed components for conditional content")?;
-    let field = syn::parse_str::<syn::Ident>(field)
-        .map_err(|_| "expected one assigns field after @; template expressions are unsupported")?;
+    let field = expression.strip_prefix('@').ok_or_else(|| {
+        format!(
+            "only {{@field}} slots are supported; use typed components for conditional content{}",
+            at()
+        )
+    })?;
+    let field = syn::parse_str::<syn::Ident>(field).map_err(|_| {
+        format!(
+            "expected one assigns field after @; template expressions are unsupported{}",
+            at()
+        )
+    })?;
     Ok(TemplateSlot {
         start: slot_start,
         end: end + 1,
@@ -296,6 +311,21 @@ fn attribute_context(name: &str, svg: bool) -> Result<Context, String> {
     ))
 }
 
+/// Renders a scanner byte offset as a user-facing position inside the template
+/// string. Errors span the whole Rust literal (a proc-macro span cannot point
+/// into its interior), so this carried position is the precise locator.
+fn position(text: &str, offset: usize) -> String {
+    let prefix = &text[..offset];
+    let line = prefix.matches('\n').count() + 1;
+    let column = prefix
+        .rfind('\n')
+        .map_or(prefix, |newline| &prefix[newline + 1..])
+        .chars()
+        .count()
+        + 1;
+    format!("line {line}, column {column}")
+}
+
 /// Tokenize only the HTML/SVG structure needed to identify dynamic contexts.
 /// Source markup stays literal; this never rewrites, repairs or evaluates HTML.
 #[cfg(test)]
@@ -307,20 +337,22 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
     let mut index = 0;
     let mut stack: Vec<Element> = Vec::new();
     let mut slots = Vec::new();
-    let mut root_elements = 0;
-    let mut root_content = false;
     while index < bytes.len() {
         if let Some(element) = stack.last().filter(|element| element.raw_text) {
             let close = format!("</{}", element.name);
             let lower = text[index..].to_ascii_lowercase();
-            let end = lower
-                .find(&close)
-                .ok_or_else(|| format!("unclosed raw-text element {}", element.name))?
-                + index;
-            if text[index..end].contains("{@") {
+            let end = lower.find(&close).ok_or_else(|| {
+                format!(
+                    "unclosed raw-text element {} at {}",
+                    element.name,
+                    position(text, index)
+                )
+            })? + index;
+            if let Some(slot_pos) = text[index..end].find("{@").map(|off| index + off) {
                 return Err(format!(
-                    "dynamic slots in {} content are unsupported",
-                    element.name
+                    "dynamic slots in {} content are unsupported at {}",
+                    element.name,
+                    position(text, slot_pos)
                 ));
             }
             index = end;
@@ -328,25 +360,32 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
         if text[index..].starts_with("<!--") {
             let end = text[index + 4..]
                 .find("-->")
-                .ok_or("unclosed HTML comment")?
+                .ok_or_else(|| format!("unclosed HTML comment at {}", position(text, index)))?
                 + index
                 + 7;
             let body = &text[index + 4..end - 3];
             if body.starts_with(['>', '-']) || body.contains("--") {
-                return Err("HTML comments must use the well-formed <!-- text --> subset".into());
+                return Err(format!(
+                    "HTML comments must use the well-formed <!-- text --> subset at {}",
+                    position(text, index)
+                ));
             }
-            if body.contains("{@") {
-                return Err("dynamic slots in HTML comments are unsupported".into());
-            }
-            if stack.is_empty() {
-                root_content = true;
+            if let Some(slot_pos) = body.find("{@").map(|off| index + 4 + off) {
+                return Err(format!(
+                    "dynamic slots in HTML comments are unsupported at {}",
+                    position(text, slot_pos)
+                ));
             }
             index = end;
             continue;
         }
         if bytes[index] == b'<' {
+            let element_start = index;
             if text[index..].starts_with("<!") || text[index..].starts_with("<?") {
-                return Err("markup declarations and processing instructions belong in the application layout".into());
+                return Err(format!(
+                    "markup declarations and processing instructions belong in the application layout at {}",
+                    position(text, element_start)
+                ));
             }
             index += 1;
             let closing = bytes.get(index) == Some(&b'/');
@@ -358,7 +397,10 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                 index += 1;
             }
             if index == name_start {
-                return Err("expected a static HTML/SVG element name".into());
+                return Err(format!(
+                    "expected a static HTML/SVG element name at {}",
+                    position(text, element_start)
+                ));
             }
             let name = text[name_start..index].to_ascii_lowercase();
             if matches!(
@@ -366,7 +408,8 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                 "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
             ) {
                 return Err(format!(
-                    "element {name:?} is unsupported in Rust component templates; load assets in the application layout"
+                    "element {name:?} is unsupported in Rust component templates; load assets in the application layout at {}",
+                    position(text, element_start)
                 ));
             }
             if closing {
@@ -374,16 +417,23 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                     index += 1;
                 }
                 if bytes.get(index) != Some(&b'>') {
-                    return Err("closing tags cannot contain attributes or dynamics".into());
+                    return Err(format!(
+                        "closing tags cannot contain attributes or dynamics at {}",
+                        position(text, index)
+                    ));
                 }
                 index += 1;
-                let element = stack
-                    .pop()
-                    .ok_or_else(|| format!("unexpected closing element {name}"))?;
+                let element = stack.pop().ok_or_else(|| {
+                    format!(
+                        "unexpected closing element {name} at {}",
+                        position(text, element_start)
+                    )
+                })?;
                 if element.name != name {
                     return Err(format!(
-                        "closing element {name} does not match {}",
-                        element.name
+                        "closing element {name} does not match {} at {}",
+                        element.name,
+                        position(text, element_start)
                     ));
                 }
                 continue;
@@ -392,9 +442,10 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
             if stack.last().is_some_and(|element| {
                 element.svg && matches!(element.name.as_str(), "title" | "desc")
             }) {
-                return Err(
-                    "SVG title and desc support escaped text only, not child elements".into(),
-                );
+                return Err(format!(
+                    "SVG title and desc support escaped text only, not child elements at {}",
+                    position(text, element_start)
+                ));
             }
             if svg
                 && !matches!(
@@ -419,7 +470,8 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                 )
             {
                 return Err(format!(
-                    "unsupported SVG element {name:?}; foreign-content integration is outside this template subset"
+                    "unsupported SVG element {name:?}; foreign-content integration is outside this template subset at {}",
+                    position(text, element_start)
                 ));
             }
             if !svg
@@ -505,11 +557,9 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                 )
             {
                 return Err(format!(
-                    "unsupported HTML component element {name:?}; document and executable contexts belong in the application layout"
+                    "unsupported HTML component element {name:?}; document and executable contexts belong in the application layout at {}",
+                    position(text, element_start)
                 ));
-            }
-            if stack.is_empty() {
-                root_elements += 1;
             }
             let mut self_closing = false;
             loop {
@@ -527,21 +577,29 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                         self_closing = true;
                         break;
                     }
-                    None => return Err(format!("unclosed element {name}")),
+                    None => {
+                        return Err(format!(
+                            "unclosed element {name} at {}",
+                            position(text, index)
+                        ));
+                    }
                     _ => {}
                 }
                 if index == whitespace_start {
-                    return Err("attributes must be separated by whitespace".into());
+                    return Err(format!(
+                        "attributes must be separated by whitespace at {}",
+                        position(text, index)
+                    ));
                 }
                 let attribute_start = index;
                 while bytes.get(index).is_some_and(|byte| is_name_byte(*byte)) {
                     index += 1;
                 }
                 if index == attribute_start {
-                    return Err(
-                        "expected a static attribute name; attribute spreads are unsupported"
-                            .into(),
-                    );
+                    return Err(format!(
+                        "expected a static attribute name; attribute spreads are unsupported at {}",
+                        position(text, index)
+                    ));
                 }
                 let attribute = &text[attribute_start..index];
                 let after_name = index;
@@ -558,7 +616,8 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                 }
                 match bytes.get(index) {
                     Some(b'{') => {
-                        let context = attribute_context(attribute, svg)?;
+                        let context = attribute_context(attribute, svg)
+                            .map_err(|message| format!("{message} at {}", position(text, index)))?;
                         let slot = parse_slot(
                             text,
                             index,
@@ -577,11 +636,18 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                             index += 1;
                         }
                         if index == bytes.len() {
-                            return Err(format!("unclosed value for attribute {attribute}"));
-                        }
-                        if text[value_start..index].contains(['{', '}']) {
                             return Err(format!(
-                                "dynamic attribute {attribute:?} must occupy its complete unquoted value: {attribute}={{@field}}"
+                                "unclosed value for attribute {attribute} at {}",
+                                position(text, value_start)
+                            ));
+                        }
+                        if let Some(brace_pos) = text[value_start..index]
+                            .find(['{', '}'])
+                            .map(|off| value_start + off)
+                        {
+                            return Err(format!(
+                                "dynamic attribute {attribute:?} must occupy its complete unquoted value: {attribute}={{@field}} at {}",
+                                position(text, brace_pos)
                             ));
                         }
                         index += 1;
@@ -595,20 +661,33 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                             index += 1;
                         }
                         if value_start == index {
-                            return Err(format!("missing value for attribute {attribute}"));
-                        }
-                        if text[value_start..index].contains(['{', '}']) {
                             return Err(format!(
-                                "dynamic attribute {attribute:?} must occupy its complete value"
+                                "missing value for attribute {attribute} at {}",
+                                position(text, attribute_start)
+                            ));
+                        }
+                        if let Some(brace_pos) = text[value_start..index]
+                            .find(['{', '}'])
+                            .map(|off| value_start + off)
+                        {
+                            return Err(format!(
+                                "dynamic attribute {attribute:?} must occupy its complete value at {}",
+                                position(text, brace_pos)
                             ));
                         }
                     }
-                    None => return Err(format!("missing value for attribute {attribute}")),
+                    None => {
+                        return Err(format!(
+                            "missing value for attribute {attribute} at {}",
+                            position(text, attribute_start)
+                        ));
+                    }
                 }
             }
             if self_closing && !svg && !is_void(&name) {
                 return Err(format!(
-                    "self-closing non-void HTML element {name:?} is unsupported"
+                    "self-closing non-void HTML element {name:?} is unsupported at {}",
+                    position(text, element_start)
                 ));
             }
             if !self_closing && (svg || !is_void(&name)) {
@@ -619,9 +698,6 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                 });
             }
         } else if bytes[index] == b'{' {
-            if stack.is_empty() {
-                root_content = true;
-            }
             let context = match stack.last() {
                 Some(element)
                     if element.svg && matches!(element.name.as_str(), "title" | "desc") =>
@@ -636,11 +712,11 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
             index = slot.end;
             slots.push(slot);
         } else if bytes[index] == b'}' {
-            return Err("unexpected closing template brace".into());
+            return Err(format!(
+                "unexpected closing template brace at {}",
+                position(text, index)
+            ));
         } else {
-            if stack.is_empty() && !bytes[index].is_ascii_whitespace() {
-                root_content = true;
-            }
             // Keep the next scanner position at a UTF-8 boundary. Attribute
             // scans stop at ASCII delimiters, so their slices are also valid.
             index += text[index..]
@@ -651,7 +727,10 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
         }
     }
     if let Some(element) = stack.last() {
-        return Err(format!("unclosed element {}", element.name));
+        return Err(format!(
+            "unclosed element {} at end of template",
+            element.name
+        ));
     }
     let mut statics = Vec::with_capacity(slots.len() + 1);
     let mut previous = 0;
@@ -664,10 +743,7 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
         statics,
         slots,
         // Lexical balance cannot prove HTML browser tree shape (implicit closing).
-        root: {
-            let _ = (root_elements, root_content);
-            false
-        },
+        root: false,
     })
 }
 
@@ -681,12 +757,17 @@ pub fn assigns(input: TokenStream) -> TokenStream {
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
-fn validate_record_keys(fields: &syn::FieldsNamed) -> syn::Result<()> {
-    let mut names = std::collections::HashSet::new();
+/// Derives each field's canonical snake-case key, rejecting duplicates and
+/// keys over BEAM's 255-character atom limit. The returned keys feed the
+/// generated readers and writers, so validation and codegen share one
+/// derivation.
+fn record_keys(fields: &syn::FieldsNamed) -> syn::Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut keys = Vec::new();
     for field in &fields.named {
         let ident = field.ident.as_ref().expect("named field has an identifier");
         let key = ident.unraw().to_string().to_snake_case();
-        if !names.insert(key.clone()) {
+        if !seen.insert(key.clone()) {
             return Err(syn::Error::new_spanned(
                 ident,
                 "record fields must have unique canonical snake-case keys",
@@ -698,8 +779,9 @@ fn validate_record_keys(fields: &syn::FieldsNamed) -> syn::Result<()> {
                 "record field names must fit BEAM's 255-character atom limit",
             ));
         }
+        keys.push(key);
     }
-    Ok(())
+    Ok(keys)
 }
 
 fn derive_assigns(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
@@ -722,19 +804,14 @@ fn derive_assigns(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             "Assigns does not support generic structs",
         ));
     }
-    validate_record_keys(&fields)?;
+    let keys = record_keys(&fields)?;
     let fields = fields
         .named
         .iter()
         .map(|field| field.ident.as_ref().unwrap())
         .collect::<Vec<_>>();
-    let keys = fields
-        .iter()
-        .map(|field| field.unraw().to_string().to_snake_case())
-        .collect::<Vec<_>>();
     Ok(quote! {
-        impl ::dreamvm_liveview::Assigns for #name {
-            fn decode(payload: ::dreamvm_liveview::Payload<'_>, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<Self, ::dreamvm_liveview::ViewError> {
+        impl ::dreamvm_liveview::Assigns for #name {            fn decode(payload: ::dreamvm_liveview::Payload<'_>, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<Self, ::dreamvm_liveview::ViewError> {
                 payload.ensure_map()?;
                 budget.nested(|| {
                     Ok(Self { #(#fields: payload.assign(#keys, budget)?),* })
@@ -776,6 +853,14 @@ pub fn event(input: TokenStream) -> TokenStream {
         .into()
 }
 fn derive_event(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    for attr in &input.attrs {
+        if attr.path().is_ident("live_event") {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "live_event options belong on variants, not on the enum",
+            ));
+        }
+    }
     let name = input.ident;
     if !input.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(
@@ -826,15 +911,24 @@ fn derive_event(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 write_arms.push(quote!(Self::#ident => { budget.nodes(1)?; budget.bytes(#key.len())?; Ok(::dreamvm_liveview::Value::Atom(#key)) }));
             }
             Fields::Named(fields) => {
-                validate_record_keys(&fields)?;
+                for field in &fields.named {
+                    if field
+                        .attrs
+                        .iter()
+                        .any(|attr| attr.path().is_ident("live_event"))
+                    {
+                        let ident = field.ident.as_ref().expect("named field has an identifier");
+                        return Err(syn::Error::new_spanned(
+                            ident,
+                            "live_event options belong on variants, not on fields",
+                        ));
+                    }
+                }
+                let keys = record_keys(&fields)?;
                 let fields = fields
                     .named
                     .iter()
                     .map(|field| field.ident.as_ref().unwrap())
-                    .collect::<Vec<_>>();
-                let keys = fields
-                    .iter()
-                    .map(|field| field.unraw().to_string().to_snake_case())
                     .collect::<Vec<_>>();
                 browser_arms.push(quote!(#key => {
                     payload.ensure_map()?;
@@ -999,34 +1093,123 @@ mod tests {
 
     #[test]
     fn refuses_executable_untyped_partial_or_malformed_contexts() {
-        for source in [
-            "<div class=\"{@label}\">value</div>",
-            "<div class=prefix{@label}>value</div>",
-            "<div title=\">\" class=\"{@label}\">value</div>",
-            "<script>{@label}</script>",
-            "<svg><script>{@label}</script></svg>",
-            "<style>{@label}</style>",
-            "<title>{@label}</title>",
-            "<textarea>{@label}</textarea>",
-            "<!-- {@label} -->",
-            "<div style={@css}></div>",
-            "<div onclick={@handler}></div>",
-            "<iframe srcdoc={@body}></iframe>",
-            "<img src={@url}>",
-            "<svg><rect fill={@paint}/></svg>",
-            "<svg><path d={@path}/></svg>",
-            "<svg><g transform=\"translate({@x} 0)\"></g></svg>",
-            "<button phx-click={@event}>Go</button>",
-            "<div {@attributes}></div>",
-            "<{@element}></{@element}>",
-            "<div>{some_expression}</div>",
-            "<div>{@field + 1}</div>",
-            "<div>{@field</div>",
-            "<div>}</div>",
-            "<div><span></div>",
-            "<div>",
+        // Each source names the parser rule that must reject it, with the
+        // exact diagnostic coordinate, so an unrelated earlier error or a
+        // block-level (rather than brace-level) position cannot satisfy it.
+        for (source, expected) in [
+            (
+                "<div class=\"{@label}\">value</div>",
+                "must occupy its complete unquoted value: class={@field} at line 1, column 13",
+            ),
+            (
+                "<div class=prefix{@label}>value</div>",
+                "must occupy its complete value at line 1, column 18",
+            ),
+            (
+                "<div title=\">\" class=\"{@label}\">value</div>",
+                "must occupy its complete unquoted value: class={@field} at line 1, column 23",
+            ),
+            (
+                "<div class=\"ok\">\n  <span title=\"x{@y}\">t</span>\n</div>",
+                "must occupy its complete unquoted value: title={@field} at line 2, column 17",
+            ),
+            (
+                "<script>{@label}</script>",
+                "element \"script\" is unsupported in Rust component templates; load assets in the application layout at line 1, column 1",
+            ),
+            (
+                "<svg><script>{@label}</script></svg>",
+                "element \"script\" is unsupported in Rust component templates; load assets in the application layout at line 1, column 6",
+            ),
+            (
+                "<style>{@label}</style>",
+                "element \"style\" is unsupported in Rust component templates; load assets in the application layout at line 1, column 1",
+            ),
+            (
+                "<title>{@label}</title>",
+                "unsupported HTML component element \"title\"; document and executable contexts belong in the application layout at line 1, column 1",
+            ),
+            (
+                "<textarea>{@label}</textarea>",
+                "dynamic slots in textarea content are unsupported at line 1, column 11",
+            ),
+            (
+                "<!-- {@label} -->",
+                "dynamic slots in HTML comments are unsupported at line 1, column 6",
+            ),
+            (
+                "<div style={@css}></div>",
+                "dynamic attribute \"style\" is unsupported; executable contexts, arbitrary URLs and event names are not accepted at line 1, column 12",
+            ),
+            (
+                "<div onclick={@handler}></div>",
+                "dynamic attribute \"onclick\" is unsupported; executable contexts, arbitrary URLs and event names are not accepted at line 1, column 14",
+            ),
+            (
+                "<iframe src=\"https://x\"></iframe>",
+                "element \"iframe\" is unsupported in Rust component templates; load assets in the application layout at line 1, column 1",
+            ),
+            (
+                "<div srcdoc={@body}></div>",
+                "dynamic attribute \"srcdoc\" is unsupported; executable contexts, arbitrary URLs and event names are not accepted at line 1, column 13",
+            ),
+            (
+                "<img src={@url}>",
+                "dynamic attribute \"src\" is unsupported; executable contexts, arbitrary URLs and event names are not accepted at line 1, column 10",
+            ),
+            (
+                "<svg><rect fill={@paint}/></svg>",
+                "dynamic SVG attribute \"fill\" is unsupported; use a reviewed typed geometry context or static palette classes at line 1, column 17",
+            ),
+            (
+                "<svg><path d={@path}/></svg>",
+                "dynamic SVG attribute \"d\" is unsupported; use a reviewed typed geometry context or static palette classes at line 1, column 14",
+            ),
+            (
+                "<svg><g transform=\"translate({@x} 0)\"></g></svg>",
+                "must occupy its complete unquoted value: transform={@field} at line 1, column 30",
+            ),
+            (
+                "<button phx-click={@event}>Go</button>",
+                "dynamic attribute \"phx-click\" is unsupported; executable contexts, arbitrary URLs and event names are not accepted at line 1, column 19",
+            ),
+            (
+                "<div {@attributes}></div>",
+                "attribute spreads are unsupported at line 1, column 6",
+            ),
+            (
+                "<{@element}></{@element}>",
+                "expected a static HTML/SVG element name at line 1, column 1",
+            ),
+            (
+                "<div>{some_expression}</div>",
+                "only {@field} slots are supported; use typed components for conditional content at line 1, column 6",
+            ),
+            (
+                "<div>{@field + 1}</div>",
+                "expected one assigns field after @; template expressions are unsupported at line 1, column 6",
+            ),
+            (
+                "<div>{@field</div>",
+                "unclosed template slot at line 1, column 6",
+            ),
+            (
+                "<div>}</div>",
+                "unexpected closing template brace at line 1, column 6",
+            ),
+            (
+                "<div><span></div>",
+                "closing element div does not match span at line 1, column 12",
+            ),
+            ("<div>", "unclosed element div at end of template"),
         ] {
-            assert!(tokenize(source).is_err(), "accepted {source}");
+            let Err(message) = tokenize(source) else {
+                panic!("accepted {source:?}");
+            };
+            assert!(
+                message.contains(expected),
+                "rejecting {source:?} reported {message:?}, expected {expected:?}"
+            );
         }
     }
 
@@ -1081,6 +1264,26 @@ mod tests {
             .is_err()
         );
         assert!(
+            derive_event(syn::parse_quote!(
+                #[live_event(rename = "x")]
+                enum Event {
+                    A,
+                }
+            ))
+            .is_err()
+        );
+        assert!(
+            derive_event(syn::parse_quote!(
+                enum Event {
+                    A {
+                        #[live_event(rename = "x")]
+                        value: i64,
+                    },
+                }
+            ))
+            .is_err()
+        );
+        assert!(
             derive_assigns(syn::parse_quote!(
                 struct Assigns<T> {
                     field: T,
@@ -1090,8 +1293,12 @@ mod tests {
         );
     }
 
+    // Token smoke: checks that emitted template and derive token streams contain
+    // the expected slot, field, and `budget . nested` helper names (rather than
+    // asserting runtime argument custody; repeated single-slot budget exhaustion
+    // is covered in dreamvm-liveview's structural_roundtrip suite).
     #[test]
-    fn emitted_code_has_shared_budget_and_both_slot_paths() {
+    fn emitted_tokens_contain_expected_slot_field_and_budget_helper_names() {
         let code = compile_template(TemplateInput {
             assigns: syn::parse_quote!(Assigns),
             source: LitStr::new(
@@ -1141,6 +1348,10 @@ mod tests {
                 .len(),
             1
         );
+        // Ordinary text can spell literal braces with character references.
+        let refs = parsed("<div>&#123;literal&#125;</div>");
+        assert_eq!(refs.slots.len(), 0);
+        assert_eq!(refs.statics, ["<div>&#123;literal&#125;</div>"]);
         for source in [
             "<script>const o = {x: 1};</script>",
             "<style>p { color: red; }</style>",
