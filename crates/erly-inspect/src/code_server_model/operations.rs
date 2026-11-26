@@ -432,7 +432,7 @@ pub enum AtomicLoadOutcome {
 /// Predict the outcome of `code:atomic_load(Modules)` -- the all-or-nothing
 /// multi-module loader (OTP-21+, the relup-safe load mechanism).
 ///
-/// Two pre-passes mirror `erlang:finish_loading/1` exactly:
+/// Two pre-passes reproduce `erlang:finish_loading/1`'s guards:
 ///
 /// 1. **Duplicate-module check** (`beam_bif_load.c:429-441`): a `seen`-flag
 ///    sweep detects any module that appears more than once in the input list
@@ -447,6 +447,11 @@ pub enum AtomicLoadOutcome {
 ///    (`current=None, old=Some`) does NOT abort: `curr.code_hdr` is NULL so
 ///    the guard short-circuits and the load succeeds
 ///    ([`LoadOutcome::LoadedIntoDeletedSlot`]).
+///
+/// Both guards reject the whole batch like OTP. The duplicate summary is a
+/// set of unique module names, though: OTP's reply lists one error per
+/// occurrence after the first (a triple occurrence yields two entries), and
+/// this model collapses that to one entry per offending module.
 ///
 /// If neither pre-pass fires, every load is applied and per-module
 /// sub-outcomes are returned ([`AtomicLoadOutcome::Loaded`]).

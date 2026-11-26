@@ -88,9 +88,11 @@ pub fn is_safe_to_load_file(snap: &Snapshot, module: &Atom) -> bool {
 /// caller that only iterates or tests membership pays nothing. Callers that
 /// need it to outlive the snapshot clone it themselves.
 ///
-/// Returns an empty set when the module is not loaded, when no old version
-/// exists, or when no processes are holding it -- the same uniform "empty
-/// means none" contract in all three cases.
+/// Returns an empty set when `module` has no entry in the snapshot at all.
+/// An existing entry is returned with whatever holder set it records: a
+/// deleted-state entry (`current=None, old=Some`) can carry holders, and
+/// this getter reports them unchanged rather than treating the module as
+/// unloaded.
 ///
 /// Analogue of `erlang:check_process_code/2` applied across all known
 /// processes in the snapshot.
@@ -123,11 +125,13 @@ pub fn versions_present(snap: &Snapshot) -> BTreeSet<(Atom, ModuleVersion)> {
     result
 }
 
-/// Is `pid` executing old code for `module` according to the snapshot?
+/// Is `pid` recorded as holding old code for `module` in the snapshot?
 ///
-/// Analogue of `erlang:check_process_code/2` for a single process. Returns
-/// `false` when the module is not loaded, when no old version exists, or when
-/// the pid is not in `holders_of_old`.
+/// Tests membership in `holders_of_old` -- a reference relationship, not an
+/// execution location. Like `erlang:check_process_code/2` (its OTP analogue),
+/// this covers any reference into old code, including a continuation pointer
+/// captured while the process was executing that version. Returns `false`
+/// when the module has no snapshot entry or the pid is not in the holder set.
 pub fn is_holding_old(snap: &Snapshot, pid: &Pid, module: &Atom) -> bool {
     snap.modules
         .get(module)
