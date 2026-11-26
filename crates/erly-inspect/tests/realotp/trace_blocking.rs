@@ -360,3 +360,92 @@ fn explicit_stop_clears_trace_state() {
 
     result.expect("all retry attempts failed");
 }
+
+/// Scenario 4: receive-enabled sessions discriminate events with the
+/// sender node.
+///
+/// OTP 27+ dbg installs patterns on its own trace session. The receive
+/// discriminator must therefore go through `dbg:tpe/2`, the
+/// session-aware route through the dbg server that owns the tracer;
+/// the legacy `erlang:trace_pattern/3` stages the event pattern on the
+/// unrelated default session, where the tracer never sees it. This
+/// pins the observable outcome: receive events carry the match-spec
+/// result, and for a local sender it equals the peer node.
+#[test]
+fn receive_events_carry_the_peer_node_discriminator() {
+    use erly_trace::events::TraceEventKind;
+
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_millis(500),
+        |_e: &String| true,
+        || {
+            let fixture = match start_trace_node() {
+                Some(f) => f,
+                None => return Ok(()), // toolchain unavailable; skip
+            };
+
+            let mut trace_live = try_connect_to_fixture(&fixture)?;
+            let peer_node = trace_live.peer().name.as_str().to_owned();
+            let recipe = Recipe {
+                patterns: vec![],
+                processes: ProcessSelector::All,
+                flags: ProcessFlags {
+                    recv: true,
+                    ..ProcessFlags::default()
+                },
+                limits: Limits {
+                    max_events: None,
+                    max_duration: Some(Duration::from_secs(20)),
+                    read_timeout: Some(Duration::from_secs(2)),
+                },
+            };
+
+            let mut session = trace_live
+                .trace(&recipe)
+                .map_err(|e| format!("trace start: {e:?}"))?;
+
+            // The all-process recv recipe sees every mailbox arrival on
+            // the peer (the fixture loop, rex, net_kernel, ...), so a
+            // discriminated receive event arrives quickly. Bound the
+            // wait generously: workspace-parallel load slows the peer.
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut discriminated = false;
+            while Instant::now() < deadline {
+                match session.next_event() {
+                    Ok(Some(TraceEvent::Trace(msg))) => {
+                        if let TraceEventKind::Receive {
+                            pam_result: Some(node),
+                            ..
+                        } = &msg.event
+                        {
+                            let expected = Term::Atom(Atom::known(&peer_node));
+                            if node == &expected {
+                                discriminated = true;
+                                break;
+                            }
+                            return Err(format!(
+                                "receive discriminator {node:?} does not match peer {peer_node}"
+                            ));
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Err(
+                            "session stopped before a discriminated receive event".to_string()
+                        )
+                    }
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            }
+            let _ = session.stop();
+            if !discriminated {
+                return Err("no receive event carried the node discriminator within 15s".to_string());
+            }
+            drop(trace_live);
+            Ok(())
+        },
+    );
+
+    result.expect("all retry attempts failed");
+}

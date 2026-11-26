@@ -10,15 +10,16 @@ use crate::deps::erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc, take_badrpc_
 use crate::deps::erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
 use crate::tracer_client::{TraceEvent, TracerClient, TracerError, is_idle_timeout};
 use erly_etf::Term;
-use erly_symbols::{Atom, NodeName};
+use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::deps::erly_erldist_blocking::Adapter;
 
 use crate::trace::blocking::error::TraceClientError;
 use crate::trace::blocking::limits::{LimitDecision, LimitTracker};
 use crate::trace::blocking::recipe::{
-    Recipe, RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_call,
-    encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
+    Recipe, RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes,
+    encode_session_destroy_call, encode_trace_port_control_call, encode_trace_port_spec_call,
+    encode_tracer_call,
 };
 
 type TraceStream = BufReader<TcpStream>;
@@ -106,6 +107,8 @@ impl<A: Adapter> TraceClient<A> {
         TraceSession {
             parent: self,
             tracer: None,
+            // Placeholder dbg-server pid for sessions built outside `trace()`.
+            dbg_server: Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1),
             limits: LimitTracker::new(limits),
             stopped: true,
             stop_reason: StopReason::UserStop,
@@ -173,8 +176,21 @@ impl<A: Adapter> TraceClient<A> {
     /// Start a trace session per `recipe`.
     ///
     /// Issues the setup RPCs (`dbg:trace_port`, `dbg:tracer`, one
-    /// `dbg:tp` / `dbg:tpl` per pattern, one `dbg:p` per process
-    /// selector entry) and connects to the remote tracer port.
+    /// `dbg:tp` / `dbg:tpl` per pattern, the `dbg:tpe` receive
+    /// discriminator when the recipe enables `receive`, and one
+    /// `dbg:p` per process selector entry) and connects to the remote
+    /// tracer port.
+    ///
+    /// Failures are classified by when they fire. An explicit refusal
+    /// (`{error, _}` from `dbg:tracer`) fires before any remote state
+    /// was claimed and needs no cleanup. A failure after `dbg:tracer`
+    /// acknowledged `{ok, DbgServer}` triggers a best-effort
+    /// `dbg:session_destroy(DbgServer)` rollback before propagating.
+    /// A control-plane RPC deadline -- including on the `dbg:tracer`
+    /// round trip itself -- returns an error *without* cleanup: the
+    /// install was never acknowledged, so the remote dbg state is
+    /// unconfirmed, and a blind stop could destroy a dbg server owned
+    /// by another client.
     ///
     /// Returns a [`TraceSession`] that yields typed events.
     pub fn trace(&mut self, recipe: &Recipe) -> Result<TraceSession<'_, A>, TraceClientError> {
@@ -196,7 +212,9 @@ impl<A: Adapter> TraceClient<A> {
         }
 
         // Step 2: install the tracer using the spec fun. Errors
-        // surface as RemoteRefused.
+        // surface as RemoteRefused. A successful install acknowledges
+        // the dbg server pid that now owns our tracer and trace
+        // session; teardown and rollback target that pid.
         let mut tracer_reply = self.run_rpc(encode_tracer_call(port_fun))?;
         if let Some(reason) = take_badrpc_reason(&mut tracer_reply) {
             return Err(TraceClientError::BadRpc {
@@ -204,11 +222,14 @@ impl<A: Adapter> TraceClient<A> {
                 reason: Box::new(reason),
             });
         }
-        match &tracer_reply {
+        let dbg_server = match &tracer_reply {
             Term::Tuple(elements)
                 if elements.len() == 2 && atom_eq(&elements[0], "ok") && is_pid(&elements[1]) =>
             {
-                // ok
+                let Term::Pid(pid) = &elements[1] else {
+                    unreachable!("checked is_pid above");
+                };
+                pid.clone()
             }
             Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
                 return Err(TraceClientError::RemoteRefused {
@@ -222,7 +243,7 @@ impl<A: Adapter> TraceClient<A> {
                     term: Box::new(tracer_reply),
                 });
             }
-        }
+        };
 
         // Steps 3-5 run after the remote tracer is installed. Any error
         // here must trigger a best-effort cleanup before propagating,
@@ -233,15 +254,17 @@ impl<A: Adapter> TraceClient<A> {
             Ok(tracer_client) => Ok(TraceSession {
                 parent: self,
                 tracer: Some(tracer_client),
+                dbg_server,
                 limits: LimitTracker::new(recipe.limits),
                 stopped: false,
                 stop_reason: StopReason::UserStop, // updated when the session ends
                 cleanup_done: false,
             }),
             Err(setup_err) => {
-                // Best-effort: send dbg:stop() and discard the result.
-                // The original setup error is what the caller needs to see.
-                let _ = self.run_one_shot_cleanup();
+                // Best-effort: destroy the acquired dbg session and
+                // discard the result. The original setup error is what
+                // the caller needs to see.
+                let _ = self.run_one_shot_cleanup(&dbg_server);
                 Err(setup_err)
             }
         }
@@ -263,14 +286,16 @@ impl<A: Adapter> TraceClient<A> {
             parse_listen_port_reply(&reply)?
         };
 
-        // Step 4a: install the sender-discriminator receive match spec for
-        // every session that enables the 'receive' flag. `dbg:stop()` clears
-        // send/receive patterns, so a cached per-client success would be stale
-        // after the first session. The operation is idempotent.
+        // Step 4a: install the sender-discriminator receive match spec on
+        // the traced dbg session for every session that enables the
+        // 'receive' flag. `dbg:session_destroy` releases the session's
+        // patterns, so a cached per-client success would be stale after
+        // the first session. The operation is idempotent.
         if recipe.flags.recv {
             let env = encode_receive_match_spec_call();
+            let label = env.label;
             let reply = self.run_rpc(env)?;
-            check_trace_pattern_reply(&reply)?;
+            check_setup_reply(label, &reply)?;
         }
 
         // Step 4b: install patterns and process flags.
@@ -286,14 +311,14 @@ impl<A: Adapter> TraceClient<A> {
         connect_tracer_port(host, listen_port, recipe.limits.read_timeout)
     }
 
-    /// Send `dbg:stop()` and drive it to completion, ignoring the
-    /// reply.
+    /// Destroy the acquired dbg session and drive the call to
+    /// completion, ignoring the reply.
     ///
     /// Used as best-effort cleanup when setup fails after the remote
     /// tracer is already running. Errors are swallowed; the caller
     /// holds the real error to surface.
-    fn run_one_shot_cleanup(&mut self) -> Result<(), TraceClientError> {
-        let env = encode_stop_call();
+    fn run_one_shot_cleanup(&mut self, dbg_server: &Pid) -> Result<(), TraceClientError> {
+        let env = encode_session_destroy_call(dbg_server);
         let RpcEnvelope {
             module,
             function,
@@ -341,10 +366,12 @@ impl<A: Adapter> TraceClient<A> {
 /// Yields typed events from the remote tracer port until a limit is
 /// reached, the caller calls [`TraceSession::stop`], or the remote
 /// closes. Dropping the session issues a best-effort
-/// `dbg:stop()` cleanup RPC.
+/// `dbg:session_destroy(Pid)` cleanup RPC against the dbg server that
+/// acknowledged the tracer install.
 pub struct TraceSession<'a, A: Adapter = DistConnection> {
     parent: &'a mut TraceClient<A>,
     tracer: Option<TracerClient<TraceStream>>,
+    dbg_server: Pid,
     limits: LimitTracker,
     stopped: bool,
     stop_reason: StopReason,
@@ -462,9 +489,9 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
 
     /// Stop the session early, surfacing the cleanup result.
     ///
-    /// Sends `dbg:stop()` over RPC, waits for the reply, and
-    /// returns a [`TraceSummary`]. The [`Drop`] impl then runs as a
-    /// no-op because `cleanup_done` is set on success.
+    /// Destroys the acquired dbg session over RPC, waits for the
+    /// reply, and returns a [`TraceSummary`]. The [`Drop`] impl then
+    /// runs as a no-op because `cleanup_done` is set on success.
     pub fn stop(mut self) -> Result<TraceSummary, TraceClientError> {
         let prior_stopped = self.stopped;
         self.stopped = true;
@@ -484,7 +511,7 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
         result.map(|()| summary)
     }
 
-    /// Send `dbg:stop()` and drive the round-trip to
+    /// Destroy the acquired dbg session and drive the round-trip to
     /// completion. Used by [`TraceSession::stop`] which surfaces
     /// errors.
     fn run_cleanup_rpc_full(&mut self) -> Result<(), TraceClientError> {
@@ -502,7 +529,7 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
                 reason: Box::new(reason),
             });
         }
-        // dbg:stop/0 returns `ok` on success.
+        // dbg:session_destroy/1 returns `ok` once the dbg server is down.
         match &reply {
             Term::Atom(a) if a.as_str() == "ok" => Ok(()),
             _ => Err(TraceClientError::UnexpectedReply {
@@ -512,15 +539,18 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
         }
     }
 
-    /// Send `dbg:stop()` without waiting for the reply.
+    /// Destroy the acquired dbg session without waiting for the reply.
     ///
     /// Used by [`Drop`]: a destructor cannot block on a peer that
     /// may already be unhealthy. The sent bytes still drain to the
     /// remote rex server through the kernel socket buffer; the
     /// server processes the request even if our process exits
-    /// immediately afterwards.
+    /// immediately afterwards. The caller retires the returned
+    /// correlation: a destructor cannot consume the reply, and an
+    /// abandoned pending entry would retain it in the parent's RPC
+    /// state.
     fn send_cleanup_rpc(&mut self) -> Result<(PendingId, &'static str), TraceClientError> {
-        let env = encode_stop_call();
+        let env = encode_session_destroy_call(&self.dbg_server);
         let RpcEnvelope {
             module,
             function,
@@ -630,37 +660,14 @@ fn drive_pending<A: Adapter>(
     })
 }
 
-/// Check the reply from `erlang:trace_pattern/3`.
+/// Check the reply from a `dbg:tp` / `dbg:tpl` / `dbg:tpe` /
+/// `dbg:p` setup call.
 ///
-/// A successful call returns a non-negative integer (the count of
-/// matching modules / function patterns updated; for `'receive'` the
-/// OTP 28 implementation returns `1`). An error reply is a 2-tuple
-/// `{error, Reason}`. Any other shape is unexpected.
-fn check_trace_pattern_reply(reply: &Term) -> Result<(), TraceClientError> {
-    if let Some(reason) = is_badrpc(reply) {
-        return Err(TraceClientError::BadRpc {
-            call: "erlang:trace_pattern",
-            reason: Box::new(reason.clone()),
-        });
-    }
-    match reply {
-        // OTP returns a non-negative count. SmallInteger is u8, so
-        // always non-negative. Integer is i32; guard against negatives.
-        Term::SmallInteger(_) => Ok(()),
-        Term::Integer(n) if *n >= 0 => Ok(()),
-        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
-            Err(TraceClientError::RemoteRefused {
-                call: "erlang:trace_pattern",
-                reason: Box::new(elements[1].clone()),
-            })
-        }
-        _ => Err(TraceClientError::UnexpectedReply {
-            call: "erlang:trace_pattern",
-            term: Box::new(reply.clone()),
-        }),
-    }
-}
-
+/// A successful call returns `{ok, MatchDescList}` where each item is
+/// a `{matched, Node, Count}` tuple (or a `{saved, Id}` pattern id).
+/// A per-node failure is a `{matched, Node, 0, Else}` 4-tuple; a
+/// remote error reply is a 2-tuple `{error, Reason}`. Any other shape
+/// is unexpected.
 fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceClientError> {
     // dbg:tp / dbg:tpl reply: `{ok, [{matched, _Node, N}]}` or
     //   `{error, Reason}` or `{ok, []}` for no-match.
@@ -854,6 +861,11 @@ fn is_pid(t: &Term) -> bool {
 mod tests {
     use super::*;
 
+    /// Placeholder dbg-server pid for sessions built outside `trace()`.
+    fn mock_dbg_server_pid() -> Pid {
+        Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1)
+    }
+
     fn connected_tracer_stream(read_timeout: Option<Duration>) -> TraceStream {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
         let port = listener.local_addr().expect("listener address").port();
@@ -903,6 +915,7 @@ mod tests {
         let mut session = TraceSession {
             parent: &mut parent,
             tracer: Some(tracer),
+            dbg_server: mock_dbg_server_pid(),
             limits: LimitTracker::new(crate::trace::blocking::Limits {
                 max_events: None,
                 max_duration: Some(Duration::from_millis(50)),
@@ -938,6 +951,7 @@ mod tests {
         let mut session = TraceSession {
             parent: &mut parent,
             tracer: Some(TracerClient::new(BufReader::new(stream))),
+            dbg_server: mock_dbg_server_pid(),
             limits: LimitTracker::new(crate::trace::blocking::Limits {
                 max_events: None,
                 max_duration: Some(Duration::from_secs(1)),
@@ -983,6 +997,7 @@ mod tests {
         let mut session = TraceSession {
             parent: &mut parent,
             tracer: Some(TracerClient::new(BufReader::new(stream))),
+            dbg_server: mock_dbg_server_pid(),
             limits: LimitTracker::new(crate::trace::blocking::Limits {
                 max_events: Some(expected.len() as u64),
                 max_duration: Some(Duration::from_secs(2)),
@@ -1024,6 +1039,7 @@ mod tests {
         let mut session = TraceSession {
             parent: &mut parent,
             tracer: Some(TracerClient::new(BufReader::new(stream))),
+            dbg_server: mock_dbg_server_pid(),
             limits: LimitTracker::new(crate::trace::blocking::Limits {
                 max_events: None,
                 max_duration: Some(Duration::from_secs(1)),
@@ -1068,6 +1084,7 @@ mod tests {
         let mut session = TraceSession {
             parent: &mut parent,
             tracer: Some(TracerClient::new(BufReader::new(stream))),
+            dbg_server: mock_dbg_server_pid(),
             limits: LimitTracker::new(crate::trace::blocking::Limits {
                 max_events: None,
                 max_duration: Some(Duration::from_millis(200)),
@@ -1111,6 +1128,7 @@ mod tests {
             let mut session = TraceSession {
                 parent: &mut parent,
                 tracer: Some(TracerClient::new(BufReader::new(stream))),
+                dbg_server: mock_dbg_server_pid(),
                 limits: LimitTracker::new(crate::trace::blocking::Limits {
                     max_events: Some(expected.len() as u64),
                     max_duration: None,
@@ -1151,6 +1169,7 @@ mod tests {
         let mut session = TraceSession {
             parent: &mut parent,
             tracer: Some(TracerClient::new(BufReader::new(stream))),
+            dbg_server: mock_dbg_server_pid(),
             limits: LimitTracker::new(crate::trace::blocking::Limits {
                 max_events: None,
                 max_duration: Some(Duration::from_millis(100)),
@@ -1178,25 +1197,6 @@ mod tests {
     }
 
     // --- is_badrpc detection across all parsers ---
-
-    #[test]
-    fn check_trace_pattern_reply_detects_badrpc() {
-        let reply = Term::Tuple(vec![
-            Term::Atom(Atom::known("badrpc")),
-            Term::Atom(Atom::known("nodedown")),
-        ]);
-        let err = check_trace_pattern_reply(&reply).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                TraceClientError::BadRpc {
-                    call: "erlang:trace_pattern",
-                    ..
-                }
-            ),
-            "expected BadRpc for erlang:trace_pattern, got {err:?}"
-        );
-    }
 
     #[test]
     fn check_setup_reply_detects_badrpc() {
@@ -1259,46 +1259,6 @@ mod tests {
             }
             other => panic!("expected TracePatternRefused, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn check_trace_pattern_reply_accepts_small_integer() {
-        // erlang:trace_pattern('receive', ..., []) returns 1 on OTP 28.
-        assert!(check_trace_pattern_reply(&Term::SmallInteger(1)).is_ok());
-    }
-
-    #[test]
-    fn check_trace_pattern_reply_accepts_integer() {
-        assert!(check_trace_pattern_reply(&Term::Integer(42)).is_ok());
-    }
-
-    #[test]
-    fn check_trace_pattern_reply_surfaces_error_tuple() {
-        let reply = Term::Tuple(vec![
-            Term::Atom(Atom::known("error")),
-            Term::Atom(Atom::known("badarg")),
-        ]);
-        let err = check_trace_pattern_reply(&reply).unwrap_err();
-        assert!(matches!(
-            err,
-            TraceClientError::RemoteRefused {
-                call: "erlang:trace_pattern",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn check_trace_pattern_reply_unexpected_shape() {
-        let reply = Term::Atom(Atom::known("wat"));
-        let err = check_trace_pattern_reply(&reply).unwrap_err();
-        assert!(matches!(
-            err,
-            TraceClientError::UnexpectedReply {
-                call: "erlang:trace_pattern",
-                ..
-            }
-        ));
     }
 
     #[test]
@@ -1485,17 +1445,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn check_trace_pattern_reply_rejects_negative_integer() {
-        // erlang:trace_pattern/3 returns a non-negative count;
-        // a negative Integer is malformed / unexpected.
-        let err = check_trace_pattern_reply(&Term::Integer(-1)).unwrap_err();
-        assert!(matches!(
-            err,
-            TraceClientError::UnexpectedReply {
-                call: "erlang:trace_pattern",
-                ..
-            }
-        ));
-    }
 }

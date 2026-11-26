@@ -73,8 +73,13 @@ fn drop_session_sends_stop_envelope() {
     );
     let (m, f, args) = extract_call_args(&messages[0]);
     assert_eq!(m, "dbg");
-    assert_eq!(f, "stop");
-    assert_eq!(args, Term::Nil);
+    assert_eq!(f, "session_destroy");
+    let Term::List { elements, tail } = &args else {
+        panic!("expected one-arg list, got {args:?}");
+    };
+    assert!(matches!(tail.as_ref(), Term::Nil));
+    assert_eq!(elements.len(), 1, "session_destroy takes the dbg server pid");
+    assert!(matches!(&elements[0], Term::Pid(_)), "arg is a pid");
 }
 
 #[test]
@@ -103,7 +108,7 @@ fn dropping_after_stop_does_not_resend() {
     );
     let (m, f, _) = extract_call_args(&messages[0]);
     assert_eq!(m, "dbg");
-    assert_eq!(f, "stop");
+    assert_eq!(f, "session_destroy");
 }
 
 #[test]

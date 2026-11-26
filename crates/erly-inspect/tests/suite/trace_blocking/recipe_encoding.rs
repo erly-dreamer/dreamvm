@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_inspect::trace::blocking::_recipe_internals::{
-    encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_call,
+    encode_receive_match_spec_call, encode_recipe_envelopes, encode_session_destroy_call,
     encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
 };
 use erly_inspect::trace::blocking::{
@@ -708,11 +708,13 @@ fn encodes_tracer_call_carries_port_fun_verbatim() {
 }
 
 #[test]
-fn encodes_stop_call() {
-    let env = encode_stop_call();
+fn encodes_session_destroy_call_for_the_acquired_dbg_server() {
+    let dbg_server = Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1);
+    let env = encode_session_destroy_call(&dbg_server);
     assert_eq!(env.module.as_str(), "dbg");
-    assert_eq!(env.function.as_str(), "stop");
-    assert_eq!(env.args, Term::Nil);
+    assert_eq!(env.function.as_str(), "session_destroy");
+    assert_eq!(env.label, "dbg:session_destroy");
+    assert_eq!(env.args, list(vec![Term::Pid(dbg_server)]));
 }
 
 #[test]
@@ -760,19 +762,17 @@ fn limits_default_is_safe_pull_with_no_caps() {
 
 #[test]
 fn encode_receive_match_spec_call_shape() {
-    // erlang:trace_pattern('receive',
-    //     [{ ['$1', '_', '_'], [], [{message, '$1'}] }],
-    //     [])
-    // Head pattern binds Node (args[0]); after install, the 5th element
-    // of the receive-trace tuple is the Node atom. For the after-N timeout
-    // branch, Node == clock_service; for real receives, Node is the actual
-    // node atom.
+    // dbg:tpe('receive', [{ ['$1', '_', '_'], [], [{message, '$1'}] }])
+    // Head pattern binds Node (args[0]); after install, the match-spec
+    // result of the receive-trace tuple is the Node atom. For the after-N
+    // timeout branch, Node == clock_service; for real receives, Node is
+    // the actual node atom.
     let env = encode_receive_match_spec_call();
-    assert_eq!(env.module.as_str(), "erlang");
-    assert_eq!(env.function.as_str(), "trace_pattern");
-    assert_eq!(env.label, "erlang:trace_pattern");
+    assert_eq!(env.module.as_str(), "dbg");
+    assert_eq!(env.function.as_str(), "tpe");
+    assert_eq!(env.label, "dbg:tpe");
 
-    // Args should be a list of 3: ['receive', MatchSpec, []]
+    // Args should be a list of 2: ['receive', MatchSpec]
     let args_elements = match &env.args {
         Term::List { elements, tail } => {
             assert!(matches!(tail.as_ref(), Term::Nil));
@@ -780,13 +780,10 @@ fn encode_receive_match_spec_call_shape() {
         }
         other => panic!("expected list args, got {other:?}"),
     };
-    assert_eq!(args_elements.len(), 3, "three args: atom, spec, flags");
+    assert_eq!(args_elements.len(), 2, "two args: event atom, spec");
 
     // First arg: atom 'receive'
     assert_eq!(args_elements[0], atom_term("receive"));
-
-    // Third arg: [] (no flags)
-    assert_eq!(args_elements[2], Term::Nil);
 
     // Second arg: the match spec -- one-element list
     let spec_elements = match &args_elements[1] {

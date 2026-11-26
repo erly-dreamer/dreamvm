@@ -5,8 +5,10 @@
 //! set of trace patterns and process flags described by a [`Recipe`],
 //! and iterate the resulting [`TraceEvent`] stream until a limit fires
 //! or the caller stops the session. Setup and teardown are fully
-//! owned: dropping the session sends a best-effort `dbg:stop()` so a
-//! forgotten cleanup never leaks a tracer process on the remote node.
+//! owned: dropping the session sends a best-effort
+//! `dbg:session_destroy(Pid)` for the dbg server that acknowledged the
+//! tracer install, so a forgotten cleanup never leaks a tracer process
+//! on the remote node.
 //!
 //! ## Quick start
 //!
@@ -62,9 +64,9 @@
 //! process means assembling several RPC calls (`dbg:tracer`,
 //! `dbg:tp` / `dbg:tpl`, `dbg:p`), opening a TCP listener the remote
 //! node's trace-port driver connects back to, decoding the resulting
-//! binary event stream, and remembering to call `dbg:stop()` on every
-//! exit path. This crate wraps that whole loop behind a [`Recipe`]
-//! value and a blocking iterator.
+//! binary event stream, and remembering to tear the dbg session down
+//! on every exit path. This crate wraps that whole loop behind a
+//! [`Recipe`] value and a blocking iterator.
 //!
 //! If you are coming from the Rust side: a [`Recipe`] is the
 //! declarative description of "trace these MFAs on these processes for
@@ -146,8 +148,9 @@ pub use session::{SessionPoll, StopReason, TraceClient, TraceSession, TraceSumma
 pub mod _recipe_internals {
     pub use crate::trace::blocking::limits::{LimitDecision, LimitTracker};
     pub use crate::trace::blocking::recipe::{
-        RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_call,
-        encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
+        RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes,
+        encode_session_destroy_call, encode_trace_port_control_call, encode_trace_port_spec_call,
+        encode_tracer_call,
     };
 }
 

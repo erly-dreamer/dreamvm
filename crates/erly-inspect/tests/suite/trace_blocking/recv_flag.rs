@@ -46,14 +46,13 @@ fn extract_mf(msg: &erly_dist::DistMessage) -> (String, String) {
     (m.as_str().to_string(), f.as_str().to_string())
 }
 
-/// When `ProcessFlags { recv: true, .. }` is set, `trace()` must send an
-/// `erlang:trace_pattern` envelope as step 4a before the per-process flag
-/// RPCs.
+/// When `ProcessFlags { recv: true, .. }` is set, `trace()` must send a
+/// `dbg:tpe` envelope as step 4a before the per-process flag RPCs.
 ///
 /// The test provides replies for steps 1-3, then a `{badrpc, nodedown}` for
 /// the step-4a recv match-spec install. The call fails at step 4a; we verify
-/// that four envelopes were sent and that the fourth targets
-/// `erlang:trace_pattern`.
+/// that four envelopes were sent and that the fourth targets `dbg:tpe` --
+/// the session-aware route through the dbg server that owns the tracer.
 #[test]
 fn recv_flag_installs_receive_match_spec() {
     let (mut live, sent) = build_with_replies(vec![
@@ -63,7 +62,7 @@ fn recv_flag_installs_receive_match_spec() {
         Term::Tuple(vec![atom_term("ok"), mock_pid()]),
         // step 3: dbg:trace_port_control/2 -> {ok, Port}
         Term::Tuple(vec![atom_term("ok"), Term::Integer(9999)]),
-        // step 4a: erlang:trace_pattern('receive', ...) -> {badrpc, nodedown}
+        // step 4a: dbg:tpe('receive', ...) -> {badrpc, nodedown}
         badrpc(atom_term("nodedown")),
     ]);
 
@@ -82,33 +81,30 @@ fn recv_flag_installs_receive_match_spec() {
     assert!(
         matches!(
             err,
-            erly_inspect::trace::blocking::TraceClientError::BadRpc {
-                call: "erlang:trace_pattern",
-                ..
-            }
+            erly_inspect::trace::blocking::TraceClientError::BadRpc { call: "dbg:tpe", .. }
         ),
-        "expected BadRpc for erlang:trace_pattern, got {err:?}"
+        "expected BadRpc for dbg:tpe, got {err:?}"
     );
 
     let messages = sent.lock().unwrap();
-    // 5 envelopes: trace_port, tracer, trace_port_control, trace_pattern,
-    // plus a best-effort dbg:stop cleanup issued on error.
+    // 5 envelopes: trace_port, tracer, trace_port_control, tpe,
+    // plus a best-effort dbg:session_destroy cleanup issued on error.
     assert_eq!(
         messages.len(),
         5,
         "expected 5 sent envelopes (trace_port, tracer, trace_port_control, \
-         trace_pattern, stop cleanup), got {}",
+         tpe, session_destroy cleanup), got {}",
         messages.len()
     );
 
     let (m, f) = extract_mf(&messages[3]);
-    assert_eq!(m, "erlang", "4th RPC module must be erlang");
-    assert_eq!(f, "trace_pattern", "4th RPC function must be trace_pattern");
+    assert_eq!(m, "dbg", "4th RPC module must be dbg");
+    assert_eq!(f, "tpe", "4th RPC function must be tpe");
 }
 
 /// When `ProcessFlags { recv: false, .. }` (the default), `trace()` must NOT
-/// issue the `erlang:trace_pattern` envelope. Fail at step 3 to confirm only
-/// three envelopes were sent.
+/// issue the `dbg:tpe` envelope. Fail at step 3 to confirm only three
+/// envelopes were sent.
 #[test]
 fn no_recv_flag_skips_receive_match_spec() {
     let (mut live, sent) = build_with_replies(vec![
@@ -141,22 +137,22 @@ fn no_recv_flag_skips_receive_match_spec() {
 
     let messages = sent.lock().unwrap();
     // 4 envelopes: trace_port, tracer, trace_port_control (fails here),
-    // plus a best-effort dbg:stop cleanup issued on error.
+    // plus a best-effort dbg:session_destroy cleanup issued on error.
     assert_eq!(
         messages.len(),
         4,
-        "recv=false: 4 envelopes (trace_port, tracer, trace_port_control, stop cleanup), \
-         got {}",
+        "recv=false: 4 envelopes (trace_port, tracer, trace_port_control, \
+         session_destroy cleanup), got {}",
         messages.len()
     );
 
-    // Confirm none of the four RPCs is erlang:trace_pattern.
+    // Confirm none of the four RPCs is the receive match-spec install.
     for (i, msg) in messages.iter().enumerate() {
         let (m, f) = extract_mf(msg);
         assert_ne!(
             (m.as_str(), f.as_str()),
-            ("erlang", "trace_pattern"),
-            "envelope {i} must not be erlang:trace_pattern when recv=false"
+            ("dbg", "tpe"),
+            "envelope {i} must not be dbg:tpe when recv=false"
         );
     }
 }

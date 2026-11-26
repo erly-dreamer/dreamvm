@@ -65,9 +65,9 @@
 //! events. Driving it from a non-BEAM process means assembling several
 //! RPC calls (`dbg:tracer`, `dbg:tp` / `dbg:tpl`, `dbg:p`), opening a
 //! TCP listener the remote node's trace-port driver connects back to,
-//! decoding the resulting binary event stream, and remembering to call
-//! `dbg:stop()` on every exit path. This crate wraps that whole loop
-//! behind a [`Recipe`] value and an async iterator.
+//! decoding the resulting binary event stream, and remembering to tear
+//! the dbg session down on every exit path. This crate wraps that whole
+//! loop behind a [`Recipe`] value and an async iterator.
 //!
 //! If you are coming from the Rust side: a [`Recipe`] is the declarative
 //! description of "trace these MFAs on these processes for this long."

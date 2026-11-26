@@ -220,8 +220,12 @@ impl ProcessFlags {
     }
 }
 
-/// Bounded-session limits. Enforced client-side: the session stops on
-/// the first limit to fire.
+/// Bounded-session limits. Enforced client-side: when a limit fires,
+/// local event delivery stops and `next_event` returns `Ok(None)` with
+/// the firing limit recorded as the session's stop reason. Remote `dbg`
+/// session teardown is not part of the limit transition: it runs when
+/// [`TraceSession::stop`](crate::trace::blocking::TraceSession::stop)
+/// is called or the session is dropped.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Maximum number of trace events before auto-stop. `None` is
@@ -347,37 +351,44 @@ pub fn encode_trace_port_control_call(node: Atom) -> RpcEnvelope {
     }
 }
 
-/// Encode the `dbg:stop()` cleanup call.
+/// Encode the `dbg:session_destroy(DbgServer)` cleanup call.
 ///
-/// OTP deprecated `stop_clear/0` (which was a thin wrapper around
-/// `stop/0`) and `stop/0` now clears all tracing as expected.
-/// References: `dbg.erl:1723` (`stop/0`), `dbg.erl:1756-1757`
-/// (`stop_clear/0` delegating to `stop/0`).
-pub fn encode_stop_call() -> RpcEnvelope {
+/// `dbg_server` is the pid the peer's `dbg:tracer/2` returned as
+/// `{ok, DbgServer}`: the dbg server that recorded our tracer and
+/// owns the trace session holding every pattern this client installed.
+/// Destroying that session releases all of its trace settings,
+/// including the `dbg:tpe` receive discriminator, and stops the dbg
+/// server. Targeting the acknowledged pid keeps teardown on our own
+/// dbg instance even if the peer's registered default dbg server was
+/// replaced in the meantime; `dbg:stop/0` would resolve whatever the
+/// calling rpc worker sees, which on a remote worker is always the
+/// default registered server. References: `lib/runtime_tools/src/dbg.erl`
+/// (`stop/0` delegating to `session_destroy/1`, `tracer/2` replying
+/// `{ok, self()}`).
+pub fn encode_session_destroy_call(dbg_server: &Pid) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("dbg"),
-        function: Atom::known("stop"),
-        args: Term::Nil,
-        label: "dbg:stop",
+        function: Atom::known("session_destroy"),
+        args: list_or_nil(vec![Term::Pid(dbg_server.clone())]),
+        label: "dbg:session_destroy",
     }
 }
 
-/// Encode the `erlang:trace_pattern('receive', MatchSpec, [])` call
-/// that installs the node-discriminator match spec.
+/// Encode the `dbg:tpe('receive', MatchSpec)` call that installs the
+/// node-discriminator match spec on the traced dbg session.
 ///
-/// This match spec rewrites every `'receive'` trace event to include
-/// the Node atom as the 5th element:
+/// This match spec rewrites every `'receive'` trace event produced by
+/// that session to include the Node atom as the match-spec result:
 ///
 /// ```erlang
-/// erlang:trace_pattern('receive',
-///     [{ ['$1', '_', '_'], [], [{message, '$1'}] }],
-///     [])
+/// dbg:tpe('receive',
+///     [{ ['$1', '_', '_'], [], [{message, '$1'}] }])
 /// ```
 ///
 /// Head pattern `['$1', '_', '_']` captures `[Node, Sender, Msg]`
-/// per `dbg.erl:602` (OTP 28), binding `'$1'` to Node. The body
-/// action `{message, '$1'}` appends Node as the 5th element of the
-/// trace tuple: `{trace, Pid, 'receive', Msg, Node}`.
+/// per `dbg.erl` (`tpe/2` docs), binding `'$1'` to Node. The body
+/// action `{message, '$1'}` appends Node as the match-spec result of
+/// the trace tuple: `{trace, Pid, 'receive', Msg, Node}`.
 ///
 /// For the after-N timeout branch, ERTS passes `am_clock_service` as
 /// the from-arg; Node surfaces as the atom `clock_service`. For real
@@ -388,7 +399,12 @@ pub fn encode_stop_call() -> RpcEnvelope {
 /// also originate from clock_service but carry a 5-tuple `'CHANGE'`
 /// message, not a bare `timeout` atom).
 ///
-/// The call is global per node (not per-process) and is idempotent:
+/// The call must go through `dbg:tpe/2`, not the legacy
+/// `erlang:trace_pattern/3`: since OTP 27 dbg installs patterns on
+/// its own trace session, and the legacy three-arity call stages the
+/// event pattern on the unrelated default session where the tracer
+/// never sees it. `dbg:tpe/2` routes through the dbg server and
+/// affects every node its tracer covers. It is idempotent:
 /// installing the same spec twice is harmless.
 pub fn encode_receive_match_spec_call() -> RpcEnvelope {
     // Match spec: [{ ['$1', '_', '_'], [], [{message, '$1'}] }]
@@ -409,14 +425,11 @@ pub fn encode_receive_match_spec_call() -> RpcEnvelope {
     let clause = Term::Tuple(vec![head, guard, body]);
     let match_spec = list_or_nil(vec![clause]);
 
-    // Flags: [] (no trace-pattern flags; global is the default)
-    let flags = Term::Nil;
-
     RpcEnvelope {
-        module: Atom::known("erlang"),
-        function: Atom::known("trace_pattern"),
-        args: list_or_nil(vec![atom_term("receive"), match_spec, flags]),
-        label: "erlang:trace_pattern",
+        module: Atom::known("dbg"),
+        function: Atom::known("tpe"),
+        args: list_or_nil(vec![atom_term("receive"), match_spec]),
+        label: "dbg:tpe",
     }
 }
 

@@ -10,7 +10,7 @@ use crate::deps::erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use crate::trace::blocking::{_recipe_internals as recipe, Recipe, TraceClientError};
 use crate::tracer_client::{TraceEvent, TracerClient, TracerError};
 use erly_etf::Term;
-use erly_symbols::{Atom, NodeName};
+use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::trace::tokio::error::TraceTokioClientError;
 
@@ -267,15 +267,25 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
     /// Install `recipe` on the remote node and start a live trace session.
     ///
     /// Issues the setup RPCs (`dbg:trace_port`, `dbg:tracer`, one
-    /// `dbg:tp` / `dbg:tpl` per pattern, one `dbg:p` per process
-    /// selector entry) and connects to the remote tracer port.
+    /// `dbg:tp` / `dbg:tpl` per pattern, the `dbg:tpe` receive
+    /// discriminator when the recipe enables `receive`, and one
+    /// `dbg:p` per process selector entry) and connects to the remote
+    /// tracer port.
+    ///
+    /// Failures are classified by when they fire. An explicit refusal
+    /// (`{error, _}` from `dbg:tracer`) fires before any remote state
+    /// was claimed and needs no cleanup. A failure after `dbg:tracer`
+    /// acknowledged `{ok, DbgServer}` triggers a best-effort
+    /// `dbg:session_destroy(DbgServer)` rollback before propagating.
+    /// A control-plane RPC deadline -- including on the `dbg:tracer`
+    /// round trip itself -- returns an error *without* cleanup: the
+    /// install was never acknowledged, so the remote dbg state is
+    /// unconfirmed, and a blind stop could destroy a dbg server owned
+    /// by another client.
     ///
     /// Returns a [`TraceTokioSession`] that yields typed events. The
     /// `&mut self` borrow keeps the session alive; at most one session
     /// can be active per client.
-    ///
-    /// If any setup step fails after the tracer is installed, a
-    /// best-effort `dbg:stop()` is issued before the error is returned.
     pub async fn trace(
         &mut self,
         recipe_cfg: &Recipe,
@@ -294,7 +304,10 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
             });
         }
 
-        // Step 2: install the tracer using the spec fun.
+        // Step 2: install the tracer using the spec fun. A successful
+        // install acknowledges the dbg server pid that now owns our
+        // tracer and trace session; teardown and rollback target that
+        // pid.
         let mut tracer_reply = self
             .inner
             .run_rpc(recipe::encode_tracer_call(port_fun))
@@ -305,9 +318,15 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
                 reason: Box::new(reason),
             });
         }
-        match &tracer_reply {
+        let dbg_server = match &tracer_reply {
             Term::Tuple(elements)
-                if elements.len() == 2 && atom_eq(&elements[0], "ok") && is_pid(&elements[1]) => {}
+                if elements.len() == 2 && atom_eq(&elements[0], "ok") && is_pid(&elements[1]) =>
+            {
+                let Term::Pid(pid) = &elements[1] else {
+                    unreachable!("checked is_pid above");
+                };
+                pid.clone()
+            }
             Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
                 return Err(TraceTokioClientError::RemoteRefused {
                     call: "dbg:tracer",
@@ -320,7 +339,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
                     term: Box::new(tracer_reply),
                 });
             }
-        }
+        };
 
         // Steps 3-5: run after the tracer is installed. Any error triggers
         // a best-effort cleanup before propagating.
@@ -330,6 +349,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
                 client: &self.inner,
                 tracer: Some(tracer_client),
                 reader: None,
+                dbg_server,
                 limits: recipe::LimitTracker::new(recipe_cfg.limits),
                 stopped: false,
                 stop_reason: StopReason::UserStop,
@@ -337,7 +357,10 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
             }),
             Err(setup_err) => {
                 // Best-effort cleanup; discard result.
-                let _ = self.inner.run_rpc(recipe::encode_stop_call()).await;
+                let _ = self
+                    .inner
+                    .run_rpc(recipe::encode_session_destroy_call(&dbg_server))
+                    .await;
                 Err(setup_err)
             }
         }
@@ -358,15 +381,16 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
             parse_listen_port_reply(&reply)?
         };
 
-        // Step 4a: install the receive match spec for every receive-enabled
-        // session. `dbg:stop()` clears send/receive patterns, so a cached
-        // per-client success would be stale after the first session.
+        // Step 4a: install the receive match spec on the traced dbg
+        // session for every receive-enabled session.
+        // `dbg:session_destroy` releases the session's patterns, so a
+        // cached per-client success would be stale after the first
+        // session. The operation is idempotent.
         if recipe_cfg.flags.recv {
-            let reply = self
-                .inner
-                .run_rpc(recipe::encode_receive_match_spec_call())
-                .await?;
-            check_trace_pattern_reply(&reply)?;
+            let env = recipe::encode_receive_match_spec_call();
+            let label = env.label;
+            let reply = self.inner.run_rpc(env).await?;
+            check_setup_reply(label, &reply)?;
         }
 
         // Step 4b: install patterns and process flags.
@@ -391,13 +415,15 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 /// runtime is not blocked on reads and per-event task allocation is avoided.
 ///
 /// **Cleanup**: call [`stop`](TraceTokioSession::stop) for a clean shutdown
-/// with a checked `dbg:stop()` round trip. Dropping an unstopped session
-/// queues a best-effort `dbg:stop()` cast through the runtime-owned RPC
+/// with a checked `dbg:session_destroy(Pid)` round trip against the dbg
+/// server that acknowledged the tracer install. Dropping an unstopped
+/// session queues a best-effort destroy cast through the runtime-owned RPC
 /// driver, including when no Tokio runtime is currently entered.
 pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> {
     client: &'a AsyncClient<A, TraceTokioClientError>,
     tracer: Option<TracerClient<TraceStream>>,
     reader: Option<TraceReader>,
+    dbg_server: Pid,
     limits: recipe::LimitTracker,
     stopped: bool,
     stop_reason: StopReason,
@@ -484,8 +510,8 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
         }
     }
 
-    /// Stop the session early, issuing `dbg:stop()` and returning a
-    /// [`TraceSummary`].
+    /// Stop the session early, destroying the acquired dbg session and
+    /// returning a [`TraceSummary`].
     pub async fn stop(mut self) -> Result<TraceSummary, TraceTokioClientError> {
         let prior_stopped = self.stopped;
         self.stopped = true;
@@ -504,20 +530,22 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
         result.map(|()| summary)
     }
 
-    /// Send `dbg:stop()` and wait for the reply.
+    /// Send `dbg:session_destroy(Pid)` for the acquired dbg server and
+    /// wait for the reply.
     async fn run_cleanup_rpc(&self) -> Result<(), TraceTokioClientError> {
-        const LABEL: &str = "dbg:stop";
-        let mut reply = self.client.run_rpc(recipe::encode_stop_call()).await?;
+        let env = recipe::encode_session_destroy_call(&self.dbg_server);
+        let label = env.label;
+        let mut reply = self.client.run_rpc(env).await?;
         if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(TraceTokioClientError::BadRpc {
-                call: LABEL,
+                call: label,
                 reason: Box::new(reason),
             });
         }
         match &reply {
             Term::Atom(a) if a.as_str() == "ok" => Ok(()),
             _ => Err(TraceTokioClientError::UnexpectedReply {
-                call: LABEL,
+                call: label,
                 term: Box::new(reply),
             }),
         }
@@ -529,7 +557,9 @@ impl<A: AsyncAdapter + Send + 'static> Drop for TraceTokioSession<'_, A> {
         if self.cleanup_done {
             return;
         }
-        let _ = self.client.try_rpc_cast(recipe::encode_stop_call());
+        let _ = self
+            .client
+            .try_rpc_cast(recipe::encode_session_destroy_call(&self.dbg_server));
         self.cleanup_done = true;
     }
 }
@@ -563,31 +593,6 @@ pub enum StopReason {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
-
-fn check_trace_pattern_reply(reply: &Term) -> Result<(), TraceTokioClientError> {
-    if let Some(reason) = is_badrpc(reply) {
-        return Err(TraceTokioClientError::BadRpc {
-            call: "erlang:trace_pattern",
-            reason: Box::new(reason.clone()),
-        });
-    }
-    match reply {
-        // OTP returns a non-negative count. SmallInteger is u8, so it
-        // is always non-negative; Integer must be checked explicitly.
-        Term::SmallInteger(_) => Ok(()),
-        Term::Integer(n) if *n >= 0 => Ok(()),
-        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
-            Err(TraceTokioClientError::RemoteRefused {
-                call: "erlang:trace_pattern",
-                reason: Box::new(elements[1].clone()),
-            })
-        }
-        _ => Err(TraceTokioClientError::UnexpectedReply {
-            call: "erlang:trace_pattern",
-            term: Box::new(reply.clone()),
-        }),
-    }
-}
 
 fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceTokioClientError> {
     if let Some(reason) = is_badrpc(reply) {
@@ -770,6 +775,11 @@ fn is_pid(t: &Term) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Placeholder dbg-server pid for sessions built outside `trace()`.
+    fn mock_dbg_server_pid() -> Pid {
+        Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1)
+    }
 
     fn drop_frame(count: u32) -> Vec<u8> {
         let mut frame = vec![1];
@@ -973,6 +983,7 @@ mod tests {
             client: &client,
             tracer: None,
             reader: None,
+            dbg_server: mock_dbg_server_pid(),
             limits: recipe::LimitTracker::new(Limits {
                 max_events: None,
                 max_duration: Some(Duration::from_millis(1)),
@@ -1024,6 +1035,7 @@ mod tests {
             client: &client,
             tracer: Some(TracerClient::new(BufReader::new(stream))),
             reader: None,
+            dbg_server: mock_dbg_server_pid(),
             limits: recipe::LimitTracker::new(Limits::default()),
             stopped: false,
             stop_reason: StopReason::UserStop,
@@ -1065,6 +1077,7 @@ mod tests {
         let mut session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
             client: &client,
             tracer: None,
+            dbg_server: mock_dbg_server_pid(),
             reader: Some(reader),
             limits,
             stopped: false,
@@ -1099,6 +1112,7 @@ mod tests {
             client: &client,
             tracer: None,
             reader: None,
+            dbg_server: mock_dbg_server_pid(),
             limits: recipe::LimitTracker::new(Limits::default()),
             stopped: false,
             stop_reason: StopReason::MaxDuration,
@@ -1135,6 +1149,7 @@ mod tests {
             client: &client,
             tracer: None,
             reader: None,
+            dbg_server: mock_dbg_server_pid(),
             limits: recipe::LimitTracker::new(Limits::default()),
             stopped: false,
             stop_reason: StopReason::UserStop,
@@ -1166,26 +1181,16 @@ mod tests {
         };
         assert!(matches!(&request[0], Term::Atom(tag) if tag.as_str() == "cast"));
         assert!(matches!(&request[1], Term::Atom(module) if module.as_str() == "dbg"));
-        assert!(matches!(&request[2], Term::Atom(function) if function.as_str() == "stop"));
-        assert!(matches!(&request[3], Term::Nil));
-    }
-
-    #[test]
-    fn check_trace_pattern_reply_detects_badrpc() {
-        let reply = Term::Tuple(vec![
-            Term::Atom(Atom::known("badrpc")),
-            Term::Atom(Atom::known("nodedown")),
-        ]);
-        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(matches!(&request[2], Term::Atom(function) if function.as_str() == "session_destroy"));
+        let Term::List { elements, tail } = &request[3] else {
+            panic!("expected a one-arg list, got {:?}", request[3]);
+        };
+        assert!(matches!(tail.as_ref(), Term::Nil));
+        assert_eq!(elements.len(), 1);
         assert!(
-            matches!(
-                err,
-                TraceTokioClientError::BadRpc {
-                    call: "erlang:trace_pattern",
-                    ..
-                }
-            ),
-            "expected BadRpc for erlang:trace_pattern, got {err:?}"
+            matches!(&elements[0], Term::Pid(pid) if *pid == mock_dbg_server_pid()),
+            "cleanup must target the acquired dbg server pid, got {:?}",
+            elements[0]
         );
     }
 
@@ -1218,27 +1223,6 @@ mod tests {
                 }
             ),
             "expected BadRpc for dbg:trace_port_control, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn check_trace_pattern_reply_accepts_small_integer() {
-        assert!(check_trace_pattern_reply(&Term::SmallInteger(1)).is_ok());
-    }
-
-    #[test]
-    fn check_trace_pattern_reply_rejects_negative_integer() {
-        let reply = Term::Integer(-1);
-        let err = check_trace_pattern_reply(&reply).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                TraceTokioClientError::UnexpectedReply {
-                    call: "erlang:trace_pattern",
-                    ..
-                }
-            ),
-            "expected UnexpectedReply for a negative match count, got {err:?}"
         );
     }
 
