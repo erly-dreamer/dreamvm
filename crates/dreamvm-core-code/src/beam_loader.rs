@@ -417,9 +417,15 @@ pub fn load_beam_module_with(
         });
     }
 
-    // Build `lambdas` table in `FunT` (`old_index`) order, folding duplicate `(index, callable_arity)`
-    // declarations identically to OTP's `erts_put_fun_entry2`: the first matching declaration
-    // establishes `(old_index, old_uniq)` and the last matching declaration supplies `(fun_atom, entry_pc)`.
+    // Build `lambdas` table in `FunT` (`old_index`) order, upserting duplicate
+    // `(index, callable_arity)` declarations like OTP's `erts_fun_entry_put`
+    // during load finalization (`erts/emulator/beam/jit/asm_load.c`): within one
+    // module the comparator's module and code digest are constant, so the first
+    // matching declaration establishes `(old_index, old_uniq)` and the last one
+    // supplies the `(fun_atom, entry_pc)` code address. OTP compares the signed
+    // `arity - num_free`; the ordinary compiler emits a nonnegative callable
+    // arity (its validator asserts that for `make_fun3`), which is the domain
+    // where this fold and OTP's upsert agree.
     let mut raw_lambdas: Vec<(u32, u8, u16, u32, u32, u32, u32)> =
         Vec::with_capacity(disasm.lambdas.len());
     for (ordinal, lam) in disasm.lambdas.iter().enumerate() {
@@ -1690,6 +1696,9 @@ impl<'a> LowerCtx<'a> {
         }
         let owner = RegionOwner::with_literals(8, 8, LiteralSnapshot::from_words(&self.lit_words));
         let atoms = self.atoms;
+        // A freshly built scratch owner has zero young and old tops, so its
+        // read view always opens; a `false` here could only mean a heap
+        // invariant broke, never "the keys were unique".
         owner
             .with_turn_read(RawWord::nil(), |read, _| {
                 kv.sort_by(|(ka, _), (kb, _)| map_key_cmp(read, Some(atoms), *ka, *kb));
@@ -1697,7 +1706,7 @@ impl<'a> LowerCtx<'a> {
                     map_key_cmp(read, Some(atoms), w[0].0, w[1].0) != core::cmp::Ordering::Equal
                 })
             })
-            .unwrap_or(true)
+            .expect("freshly built scratch owner always opens its zero-top read view")
     }
 
     fn materialize_large_hamt_literal(&mut self, kv: &[(RawWord, RawWord)]) -> RawWord {
