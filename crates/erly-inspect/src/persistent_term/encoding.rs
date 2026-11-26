@@ -74,7 +74,10 @@ pub fn encode_get_call(key: Term) -> RpcEnvelope {
 /// Key is absent. The BIF never raises `badarg`. From the codec's
 /// perspective there is no way to distinguish "key present with value ==
 /// default" from "key absent"; the caller chose the default and the
-/// decoder returns the value term unconditionally.
+/// decoder returns non-badrpc terms as data. A stored or default value
+/// shaped like `rpc:call`'s `{badrpc, Reason}` envelope is lifted into
+/// `PersistentTermError::BadRpc` by `parse_get_default_reply` rather than
+/// returned as data.
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
 /// lines 211-216.
@@ -105,9 +108,11 @@ pub fn encode_info_call() -> RpcEnvelope {
 
 /// Encode a `persistent_term:put/2` envelope.
 ///
-/// Stores `value` under `key`. The BIF returns the atom `ok`. If the value
-/// equals the value previously stored for the key, `put/2` does nothing and
-/// returns quickly; otherwise a global GC is initiated before it returns.
+/// Stores `value` under `key`. The BIF returns the atom `ok`. An equal
+/// replacement does nothing and returns quickly; inserting a new key retires
+/// no old term. Replacing an existing key with a different value retires that
+/// old term: when it does not fit in one machine word, OTP schedules a global
+/// GC before `put/2` returns; an immediate old value is released without one.
 ///
 /// Both Key and Value are arbitrary `term()` per `key() :: term()` (line 145)
 /// and `value() :: term()` (line 147).
@@ -147,9 +152,10 @@ pub fn encode_put_new_call(key: Term, value: Term) -> RpcEnvelope {
 /// Encode a `persistent_term:erase/1` envelope.
 ///
 /// Removes the persistent term stored under `key`. The BIF returns `true` if
-/// a term was associated with the key (and removes it, initiating a global GC
-/// before it returns), or `false` if no term was associated with the key. It
-/// never raises `badarg` for an absent key.
+/// a term was associated with the key, or `false` if no term was associated
+/// with the key. It never raises `badarg` for an absent key. A removed
+/// value that fits in one machine word is released directly; otherwise a
+/// global GC is scheduled before the call returns.
 ///
 /// Key is an arbitrary `term()` per `key() :: term()` (line 145).
 ///

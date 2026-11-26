@@ -39,9 +39,11 @@ pub struct PersistentTermClient<A: Adapter = DistConnection>(
 impl PersistentTermClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `persistent_term` queries.
     ///
-    /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_dist::blocking::connect`], then synthesises the local
-    /// caller identity for the RPC state machine.
+    /// Validates the local caller identity first (a zero creation is
+    /// rejected before any network I/O), then performs the full EPMD
+    /// lookup + dist handshake via [`erly_dist::blocking::connect`], and
+    /// builds the RPC state machine from the validated caller and the
+    /// negotiated flags.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -55,14 +57,14 @@ impl PersistentTermClient<DistConnection> {
 impl<A: Adapter> PersistentTermClient<A> {
     /// Build a `PersistentTermClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple BIF
-    /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`PersistentTermClient::connect`] when the caller
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple, letting you chain several client constructors on a
-    /// single connection without re-running EPMD lookup + dist
-    /// handshake. Also the entry point tests use to drive the lifecycle
-    /// through a recording `dreamvm_test_support::otp_harness::mock::MockAdapter`.
+    /// Constructor for wiring a non-default transport (TLS, bespoke) or
+    /// an adapter with its own sharing policy. Takes ownership of the
+    /// supplied adapter, [`Rpc`], and [`PeerInfo`]; nothing here
+    /// re-validates them or negotiates a peer identity (`peer_info` is
+    /// recorded as-is), and any connection sharing across BIF families is
+    /// whatever the caller's adapter implements. This is also the entry
+    /// point tests use to drive the lifecycle through a recording
+    /// `dreamvm_test_support::otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
@@ -81,7 +83,9 @@ impl<A: Adapter> PersistentTermClient<A> {
         self.0.set_rpc_timeout(timeout);
     }
 
-    /// The validated identity of the remote peer.
+    /// The peer identity this client holds: negotiated during the
+    /// handshake by [`PersistentTermClient::connect`], or the
+    /// caller-supplied value passed to [`PersistentTermClient::with_adapter`].
     pub fn peer(&self) -> &PeerInfo {
         self.0.peer()
     }
@@ -116,6 +120,14 @@ impl<A: Adapter> PersistentTermClient<A> {
     /// `rpc:call/4` wraps as `{badrpc, {'EXIT', {badarg, _}}}`; the codec
     /// maps that shape to `None`).
     ///
+    /// Because this facade drives the BIF through legacy `rpc:call`, the
+    /// reply path cannot distinguish a stored value from an RPC error
+    /// envelope: a stored value shaped like `{badrpc, {'EXIT', {badarg, _}}}`
+    /// is misclassified as `Ok(None)`, and any other stored `{badrpc, _}`
+    /// tuple is misclassified as [`PersistentTermClientError::BadRpc`] (see
+    /// `parse_get_reply`). Values of `{badrpc, _}` shape are excluded from
+    /// the reliable input domain.
+    ///
     /// `key` is an arbitrary `term()` per `key() :: term()`.
     ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::get/1` spec,
@@ -133,6 +145,11 @@ impl<A: Adapter> PersistentTermClient<A> {
     /// key is absent. The BIF never raises; the returned term is the stored
     /// value or the caller-supplied default. The codec cannot distinguish
     /// between the two cases.
+    ///
+    /// Caveat: as with the codec, a stored (or default) value structurally
+    /// shaped like an RPC-error envelope (`{badrpc, _}`) is misclassified as
+    /// an RPC error rather than returned as data. The reply path cannot
+    /// tell a user value apart from `rpc:call`'s own `{badrpc, _}` wrapper.
     ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
     /// lines 211-216.
@@ -164,8 +181,11 @@ impl<A: Adapter> PersistentTermClient<A> {
     /// Call `persistent_term:put/2`.
     ///
     /// Stores `value` under `key`. Returns `Ok(())` on the `ok` reply. Both
-    /// `key` and `value` are arbitrary `term()`. If a previous term existed
-    /// for the key, OTP initiates a global GC before the call returns.
+    /// `key` and `value` are arbitrary `term()`. Replacing a key's value
+    /// with a different term retires the old value; unless that old value
+    /// fits in one machine word, OTP schedules a global GC before the call
+    /// returns. Equal replacements do nothing quickly, and fresh
+    /// insertions retire no old term.
     ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::put/2` spec,
     /// lines 248-252.
@@ -192,10 +212,11 @@ impl<A: Adapter> PersistentTermClient<A> {
 
     /// Call `persistent_term:erase/1`.
     ///
-    /// Removes the term stored under `key`. Returns `Ok(true)` if a term was
-    /// present (and removed, initiating a global GC before the call returns),
-    /// `Ok(false)` if no term was associated with the key. Never raises for an
-    /// absent key.
+    /// Removes the term stored under `key`. Returns `Ok(true)` if a term
+    /// was present (and removed; when the removed value fits in one
+    /// machine word it is released directly, otherwise OTP schedules a
+    /// global GC before the call returns), `Ok(false)` if no term was
+    /// associated with the key. Never raises for an absent key.
     ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::erase/1` spec,
     /// lines 160-164.

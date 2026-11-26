@@ -4,9 +4,9 @@
 //! - [`parse_get_all_reply`]: decodes `get/0` list of `{Key, Value}` 2-tuples.
 //! - [`parse_get_reply`]: decodes `get/1` reply; maps the `badarg` EXIT shape
 //!   to `Ok(None)` and other badrpc envelopes to `Err(BadRpc)`.
-//! - [`parse_get_default_reply`]: decodes `get/2` reply; returns the term
-//!   unconditionally (cannot distinguish present-with-value-equal-to-default
-//!   from absent).
+//! - [`parse_get_default_reply`]: decodes `get/2` reply; returns non-badrpc
+//!   terms as data (cannot distinguish present-with-value-equal-to-default
+//!   from absent, and lifts any `{badrpc, _}` reply to `Err(BadRpc)`).
 //! - [`parse_info_reply`]: decodes `info/0` map reply into [`PersistentTermInfo`].
 //! - [`parse_put_reply`]: decodes `put/2` reply; expects the atom `ok`.
 //! - [`parse_put_new_reply`]: decodes `put_new/2` reply; expects `ok` and

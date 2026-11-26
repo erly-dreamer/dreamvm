@@ -36,10 +36,10 @@ pub struct PersistentTermTokioClient<A: AsyncAdapter + Send + 'static>(
 impl PersistentTermTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for `persistent_term` queries.
     ///
-    /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_dist::tokio::connect`], then synthesises the local
-    /// caller identity for the RPC state machine. A zero creation is
-    /// rejected before any network I/O.
+    /// Validates the local caller identity first (a zero creation is
+    /// rejected before any network I/O), then performs the full EPMD
+    /// lookup + dist handshake via [`erly_dist::tokio::connect`], and
+    /// spawns the async RPC driver from the validated caller.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -61,13 +61,14 @@ impl PersistentTermTokioClient<crate::deps::erly_erldist_tokio::DistConnection> 
 impl<A: AsyncAdapter + Send + 'static> PersistentTermTokioClient<A> {
     /// Build a `PersistentTermTokioClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple BIF
-    /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`PersistentTermTokioClient::connect`] when the caller
-    /// already holds an authenticated `(adapter, rpc, peer_info)` triple:
-    /// chain several client constructors on a single connection without
-    /// re-running EPMD lookup + dist handshake. Also the entry point tests
-    /// use to drive the lifecycle through a recording
+    /// Constructor for wiring a non-default transport (TLS, bespoke) or
+    /// an adapter with its own sharing policy. Takes ownership of the
+    /// supplied adapter and [`Rpc`], spawning the async driver over them,
+    /// and records the caller-supplied [`PeerInfo`] as-is: nothing here
+    /// re-validates them or negotiates a peer identity, and any
+    /// connection sharing across BIF families is whatever the caller's
+    /// adapter implements. This is also the entry point tests use to
+    /// drive the lifecycle through a recording
     /// `dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(AsyncClient::spawn(adapter, rpc), peer_info)
@@ -87,7 +88,10 @@ impl<A: AsyncAdapter + Send + 'static> PersistentTermTokioClient<A> {
         self.0.set_rpc_timeout(timeout);
     }
 
-    /// The validated identity of the remote peer.
+    /// The peer identity this client holds: negotiated during the
+    /// handshake by [`PersistentTermTokioClient::connect`], or the
+    /// caller-supplied value passed to
+    /// [`PersistentTermTokioClient::with_adapter`].
     pub fn peer(&self) -> &PeerInfo {
         &self.1
     }
@@ -124,6 +128,14 @@ impl<A: AsyncAdapter + Send + 'static> PersistentTermTokioClient<A> {
     /// when the key is absent (the BIF raises `error:badarg`, which
     /// `rpc:call/4` wraps as `{badrpc, {'EXIT', {badarg, _}}}`; the codec
     /// maps that shape to `None`).
+    ///
+    /// Because this facade drives the BIF through legacy `rpc:call`, the
+    /// reply path cannot distinguish a stored value from an RPC error
+    /// envelope: a stored value shaped like `{badrpc, {'EXIT', {badarg, _}}}`
+    /// is misclassified as `Ok(None)`, and any other stored `{badrpc, _}`
+    /// tuple is misclassified as [`PersistentTermTokioClientError::BadRpc`]
+    /// (see `parse_get_reply`). Values of `{badrpc, _}` shape are excluded
+    /// from the reliable input domain.
     ///
     /// `key` is an arbitrary `term()` per `key() :: term()`.
     ///
@@ -181,8 +193,11 @@ impl<A: AsyncAdapter + Send + 'static> PersistentTermTokioClient<A> {
     /// Call `persistent_term:put/2`.
     ///
     /// Stores `value` under `key`. Returns `Ok(())` on the `ok` reply. Both
-    /// `key` and `value` are arbitrary `term()`. If a previous term existed
-    /// for the key, OTP initiates a global GC before the call returns.
+    /// `key` and `value` are arbitrary `term()`. Replacing a key's value
+    /// with a different term retires the old value; unless that old value
+    /// fits in one machine word, OTP schedules a global GC before the call
+    /// returns. Equal replacements do nothing quickly, and fresh
+    /// insertions retire no old term.
     ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::put/2` spec,
     /// lines 248-252.
@@ -213,10 +228,11 @@ impl<A: AsyncAdapter + Send + 'static> PersistentTermTokioClient<A> {
 
     /// Call `persistent_term:erase/1`.
     ///
-    /// Removes the term stored under `key`. Returns `Ok(true)` if a term was
-    /// present (and removed, initiating a global GC before the call returns),
-    /// `Ok(false)` if no term was associated with the key. Never raises for an
-    /// absent key.
+    /// Removes the term stored under `key`. Returns `Ok(true)` if a term
+    /// was present (and removed; when the removed value fits in one
+    /// machine word it is released directly, otherwise OTP schedules a
+    /// global GC before the call returns), `Ok(false)` if no term was
+    /// associated with the key. Never raises for an absent key.
     ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::erase/1` spec,
     /// lines 160-164.
