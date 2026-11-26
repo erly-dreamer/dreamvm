@@ -7,10 +7,151 @@
 //! emptiness rule would break in a way the random generator might not
 //! reliably hit.
 
-use erly_types::{IntBound, IntRange, TypeCtx, ops};
+use erly_types::{IntBound, IntRange, MapShape, TypeCtx, ops};
 
 fn atom(s: &str) -> erly_symbols::Atom {
     s.parse().unwrap()
+}
+
+#[test]
+fn integer_tails_extend_past_i128() {
+    let ctx = TypeCtx::new();
+    let integer = ctx.integer();
+    let finite = ctx.int_range(IntRange {
+        low: IntBound::Value(i128::MIN),
+        high: IntBound::Value(i128::MAX),
+    });
+    assert!(!ops::is_subtype(&ctx, integer, finite));
+    let prefix = ctx.int_range(IntRange {
+        low: IntBound::NegInf,
+        high: IntBound::Value(i128::MAX),
+    });
+    let suffix = ctx.int_range(IntRange {
+        low: IntBound::Value(i128::MIN),
+        high: IntBound::PosInf,
+    });
+    assert!(!ops::is_subtype(&ctx, integer, prefix));
+    assert!(!ops::is_subtype(&ctx, integer, suffix));
+    assert!(ops::is_subtype(
+        &ctx,
+        integer,
+        ctx.union_pair(prefix, suffix)
+    ));
+}
+
+#[test]
+fn tuple_partitions_cover_a_product() {
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+    let yes = ctx.atom_lit(atom("true"));
+    let no = ctx.atom_lit(atom("false"));
+    let boolean = ctx.boolean();
+    let whole = ctx.tuple(vec![boolean, int]);
+    let left = ctx.tuple(vec![yes, int]);
+    let unrelated = ctx.tuple(vec![no, ctx.atom_any()]);
+    let right = ctx.tuple(vec![no, int]);
+    assert!(!ops::is_subtype(
+        &ctx,
+        whole,
+        ctx.union_pair(left, unrelated)
+    ));
+    assert!(ops::is_subtype(&ctx, whole, ctx.union_pair(left, right)));
+    assert!(ops::is_subtype(
+        &ctx,
+        ctx.intersection_pair(
+            ctx.function(vec![yes, int], int),
+            ctx.function(vec![no, int], int)
+        ),
+        ctx.function(vec![boolean, int], int),
+    ));
+}
+
+#[test]
+fn function_result_partitions_do_not_cover_mixed_results() {
+    let ctx = TypeCtx::new();
+    let yes = ctx.function_any_arity(ctx.atom_lit(atom("true")));
+    let no = ctx.function_any_arity(ctx.atom_lit(atom("false")));
+    let boolean = ctx.function_any_arity(ctx.boolean());
+    assert!(ops::is_subtype(&ctx, yes, boolean));
+    assert!(!ops::is_subtype(&ctx, boolean, ctx.union_pair(yes, no)));
+    let ints = ctx.integer();
+    let int_range = ctx.function_any_arity(ints);
+    let other = ctx.function_any_arity(ctx.negation(ints));
+    assert!(!ops::is_subtype(
+        &ctx,
+        ctx.function_any(),
+        ctx.union_pair(int_range, other)
+    ));
+}
+
+#[test]
+fn vacuous_arrows_with_matching_arity_exclude_each_other() {
+    let ctx = TypeCtx::new();
+    let a = ctx.function(vec![ctx.none()], ctx.integer());
+    let b = ctx.function(vec![ctx.none()], ctx.atom_any());
+    assert!(ops::is_subtype(&ctx, a, b));
+    assert!(ops::is_subtype(&ctx, b, a));
+}
+
+#[test]
+fn map_required_value_must_be_inhabited() {
+    let ctx = TypeCtx::new();
+    let k = ctx.atom_lit(atom("k"));
+    let map = ctx.map_with_shape(MapShape {
+        required: vec![(k, ctx.none())],
+        optional: vec![],
+        rest: None,
+    });
+    assert!(ops::is_empty(&ctx, map));
+}
+
+#[test]
+fn map_required_keys_obey_other_shapes() {
+    let ctx = TypeCtx::new();
+    let k = ctx.atom_lit(atom("k"));
+    let required = ctx.map_with_shape(MapShape {
+        required: vec![(k, ctx.integer())],
+        optional: vec![],
+        rest: None,
+    });
+    let optional = ctx.map_with_shape(MapShape {
+        required: vec![],
+        optional: vec![(k, ctx.atom_any())],
+        rest: None,
+    });
+    let empty = ctx.map_with_shape(MapShape {
+        required: vec![],
+        optional: vec![],
+        rest: None,
+    });
+    assert!(ops::is_empty(
+        &ctx,
+        ctx.intersection_pair(required, optional)
+    ));
+    assert!(ops::is_empty(&ctx, ctx.intersection_pair(required, empty)));
+    assert!(!ops::is_empty(
+        &ctx,
+        ctx.intersection_pair(required, ctx.map_any())
+    ));
+}
+
+#[test]
+fn disjoint_map_field_order_does_not_affect_subtyping() {
+    let ctx = TypeCtx::new();
+    let a = (ctx.atom_lit(atom("a")), ctx.integer());
+    let b = (ctx.atom_lit(atom("b")), ctx.atom_any());
+    let left = ctx.map_with_shape(MapShape {
+        required: vec![a, b],
+        optional: vec![],
+        rest: None,
+    });
+    let right = ctx.map_with_shape(MapShape {
+        required: vec![b, a],
+        optional: vec![],
+        rest: None,
+    });
+    assert!(ops::is_subtype(&ctx, left, right));
+    assert!(ops::is_subtype(&ctx, right, left));
 }
 
 // --- Top and bottom -------------------------------------------------------

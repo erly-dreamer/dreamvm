@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use erly_symbols::{ModuleRef, TypeRef};
 
 use crate::bdd::TopKind;
-use crate::bdd::apply::{bdd_and, bdd_not};
+use crate::bdd::apply::{atom_top_kind, bdd_and, bdd_not};
 use crate::bdd::node::BddNode;
-use crate::bdd::order::cmp_atom;
+use crate::bdd::order::{cmp_atom, cmp_int_bound};
 use crate::ctx::{Type, TypeCtx};
 use crate::kind::{AtomKind, ImproperListAtom, IntBound, IntRange, MapShape, NamedTypeArgs};
 
@@ -148,12 +148,11 @@ fn line_is_empty(
 ) -> bool {
     // 1. Cross-kind contradictions among positives. Two positives drawn
     //    from incompatible kinds force the line empty. `User` is excluded
-    //    (it resolves through the body table to an arbitrary kind);
-    //    surviving out-of-module `Opaque` atoms are likewise excluded and
-    //    handled by `check_opaque_kind`.
+    //    because its kind is decided by the registered body. Opaques
+    //    remaining after projection have their nominal kind.
     let mut first_kind: Option<TopKind> = None;
     for p in &line.positive {
-        if let Some(k) = top_kind(p) {
+        if let Some(k) = atom_top_kind(p) {
             if matches!(k, TopKind::User) {
                 continue;
             }
@@ -278,7 +277,7 @@ fn check_int_range_kind(line: &Line) -> bool {
         }
     }
     if let Some(p_range) = positive_range
-        && int_range_minus_negatives_is_empty(p_range, &neg_ranges)
+        && int_range_minus_negatives_is_empty(p_range, &mut neg_ranges)
     {
         return true;
     }
@@ -295,58 +294,29 @@ fn int_range_intersection(a: IntRange, b: IntRange) -> Option<IntRange> {
     }
 }
 
-fn int_range_minus_negatives_is_empty(p: IntRange, negatives: &[IntRange]) -> bool {
-    let mut current: Vec<IntRange> = vec![p];
-    for n in negatives {
-        let mut next: Vec<IntRange> = Vec::new();
-        for r in &current {
-            next.extend(int_range_subtract(*r, *n));
+fn int_range_minus_negatives_is_empty(p: IntRange, negatives: &mut [IntRange]) -> bool {
+    negatives.sort_unstable_by(|a, b| cmp_int_bound(a.low, b.low));
+    let mut covered = None;
+    for n in negatives
+        .iter()
+        .filter_map(|n| int_range_intersection(p, *n))
+    {
+        // Sweep the covered prefix. Adjacency needs a successor only
+        // between two finite endpoints, never at the unbounded edges.
+        let continuous = match (covered, n.low) {
+            (None, low) => low == p.low,
+            (Some(IntBound::Value(high)), IntBound::Value(low)) => low <= high.saturating_add(1),
+            (Some(high), low) => bound_le(low, high),
+        };
+        if !continuous {
+            return false;
         }
-        current = next;
-        if current.is_empty() {
+        if bound_le(p.high, n.high) {
             return true;
         }
+        covered = Some(covered.map_or(n.high, |high| max_bound(high, n.high)));
     }
-    current.is_empty()
-}
-
-fn int_range_subtract(a: IntRange, b: IntRange) -> Vec<IntRange> {
-    let inter = match int_range_intersection(a, b) {
-        Some(i) => i,
-        None => return vec![a],
-    };
-    let mut out = Vec::new();
-    if bound_lt(a.low, inter.low)
-        && let Some(high) = bound_decrement(inter.low)
-    {
-        // `inter.low == Value(i128::MIN)` returns None: the slice
-        // `[a.low, MIN - 1]` is mathematically empty, so we skip it.
-        out.push(IntRange { low: a.low, high });
-    }
-    if bound_lt(inter.high, a.high)
-        && let Some(low) = bound_increment(inter.high)
-    {
-        out.push(IntRange { low, high: a.high });
-    }
-    out
-}
-
-fn bound_decrement(a: IntBound) -> Option<IntBound> {
-    use IntBound::*;
-    match a {
-        Value(x) => x.checked_sub(1).map(Value),
-        NegInf => Some(NegInf),
-        PosInf => Some(PosInf),
-    }
-}
-
-fn bound_increment(a: IntBound) -> Option<IntBound> {
-    use IntBound::*;
-    match a {
-        Value(x) => x.checked_add(1).map(Value),
-        NegInf => Some(NegInf),
-        PosInf => Some(PosInf),
-    }
+    false
 }
 
 // ---------------------------------------------------------------------
@@ -422,19 +392,18 @@ fn check_tuple_kind(
         {
             return true;
         }
+        let mut excluded = Vec::new();
         for n in &line.negative {
-            if let AtomKind::Tuple(neg_elems) = n
-                && neg_elems.len() == arity
-                && merged.iter().zip(neg_elems.iter()).all(|(p, ne)| {
-                    is_subtype_with_assumptions(ctx, *p, *ne, assumptions, current_module)
-                })
-            {
-                return true;
-            }
-            if matches!(n, AtomKind::TupleAny) {
-                return true;
+            match n {
+                AtomKind::TupleAny => return true,
+                AtomKind::Tuple(elems) if elems.len() == arity => excluded.push(elems.as_slice()),
+                _ => {}
             }
         }
+        return !excluded.is_empty()
+            && tuple_product_covered(ctx, merged, &excluded, |t| {
+                is_empty_with_assumptions(ctx, t, assumptions, current_module)
+            });
     }
 
     has_tuple_any
@@ -442,6 +411,45 @@ fn check_tuple_kind(
             .negative
             .iter()
             .any(|n| matches!(n, AtomKind::TupleAny))
+}
+
+/// Subtract each excluded product. Split a product at the first
+/// coordinate outside the exclusion, carrying the intersected prefix.
+fn tuple_product_covered(
+    ctx: &TypeCtx,
+    product: Vec<Type>,
+    excluded: &[&[Type]],
+    empty: impl Fn(Type) -> bool,
+) -> bool {
+    use crate::widening::{BddOpScope, bump_node_count};
+
+    let scope = BddOpScope::enter(ctx);
+    let mut pending = vec![(0, product)];
+    while let Some((index, mut product)) = pending.pop() {
+        let Some(negative) = excluded.get(index) else {
+            return false;
+        };
+        for (i, &constraint) in negative.iter().enumerate() {
+            bump_node_count(ctx);
+            if scope.over_limit() {
+                return false;
+            }
+            let component = product[i];
+            let outside = bdd_diff(ctx, component, constraint);
+            if !empty(outside) {
+                if index + 1 == excluded.len() {
+                    return false;
+                }
+                product[i] = outside;
+                pending.push((index + 1, product.clone()));
+            }
+            product[i] = bdd_and(ctx, component, constraint);
+            if empty(product[i]) {
+                break;
+            }
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------
@@ -632,64 +640,15 @@ fn check_function_kind(
         return false;
     }
 
-    if has_function_any_pos {
-        // pos has FunctionAny: value is some function, ANY arity. Without
-        // has_function_any_neg (already handled), the neg cannot cover an
-        // unbounded family of arities. The pos_range_ceiling (from any
-        // FunctionAnyArity also in pos) further narrows the value's
-        // range. The value exists at arities NOT in neg_by_arity, where
-        // only neg_any_arity_ranges can constrain it.
-        //
-        // At those "free" arities, the value is in (pos_range_ceiling)
-        // minus (⋃ neg_any_arity_ranges constrained values).
-        //
-        // For a witness to exist: pos_range_ceiling minus (⋃ neg ranges) is
-        // non-empty.
-        if neg_any_arity_ranges.is_empty() {
-            return false;
-        }
-        let mut neg_r_union = ctx.none();
-        for r in &neg_any_arity_ranges {
-            neg_r_union = crate::bdd::apply::bdd_or(ctx, neg_r_union, *r);
-        }
-        let diff = bdd_diff(ctx, pos_range_ceiling, neg_r_union);
-        if !is_empty_with_assumptions(ctx, diff, assumptions, current_module) {
-            return false;
-        }
-        return true;
-    }
-
-    if !pos_any_arity_ranges.is_empty() {
-        // pos has only FunctionAnyArity, no FunctionAny, no concrete arrows.
-        // The value is some-arity function with range in pos_range_ceiling.
-        // Empty iff every such function is covered by neg. Negs cover via:
-        //   - neg_any_arity_ranges: covers values whose range is in any of
-        //     them, at every arity.
-        //   - neg concrete: covers a specific arity bucket only.
-        //
-        // For a witness to exist, we need an arity NOT in neg_by_arity
-        // where pos_range_ceiling minus (⋃ neg_any_arity_ranges) is non-empty.
-        // Since arities are unbounded (always some k not in neg_by_arity),
-        // the question reduces to: pos_range_ceiling minus (⋃ neg ranges)
-        // is non-empty?
-        let mut neg_r_union = ctx.none();
-        for r in &neg_any_arity_ranges {
-            neg_r_union = crate::bdd::apply::bdd_or(ctx, neg_r_union, *r);
-        }
-        let diff = bdd_diff(ctx, pos_range_ceiling, neg_r_union);
-        if !is_empty_with_assumptions(ctx, diff, assumptions, current_module) {
-            return false;
-        }
-        return true;
-    }
-
-    // No positive function constraints. Negative-only lines decide
-    // emptiness via the outer cross-kind shape; defer.
-    false
+    // At an arity outside the fixed negative buckets, each negative
+    // constrains the entire range. A mixed-result function can escape
+    // every such constraint by returning a value outside each in turn.
+    neg_any_arity_ranges.iter().any(|&range| {
+        is_subtype_with_assumptions(ctx, pos_range_ceiling, range, assumptions, current_module)
+    })
 }
 
-/// `a \ b`: difference via `a ∩ ¬b`. Helper for the FunctionAnyArity
-/// range checks where we ask "is some part of a outside b?".
+/// Set difference via intersection with the complement.
 fn bdd_diff(ctx: &TypeCtx, a: Type, b: Type) -> Type {
     let nb = crate::bdd::apply::bdd_not(ctx, b);
     crate::bdd::apply::bdd_and(ctx, a, nb)
@@ -759,10 +718,6 @@ fn frisch_arrows_empty(
             live.push(i);
         }
     }
-    if live.is_empty() {
-        return false;
-    }
-
     let live_n = live.len();
     // The canonical rule is exponential in the number of live positive
     // arrows. Beyond this cap, preserve soundness by giving up precision
@@ -772,7 +727,10 @@ fn frisch_arrows_empty(
         return false;
     }
 
-    let arity = pos[live[0]].0.len();
+    // The bucket fixes the arity even if all positive arrows are
+    // vacuous. In that case the domain union is empty and only a
+    // negative arrow with an empty domain can cover the bucket.
+    let arity = pos[0].0.len();
     let any = ctx.any();
     let none = ctx.none();
     // input-tuple encoding: arity 1 uses the bare component type so
@@ -1030,181 +988,90 @@ fn check_map_kind(
     assumptions: &HashMap<Type, bool>,
     current_module: Option<&ModuleRef>,
 ) -> bool {
-    let mut positive_maps: Vec<&MapShape> = Vec::new();
-    for p in &line.positive {
-        if let AtomKind::Map(s) = p {
-            positive_maps.push(s);
-        }
-    }
-    if positive_maps.is_empty() {
-        return false;
-    }
-    let merged = match merge_map_shapes(ctx, &positive_maps, assumptions, current_module) {
-        Some(m) => m,
-        None => return true,
-    };
-
-    for n in &line.negative {
-        if let AtomKind::Map(neg_shape) = n
-            && map_shape_subsumed_by(&merged, neg_shape)
-        {
+    let empty = |t| is_empty_with_assumptions(ctx, t, assumptions, current_module);
+    let mut merged = None;
+    for atom in &line.positive {
+        let AtomKind::Map(shape) = atom else { continue };
+        if shape.required.iter().any(|&(_, value)| empty(value)) {
             return true;
         }
-    }
-    false
-}
-
-/// Conservative map-shape subsumption: `true` when every value admitted by
-/// `pos` is provably admitted by `neg`. The current rule is identity
-/// (same required / optional / rest shapes), a sound under-approximation:
-/// it never reports a non-empty line empty. A future finer map-subtype
-/// decision (non-identical required / optional / rest shapes) would need
-/// the ctx and the in-flight assumptions; the call site passes both today,
-/// so widening this signature back is a local change.
-fn map_shape_subsumed_by(pos: &MapShape, neg: &MapShape) -> bool {
-    pos == neg
-}
-
-fn merge_map_shapes(
-    ctx: &TypeCtx,
-    maps: &[&MapShape],
-    assumptions: &HashMap<Type, bool>,
-    current_module: Option<&ModuleRef>,
-) -> Option<MapShape> {
-    let mut acc = (*maps[0]).clone();
-    let mut scratch = MapMergeScratch::default();
-    for m in &maps[1..] {
-        acc = merge_two_maps(ctx, &acc, m, assumptions, current_module, &mut scratch)?;
-    }
-    Some(acc)
-}
-
-#[derive(Default)]
-struct MapMergeScratch {
-    a_index: HashMap<Type, Type>,
-    a_order: Vec<Type>,
-    b_index: HashMap<Type, Type>,
-    b_only_emitted: HashMap<Type, ()>,
-    optional_keys: HashMap<Type, ()>,
-    b_optional_index: HashMap<Type, Type>,
-}
-
-impl MapMergeScratch {
-    fn prepare(&mut self, a: &MapShape, b: &MapShape) {
-        self.a_index.clear();
-        self.a_order.clear();
-        self.b_index.clear();
-        self.b_only_emitted.clear();
-        self.optional_keys.clear();
-        self.b_optional_index.clear();
-
-        self.a_index.reserve(a.required.len());
-        self.a_order.reserve(a.required.len());
-        self.b_index.reserve(b.required.len());
-        self.b_only_emitted.reserve(b.required.len());
-        self.optional_keys.reserve(a.optional.len());
-        self.b_optional_index.reserve(b.optional.len());
-    }
-}
-
-fn merge_two_maps(
-    ctx: &TypeCtx,
-    a: &MapShape,
-    b: &MapShape,
-    assumptions: &HashMap<Type, bool>,
-    current_module: Option<&ModuleRef>,
-    scratch: &mut MapMergeScratch,
-) -> Option<MapShape> {
-    use std::collections::hash_map::Entry;
-
-    scratch.prepare(a, b);
-
-    // Required entries: every key in either side stays required; overlapping
-    // keys intersect their value types.
-    for (k, v) in &a.required {
-        match scratch.a_index.entry(*k) {
-            Entry::Occupied(mut entry) => {
-                let merged = bdd_and(ctx, *entry.get(), *v);
-                entry.insert(merged);
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(*v);
-                scratch.a_order.push(*k);
-            }
-        }
-    }
-    for (k, v) in &b.required {
-        scratch
-            .b_index
-            .entry(*k)
-            .and_modify(|existing| *existing = bdd_and(ctx, *existing, *v))
-            .or_insert(*v);
-    }
-
-    let mut required: Vec<(Type, Type)> = Vec::with_capacity(scratch.a_order.len());
-    for k in &scratch.a_order {
-        let v = scratch.a_index[k];
-        let merged_v = match scratch.b_index.get(k) {
-            Some(bv) => bdd_and(ctx, v, *bv),
-            None => v,
-        };
-        if is_empty_with_assumptions(ctx, merged_v, assumptions, current_module) {
-            return None;
-        }
-        required.push((*k, merged_v));
-    }
-    for (k, _) in &b.required {
-        if scratch.a_index.contains_key(k) || scratch.b_only_emitted.contains_key(k) {
+        let Some(fields) = singleton_map_fields(ctx, shape) else {
             continue;
+        };
+        merged = match merged {
+            None => Some((fields, shape.rest)),
+            Some((left, rest)) => {
+                let Some(fields) = merge_map_fields(ctx, left, rest, fields, shape.rest, &empty)
+                else {
+                    return true;
+                };
+                let rest = rest
+                    .zip(shape.rest)
+                    .map(|((ka, va), (kb, vb))| (bdd_and(ctx, ka, kb), bdd_and(ctx, va, vb)));
+                Some((fields, rest))
+            }
+        };
+    }
+
+    // Compare the supported shapes by key, independent of field order.
+    // Identical broad or overlapping shapes are handled by atom_subset.
+    merged.is_some_and(|(fields, rest)| {
+        line.negative.iter().any(|atom| {
+            matches!(atom, AtomKind::Map(shape) if shape.rest == rest
+                && singleton_map_fields(ctx, shape).is_some_and(|neg| neg == fields))
+        })
+    })
+}
+
+type MapFields = std::collections::BTreeMap<Type, (bool, Type)>;
+
+/// Admit distinct singleton fields. Broad or overlapping associations
+/// require reasoning about association precedence and key partitions.
+fn singleton_map_fields(ctx: &TypeCtx, shape: &MapShape) -> Option<MapFields> {
+    let mut fields = MapFields::new();
+    for (entries, required) in [(&shape.required, true), (&shape.optional, false)] {
+        for &(key, value) in entries {
+            if !ctx.is_singleton_map_key(key) || fields.insert(key, (required, value)).is_some() {
+                return None;
+            }
         }
-        let merged_v = scratch.b_index[k];
-        if is_empty_with_assumptions(ctx, merged_v, assumptions, current_module) {
+    }
+    Some(fields)
+}
+
+fn merge_map_fields(
+    ctx: &TypeCtx,
+    mut left: MapFields,
+    left_rest: Option<(Type, Type)>,
+    right: MapFields,
+    right_rest: Option<(Type, Type)>,
+    empty: &impl Fn(Type) -> bool,
+) -> Option<MapFields> {
+    let rest_value = |key, rest: Option<(Type, Type)>| match rest {
+        Some((domain, value)) if !empty(bdd_and(ctx, key, domain)) => value,
+        _ => ctx.none(),
+    };
+    for (&key, (required, value)) in &mut left {
+        let (other_required, other_value) = right
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| (false, rest_value(key, right_rest)));
+        *required |= other_required;
+        *value = bdd_and(ctx, *value, other_value);
+        if *required && empty(*value) {
             return None;
         }
-        scratch.b_only_emitted.insert(*k, ());
-        required.push((*k, merged_v));
     }
-
-    // Optional entries: union both sides, intersecting values on
-    // overlapping keys.
-    let mut optional: Vec<(Type, Type)> = Vec::with_capacity(a.optional.len() + b.optional.len());
-    for (k, v) in &b.optional {
-        scratch
-            .b_optional_index
-            .entry(*k)
-            .and_modify(|existing| *existing = bdd_and(ctx, *existing, *v))
-            .or_insert(*v);
-    }
-    for (k, v) in &a.optional {
-        scratch.optional_keys.insert(*k, ());
-        let merged_v = match scratch.b_optional_index.get(k) {
-            Some(bv) => bdd_and(ctx, *v, *bv),
-            None => *v,
-        };
-        optional.push((*k, merged_v));
-    }
-    for (k, v) in &b.optional {
-        if !scratch.optional_keys.contains_key(k) {
-            optional.push((*k, *v));
+    for (key, (required, value)) in right {
+        if let std::collections::btree_map::Entry::Vacant(field) = left.entry(key) {
+            let value = bdd_and(ctx, value, rest_value(key, left_rest));
+            if required && empty(value) {
+                return None;
+            }
+            field.insert((required, value));
         }
     }
-
-    // Rest entry: intersect both sides when both present.
-    let rest = match (a.rest, b.rest) {
-        (None, None) => None,
-        (Some(r), None) | (None, Some(r)) => Some(r),
-        (Some((ka, va)), Some((kb, vb))) => {
-            let merged_k = bdd_and(ctx, ka, kb);
-            let merged_v = bdd_and(ctx, va, vb);
-            Some((merged_k, merged_v))
-        }
-    };
-
-    Some(MapShape {
-        required,
-        optional,
-        rest,
-    })
+    Some(left)
 }
 
 // ---------------------------------------------------------------------
@@ -1666,28 +1533,6 @@ fn check_user_type_kind(
             user.push((r, args));
         }
     }
-    if user.len() >= 2 {
-        let (first_ref, first_args) = user[0];
-        if user
-            .iter()
-            .any(|(r, args)| *r != first_ref || args.len() != first_args.len())
-        {
-            return true;
-        }
-        let arity = first_args.len();
-        let mut merged: Vec<Type> = (0..arity).map(|_| ctx.any()).collect();
-        for (_, args) in &user {
-            for (i, t) in args.iter().enumerate() {
-                merged[i] = bdd_and(ctx, merged[i], *t);
-            }
-        }
-        if merged
-            .iter()
-            .any(|c| is_empty_with_assumptions(ctx, *c, assumptions, current_module))
-        {
-            return true;
-        }
-    }
     // Resolve bodies via the ctx body table and decide emptiness with the
     // resolved body intersected against the rest of the line. Also fires
     // when there are only negative UserType atoms.
@@ -1852,32 +1697,6 @@ pub(crate) fn is_subtype_with_assumptions(
 // Top-kind partition + atom-level subset
 // ---------------------------------------------------------------------
 
-fn top_kind(a: &AtomKind) -> Option<TopKind> {
-    use AtomKind as A;
-    Some(match a {
-        A::AtomLit(_) | A::AtomAny => TopKind::Atom,
-        A::IntRange(_) => TopKind::Int,
-        A::Float | A::FloatLit(_) => TopKind::Float,
-        A::Bitstring { .. } => TopKind::Bitstring,
-        A::Tuple(_) | A::TupleAny => TopKind::Tuple,
-        A::EmptyList | A::Cons(_, _) | A::ProperList(_) => TopKind::List,
-        // ImproperList(H, T) is NOT a pure list-kind atom: its termination
-        // value-set `T` (the bare spine terminator) can be of any kind, so
-        // it must not participate in cross-kind disjointness. Excluded
-        // from the partition (like UserType / Opaque) so the leaf decides
-        // its relationships via the unfold in `check_list_kind`.
-        A::ImproperList(_) => return None,
-        A::Map(_) => TopKind::Map,
-        A::Function(_, _) | A::FunctionAny | A::FunctionAnyArity(_) => TopKind::Function,
-        A::Pid => TopKind::Pid,
-        A::Port => TopKind::Port,
-        A::Reference => TopKind::Reference,
-        A::Param(_) => TopKind::Param,
-        A::UserType(_, _) => TopKind::User,
-        A::Opaque(_, _) => TopKind::Opaque,
-    })
-}
-
 /// Decide whether atom `a`'s value-set is a subset of atom `b`'s
 /// value-set. Used to spot positive-vs-negative subsumption per line.
 fn atom_subset(a: &AtomKind, b: &AtomKind) -> bool {
@@ -1936,17 +1755,6 @@ fn bound_le(a: IntBound, b: IntBound) -> bool {
         (_, PosInf) => true,
         (PosInf, _) | (_, NegInf) => false,
         (Value(x), Value(y)) => x <= y,
-    }
-}
-
-fn bound_lt(a: IntBound, b: IntBound) -> bool {
-    use IntBound::*;
-    match (a, b) {
-        (NegInf, NegInf) => false,
-        (NegInf, _) => true,
-        (PosInf, _) | (_, NegInf) => false,
-        (_, PosInf) => true,
-        (Value(x), Value(y)) => x < y,
     }
 }
 
@@ -2224,42 +2032,6 @@ mod tests {
     }
 
     #[test]
-    fn int_range_subtract_no_panic_on_extreme_bounds() {
-        let any = IntRange {
-            low: IntBound::NegInf,
-            high: IntBound::PosInf,
-        };
-        let extreme_low = IntRange {
-            low: IntBound::Value(i128::MIN),
-            high: IntBound::Value(0),
-        };
-        let extreme_high = IntRange {
-            low: IntBound::Value(0),
-            high: IntBound::Value(i128::MAX),
-        };
-        let lo = int_range_subtract(any, extreme_low);
-        assert!(lo.iter().all(|r| r.low != IntBound::PosInf));
-        let hi = int_range_subtract(any, extreme_high);
-        assert!(hi.iter().all(|r| r.high != IntBound::NegInf));
-    }
-
-    #[test]
-    fn bound_decrement_increment_saturate_on_overflow() {
-        assert_eq!(bound_decrement(IntBound::Value(i128::MIN)), None);
-        assert_eq!(bound_increment(IntBound::Value(i128::MAX)), None);
-        assert_eq!(bound_decrement(IntBound::NegInf), Some(IntBound::NegInf));
-        assert_eq!(bound_increment(IntBound::PosInf), Some(IntBound::PosInf));
-        assert_eq!(
-            bound_decrement(IntBound::Value(0)),
-            Some(IntBound::Value(-1))
-        );
-        assert_eq!(
-            bound_increment(IntBound::Value(0)),
-            Some(IntBound::Value(1))
-        );
-    }
-
-    #[test]
     fn frisch_arrows_with_excess_live_arrows_returns_false_not_panic() {
         let ctx = TypeCtx::new();
         let any = ctx.any();
@@ -2370,15 +2142,12 @@ mod tests {
                 .then_some(index)
             })
             .collect();
-        if live.is_empty() {
-            return false;
-        }
         if live.len() > 24 {
             return false;
         }
 
         let upper = 1usize << live.len();
-        let arity = pos[live[0]].0.len();
+        let arity = pos[0].0.len();
         let any = ctx.any();
         let none = ctx.none();
         let arity1 = arity == 1;
@@ -2595,300 +2364,28 @@ mod tests {
         );
     }
 
-    type RawMapShape = (
-        Vec<(usize, usize)>,
-        Vec<(usize, usize)>,
-        Option<(usize, usize)>,
-    );
-
-    fn materialize_map_shape(raw: RawMapShape, keys: &[Type], values: &[Type]) -> MapShape {
-        let (required, optional, rest) = raw;
-        let entries = |pairs: Vec<(usize, usize)>| {
-            pairs
-                .into_iter()
-                .map(|(key, value)| (keys[key], values[value]))
-                .collect()
-        };
-        MapShape {
-            required: entries(required),
-            optional: entries(optional),
-            rest: rest.map(|(key, value)| (keys[key], values[value])),
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(512))]
-
-        #[test]
-        fn reused_map_merge_scratch_matches_fresh_reference(
-            raw_a in (
-                prop::collection::vec((0usize..4, 0usize..5), 0..8),
-                prop::collection::vec((0usize..4, 0usize..5), 0..8),
-                prop::option::of((0usize..4, 0usize..5)),
-            ),
-            raw_b in (
-                prop::collection::vec((0usize..4, 0usize..5), 0..8),
-                prop::collection::vec((0usize..4, 0usize..5), 0..8),
-                prop::option::of((0usize..4, 0usize..5)),
-            ),
-            raw_c in (
-                prop::collection::vec((0usize..4, 0usize..5), 0..8),
-                prop::collection::vec((0usize..4, 0usize..5), 0..8),
-                prop::option::of((0usize..4, 0usize..5)),
-            ),
-        ) {
-            let ctx = TypeCtx::new();
-            let keys = [
-                ctx.atom_lit("a".parse().unwrap()),
-                ctx.atom_lit("b".parse().unwrap()),
-                ctx.atom_lit("c".parse().unwrap()),
-                ctx.atom_any(),
-            ];
-            let values = [
-                ctx.none(),
-                ctx.integer(),
-                ctx.atom_any(),
-                ctx.boolean(),
-                ctx.any(),
-            ];
-            let a = materialize_map_shape(raw_a, &keys, &values);
-            let b = materialize_map_shape(raw_b, &keys, &values);
-            let c = materialize_map_shape(raw_c, &keys, &values);
-            let assumptions = HashMap::new();
-            let mut scratch = MapMergeScratch::default();
-
-            let expected_ab =
-                merge_two_maps_fresh_reference(&ctx, &a, &b, &assumptions, None);
-            let actual_ab =
-                merge_two_maps(&ctx, &a, &b, &assumptions, None, &mut scratch);
-            prop_assert_eq!(actual_ab, expected_ab);
-
-            // Reuse the populated scratch immediately with a different pair:
-            // duplicate keys, ordering tables, and optional indexes from the
-            // first merge must not leak into the second.
-            let expected_bc =
-                merge_two_maps_fresh_reference(&ctx, &b, &c, &assumptions, None);
-            let actual_bc =
-                merge_two_maps(&ctx, &b, &c, &assumptions, None, &mut scratch);
-            prop_assert_eq!(actual_bc, expected_bc);
-        }
-    }
-
     #[test]
-    fn map_merge_scratch_clear_retains_capacity_and_zeroes_state() {
-        let ctx = TypeCtx::new();
-        let int = ctx.integer();
-        let a_required = (0..64)
-            .map(|index| {
-                (
-                    ctx.atom_lit(format!("a_required_{index}").parse().unwrap()),
-                    int,
-                )
-            })
-            .collect();
-        let b_required = (0..64)
-            .map(|index| {
-                (
-                    ctx.atom_lit(format!("b_required_{index}").parse().unwrap()),
-                    int,
-                )
-            })
-            .collect();
-        let a_optional: Vec<(Type, Type)> = (0..64)
-            .map(|index| {
-                (
-                    ctx.atom_lit(format!("optional_{index}").parse().unwrap()),
-                    int,
-                )
-            })
-            .collect();
-        let b_optional = a_optional.clone();
-        let large_a = MapShape {
-            required: a_required,
-            optional: a_optional,
-            rest: Some((ctx.atom_any(), int)),
-        };
-        let large_b = MapShape {
-            required: b_required,
-            optional: b_optional,
-            rest: Some((ctx.atom_any(), int)),
-        };
-        let mut scratch = MapMergeScratch::default();
-        let merged = merge_two_maps(
-            &ctx,
-            &large_a,
-            &large_b,
-            &HashMap::new(),
-            None,
-            &mut scratch,
-        );
-        assert!(merged.is_some());
-        assert!(!scratch.a_index.is_empty());
-        assert!(!scratch.a_order.is_empty());
-        assert!(!scratch.b_index.is_empty());
-        assert!(!scratch.b_only_emitted.is_empty());
-        assert!(!scratch.optional_keys.is_empty());
-        assert!(!scratch.b_optional_index.is_empty());
-
-        let capacities = (
-            scratch.a_index.capacity(),
-            scratch.a_order.capacity(),
-            scratch.b_index.capacity(),
-            scratch.b_only_emitted.capacity(),
-            scratch.optional_keys.capacity(),
-            scratch.b_optional_index.capacity(),
-        );
-        let empty = MapShape {
-            required: vec![],
-            optional: vec![],
-            rest: None,
-        };
-        scratch.prepare(&empty, &empty);
-
-        assert!(scratch.a_index.is_empty());
-        assert!(scratch.a_order.is_empty());
-        assert!(scratch.b_index.is_empty());
-        assert!(scratch.b_only_emitted.is_empty());
-        assert!(scratch.optional_keys.is_empty());
-        assert!(scratch.b_optional_index.is_empty());
-        assert_eq!(
-            capacities,
-            (
-                scratch.a_index.capacity(),
-                scratch.a_order.capacity(),
-                scratch.b_index.capacity(),
-                scratch.b_only_emitted.capacity(),
-                scratch.optional_keys.capacity(),
-                scratch.b_optional_index.capacity(),
-            )
-        );
-    }
-
-    /// The former per-call allocation lifecycle, retained as an exact
-    /// small-input oracle for scratch reuse.
-    fn merge_two_maps_fresh_reference(
-        ctx: &TypeCtx,
-        a: &MapShape,
-        b: &MapShape,
-        assumptions: &HashMap<Type, bool>,
-        current_module: Option<&ModuleRef>,
-    ) -> Option<MapShape> {
-        use std::collections::hash_map::Entry;
-
-        let mut a_index: HashMap<Type, Type> = HashMap::with_capacity(a.required.len());
-        let mut a_order: Vec<Type> = Vec::with_capacity(a.required.len());
-        for (k, v) in &a.required {
-            match a_index.entry(*k) {
-                Entry::Occupied(mut entry) => {
-                    let merged = bdd_and(ctx, *entry.get(), *v);
-                    entry.insert(merged);
-                }
-                Entry::Vacant(entry) => {
-                    entry.insert(*v);
-                    a_order.push(*k);
-                }
-            }
-        }
-        let mut b_index: HashMap<Type, Type> = HashMap::with_capacity(b.required.len());
-        for (k, v) in &b.required {
-            b_index
-                .entry(*k)
-                .and_modify(|existing| *existing = bdd_and(ctx, *existing, *v))
-                .or_insert(*v);
-        }
-
-        let mut required: Vec<(Type, Type)> = Vec::with_capacity(a_order.len());
-        for k in &a_order {
-            let v = a_index[k];
-            let merged_v = match b_index.get(k) {
-                Some(bv) => bdd_and(ctx, v, *bv),
-                None => v,
-            };
-            if is_empty_with_assumptions(ctx, merged_v, assumptions, current_module) {
-                return None;
-            }
-            required.push((*k, merged_v));
-        }
-        let mut b_only_emitted: HashMap<Type, ()> = HashMap::with_capacity(b_index.len());
-        for (k, _) in &b.required {
-            if a_index.contains_key(k) || b_only_emitted.contains_key(k) {
-                continue;
-            }
-            let merged_v = b_index[k];
-            if is_empty_with_assumptions(ctx, merged_v, assumptions, current_module) {
-                return None;
-            }
-            b_only_emitted.insert(*k, ());
-            required.push((*k, merged_v));
-        }
-
-        let mut optional: Vec<(Type, Type)> =
-            Vec::with_capacity(a.optional.len() + b.optional.len());
-        let mut opt_keys: HashMap<Type, ()> = HashMap::with_capacity(a.optional.len());
-        let mut b_opt_index: HashMap<Type, Type> = HashMap::with_capacity(b.optional.len());
-        for (k, v) in &b.optional {
-            b_opt_index
-                .entry(*k)
-                .and_modify(|existing| *existing = bdd_and(ctx, *existing, *v))
-                .or_insert(*v);
-        }
-        for (k, v) in &a.optional {
-            opt_keys.insert(*k, ());
-            let merged_v = match b_opt_index.get(k) {
-                Some(bv) => bdd_and(ctx, *v, *bv),
-                None => *v,
-            };
-            optional.push((*k, merged_v));
-        }
-        for (k, v) in &b.optional {
-            if !opt_keys.contains_key(k) {
-                optional.push((*k, *v));
-            }
-        }
-
-        let rest = match (a.rest, b.rest) {
-            (None, None) => None,
-            (Some(r), None) | (None, Some(r)) => Some(r),
-            (Some((ka, va)), Some((kb, vb))) => Some((bdd_and(ctx, ka, kb), bdd_and(ctx, va, vb))),
-        };
-
-        Some(MapShape {
-            required,
-            optional,
-            rest,
-        })
-    }
-
-    #[test]
-    fn merge_two_maps_preserves_b_optional_and_rest() {
+    fn map_field_merge_intersects_optional_values_with_the_other_rest() {
         let ctx = TypeCtx::new();
         let int = ctx.integer();
         let atom = ctx.atom_any();
         let key_a = ctx.atom_lit("a".parse().unwrap());
         let key_b = ctx.atom_lit("b".parse().unwrap());
-        let key_rest = ctx.atom_any();
-        let a_shape = MapShape {
-            required: vec![],
-            optional: vec![(key_a, int)],
-            rest: Some((key_rest, int)),
-        };
-        let b_shape = MapShape {
-            required: vec![],
-            optional: vec![(key_b, atom)],
-            rest: Some((key_rest, atom)),
-        };
-        let merged = merge_two_maps(
+        let empty = |t| crate::ops::is_empty(&ctx, t);
+        let merged = merge_map_fields(
             &ctx,
-            &a_shape,
-            &b_shape,
-            &HashMap::new(),
-            None,
-            &mut MapMergeScratch::default(),
+            MapFields::from([(key_a, (false, int))]),
+            Some((atom, int)),
+            MapFields::from([(key_b, (false, atom))]),
+            Some((atom, atom)),
+            &empty,
         )
-        .expect("required-empty maps merge cleanly");
-        assert!(merged.optional.iter().any(|(k, _)| *k == key_a));
-        assert!(merged.optional.iter().any(|(k, _)| *k == key_b));
-        let (_, rv) = merged.rest.expect("rest must survive merge");
-        assert!(crate::ops::is_empty(&ctx, rv));
+        .expect("optional fields may be absent");
+        assert_eq!(merged.len(), 2);
+        for key in [key_a, key_b] {
+            let (required, value) = merged[&key];
+            assert!(!required);
+            assert!(empty(value));
+        }
     }
 }

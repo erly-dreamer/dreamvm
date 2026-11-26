@@ -6,7 +6,9 @@
 //! type bodies with parameters instantiate by position.
 
 use erly_symbols::{Atom, ModuleRef, TypeRef};
-use erly_types::{TypeCtx, ops};
+use erly_types::{
+    AtomKind, TypeCtx, TypeKind, ops, substitute_in_module_opaques, substitute_params_at_indices,
+};
 
 fn erlang_module(name: &str) -> ModuleRef {
     ModuleRef::Erlang(Atom::known(name))
@@ -59,6 +61,131 @@ fn distinct_opaques_are_disjoint_outside() {
     let b = ctx.opaque(type_ref("m", "b", 0), vec![]);
     let inter = ops::inf(&ctx, a, b);
     assert!(ops::is_empty(&ctx, inter), "distinct opaques are disjoint");
+}
+
+#[test]
+fn opaque_meet_preserves_both_views() {
+    let ctx = TypeCtx::new();
+    let a = type_ref("m", "a", 0);
+    let b = type_ref("m", "b", 0);
+    ctx.define_opaque_body(&a, 0, ctx.integer());
+    ctx.define_opaque_body(&b, 0, ctx.integer());
+    let meet = ctx.intersection_pair(ctx.opaque(a, vec![]), ctx.opaque(b, vec![]));
+    assert!(ops::is_empty(&ctx, meet));
+    assert!(!ops::is_empty_in(&ctx, meet, Some(&erlang_module("m"))));
+}
+
+#[test]
+fn concrete_guard_survives_parameter_binding() {
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+    let meet = ctx.intersection_pair(int, ctx.param(0));
+    assert_eq!(substitute_params_at_indices(&ctx, meet, &[int]), int);
+    assert!(ops::is_empty(
+        &ctx,
+        substitute_params_at_indices(&ctx, meet, &[ctx.atom_any()])
+    ));
+}
+
+#[test]
+fn function_substitution_normalizes_top_range() {
+    let ctx = TypeCtx::new();
+    let generic = ctx.function_any_arity(ctx.param(0));
+    assert_eq!(
+        substitute_params_at_indices(&ctx, generic, &[ctx.any()]),
+        ctx.function_any()
+    );
+
+    let r = type_ref("m", "result", 0);
+    ctx.define_opaque_body(&r, 0, ctx.any());
+    let function = ctx.function_any_arity(ctx.opaque(r, vec![]));
+    assert_eq!(
+        substitute_in_module_opaques(&ctx, function, &erlang_module("m")),
+        ctx.function_any()
+    );
+}
+
+#[test]
+fn opaque_projection_distinguishes_nested_applications() {
+    let ctx = TypeCtx::new();
+    let r = type_ref("m", "identity", 1);
+    ctx.define_opaque_body(&r, 1, ctx.param(0));
+    let int = ctx.integer();
+    let nested = ctx.opaque(r.clone(), vec![ctx.opaque(r, vec![int])]);
+    assert_eq!(
+        substitute_in_module_opaques(&ctx, nested, &erlang_module("m")),
+        int
+    );
+}
+
+#[test]
+fn opaque_projection_shares_one_expansion_budget_across_siblings() {
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+    let leaf = type_ref("m", "leaf", 0);
+    ctx.define_opaque_body(&leaf, 0, int);
+    let leaf = ctx.opaque(leaf, vec![]);
+    let mut deep = leaf;
+    for i in 0..32 {
+        let r = type_ref("m", &format!("alias_{i}"), 0);
+        ctx.define_opaque_body(&r, 0, deep);
+        deep = ctx.opaque(r, vec![]);
+    }
+    let module = erlang_module("m");
+    assert_eq!(
+        substitute_in_module_opaques(&ctx, ctx.tuple(vec![deep, leaf]), &module),
+        ctx.tuple(vec![leaf, leaf])
+    );
+    assert_eq!(substitute_in_module_opaques(&ctx, leaf, &module), int);
+}
+
+#[test]
+fn opaque_projection_bounds_branching_recursive_applications() {
+    let ctx = TypeCtx::new();
+    let module = erlang_module("m");
+    let name = type_ref("m", "t", 1);
+    let apply = |arg| ctx.opaque(name.clone(), vec![arg]);
+
+    // -opaque t(A) :: A | {t({A}), t([A])}.
+    let param = ctx.param(0);
+    let body = ctx.union_pair(
+        param,
+        ctx.tuple(vec![
+            apply(ctx.tuple(vec![param])),
+            apply(ctx.proper_list(param)),
+        ]),
+    );
+    ctx.define_opaque_body(&name, 1, body);
+
+    let arg = ctx.integer();
+    let projected = substitute_in_module_opaques(&ctx, apply(arg), &module);
+    let TypeKind::Union(members) = ctx.kind(projected) else {
+        panic!("expected the base case and recursive tuple");
+    };
+    assert!(members.contains(&arg));
+    let left = apply(ctx.tuple(vec![arg]));
+    let right = apply(ctx.proper_list(arg));
+    assert!(members.iter().any(|&member| {
+        matches!(
+            ctx.kind(member),
+            TypeKind::Atom(AtomKind::Tuple(fields))
+                if fields.len() == 2 && (fields[0] == left || fields[1] == right)
+        )
+    }));
+}
+
+#[test]
+fn opaque_projection_preserves_available_arguments_of_missing_body() {
+    let ctx = TypeCtx::new();
+    let available = type_ref("m", "available", 0);
+    let missing = type_ref("m", "missing", 1);
+    let int = ctx.integer();
+    ctx.define_opaque_body(&available, 0, int);
+    let nested = ctx.opaque(missing.clone(), vec![ctx.opaque(available, vec![])]);
+    assert_eq!(
+        substitute_in_module_opaques(&ctx, nested, &erlang_module("m")),
+        ctx.opaque(missing, vec![int])
+    );
 }
 
 #[test]

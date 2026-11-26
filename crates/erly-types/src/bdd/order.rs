@@ -134,7 +134,7 @@ fn cmp_int_range(a: IntRange, b: IntRange) -> Ordering {
     cmp_int_bound(a.low, b.low).then_with(|| cmp_int_bound(a.high, b.high))
 }
 
-fn cmp_int_bound(a: IntBound, b: IntBound) -> Ordering {
+pub(super) fn cmp_int_bound(a: IntBound, b: IntBound) -> Ordering {
     use IntBound::*;
     match (a, b) {
         (NegInf, NegInf) => Ordering::Equal,

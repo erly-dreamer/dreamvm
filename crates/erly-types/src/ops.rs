@@ -35,7 +35,8 @@ use crate::ctx::{BinOp, Type, TypeCtx};
 use crate::kind::AtomKind;
 
 /// Type union: `sup(A, B)` is the smallest type containing all values of
-/// `A` and all values of `B`.
+/// `A` and all values of `B`. An operation that exceeds its BDD budget
+/// returns `any()` without caching the fallback.
 pub fn sup(ctx: &TypeCtx, a: Type, b: Type) -> Type {
     if let Some(hit) = ctx.computed_bin_get(BinOp::Or, a, b) {
         return hit;
@@ -45,17 +46,16 @@ pub fn sup(ctx: &TypeCtx, a: Type, b: Type) -> Type {
         return ctx.any();
     }
     let result = bdd::apply::bdd_or(ctx, a, b);
-    let result = if scope.over_limit() {
-        ctx.any()
-    } else {
-        result
-    };
+    if scope.over_limit() {
+        return ctx.any();
+    }
     ctx.computed_bin_put(BinOp::Or, a, b, result);
     result
 }
 
 /// Type intersection: `inf(A, B)` contains exactly the values that are in
-/// both `A` and `B`.
+/// both `A` and `B`. An operation that exceeds its BDD budget returns
+/// `any()` without caching the fallback.
 pub fn inf(ctx: &TypeCtx, a: Type, b: Type) -> Type {
     if let Some(hit) = ctx.computed_bin_get(BinOp::And, a, b) {
         return hit;
@@ -65,11 +65,9 @@ pub fn inf(ctx: &TypeCtx, a: Type, b: Type) -> Type {
         return ctx.any();
     }
     let result = bdd::apply::bdd_and(ctx, a, b);
-    let result = if scope.over_limit() {
-        ctx.any()
-    } else {
-        result
-    };
+    if scope.over_limit() {
+        return ctx.any();
+    }
     ctx.computed_bin_put(BinOp::And, a, b, result);
     result
 }
@@ -222,7 +220,7 @@ fn single_positive_top_kind(ctx: &TypeCtx, t: Type) -> Option<TopKind> {
     if !is_rigid_leaf_atom(&atom) {
         return None;
     }
-    Some(top_kind_of(&atom))
+    bdd::apply::atom_top_kind(&atom)
 }
 
 /// `true` for atoms guaranteed non-empty as the sole positive in a BDD
@@ -242,39 +240,40 @@ fn is_rigid_leaf_atom(atom: &AtomKind) -> bool {
         | AtomKind::FunctionAny
         | AtomKind::Pid
         | AtomKind::Port
-        | AtomKind::Reference
-        | AtomKind::Param(_) => true,
+        | AtomKind::Reference => true,
         AtomKind::Tuple(_)
         | AtomKind::Cons(_, _)
         | AtomKind::ImproperList(_)
         | AtomKind::Map(_)
         | AtomKind::Function(_, _)
         | AtomKind::FunctionAnyArity(_)
+        | AtomKind::Param(_)
         | AtomKind::UserType(_, _)
         | AtomKind::Opaque(_, _) => false,
     }
 }
 
-fn top_kind_of(a: &AtomKind) -> TopKind {
-    match a {
-        AtomKind::AtomLit(_) | AtomKind::AtomAny => TopKind::Atom,
-        AtomKind::IntRange(_) => TopKind::Int,
-        AtomKind::Float | AtomKind::FloatLit(_) => TopKind::Float,
-        AtomKind::Bitstring { .. } => TopKind::Bitstring,
-        AtomKind::Tuple(_) | AtomKind::TupleAny => TopKind::Tuple,
-        AtomKind::EmptyList
-        | AtomKind::Cons(_, _)
-        | AtomKind::ProperList(_)
-        | AtomKind::ImproperList(_) => TopKind::List,
-        AtomKind::Map(_) => TopKind::Map,
-        AtomKind::Function(_, _) | AtomKind::FunctionAny | AtomKind::FunctionAnyArity(_) => {
-            TopKind::Function
-        }
-        AtomKind::Pid => TopKind::Pid,
-        AtomKind::Port => TopKind::Port,
-        AtomKind::Reference => TopKind::Reference,
-        AtomKind::Param(_) => TopKind::Param,
-        AtomKind::UserType(_, _) => TopKind::User,
-        AtomKind::Opaque(_, _) => TopKind::Opaque,
+#[cfg(test)]
+#[test]
+fn nested_budget_fallback_does_not_poison_binary_cache() {
+    use crate::widening::{BddOpScope, WideningParams, bump_node_count};
+
+    let ctx = TypeCtx::with_widening(WideningParams {
+        expand_limit: 3,
+        ..WideningParams::default()
+    });
+    let (a, b) = (ctx.integer(), ctx.atom_any());
+    for (operation, expected) in [
+        (
+            sup as fn(&TypeCtx, Type, Type) -> Type,
+            bdd::apply::bdd_or(&ctx, a, b),
+        ),
+        (inf, ctx.none()),
+    ] {
+        let scope = BddOpScope::enter(&ctx);
+        bump_node_count(&ctx);
+        assert_eq!(operation(&ctx, a, b), ctx.any());
+        drop(scope);
+        assert_eq!(operation(&ctx, a, b), expected);
     }
 }

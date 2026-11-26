@@ -87,6 +87,10 @@ impl LocalScope {
 /// back to [`TypeCtx::any`]. Unrecognised / forward-compatible shapes
 /// also lower to `any()` -- this function never panics on a type form.
 ///
+/// Named record types and the predefined `record()` type lower to
+/// `any()`. A local name can refer to a native record, and the lattice
+/// has no native record kind.
+///
 /// This bare entry point has no enclosing-module context: an
 /// unrecognised local type call (a reference to a user `-type` alias)
 /// lowers to `any()`, because there is no module identity to mint a
@@ -180,7 +184,8 @@ fn lower(
             ctx.tuple(elems)
         }
         TypeExpr::Map { entries, .. } => lower_map(ctx, entries, scope, local),
-        TypeExpr::Record { .. } => lower_record(ctx),
+        // A local name may also resolve to a native record.
+        TypeExpr::Record { .. } => ctx.any(),
         TypeExpr::List {
             element, list_kind, ..
         } => {
@@ -264,10 +269,9 @@ fn lower_fun(
 ///
 /// - A "broad" key (`any()`, a type variable bound in a `when` clause,
 ///   or any open-type expression like `atom()` / `integer()`) folds into
-///   the `rest` slot, matching OTP's `#{K => V}` semantics where the
-///   entry pattern is universal over the key's type. Multiple broad
-///   entries union into a single rest pair (`rest_k | rest_k`, `rest_v
-///   | rest_v`); only one rest slot is available.
+///   the `rest` slot. When there are multiple broad entries, the single
+///   rest pattern approximates them by unioning the key and value types
+///   independently.
 /// - A "singleton" key (an atom literal or a single-integer range)
 ///   populates `optional`, matching the at-most-one-entry-of-this-exact-
 ///   key semantics.
@@ -290,7 +294,7 @@ fn lower_map(
         match entry.kind {
             MapEntryKind::Exact => required.push((key, value)),
             MapEntryKind::Assoc => {
-                if is_singleton_key(ctx, key) {
+                if ctx.is_singleton_map_key(key) {
                     optional.push((key, value));
                 } else {
                     rest_keys.push(key);
@@ -311,34 +315,6 @@ fn lower_map(
         optional,
         rest,
     })
-}
-
-/// True when `key` is a closed singleton -- a specific atom literal or a
-/// single-value integer range. Broad keys (type variables, `atom()`,
-/// `integer()`, unions, etc.) are not singletons and route through
-/// `rest` per the `lower_map` doc.
-fn is_singleton_key(ctx: &TypeCtx, key: Type) -> bool {
-    use crate::{AtomKind, IntBound, TypeKind};
-    match ctx.kind(key) {
-        TypeKind::Atom(AtomKind::AtomLit(_)) => true,
-        TypeKind::Atom(AtomKind::IntRange(r)) => {
-            matches!((r.low, r.high), (IntBound::Value(a), IntBound::Value(b)) if a == b)
-        }
-        _ => false,
-    }
-}
-
-/// A record type `#R{...}`.
-///
-/// Erlang records are tagged tuples `{R, Field1, ..., FieldN}`, but the
-/// field list (declaration order + arity) lives in the `-record`
-/// attribute, not in the type form, and `SpecDb` carries no record table
-/// to thread here. Emitting a fixed tuple from the field overrides alone
-/// would put fields at arbitrary positions (a soundness hazard), so the
-/// lowering widens to `tuple()` (any-arity tuple). A concrete tagged
-/// tuple is still a subtype of this result.
-fn lower_record(ctx: &TypeCtx) -> Type {
-    ctx.tuple_any()
 }
 
 /// A type call `Name(...)` / `Module:Name(...)`.
@@ -417,17 +393,6 @@ fn lower_local_call(
 /// recognises. `is_builtin_type` is derived from it, and every
 /// `lower_builtin` match arm corresponds to an entry here.
 ///
-/// `record/0` is an OTP-29 predefined type added with native records
-/// (`-type record() :: record().` in `erts/preloaded/src/erlang.erl`;
-/// `erl_internal:is_type(record, 0) -> true`). Dialyzer's `erl_types`
-/// keeps `t_record()` as its own lattice node distinct from `t_tuple()`;
-/// this crate's lattice has no record-specific encoding, so `record/0`
-/// lowers to `tuple()`. Every record value is a tagged tuple, so
-/// `tuple()` is a sound supertype that participates correctly in
-/// subtyping (a record value matches `tuple()` checks, and intersecting
-/// `record()` with a shape-specific tuple does not collapse to `none`).
-/// The tradeoff is that the record-vs-arbitrary-tuple distinction is
-/// lost.
 pub(crate) const BUILTIN_TYPES: &[(&str, usize)] = &[
     // Universals.
     ("any", 0),
@@ -597,10 +562,7 @@ fn lower_builtin(
 
         // Tuples.
         ("tuple", 0) => ctx.tuple_any(),
-        // OTP 29's predefined `record/0` (native records). Approximated as
-        // `tuple()` since every record value is a tagged tuple; see the
-        // BUILTIN_TYPES doc for the rationale.
-        ("record", 0) => ctx.tuple_any(),
+        ("record", 0) => ctx.any(),
 
         // Functions.
         ("function", 0) => ctx.function_any(),
@@ -841,7 +803,7 @@ mod tests {
             ("map", ctx.map_any()),
             ("tuple", ctx.tuple_any()),
             ("function", ctx.function_any()),
-            ("record", ctx.tuple_any()),
+            ("record", ctx.any()),
         ];
         for (name, expected) in cases {
             let got = lower_type_expr(&ctx, &builtin(name), &s);
@@ -1052,7 +1014,7 @@ mod tests {
     fn maybe_improper_list_admits_multi_element_improper() {
         let ctx = TypeCtx::new();
         let ty = lower_type_expr(&ctx, &improper_call("maybe_improper_list"), &empty_scope());
-        // Multi-element improper: [1, 2 | atom] (F-0001 regression).
+        // The list may have multiple cells before the terminator.
         assert!(
             is_subtype(&ctx, cons_1_2_atom(&ctx), ty),
             "[1,2|atom] is a maybe_improper_list(integer(), atom())"
@@ -1072,7 +1034,7 @@ mod tests {
             &improper_call("nonempty_maybe_improper_list"),
             &empty_scope(),
         );
-        // Multi-element improper: [1, 2 | atom] (F-0001 regression).
+        // The list may have multiple cells before the terminator.
         assert!(
             is_subtype(&ctx, cons_1_2_atom(&ctx), ty),
             "[1,2|atom] is a nonempty_maybe_improper_list(integer(), atom())"
@@ -1091,8 +1053,7 @@ mod tests {
             &improper_call("nonempty_improper_list"),
             &empty_scope(),
         );
-        // Termination must be exactly atom(), never nil: [1] is excluded
-        // (F-0002 regression -- previously wrongly accepted).
+        // An atom terminator excludes the proper list [1].
         assert!(
             !is_subtype(&ctx, proper_one(&ctx), ty),
             "[1] is NOT a nonempty_improper_list(integer(), atom())"
@@ -1492,22 +1453,35 @@ mod tests {
         assert_eq!(clamp_arity(usize::MAX), u8::MAX);
     }
 
-    // ---- Record (v0.1 approximation) -------------------------------
+    // ---- Records ----------------------------------------------------
 
     #[test]
-    fn record_lowers_to_tuple_any_approximation() {
+    fn native_record_types_do_not_narrow_to_tuples() {
+        let ctx = TypeCtx::new();
+        let native = TypeExpr::Record {
+            name: erly_syntax::erl_ast::TypeRecordName::remote(
+                Atom::known("m"),
+                Atom::known("state"),
+            ),
+            field_overrides: vec![],
+            anno: Anno::default(),
+        };
+        assert_eq!(lower_type_expr(&ctx, &native, &empty_scope()), ctx.any());
+        assert_eq!(
+            lower_type_expr(&ctx, &call(None, "record", vec![]), &empty_scope()),
+            ctx.any()
+        );
+    }
+
+    #[test]
+    fn local_record_type_lowers_to_any() {
         let ctx = TypeCtx::new();
         let rec = TypeExpr::Record {
             name: erly_syntax::erl_ast::TypeRecordName::local(Atom::known("state")),
             field_overrides: vec![],
             anno: Anno::default(),
         };
-        let got = lower_type_expr(&ctx, &rec, &empty_scope());
-        // v0.1: any-arity tuple (no record field table is threadable from
-        // SpecDb). A concrete tagged tuple is a subtype of this.
-        assert!(same(&ctx, got, ctx.tuple_any()));
-        let concrete = ctx.tuple(vec![ctx.atom_lit(Atom::known("state")), ctx.integer()]);
-        assert!(is_subtype(&ctx, concrete, got));
+        assert_eq!(lower_type_expr(&ctx, &rec, &empty_scope()), ctx.any());
     }
 
     // ---- BUILTIN_TYPES const pins lower_builtin --------------------------
@@ -1517,8 +1491,7 @@ mod tests {
     /// For each `(name, arity)` pair, build `arity` dummy `any()` arg
     /// `TypeExpr`s and assert that `lower_builtin` returns `Some`. Fails if
     /// a const entry has no matching arm (catches entries in BUILTIN_TYPES
-    /// that have no arm; reverse drift -- arms with no const entry -- surfaces
-    /// as dead-code warnings or oracle failures at v0.1).
+    /// that have no arm).
     #[test]
     fn builtin_types_const_covers_lower_builtin() {
         let ctx = TypeCtx::new();

@@ -24,9 +24,9 @@ use crate::widening::WideningParams;
 
 /// A hash-consed type in the lattice: an index into a [`TypeCtx`] arena.
 ///
-/// `Type` is `Copy` and equality is index comparison. Two `Type` values
-/// are equal iff they denote the same value-set, because the ctx's
-/// unique-table guarantees identical BDD nodes intern to the same index.
+/// `Type` is `Copy` and equality is index comparison. The unique table
+/// gives identical BDD nodes the same index. Different nodes can still
+/// describe the same set of values.
 ///
 /// A `Type` is only meaningful against the [`TypeCtx`] that minted it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -307,11 +307,8 @@ impl TypeCtx {
     /// [`fork`](Self::fork) with explicit widening override.
     ///
     /// When the override differs from the template's widening, the
-    /// inherited apply memo-tables (`computed_bin` / `computed_not`)
-    /// are flushed. Otherwise a template that recorded a conservative
-    /// `any()` fallback under its own (tighter) cap would leak that
-    /// fallback into a fork with looser caps, silently denying the
-    /// looser fork the chance to recompute precisely.
+    /// inherited apply memo tables are flushed so the fork applies its
+    /// own operation limits.
     pub fn fork_with_widening(&self, widening: WideningParams) -> Self {
         let mut forked = self.fork();
         if widening != forked.widening {
@@ -340,10 +337,13 @@ impl TypeCtx {
         t
     }
 
-    /// The `BddNode` backing a [`Type`]. Clones the node out of the arena
-    /// so the borrow does not outlive the call; nodes are small.
+    /// Clone the node backing a type before recursing or interning.
     pub(crate) fn node(&self, t: Type) -> BddNode {
-        self.nodes.borrow().get(t.0 as usize).clone()
+        self.with_node(t, Clone::clone)
+    }
+
+    pub(crate) fn with_node<R>(&self, t: Type, inspect: impl FnOnce(&BddNode) -> R) -> R {
+        inspect(self.nodes.borrow().get(t.0 as usize))
     }
 
     /// `true` if `t` is the `True` (`any()`) constant.
@@ -629,6 +629,17 @@ impl TypeCtx {
         self.positive_atom(AtomKind::Map(shape))
     }
 
+    /// Whether a map key is a bare atom literal or single-integer range.
+    pub(crate) fn is_singleton_map_key(&self, key: Type) -> bool {
+        self.with_node(key, |node| match node {
+            BddNode::Branch { atom: AtomKind::AtomLit(_), if_in: TRUE, if_out: FALSE } => true,
+            BddNode::Branch { atom: AtomKind::IntRange(range), if_in: TRUE, if_out: FALSE } => {
+                matches!((range.low, range.high), (IntBound::Value(a), IntBound::Value(b)) if a == b)
+            }
+            _ => false,
+        })
+    }
+
     /// An open map admitting any key/value pair (`map()`).
     pub fn map_any(&self) -> Type {
         let any = self.any();
@@ -661,10 +672,15 @@ impl TypeCtx {
     /// [`Self::function_any`], so we collapse to that to avoid two
     /// representations of the same type.
     pub fn function_any_arity(&self, range: Type) -> Type {
+        self.positive_atom(self.function_any_arity_atom(range))
+    }
+
+    pub(crate) fn function_any_arity_atom(&self, range: Type) -> AtomKind {
         if range == self.any() {
-            return self.function_any();
+            AtomKind::FunctionAny
+        } else {
+            AtomKind::FunctionAnyArity(range)
         }
-        self.positive_atom(AtomKind::FunctionAnyArity(range))
     }
 
     /// `pid()`.

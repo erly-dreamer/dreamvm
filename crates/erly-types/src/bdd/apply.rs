@@ -87,6 +87,37 @@ fn finish_branch(ctx: &TypeCtx, atom: AtomKind, if_in: Type, if_out: Type) -> Ty
     if ctx.is_false(if_in) && positive_chain_disjoint_from_atom(ctx, if_out, &atom) {
         return if_out;
     }
+    // A child may acquire an earlier decision through a compound merge or
+    // substitution. Lift that decision and take both children under it.
+    if let Some(earlier) = [if_in, if_out]
+        .into_iter()
+        .filter_map(|child| {
+            ctx.with_node(child, |node| match node {
+                BddNode::Branch {
+                    atom: child_atom, ..
+                } if cmp_atom(child_atom, &atom) == Ordering::Less => Some(child_atom.clone()),
+                _ => None,
+            })
+        })
+        .min_by(cmp_atom)
+    {
+        crate::widening::bump_node_count(ctx);
+        let split = |child| {
+            ctx.with_node(child, |node| match node {
+                BddNode::Branch {
+                    atom,
+                    if_in,
+                    if_out,
+                } if atoms_equal(atom, &earlier) => (*if_in, *if_out),
+                _ => (child, child),
+            })
+        };
+        let (yes_in, no_in) = split(if_in);
+        let (yes_out, no_out) = split(if_out);
+        let yes = mk_branch(ctx, atom.clone(), yes_in, yes_out);
+        let no = mk_branch(ctx, atom, no_in, no_out);
+        return mk_branch(ctx, earlier, yes, no);
+    }
     ctx.intern(BddNode::Branch {
         atom,
         if_in,
@@ -324,7 +355,7 @@ fn cross_kind_disjoint(a: &AtomKind, b: &AtomKind) -> bool {
     matches!((ka, kb), (Some(k1), Some(k2)) if k1 != k2)
 }
 
-fn atom_top_kind(a: &AtomKind) -> Option<TopKind> {
+pub(crate) fn atom_top_kind(a: &AtomKind) -> Option<TopKind> {
     use AtomKind as A;
     Some(match a {
         A::AtomLit(_) | A::AtomAny => TopKind::Atom,
@@ -343,7 +374,7 @@ fn atom_top_kind(a: &AtomKind) -> Option<TopKind> {
         A::Pid => TopKind::Pid,
         A::Port => TopKind::Port,
         A::Reference => TopKind::Reference,
-        A::Param(_) => TopKind::Param,
+        A::Param(_) => return None,
         A::UserType(_, _) => TopKind::User,
         A::Opaque(_, _) => TopKind::Opaque,
     })
@@ -753,22 +784,6 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<At
 
         (A::Bitstring { .. }, A::Bitstring { .. }) => None,
 
-        (A::UserType(r1, args1), A::UserType(r2, args2)) => {
-            if r1 != r2 || args1.len() != args2.len() {
-                Some(Resolved(ctx.none()))
-            } else {
-                None
-            }
-        }
-
-        (A::Opaque(r1, args1), A::Opaque(r2, args2)) => {
-            if r1 != r2 || args1.len() != args2.len() {
-                Some(Resolved(ctx.none()))
-            } else {
-                None
-            }
-        }
-
         _ => None,
     }
 }
@@ -805,6 +820,51 @@ mod tests {
 
     use super::*;
     use crate::kind::FloatLit;
+
+    #[test]
+    fn apply_and_substitution_keep_tuple_decisions_ordered() {
+        let ctx = TypeCtx::new();
+        let range = |low, high| {
+            ctx.int_range(IntRange {
+                low: IntBound::Value(low),
+                high: IntBound::Value(high),
+            })
+        };
+        let narrow = ctx.tuple(vec![range(2, 3)]);
+        let root = ctx.tuple(vec![range(3, 3)]);
+        let a = ctx.tuple(vec![range(1, 3)]);
+        let b = ctx.tuple(vec![range(2, 4)]);
+        let applied = ctx.intersection_pair(ctx.union_pair(root, a), b);
+        assert_ordered(&ctx, applied);
+
+        let generic = ctx.union_pair(root, ctx.param(0));
+        let substituted = crate::substitute_params_at_indices(&ctx, generic, &[narrow]);
+        assert_ordered(&ctx, substituted);
+        assert_eq!(substituted, ctx.union_pair(root, narrow));
+    }
+
+    fn assert_ordered(ctx: &TypeCtx, t: Type) {
+        if let BddNode::Branch {
+            atom,
+            if_in,
+            if_out,
+        } = ctx.node(t)
+        {
+            for child in [if_in, if_out] {
+                if let BddNode::Branch {
+                    atom: child_atom, ..
+                } = ctx.node(child)
+                {
+                    assert_eq!(
+                        cmp_atom(&atom, &child_atom),
+                        Ordering::Less,
+                        "{atom:?} before {child_atom:?}"
+                    );
+                    assert_ordered(ctx, child);
+                }
+            }
+        }
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]

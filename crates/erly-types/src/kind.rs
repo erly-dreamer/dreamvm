@@ -113,6 +113,10 @@ impl IntRange {
 
 /// Map type shape: required entries, optional entries, and a catch-all
 /// rest pattern.
+///
+/// Without a rest pattern the map is closed. Keys outside the explicit
+/// entries are excluded. Map intersection and field-order equivalence
+/// are decided for distinct singleton field keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MapShape {
     /// Required key-value field types.

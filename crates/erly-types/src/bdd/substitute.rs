@@ -8,13 +8,13 @@
 //! [`substitute_in_module_opaques`] is the companion: it walks a BDD and
 //! replaces every `Opaque(M, T)` atom whose module is `current_module`
 //! with the resolved body from the ctx body table. Out-of-module opaques
-//! (and nested opaques whose module differs) pass through unchanged. The
-//! recursion is memoised to break BDD back-edges and a per-call visiting
-//! set short-circuits a recursive opaque body that references itself.
+//! (and nested opaques whose module differs) pass through unchanged.
+//! Structural walks are memoised within each body expansion. Active
+//! applications and a shared expansion budget bound recursion.
 
 use std::collections::{HashMap, HashSet};
 
-use erly_symbols::{ModuleRef, TypeRef};
+use erly_symbols::ModuleRef;
 
 use crate::bdd::apply::{bdd_and, bdd_not, bdd_or, mk_branch};
 use crate::bdd::node::BddNode;
@@ -145,7 +145,7 @@ fn substitute_atom_if_changed(
         }
         A::FunctionAnyArity(range) => {
             let new_range = substitute_inner(ctx, *range, subst, memo);
-            (new_range != *range).then_some(A::FunctionAnyArity(new_range))
+            (new_range != *range).then(|| ctx.function_any_arity_atom(new_range))
         }
         A::Map(shape) => substitute_map_shape_if_changed(ctx, shape, subst, memo).map(A::Map),
         A::UserType(type_ref, args) => substitute_slice_if_changed(args, |argument| {
@@ -207,15 +207,8 @@ fn substitute_map_shape_if_changed(
     }
 }
 
-/// Cap on the body-expansion depth in [`substitute_opaques_inner`].
-///
-/// Decremented only when expanding an `Opaque` body. Structural BDD
-/// descent into `if_in` / `if_out` is not counted; those are memoised
-/// against re-visits, so their contribution is bounded by the unique BDD
-/// nodes reachable from the root. The relevant unbounded path is `-opaque`
-/// alias chains; 32 is well past any realistic alias depth, and the
-/// conservative fallback (preserve the opaque atom) holds at the limit.
-const SUBSTITUTE_DEPTH_LIMIT: u32 = 32;
+/// Maximum number of opaque bodies expanded in one projection.
+const OPAQUE_EXPANSION_LIMIT: u32 = 32;
 
 /// Walk `t` and replace every `Opaque(M, T)` whose module equals
 /// `current_module` with the body resolved through the ctx body table.
@@ -224,21 +217,22 @@ const SUBSTITUTE_DEPTH_LIMIT: u32 = 32;
 /// This is the in-module opaque transparency primitive: a caller
 /// analysing module `M` sees `Opaque(M, ...)` as its body directly, so the
 /// emptiness machinery operates on the concrete shape rather than the
-/// nominal opaque atom. Out-of-module opaques pass through. Body-expansion
-/// depth is capped at `SUBSTITUTE_DEPTH_LIMIT`.
+/// nominal opaque atom. Out-of-module opaques pass through. Once the
+/// shared body-expansion budget runs out, remaining opaques stay nominal.
 pub fn substitute_in_module_opaques(ctx: &TypeCtx, t: Type, current_module: &ModuleRef) -> Type {
     if ctx.no_active_body() {
         return t;
     }
     let mut memo: HashMap<Type, Type> = HashMap::new();
-    let mut visiting: HashSet<TypeRef> = HashSet::new();
+    let mut visiting = HashSet::new();
+    let mut remaining = OPAQUE_EXPANSION_LIMIT;
     substitute_opaques_inner(
         ctx,
         t,
         current_module,
         &mut memo,
         &mut visiting,
-        SUBSTITUTE_DEPTH_LIMIT,
+        &mut remaining,
     )
 }
 
@@ -247,19 +241,15 @@ fn substitute_opaques_inner(
     t: Type,
     current_module: &ModuleRef,
     memo: &mut HashMap<Type, Type>,
-    visiting: &mut HashSet<TypeRef>,
-    depth: u32,
+    visiting: &mut HashSet<AtomKind>,
+    remaining: &mut u32,
 ) -> Type {
+    if *remaining == 0 {
+        return t;
+    }
     if let Some(v) = memo.get(&t) {
         return *v;
     }
-    // Depth cap: return `t` unchanged when the budget is exhausted
-    // (conservative fallback; the nominal atom passes through to the leaf).
-    if depth == 0 {
-        memo.insert(t, t);
-        return t;
-    }
-    memo.insert(t, t);
 
     let result = match ctx.node(t) {
         BddNode::True => ctx.any(),
@@ -270,60 +260,40 @@ fn substitute_opaques_inner(
             if_out,
         } => {
             let new_in =
-                substitute_opaques_inner(ctx, if_in, current_module, memo, visiting, depth);
+                substitute_opaques_inner(ctx, if_in, current_module, memo, visiting, remaining);
             let new_out =
-                substitute_opaques_inner(ctx, if_out, current_module, memo, visiting, depth);
+                substitute_opaques_inner(ctx, if_out, current_module, memo, visiting, remaining);
 
-            if let AtomKind::Opaque(r, args) = &atom
+            if *remaining != 0
+                && let AtomKind::Opaque(r, args) = &atom
                 && r.module() == current_module
+                && let Some(body) = ctx.resolve_opaque(r, args.len())
+                && visiting.insert(atom.clone())
             {
-                if visiting.contains(r) {
-                    // Recursive opaque body that references itself; keep
-                    // the opaque atom so the leaf assumption table sees the
-                    // back-edge and converges.
-                    let result = mk_branch(ctx, atom.clone(), new_in, new_out);
-                    memo.insert(t, result);
-                    return result;
-                }
-                if let Some(body) = ctx.resolve_opaque(r, args.len()) {
-                    let substituted_args = if args.is_empty() {
-                        body
-                    } else {
-                        substitute_params_at_indices(ctx, body, args)
-                    };
-                    visiting.insert(r.clone());
-                    let body_with_opaques_substituted = substitute_opaques_inner(
-                        ctx,
-                        substituted_args,
-                        current_module,
-                        memo,
-                        visiting,
-                        depth - 1,
-                    );
-                    visiting.remove(r);
-                    // Replace the opaque atom with the body, weighting the
-                    // in / out branches by the body and its negation (same
-                    // pattern as Param substitution).
-                    let in_branch = bdd_and(ctx, body_with_opaques_substituted, new_in);
-                    let neg_body = bdd_not(ctx, body_with_opaques_substituted);
-                    let out_branch = bdd_and(ctx, neg_body, new_out);
-                    let result = bdd_or(ctx, in_branch, out_branch);
-                    memo.insert(t, result);
-                    return result;
-                }
-                // No body available; preserve the opaque atom.
-                let result = mk_branch(ctx, atom.clone(), new_in, new_out);
+                *remaining -= 1;
+                let body = substitute_params_at_indices(ctx, body, args);
+                // A body has a different active set from its caller.
+                let body = substitute_opaques_inner(
+                    ctx,
+                    body,
+                    current_module,
+                    &mut HashMap::new(),
+                    visiting,
+                    remaining,
+                );
+                visiting.remove(&atom);
+                let in_branch = bdd_and(ctx, body, new_in);
+                let out_branch = bdd_and(ctx, bdd_not(ctx, body), new_out);
+                let result = bdd_or(ctx, in_branch, out_branch);
                 memo.insert(t, result);
                 return result;
             }
 
-            // Recurse into nested types inside the atom (e.g. tuples whose
-            // elements include in-module opaques). UserType aliases are NOT
-            // eagerly expanded here: their emptiness is decided at line-
-            // check time by `leaf::user_types_empty`, which avoids the
-            // O(N*M) BDD growth that in-place body expansion caused.
-            let new_atom =
-                substitute_atom_opaques(ctx, &atom, current_module, memo, visiting, depth);
+            // Traverse nested types even when the outer atom stays nominal.
+            // Transparent aliases are expanded by the leaf check.
+            let new_atom = substitute_atom_opaques(ctx, &atom, |child| {
+                substitute_opaques_inner(ctx, child, current_module, memo, visiting, remaining)
+            });
             mk_branch(ctx, new_atom, new_in, new_out)
         }
     };
@@ -335,62 +305,40 @@ fn substitute_opaques_inner(
 fn substitute_atom_opaques(
     ctx: &TypeCtx,
     atom: &AtomKind,
-    current_module: &ModuleRef,
-    memo: &mut HashMap<Type, Type>,
-    visiting: &mut HashSet<TypeRef>,
-    depth: u32,
+    mut rec: impl FnMut(Type) -> Type,
 ) -> AtomKind {
     use AtomKind as A;
-    let rec = |ctx: &TypeCtx,
-               e: Type,
-               memo: &mut HashMap<Type, Type>,
-               visiting: &mut HashSet<TypeRef>| {
-        substitute_opaques_inner(ctx, e, current_module, memo, visiting, depth)
-    };
     match atom {
-        A::Tuple(elems) => A::Tuple(elems.iter().map(|e| rec(ctx, *e, memo, visiting)).collect()),
-        A::Cons(h, t) => A::Cons(rec(ctx, *h, memo, visiting), rec(ctx, *t, memo, visiting)),
-        A::ProperList(e) => A::ProperList(rec(ctx, *e, memo, visiting)),
-        A::ImproperList(il) => A::ImproperList(ImproperListAtom::new(
-            rec(ctx, il.head(), memo, visiting),
-            rec(ctx, il.term(), memo, visiting),
-        )),
-        A::Function(domain, range) => A::Function(
-            domain
-                .iter()
-                .map(|d| rec(ctx, *d, memo, visiting))
-                .collect(),
-            rec(ctx, *range, memo, visiting),
-        ),
-        A::FunctionAnyArity(range) => A::FunctionAnyArity(rec(ctx, *range, memo, visiting)),
+        A::Tuple(elems) => A::Tuple(elems.iter().copied().map(rec).collect()),
+        A::Cons(h, t) => A::Cons(rec(*h), rec(*t)),
+        A::ProperList(e) => A::ProperList(rec(*e)),
+        A::ImproperList(il) => {
+            A::ImproperList(ImproperListAtom::new(rec(il.head()), rec(il.term())))
+        }
+        A::Function(domain, range) => {
+            A::Function(domain.iter().copied().map(&mut rec).collect(), rec(*range))
+        }
+        A::FunctionAnyArity(range) => ctx.function_any_arity_atom(rec(*range)),
         A::Map(shape) => A::Map(MapShape {
             required: shape
                 .required
                 .iter()
-                .map(|(k, v)| (rec(ctx, *k, memo, visiting), rec(ctx, *v, memo, visiting)))
+                .map(|&(k, v)| (rec(k), rec(v)))
                 .collect(),
             optional: shape
                 .optional
                 .iter()
-                .map(|(k, v)| (rec(ctx, *k, memo, visiting), rec(ctx, *v, memo, visiting)))
+                .map(|&(k, v)| (rec(k), rec(v)))
                 .collect(),
-            rest: shape
-                .rest
-                .map(|(k, v)| (rec(ctx, k, memo, visiting), rec(ctx, v, memo, visiting))),
+            rest: shape.rest.map(|(k, v)| (rec(k), rec(v))),
         }),
         A::UserType(r, args) => A::UserType(
             r.clone(),
-            args.iter()
-                .map(|a| rec(ctx, *a, memo, visiting))
-                .collect::<Vec<_>>()
-                .into(),
+            args.iter().copied().map(rec).collect::<Vec<_>>().into(),
         ),
         A::Opaque(r, args) => A::Opaque(
             r.clone(),
-            args.iter()
-                .map(|a| rec(ctx, *a, memo, visiting))
-                .collect::<Vec<_>>()
-                .into(),
+            args.iter().copied().map(rec).collect::<Vec<_>>().into(),
         ),
         other => other.clone(),
     }
@@ -400,7 +348,7 @@ fn substitute_atom_opaques(
 mod tests {
     use super::*;
 
-    use erly_symbols::Atom;
+    use erly_symbols::{Atom, TypeRef};
     use proptest::prelude::*;
 
     fn type_ref(name: &str) -> TypeRef {

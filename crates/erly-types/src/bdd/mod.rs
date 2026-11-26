@@ -32,14 +32,8 @@ pub(crate) mod view;
 /// before reaching the per-kind leaf rules. The `EmptyList` / `Cons` /
 /// `ProperList` atoms collapse into the unified `List` variant.
 ///
-/// One enum, three call sites, three *mappers*: the mapping from
-/// `AtomKind` to `TopKind` is not identical across uses, so each call
-/// site keeps its own mapper. `cross_kind_disjoint` (apply) and the
-/// per-line partition check (leaf) map `ImproperList` to `None`; its
-/// termination value-set can span any kind, so it must defer to the
-/// leaf for cross-kind disjointness. Positive-top-kind detection (ops)
-/// folds `ImproperList` into `List`. The shared type is the
-/// partition's vocabulary; the per-site mappers are the policy.
+/// A parameter's kind is unknown until substitution. An improper list
+/// can also span kinds when its termination type admits non-list values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TopKind {
     Atom,
@@ -54,7 +48,6 @@ pub(crate) enum TopKind {
     Pid,
     Port,
     Reference,
-    Param,
     User,
     Opaque,
 }
