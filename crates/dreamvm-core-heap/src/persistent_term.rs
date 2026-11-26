@@ -399,8 +399,10 @@ impl CorePersistentTermTable {
         prev.entries.len()
     }
 
-    /// Returns `(count, memory_bytes)` for `persistent_term:info/0`: DREAM's table entries
-    /// plus the literal-pool bytes storing each binding.
+    /// Returns the live binding count and logical footprint for `persistent_term:info/0`.
+    /// The footprint includes the snapshot struct, one struct per live entry,
+    /// and its literal words. Container buffers, shared ownership bookkeeping,
+    /// and off-heap resources are outside this estimate.
     #[must_use]
     pub fn info(&self) -> (usize, usize) {
         let snap = self.snapshot();
@@ -423,7 +425,7 @@ impl CorePersistentTermTable {
         )
     }
 
-    /// Exports all active bindings in deterministic table order for `SNAP-1` capture.
+    /// Exports all active bindings in table order for boot snapshot capture.
     #[must_use]
     pub fn export_boot_snapshot(&self) -> Vec<PersistentSnapshotEntry> {
         let snap = self.snapshot();
@@ -440,7 +442,11 @@ impl CorePersistentTermTable {
             .collect()
     }
 
-    /// Rehydrates bindings against an already-restored [`LiteralPool`] at `lit_version`.
+    /// Rehydrates a fresh table from validated boot bindings against the
+    /// already-restored [`LiteralPool`] at `lit_version`.
+    ///
+    /// The boot image must preserve the exported key hashes and literal block
+    /// coordinates. The caller must resolve every cold ID to its restored carrier.
     pub fn restore_boot_snapshot(
         &self,
         entries: &[PersistentSnapshotEntry],

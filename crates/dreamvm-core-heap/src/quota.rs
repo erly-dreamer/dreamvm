@@ -10,7 +10,10 @@
 //! growth, ETS table creation and row insertion, `SplitAtomTable` delta interning,
 //! process spawning, and mailbox enqueueing) consult [`IsolateQuotaAccount`] *before*
 //! performing infallible `Vec` growth so quota exhaustion returns `SystemLimit` cleanly
-//! or triggers [`ExhaustionPolicy::TerminateIsolate`] with **zero OS process aborts**.
+//! or triggers [`ExhaustionPolicy::TerminateIsolate`]. Byte checks are preflights.
+//! The isolate scheduler owns admission and the subsequent allocation. Atomic
+//! counters allow observation and custody accounting across threads. They do
+//! not reserve bytes between a check and its allocation.
 
 use core::cell::Cell;
 use core::num::NonZeroUsize;
@@ -135,13 +138,16 @@ impl IsolateMemoryQuota {
     }
 }
 
-/// Snapshot of live and peak per-isolate memory counters.
+/// Snapshot of independently sampled live and peak owned byte counters.
+/// Each category's peak is its own high-water mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IsolateMemorySnapshot {
     pub processes_bytes: usize,
     pub processes_peak_bytes: usize,
     pub binary_bytes: usize,
     pub binary_peak_bytes: usize,
+    /// Owned ETS allocations. Retained binary custody is attributed separately
+    /// by [`IsolateQuotaAccount::ets_live_bytes`].
     pub ets_bytes: usize,
     pub ets_peak_bytes: usize,
     pub code_bytes: usize,
@@ -153,6 +159,7 @@ pub struct IsolateMemorySnapshot {
 }
 
 impl IsolateMemorySnapshot {
+    /// Sum of the sampled owned byte counts.
     #[must_use]
     pub const fn total_bytes(&self) -> usize {
         self.processes_bytes
@@ -215,9 +222,8 @@ impl CatCounter {
 pub struct IsolateQuotaAccount {
     quota: IsolateMemoryQuota,
     cats: [CatCounter; NUM_CATS],
-    ets_bin_retained: CatCounter,
+    ets_bin_retained: AtomicUsize,
     total_live: AtomicUsize,
-    total_peak: AtomicUsize,
     ets_tables: AtomicUsize,
     processes: AtomicUsize,
     soft_watermark_emitted: AtomicBool,
@@ -245,9 +251,8 @@ impl IsolateQuotaAccount {
         Arc::new(Self {
             quota,
             cats: Default::default(),
-            ets_bin_retained: CatCounter::default(),
+            ets_bin_retained: AtomicUsize::default(),
             total_live: AtomicUsize::new(0),
-            total_peak: AtomicUsize::new(0),
             ets_tables: AtomicUsize::new(0),
             processes: AtomicUsize::new(0),
             soft_watermark_emitted: AtomicBool::new(false),
@@ -287,6 +292,8 @@ impl IsolateQuotaAccount {
         self.terminated_exceeded.load(Ordering::Acquire)
     }
 
+    /// The terminating refusal under [`ExhaustionPolicy::TerminateIsolate`],
+    /// or the latest recorded refusal under [`ExhaustionPolicy::RaiseSystemLimit`].
     #[must_use]
     pub fn last_refusal_kind(&self) -> Option<IsolateQuotaKind> {
         *self
@@ -310,7 +317,6 @@ impl IsolateQuotaAccount {
         self.cats[cat].add(bytes);
         let prev_total = self.total_live.fetch_add(bytes, Ordering::Relaxed);
         let new_total = prev_total.saturating_add(bytes);
-        self.total_peak.fetch_max(new_total, Ordering::Relaxed);
         self.crossed_soft_watermark(new_total)
     }
 
@@ -372,13 +378,7 @@ impl IsolateQuotaAccount {
             }
             return;
         }
-        *self
-            .last_refusal
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(kind);
-        if self.quota.on_exhaustion == ExhaustionPolicy::TerminateIsolate {
-            self.terminated_exceeded.store(true, Ordering::Release);
-        }
+        self.record_refusal_kind(kind);
         self.emit_audit(IsolateQuotaAuditEvent::MemoryHardRefusal {
             kind,
             requested,
@@ -387,6 +387,20 @@ impl IsolateQuotaAccount {
         });
     }
 
+    fn record_refusal_kind(&self, kind: IsolateQuotaKind) {
+        let mut reason = self
+            .last_refusal
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.terminated_exceeded.load(Ordering::Relaxed) {
+            *reason = Some(kind);
+            if self.quota.on_exhaustion == ExhaustionPolicy::TerminateIsolate {
+                self.terminated_exceeded.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Current owned bytes used for total-byte admission.
     #[inline(always)]
     #[must_use]
     pub fn total_live_bytes(&self) -> usize {
@@ -399,22 +413,27 @@ impl IsolateQuotaAccount {
         self.cats[CAT_BINARY].live()
     }
 
+    /// Bytes attributed to ETS, including binary custody, for the ETS limit.
     #[inline(always)]
     #[must_use]
     pub fn ets_live_bytes(&self) -> usize {
         self.cats[CAT_ETS]
             .live()
-            .saturating_add(self.ets_bin_retained.live())
+            .saturating_add(self.ets_bin_retained.load(Ordering::Relaxed))
     }
 
     #[inline]
     pub fn record_ets_bin_retain(&self, bytes: usize) {
-        self.ets_bin_retained.add(bytes);
+        self.ets_bin_retained.fetch_add(bytes, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn record_ets_bin_release(&self, bytes: usize) {
-        self.ets_bin_retained.sub_saturating(bytes);
+        let _ = self
+            .ets_bin_retained
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
     }
 
     /// Checks whether `extra_bytes` would fit within `max_total_bytes` without recording a refusal.
@@ -436,7 +455,8 @@ impl IsolateQuotaAccount {
     }
 
     /// Checks whether adding `extra_bytes` of general process/heap memory fits within `max_total_bytes`.
-    /// Does not mutate counters (`OriginAlloc` records actual `Vec` capacity changes).
+    /// Admission and allocation must run under the same serialized owner.
+    /// `OriginAlloc` records actual `Vec` capacity changes.
     #[inline]
     pub fn check_total_bytes(&self, extra_bytes: usize) -> bool {
         let cur = self.total_live_bytes();
@@ -466,6 +486,7 @@ impl IsolateQuotaAccount {
 
     /// Enforces `max_binary_bytes` and `max_total_bytes`, recording a hard refusal (and tripping
     /// `TerminateIsolate` when configured) if `extra_bytes` exceeds either bound.
+    /// Like [`Self::check_total_bytes`], this preflight leaves allocation to its caller.
     #[inline]
     pub fn enforce_binary_bytes(&self, extra_bytes: usize) -> bool {
         let cur_bin = self.binary_live_bytes();
@@ -481,7 +502,8 @@ impl IsolateQuotaAccount {
         self.check_total_bytes(extra_bytes)
     }
 
-    /// Enforces `max_ets_bytes` and `max_total_bytes` prior to inserting into an ETS table.
+    /// Checks `max_ets_bytes` and `max_total_bytes` prior to inserting into an ETS table.
+    /// The caller owns the subsequent allocation, as in [`Self::check_total_bytes`].
     #[inline]
     pub fn enforce_ets_bytes(&self, extra_bytes: usize) -> bool {
         let cur_ets = self.ets_live_bytes();
@@ -499,6 +521,7 @@ impl IsolateQuotaAccount {
 
     /// Charges `extra_bytes` of `SplitAtomTable` delta memory directly (since `AtomTable`
     /// uses standard `String`/`HashMap` rather than `OriginAlloc`).
+    /// Call under the same serialized admission owner as [`Self::check_total_bytes`].
     pub fn try_charge_atom_bytes(&self, extra_bytes: usize) -> bool {
         let cur_tot = self.total_live_bytes();
         if cur_tot.saturating_add(extra_bytes) > self.quota.max_total_bytes {
@@ -585,18 +608,12 @@ impl IsolateQuotaAccount {
     }
 
     /// Checks whether a target mailbox with `unread_len` messages may accept another message.
+    /// A refusal is final for this enqueue and is recorded even in a provisional scope.
     #[inline]
     pub fn check_mailbox_enqueue(&self, target_pid_raw: u64, unread_len: usize) -> bool {
         let limit = self.quota.max_mailbox_messages;
         if limit != u32::MAX && unread_len >= limit as usize {
-            if self.quota.on_exhaustion == ExhaustionPolicy::TerminateIsolate {
-                self.terminated_exceeded.store(true, Ordering::Release);
-            }
-            *self
-                .last_refusal
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(IsolateQuotaKind::MailboxMessages);
+            self.record_refusal_kind(IsolateQuotaKind::MailboxMessages);
             self.emit_audit(IsolateQuotaAuditEvent::MailboxOverflow {
                 target_pid_raw,
                 unread_len,
@@ -614,10 +631,8 @@ impl IsolateQuotaAccount {
             processes_peak_bytes: self.cats[CAT_PROCESSES].peak(),
             binary_bytes: self.cats[CAT_BINARY].live(),
             binary_peak_bytes: self.cats[CAT_BINARY].peak(),
-            ets_bytes: self.ets_live_bytes(),
-            ets_peak_bytes: self.cats[CAT_ETS]
-                .peak()
-                .saturating_add(self.ets_bin_retained.peak()),
+            ets_bytes: self.cats[CAT_ETS].live(),
+            ets_peak_bytes: self.cats[CAT_ETS].peak(),
             code_bytes: self.cats[CAT_CODE].live(),
             code_peak_bytes: self.cats[CAT_CODE].peak(),
             atom_bytes: self.cats[CAT_ATOM].live(),
@@ -664,10 +679,11 @@ pub fn is_in_provisional_quota_check() -> bool {
     PROVISIONAL_QUOTA_MODE.with(Cell::get)
 }
 
-/// Runs `f` in provisional quota-check mode: any quota ceiling failure inside `f` returns
-/// `false` (`SystemLimit`) and sets `(tripped, gc_helpful)` **without** emitting a hard-refusal
-/// audit event or tripping `TerminateIsolate`, allowing the caller to run a shrinking full GC
-/// once (when a GC-reclaimable byte pool tripped) and retry cleanly.
+/// Runs `f` with provisional memory and resource-count refusals. These refusals
+/// set `(tripped, gc_helpful)` and defer auditing and termination, so the caller
+/// can collect and retry once if a byte pool can shrink. Each nested scope
+/// returns its own flags and restores the enclosing scope's flags on exit.
+/// Mailbox admission is final and bypasses this retry mechanism.
 pub fn with_provisional_quota_check<R>(f: impl FnOnce() -> R) -> (R, bool, bool) {
     struct ProvisionalGuard {
         prev_mode: bool,
@@ -798,4 +814,36 @@ pub(crate) fn record_thread_isolate_dealloc(cat: usize, bytes: usize) {
             q.record_cat_dealloc(cat, bytes);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_snapshot_counts_owned_binary_bytes_once() {
+        let account = IsolateQuotaAccount::new(IsolateMemoryQuota::default());
+        account.record_cat_alloc(CAT_BINARY, 128);
+        account.record_cat_alloc(CAT_ETS, 32);
+        account.record_ets_bin_retain(128);
+        assert_eq!(account.ets_live_bytes(), 160);
+        assert_eq!(account.snapshot().total_bytes(), account.total_live_bytes());
+    }
+
+    #[test]
+    fn quota_termination_keeps_the_first_refusal() {
+        let account = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 64,
+            max_mailbox_messages: 0,
+            on_exhaustion: ExhaustionPolicy::TerminateIsolate,
+            ..IsolateMemoryQuota::default()
+        });
+        assert!(!account.check_mailbox_enqueue(0, 0));
+        assert!(account.is_terminated_by_quota());
+        assert!(!account.check_total_bytes(65));
+        assert_eq!(
+            account.last_refusal_kind(),
+            Some(IsolateQuotaKind::MailboxMessages)
+        );
+    }
 }
