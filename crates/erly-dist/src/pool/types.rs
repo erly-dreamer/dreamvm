@@ -80,12 +80,11 @@ pub struct PoolConfig {
 
     /// Maximum number of events buffered in the pool's internal queue.
     ///
-    /// This cap applies to the logical [`PoolEvent`] queue the caller
-    /// drains. Events past it are dropped oldest-first and summarized by
-    /// the next [`PoolEvent::EventsDropped`] marker. It does not bound the
-    /// pools' internal worker-to-coordinator ingress (see the blocking
-    /// pool's module notes): draining regularly via `poll_events` /
-    /// `EventStream` (tokio) is what keeps that ingress short-lived.
+    /// Both the blocking and tokio pools enforce this cap directly at
+    /// publication so worker-to-coordinator event memory stays bounded even
+    /// when the caller stops draining. Events past it are dropped
+    /// oldest-first and summarized by the next [`PoolEvent::EventsDropped`]
+    /// marker.
     pub max_pending_events: usize,
 
     /// When `true`, `fan_out` waits (up to the per-call adapter timeout)

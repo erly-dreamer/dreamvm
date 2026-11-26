@@ -1125,3 +1125,226 @@ fn nodedown_reason_event_emission() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Post-deadline fan_out replies and worker disconnect/panic waker retirement
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fan_out_post_deadline_reply_is_reported_as_timeout() {
+    let mut pool = pool_from_list(vec![Ok(healthy_adapter())], ReconnectPolicy::None);
+    let n = node("late-reply@127.0.0.1");
+    pool.add_peer(n.clone());
+    wait_for_event(&mut pool, is_peer_up, BUDGET);
+
+    let result = pool.fan_out(
+        |_node, _adapter, _rpc| {
+            std::thread::sleep(Duration::from_millis(80));
+            7u32
+        },
+        Duration::from_millis(20),
+    );
+    assert!(
+        result.successes.is_empty(),
+        "a closure completing past the deadline must not land in successes; got {:?}",
+        result.successes
+    );
+    assert_eq!(result.failures.len(), 1);
+    assert_eq!(result.failures[0].0, n);
+    assert!(
+        matches!(result.failures[0].1, FanOutError::Timeout),
+        "expected FanOutError::Timeout; got {:?}",
+        result.failures[0].1
+    );
+    pool.shutdown();
+}
+
+#[test]
+fn fan_out_does_not_run_closure_after_deadline_elapses_while_queued() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_for_op = Arc::clone(&ran);
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let gate_rx = Arc::new(Mutex::new(gate_rx));
+
+    struct GatedAdapter {
+        gate_rx: Arc<Mutex<mpsc::Receiver<()>>>,
+        gated: bool,
+    }
+    impl Adapter for GatedAdapter {
+        type Error = ScriptedError;
+        type Waker = ScriptedWaker;
+        fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, Self::Error> {
+            if self.gated {
+                self.gated = false;
+                let _ = self.gate_rx.lock().unwrap().recv_timeout(BUDGET);
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(vec![])
+        }
+        fn waker(&self) -> Self::Waker {
+            ScriptedWaker
+        }
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        ..PoolConfig::default()
+    };
+    let mut pool = Pool::with_connector(config, mock_local_caller(), move |_| {
+        Ok(GatedAdapter {
+            gate_rx: Arc::clone(&gate_rx),
+            gated: true,
+        })
+    });
+    let n = node("queued-expired@127.0.0.1");
+    pool.add_peer(n.clone());
+    wait_for_event(&mut pool, is_peer_up, BUDGET);
+
+    // Worker is parked in its gated poll, so the fan_out closure sits queued
+    // until after the 30 ms deadline expires.
+    let result = pool.fan_out(
+        move |_node, _adapter, _rpc| {
+            ran_for_op.fetch_add(1, Ordering::SeqCst);
+            99u32
+        },
+        Duration::from_millis(30),
+    );
+    assert!(result.successes.is_empty());
+    assert!(matches!(
+        result.failures.as_slice(),
+        [(peer, FanOutError::Timeout)] if *peer == n
+    ));
+
+    // Release the worker to drain its command channel and confirm the expired
+    // closure was skipped instead of running post-deadline.
+    let _ = gate_tx.send(());
+    let marker = pool
+        .with_peer(&n, |_adapter, _rpc| 123u32)
+        .expect("subsequent with_peer should run after drain");
+    assert_eq!(marker, 123);
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "expired fan_out closure must be skipped when dequeued past deadline"
+    );
+    pool.shutdown();
+}
+
+#[test]
+fn worker_disconnect_and_panic_retire_published_waker() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct CountingWaker {
+        wakes: Arc<AtomicUsize>,
+    }
+    impl AdapterWaker for CountingWaker {
+        fn wake(&self) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    enum ExitMode {
+        Close,
+        Panic,
+    }
+
+    struct RetiringAdapter {
+        waker: CountingWaker,
+        exit_mode: ExitMode,
+        triggered: Arc<AtomicBool>,
+    }
+    impl Adapter for RetiringAdapter {
+        type Error = ScriptedError;
+        type Waker = CountingWaker;
+        fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, Self::Error> {
+            if self.triggered.load(Ordering::Acquire) {
+                match self.exit_mode {
+                    ExitMode::Close => {
+                        return Ok(vec![DistEvent::Closed {
+                            reason: erly_dist::NodeDownReason::ConnectionClosed,
+                        }]);
+                    }
+                    ExitMode::Panic => panic!("retire waker on panic"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(vec![])
+        }
+        fn waker(&self) -> Self::Waker {
+            self.waker.clone()
+        }
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
+    for (name, is_panic) in [
+        ("waker-close@127.0.0.1", false),
+        ("waker-panic@127.0.0.1", true),
+    ] {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_for_connector = Arc::clone(&wakes);
+        let triggered = Arc::new(AtomicBool::new(false));
+        let triggered_for_connector = Arc::clone(&triggered);
+        let config = PoolConfig {
+            reconnect: ReconnectPolicy::None,
+            tick_interval: SHORT,
+            ..PoolConfig::default()
+        };
+        let mut pool = Pool::with_connector(config, mock_local_caller(), move |_| {
+            Ok(RetiringAdapter {
+                waker: CountingWaker {
+                    wakes: Arc::clone(&wakes_for_connector),
+                },
+                exit_mode: if is_panic {
+                    ExitMode::Panic
+                } else {
+                    ExitMode::Close
+                },
+                triggered: Arc::clone(&triggered_for_connector),
+            })
+        });
+        let n = node(name);
+        pool.add_peer(n.clone());
+        wait_for_event(&mut pool, is_peer_up, BUDGET);
+
+        // Sanity: while Up, with_peer wakes the published waker.
+        pool.with_peer(&n, |_, _| ()).expect("peer is up");
+        assert!(
+            wakes.load(Ordering::SeqCst) >= 1,
+            "live peer should have woken its waker"
+        );
+
+        // Trigger disconnect or panic and wait for ReconnectGaveUp.
+        triggered.store(true, Ordering::Release);
+        let events = wait_for_event(&mut pool, is_gave_up, BUDGET);
+        assert!(
+            events.iter().any(is_gave_up),
+            "expected ReconnectGaveUp for {name}; got {events:?}"
+        );
+
+        // Removing the peer calls `waker.wake()` on the retired handle; the
+        // cleared slot must not invoke the previous adapter's waker again.
+        let wakes_after_down = wakes.load(Ordering::SeqCst);
+        pool.remove_peer(&n);
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            wakes_after_down,
+            "retired waker for {name} must not be woken after disconnect/panic"
+        );
+    }
+}

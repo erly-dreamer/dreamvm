@@ -2,17 +2,18 @@
 //!
 //! One worker thread per peer. Each worker blocks in `adapter.poll(WORKER_POLL_TIMEOUT)`
 //! and wakes on I/O or an explicit `waker.wake()` call via the coordinator.
-//! Commands flow via a per-peer crossbeam_channel cmd channel; lifecycle events
-//! flow back via a shared unbounded event channel.
+//! Commands flow via a per-peer bounded `crossbeam_channel` command channel;
+//! worker-to-coordinator state stays bounded without blocking workers:
 //!
-//! The worker -> coordinator ingress channel is deliberately unbounded: a
-//! retrying worker publishes attempt, failure, and snapshot records
-//! independently of any coordinator call, and a blocking publish would stall
-//! the worker. The bound the caller configured
-//! (`PoolConfig::max_pending_events`) applies at publication into the
-//! logical [`PoolEvent`] queue that `poll_events` drains -- so a caller that
-//! never drains keeps the ingress alive but caps only what it observes.
-//! Draining regularly is what keeps the ingress itself short-lived.
+//! - Each peer handle shares a latest-value `Arc<Mutex<PeerSnapshot>>` that
+//!   the worker overwrites in place on state transitions.
+//! - Public [`PoolEvent`]s are pushed directly into a mutex-guarded ring
+//!   capped at [`PoolConfig::max_pending_events`] (dropping oldest-first and
+//!   counting discards for [`PoolEvent::EventsDropped`]).
+//! - Panic notices are stored at most once per live peer generation.
+//! - Workers notify the coordinator via a `bounded::<()>(1)` wakeup channel
+//!   (`try_send(())`), so workers never block and memory stays bounded even
+//!   when the caller stops draining.
 //!
 //! ## Waker bootstrap
 //!
@@ -25,13 +26,14 @@
 //! poll timeout (at most `WORKER_POLL_TIMEOUT`).
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::rpc::{LocalCaller, Rpc};
 use crate::{Adapter, AdapterWaker, DFlag, DistEvent, NodeDownReason};
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use erly_symbols::NodeName;
 use rand::{Rng as _, SeedableRng as _};
 
@@ -76,6 +78,7 @@ const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 // ---------------------------------------------------------------------------
 
 type ClosureBox<A> = Box<dyn FnOnce(&mut A, &mut Rpc) + Send + 'static>;
+type FanOutReplyRx<R> = Receiver<Option<(Instant, R)>>;
 
 /// A command from the coordinator to a peer's worker thread.
 enum PeerCmd<A: Adapter> {
@@ -86,61 +89,179 @@ enum PeerCmd<A: Adapter> {
 }
 
 // ---------------------------------------------------------------------------
-// Events worker -> coordinator
+// Bounded worker -> coordinator publication
 // ---------------------------------------------------------------------------
 
-/// An event emitted by a worker thread to the coordinator.
+/// Panic notice emitted by a worker after `catch_unwind`.
 ///
-/// Every variant carries the `generation` of the `PeerHandle` the worker
-/// belongs to. The coordinator drops events whose generation no longer
-/// matches the handle registered under the node, so a detached old worker
-/// (stuck connector past its join deadline, or a panic replacement racing a
-/// `remove_peer`) can neither update a replacement's snapshot nor retire it.
-enum WorkerEvent {
-    PeerUp {
-        generation: u64,
-        node: NodeName,
-        at: Instant,
-    },
-    PeerDown {
-        generation: u64,
-        node: NodeName,
-        reason: PeerDownReason,
-        at: Instant,
-    },
-    ReconnectAttempt {
-        generation: u64,
-        node: NodeName,
-        attempt: u32,
-        at: Instant,
-    },
-    ReconnectFailed {
-        generation: u64,
-        node: NodeName,
-        attempt: u32,
-        error: ConnectError,
-        at: Instant,
-    },
-    ReconnectGaveUp {
-        generation: u64,
-        node: NodeName,
-        attempts: u32,
-        at: Instant,
-    },
-    /// Worker thread caught a panic via `catch_unwind`. The payload
-    /// is the stringified panic message. The coordinator routes this
-    /// through the reconnect policy like a normal peer failure.
-    Panicked {
-        generation: u64,
-        node: NodeName,
-        payload: String,
-        at: Instant,
-    },
-    SnapshotUpdate {
-        generation: u64,
-        node: NodeName,
-        snapshot: PeerSnapshot,
-    },
+/// Keyed by `NodeName` and gated on `active_generations` inside
+/// [`SharedEvents`], so at most one notice per live peer generation is ever
+/// retained.
+struct PanicNotice {
+    generation: u64,
+    node: NodeName,
+    payload: String,
+    at: Instant,
+}
+
+/// Shared bounded event ring, active-generation gate, and panic notices.
+///
+/// Never nested with any other mutex (`SnapshotSlot` or `WakerSlot`) and never
+/// held across user callbacks or blocking channel operations, so lock depth is
+/// strictly one and coordinator/worker deadlocks are ruled out by construction.
+struct SharedEvents {
+    max_pending_events: usize,
+    pending_events: VecDeque<PoolEvent>,
+    events_dropped_since_drain: usize,
+    /// Currently registered worker generation per peer. Events and panic
+    /// notices from any other generation are discarded on arrival so a
+    /// detached old worker can neither publish events nor retire a
+    /// replacement handle.
+    active_generations: HashMap<NodeName, u64>,
+    /// Pending panic notices, at most one per live peer generation.
+    panics: HashMap<NodeName, PanicNotice>,
+}
+
+impl SharedEvents {
+    fn new(max_pending_events: usize) -> Self {
+        Self {
+            max_pending_events,
+            pending_events: VecDeque::new(),
+            events_dropped_since_drain: 0,
+            active_generations: HashMap::new(),
+            panics: HashMap::new(),
+        }
+    }
+
+    fn register_generation(&mut self, node: NodeName, generation: u64) {
+        self.active_generations.insert(node, generation);
+    }
+
+    fn retire_generation(&mut self, node: &NodeName) {
+        self.active_generations.remove(node);
+        self.panics.remove(node);
+    }
+
+    fn push_event(&mut self, event: PoolEvent) {
+        if self.max_pending_events == 0 {
+            // Zero capacity: the queue never holds an event. Count the real
+            // discard instead of popping an empty queue and reporting a
+            // phantom drop.
+            self.events_dropped_since_drain += 1;
+            return;
+        }
+        if self.pending_events.len() >= self.max_pending_events {
+            // Drop the oldest event (O(1) with VecDeque).
+            self.pending_events.pop_front();
+            self.events_dropped_since_drain += 1;
+        }
+        self.pending_events.push_back(event);
+    }
+
+    fn push_worker_event(&mut self, node: &NodeName, generation: u64, event: PoolEvent) -> bool {
+        if self.active_generations.get(node).copied() == Some(generation) {
+            self.push_event(event);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn push_panic(&mut self, notice: PanicNotice) -> bool {
+        if self.active_generations.get(&notice.node).copied() == Some(notice.generation) {
+            self.panics.insert(notice.node.clone(), notice);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_panics(&mut self) -> Vec<PanicNotice> {
+        self.panics.drain().map(|(_, notice)| notice).collect()
+    }
+
+    fn drain_events(&mut self) -> Vec<PoolEvent> {
+        let mut out = std::mem::take(&mut self.pending_events);
+        if self.events_dropped_since_drain > 0 {
+            let dropped = std::mem::take(&mut self.events_dropped_since_drain);
+            // Prepend the EventsDropped marker as the first event so callers
+            // see the gap before any subsequent events. O(1) with VecDeque.
+            out.push_front(PoolEvent::EventsDropped {
+                dropped,
+                at: Instant::now(),
+            });
+        }
+        out.into()
+    }
+}
+
+/// Worker-side publisher handle into [`SharedEvents`] plus a `bounded(1)`
+/// coordinator wakeup token.
+#[derive(Clone)]
+struct EventSink {
+    shared: Arc<Mutex<SharedEvents>>,
+    wake_tx: Sender<()>,
+}
+
+impl EventSink {
+    fn notify(&self) {
+        let _ = self.wake_tx.try_send(());
+    }
+
+    fn emit(&self, node: &NodeName, generation: u64, event: PoolEvent) {
+        let published = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_worker_event(node, generation, event);
+        if published {
+            self.notify();
+        }
+    }
+
+    fn emit_panic(&self, notice: PanicNotice) {
+        let published = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_panic(notice);
+        if published {
+            self.notify();
+        }
+    }
+}
+
+/// Latest-value per-handle snapshot shared between one worker generation and
+/// its owning `PeerHandle`.
+///
+/// Replacing a handle allocates a fresh `SnapshotSlot`, so a detached old
+/// worker overwriting its own slot can never mutate a replacement handle's
+/// snapshot.
+#[derive(Clone)]
+struct SnapshotSlot {
+    current: Arc<Mutex<PeerSnapshot>>,
+}
+
+impl SnapshotSlot {
+    fn new(initial: PeerSnapshot) -> Self {
+        Self {
+            current: Arc::new(Mutex::new(initial)),
+        }
+    }
+
+    fn get(&self) -> PeerSnapshot {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set(&self, snapshot: PeerSnapshot) {
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -208,11 +329,16 @@ struct PeerHandle<A: Adapter + Send + 'static> {
     /// connection so reconnection never leaves the coordinator with a stale
     /// socket's wake handle.
     waker: WakerSlot<A::Waker>,
+    /// Shared stop flag set before dropping `cmd_tx` and waking the worker so
+    /// a worker with a full command channel still exits promptly without
+    /// draining queued callbacks.
+    shutdown: Arc<AtomicBool>,
     reconnect: ReconnectPolicy,
-    snapshot: PeerSnapshot,
-    /// Identifies the worker this handle was spawned for. Worker events carry
-    /// the same value; the coordinator drops events from any other
-    /// generation, so a detached old worker cannot mutate this entry.
+    /// Latest-value snapshot owned by this worker generation.
+    snapshot: SnapshotSlot,
+    /// Identifies the worker this handle was spawned for. Events and panic
+    /// notices carry the same value; `SharedEvents` drops any from another
+    /// generation so a detached old worker cannot mutate or retire this entry.
     generation: u64,
 }
 
@@ -232,11 +358,15 @@ impl<A: Adapter + Send + 'static> PeerHandle<A> {
 enum WorkerStart {
     /// Fresh registration: attempt the first connection immediately.
     Connect,
-    /// Replacement after the previous worker panicked: carry the failure
-    /// history and take the reconnect policy's delay before the first
-    /// attempt, exactly like a policy-driven retry. The payload rides along
-    /// so the worker's snapshots keep the typed panic reason.
-    RetryAfterPanic { failure_count: u64, payload: String },
+    /// Replacement after the previous worker panicked: start in the
+    /// coordinator-computed reconnect state, carrying the failure history and
+    /// active backoff attempt.
+    Reconnecting {
+        attempt: u32,
+        next_try_at: Instant,
+        last_error: PeerFailure,
+        failure_count: u64,
+    },
 }
 
 enum WorkerState {
@@ -266,7 +396,9 @@ fn do_connect<A>(
     liveness_probe: Option<&(dyn Fn(&mut A) -> Result<(), ConnectError> + Send + Sync)>,
     local_caller: &LocalCaller,
     cmd_rx: &Receiver<PeerCmd<A>>,
-    event_tx: &Sender<WorkerEvent>,
+    shutdown: &AtomicBool,
+    events: &EventSink,
+    snapshot_slot: &SnapshotSlot,
     waker: &WakerSlot<A::Waker>,
     config: &PoolConfig,
     generation: u64,
@@ -277,33 +409,51 @@ fn do_connect<A>(
 where
     A: Adapter + Send + 'static,
 {
+    if shutdown.load(Ordering::Acquire) {
+        return WorkerState::Shutdown;
+    }
+
     if is_reconnect {
-        let _ = event_tx.send(WorkerEvent::ReconnectAttempt {
+        events.emit(
+            node,
             generation,
-            node: node.clone(),
-            attempt,
-            at: Instant::now(),
-        });
+            PoolEvent::ReconnectAttempt {
+                node: node.clone(),
+                attempt,
+                at: Instant::now(),
+            },
+        );
     }
 
     let result = connector(node);
+    if shutdown.load(Ordering::Acquire) {
+        return WorkerState::Shutdown;
+    }
+
     match result {
         Ok(mut adapter) => {
             // Verify liveness before declaring Up.
             let probe_err = liveness_probe.and_then(|p| p(&mut adapter).err());
+            if shutdown.load(Ordering::Acquire) {
+                return WorkerState::Shutdown;
+            }
             if let Some(e) = probe_err {
                 let now = Instant::now();
                 *failure_count = failure_count.saturating_add(1);
-                let _ = event_tx.send(WorkerEvent::ReconnectFailed {
+                events.emit(
+                    node,
                     generation,
-                    node: node.clone(),
-                    attempt,
-                    error: e.clone(),
-                    at: now,
-                });
+                    PoolEvent::ReconnectFailed {
+                        node: node.clone(),
+                        attempt,
+                        error: e.clone(),
+                        at: now,
+                    },
+                );
                 let new_state = make_reconnect_state(config, attempt, PeerFailure::Connect(e), now);
                 emit_state_transition(
-                    event_tx,
+                    events,
+                    snapshot_slot,
                     node,
                     generation,
                     &new_state,
@@ -314,25 +464,28 @@ where
                 return new_state;
             }
 
-            // Publish the current connection's waker. Reconnection replaces
-            // the prior handle before PeerUp is emitted, so coordinator wake
-            // calls always target the live adapter generation.
+            // Publish the current connection's waker and Up snapshot before
+            // PeerUp is emitted, so coordinator calls waking on PeerUp target
+            // the live adapter generation and observe PeerState::Up.
             waker.replace(adapter.waker());
 
             let now = Instant::now();
-            let _ = event_tx.send(WorkerEvent::PeerUp {
-                generation,
-                node: node.clone(),
-                at: now,
-            });
             let connected_at = now;
-            emit_snapshot(
-                event_tx,
+            update_snapshot(
+                snapshot_slot,
+                events,
                 node,
-                generation,
                 &WorkerState::Up { connected_at },
                 *failure_count,
                 Some(connected_at),
+            );
+            events.emit(
+                node,
+                generation,
+                PoolEvent::PeerUp {
+                    node: node.clone(),
+                    at: now,
+                },
             );
 
             // Enter the poll/dispatch loop.
@@ -343,7 +496,10 @@ where
                 &mut adapter,
                 &mut rpc,
                 cmd_rx,
-                event_tx,
+                shutdown,
+                events,
+                snapshot_slot,
+                waker,
                 config,
                 generation,
                 failure_count,
@@ -352,16 +508,20 @@ where
         Err(e) => {
             let now = Instant::now();
             *failure_count = failure_count.saturating_add(1);
-            let _ = event_tx.send(WorkerEvent::ReconnectFailed {
+            events.emit(
+                node,
                 generation,
-                node: node.clone(),
-                attempt,
-                error: e.clone(),
-                at: now,
-            });
+                PoolEvent::ReconnectFailed {
+                    node: node.clone(),
+                    attempt,
+                    error: e.clone(),
+                    at: now,
+                },
+            );
             let new_state = make_reconnect_state(config, attempt, PeerFailure::Connect(e), now);
             emit_state_transition(
-                event_tx,
+                events,
+                snapshot_slot,
                 node,
                 generation,
                 &new_state,
@@ -376,8 +536,10 @@ where
 
 /// Publish the post-attempt snapshot, plus `ReconnectGaveUp` when the policy
 /// has exhausted its attempts.
+#[allow(clippy::too_many_arguments)]
 fn emit_state_transition(
-    event_tx: &Sender<WorkerEvent>,
+    events: &EventSink,
+    snapshot_slot: &SnapshotSlot,
     node: &NodeName,
     generation: u64,
     state: &WorkerState,
@@ -385,14 +547,17 @@ fn emit_state_transition(
     at: Instant,
     attempts: u32,
 ) {
-    emit_snapshot(event_tx, node, generation, state, failure_count, None);
+    update_snapshot(snapshot_slot, events, node, state, failure_count, None);
     if matches!(state, WorkerState::Failed { .. }) {
-        let _ = event_tx.send(WorkerEvent::ReconnectGaveUp {
+        events.emit(
+            node,
             generation,
-            node: node.clone(),
-            attempts,
-            at,
-        });
+            PoolEvent::ReconnectGaveUp {
+                node: node.clone(),
+                attempts,
+                at,
+            },
+        );
     }
 }
 
@@ -405,7 +570,10 @@ fn poll_loop<A>(
     adapter: &mut A,
     rpc: &mut Rpc,
     cmd_rx: &Receiver<PeerCmd<A>>,
-    event_tx: &Sender<WorkerEvent>,
+    shutdown: &AtomicBool,
+    events: &EventSink,
+    snapshot_slot: &SnapshotSlot,
+    waker: &WakerSlot<A::Waker>,
     config: &PoolConfig,
     generation: u64,
     failure_count: &mut u64,
@@ -414,24 +582,51 @@ where
     A: Adapter + Send + 'static,
 {
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return WorkerState::Shutdown;
+        }
+
         // Block until I/O, wakeup-pipe signal, or timeout.
-        let events = match adapter.poll(WORKER_POLL_TIMEOUT) {
+        let poll_events = match adapter.poll(WORKER_POLL_TIMEOUT) {
             Ok(evs) => evs,
             Err(e) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return WorkerState::Shutdown;
+                }
+                // Retire the published waker BEFORE emitting `PeerDown` so any
+                // coordinator call waking on the teardown observes an already-
+                // cleared slot.
+                waker.clear();
                 let reason = map_adapter_error(e);
                 let now = Instant::now();
                 *failure_count = failure_count.saturating_add(1);
-                let _ = event_tx.send(WorkerEvent::PeerDown {
+                events.emit(
+                    node,
                     generation,
-                    node: node.clone(),
-                    reason: reason.clone(),
-                    at: now,
-                });
+                    PoolEvent::PeerDown {
+                        node: node.clone(),
+                        reason: reason.clone(),
+                        at: now,
+                    },
+                );
                 let ns = make_reconnect_state(config, 1, PeerFailure::Down(reason), now);
-                emit_state_transition(event_tx, node, generation, &ns, *failure_count, now, 1);
+                emit_state_transition(
+                    events,
+                    snapshot_slot,
+                    node,
+                    generation,
+                    &ns,
+                    *failure_count,
+                    now,
+                    1,
+                );
                 return ns;
             }
         };
+
+        if shutdown.load(Ordering::Acquire) {
+            return WorkerState::Shutdown;
+        }
 
         // Process adapter events via the Rpc state machine. `on_event` takes
         // the event by value so a reply term moves into the pending entry
@@ -441,7 +636,7 @@ where
         // keeping it costs a refcount bump; keep the first one, matching the
         // scan this replaces.
         let mut closed: Option<PeerDownReason> = None;
-        for ev in events {
+        for ev in poll_events {
             if closed.is_none()
                 && let DistEvent::Closed { reason } = &ev
             {
@@ -455,7 +650,9 @@ where
             node,
             adapter,
             rpc,
-            event_tx,
+            events,
+            snapshot_slot,
+            waker,
             config,
             generation,
             failure_count,
@@ -465,21 +662,39 @@ where
 
         // Check for Closed event.
         if let Some(peer_reason) = closed {
+            waker.clear();
             let now = Instant::now();
             *failure_count = failure_count.saturating_add(1);
-            let _ = event_tx.send(WorkerEvent::PeerDown {
+            events.emit(
+                node,
                 generation,
-                node: node.clone(),
-                reason: peer_reason.clone(),
-                at: now,
-            });
+                PoolEvent::PeerDown {
+                    node: node.clone(),
+                    reason: peer_reason.clone(),
+                    at: now,
+                },
+            );
             let ns = make_reconnect_state(config, 1, PeerFailure::Down(peer_reason), now);
-            emit_state_transition(event_tx, node, generation, &ns, *failure_count, now, 1);
+            emit_state_transition(
+                events,
+                snapshot_slot,
+                node,
+                generation,
+                &ns,
+                *failure_count,
+                now,
+                1,
+            );
             return ns;
         }
 
-        // Drain pending commands non-blocking.
+        // Drain pending commands non-blocking. Check the shutdown flag on
+        // every iteration so a stop signal exits immediately even when the
+        // command channel is full of queued closures.
         loop {
+            if shutdown.load(Ordering::Acquire) {
+                return WorkerState::Shutdown;
+            }
             match cmd_rx.try_recv() {
                 Ok(PeerCmd::WithAdapter(f)) => {
                     f(adapter, rpc);
@@ -501,7 +716,9 @@ where
             node,
             adapter,
             rpc,
-            event_tx,
+            events,
+            snapshot_slot,
+            waker,
             config,
             generation,
             failure_count,
@@ -515,11 +732,14 @@ where
 ///
 /// Returns the reconnect state to propagate when the adapter rejected a
 /// message, `None` when the queue drained cleanly.
+#[allow(clippy::too_many_arguments)]
 fn flush_rpc_outbound<A>(
     node: &NodeName,
     adapter: &mut A,
     rpc: &mut Rpc,
-    event_tx: &Sender<WorkerEvent>,
+    events: &EventSink,
+    snapshot_slot: &SnapshotSlot,
+    waker: &WakerSlot<A::Waker>,
     config: &PoolConfig,
     generation: u64,
     failure_count: &mut u64,
@@ -529,26 +749,42 @@ where
 {
     while let Some(out) = rpc.take_outbound() {
         if let Err(e) = adapter.send(out) {
+            waker.clear();
             let reason = map_adapter_error(e);
             let now = Instant::now();
             *failure_count = failure_count.saturating_add(1);
-            let _ = event_tx.send(WorkerEvent::PeerDown {
+            events.emit(
+                node,
                 generation,
-                node: node.clone(),
-                reason: reason.clone(),
-                at: now,
-            });
+                PoolEvent::PeerDown {
+                    node: node.clone(),
+                    reason: reason.clone(),
+                    at: now,
+                },
+            );
             let ns = make_reconnect_state(config, 1, PeerFailure::Down(reason), now);
-            emit_state_transition(event_tx, node, generation, &ns, *failure_count, now, 1);
+            emit_state_transition(
+                events,
+                snapshot_slot,
+                node,
+                generation,
+                &ns,
+                *failure_count,
+                now,
+                1,
+            );
             return Some(ns);
         }
     }
     None
 }
 
-/// Drain commands until Shutdown or channel disconnect.
-fn drain_until_shutdown<A: Adapter>(cmd_rx: &Receiver<PeerCmd<A>>) {
+/// Drain commands until Shutdown, stop flag, or channel disconnect.
+fn drain_until_shutdown<A: Adapter>(cmd_rx: &Receiver<PeerCmd<A>>, shutdown: &AtomicBool) {
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
         match cmd_rx.recv() {
             Ok(PeerCmd::Shutdown) | Err(_) => return,
             Ok(PeerCmd::WithAdapter(f)) => drop(f),
@@ -556,10 +792,10 @@ fn drain_until_shutdown<A: Adapter>(cmd_rx: &Receiver<PeerCmd<A>>) {
     }
 }
 
-fn emit_snapshot(
-    event_tx: &Sender<WorkerEvent>,
+fn update_snapshot(
+    snapshot_slot: &SnapshotSlot,
+    events: &EventSink,
     node: &NodeName,
-    generation: u64,
     state: &WorkerState,
     failure_count: u64,
     connected_at: Option<Instant>,
@@ -588,17 +824,13 @@ fn emit_snapshot(
         ),
         WorkerState::Shutdown => return,
     };
-    let snapshot = PeerSnapshot {
+    snapshot_slot.set(PeerSnapshot {
         node: node.clone(),
         state: peer_state,
         connected_at: connected_at.or(conn_at),
         failure_count,
-    };
-    let _ = event_tx.send(WorkerEvent::SnapshotUpdate {
-        generation,
-        node: node.clone(),
-        snapshot,
     });
+    events.notify();
 }
 
 fn make_reconnect_state(
@@ -651,10 +883,9 @@ pub struct Pool<A: Adapter + Send + 'static> {
     local_caller: LocalCaller,
     peer_order: Vec<NodeName>,
     peers: HashMap<NodeName, PeerHandle<A>>,
-    event_rx: Receiver<WorkerEvent>,
-    event_tx: Sender<WorkerEvent>,
-    pending_events: VecDeque<PoolEvent>,
-    events_dropped_since_drain: usize,
+    shared_events: Arc<Mutex<SharedEvents>>,
+    wake_tx: Sender<()>,
+    wake_rx: Receiver<()>,
     /// Monotonic per-worker generation, stamped on each `PeerHandle` and on
     /// every event its worker emits.
     next_generation: u64,
@@ -677,7 +908,8 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     where
         F: Fn(&NodeName) -> Result<A, ConnectError> + Send + Sync + 'static,
     {
-        let (event_tx, event_rx) = unbounded();
+        let shared_events = Arc::new(Mutex::new(SharedEvents::new(config.max_pending_events)));
+        let (wake_tx, wake_rx) = bounded::<()>(1);
         Self {
             config,
             connector: Arc::new(connector),
@@ -685,10 +917,9 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             local_caller,
             peer_order: Vec::new(),
             peers: HashMap::new(),
-            event_rx,
-            event_tx,
-            pending_events: VecDeque::new(),
-            events_dropped_since_drain: 0,
+            shared_events,
+            wake_tx,
+            wake_rx,
             next_generation: 0,
         }
     }
@@ -705,10 +936,11 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     ///
     /// A worker captures the probe that is set when the worker spawns, and
     /// reuses it for its initial connection and every reconnect. Attaching
-    /// (or replacing) the probe affects only workers spawned afterwards --
-    /// peers registered earlier keep the probe they were spawned with until
-    /// they are re-armed via `add_peer`. Attach the probe before adding
-    /// peers to have it apply to every connection a peer makes.
+    /// (or replacing) the probe affects only workers spawned afterwards: peers
+    /// registered earlier keep the probe they were spawned with unless they are
+    /// removed and re-added, or reach `Failed` and are re-armed via
+    /// `add_peer` (which is a no-op for active peers). Attach the probe before
+    /// adding peers to have it apply to every connection a peer makes.
     pub fn with_liveness_probe<P>(mut self, probe: P) -> Self
     where
         P: Fn(&mut A) -> Result<(), ConnectError> + Send + Sync + 'static,
@@ -738,8 +970,9 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     /// worker's initial connection and all subsequent reconnects, including
     /// replacement after a worker panic.
     pub fn add_peer_with_policy(&mut self, node: NodeName, reconnect: ReconnectPolicy) {
+        self.process_pending_panics();
         if let Some(handle) = self.peers.get(&node) {
-            match handle.snapshot.state {
+            match handle.snapshot.get().state {
                 PeerState::Failed { .. } => {
                     // Re-arm: shut down old worker, spawn fresh.
                     self.stop_peer_worker(&node);
@@ -760,12 +993,13 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     /// `PoolEvent::PeerDown { reason: Disconnect }` when the peer was `Up` at
     /// removal time. Idempotent.
     pub fn remove_peer(&mut self, node: &NodeName) {
-        self.drain_worker_events(Duration::ZERO);
+        self.process_pending_panics();
         let was_up = self
             .peers
             .get(node)
-            .map(|h| matches!(h.snapshot.state, PeerState::Up))
+            .map(|h| matches!(h.snapshot.get().state, PeerState::Up))
             .unwrap_or(false);
+        self.stop_peer_worker(node);
         if was_up {
             self.push_event(PoolEvent::PeerDown {
                 node: node.clone(),
@@ -773,7 +1007,6 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                 at: Instant::now(),
             });
         }
-        self.stop_peer_worker(node);
         self.peer_order.retain(|n| n != node);
     }
 
@@ -783,189 +1016,240 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         reconnect: ReconnectPolicy,
         start: WorkerStart,
     ) {
+        self.spawn_peer_worker_with(node, reconnect, start, |name, f| {
+            thread::Builder::new().name(name).spawn(f)
+        });
+    }
+
+    fn spawn_peer_worker_with<S>(
+        &mut self,
+        node: NodeName,
+        reconnect: ReconnectPolicy,
+        start: WorkerStart,
+        spawner: S,
+    ) where
+        S: FnOnce(String, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>>,
+    {
         let (cmd_tx, cmd_rx) = bounded::<PeerCmd<A>>(64);
         let waker = WakerSlot::new();
         let worker_waker = waker.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
 
         let connector = Arc::clone(&self.connector);
         let liveness_probe = self.liveness_probe.clone();
         let local_caller = self.local_caller.clone();
-        let event_tx = self.event_tx.clone();
+        let events = EventSink {
+            shared: Arc::clone(&self.shared_events),
+            wake_tx: self.wake_tx.clone(),
+        };
         let mut config = self.config.clone();
         config.reconnect = reconnect.clone();
         let node_for_thread = node.clone();
         self.next_generation += 1;
         let generation = self.next_generation;
-        let initial_failure_count = match start {
-            WorkerStart::Connect => 0,
-            WorkerStart::RetryAfterPanic { failure_count, .. } => failure_count,
+        let (initial_state, initial_failure_count, initial_attempt) = match &start {
+            WorkerStart::Connect => (PeerState::Connecting, 0, 1),
+            WorkerStart::Reconnecting {
+                attempt,
+                next_try_at,
+                last_error,
+                failure_count,
+            } => (
+                PeerState::Reconnecting {
+                    attempt: *attempt,
+                    next_try_at: *next_try_at,
+                    last_error: last_error.clone(),
+                },
+                *failure_count,
+                *attempt,
+            ),
         };
+        let snapshot = SnapshotSlot::new(PeerSnapshot {
+            node: node.clone(),
+            state: initial_state,
+            connected_at: None,
+            failure_count: initial_failure_count,
+        });
+        let worker_snapshot = snapshot.clone();
         let start_for_thread = start;
 
-        let worker =
-            thread::Builder::new()
-                .name(format!("pool-{}", node))
-                .spawn(move || {
-                    // `AssertUnwindSafe` is justified here: the captured state
-                    // (Arc'd connector/probe, LocalCaller, crossbeam Sender/Receiver,
-                    // PoolConfig) is logically safe to use after a panic in another
-                    // part of the closure -- each capture is either a reference-
-                    // counted handle or a plain-data config. A panic inside the
-                    // worker loop does not leave any of these in a partially-mutated
-                    // state that would be unsound to observe. The mutable state
-                    // (`failure_count`, `state`) is local to the closure and is
-                    // discarded when the closure exits.
-                    let start = start_for_thread;
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        // A panic replacement enters through its reconnect
-                        // policy's delay with the previous worker's failure
-                        // history, exactly like a policy-driven retry; a
-                        // fresh registration connects immediately.
-                        let (mut state, mut failure_count) = match start {
-                            WorkerStart::Connect => (WorkerState::Connecting, 0),
-                            WorkerStart::RetryAfterPanic {
-                                failure_count,
-                                payload,
-                            } => {
-                                let state = make_reconnect_state(
-                                    &config,
-                                    1,
-                                    PeerFailure::Down(PeerDownReason::Panicked(payload)),
-                                    Instant::now(),
-                                );
-                                emit_snapshot(
-                                    &event_tx,
-                                    &node_for_thread,
-                                    generation,
-                                    &state,
-                                    failure_count,
-                                    None,
-                                );
-                                (state, failure_count)
-                            }
-                        };
+        // Register the new generation before spawning so early events from the
+        // worker are never dropped as stale.
+        self.shared_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .register_generation(node.clone(), generation);
 
-                        loop {
-                            match state {
-                                WorkerState::Connecting => {
-                                    state = do_connect(
-                                        &node_for_thread,
-                                        &connector,
-                                        liveness_probe.as_deref(),
-                                        &local_caller,
-                                        &cmd_rx,
-                                        &event_tx,
-                                        &worker_waker,
-                                        &config,
-                                        generation,
-                                        1,
-                                        false,
-                                        &mut failure_count,
-                                    );
-                                    // `do_connect` returned, so this generation's
-                                    // adapter is dropped: retire the published waker
-                                    // with it.
-                                    worker_waker.clear();
-                                }
+        let worker_body: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            // `AssertUnwindSafe` is justified here: the captured state
+            // (Arc'd connector/probe, LocalCaller, crossbeam Sender/Receiver,
+            // PoolConfig, SnapshotSlot, EventSink) is logically safe to use
+            // after a panic in another part of the closure -- each capture is
+            // either a reference-counted handle or a plain-data config. A panic
+            // inside the worker loop does not leave any of these in a
+            // partially-mutated state that would be unsound to observe. The
+            // mutable state (`failure_count`, `state`) is local to the closure
+            // and is discarded when the closure exits.
+            let start = start_for_thread;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (mut state, mut failure_count) = match start {
+                    WorkerStart::Connect => (WorkerState::Connecting, 0),
+                    WorkerStart::Reconnecting {
+                        attempt,
+                        next_try_at,
+                        last_error,
+                        failure_count,
+                    } => (
+                        WorkerState::Reconnecting {
+                            attempt,
+                            next_try_at,
+                            last_error,
+                        },
+                        failure_count,
+                    ),
+                };
 
-                                WorkerState::Up { .. } => {
-                                    // Should not be reached; poll_loop is entered from do_connect.
-                                    // If somehow reached, treat as terminal.
-                                    return;
-                                }
-
-                                WorkerState::Reconnecting {
-                                    attempt,
-                                    next_try_at,
-                                    ..
-                                } => {
-                                    let mut sleep_dur =
-                                        next_try_at.saturating_duration_since(Instant::now());
-                                    while !sleep_dur.is_zero() {
-                                        match cmd_rx.recv_timeout(sleep_dur) {
-                                            Ok(PeerCmd::Shutdown)
-                                            | Err(
-                                                crossbeam_channel::RecvTimeoutError::Disconnected,
-                                            ) => {
-                                                return;
-                                            }
-                                            // A callback arriving during the wait must
-                                            // not pull the retry ahead of its recorded
-                                            // deadline; discard it and keep waiting.
-                                            // Shutdown and channel disconnection stay
-                                            // interruptible.
-                                            Ok(PeerCmd::WithAdapter(f)) => drop(f),
-                                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                                        }
-                                        sleep_dur =
-                                            next_try_at.saturating_duration_since(Instant::now());
-                                    }
-                                    state = do_connect(
-                                        &node_for_thread,
-                                        &connector,
-                                        liveness_probe.as_deref(),
-                                        &local_caller,
-                                        &cmd_rx,
-                                        &event_tx,
-                                        &worker_waker,
-                                        &config,
-                                        generation,
-                                        attempt,
-                                        true,
-                                        &mut failure_count,
-                                    );
-                                    // `do_connect` returned, so this generation's
-                                    // adapter is dropped: retire the published waker
-                                    // with it.
-                                    worker_waker.clear();
-                                }
-
-                                WorkerState::Failed { .. } => {
-                                    drain_until_shutdown(&cmd_rx);
-                                    return;
-                                }
-                                WorkerState::Shutdown => return,
-                            }
-                        }
-                    }));
-
-                    if let Err(panic_payload) = result {
-                        // Extract a human-readable string from the panic payload.
-                        // Standard panic!("msg") gives &str or String; everything
-                        // else is represented as a fixed placeholder.
-                        let payload = panic_payload
-                            .downcast_ref::<String>()
-                            .cloned()
-                            .or_else(|| {
-                                panic_payload
-                                    .downcast_ref::<&str>()
-                                    .map(|s| (*s).to_owned())
-                            })
-                            .unwrap_or_else(|| "<non-string panic payload>".to_owned());
-
-                        let _ = event_tx.send(WorkerEvent::Panicked {
-                            generation,
-                            node: node_for_thread,
-                            payload,
-                            at: Instant::now(),
-                        });
+                loop {
+                    if worker_shutdown.load(Ordering::Acquire) {
+                        return;
                     }
+                    match state {
+                        WorkerState::Connecting => {
+                            state = do_connect(
+                                &node_for_thread,
+                                &connector,
+                                liveness_probe.as_deref(),
+                                &local_caller,
+                                &cmd_rx,
+                                &worker_shutdown,
+                                &events,
+                                &worker_snapshot,
+                                &worker_waker,
+                                &config,
+                                generation,
+                                1,
+                                false,
+                                &mut failure_count,
+                            );
+                            // `do_connect` returned, so this generation's
+                            // adapter is dropped: retire the published waker
+                            // with it.
+                            worker_waker.clear();
+                        }
+
+                        WorkerState::Up { .. } => {
+                            // Should not be reached; poll_loop is entered from do_connect.
+                            // If somehow reached, treat as terminal.
+                            return;
+                        }
+
+                        WorkerState::Reconnecting {
+                            attempt,
+                            next_try_at,
+                            ..
+                        } => {
+                            let mut sleep_dur =
+                                next_try_at.saturating_duration_since(Instant::now());
+                            while !sleep_dur.is_zero() {
+                                if worker_shutdown.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                match cmd_rx.recv_timeout(sleep_dur) {
+                                    Ok(PeerCmd::Shutdown)
+                                    | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                                        return;
+                                    }
+                                    // A callback arriving during the wait must
+                                    // not pull the retry ahead of its recorded
+                                    // deadline; discard it and keep waiting.
+                                    // Shutdown and channel disconnection stay
+                                    // interruptible.
+                                    Ok(PeerCmd::WithAdapter(f)) => drop(f),
+                                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                                }
+                                sleep_dur = next_try_at.saturating_duration_since(Instant::now());
+                            }
+                            if worker_shutdown.load(Ordering::Acquire) {
+                                return;
+                            }
+                            state = do_connect(
+                                &node_for_thread,
+                                &connector,
+                                liveness_probe.as_deref(),
+                                &local_caller,
+                                &cmd_rx,
+                                &worker_shutdown,
+                                &events,
+                                &worker_snapshot,
+                                &worker_waker,
+                                &config,
+                                generation,
+                                attempt,
+                                true,
+                                &mut failure_count,
+                            );
+                            // `do_connect` returned, so this generation's
+                            // adapter is dropped: retire the published waker
+                            // with it.
+                            worker_waker.clear();
+                        }
+
+                        WorkerState::Failed { .. } => {
+                            drain_until_shutdown(&cmd_rx, &worker_shutdown);
+                            return;
+                        }
+                        WorkerState::Shutdown => return,
+                    }
+                }
+            }));
+
+            // Always retire the published waker when the worker exits,
+            // including when an unwind skipped the normal post-`do_connect`
+            // clear.
+            worker_waker.clear();
+
+            if let Err(panic_payload) = result {
+                // Extract a human-readable string from the panic payload.
+                // Standard panic!("msg") gives &str or String; everything
+                // else is represented as a fixed placeholder.
+                let payload = panic_payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| {
+                        panic_payload
+                            .downcast_ref::<&str>()
+                            .map(|s| (*s).to_owned())
+                    })
+                    .unwrap_or_else(|| "<non-string panic payload>".to_owned());
+
+                events.emit_panic(PanicNotice {
+                    generation,
+                    node: node_for_thread,
+                    payload,
+                    at: Instant::now(),
                 });
+            }
+        });
+
+        let worker = spawner(format!("pool-{node}"), worker_body);
         let Ok(worker) = worker else {
             // The OS refused to start the worker thread (thread or fd
-            // exhaustion). Register the peer as `Failed` with the typed
-            // source instead of panicking the coordinator mid-registration;
-            // `add_peer` can re-arm it once resources allow.
+            // exhaustion). Record the peer as `Failed` with the typed source,
+            // advance its failure count, and emit both `ReconnectFailed` and
+            // `ReconnectGaveUp`; `add_peer` can re-arm it once resources allow.
+            let now = Instant::now();
             let error = ConnectError::new(worker.unwrap_err());
-            let snapshot = PeerSnapshot {
+            let failure_count = initial_failure_count.saturating_add(1);
+            snapshot.set(PeerSnapshot {
                 node: node.clone(),
                 state: PeerState::Failed {
-                    since: Instant::now(),
+                    since: now,
                     last_error: PeerFailure::Connect(error.clone()),
                 },
                 connected_at: None,
-                failure_count: initial_failure_count,
-            };
+                failure_count,
+            });
             if !self.peer_order.contains(&node) {
                 self.peer_order.push(node.clone());
             }
@@ -975,6 +1259,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                     cmd_tx,
                     worker: None,
                     waker,
+                    shutdown,
                     reconnect,
                     snapshot,
                     generation,
@@ -982,18 +1267,16 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             );
             self.push_event(PoolEvent::ReconnectFailed {
                 node: node.clone(),
-                attempt: 1,
+                attempt: initial_attempt,
                 error,
-                at: Instant::now(),
+                at: now,
+            });
+            self.push_event(PoolEvent::ReconnectGaveUp {
+                node,
+                attempts: initial_attempt,
+                at: now,
             });
             return;
-        };
-
-        let snapshot = PeerSnapshot {
-            node: node.clone(),
-            state: PeerState::Connecting,
-            connected_at: None,
-            failure_count: initial_failure_count,
         };
 
         if !self.peer_order.contains(&node) {
@@ -1006,6 +1289,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                 cmd_tx,
                 worker: Some(worker),
                 waker,
+                shutdown,
                 reconnect,
                 snapshot,
                 generation,
@@ -1014,14 +1298,28 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     }
 
     fn stop_peer_worker(&mut self, node: &NodeName) {
-        if let Some(mut handle) = self.peers.remove(node) {
-            // `try_send`, never a blocking send: a worker stuck in a callback
-            // or connector cannot drain its channel, and dropping this handle
-            // at the end of the call disconnects the channel regardless, so
-            // the worker still exits at its next channel access.
-            let _ = handle.cmd_tx.try_send(PeerCmd::Shutdown);
-            handle.wake();
-            if let Some(worker) = handle.worker.take() {
+        self.shared_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retire_generation(node);
+        if let Some(handle) = self.peers.remove(node) {
+            let PeerHandle {
+                cmd_tx,
+                worker,
+                waker,
+                shutdown,
+                ..
+            } = handle;
+            // Signal the shared stop flag and disconnect `cmd_tx` BEFORE
+            // waking and joining: even if `cmd_tx` is full (so `try_send`
+            // drops `Shutdown`), the worker observes `shutdown` and channel
+            // disconnect immediately on wake instead of waiting out
+            // `WORKER_SHUTDOWN_TIMEOUT`.
+            shutdown.store(true, Ordering::Release);
+            let _ = cmd_tx.try_send(PeerCmd::Shutdown);
+            drop(cmd_tx);
+            waker.wake();
+            if let Some(worker) = worker {
                 let deadline = Instant::now() + WORKER_SHUTDOWN_TIMEOUT;
                 let _ = join_worker_until(worker, deadline);
             }
@@ -1045,18 +1343,19 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         F: FnOnce(&mut A, &mut Rpc) -> R + Send + 'static,
         R: Send + 'static,
     {
-        // Drain events first so our snapshot is fresh.
-        self.drain_worker_events(Duration::ZERO);
+        // Process any pending worker panics so our peer table is fresh.
+        self.process_pending_panics();
 
         let handle = self
             .peers
             .get_mut(node)
             .ok_or_else(|| PoolError::NoSuchPeer { node: node.clone() })?;
 
-        if !matches!(handle.snapshot.state, PeerState::Up) {
+        let state = handle.snapshot.get().state;
+        if !matches!(state, PeerState::Up) {
             return Err(PoolError::PeerUnavailable {
                 node: node.clone(),
-                state: handle.snapshot.state.clone(),
+                state,
             });
         }
 
@@ -1071,13 +1370,13 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             .map_err(|_| PoolError::PeerExited { node: node.clone() })?;
         handle.wake();
 
-        // Wait for the reply, draining worker events between waits. A worker
-        // that dies without dequeuing the command keeps the queued closure --
-        // and with it this reply's sender -- alive in the channel buffer for
-        // as long as the coordinator side holds `cmd_tx`. Only the Panicked
-        // teardown (which retires the handle) releases it, so a plain
-        // blocking `recv` here would wait forever; the drain performs that
-        // teardown while we wait.
+        // Wait for the reply, processing pending panics between bounded waits.
+        // A worker that dies without dequeuing the command keeps the queued
+        // closure -- and with it this reply's sender -- alive in the channel
+        // buffer for as long as the coordinator side holds `cmd_tx`. Only the
+        // Panicked teardown (which retires the handle) releases it, so a plain
+        // blocking `recv` here would wait forever; `process_pending_panics`
+        // performs that teardown while we wait.
         loop {
             match reply_rx.recv_timeout(WORKER_POLL_TIMEOUT) {
                 Ok(r) => return Ok(r),
@@ -1085,7 +1384,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                     return Err(PoolError::PeerExited { node: node.clone() });
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    self.drain_worker_events(Duration::ZERO);
+                    self.process_pending_panics();
                 }
             }
         }
@@ -1126,7 +1425,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         F: Fn(&NodeName, &mut A, &mut Rpc) -> R + Send + Sync + Clone + 'static,
         R: Send + 'static,
     {
-        self.drain_worker_events(Duration::ZERO);
+        self.process_pending_panics();
         let deadline = deadline_after(per_peer_timeout);
         let wait_connecting = self.config.fan_out_wait_connecting;
 
@@ -1141,54 +1440,56 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             let Some(handle) = self.peers.get(&node) else {
                 continue;
             };
-            if matches!(handle.snapshot.state, PeerState::Up) {
+            let snapshot = handle.snapshot.get();
+            if matches!(snapshot.state, PeerState::Up) {
                 up_peers.push(node);
-            } else if wait_connecting && matches!(handle.snapshot.state, PeerState::Connecting) {
+            } else if wait_connecting && matches!(snapshot.state, PeerState::Connecting) {
                 connecting_peers.push(node);
             } else {
-                let reason = skip_reason(&handle.snapshot);
-                skipped.push((node, reason));
+                skipped.push((node, skip_reason(&snapshot)));
             }
         }
 
         // Dispatch to each Up peer's worker.
-        let mut reply_rxs: Vec<(NodeName, Receiver<(Instant, R)>)> =
-            Vec::with_capacity(up_peers.len());
+        let mut reply_rxs: Vec<(NodeName, FanOutReplyRx<R>)> = Vec::with_capacity(up_peers.len());
         let mut failures: Vec<(NodeName, FanOutError)> = Vec::new();
 
         for node in up_peers {
-            self.dispatch_fan_out_peer(node, &op, &mut reply_rxs, &mut failures);
+            self.dispatch_fan_out_peer(node, &op, deadline, &mut reply_rxs, &mut failures);
         }
 
-        // A worker publishes every connection-state transition through
-        // `event_rx`. Wait on that channel rather than polling: each event
-        // refreshes snapshots, after which newly-Up peers can be dispatched
-        // without waiting for unrelated connecting siblings.
+        // Wait on `wake_rx` for any `Connecting` peers until their shared
+        // snapshot transitions or the call's deadline expires.
         while !connecting_peers.is_empty() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            self.drain_worker_events(remaining);
+            let _ = self.wake_rx.recv_timeout(remaining);
+            self.process_pending_panics();
 
             let mut still_connecting = Vec::new();
             for node in connecting_peers {
-                let state = self
-                    .peers
-                    .get(&node)
-                    .map(|handle| handle.snapshot.state.clone());
-                match state {
-                    Some(PeerState::Up) => {
-                        self.dispatch_fan_out_peer(node, &op, &mut reply_rxs, &mut failures);
+                let snapshot = self.peers.get(&node).map(|handle| handle.snapshot.get());
+                match snapshot {
+                    Some(ref snap) if matches!(snap.state, PeerState::Up) => {
+                        if Instant::now() <= deadline {
+                            self.dispatch_fan_out_peer(
+                                node,
+                                &op,
+                                deadline,
+                                &mut reply_rxs,
+                                &mut failures,
+                            );
+                        } else {
+                            failures.push((node, FanOutError::Timeout));
+                        }
                     }
-                    Some(PeerState::Connecting) => still_connecting.push(node),
-                    Some(_) => {
-                        let reason = self
-                            .peers
-                            .get(&node)
-                            .map(|handle| skip_reason(&handle.snapshot))
-                            .unwrap_or(SkipReason::Removed);
-                        skipped.push((node, reason));
+                    Some(ref snap) if matches!(snap.state, PeerState::Connecting) => {
+                        still_connecting.push(node);
+                    }
+                    Some(ref snap) => {
+                        skipped.push((node, skip_reason(snap)));
                     }
                     None => skipped.push((node, SkipReason::Removed)),
                 }
@@ -1198,12 +1499,21 @@ impl<A: Adapter + Send + 'static> Pool<A> {
 
         // Anything still connecting when the deadline expires never received
         // `op`. Re-read its current snapshot so a transition racing the final
-        // timeout is reported with the most accurate available reason.
+        // timeout is reported with the most accurate available reason (if a
+        // worker flipped to `Up` after the deadline, report `Connecting`
+        // because it was not `Up` in time for dispatch).
         for node in connecting_peers {
             let reason = self
                 .peers
                 .get(&node)
-                .map(|handle| skip_reason(&handle.snapshot))
+                .map(|handle| {
+                    let snap = handle.snapshot.get();
+                    if matches!(snap.state, PeerState::Up) {
+                        SkipReason::Connecting
+                    } else {
+                        skip_reason(&snap)
+                    }
+                })
                 .unwrap_or(SkipReason::Removed);
             skipped.push((node, reason));
         }
@@ -1217,13 +1527,10 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         for (node, rx) in reply_rxs {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(remaining) {
-                Ok((completed_at, r)) if completed_at <= deadline => {
+                Ok(Some((completed_at, r))) if completed_at <= deadline => {
                     successes.push((node, r));
                 }
-                Ok((_, _)) => {
-                    failures.push((node, FanOutError::Timeout));
-                }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                Ok(Some(_)) | Ok(None) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                     failures.push((node, FanOutError::Timeout));
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
@@ -1247,33 +1554,53 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         &mut self,
         node: NodeName,
         op: &F,
-        reply_rxs: &mut Vec<(NodeName, Receiver<(Instant, R)>)>,
+        deadline: Instant,
+        reply_rxs: &mut Vec<(NodeName, FanOutReplyRx<R>)>,
         failures: &mut Vec<(NodeName, FanOutError)>,
     ) where
         F: Fn(&NodeName, &mut A, &mut Rpc) -> R + Send + Sync + Clone + 'static,
         R: Send + 'static,
     {
+        if Instant::now() > deadline {
+            failures.push((node, FanOutError::Timeout));
+            return;
+        }
         let Some(handle) = self.peers.get_mut(&node) else {
             failures.push((node, FanOutError::PeerGone));
             return;
         };
 
-        let (reply_tx, reply_rx) = bounded::<(Instant, R)>(1);
+        let (reply_tx, reply_rx) = bounded::<Option<(Instant, R)>>(1);
         let op = op.clone();
         let closure_node = node.clone();
         let cmd = PeerCmd::WithAdapter(Box::new(move |adapter: &mut A, rpc: &mut Rpc| {
+            if Instant::now() > deadline {
+                // The call's deadline elapsed while queued in the worker's
+                // channel; skip running `op` and report timeout rather than
+                // dropping `reply_tx` (which would look like `PeerGone`).
+                let _ = reply_tx.send(None);
+                return;
+            }
             let result = op(&closure_node, adapter, rpc);
             // Stamp the completion time so the collector can hold results to
             // the call's budget even when the reply lands already queued.
-            let _ = reply_tx.send((Instant::now(), result));
+            let _ = reply_tx.send(Some((Instant::now(), result)));
         }));
 
         // A worker stuck in a callback or connector cannot drain its command
         // channel; a blocking send here would park the coordinator past the
-        // call's budget. Refuse immediately and report the peer as timed out.
-        if handle.cmd_tx.try_send(cmd).is_err() {
-            failures.push((node, FanOutError::Timeout));
-            return;
+        // call's budget. Map `Full` to `Timeout` and `Disconnected` to
+        // `PeerGone`.
+        match handle.cmd_tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                failures.push((node, FanOutError::Timeout));
+                return;
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                failures.push((node, FanOutError::PeerGone));
+                return;
+            }
         }
         handle.wake();
         reply_rxs.push((node, reply_rx));
@@ -1289,8 +1616,32 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     /// drains the rest non-blocking. Returns the buffered [`PoolEvent`]s.
     /// Pass `Duration::ZERO` for a pure non-blocking drain.
     pub fn poll_events(&mut self, timeout: Duration) -> Vec<PoolEvent> {
-        self.drain_worker_events(timeout);
-        self.drain_events()
+        self.process_pending_panics();
+        let events = self.drain_events();
+        if !events.is_empty() || timeout.is_zero() {
+            return events;
+        }
+        let deadline = deadline_after(timeout);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.process_pending_panics();
+                return self.drain_events();
+            }
+            match self.wake_rx.recv_timeout(remaining) {
+                Ok(()) => {
+                    self.process_pending_panics();
+                    let events = self.drain_events();
+                    if !events.is_empty() {
+                        return events;
+                    }
+                }
+                Err(_) => {
+                    self.process_pending_panics();
+                    return self.drain_events();
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1305,30 +1656,42 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     }
 
     fn do_shutdown(&mut self) -> ShutdownResult {
-        // Drain events first so remove_peer can emit PeerDown accurately.
-        self.drain_worker_events(Duration::ZERO);
+        // Process pending panics first so PeerDown reflects live state.
+        self.process_pending_panics();
 
         let nodes: Vec<NodeName> = std::mem::take(&mut self.peer_order);
         let mut workers = Vec::new();
 
         for node in &nodes {
-            if let Some(mut handle) = self.peers.remove(node) {
+            self.shared_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retire_generation(node);
+            if let Some(handle) = self.peers.remove(node) {
+                let PeerHandle {
+                    cmd_tx,
+                    worker,
+                    waker,
+                    shutdown,
+                    snapshot,
+                    ..
+                } = handle;
                 // Emit PeerDown for Up peers.
-                if matches!(handle.snapshot.state, PeerState::Up) {
+                if matches!(snapshot.get().state, PeerState::Up) {
                     self.push_event(PoolEvent::PeerDown {
                         node: node.clone(),
                         reason: PeerDownReason::Disconnect,
                         at: Instant::now(),
                     });
                 }
-                // `try_send`, never a blocking send: the handle is dropped at
-                // the end of this iteration, disconnecting the channel, so a
-                // worker with a full command channel still exits at its next
-                // channel access instead of wedging shutdown on a parked
-                // coordinator.
-                let _ = handle.cmd_tx.try_send(PeerCmd::Shutdown);
-                handle.wake();
-                if let Some(worker) = handle.worker.take() {
+                // Signal the shared stop flag and disconnect `cmd_tx` before
+                // waking so a worker with a full command channel still exits
+                // promptly without wedging shutdown.
+                shutdown.store(true, Ordering::Release);
+                let _ = cmd_tx.try_send(PeerCmd::Shutdown);
+                drop(cmd_tx);
+                waker.wake();
+                if let Some(worker) = worker {
                     workers.push((node.clone(), worker));
                 }
             }
@@ -1358,19 +1721,19 @@ impl<A: Adapter + Send + 'static> Pool<A> {
 
     /// Snapshot of every known peer's current state.
     pub fn peers(&mut self) -> Vec<PeerSnapshot> {
-        self.drain_worker_events(Duration::ZERO);
+        self.process_pending_panics();
         self.peer_order
             .iter()
-            .filter_map(|n| self.peers.get(n).map(|h| h.snapshot.clone()))
+            .filter_map(|n| self.peers.get(n).map(|h| h.snapshot.get()))
             .collect()
     }
 
     /// Count of peers currently in the `Up` state.
     pub fn healthy_count(&mut self) -> usize {
-        self.drain_worker_events(Duration::ZERO);
+        self.process_pending_panics();
         self.peers
             .values()
-            .filter(|h| matches!(h.snapshot.state, PeerState::Up))
+            .filter(|h| matches!(h.snapshot.get().state, PeerState::Up))
             .count()
     }
 
@@ -1383,184 +1746,144 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    fn drain_worker_events(&mut self, timeout: Duration) {
-        let first = if !timeout.is_zero() {
-            self.event_rx.recv_timeout(timeout).ok()
-        } else {
-            self.event_rx.try_recv().ok()
-        };
-
-        let events: Vec<WorkerEvent> = first
-            .into_iter()
-            .chain(std::iter::from_fn(|| self.event_rx.try_recv().ok()))
-            .collect();
-
-        for event in events {
-            self.process_worker_event(event);
+    fn process_pending_panics(&mut self) {
+        let panics = self
+            .shared_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_panics();
+        for notice in panics {
+            self.handle_worker_panic(notice);
         }
     }
 
-    fn process_worker_event(&mut self, event: WorkerEvent) {
-        match event {
-            WorkerEvent::PeerUp {
-                generation,
-                node,
-                at,
-            } => {
-                if self.event_generation_is_current(&node, generation) {
-                    if let Some(handle) = self.peers.get_mut(&node) {
-                        handle.snapshot.connected_at = Some(at);
-                        handle.snapshot.state = PeerState::Up;
-                    }
-                    self.push_event(PoolEvent::PeerUp { node, at });
-                }
-            }
-            WorkerEvent::PeerDown {
-                generation,
-                node,
-                reason,
-                at,
-            } => {
-                if self.event_generation_is_current(&node, generation) {
-                    self.push_event(PoolEvent::PeerDown { node, reason, at });
-                }
-            }
-            WorkerEvent::ReconnectAttempt {
-                generation,
-                node,
+    fn handle_worker_panic(&mut self, notice: PanicNotice) {
+        let PanicNotice {
+            generation,
+            node,
+            payload,
+            at,
+        } = notice;
+        if !self.event_generation_is_current(&node, generation) {
+            return;
+        }
+        // Emit PeerDown with the typed Panicked reason.
+        self.push_event(PoolEvent::PeerDown {
+            node: node.clone(),
+            reason: PeerDownReason::Panicked(payload.clone()),
+            at,
+        });
+        // The worker thread has exited; remove its dead handle and compute the
+        // policy transition on the coordinator carrying both the failure count
+        // and the active reconnect attempt.
+        let Some(handle) = self.peers.remove(&node) else {
+            return;
+        };
+        let prev_snapshot = handle.snapshot.get();
+        let failure_count = prev_snapshot.failure_count.saturating_add(1);
+        let active_attempt = match prev_snapshot.state {
+            PeerState::Reconnecting { attempt, .. } => attempt,
+            _ => 1,
+        };
+        let reconnect = handle.reconnect;
+        drop(handle.cmd_tx);
+        if let Some(worker) = handle.worker {
+            // The thread panicked, so join() returns Err -- discard.
+            let _ = worker.join();
+        }
+        if !self.peer_order.contains(&node) {
+            self.shared_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retire_generation(&node);
+            return;
+        }
+
+        let mut peer_config = self.config.clone();
+        peer_config.reconnect = reconnect.clone();
+        let next_state = make_reconnect_state(
+            &peer_config,
+            active_attempt,
+            PeerFailure::Down(PeerDownReason::Panicked(payload)),
+            at,
+        );
+
+        match next_state {
+            WorkerState::Reconnecting {
                 attempt,
-                at,
+                next_try_at,
+                last_error,
             } => {
-                if self.event_generation_is_current(&node, generation) {
-                    self.push_event(PoolEvent::ReconnectAttempt { node, attempt, at });
-                }
-            }
-            WorkerEvent::ReconnectFailed {
-                generation,
-                node,
-                attempt,
-                error,
-                at,
-            } => {
-                if self.event_generation_is_current(&node, generation) {
-                    self.push_event(PoolEvent::ReconnectFailed {
-                        node,
+                self.spawn_peer_worker(
+                    node,
+                    reconnect,
+                    WorkerStart::Reconnecting {
                         attempt,
-                        error,
-                        at,
-                    });
-                }
+                        next_try_at,
+                        last_error,
+                        failure_count,
+                    },
+                );
             }
-            WorkerEvent::ReconnectGaveUp {
-                generation,
-                node,
-                attempts,
-                at,
-            } => {
-                if self.event_generation_is_current(&node, generation) {
-                    self.push_event(PoolEvent::ReconnectGaveUp { node, attempts, at });
-                }
-            }
-            WorkerEvent::Panicked {
-                generation,
-                node,
-                payload,
-                at,
-            } => {
-                if !self.event_generation_is_current(&node, generation) {
-                    return;
-                }
-                // Emit PeerDown with the typed Panicked reason.
-                self.push_event(PoolEvent::PeerDown {
+            WorkerState::Failed { since, last_error } => {
+                // Policy exhausted (or `ReconnectPolicy::None`): record
+                // `Failed` directly without spawning a thread, and emit
+                // `ReconnectGaveUp`.
+                let (cmd_tx, _cmd_rx) = bounded::<PeerCmd<A>>(1);
+                self.next_generation += 1;
+                let generation = self.next_generation;
+                self.shared_events
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .register_generation(node.clone(), generation);
+                let snapshot = SnapshotSlot::new(PeerSnapshot {
                     node: node.clone(),
-                    reason: PeerDownReason::Panicked(payload.clone()),
-                    at,
+                    state: PeerState::Failed { since, last_error },
+                    connected_at: None,
+                    failure_count,
                 });
-                // The worker thread has exited; remove its dead handle and
-                // spawn a fresh worker that carries the failure history and
-                // takes the reconnect policy's delay before its first
-                // attempt (same shape as a policy-driven retry). The old
-                // channel is already disconnected; join is a no-op.
-                let replacement = if let Some(mut handle) = self.peers.remove(&node) {
-                    // The panic is one connection teardown: advance the
-                    // documented per-peer failure generation instead of
-                    // restarting the replacement's count at zero.
-                    let failure_count = handle.snapshot.failure_count.saturating_add(1);
-                    if let Some(worker) = handle.worker.take() {
-                        // The thread panicked, so join() returns Err -- discard.
-                        let _ = worker.join();
-                    }
-                    Some((handle.reconnect, failure_count))
-                } else {
-                    None
-                };
-                if self.peer_order.contains(&node)
-                    && let Some((reconnect, failure_count)) = replacement
-                {
-                    self.spawn_peer_worker(
-                        node,
+                self.peers.insert(
+                    node.clone(),
+                    PeerHandle {
+                        cmd_tx,
+                        worker: None,
+                        waker: WakerSlot::new(),
+                        shutdown: Arc::new(AtomicBool::new(false)),
                         reconnect,
-                        WorkerStart::RetryAfterPanic {
-                            failure_count,
-                            payload,
-                        },
-                    );
-                }
+                        snapshot,
+                        generation,
+                    },
+                );
+                self.push_event(PoolEvent::ReconnectGaveUp {
+                    node,
+                    attempts: active_attempt,
+                    at: since,
+                });
             }
-            WorkerEvent::SnapshotUpdate {
-                generation,
-                node,
-                snapshot,
-            } => {
-                if self.event_generation_is_current(&node, generation)
-                    && let Some(handle) = self.peers.get_mut(&node)
-                {
-                    handle.snapshot = snapshot;
-                }
+            WorkerState::Connecting | WorkerState::Up { .. } | WorkerState::Shutdown => {
+                unreachable!("make_reconnect_state returns only Reconnecting or Failed")
             }
         }
     }
 
     /// Whether `generation` still identifies the handle registered under
     /// `node`.
-    ///
-    /// A detached old worker (stuck connector past its join deadline) or a
-    /// panic replacement racing a `remove_peer` can still emit events after a
-    /// replacement worker was spawned. Those events must neither update the
-    /// replacement's snapshot nor retire it, and their lifecycle events are
-    /// not published.
     fn event_generation_is_current(&self, node: &NodeName, generation: u64) -> bool {
         self.peers.get(node).map(|h| h.generation) == Some(generation)
     }
 
     fn push_event(&mut self, event: PoolEvent) {
-        if self.config.max_pending_events == 0 {
-            // Zero capacity: the queue never holds an event. Count the real
-            // discard instead of popping an empty queue and reporting a
-            // phantom drop.
-            self.events_dropped_since_drain += 1;
-            return;
-        }
-        if self.pending_events.len() >= self.config.max_pending_events {
-            // Drop the oldest event (O(1) with VecDeque).
-            self.pending_events.pop_front();
-            self.events_dropped_since_drain += 1;
-        }
-        self.pending_events.push_back(event);
+        self.shared_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_event(event);
     }
 
     fn drain_events(&mut self) -> Vec<PoolEvent> {
-        let mut out = std::mem::take(&mut self.pending_events);
-        if self.events_dropped_since_drain > 0 {
-            let dropped = std::mem::take(&mut self.events_dropped_since_drain);
-            // Prepend the EventsDropped marker as the first event so callers
-            // see the gap before any subsequent events. O(1) with VecDeque.
-            out.push_front(PoolEvent::EventsDropped {
-                dropped,
-                at: Instant::now(),
-            });
-        }
-        out.into()
+        self.shared_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain_events()
     }
 }
 
@@ -1869,32 +2192,43 @@ mod tests {
     /// round-trip its own crate through the `dreamvm-test-support` mock.
     /// The connector always fails and no poll loop runs, so no instance is
     /// ever constructed.
-    fn pool_with_manual_peer(policy: ReconnectPolicy) -> (Pool<UnitTestAdapter>, NodeName) {
+    fn pool_with_manual_peer(
+        policy: ReconnectPolicy,
+    ) -> (
+        Pool<UnitTestAdapter>,
+        NodeName,
+        Receiver<PeerCmd<UnitTestAdapter>>,
+    ) {
         let node = NodeName::parse("gen@127.0.0.1").expect("valid node name");
         let local = LocalCaller::try_from_raw(node.clone(), 1).expect("valid local caller");
         let mut pool: Pool<UnitTestAdapter> =
             Pool::with_connector(PoolConfig::default(), local, |_| {
                 Err(ConnectError::message("unused connector"))
             });
-        let (cmd_tx, _cmd_rx) = bounded::<PeerCmd<UnitTestAdapter>>(1);
+        let (cmd_tx, cmd_rx) = bounded::<PeerCmd<UnitTestAdapter>>(1);
+        pool.shared_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register_generation(node.clone(), 7);
         pool.peers.insert(
             node.clone(),
             PeerHandle {
                 cmd_tx,
                 worker: None,
                 waker: WakerSlot::new(),
+                shutdown: Arc::new(AtomicBool::new(false)),
                 reconnect: policy,
-                snapshot: PeerSnapshot {
+                snapshot: SnapshotSlot::new(PeerSnapshot {
                     node: node.clone(),
                     state: PeerState::Connecting,
                     connected_at: None,
                     failure_count: 0,
-                },
+                }),
                 generation: 7,
             },
         );
         pool.peer_order.push(node.clone());
-        (pool, node)
+        (pool, node, cmd_rx)
     }
 
     /// Minimal [`Adapter`] for the manual-handle tests; never constructed.
@@ -1934,84 +2268,402 @@ mod tests {
 
     #[test]
     fn stale_generation_snapshot_does_not_update_the_current_handle() {
-        let (mut pool, node) = pool_with_manual_peer(ReconnectPolicy::None);
-
-        pool.process_worker_event(WorkerEvent::SnapshotUpdate {
-            generation: 7,
+        let (pool, node, _cmd_rx) = pool_with_manual_peer(ReconnectPolicy::None);
+        let current_slot = pool.peers[&node].snapshot.clone();
+        let stale_slot = SnapshotSlot::new(PeerSnapshot {
             node: node.clone(),
-            snapshot: PeerSnapshot {
-                node: node.clone(),
-                state: PeerState::Up,
-                connected_at: Some(Instant::now()),
-                failure_count: 0,
-            },
+            state: PeerState::Connecting,
+            connected_at: None,
+            failure_count: 0,
+        });
+
+        current_slot.set(PeerSnapshot {
+            node: node.clone(),
+            state: PeerState::Up,
+            connected_at: Some(Instant::now()),
+            failure_count: 0,
         });
         assert!(
-            matches!(pool.peers[&node].snapshot.state, PeerState::Up),
+            matches!(pool.peers[&node].snapshot.get().state, PeerState::Up),
             "a current-generation snapshot must be applied"
         );
 
-        pool.process_worker_event(WorkerEvent::SnapshotUpdate {
-            generation: 8,
+        stale_slot.set(PeerSnapshot {
             node: node.clone(),
-            snapshot: PeerSnapshot {
-                node: node.clone(),
-                state: PeerState::Failed {
-                    since: Instant::now(),
-                    last_error: PeerFailure::Connect(ConnectError::message("stale")),
-                },
-                connected_at: None,
-                failure_count: 9,
+            state: PeerState::Failed {
+                since: Instant::now(),
+                last_error: PeerFailure::Connect(ConnectError::message("stale")),
             },
+            connected_at: None,
+            failure_count: 9,
         });
         assert!(
-            matches!(pool.peers[&node].snapshot.state, PeerState::Up),
-            "a snapshot from a superseded worker generation must not update the replacement handle"
+            matches!(pool.peers[&node].snapshot.get().state, PeerState::Up),
+            "a snapshot written to a detached old worker's slot must not update the current handle"
         );
     }
 
     #[test]
     fn stale_generation_events_are_not_published() {
-        let (mut pool, node) = pool_with_manual_peer(ReconnectPolicy::None);
+        let (mut pool, node, _cmd_rx) = pool_with_manual_peer(ReconnectPolicy::None);
+        let sink = EventSink {
+            shared: Arc::clone(&pool.shared_events),
+            wake_tx: pool.wake_tx.clone(),
+        };
 
-        pool.process_worker_event(WorkerEvent::PeerUp {
-            generation: 8,
-            node: node.clone(),
-            at: Instant::now(),
-        });
+        sink.emit(
+            &node,
+            8,
+            PoolEvent::PeerUp {
+                node: node.clone(),
+                at: Instant::now(),
+            },
+        );
         assert!(
-            pool.pending_events.is_empty(),
+            pool.drain_events().is_empty(),
             "stale-generation lifecycle events must not reach the caller"
         );
 
-        pool.process_worker_event(WorkerEvent::PeerUp {
-            generation: 7,
-            node: node.clone(),
-            at: Instant::now(),
-        });
-        assert_eq!(pool.pending_events.len(), 1);
+        sink.emit(
+            &node,
+            7,
+            PoolEvent::PeerUp {
+                node: node.clone(),
+                at: Instant::now(),
+            },
+        );
+        assert_eq!(pool.drain_events().len(), 1);
     }
 
     #[test]
     fn stale_generation_panic_does_not_retire_the_current_worker() {
-        let (mut pool, node) = pool_with_manual_peer(ReconnectPolicy::None);
+        let (mut pool, node, _cmd_rx) = pool_with_manual_peer(ReconnectPolicy::None);
+        let sink = EventSink {
+            shared: Arc::clone(&pool.shared_events),
+            wake_tx: pool.wake_tx.clone(),
+        };
 
-        pool.process_worker_event(WorkerEvent::Panicked {
+        sink.emit_panic(PanicNotice {
             generation: 8,
             node: node.clone(),
             payload: "stale worker".to_owned(),
             at: Instant::now(),
         });
+        pool.process_pending_panics();
         assert!(
             pool.peers.contains_key(&node),
             "a panic notice from a superseded generation must not remove the current handle"
         );
         assert!(
             !pool
-                .pending_events
+                .drain_events()
                 .iter()
                 .any(|event| matches!(event, PoolEvent::PeerDown { .. })),
             "stale panic must not be published as a peer down"
+        );
+    }
+
+    #[test]
+    fn worker_event_ring_caps_memory_without_draining() {
+        let node = NodeName::parse("ring@127.0.0.1").expect("valid node name");
+        let local = LocalCaller::try_from_raw(node.clone(), 1).expect("valid local caller");
+        let config = PoolConfig {
+            max_pending_events: 4,
+            ..PoolConfig::default()
+        };
+        let mut pool: Pool<UnitTestAdapter> = Pool::with_connector(config, local, |_| {
+            Err(ConnectError::message("unused connector"))
+        });
+        pool.shared_events
+            .lock()
+            .unwrap()
+            .register_generation(node.clone(), 1);
+        let sink = EventSink {
+            shared: Arc::clone(&pool.shared_events),
+            wake_tx: pool.wake_tx.clone(),
+        };
+
+        for attempt in 1..=100u32 {
+            sink.emit(
+                &node,
+                1,
+                PoolEvent::ReconnectAttempt {
+                    node: node.clone(),
+                    attempt,
+                    at: Instant::now(),
+                },
+            );
+        }
+
+        {
+            let guard = pool.shared_events.lock().unwrap();
+            assert_eq!(guard.pending_events.len(), 4);
+            assert_eq!(guard.events_dropped_since_drain, 96);
+        }
+
+        let events = pool.poll_events(Duration::ZERO);
+        assert_eq!(events.len(), 5);
+        assert!(matches!(
+            events[0],
+            PoolEvent::EventsDropped { dropped: 96, .. }
+        ));
+        let attempts: Vec<u32> = events[1..]
+            .iter()
+            .map(|e| match e {
+                PoolEvent::ReconnectAttempt { attempt, .. } => *attempt,
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect();
+        assert_eq!(attempts, vec![97, 98, 99, 100]);
+    }
+
+    #[test]
+    fn spawn_failure_marks_peer_failed_increments_failure_count_and_emits_gave_up() {
+        let node = NodeName::parse("spawn-fail@127.0.0.1").expect("valid node name");
+        let local = LocalCaller::try_from_raw(node.clone(), 1).expect("valid local caller");
+        let mut pool: Pool<UnitTestAdapter> =
+            Pool::with_connector(PoolConfig::default(), local, |_| {
+                Err(ConnectError::message("unused connector"))
+            });
+
+        pool.spawn_peer_worker_with(
+            node.clone(),
+            ReconnectPolicy::FixedDelay {
+                delay: Duration::from_secs(1),
+                max_attempts: Some(3),
+            },
+            WorkerStart::Connect,
+            |_name, _body| Err(std::io::Error::other("simulated EAGAIN")),
+        );
+
+        let peers = pool.peers();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].node, node);
+        assert_eq!(peers[0].failure_count, 1);
+        assert!(matches!(
+            peers[0].state,
+            PeerState::Failed {
+                last_error: PeerFailure::Connect(_),
+                ..
+            }
+        ));
+        assert!(pool.peers[&node].worker.is_none());
+
+        let events = pool.poll_events(Duration::ZERO);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PoolEvent::ReconnectFailed { attempt: 1, .. })),
+            "expected ReconnectFailed; got {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PoolEvent::ReconnectGaveUp { attempts: 1, .. })),
+            "expected ReconnectGaveUp; got {events:?}"
+        );
+    }
+
+    #[test]
+    fn panic_transition_to_failed_emits_gave_up_without_spawning_worker() {
+        let (mut pool, node, _cmd_rx) = pool_with_manual_peer(ReconnectPolicy::None);
+        pool.peers[&node].snapshot.set(PeerSnapshot {
+            node: node.clone(),
+            state: PeerState::Up,
+            connected_at: Some(Instant::now()),
+            failure_count: 2,
+        });
+
+        let sink = EventSink {
+            shared: Arc::clone(&pool.shared_events),
+            wake_tx: pool.wake_tx.clone(),
+        };
+        sink.emit_panic(PanicNotice {
+            generation: 7,
+            node: node.clone(),
+            payload: "boom".to_owned(),
+            at: Instant::now(),
+        });
+        pool.process_pending_panics();
+
+        let handle = &pool.peers[&node];
+        assert!(
+            handle.worker.is_none(),
+            "transitioning to Failed on panic must not spawn a replacement worker thread"
+        );
+        let snap = handle.snapshot.get();
+        assert_eq!(snap.failure_count, 3);
+        assert!(matches!(
+            snap.state,
+            PeerState::Failed {
+                last_error: PeerFailure::Down(PeerDownReason::Panicked(_)),
+                ..
+            }
+        ));
+
+        let events = pool.poll_events(Duration::ZERO);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            PoolEvent::PeerDown {
+                reason: PeerDownReason::Panicked(msg),
+                ..
+            } if msg == "boom"
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PoolEvent::ReconnectGaveUp { attempts: 1, .. }))
+        );
+    }
+
+    #[test]
+    fn panic_replacement_carries_active_attempt_and_sets_reconnecting_initial_snapshot() {
+        let policy = ReconnectPolicy::ExponentialBackoff {
+            initial: Duration::from_secs(10),
+            max: Duration::from_secs(60),
+            multiplier: 2.0,
+            jitter_fraction: 0.0,
+            max_attempts: Some(3),
+        };
+        let (mut pool, node, _cmd_rx) = pool_with_manual_peer(policy);
+        // Simulate a peer already on reconnect attempt 2 when its worker panics.
+        let now = Instant::now();
+        pool.peers[&node].snapshot.set(PeerSnapshot {
+            node: node.clone(),
+            state: PeerState::Reconnecting {
+                attempt: 2,
+                next_try_at: now,
+                last_error: PeerFailure::Connect(ConnectError::message("prior failure")),
+            },
+            connected_at: None,
+            failure_count: 1,
+        });
+
+        let sink = EventSink {
+            shared: Arc::clone(&pool.shared_events),
+            wake_tx: pool.wake_tx.clone(),
+        };
+        sink.emit_panic(PanicNotice {
+            generation: 7,
+            node: node.clone(),
+            payload: "panic on attempt 2".to_owned(),
+            at: now,
+        });
+        pool.process_pending_panics();
+
+        // Initial snapshot of the replacement handle must immediately be
+        // `Reconnecting` at attempt 3 with the exponential delay (~20s, not
+        // 10s for attempt 1), never `Connecting`.
+        let snap = pool.peers[&node].snapshot.get();
+        assert_eq!(snap.failure_count, 2);
+        match snap.state {
+            PeerState::Reconnecting {
+                attempt,
+                next_try_at,
+                last_error: PeerFailure::Down(PeerDownReason::Panicked(ref msg)),
+            } => {
+                assert_eq!(attempt, 3);
+                assert_eq!(msg, "panic on attempt 2");
+                let delay = next_try_at.saturating_duration_since(now);
+                assert!(
+                    delay >= Duration::from_secs(19),
+                    "attempt 2 exponential backoff should be ~20s, got {delay:?}"
+                );
+            }
+            other => panic!("expected Reconnecting snapshot on replacement; got {other:?}"),
+        }
+
+        // A third panic on attempt 3 exhausts `max_attempts: Some(3)` and moves
+        // to `Failed` without spawning another worker.
+        let gen3 = pool.peers[&node].generation;
+        sink.emit_panic(PanicNotice {
+            generation: gen3,
+            node: node.clone(),
+            payload: "panic on attempt 3".to_owned(),
+            at: Instant::now(),
+        });
+        pool.process_pending_panics();
+
+        assert!(pool.peers[&node].worker.is_none());
+        assert!(matches!(
+            pool.peers[&node].snapshot.get().state,
+            PeerState::Failed { .. }
+        ));
+        let events = pool.poll_events(Duration::ZERO);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PoolEvent::ReconnectGaveUp { attempts: 3, .. })),
+            "expected ReconnectGaveUp with attempts=3; got {events:?}"
+        );
+    }
+
+    #[test]
+    fn fan_out_maps_full_cmd_channel_to_timeout_and_disconnected_to_peer_gone() {
+        let (mut pool, node, cmd_rx) = pool_with_manual_peer(ReconnectPolicy::None);
+        pool.peers[&node].snapshot.set(PeerSnapshot {
+            node: node.clone(),
+            state: PeerState::Up,
+            connected_at: Some(Instant::now()),
+            failure_count: 0,
+        });
+        // Fill the 1-slot channel so `try_send` returns `Full`.
+        pool.peers[&node]
+            .cmd_tx
+            .try_send(PeerCmd::WithAdapter(Box::new(|_, _| {})))
+            .expect("fill 1-slot cmd channel");
+
+        let full_res = pool.fan_out(|_, _, _| 1u32, Duration::from_secs(1));
+        assert!(full_res.successes.is_empty());
+        assert_eq!(full_res.failures.len(), 1);
+        assert_eq!(full_res.failures[0].0, node);
+        assert!(
+            matches!(full_res.failures[0].1, FanOutError::Timeout),
+            "full cmd_tx must map to FanOutError::Timeout; got {:?}",
+            full_res.failures[0].1
+        );
+
+        // Drop the receiver so `try_send` returns `Disconnected`.
+        drop(cmd_rx);
+        let gone_res = pool.fan_out(|_, _, _| 1u32, Duration::from_secs(1));
+        assert!(gone_res.successes.is_empty());
+        assert_eq!(gone_res.failures.len(), 1);
+        assert_eq!(gone_res.failures[0].0, node);
+        assert!(
+            matches!(gone_res.failures[0].1, FanOutError::PeerGone),
+            "disconnected cmd_tx must map to FanOutError::PeerGone; got {:?}",
+            gone_res.failures[0].1
+        );
+    }
+
+    #[test]
+    fn stop_peer_worker_exits_promptly_when_cmd_channel_is_full() {
+        let (mut pool, node, cmd_rx) = pool_with_manual_peer(ReconnectPolicy::None);
+        let shutdown_flag = Arc::clone(&pool.peers[&node].shutdown);
+        // Fill the 1-slot command channel so `try_send(Shutdown)` returns `Full`.
+        pool.peers[&node]
+            .cmd_tx
+            .try_send(PeerCmd::WithAdapter(Box::new(|_, _| {})))
+            .expect("fill cmd_tx");
+
+        let worker = thread::spawn(move || {
+            // Simulate a worker that blocks until shutdown or channel disconnect.
+            while !shutdown_flag.load(Ordering::Acquire) {
+                match cmd_rx.try_recv() {
+                    Ok(PeerCmd::Shutdown) | Err(TryRecvError::Disconnected) => return,
+                    _ => thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        });
+        pool.peers.get_mut(&node).unwrap().worker = Some(worker);
+
+        let started = Instant::now();
+        pool.stop_peer_worker(&node);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stop_peer_worker must drop cmd_tx and signal shutdown before joining \
+             even when cmd_tx is full; elapsed {:?}",
+            started.elapsed()
         );
     }
 
