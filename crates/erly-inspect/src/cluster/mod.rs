@@ -721,7 +721,8 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// is absent.
     ///
     /// Keys are returned as raw `Term` values because ETS keys are arbitrary
-    /// Erlang terms.
+    /// Erlang terms. The traversal never accumulates OTP's `$end_of_table`
+    /// sentinel, so that atom cannot appear in the returned list.
     pub fn ets_first_keys(
         &mut self,
         table: ets::EtsTableId,

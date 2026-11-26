@@ -527,9 +527,9 @@ fn parse_master_child_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
 ///
 /// The source codec's `TermDescription` carries list / map / binary
 /// counts (matching cluster's shape), so the mapping is information-
-/// preserving for those variants. `BitBinary` narrows: the canonical
-/// descriptor carries the byte and trailing-bit counts, cluster's local
-/// variant is a bare marker, so the counts are dropped here.
+/// preserving for those variants. Two variants narrow to bare markers:
+/// `BitBinary` drops the byte and trailing-bit counts the canonical
+/// descriptor carries, and `Integer` drops the `i64` value.
 ///
 /// `DecodeKey`'s `ErrorKey` discriminator is dropped: the only decoder
 /// routed through this bridge reports the whole `which_applications`

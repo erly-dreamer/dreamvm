@@ -66,10 +66,13 @@ impl EtsTableId {
 /// The set of ETS table info keys to query.
 ///
 /// Construct with [`EtsInfoKeys::default_set`], [`EtsInfoKeys::all`],
-/// or wrap an existing `Vec<EtsInfoKey>` directly. Order matters: OTP
-/// returns the result list in the same order as the keys passed in.
-/// Duplicates are not deduplicated by this wrapper; the inner `Vec`
-/// is the source of truth.
+/// or wrap an existing `Vec<EtsInfoKey>` directly. Selection is local:
+/// the verb sends only the table identifier to `ets:info/1` and projects
+/// the full reply into [`EtsInfo`]'s named fields, so key order does not
+/// affect the result (it only decides which field is type-checked first
+/// when several requested fields are malformed). Duplicates are not
+/// deduplicated: a repeated key re-applies its assignment to the same
+/// field.
 #[derive(Debug, Clone)]
 pub struct EtsInfoKeys(pub Vec<EtsInfoKey>);
 
@@ -113,8 +116,9 @@ pub enum EtsInfoKey {
     WriteConcurrency,
     /// Whether the table is compressed.
     Compressed,
-    /// The table identifier (`tid()`): a reference for unnamed tables, or the
-    /// atom name for named tables. Matches the shape of `EtsTableId`.
+    /// The table identifier (`tid()`): a reference at this OTP pin, including
+    /// for named tables. The decoder also accepts an atom name defensively;
+    /// [`EtsTableId`] models both shapes.
     Id,
     /// Whether the table was created with the `named_table` option.
     NamedTable,
@@ -221,7 +225,8 @@ pub struct EtsInfo {
     pub protection: Option<EtsProtection>,
     /// Key position.
     pub keypos: Option<u64>,
-    /// Heir pid (None means `none`).
+    /// Heir pid. `None` when the peer reports `none`, or when `heir` was
+    /// not requested (or is absent from the reply).
     pub heir: Option<Pid>,
     /// Read concurrency flag.
     pub read_concurrency: Option<bool>,
@@ -229,7 +234,8 @@ pub struct EtsInfo {
     pub write_concurrency: Option<EtsWriteConcurrency>,
     /// Compression flag.
     pub compressed: Option<bool>,
-    /// Table identifier (`id` key): a reference or atom name, matching `EtsTableId`.
+    /// Table identifier (`id` key): a reference at this OTP pin; an atom
+    /// name is accepted defensively. [`EtsTableId`] models both shapes.
     pub id: Option<EtsTableId>,
     /// Whether the table was created with `named_table`.
     pub named_table: Option<bool>,
@@ -307,7 +313,10 @@ fn parse_all(t: Term) -> Result<Vec<EtsTableId>, ReplyParseError> {
 ///
 /// `ets:info/1` returns the full info proplist in one round trip. We filter
 /// client-side to the keys the caller requested, which avoids the N-round-
-/// trips alternative of calling `ets:info/2` per key.
+/// trips alternative of calling `ets:info/2` per key. The peer always
+/// computes the full proplist -- including the size and memory counter
+/// snapshots -- regardless of how few keys are selected; the projection
+/// narrows only the returned struct.
 ///
 /// If the table does not exist, OTP returns the atom `undefined`, which
 /// surfaces as `Ok(None)`. A present table returns `Ok(Some(info))`.
@@ -325,8 +334,7 @@ pub fn info(
         tail: Box::new(Term::Nil),
     };
     let (id, msg) = rpc.call(ets, info_f, args);
-    let requested = keys.0.clone();
-    let parser = ReplyParser::new(move |t| parse_info(t, &requested));
+    let parser = ReplyParser::new(move |t| parse_info(t, &keys.0));
     Ok((id, msg, parser))
 }
 
@@ -342,7 +350,8 @@ fn parse_info(t: Term, keys: &[EtsInfoKey]) -> Result<Option<EtsInfo>, ReplyPars
     }
 
     let items = expect_list(&t, "ets:info reply")?;
-    // Build a map from key-atom -> value for O(n) lookup. The first
+    // Build a map from key-atom -> value: one pass over the reply, then a
+    // hash lookup per requested key. The first
     // occurrence wins: OTP's own property lookup selects the first matching
     // entry (`lib/stdlib/src/proplists.erl:133-151`), and `ets:info/1`
     // emits each field once, so a repeated key is malformed input and the
@@ -615,6 +624,9 @@ fn parse_fixation(t: Term) -> Result<Option<EtsFixation>, ReplyParseError> {
 /// Returns `{ok, Keys}` from the companion, where `Keys` is a list of up to
 /// `max` keys collected in traversal order (`ets:first/1` + `ets:next/2`).
 /// Keys are returned as raw `Term` values since ETS keys are arbitrary terms.
+/// The traversal never accumulates OTP's `$end_of_table` sentinel (the
+/// reserved `ets:first`/`ets:next` terminator), so that atom cannot appear
+/// in the returned list.
 ///
 /// # Companion requirement
 ///

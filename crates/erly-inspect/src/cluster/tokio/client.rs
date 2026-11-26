@@ -793,7 +793,8 @@ where
     /// per inner call would let the budget approach 2x the caller's intent.
     ///
     /// Keys are returned as raw `Term` values because ETS keys are arbitrary
-    /// Erlang terms.
+    /// Erlang terms. The traversal never accumulates OTP's `$end_of_table`
+    /// sentinel, so that atom cannot appear in the returned list.
     pub async fn ets_first_keys(
         &self,
         table: ets::EtsTableId,
