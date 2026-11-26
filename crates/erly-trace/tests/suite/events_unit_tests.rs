@@ -321,7 +321,7 @@ fn send_moves_owned_binary_payload_into_event() {
 // Receive: ReceiveMessage variants
 // ---------------------------------------------------------------------------
 
-// 1. 4-element, non-timeout msg -> Consumed.
+// 1. 4-element, non-timeout msg -> Arrived (mailbox arrival).
 #[test]
 fn receive_4el_non_timeout_is_consumed() {
     let t = tuple(vec![
@@ -334,14 +334,15 @@ fn receive_4el_non_timeout_is_consumed() {
     match ev {
         TraceEvent::Trace(ref m) => match &m.event {
             TraceEventKind::Receive {
-                message: ReceiveMessage::Consumed(inner),
+                message: ReceiveMessage::Arrived(inner),
+                ..
             } => {
                 assert_eq!(
                     *inner,
                     Term::Atom(erly_symbols::Atom::from_str("real_msg").unwrap())
                 );
             }
-            other => panic!("expected Consumed, got {other:?}"),
+            other => panic!("expected Arrived, got {other:?}"),
         },
         other => panic!("expected Trace, got {other:?}"),
     }
@@ -362,14 +363,15 @@ fn receive_4el_timeout_atom_is_undiscriminated() {
             ev,
             TraceEvent::Trace(ref m)
                 if matches!(m.event, TraceEventKind::Receive {
-                    message: ReceiveMessage::UndiscriminatedTimeoutAtom
+                    message: ReceiveMessage::UndiscriminatedTimeoutAtom,
+                    ..
                 })
         ),
         "expected UndiscriminatedTimeoutAtom, got {ev:?}"
     );
 }
 
-// 3. 5-element, msg = real_msg, PAM Node = nonode@nohost -> Consumed.
+// 3. 5-element, msg = real_msg, PAM Node = nonode@nohost -> Arrived.
 // Node is a real node name, not clock_service.
 #[test]
 fn receive_5el_real_node_pam_is_consumed() {
@@ -388,11 +390,12 @@ fn receive_5el_real_node_pam_is_consumed() {
                 if matches!(
                     m.event,
                     TraceEventKind::Receive {
-                        message: ReceiveMessage::Consumed(_)
+                        message: ReceiveMessage::Arrived(_),
+                        ..
                     }
                 )
         ),
-        "expected Consumed, got {ev:?}"
+        "expected Arrived, got {ev:?}"
     );
 }
 
@@ -414,14 +417,15 @@ fn receive_5el_clock_service_and_timeout_is_timeout_branch() {
             ev,
             TraceEvent::Trace(ref m)
                 if matches!(m.event, TraceEventKind::Receive {
-                    message: ReceiveMessage::TimeoutBranch
+                    message: ReceiveMessage::TimeoutBranch,
+                    ..
                 })
         ),
         "expected TimeoutBranch, got {ev:?}"
     );
 }
 
-// 5. 5-element, msg = atom("timeout"), PAM Node = real node -> Consumed(timeout).
+// 5. 5-element, msg = atom("timeout"), PAM Node = real node -> Arrived(timeout).
 // Real `Pid ! timeout` send; Node is not clock_service so condition fails.
 #[test]
 fn receive_5el_real_node_pam_timeout_msg_is_consumed() {
@@ -436,14 +440,15 @@ fn receive_5el_real_node_pam_timeout_msg_is_consumed() {
     match ev {
         TraceEvent::Trace(ref m) => match &m.event {
             TraceEventKind::Receive {
-                message: ReceiveMessage::Consumed(inner),
+                message: ReceiveMessage::Arrived(inner),
+                ..
             } => {
                 assert_eq!(
                     *inner,
                     Term::Atom(erly_symbols::Atom::from_str("timeout").unwrap())
                 );
             }
-            other => panic!("expected Consumed(timeout), got {other:?}"),
+            other => panic!("expected Arrived(timeout), got {other:?}"),
         },
         other => panic!("expected Trace, got {other:?}"),
     }
@@ -1516,7 +1521,7 @@ fn trace_event_trace_constructor() {
     let event = erly_trace::events::TraceEventKind::Exit {
         reason: Term::Atom(Atom::from_str("normal").unwrap()),
     };
-    let msg = TraceMessage::new(tracee.clone(), event.clone(), None);
+    let msg = TraceMessage::new(tracee.clone(), event.clone(), None, None);
     assert_eq!(msg.tracee, tracee);
     assert_eq!(msg.timestamp, None);
     assert!(matches!(
@@ -1535,13 +1540,13 @@ fn trace_event_trace_constructor_with_timestamp() {
         reason: Term::Atom(Atom::from_str("normal").unwrap()),
     };
     let ts = Timestamp::Monotonic(12345);
-    let msg = TraceMessage::new(tracee, event, Some(ts.clone()));
+    let msg = TraceMessage::new(tracee, event, Some(ts.clone()), None);
     assert_eq!(msg.timestamp, Some(ts));
 }
 
 #[test]
 fn trace_event_seq_trace_constructor() {
-    let label = SeqLabel(42);
+    let label = SeqLabel(Term::Integer(42));
     let serial = SeqSerial {
         previous: 0,
         current: 1,
@@ -1568,7 +1573,7 @@ fn trace_event_seq_trace_constructor() {
 
 #[test]
 fn seq_trace_message_new_with_timestamp() {
-    let label = SeqLabel(0);
+    let label = SeqLabel(Term::Integer(0));
     let serial = SeqSerial {
         previous: 5,
         current: 6,
@@ -1647,23 +1652,21 @@ fn gc_known_key_wrong_type_goes_to_extra() {
 
 #[test]
 fn seq_trace_non_integer_label() {
-    // {seq_trace, not_an_int, {send, ...}} -- label must be an integer.
+    // The label is an arbitrary term since OTP 21; an atom label decodes
+    // as the term.
     let t = tuple(vec![
         atom("seq_trace"),
         atom("not_an_integer"),
-        atom("payload"),
+        print_info(),
     ]);
-    let err = parse_event(t).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            TraceError::InvalidTagPayload {
-                tag: "seq_trace",
-                ..
-            }
-        ),
-        "expected InvalidTagPayload for non-integer seq_trace label, got {err:?}"
-    );
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::SeqTrace(ref m) => match &m.info {
+            SeqTraceInfo::Print { .. } => {}
+            other => panic!("expected Print info, got {other:?}"),
+        },
+        other => panic!("expected SeqTrace, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1999,7 +2002,7 @@ fn seq_trace_send_with_registered_name_endpoint() {
         TraceEvent::SeqTrace(ref msg) => match &msg.info {
             erly_trace::events::SeqTraceInfo::Send { from, .. } => {
                 assert!(
-                    matches!(from, erly_trace::events::SeqEndpoint::RegisteredName(_)),
+                    matches!(from, erly_trace::events::SeqEndpoint::Node(_)),
                     "expected RegisteredName from, got {from:?}"
                 );
             }
@@ -2175,19 +2178,20 @@ fn seq_serial_current_bigint_overflow_is_integer_overflow_not_invalid_payload() 
 }
 
 #[test]
-fn seq_trace_label_bigint_overflow_is_integer_overflow_not_invalid_payload() {
-    // A BigInt exceeding i64 as the seq_trace label.
-    // Must produce IntegerOverflow, not InvalidTagPayload.
+fn seq_trace_label_beyond_i64_is_preserved() {
+    // OTP 21+ lifted the small-signed-integer restriction: the label
+    // component is a term (seq_trace.erl set_token(label, ...)). A BigInt
+    // exceeding i64 range decodes as the term instead of being rejected.
     let big = Term::BigInt(BigInt {
         sign: Sign::Positive,
         digits: vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80], // 2^63 overflows i64
     });
-    let t = tuple(vec![atom("seq_trace"), big, atom("payload")]);
-    let err = parse_event(t).unwrap_err();
-    assert!(
-        matches!(err, TraceError::IntegerOverflow { .. }),
-        "expected IntegerOverflow for overflowing seq_trace label, got {err:?}"
-    );
+    let t = tuple(vec![atom("seq_trace"), big.clone(), print_info()]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::SeqTrace(ref m) => assert_eq!(m.label.0, big),
+        other => panic!("expected SeqTrace, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2338,18 +2342,6 @@ fn timestamp_now_style_display_does_not_overflow_at_u32_max() {
     assert_eq!(ts2.to_string(), "4294967295000007.123456");
 }
 
-// SeqLabel Display
-// ---------------------------------------------------------------------------
-
-#[test]
-fn seq_label_display() {
-    use erly_trace::events::SeqLabel;
-    let label = SeqLabel(42);
-    assert_eq!(label.to_string(), "42");
-    let neg = SeqLabel(-1);
-    assert_eq!(neg.to_string(), "-1");
-}
-
 // ---------------------------------------------------------------------------
 // Iterator contracts
 // ---------------------------------------------------------------------------
@@ -2369,4 +2361,260 @@ fn public_iterators_are_fused() {
     assert_fused(erly_trace::events::events(bytes));
     assert_fused(erly_trace::events::iter_frames(bytes));
     assert_fused(erly_trace::events::event_stream(bytes));
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler-id trailing element (scheduler_id trace flag)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn send_with_match_spec_and_scheduler_id_seven_elements() {
+    // Runtime-confirmed against pinned OTP 29.1.2:
+    //   trace_pattern(send, [{['_','_'],[],[{message,marker}]}], []),
+    //   trace(Self, true, [send, scheduler_id, {tracer, _}]),
+    // emits {trace, Self, send, hello, Self, marker, 1} -- the match-spec
+    // result is appended before the scheduler id.
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("send"),
+        atom("hello"),
+        pid_term(),
+        atom("marker"),
+        Term::Integer(3),
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => {
+            assert_eq!(m.scheduler_id, Some(3), "scheduler id from the 7th element");
+            match &m.event {
+                TraceEventKind::Send {
+                    pam_result: Some(pam),
+                    ..
+                } => {
+                    assert_eq!(
+                        *pam,
+                        Term::Atom(erly_symbols::Atom::from_str("marker").unwrap())
+                    );
+                }
+                other => panic!("expected Send with pam marker, got {other:?}"),
+            }
+        }
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+#[test]
+fn receive_with_match_spec_and_scheduler_id_six_elements() {
+    // {trace, Pid, 'receive', Msg, Pam, SchedulerId}: previously rejected
+    // as "unexpected payload arity"; it is the stock shape for a capture
+    // with a receive match spec and the scheduler_id flag.
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("receive"),
+        atom("real_msg"),
+        atom("nonode@nohost"),
+        Term::Integer(3),
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => {
+            assert_eq!(m.scheduler_id, Some(3));
+            match &m.event {
+                TraceEventKind::Receive {
+                    message: ReceiveMessage::Arrived(inner),
+                    pam_result: Some(pam),
+                } => {
+                    assert_eq!(
+                        *inner,
+                        Term::Atom(erly_symbols::Atom::from_str("real_msg").unwrap())
+                    );
+                    assert_eq!(
+                        *pam,
+                        Term::Atom(erly_symbols::Atom::from_str("nonode@nohost").unwrap())
+                    );
+                }
+                other => panic!("expected Arrived with pam, got {other:?}"),
+            }
+        }
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+#[test]
+fn gc_event_with_scheduler_id() {
+    // Non-PAM tags can carry only the scheduler id as an extra element.
+    let gc_info = list(vec![tuple(vec![atom("heap_size"), Term::Integer(233)])]);
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("gc_minor_start"),
+        gc_info,
+        Term::Integer(3),
+        tuple(vec![Term::Integer(1), Term::Integer(2), Term::Integer(3)]),
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => {
+            assert_eq!(m.scheduler_id, Some(3));
+            assert!(matches!(m.event, TraceEventKind::GcMinorStart { .. }));
+        }
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+#[test]
+fn gc_event_with_two_trailing_elements_is_rejected() {
+    // OTP 29.1.2 appends at most one scheduler id; two trailing elements
+    // on a non-PAM tag are not stock output.
+    let gc_info = list(vec![tuple(vec![atom("heap_size"), Term::Integer(233)])]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_minor_start"),
+        gc_info,
+        Term::Integer(3),
+        Term::Integer(4),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::UnknownTraceShape { .. }),
+        "expected UnknownTraceShape for two trailing elements, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// send_to_non_existing_process keeps the optional match-spec result
+// ---------------------------------------------------------------------------
+
+#[test]
+fn send_to_non_existing_with_pam_result() {
+    // The missing-process branch runs the same match-spec machinery as
+    // send (erl_trace.c), so the 6-element form carries the result.
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("send_to_non_existing_process"),
+        atom("hello"),
+        pid_term(),
+        atom("marker"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::SendToNonExistingProcess {
+                pam_result: Some(pam),
+                ..
+            } => {
+                assert_eq!(
+                    *pam,
+                    Term::Atom(erly_symbols::Atom::from_str("marker").unwrap())
+                );
+            }
+            other => panic!("expected SendToNonExistingProcess with pam, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sequential trace completeness and endpoints
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seq_trace_send_with_bare_atom_endpoint_is_a_node() {
+    // A bare atom in the sequential endpoint grammar is a node name
+    // (seq_trace.erl: "a node name represented as an atom"); the
+    // distributed emitters forward the sysname here. It is not a local
+    // process registration.
+    let serial = tuple(vec![Term::SmallInteger(0), Term::SmallInteger(1)]);
+    let info = tuple(vec![
+        atom("send"),
+        serial,
+        atom("other@host"),
+        pid_term(),
+        atom("hello"),
+    ]);
+    let t = tuple(vec![atom("seq_trace"), Term::Integer(1), info]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::SeqTrace(ref msg) => match &msg.info {
+            SeqTraceInfo::Send { from, .. } => match from {
+                SeqEndpoint::Node(name) => {
+                    assert_eq!(name.as_str(), "other@host");
+                }
+                other => panic!("expected Node endpoint, got {other:?}"),
+            },
+            other => panic!("expected Send info, got {other:?}"),
+        },
+        other => panic!("expected SeqTrace, got {other:?}"),
+    }
+}
+
+#[test]
+fn seq_trace_outer_five_elements_rejected() {
+    // OTP builds exactly three elements plus an optional timestamp; a
+    // fifth element would be silently dropped from an accepted event.
+    let t = tuple(vec![
+        atom("seq_trace"),
+        Term::Integer(1),
+        print_info(),
+        tuple(vec![Term::Integer(1), Term::Integer(2), Term::Integer(3)]),
+        atom("trailing"),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::InvalidTagPayload {
+                tag: "seq_trace",
+                ..
+            }
+        ),
+        "expected InvalidTagPayload for a 5-element seq_trace, got {err:?}"
+    );
+}
+
+#[test]
+fn seq_trace_info_six_elements_rejected() {
+    let serial = tuple(vec![Term::SmallInteger(0), Term::SmallInteger(1)]);
+    let info = tuple(vec![
+        atom("send"),
+        serial,
+        pid_term(),
+        pid_term(),
+        atom("hello"),
+        atom("trailing"),
+    ]);
+    let t = tuple(vec![atom("seq_trace"), Term::Integer(1), info]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::InvalidTagPayload {
+                tag: "seq_trace_info",
+                ..
+            }
+        ),
+        "expected InvalidTagPayload for a 6-element info tuple, got {err:?}"
+    );
+}
+
+fn list(els: Vec<Term>) -> Term {
+    Term::List {
+        elements: els,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn print_info() -> Term {
+    let serial = tuple(vec![Term::SmallInteger(0), Term::SmallInteger(1)]);
+    tuple(vec![
+        atom("print"),
+        serial,
+        pid_term(),
+        atom("reserved"),
+        atom("info"),
+    ])
 }

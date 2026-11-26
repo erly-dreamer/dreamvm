@@ -597,6 +597,7 @@ fn read_merged_orders_events_across_nodes_by_timestamp() {
                     reason: Term::Atom("normal".parse().expect("valid atom")),
                 },
                 Some(Timestamp::Monotonic(ts)),
+                None,
             )),
         })
         .collect();

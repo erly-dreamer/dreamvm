@@ -49,17 +49,29 @@ pub struct TraceMessage {
     pub timestamp: Option<Timestamp>,
     /// The per-tag payload.
     pub event: TraceEventKind,
+    /// Scheduler number, present when the recording enabled the
+    /// `scheduler_id` trace flag. The tracer appends it after the
+    /// optional match-spec result and before any timestamp
+    /// (`erts/emulator/nifs/common/erl_tracer_nif.c` appends
+    /// `match_spec_result`, then `scheduler_id`, then the timestamp).
+    pub scheduler_id: Option<u32>,
 }
 
 impl TraceMessage {
     /// Programmatic constructor for test harnesses and simulators.
     /// No validation; structural shape only.
     /// For parsed data use [`crate::events::parse_event`] / [`crate::events::events`].
-    pub fn new(tracee: Tracee, event: TraceEventKind, timestamp: Option<Timestamp>) -> Self {
+    pub fn new(
+        tracee: Tracee,
+        event: TraceEventKind,
+        timestamp: Option<Timestamp>,
+        scheduler_id: Option<u32>,
+    ) -> Self {
         Self {
             tracee,
             timestamp,
             event,
+            scheduler_id,
         }
     }
 }
@@ -300,28 +312,44 @@ pub enum TraceEventKind {
         /// 5-element form; `Some(term)` for the 6-element form.
         pam_result: Option<Term>,
     },
-    /// `{trace, Pid, send_to_non_existing_process, Msg, To}`.
+    /// `{trace, Pid, send_to_non_existing_process, Msg, To}` or the
+    /// 6-element form `{trace, Pid, send_to_non_existing_process, Msg, To,
+    /// PamResult}`: the missing-process branch of the send tracer runs the
+    /// same match-spec machinery as `send` and appends the result the same
+    /// way (erts/emulator/beam/erl_trace.c).
     SendToNonExistingProcess {
         /// The message sent.
         message: Term,
         /// The target that no longer exists.
         to: SendTarget,
+        /// PAM (pattern-match spec) result, present when a match spec
+        /// is active on the `send` flag. `None` for the standard
+        /// 5-element form; `Some(term)` for the 6-element form.
+        pam_result: Option<Term>,
     },
 
     // -- receive group --
     /// `{trace, Pid, receive, Msg}` or the 5-element form
-    /// `{trace, Pid, receive, Msg, PAM}` emitted when a
+    /// `{trace, Pid, receive, Msg, Pam}` emitted when a
     /// `receive`-flag match spec is active.
     ///
     /// The `message` field carries a typed `ReceiveMessage` that
-    /// distinguishes three cases: confirmed mailbox consumption,
-    /// confirmed after-N timeout-branch (5th-element PAM Node ==
-    /// `clock_service` AND `Msg == timeout`), and the undiscriminated
-    /// `timeout`-atom case from traces without the match-spec setup.
-    /// See `ReceiveMessage` for the full discriminator logic.
+    /// distinguishes mailbox arrival, the after-N timeout-branch
+    /// (5th-element PAM node == `clock_service` AND `Msg == timeout`),
+    /// and the undiscriminated `timeout`-atom case from traces without
+    /// the match-spec setup. See `ReceiveMessage` for the full
+    /// discriminator logic.
     Receive {
         /// Typed receive classification. See `ReceiveMessage`.
         message: ReceiveMessage,
+        /// Raw match-spec result, present when the wire carried an extra
+        /// element after the message. Its meaning is capture-policy
+        /// dependent: with the standard `[{message, '$1'}]` spec it is
+        /// the sender node (or `clock_service` for the timeout branch);
+        /// with any other spec it is whatever the match body returned.
+        /// Keep the raw value; only interpret it when the capture
+        /// policy that produced the trace is known.
+        pam_result: Option<Term>,
     },
 
     // -- call group --
@@ -590,17 +618,31 @@ pub enum TraceEventKind {
 
 /// Typed classification of a `receive` trace event.
 ///
-/// ERTS emits `'receive'` events for both real mailbox consumption and
-/// the `receive ... after N` timeout branch. Without a discriminator
-/// the two are structurally ambiguous when `Msg == timeout`.
+/// The generic `receive` tag fires when a message is **enqueued** in the
+/// traced process's mailbox (`erts/emulator/beam/erl_proc_sig_queue.c`
+/// `handle_message_enqueued_tracing` calls `trace_receive` as the queue
+/// length increments) or when a `receive ... after N` timeout fires
+/// (`erts/emulator/beam/emu/msg_instrs.tab` `timeout()` calls
+/// `trace_receive` with `clock_service` and `timeout`). Matching a
+/// message out of the mailbox is a separate interpreter instruction and
+/// emits no trace event, so a received message here is *arrival*, not
+/// confirmed consumption.
+///
+/// Without a discriminator the timeout branch is structurally
+/// ambiguous with a real `Pid ! timeout` arrival when `Msg == timeout`.
 ///
 /// A trace captured with a `receive`-flag match spec active carries
-/// the bound Node element of the match-spec head `[Node, Sender, Msg]`
-/// as the 5th-element PAM result, in the shape
-/// `[{['$1', '_', '_'], [], [{message, '$1'}]}]`.
+/// the match-spec result as an extra element after the message. The
+/// standard capture spec `[{['$1','_','_'], [], [{message, '$1'}]}]`
+/// returns the first match head element. The three-element head binds
+/// `[Node, Sender, Msg]` (`lib/kernel/src/trace.erl` `recv/3`
+/// examples), so with that spec the extra element is the sender's node
+/// for arrivals, or the from-atom for runtime-originated events
+/// (`clock_service` for the after-N timeout path). Any other capture
+/// spec returns whatever its match body chose.
 ///
-/// The reliable discriminator is **both** conditions together:
-/// `Node == atom("clock_service") AND Msg == atom("timeout")`.
+/// The reliable timeout discriminator is **both** conditions together:
+/// `pam == atom("clock_service") AND Msg == atom("timeout")`.
 /// `clock_service` is the ERTS-internal origin for the after-N timeout
 /// path; it is distinct from any real node name. `Msg == timeout`
 /// additionally rules out `clock_service`-originated time-offset
@@ -611,27 +653,28 @@ pub enum TraceEventKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ReceiveMessage {
-    /// Confirmed real consumption from the mailbox. Either:
-    /// - the wire shape carried a 5th-element PAM Node that is NOT the
-    ///   literal atom `clock_service` combined with `Msg == timeout`
-    ///   (match-spec discriminator confirmed real consumption), OR
-    /// - the wire shape was 4-element (no discriminator) and the
-    ///   message is anything other than the literal atom `timeout`
-    ///   (unambiguous by construction: the timeout-branch always emits
-    ///   the atom `timeout`).
-    Consumed(Term),
+    /// A message arrived in the traced process's mailbox. This is
+    /// queue arrival telemetry: whether a receive statement later
+    /// matched the message is not observable from this event. When
+    /// the wire carried a match-spec result whose node is not
+    /// `clock_service`, the capture confirms a real sender rather
+    /// than the timeout branch; with no match-spec result, arrival
+    /// is unambiguous by construction for any message other than
+    /// the literal `timeout` atom (the timeout branch always emits
+    /// the atom `timeout`).
+    Arrived(Term),
 
-    /// Confirmed `receive ... after N` timeout-branch fired. The wire
-    /// shape carried a 5th-element PAM Node of `atom("clock_service")`
-    /// AND `Msg == atom("timeout")`. Both conditions together uniquely
-    /// identify ERTS's after-N timeout path. No message was consumed
-    /// from the mailbox.
+    /// The `receive ... after N` timeout branch fired. The wire
+    /// shape carried a match-spec result of `atom("clock_service")`
+    /// AND `Msg == atom("timeout")`. Both conditions together
+    /// uniquely identify ERTS's after-N timeout path. No message
+    /// arrived in the mailbox.
     TimeoutBranch,
 
     /// Wire shape was `{trace, Pid, 'receive', timeout}` with no
-    /// 5th-element discriminator. Fundamentally ambiguous: either a
-    /// real `Pid ! timeout` consumption from a trace captured without
-    /// the match-spec setup, or an after-N timeout branch. Caller
+    /// match-spec result. Fundamentally ambiguous: either a real
+    /// `Pid ! timeout` arrival under a trace captured without the
+    /// match-spec setup, or an after-N timeout branch. Caller
     /// applies policy (count separately, treat as timeout).
     UndiscriminatedTimeoutAtom,
 }
@@ -752,9 +795,15 @@ pub struct GcInfo {
 }
 
 /// Sequential trace label.
+///
+/// The label is an arbitrary term that identifies all events belonging
+/// to the same sequential trace (`lib/kernel/src/seq_trace.erl`
+/// `set_token(label, ...)`; the small-signed-integer restriction
+/// applied only to pre-OTP-21 nodes, and the setter stores the
+/// original term). Decoding keeps the term as it appeared on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SeqLabel(pub i64);
+pub struct SeqLabel(pub Term);
 
 /// Body of a sequential trace event.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -811,8 +860,15 @@ pub enum SeqEndpoint {
     Pid(Pid),
     /// A port.
     Port(Port),
-    /// A registered name on the local node.
-    RegisteredName(Atom),
+    /// A node name, as a bare atom.
+    ///
+    /// The sequential endpoint grammar treats a bare atom as a node
+    /// name (`lib/kernel/src/seq_trace.erl`: "a node name represented
+    /// as an atom"): the distributed send and receive emitters forward
+    /// the distribution sysname here. The atom is kept verbatim --
+    /// short-name nodes carry no `@host` part -- rather than forced
+    /// through a strict node-name grammar.
+    Node(Atom),
     /// A registered name on a remote node (`{Name, Node}` shape).
     RegisteredOnNode {
         /// The registered name.
@@ -823,12 +879,6 @@ pub enum SeqEndpoint {
 }
 
 // -- Display impls --
-
-impl fmt::Display for SeqLabel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
 
 impl fmt::Display for TraceEventKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

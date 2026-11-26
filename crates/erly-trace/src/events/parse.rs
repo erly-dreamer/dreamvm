@@ -36,6 +36,48 @@ pub fn parse_event(term: Term) -> Result<TraceEvent, TraceError> {
     }
 }
 
+/// Decode a non-negative integer at `idx` when the payload extends past
+/// it, for tags whose only defined extra element is the scheduler id.
+///
+/// The `scheduler_id` trace flag appends the scheduler number after the
+/// tag payload (and after the optional match-spec result, which applies
+/// only to the call/send/'receive' tags), so anything else in this slot
+/// is not stock output.
+fn trailing_u32_at(
+    tuple: &[Term],
+    payload_end: usize,
+    idx: usize,
+) -> Result<Option<u32>, TraceError> {
+    if payload_end <= idx {
+        return Ok(None);
+    }
+    match term_to_u32(&tuple[idx]) {
+        Ok(n) => Ok(Some(n)),
+        Err(TermConvertError::NotInteger) => Err(unknown_trace_shape(&tuple[idx])),
+        Err(TermConvertError::Overflow(desc)) => Err(TraceError::IntegerOverflow {
+            context: "scheduler_id",
+            term: desc,
+        }),
+    }
+}
+
+/// Decode the optional scheduler-id tail for tags that cannot carry a
+/// match-spec result: the payload is `[core elements..., scheduler id?]`
+/// and nothing else is defined.
+fn tag_scheduler_id(
+    tuple: &[Term],
+    payload_end: usize,
+    core_end: usize,
+) -> Result<Option<u32>, TraceError> {
+    match payload_end.checked_sub(core_end) {
+        Some(0) => Ok(None),
+        Some(1) => trailing_u32_at(tuple, payload_end, core_end),
+        _ => Err(unknown_trace_shape(
+            tuple.get(core_end).unwrap_or(&Term::Nil),
+        )),
+    }
+}
+
 fn unknown_trace_shape(term: &Term) -> TraceError {
     TraceError::UnknownTraceShape {
         term: describe_term(term),
@@ -111,13 +153,82 @@ fn parse_trace(mut term: Term, has_ts: bool) -> Result<TraceEvent, TraceError> {
     // payload slice: elements at indices 3..payload_end
     let payload_len = payload_end.saturating_sub(3);
 
-    let event = parse_tag_payload(&tag, &mut tuple, &tracee, payload_len, payload_end, has_ts)?;
+    // Whether a trailing element is a scheduler id or a match-spec
+    // result is per-tag knowledge (only call/send/'receive' run match
+    // specs), so the trailing layout is table-driven: see `extra_layout`.
+    let event = parse_tag_payload(&tag, &mut tuple, &tracee, payload_len, payload_end)?;
+    let scheduler_id = decode_scheduler_id(tag.as_str(), &tuple, payload_end)?;
 
     Ok(TraceEvent::Trace(TraceMessage {
         tracee,
         timestamp,
         event,
+        scheduler_id,
     }))
+}
+
+/// Trailing-element layout after a tag's core payload.
+///
+/// The tracer NIF appends the optional match-spec result, then the
+/// optional scheduler id, then the timestamp
+/// (erts/emulator/nifs/common/erl_tracer_nif.c). Match specifications
+/// run only for the call/send/'receive' tags (OTP `erlang:trace/3`
+/// docs: "a match specification (applicable only for call, send, and
+/// 'receive' tracing)"), so for every other tag the sole possible extra
+/// element is the scheduler id, and more than one trailing element is
+/// not stock output.
+enum ExtraLayout {
+    /// `[core..., match-spec result?, scheduler id?]`. `core_end` is the
+    /// exclusive bound of the core payload (the match-spec slot), and
+    /// `max_end` the exclusive bound including both optional elements.
+    Pam { core_end: usize, max_end: usize },
+    /// `[core..., scheduler id?]`.
+    Plain { core_end: usize },
+}
+
+fn extra_layout(tag: &str) -> ExtraLayout {
+    match tag {
+        "send" | "send_to_non_existing_process" => ExtraLayout::Pam {
+            core_end: 5,
+            max_end: 7,
+        },
+        "receive" | "call" => ExtraLayout::Pam {
+            core_end: 4,
+            max_end: 6,
+        },
+        "return_from" | "exception_from" | "spawn" | "spawned" | "open" => {
+            ExtraLayout::Plain { core_end: 5 }
+        }
+        // return_to, link family, exit, register/unregister, closed,
+        // in/out family, gc family.
+        _ => ExtraLayout::Plain { core_end: 4 },
+    }
+}
+
+/// Decode the trailing scheduler id according to the tag's layout.
+fn decode_scheduler_id(
+    tag: &str,
+    tuple: &[Term],
+    payload_end: usize,
+) -> Result<Option<u32>, TraceError> {
+    match extra_layout(tag) {
+        ExtraLayout::Plain { core_end } => tag_scheduler_id(tuple, payload_end, core_end),
+        ExtraLayout::Pam { core_end, max_end } => {
+            if payload_end > max_end {
+                return Err(unknown_trace_shape(
+                    tuple.get(core_end + 1).unwrap_or(&Term::Nil),
+                ));
+            }
+            if payload_end > core_end + 1 {
+                trailing_u32_at(tuple, payload_end, core_end + 1)
+            } else {
+                // A lone extra element is wire-ambiguous between the
+                // match-spec result and a scheduler id; it is kept in the
+                // match-spec slot, matching the no-scheduler-id reading.
+                Ok(None)
+            }
+        }
+    }
 }
 
 fn parse_timestamp(term: &Term) -> Result<Timestamp, TraceError> {
@@ -195,7 +306,6 @@ fn parse_tag_payload(
     tracee: &Tracee,
     payload_len: usize,
     payload_end: usize,
-    _has_ts: bool,
 ) -> Result<TraceEventKind, TraceError> {
     // Payload values that survive in the typed event move out of the owned
     // tuple. `Term::Nil` is only a temporary replacement in a tuple discarded
@@ -221,10 +331,13 @@ fn parse_tag_payload(
 
     match tag.as_str() {
         // -- send group --
+        // Optional trailing elements: match-spec result, then scheduler id
+        // (erl_tracer_nif.c); the layout bounds are enforced centrally in
+        // `parse_trace` via `extra_layout`.
         "send" => {
             // 5-element: {trace, Pid, send, Msg, To}
-            // 6-element: {trace, Pid, send, Msg, To, PamResult}
-            // (OTP erl_trace.c:769-774; send_to_tracer_nif_raw:3252-3278)
+            // 6-element: {trace, Pid, send, Msg, To, PamOrScheduler}
+            // 7-element: {trace, Pid, send, Msg, To, Pam, SchedulerId}
             if payload_len < 2 {
                 return Err(TraceError::InvalidTagPayload {
                     tag: "send",
@@ -233,7 +346,9 @@ fn parse_tag_payload(
             }
             let to = parse_send_target(el!(4).unwrap())?;
             let message = take_el!(3).unwrap();
-            // Index 5 is PamResult, present only in the 6-element form.
+            // Index 5 is the match-spec result slot; a lone element is
+            // wire-ambiguous with a scheduler id and is kept as the
+            // match-spec result, matching the no-scheduler-id reading.
             let pam_result = take_el!(5);
             Ok(TraceEventKind::Send {
                 message,
@@ -251,7 +366,12 @@ fn parse_tag_payload(
             }
             let to = parse_send_target(el!(4).unwrap())?;
             let message = take_el!(3).unwrap();
-            Ok(TraceEventKind::SendToNonExistingProcess { message, to })
+            let pam_result = take_el!(5);
+            Ok(TraceEventKind::SendToNonExistingProcess {
+                message,
+                to,
+                pam_result,
+            })
         }
 
         // -- receive group --
@@ -262,41 +382,40 @@ fn parse_tag_payload(
                     detail: "expected at least 1 payload element",
                 });
             }
-            let message = match payload_len {
-                1 => {
-                    // 4-element tuple: no PAM discriminator.
-                    if matches!(el!(3), Some(Term::Atom(a)) if a.as_str() == "timeout") {
-                        ReceiveMessage::UndiscriminatedTimeoutAtom
-                    } else {
-                        ReceiveMessage::Consumed(take_el!(3).unwrap())
-                    }
+            let message = if payload_len == 1 {
+                // 4-element tuple: no PAM discriminator.
+                if matches!(el!(3), Some(Term::Atom(a)) if a.as_str() == "timeout") {
+                    ReceiveMessage::UndiscriminatedTimeoutAtom
+                } else {
+                    ReceiveMessage::Arrived(take_el!(3).unwrap())
                 }
-                2 => {
-                    // 5-element tuple: PAM result is the Node element from the
-                    // match-spec head [Node, Sender, Msg]. The after-N timeout
-                    // path is uniquely identified by BOTH:
-                    //   Node == atom("clock_service") AND Msg == atom("timeout")
-                    // Using both conditions rules out clock_service-originated
-                    // time-offset monitor messages, which carry a structured
-                    // 5-tuple as Msg, not the bare timeout atom.
-                    let is_timeout =
-                        matches!(el!(3), Some(Term::Atom(a)) if a.as_str() == "timeout");
-                    let from_clock_service =
-                        matches!(el!(4), Some(Term::Atom(a)) if a.as_str() == "clock_service");
-                    if from_clock_service && is_timeout {
-                        ReceiveMessage::TimeoutBranch
-                    } else {
-                        ReceiveMessage::Consumed(take_el!(3).unwrap())
-                    }
-                }
-                _ => {
-                    return Err(TraceError::InvalidTagPayload {
-                        tag: "receive",
-                        detail: "unexpected payload arity (expected 1 or 2 elements)",
-                    });
+            } else {
+                // 5-element tuple: PAM result is the Node element from the
+                // match-spec head [Node, Sender, Msg]. The after-N timeout
+                // path is uniquely identified by BOTH:
+                //   Node == atom("clock_service") AND Msg == atom("timeout")
+                // Using both conditions rules out clock_service-originated
+                // time-offset monitor messages, which carry a structured
+                // 5-tuple as Msg, not the bare timeout atom. The 6-element
+                // tuple additionally carries the scheduler id after the
+                // PAM result; the discriminator reads the same slots.
+                let is_timeout = matches!(el!(3), Some(Term::Atom(a)) if a.as_str() == "timeout");
+                let from_clock_service =
+                    matches!(el!(4), Some(Term::Atom(a)) if a.as_str() == "clock_service");
+                if from_clock_service && is_timeout {
+                    ReceiveMessage::TimeoutBranch
+                } else {
+                    ReceiveMessage::Arrived(take_el!(3).unwrap())
                 }
             };
-            Ok(TraceEventKind::Receive { message })
+            // Keep the raw match-spec output: with the standard capture spec
+            // it is sender evidence, but only the capture policy that
+            // produced the trace decides that.
+            let pam_result = take_el!(4);
+            Ok(TraceEventKind::Receive {
+                message,
+                pam_result,
+            })
         }
 
         // -- call group --
@@ -734,29 +853,21 @@ fn parse_seq_trace(mut term: Term) -> Result<TraceEvent, TraceError> {
         _ => return Err(unknown_trace_shape(&term)),
     };
 
-    if tuple.len() < 3 {
+    // OTP's default sequential emitter builds exactly three elements plus
+    // an optional timestamp (lib/kernel/src/seq_trace.erl, erl_trace.c);
+    // anything beyond that is not stock output and would otherwise be
+    // silently dropped from an accepted event.
+    if tuple.len() < 3 || tuple.len() > 4 {
         return Err(TraceError::InvalidTagPayload {
             tag: "seq_trace",
-            detail: "tuple too short",
+            detail: "expected {seq_trace, Label, Info} with optional timestamp",
         });
     }
 
-    let label_val = match term_to_i64_strict(&tuple[1]) {
-        Ok(n) => n,
-        Err(TermConvertError::NotInteger) => {
-            return Err(TraceError::InvalidTagPayload {
-                tag: "seq_trace",
-                detail: "label is not an integer",
-            });
-        }
-        Err(TermConvertError::Overflow(desc)) => {
-            return Err(TraceError::IntegerOverflow {
-                context: "seq_trace label",
-                term: desc,
-            });
-        }
-    };
-    let label = SeqLabel(label_val);
+    // The label is an arbitrary term (lib/kernel/src/seq_trace.erl
+    // set_token(label, ...): "The label component is a term"; the small
+    // signed integer restriction applied only to pre-OTP-21 nodes).
+    let label = SeqLabel(tuple[1].clone());
 
     let timestamp = if tuple.len() >= 4 {
         Some(parse_timestamp(&tuple[3])?)
@@ -775,7 +886,7 @@ fn parse_seq_trace(mut term: Term) -> Result<TraceEvent, TraceError> {
 
 fn parse_seq_trace_info(term: &mut Term) -> Result<SeqTraceInfo, TraceError> {
     // {send | receive | print, Serial, From, To, Msg}
-    // print: {print, Serial, From, _, Info}
+    // print: {print, Serial, From, _, Info} -- the fourth slot is reserved
     let els = match term {
         Term::Tuple(els) => els,
         _ => {
@@ -798,14 +909,18 @@ fn parse_seq_trace_info(term: &mut Term) -> Result<SeqTraceInfo, TraceError> {
         detail: "info kind is not an atom",
     })?;
 
+    // OTP's emitter builds exactly five elements for all three kinds
+    // (lib/kernel/src/seq_trace.erl, erl_trace.c); extra elements would
+    // be silently dropped from an accepted event.
+    if els.len() != 5 {
+        return Err(TraceError::InvalidTagPayload {
+            tag: "seq_trace_info",
+            detail: "info tuple must have exactly 5 elements",
+        });
+    }
+
     match kind.as_str() {
         "send" | "receive" => {
-            if els.len() < 5 {
-                return Err(TraceError::InvalidTagPayload {
-                    tag: "seq_trace_info",
-                    detail: "send/receive info tuple too short",
-                });
-            }
             let serial = parse_seq_serial(&els[1])?;
             let from = parse_seq_endpoint(&els[2])?;
             let to = parse_seq_endpoint(&els[3])?;
@@ -827,15 +942,9 @@ fn parse_seq_trace_info(term: &mut Term) -> Result<SeqTraceInfo, TraceError> {
             }
         }
         "print" => {
-            if els.len() < 5 {
-                return Err(TraceError::InvalidTagPayload {
-                    tag: "seq_trace_info",
-                    detail: "print info tuple too short",
-                });
-            }
             let serial = parse_seq_serial(&els[1])?;
             let from = parse_seq_endpoint(&els[2])?;
-            // els[3] is unused per dbg.erl
+            // els[3] is reserved and unused per the documented print shape
             let info = std::mem::replace(&mut els[4], Term::Nil);
             Ok(SeqTraceInfo::Print { serial, from, info })
         }
@@ -893,7 +1002,11 @@ fn parse_seq_endpoint(term: &Term) -> Result<SeqEndpoint, TraceError> {
     match term {
         Term::Pid(p) => Ok(SeqEndpoint::Pid(p.clone())),
         Term::Port(p) => Ok(SeqEndpoint::Port(p.clone())),
-        Term::Atom(a) => Ok(SeqEndpoint::RegisteredName(a.clone())),
+        // A bare atom in the sequential endpoint grammar is a node name
+        // (lib/kernel/src/seq_trace.erl: "a node name represented as an
+        // atom"); the distributed emitters forward the distribution
+        // sysname here.
+        Term::Atom(a) => Ok(SeqEndpoint::Node(a.clone())),
         Term::Tuple(els) if els.len() == 2 => {
             let name = term_to_atom(&els[0]).ok_or(TraceError::InvalidTagPayload {
                 tag: "seq_endpoint",
@@ -991,19 +1104,6 @@ fn term_to_u32_with_context(
             context: overflow_context,
             term: desc,
         }),
-    }
-}
-
-/// Decode an integer `Term` as `i64`, distinguishing a genuine non-integer
-/// term from a BigInt that overflows i64 range.
-fn term_to_i64_strict(term: &Term) -> Result<i64, TermConvertError> {
-    match term {
-        Term::SmallInteger(n) => Ok(*n as i64),
-        Term::Integer(n) => Ok(*n as i64),
-        Term::BigInt(b) => {
-            bigint_to_i64(b).ok_or_else(|| TermConvertError::Overflow(describe_term(term)))
-        }
-        _ => Err(TermConvertError::NotInteger),
     }
 }
 
