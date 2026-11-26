@@ -400,7 +400,12 @@ pub fn load_beam_module_with(
             fun_atom: atoms.intern(loc.name.as_str()),
             arity: loc.arity,
             label: loc.label,
-            entry_pc: label_to_pc.get(&loc.label).copied().unwrap_or(0),
+            // OTP bounds LocT fields only as `label >= 0` (beam_file.c
+            // `parse_export_table`, shared with ExpT) and reads LocT for JIT
+            // assembly dumps, so a label no `label` instruction defines stays
+            // loadable. Publish the module-wide no-PC sentinel rather than 0,
+            // which is a real first-instruction position.
+            entry_pc: label_to_pc.get(&loc.label).copied().unwrap_or(NO_FAIL_PC24),
         });
     }
 

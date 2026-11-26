@@ -1260,6 +1260,11 @@ pub struct FunLabelDesc {
     pub fun_atom: u32,
     pub arity: u32,
     pub label: u32,
+    /// Resolved first-instruction PC. A [`CodeModule::locals_table`] entry
+    /// whose label no `label` instruction defines carries [`NO_FAIL_PC24`]
+    /// instead: OTP validates LocT labels only as `label >= 0`, so such an
+    /// entry loads and has no PC to publish. `exports_table` entries are
+    /// always resolved.
     pub entry_pc: u32,
 }
 

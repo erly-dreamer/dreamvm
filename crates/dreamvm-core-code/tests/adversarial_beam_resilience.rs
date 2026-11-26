@@ -4,6 +4,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use dreamvm_core_code::NO_FAIL_PC24;
 use dreamvm_core_code::beam_loader::{BeamLoadError, load_beam_module};
 use dreamvm_core_word::AtomTable;
 use erly_beam::{BeamError, ParsedBeam};
@@ -331,5 +332,40 @@ fn gzip_wrapped_and_obsolete_latin1_atom_beam_diagnostics() {
     assert!(
         load_beam_module(&valid_gz, &atoms).is_ok(),
         "valid gzip-compressed .beam must load cleanly"
+    );
+}
+
+/// OTP's LocT parser validates only `label >= 0` (erts/emulator/beam/
+/// beam_file.c `parse_export_table`, shared by ExpT and LocT) and resolves
+/// local labels only for JIT assembly dumps, so a local entry whose label no
+/// `label` instruction defines must not fail the load. DREAM publishes such
+/// an entry with the module-wide no-PC sentinel rather than `0`, which is a
+/// real first-instruction position.
+#[test]
+fn dangling_local_label_loads_with_an_explicit_no_pc_entry() {
+    let atoms = AtomTable::with_bootstrap();
+    let source = sample_beam_bytes();
+
+    let (_, payload_start, size) = find_chunk(&source, b"LocT");
+    let mut payload = source[payload_start..payload_start + size].to_vec();
+    let count = u32::from_be_bytes(payload[..4].try_into().unwrap());
+    assert!(count >= 1, "fixture must carry at least one local entry");
+    // Retarget only the first entry's label to one no `label` instruction
+    // defines; name, arity, and every other entry stay untouched.
+    payload[12..16].copy_from_slice(&NO_FAIL_PC24.to_be_bytes());
+    let bytes = replace_chunk_payload(&source, b"LocT", &payload);
+
+    let module = load_beam_module(&bytes, &atoms)
+        .expect("a dangling LocT label is load-time valid and must load");
+    assert_eq!(module.locals_table[0].label, NO_FAIL_PC24);
+    assert_eq!(
+        module.locals_table[0].entry_pc, NO_FAIL_PC24,
+        "an unresolved local entry must publish the no-PC sentinel, not 0"
+    );
+    assert!(
+        module.locals_table[1..]
+            .iter()
+            .all(|l| l.entry_pc != NO_FAIL_PC24),
+        "resolved local entries keep their real PCs"
     );
 }
