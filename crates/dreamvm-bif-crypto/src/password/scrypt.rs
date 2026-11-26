@@ -13,7 +13,7 @@
 //! - `ln` = 17 (N = 2^17 = 131072)
 //! - `r` = 8
 //! - `p` = 1
-//! - Salt: 32 bytes, randomly generated per hash
+//! - Salt: 16 bytes, randomly generated per hash
 //! - Output: 64 bytes
 //!
 //! ## Reference
@@ -21,10 +21,10 @@
 //! RFC 7914 (scrypt), Colin Percival 2016.
 //! OTP community reference: `:ex_bcrypt` / `:scrypt` library ecosystem.
 
-use password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng};
+use password_hash::{Error as PhcError, PasswordHash, PasswordHasher, PasswordVerifier};
 use scrypt::{Params, Scrypt};
 
-use super::{PasswordError, ensure_reservable};
+use super::{PasswordError, ensure_reservable, generate_salt};
 
 /// Parameters for scrypt hashing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,19 +54,19 @@ impl Default for ScryptParams {
 
 /// Hash a password with scrypt, returning a PHC string.
 ///
-/// Generates a random 32-byte salt via `OsRng`. The returned string is in
-/// the standard PHC format: `$scrypt$ln=<ln>,r=<r>,p=<p>$<salt>$<hash>`.
+/// Generates a random 16-byte salt via fallible `OsRng`. The returned string is
+/// in the standard PHC format: `$scrypt$ln=<ln>,r=<r>,p=<p>$<salt>$<hash>`.
 ///
 /// # Errors
 ///
 /// - `PasswordError::InvalidParams`: params out of range for the scrypt crate.
-/// - `PasswordError::HashFailed`: the work factor cannot be allocated, or an
-///   internal hash error.
+/// - `PasswordError::HashFailed`: OS entropy failed, the work factor cannot be
+///   allocated, or an internal hash error occurred.
 pub fn hash_scrypt(password: &[u8], params: &ScryptParams) -> Result<String, PasswordError> {
     let scrypt_params = Params::new(params.ln, params.r, params.p, params.output_len)
         .map_err(|e| PasswordError::InvalidParams(format!("scrypt params: {e}")))?;
     ensure_reservable(scrypt_memory_bytes(&scrypt_params))?;
-    let salt = SaltString::generate(&mut OsRng);
+    let salt = generate_salt()?;
     let hash = Scrypt
         .hash_password_customized(password, None, None, scrypt_params, &salt)
         .map_err(|e| PasswordError::HashFailed(format!("scrypt hash: {e}")))?;
@@ -81,16 +81,29 @@ pub fn hash_scrypt(password: &[u8], params: &ScryptParams) -> Result<String, Pas
 ///
 /// # Errors
 ///
-/// - `PasswordError::InvalidHash`: `hash_str` is not a valid PHC string.
-/// - `PasswordError::HashFailed`: the stored work factor cannot be allocated.
+/// - `PasswordError::InvalidHash`: `hash_str` is not a valid `$scrypt$` PHC
+///   string, specifies an unsupported version, or has invalid parameters/fields.
+/// - `PasswordError::HashFailed`: the stored work factor cannot be allocated or
+///   the cryptographic backend fails.
 pub fn verify_scrypt(password: &[u8], hash_str: &str) -> Result<bool, PasswordError> {
     let parsed = PasswordHash::new(hash_str)
         .map_err(|e| PasswordError::InvalidHash(format!("scrypt parse: {e}")))?;
-    if let Ok(stored_params) = Params::try_from(&parsed) {
-        ensure_reservable(scrypt_memory_bytes(&stored_params))?;
+    if parsed.salt.is_none() || parsed.hash.is_none() {
+        return Err(PasswordError::InvalidHash(
+            "scrypt parse: missing salt or hash".to_owned(),
+        ));
     }
-    let ok = Scrypt.verify_password(password, &parsed).is_ok();
-    Ok(ok)
+    let stored_params = Params::try_from(&parsed)
+        .map_err(|e| PasswordError::InvalidHash(format!("scrypt params: {e}")))?;
+    ensure_reservable(scrypt_memory_bytes(&stored_params))?;
+    match Scrypt.verify_password(password, &parsed) {
+        Ok(()) => Ok(true),
+        Err(PhcError::Password) => Ok(false),
+        Err(PhcError::Crypto) => Err(PasswordError::HashFailed(
+            "scrypt verify: cryptographic error".to_owned(),
+        )),
+        Err(e) => Err(PasswordError::InvalidHash(format!("scrypt verify: {e}"))),
+    }
 }
 
 /// The two work buffers `scrypt::scrypt` allocates: `N * r * 128` bytes of
@@ -170,6 +183,31 @@ mod tests {
     fn scrypt_bad_hash_string_is_invalid_hash() {
         let result = verify_scrypt(b"pw", "not-a-phc-string");
         assert!(matches!(result, Err(PasswordError::InvalidHash(_))));
+    }
+
+    #[test]
+    fn scrypt_verify_preserves_stored_hash_errors_distinct_from_mismatch() {
+        let cases = [
+            // Wrong algorithm identifier
+            "$argon2id$ln=10,r=8,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA",
+            // Unsupported version field for scrypt
+            "$scrypt$v=1$ln=10,r=8,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA",
+            // Out-of-range scrypt parameter
+            "$scrypt$ln=99,r=8,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA",
+            // Unknown scrypt parameter name
+            "$scrypt$foo=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA",
+            // Missing salt and output fields
+            "$scrypt$ln=10,r=8,p=1",
+        ];
+        for hash in cases {
+            assert!(
+                matches!(
+                    verify_scrypt(b"pw", hash),
+                    Err(PasswordError::InvalidHash(_))
+                ),
+                "expected InvalidHash for {hash}"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------

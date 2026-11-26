@@ -14,11 +14,18 @@ use super::nif::{
     encode_argon2_base64, hex_lower, parse_argon2_phc, parse_bcrypt_salt, validate_argon2_hash,
 };
 
+const ARGON2_MEMORY_TOO_MUCH: i64 = -15;
 const ARGON2_MEMORY_ALLOCATION_ERROR: i64 = -22;
 const ARGON2_INCORRECT_TYPE: i64 = -26;
 const ARGON2_ENCODING_FAIL: i64 = -31;
 const ARGON2_DECODING_FAIL: i64 = -32;
 const ARGON2_VERIFY_MISMATCH: i64 = -35;
+
+/// Converts Argon2's log2 memory-cost exponent `m` (`2^m` KiB) into a
+/// representable `u32` KiB cost, returning `None` when `m >= 32`.
+fn argon2_m_cost_from_exp(m: u32) -> Option<u32> {
+    1u32.checked_shl(m)
+}
 
 fn read_u32(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<u32> {
     let i = to_i64_in_heap(&env.ctx.heap, w)?;
@@ -205,7 +212,9 @@ fn cbif_argon2_hash<'call>(
         return BifRet::err(BifErr::BadArg);
     };
 
-    let m_cost = 1u32.wrapping_shl(m);
+    let Some(m_cost) = argon2_m_cost_from_exp(m) else {
+        return BifRet::ok(BifVal::small(ARGON2_MEMORY_TOO_MUCH));
+    };
     let effective_version = if version == 0 { 0x13 } else { version };
     if !matches!(effective_version, 0x10 | 0x13) {
         return BifRet::ok(BifVal::small(ARGON2_INCORRECT_TYPE));
@@ -389,7 +398,7 @@ fn cbif_argon2_encodedlen<'call>(
         *slot = v;
     }
     let [t_cost, m, parallelism, saltlen, hashlen, type_int] = vals;
-    let Some(m_cost) = 1u32.checked_shl(m) else {
+    let Some(m_cost) = argon2_m_cost_from_exp(m) else {
         return BifRet::err(BifErr::BadArg);
     };
     let len = argon2_encodedlen(t_cost, m_cost, parallelism, saltlen, hashlen, type_int);
@@ -461,4 +470,84 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_argon2_encodedlen as *const (),
     ];
     core::hint::black_box(fns).len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_bif::{BifCtx, RegionOwnerBifExt};
+    use dreamvm_core_heap::RegionOwner;
+    use dreamvm_core_heap::ets::EtsRegistry;
+    use dreamvm_core_word::AtomTable;
+
+    fn run_argon2_hash_with_m(m: i64) -> BifRet<'static> {
+        let mut owner = RegionOwner::with_capacity(1024, 64);
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let (raw_ret, _) = owner
+            .with_bif_ctx(|ctx: &mut BifCtx<'_>| {
+                let pw =
+                    BifVal::from_raw_unchecked_call(alloc_binary_raw(&mut ctx.heap, b"password"));
+                let salt = BifVal::from_raw_unchecked_call(alloc_binary_raw(
+                    &mut ctx.heap,
+                    b"saltsalt12345678",
+                ));
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                let args = [
+                    BifVal::small(1),
+                    BifVal::small(m),
+                    BifVal::small(1),
+                    pw,
+                    salt,
+                    BifVal::small(0),
+                    BifVal::small(32),
+                    BifVal::small(128),
+                    BifVal::small(2),
+                    BifVal::small(0x13),
+                ];
+                cbif_argon2_hash(&mut env, &args)
+                    .into_result()
+                    .map(|v| v.raw())
+            })
+            .unwrap();
+        match raw_ret {
+            Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+            Err(e) => BifRet::err(e),
+        }
+    }
+
+    #[test]
+    fn argon2_hash_and_encodedlen_reject_out_of_range_memory_exponent() {
+        for m in [32_i64, 40_i64] {
+            assert_eq!(
+                run_argon2_hash_with_m(m)
+                    .into_result()
+                    .ok()
+                    .and_then(|v| v.as_small()),
+                Some(ARGON2_MEMORY_TOO_MUCH),
+                "m={m} must not wrap into a smaller valid m_cost"
+            );
+
+            let mut owner = RegionOwner::with_capacity(256, 32);
+            let atoms = AtomTable::with_bootstrap();
+            let ets = EtsRegistry::new();
+            let (enc_res, _) = owner
+                .with_bif_ctx(|ctx| {
+                    let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                    let args = [
+                        BifVal::small(1),
+                        BifVal::small(m),
+                        BifVal::small(1),
+                        BifVal::small(16),
+                        BifVal::small(32),
+                        BifVal::small(2),
+                    ];
+                    cbif_argon2_encodedlen(&mut env, &args)
+                        .into_result()
+                        .map(|v| v.raw())
+                })
+                .unwrap();
+            assert_eq!(enc_res, Err(BifErr::BadArg));
+        }
+    }
 }

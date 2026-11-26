@@ -21,12 +21,10 @@
 //! RFC 9106 (Argon2), OWASP Password Storage Cheat Sheet 2023.
 //! OTP community reference: `:argon2_elixir` -> `Argon2.Base` -> NIF.
 
-use argon2::password_hash::{
-    PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng,
-};
+use argon2::password_hash::{Error as PhcError, PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Version};
 
-use super::{PasswordError, ensure_reservable};
+use super::{PasswordError, ensure_reservable, generate_salt};
 
 /// Parameters for Argon2id hashing.
 ///
@@ -81,7 +79,7 @@ pub fn hash_argon2id(password: &[u8], params: &Argon2idParams) -> Result<String,
 
     ensure_reservable(argon2_memory_bytes(&argon2_params))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
-    let salt = SaltString::generate(&mut OsRng);
+    let salt = generate_salt()?;
     let hash = argon2
         .hash_password(password, &salt)
         .map_err(|e| PasswordError::HashFailed(format!("argon2id hash: {e}")))?;
@@ -100,16 +98,28 @@ pub fn hash_argon2id(password: &[u8], params: &Argon2idParams) -> Result<String,
 /// # Errors
 ///
 /// - `PasswordError::InvalidHash`: `hash_str` is not a valid PHC string or
-///   does not contain a valid `$argon2*$` header.
-/// - `PasswordError::HashFailed`: the stored memory cost cannot be allocated.
+///   does not contain a valid `$argon2*$` header/parameters.
+/// - `PasswordError::HashFailed`: the stored memory cost cannot be allocated or
+///   the cryptographic backend fails.
 pub fn verify_argon2id(password: &[u8], hash_str: &str) -> Result<bool, PasswordError> {
     let parsed = PasswordHash::new(hash_str)
         .map_err(|e| PasswordError::InvalidHash(format!("argon2id parse: {e}")))?;
-    if let Ok(stored_params) = argon2::Params::try_from(&parsed) {
-        ensure_reservable(argon2_memory_bytes(&stored_params))?;
+    if parsed.salt.is_none() || parsed.hash.is_none() {
+        return Err(PasswordError::InvalidHash(
+            "argon2id parse: missing salt or hash".to_owned(),
+        ));
     }
-    let ok = Argon2::default().verify_password(password, &parsed).is_ok();
-    Ok(ok)
+    let stored_params = argon2::Params::try_from(&parsed)
+        .map_err(|e| PasswordError::InvalidHash(format!("argon2id params: {e}")))?;
+    ensure_reservable(argon2_memory_bytes(&stored_params))?;
+    match Argon2::default().verify_password(password, &parsed) {
+        Ok(()) => Ok(true),
+        Err(PhcError::Password) => Ok(false),
+        Err(PhcError::Crypto) => Err(PasswordError::HashFailed(
+            "argon2id verify: cryptographic error".to_owned(),
+        )),
+        Err(e) => Err(PasswordError::InvalidHash(format!("argon2id verify: {e}"))),
+    }
 }
 
 fn argon2_memory_bytes(params: &argon2::Params) -> Option<usize> {
@@ -190,6 +200,27 @@ mod tests {
     fn argon2id_bad_hash_string_is_invalid_hash() {
         let result = verify_argon2id(b"pw", "not-a-phc-string");
         assert!(matches!(result, Err(PasswordError::InvalidHash(_))));
+    }
+
+    #[test]
+    fn argon2id_verify_preserves_stored_hash_errors_distinct_from_mismatch() {
+        let cases = [
+            // Wrong algorithm identifier
+            "$scrypt$m=32,t=3,p=4$c29tZXNhbHQ$uwzICj5nEUlSaRVBjG7v52G7GdXS1WegF3A+DOpqsFw",
+            // Unsupported version
+            "$argon2id$v=99$m=32,t=3,p=4$c29tZXNhbHQ$uwzICj5nEUlSaRVBjG7v52G7GdXS1WegF3A+DOpqsFw",
+            // Missing salt and output fields
+            "$argon2id$v=19$m=32,t=3,p=4",
+        ];
+        for hash in cases {
+            assert!(
+                matches!(
+                    verify_argon2id(b"pw", hash),
+                    Err(PasswordError::InvalidHash(_))
+                ),
+                "expected InvalidHash for {hash}"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------

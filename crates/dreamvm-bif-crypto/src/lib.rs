@@ -42,9 +42,9 @@
 //! ## Related crates
 //!
 //! `dreamvm-bif-stdlib` holds the `erlang:*` and stdlib BIF family and follows the same
-//! registry and dispatch shape. The VM runtime (`dreamvm-node`) and the
-//! embedding facade (`dreamvm-native`) consume the active stateless inventory
-//! at startup. Loaded OTP `ssl.beam` calls the `crypto.beam` and
+//! registry and dispatch shape. The host runtime (`dreamvm-host-runtime`) and the
+//! public SDK facade (`dreamvm`) consume the active BIF inventory at startup.
+//! Loaded OTP `ssl.beam` calls the `crypto.beam` and
 //! `public_key.beam` wrappers that reach these native leaves.
 //!
 //! ## Runtime stance and features
