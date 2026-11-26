@@ -178,7 +178,10 @@ fn place_literal(
             match target {
                 CopyTarget::Young { charge: true } => dst.note_refc_bin_young(byte_len),
                 CopyTarget::Young { charge: false } => {}
-                CopyTarget::Old => dst.bins.slots[bin_id as usize].in_old = true,
+                CopyTarget::Old => {
+                    dst.bins.mark_promoted_old(bin_id);
+                    dst.bin_vheap_old = dst.bin_vheap_old.saturating_add(byte_len);
+                }
             }
             alloc_words(
                 dst,
@@ -539,7 +542,11 @@ mod tests {
         let bin = heap.old[2];
         assert_eq!(bin.tag(), TAG_BOXED);
         assert!(heap.bins.slots[0].in_old);
-        assert_eq!(heap.bin_vheap_young + heap.bin_vheap_old, 0);
+        assert_eq!(heap.bin_vheap_young, 0);
+        assert_eq!(
+            heap.bin_vheap_old, 100,
+            "the shared copy has one old wrapper"
+        );
         assert!(!heap.references_literal_area(&roots, &area));
     }
 

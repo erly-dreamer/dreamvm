@@ -258,6 +258,11 @@ impl SnapshotColdBlock {
             })
             .collect()
     }
+
+    fn at(blocks: &[Self], idx: usize) -> Option<&Self> {
+        let after = blocks.partition_point(|block| block.start <= idx);
+        blocks[..after].last().filter(|block| idx < block.end)
+    }
 }
 
 /// An immutable published view of a literal pool, the words a heap's
@@ -386,6 +391,11 @@ impl LiteralSnapshot {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Carriers retained by the generation of the block visible in this snapshot.
+    pub(crate) fn cold_carriers_at(&self, idx: usize) -> Option<&[ColdRef]> {
+        SnapshotColdBlock::at(&self.0.cold_blocks, idx).map(|block| block.cold.as_ref())
+    }
+
     /// Whether a holder of this snapshot may carry a pointer that is no longer safe to
     /// share: an area is being released, or this snapshot predates a reclaim. Cheap; call
     /// [`Self::release_hazards`] only when it is `true`.
@@ -436,11 +446,7 @@ impl ReleaseHazards<'_> {
         {
             return (Arc::clone(&block.cold), Arc::clone(&block.bins));
         }
-        let blocks = &self.snapshot.cold_blocks;
-        let after = blocks.partition_point(|block| block.start <= idx);
-        let cold = blocks[..after]
-            .last()
-            .filter(|block| idx < block.end)
+        let cold = SnapshotColdBlock::at(&self.snapshot.cold_blocks, idx)
             .map_or_else(|| Arc::from([]), |block| Arc::clone(&block.cold));
         (cold, Arc::default())
     }

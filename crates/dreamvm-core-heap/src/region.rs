@@ -5,7 +5,7 @@
 
 use core::hint::cold_path;
 use core::marker::PhantomData;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::DropGuard;
 use std::sync::Arc;
 
@@ -29,7 +29,8 @@ pub type ProcWordVec = Vec<RawWord, OriginAlloc<Processes>>;
 pub type ProcDictVec = Vec<(RawWord, RawWord), OriginAlloc<Processes>>;
 pub type ThinProcDict = Option<Box<ProcDictVec, OriginAlloc<Processes>>>;
 
-/// Virtual-heap charge for an off-heap binary in bytes (exact physical `byte_len`).
+/// Virtual-heap charge in bytes. Allocation charges newly added backing bytes.
+/// Collections recount live refc wrappers by their visible extent.
 #[inline(always)]
 #[must_use]
 pub const fn vheap_charge(byte_len: usize) -> usize {
@@ -421,14 +422,12 @@ impl OffHeapBinTable {
         byte_len
     }
 
-    /// Marks binary `id` as promoted to `Old`. Returns its charged bytes the first time,
-    /// and `None` once already old.
+    /// Keeps binary `id` alive in `Old`. Pressure is charged per wrapper by the owner.
     #[inline(always)]
-    pub(crate) fn mark_promoted_old(&mut self, id: u32, byte_len: usize) -> Option<usize> {
-        let slot = self.slots.get_mut(id as usize)?;
-        let newly_old = !slot.in_old;
-        slot.in_old = true;
-        newly_old.then_some(byte_len)
+    pub(crate) fn mark_promoted_old(&mut self, id: u32) {
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            slot.in_old = true;
+        }
     }
 
     /// The allocation size binary `id` reports to `binary:referenced_byte_size/1`.
@@ -1647,10 +1646,25 @@ impl RegionOwner {
     }
 
     /// Rehydrates a resident actor heap from a compacted `OldSpace` snapshot (`StaticBorrowed`
-    /// or `SharedSlice`) with a small `young_cap` nursery and `0` copies of `OldSpace`.
+    /// or `SharedSlice`) with a small `young_cap` nursery and no copies of `OldSpace`.
+    /// Counts the visible bytes of each old refc wrapper in the validated word slice.
     #[must_use]
     pub fn from_snapshot_old_space(young_cap: usize, old: OldSpace, lit: LiteralSnapshot) -> Self {
         let old_top = old.len();
+        let mut bin_vheap_old = 0usize;
+        let mut at = 0;
+        while let Some(&first) = old.get(at) {
+            if first.tag() == TAG_HEADER {
+                let layout = decode_header_layout(first.0).expect("validated snapshot header");
+                if layout.marks_refc_bin {
+                    bin_vheap_old = bin_vheap_old
+                        .saturating_add(vheap_charge(RawWord::header_payload(first.0)));
+                }
+                at += layout.total_words;
+            } else {
+                at += 2;
+            }
+        }
         Self {
             young: alloc_zeroed_proc_vec(young_cap),
             young_top: 0,
@@ -1662,7 +1676,7 @@ impl RegionOwner {
             bins: OffHeapBinTable::new(),
             cold: ColdCustodyTable::new(),
             bin_vheap_young: 0,
-            bin_vheap_old: 0,
+            bin_vheap_old,
             bin_vheap_limit: DEFAULT_BIN_VHEAP_LIMIT,
             bin_old_vheap_limit: DEFAULT_BIN_VHEAP_LIMIT,
             needs_gc: false,
@@ -2005,6 +2019,10 @@ impl RegionOwner {
         })
     }
 
+    /// Applies deferred cursor changes, old writes and literal adoption on normal return,
+    /// regardless of the returned value. The callback borrows the live binary and
+    /// custody tables, whose changes take effect immediately. A callback that can unwind
+    /// after changing those tables must protect its partial changes.
     #[inline(always)]
     pub fn with_heap_mut<R>(
         &mut self,
@@ -2042,9 +2060,9 @@ impl RegionOwner {
         Some((out, overflow))
     }
 
-    /// Executes a multi-step bump allocation on `Young` guarded by Rust `1.100.0`
-    /// `std::mem::DropGuard`: if the closure returns `None` or unwinds, `young_top`
-    /// rolls back cleanly to its pre-transaction watermark.
+    /// Executes a series of young bump allocations. The cursor rewinds if the callback
+    /// returns `None` or unwinds. The callback may only bump Young and initialize the new
+    /// words. Publish the resulting terms after the transaction succeeds.
     #[inline]
     pub fn try_transactional_young<T>(
         &mut self,
@@ -2448,10 +2466,9 @@ impl RegionOwner {
                         if layout.marks_refc_bin {
                             let byte_len = RawWord::header_payload(w0.0);
                             let bin_id = old_vec[old_scan + 1].0 as u32;
-                            if let Some(charge) = self.bins.mark_promoted_old(bin_id, byte_len) {
-                                self.bin_vheap_old =
-                                    self.bin_vheap_old.saturating_add(vheap_charge(charge));
-                            }
+                            self.bins.mark_promoted_old(bin_id);
+                            self.bin_vheap_old =
+                                self.bin_vheap_old.saturating_add(vheap_charge(byte_len));
                         } else if track_cold
                             && let Some((slot, generation)) = cold_handle_key(&old_vec[old_scan..])
                         {
@@ -2725,14 +2742,40 @@ impl RegionOwner {
     /// verifying that **`0` `HDR_MATCH_CTX` words exist in the compacted slice** so
     /// inline Cranelift bitstring code never mutates `.rodata` `OldSpace::StaticBorrowed`!
     ///
-    /// Returns `Err(word_idx)` if any live `HDR_MATCH_CTX` object survived in the heap.
+    /// Returns the source index of any live match context before moving the heap or roots.
+    /// The visitor must enumerate the same roots on every call.
     pub fn compact_into_old_for_snapshot(
         &mut self,
         mut visit_roots: impl FnMut(&mut dyn FnMut(&mut RawWord)),
     ) -> Result<(), usize> {
+        if validate_no_match_ctx_in_old_slice(&self.young[..self.young_top]).is_err()
+            || validate_no_match_ctx_in_old_slice(&self.old[..self.old_top]).is_err()
+        {
+            let mut roots = Vec::new();
+            visit_roots(&mut |word| roots.push(*word));
+            self.push_meta_roots(&mut roots);
+            let mut seen = HashSet::new();
+            while let Some(word) = roots.pop() {
+                if !word.is_direct_ptr() || word.ptr_space() == SPACE_LITERAL || !seen.insert(word)
+                {
+                    continue;
+                }
+                let tail = region_object_tail(self, word);
+                if word.tag() == TAG_CONS {
+                    roots.extend_from_slice(&tail[..2]);
+                } else {
+                    let hdr = tail[0].0;
+                    if hdr & HDR_SUBTAG_MASK == HDR_MATCH_CTX {
+                        return Err(word.ptr_index());
+                    }
+                    let layout = decode_header_layout(hdr).expect("valid heap header");
+                    roots.extend_from_slice(&tail[layout.traced_start..layout.traced_end]);
+                }
+            }
+        }
         let _ = self.collect_full_visit(None, 0, true, &mut visit_roots);
         let to_top = self.young_top;
-        validate_no_match_ctx_in_old_slice(&self.young[..to_top])?;
+        debug_assert!(validate_no_match_ctx_in_old_slice(&self.young[..to_top]).is_ok());
 
         let rewrite_young_to_old = |w: &mut RawWord| {
             if w.is_direct_ptr() && w.ptr_space() == SPACE_YOUNG {
@@ -2794,16 +2837,18 @@ impl RegionOwner {
         Ok(())
     }
 
-    /// Copies an arbitrary term DAG from `sender` into `self` (`receiver`), preserving
-    /// DAG sharing, keeping shared `Literal` pointers zero-copy when literal pools match,
-    /// and sharing off-heap binaries zero-copy via `Arc<TrackedBinBox>`.
+    /// Copies a rooted term DAG into the receiver, preserving sharing. Matching literal
+    /// snapshots can share objects outside releasing or reclaimed areas. Off-heap binaries
+    /// share immutable backing when possible.
+    ///
+    /// The source term must be resident in its heap or literals. Absorb any overflow
+    /// scratch before calling.
     pub fn copy_term_from(&mut self, sender: &mut RegionOwner, root: RawWord) -> RawWord {
+        debug_assert!(root.as_overflow_ref().is_none());
         if !root.is_direct_ptr() {
             return root;
         }
-        let share_literals = self.lit.ptr_eq(&sender.lit);
-        let mut memo: HashMap<u64, RawWord> = HashMap::new();
-        copy_dag_rec(self, sender, root, share_literals, &mut memo)
+        copy_resident_dag(self, sender, root)
     }
 }
 
@@ -3860,91 +3905,99 @@ pub fn ensure_proc_vec_space(buf: &mut ProcWordVec, top: usize, add: usize) {
     }
 }
 
-fn copy_dag_rec(
-    dst: &mut RegionOwner,
-    src: &mut RegionOwner,
-    word: RawWord,
-    share_literals: bool,
-    memo: &mut HashMap<u64, RawWord>,
-) -> RawWord {
-    if !word.is_direct_ptr() {
-        return word;
-    }
-    if share_literals && word.ptr_space() == SPACE_LITERAL {
-        return word;
-    }
-    if let Some(&cached) = memo.get(&word.0) {
-        return cached;
-    }
-    let ptr_tag = word.tag();
-
-    if ptr_tag == TAG_CONS {
-        let (h, t) = read_src_pair(src, word);
-        let h2 = copy_dag_rec(dst, src, h, share_literals, memo);
-        let t2 = copy_dag_rec(dst, src, t, share_literals, memo);
-        let dst_idx = dst.alloc_young(2);
-        dst.young[dst_idx] = h2;
-        dst.young[dst_idx + 1] = t2;
-        let out = RawWord::direct(TAG_CONS, SPACE_YOUNG, dst_idx);
-        memo.insert(word.0, out);
-        return out;
-    }
-
-    let hdr = read_src_word(src, word, 0);
-    let layout = decode_header_layout(hdr.0).expect("valid source header in copy_dag_rec");
-    if layout.marks_refc_bin {
-        let byte_len = RawWord::header_payload(hdr.0);
-        let src_bin_id = read_src_word(src, word, 1).0 as u32;
-        let shared = src
-            .bins
-            .freeze_to_shared(src_bin_id, byte_len)
-            .expect("valid source off-heap binary");
-        let dst_bin_id = dst.bins.alloc_shared_arc(shared);
-        dst.note_refc_bin_young(byte_len);
-        let dst_idx = dst.alloc_young(2);
-        dst.young[dst_idx] = hdr;
-        dst.young[dst_idx + 1] = RawWord(dst_bin_id as u64);
-        let out = RawWord::direct(ptr_tag, SPACE_YOUNG, dst_idx);
-        memo.insert(word.0, out);
-        return out;
-    }
-    if layout.total_words == 2
-        && let Some((slot, generation)) = cold_handle_key(&[hdr, read_src_word(src, word, 1)])
-    {
-        for cold in src.cold.carriers(slot, generation) {
-            dst.cold.insert_clone(cold);
-        }
-    }
-
-    let mut scratch_words: ProcWordVec =
-        Vec::with_capacity_in(layout.total_words, OriginAlloc::new());
-    for off in 0..layout.total_words {
-        let w = read_src_word(src, word, off);
-        if off >= layout.traced_start && off < layout.traced_end {
-            scratch_words.push(copy_dag_rec(dst, src, w, share_literals, memo));
+fn copy_resident_dag(dst: &mut RegionOwner, src: &mut RegionOwner, root: RawWord) -> RawWord {
+    let share_literals = src.lit.ptr_eq(&dst.lit);
+    let mut memo = HashMap::new();
+    let mut pending = Vec::new();
+    let mut current = Some((root, None));
+    let mut result = root;
+    while let Some((word, field)) = current {
+        debug_assert!(word.as_overflow_ref().is_none());
+        let copy = if !word.is_direct_ptr() {
+            word
+        } else if let Some(&copy) = memo.get(&word) {
+            copy
+        } else if word.ptr_space() == SPACE_LITERAL
+            && share_literals
+            && (!src.lit.needs_release_check()
+                || src
+                    .lit
+                    .release_hazards()
+                    .is_none_or(|h| !h.must_copy(word.ptr_index())))
+        {
+            word
         } else {
-            scratch_words.push(w);
+            let tail = region_object_tail(src, word);
+            let layout = if word.tag() == TAG_CONS {
+                HeaderLayout {
+                    total_words: 2,
+                    traced_start: 0,
+                    traced_end: 2,
+                    marks_refc_bin: false,
+                }
+            } else {
+                decode_header_layout(tail[0].0).expect("valid source heap header")
+            };
+            let at = dst.alloc_young(layout.total_words);
+            dst.young[at..at + layout.total_words].copy_from_slice(&tail[..layout.total_words]);
+            if layout.marks_refc_bin {
+                let byte_len = RawWord::header_payload(tail[0].0);
+                let bin_id = tail[1].0 as u32;
+                let shared = src
+                    .bins
+                    .freeze_to_shared(bin_id, byte_len)
+                    .expect("valid source off-heap binary");
+                dst.young[at + 1] = RawWord(dst.bins.alloc_shared_arc(shared) as u64);
+                dst.note_refc_bin_young(byte_len);
+            } else if word.tag() != TAG_CONS
+                && layout.total_words == 2
+                && let Some((slot, generation)) = cold_handle_key(tail)
+            {
+                if word.ptr_space() == SPACE_LITERAL
+                    && let Some(carriers) = src.lit.cold_carriers_at(word.ptr_index())
+                {
+                    for cold in carriers {
+                        let id = cold.id();
+                        if id.slot_idx == slot && id.generation == generation {
+                            dst.cold.insert_clone(cold);
+                        }
+                    }
+                } else {
+                    for cold in src.cold.carriers(slot, generation) {
+                        dst.cold.insert_clone(cold);
+                    }
+                }
+            }
+            for offset in (layout.traced_start..layout.traced_end).rev() {
+                let child = dst.young[at + offset];
+                if child.is_direct_ptr() {
+                    pending.push((child, Some(at + offset)));
+                } else {
+                    debug_assert!(child.as_overflow_ref().is_none());
+                }
+            }
+            let copy = RawWord::direct(word.tag(), SPACE_YOUNG, at);
+            memo.insert(word, copy);
+            copy
+        };
+        if let Some(field) = field {
+            dst.young[field] = copy;
+        } else {
+            result = copy;
         }
+        current = pending.pop();
     }
-    let dst_idx = dst.alloc_young(layout.total_words);
-    dst.young[dst_idx..dst_idx + layout.total_words].copy_from_slice(&scratch_words);
-    let out = RawWord::direct(ptr_tag, SPACE_YOUNG, dst_idx);
-    memo.insert(word.0, out);
-    out
+    result
 }
 
-fn read_src_word(src: &RegionOwner, ptr: RawWord, offset: usize) -> RawWord {
-    let idx = ptr.ptr_index() + offset;
+fn region_object_tail(src: &RegionOwner, ptr: RawWord) -> &[RawWord] {
+    let idx = ptr.ptr_index();
     match ptr.ptr_space() {
-        SPACE_YOUNG => src.young[idx],
-        SPACE_OLD => src.old[idx],
-        SPACE_LITERAL => src.lit[idx],
+        SPACE_YOUNG => &src.young[idx..src.young_top],
+        SPACE_OLD => &src.old[idx..src.old_top],
+        SPACE_LITERAL => &src.lit[idx..],
         _ => unreachable!(),
     }
-}
-
-fn read_src_pair(src: &RegionOwner, ptr: RawWord) -> (RawWord, RawWord) {
-    (read_src_word(src, ptr, 0), read_src_word(src, ptr, 1))
 }
 
 #[cfg(test)]
@@ -3953,6 +4006,115 @@ mod tests {
     use dreamvm_core_word::{ATOM_OK, TAG_OVERFLOW};
     use std::collections::HashSet;
     use std::rc::Rc;
+
+    #[test]
+    fn promoting_shared_binary_wrappers_preserves_virtual_heap_charge() {
+        use crate::binary::{alloc_init_writable_raw, bs_append_bytes_raw};
+
+        let mut heap = RegionOwner::with_capacity(32, 32);
+        let (mut roots, _) = heap
+            .with_heap_mut(|heap| {
+                let empty = alloc_init_writable_raw(heap, 128);
+                let prefix = bs_append_bytes_raw(heap, empty, &[1; 40]).unwrap();
+                [prefix, RawWord::NIL]
+            })
+            .unwrap();
+        heap.collect_minor(&mut roots, None);
+        assert_eq!(heap.bin_vheap_young, 40);
+        roots[1] = heap
+            .with_heap_mut(|heap| bs_append_bytes_raw(heap, roots[0], &[2; 60]).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(heap.bin_vheap_young, 100);
+        heap.collect_minor(&mut roots, None);
+        assert_eq!((heap.bin_vheap_young, heap.bin_vheap_old), (100, 40));
+        heap.collect_minor(&mut roots, None);
+        assert_eq!(heap.bin_vheap_young, 0);
+        assert_eq!(heap.bin_vheap_old, 140);
+
+        heap.compact_into_old_for_snapshot(|visit| roots.iter_mut().for_each(visit))
+            .unwrap();
+        let restored = RegionOwner::from_snapshot_old_space(32, heap.old, heap.lit);
+        assert_eq!(restored.bin_vheap_old, 140);
+    }
+
+    #[test]
+    fn snapshot_refusal_leaves_live_roots_and_heap_in_place() {
+        let mut heap = RegionOwner::with_capacity(32, 32);
+        let (mut root, _) = heap
+            .with_heap_mut(|heap| {
+                heap.alloc_tuple2(RawWord::NIL, RawWord::NIL);
+                let bin = crate::binary::alloc_binary_raw(heap, b"data");
+                let context = crate::bs_match::bs_start_match_raw(heap, bin).unwrap();
+                heap.alloc_cons(context, RawWord::NIL)
+            })
+            .unwrap();
+        let before = (root, heap.young_used(), heap.gc_count);
+        assert!(
+            heap.compact_into_old_for_snapshot(|visit| visit(&mut root))
+                .is_err()
+        );
+        assert_eq!((root, heap.young_used(), heap.gc_count), before);
+        root = RawWord::NIL;
+        assert!(
+            heap.compact_into_old_for_snapshot(|visit| visit(&mut root))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn direct_copy_handles_deep_shared_terms_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let mut src = RegionOwner::with_capacity(20_003, 0);
+                let mut dst = RegionOwner::with_capacity(0, 0);
+                let mut list = RawWord::NIL;
+                for _ in 0..10_000 {
+                    list = src.try_alloc_cons(RawWord::small(1), list).unwrap();
+                }
+                let pair = src.try_alloc_tuple2(list, list).unwrap();
+                let copy = dst.copy_term_from(&mut src, pair);
+                let fields = &dst.young[copy.ptr_index() + 1..copy.ptr_index() + 3];
+                assert_eq!(fields[0], fields[1]);
+                assert_eq!(dst.young_used(), src.young_used());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn direct_copy_retains_the_custody_of_a_releasing_literal() {
+        use crate::cold_resources::{SharedColdResourceTable, cold_handle_header};
+
+        let table = SharedColdResourceTable::new();
+        let cold = table.alloc_resource(42u64);
+        let id = cold.id();
+        let pool = LiteralPool::new();
+        let block = pool.insert(2, Arc::from([cold]), |_, words| {
+            words.copy_from_slice(&[
+                cold_handle_header(id.kind, id.generation),
+                RawWord(id.slot_idx as u64),
+            ]);
+        });
+        let mut src = RegionOwner::with_capacity(0, 0);
+        let mut dst = RegionOwner::with_capacity(0, 0);
+        src.set_literals(pool.covering(block.version));
+        dst.set_literals(src.lit.clone());
+        let root = RawWord::direct(TAG_BOXED, SPACE_LITERAL, block.base);
+        assert_eq!(dst.copy_term_from(&mut src, root), root);
+        pool.retire(block.base);
+        assert!(pool.switch_area());
+        let copied = dst.copy_term_from(&mut src, root);
+        assert_eq!(copied.ptr_space(), SPACE_YOUNG);
+        assert!(!pool.switch_area());
+        src.set_literals(pool.snapshot());
+        dst.set_literals(pool.snapshot());
+        assert!(table.is_live(id));
+        dst.collect_full(&mut [], None, false);
+        assert!(!table.is_live(id));
+    }
 
     #[test]
     fn gc_cost_is_positive_monotonic_and_bounded() {
