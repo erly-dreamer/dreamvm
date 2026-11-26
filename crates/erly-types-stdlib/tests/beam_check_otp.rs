@@ -926,3 +926,73 @@ run(_) -> error.
         "a failing module that never carried a stamp must come back byte-identical"
     );
 }
+
+#[test]
+fn empty_domain_diagnostics_name_their_clause() {
+    let dir = TempDirGuard::new("empty_clauses");
+    let beam = compile_erlang(
+        &dir.0,
+        "empty_clauses.erl",
+        r#"
+-module(empty_clauses).
+-export([g/1]).
+-spec g(none()) -> ok;
+        (none()) -> ok.
+g(X) -> X.
+"#,
+    );
+    let summary = check_beam_modules(&[BeamModuleInput::new(Atom::known("empty_clauses"), &beam)])
+        .expect("check empty-domain spec");
+    let msgs: Vec<&str> = summary
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == SpecDiagnosticKind::EmptySpecDomain)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("clause 1 argument 1")),
+        "clause 1 diagnostic missing: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("clause 2 argument 1")),
+        "clause 2 diagnostic missing: {msgs:?}"
+    );
+}
+
+#[test]
+fn unresolved_remote_diagnostics_name_their_occurrence() {
+    let dir = TempDirGuard::new("remote_occurrence");
+    let beam = compile_erlang(
+        &dir.0,
+        "two_unresolved.erl",
+        r#"
+-module(two_unresolved).
+-export([h/1]).
+-spec h(unknown_mod:foo()) ->
+    unknown_mod:bar().
+h(X) -> X.
+"#,
+    );
+    let summary = check_beam_modules(&[BeamModuleInput::new(Atom::known("two_unresolved"), &beam)])
+        .expect("check unresolved remote types");
+    let mut msgs: Vec<&str> = summary
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == SpecDiagnosticKind::UnresolvedRemoteType)
+        .map(|d| d.message.as_str())
+        .collect();
+    msgs.sort_unstable();
+    assert_eq!(msgs.len(), 2, "both occurrences must be reported: {msgs:?}");
+    assert_ne!(
+        msgs[0], msgs[1],
+        "occurrences on different lines must be distinguishable: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("line 4")),
+        "argument occurrence position missing: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("line 5")),
+        "result occurrence position missing: {msgs:?}"
+    );
+}

@@ -379,7 +379,7 @@ fn analyze_and_check(
             }
 
             if let Some(lspec) = lowered.specs.get(&fref) {
-                for clause in &lspec.clauses {
+                for (clause_idx, clause) in lspec.clauses.iter().enumerate() {
                     for (idx, &arg_ty) in clause.args.iter().enumerate() {
                         if ops::is_empty_in(&ctx, arg_ty, Some(&m.module_ref)) {
                             diagnostics.push(SpecDiagnostic {
@@ -388,10 +388,11 @@ fn analyze_and_check(
                                 arity: *arity,
                                 kind: SpecDiagnosticKind::EmptySpecDomain,
                                 message: format!(
-                                    "{}:{}/{} argument {} has uninhabited spec type",
+                                    "{}:{}/{} clause {} argument {} has uninhabited spec type",
                                     m.module.as_str(),
                                     name.as_str(),
                                     arity,
+                                    clause_idx + 1,
                                     idx + 1
                                 ),
                             });
@@ -1042,7 +1043,10 @@ fn check_remote_types_in_expr(
             }
         },
         TypeExpr::Call {
-            module, name, args, ..
+            module,
+            name,
+            args,
+            anno,
         } => {
             for a in args {
                 check_remote_types_in_expr(
@@ -1096,20 +1100,28 @@ fn check_remote_types_in_expr(
                     } else {
                         String::new()
                     };
+                    let pos_note = if anno.line == 0 {
+                        String::new()
+                    } else if let Some(column) = anno.column {
+                        format!(" (line {}, column {})", anno.line, column)
+                    } else {
+                        format!(" (line {})", anno.line)
+                    };
                     diagnostics.push(SpecDiagnostic {
                         module: module_atom.clone(),
                         function: fn_name.clone(),
                         arity: fn_arity,
                         kind: SpecDiagnosticKind::UnresolvedRemoteType,
                         message: format!(
-                            "spec for {}:{}/{} references unresolved remote type {}:{}/{}{}",
+                            "spec for {}:{}/{} references unresolved remote type {}:{}/{}{}{}",
                             module_atom.as_str(),
                             fn_name.as_str(),
                             fn_arity,
                             remote_mod.as_str(),
                             name.as_str(),
                             args.len(),
-                            size_note
+                            size_note,
+                            pos_note
                         ),
                     });
                 }
