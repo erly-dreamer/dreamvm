@@ -3,7 +3,9 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use rustix::net::{AddressFamily, SocketAddrAny, SocketAddrUnix};
+#[cfg(unix)]
+use rustix::net::SocketAddrUnix;
+use rustix::net::{AddressFamily, SocketAddrAny};
 
 use super::term::Term;
 
@@ -59,18 +61,31 @@ pub(crate) enum Addr {
 }
 
 impl Addr {
-    /// The address for `bind`, `connect` or `sendto`; `None` for a path with
-    /// a NUL inside it.
+    /// The address for `bind`, `connect` or `sendto`; `None` for a local path
+    /// that the current target cannot represent (for example an embedded NUL,
+    /// an abstract name outside Linux/Android, or any local address on
+    /// non-Unix targets).
     pub(crate) fn os(&self) -> Option<SocketAddrAny> {
         match self {
             Self::Ip(addr) => Some((*addr).into()),
             Self::Local(path) => {
-                let unix = match path.split_first() {
-                    None => SocketAddrUnix::new_unnamed(),
-                    Some((0, name)) => SocketAddrUnix::new_abstract_name(name).ok()?,
-                    Some(_) => SocketAddrUnix::new(path.as_slice()).ok()?,
-                };
-                Some(unix.into())
+                #[cfg(unix)]
+                {
+                    let unix = match path.split_first() {
+                        None => SocketAddrUnix::new_unnamed(),
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        Some((0, name)) => SocketAddrUnix::new_abstract_name(name).ok()?,
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                        Some((0, _)) => return None,
+                        Some(_) => SocketAddrUnix::new(path.as_slice()).ok()?,
+                    };
+                    Some(unix.into())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    None
+                }
             }
         }
     }
@@ -137,9 +152,11 @@ pub(crate) fn decode(
         5 => {
             let (&len, path) = rest.split_first().ok_or("einval")?;
             let path = path.get(..usize::from(len)).ok_or("einval")?;
-            // A path needs one byte of `sun_path` for its NUL; an abstract
-            // name does not.
-            if path.len() + usize::from(path.first() != Some(&0)) > SUN_PATH_LEN {
+            // A path needs one byte of `sun_path` for its NUL; a Linux/Android
+            // abstract name does not.
+            let is_abstract =
+                cfg!(any(target_os = "linux", target_os = "android")) && path.first() == Some(&0);
+            if path.len() + usize::from(!is_abstract) > SUN_PATH_LEN {
                 return Err("einval");
             }
             // An empty path is the bare family, which `bind` autobinds.
@@ -193,6 +210,7 @@ pub(crate) fn from_sockaddr(bytes: &[u8]) -> Option<Addr> {
             let addr = SocketAddrV6::new(Ipv6Addr::from(ip), port()?, flow, scope);
             Some(Addr::Ip(addr.into()))
         }
+        #[cfg(unix)]
         libc::AF_UNIX => {
             // `inet_get_address`: the path runs to its first NUL within the
             // reported length, so a path that fills `sun_path` keeps all of
@@ -261,20 +279,33 @@ mod tests {
         out
     }
 
+    #[cfg(unix)]
     #[test]
     fn local_paths_abstract_names_and_the_unnamed_address_round_trip() {
-        for request in [&b"\x05\x04/tmp"[..], b"\x05\x03\x00ab", b"\x05\x00"] {
+        for request in [&b"\x05\x04/tmp"[..], b"\x05\x00"] {
             let (addr, used) = decode(Some(Family::Local), request).unwrap();
             assert_eq!(used, request.len());
             assert_eq!(encoded(&addr), request);
         }
-        let (abstract_name, _) = decode(None, b"\x05\x03\x00ab").unwrap();
-        let unix = SocketAddrUnix::try_from(abstract_name.os().unwrap()).unwrap();
-        assert_eq!(unix.abstract_name(), Some(&b"ab"[..]));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let request = b"\x05\x03\x00ab";
+            let (abstract_name, used) = decode(Some(Family::Local), request).unwrap();
+            assert_eq!(used, request.len());
+            assert_eq!(encoded(&abstract_name), request);
+            let unix = SocketAddrUnix::try_from(abstract_name.os().unwrap()).unwrap();
+            assert_eq!(unix.abstract_name(), Some(&b"ab"[..]));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert_eq!(
+            decode(Some(Family::Local), b"\x05\x03\x00ab").unwrap_err(),
+            "einval"
+        );
         // rustix cannot carry a path with a NUL inside it.
         assert_eq!(decode(None, b"\x05\x03a\x00b").unwrap_err(), "einval");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_local_path_must_leave_room_for_its_nul() {
         let request = |path: &[u8]| [&[5, path.len() as u8][..], path].concat();
@@ -285,14 +316,17 @@ mod tests {
             decode(None, &request(&[b'a'; SUN_PATH_LEN])).unwrap_err(),
             "einval"
         );
-        // An abstract name may fill it.
-        let mut name = [b'b'; SUN_PATH_LEN];
-        name[0] = 0;
-        let (addr, _) = decode(None, &request(&name)).unwrap();
-        assert_eq!(encoded(&addr), request(&name));
-        let mut name = [b'b'; SUN_PATH_LEN + 1];
-        name[0] = 0;
-        assert_eq!(decode(None, &request(&name)).unwrap_err(), "einval");
+        // An abstract name may fill it on Linux/Android.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut name = [b'b'; SUN_PATH_LEN];
+            name[0] = 0;
+            let (addr, _) = decode(None, &request(&name)).unwrap();
+            assert_eq!(encoded(&addr), request(&name));
+            let mut name = [b'b'; SUN_PATH_LEN + 1];
+            name[0] = 0;
+            assert_eq!(decode(None, &request(&name)).unwrap_err(), "einval");
+        }
         // The length byte promises more than the request holds.
         assert_eq!(decode(None, b"\x05\x04/tm").unwrap_err(), "einval");
         assert_eq!(decode(None, b"\x05").unwrap_err(), "einval");
@@ -353,26 +387,31 @@ mod tests {
         assert_eq!((v6.port(), v6.flowinfo(), v6.scope_id()), (8080, 5, 3));
 
         // A path ends at its first NUL; an abstract name keeps every byte.
-        let path = from_sockaddr(&sockaddr(libc::AF_UNIX, b"/s\0\0")).unwrap();
-        assert_eq!(encoded(&path), b"\x05\x02/s");
-        let name = from_sockaddr(&sockaddr(libc::AF_UNIX, b"\0a\0b")).unwrap();
-        assert_eq!(encoded(&name), b"\x05\x04\0a\0b");
-        let unnamed = from_sockaddr(&sockaddr(libc::AF_UNIX, b"")).unwrap();
-        assert_eq!(encoded(&unnamed), b"\x05\x00");
+        #[cfg(unix)]
+        {
+            let path = from_sockaddr(&sockaddr(libc::AF_UNIX, b"/s\0\0")).unwrap();
+            assert_eq!(encoded(&path), b"\x05\x02/s");
+            let name = from_sockaddr(&sockaddr(libc::AF_UNIX, b"\0a\0b")).unwrap();
+            assert_eq!(encoded(&name), b"\x05\x04\0a\0b");
+            let unnamed = from_sockaddr(&sockaddr(libc::AF_UNIX, b"")).unwrap();
+            assert_eq!(encoded(&unnamed), b"\x05\x00");
 
-        // A path that fills `sun_path` has no NUL of its own. Linux reports it
-        // with the NUL it stores one byte past `sun_path`; either way all 108
-        // bytes are the path, as `inet_get_address` reports them.
-        let full = [b'p'; SUN_PATH_LEN];
-        let reply = [&[5, SUN_PATH_LEN as u8][..], &full].concat();
-        for reported in [[&full[..], b"\0"].concat(), full.to_vec()] {
-            let path = from_sockaddr(&sockaddr(libc::AF_UNIX, &reported)).unwrap();
-            assert_eq!(path, Addr::Local(full.to_vec()));
-            assert_eq!(encoded(&path), reply);
+            // A path that fills `sun_path` has no NUL of its own. Linux reports it
+            // with the NUL it stores one byte past `sun_path`; either way all 108
+            // bytes are the path, as `inet_get_address` reports them.
+            let full = [b'p'; SUN_PATH_LEN];
+            let reply = [&[5, SUN_PATH_LEN as u8][..], &full].concat();
+            for reported in [[&full[..], b"\0"].concat(), full.to_vec()] {
+                let path = from_sockaddr(&sockaddr(libc::AF_UNIX, &reported)).unwrap();
+                assert_eq!(path, Addr::Local(full.to_vec()));
+                assert_eq!(encoded(&path), reply);
+            }
         }
 
         assert!(from_sockaddr(&sockaddr(libc::AF_INET, &[0, 80, 10])).is_none());
+        #[cfg(target_os = "linux")]
         assert!(from_sockaddr(&sockaddr(libc::AF_PACKET, &[0; 12])).is_none());
+        assert!(from_sockaddr(&sockaddr(0x7fff, &[0; 12])).is_none());
         assert!(from_sockaddr(&[2]).is_none());
     }
 

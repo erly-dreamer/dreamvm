@@ -199,14 +199,29 @@ pub fn del_dir(path: &Path) -> Result<(), PosixError> {
     Err(posix)
 }
 
-/// `true` if `path` resolves to the current working directory, by comparing the
-/// `(device, inode)` identity of `path` and `.` -- the test OTP's
-/// `efile_del_dir` performs before downgrading `EEXIST` to `EINVAL`.
+/// `true` if `path` resolves to the current working directory.
+///
+/// On Unix, compares the `(device, inode)` identity of `path` and `.` -- the
+/// test OTP's `efile_del_dir` performs before downgrading `EEXIST` to
+/// `EINVAL`. On non-Unix targets, compares canonicalized paths.
 fn is_cwd(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(path), std::fs::metadata(".")) {
-        (Ok(p), Ok(cwd)) => p.dev() == cwd.dev() && p.ino() == cwd.ino(),
-        _ => false,
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(path), std::fs::metadata(".")) {
+            (Ok(p), Ok(cwd)) => p.dev() == cwd.dev() && p.ino() == cwd.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (
+            std::fs::canonicalize(path),
+            std::env::current_dir().and_then(std::fs::canonicalize),
+        ) {
+            (Ok(p), Ok(cwd)) => p == cwd,
+            _ => false,
+        }
     }
 }
 
