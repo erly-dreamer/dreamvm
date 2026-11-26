@@ -1381,7 +1381,7 @@ async fn same_receiver_300k_reply_precedes_regname_monitor_down_and_exit2() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn per_node_session_tickets_and_resumed_psk_server_pin_verification() {
+async fn per_node_session_ticket_insertions_reported_resumption_and_pin_verification() {
     let dir = tempfile::tempdir().unwrap();
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let mut ca_params = CertificateParams::new(vec![]).unwrap();
@@ -1487,10 +1487,18 @@ async fn per_node_session_tickets_and_resumed_psk_server_pin_verification() {
     c3.close().await.unwrap();
     s3.close().await.unwrap();
 
-    assert!(endpoint.session_tickets_stored_for(&n1_id.node_name) > 0);
-    assert!(endpoint.session_tickets_stored_for(&n3_id.node_name) > 0);
+    assert!(
+        endpoint.session_tickets_stored_for(&n1_id.node_name) > 0,
+        "ticket insertion recorded for n1@127.0.0.1"
+    );
+    assert!(
+        endpoint.session_tickets_stored_for(&n3_id.node_name) > 0,
+        "ticket insertion recorded for n3@127.0.0.1"
+    );
 
-    // Reconnect to BOTH `n1@127.0.0.1` and `n3@127.0.0.1` — both must resume!
+    // Reconnect to BOTH `n1@127.0.0.1` and `n3@127.0.0.1` — both connections
+    // must REPORT resumed sessions (the wrapper's inference from ticket
+    // retrieval; the insertion counters above only prove ticket storage).
     let a1_res = tokio::spawn(async move {
         let s = n1_listener.accept().await.unwrap();
         (n1_listener, s)
@@ -1501,7 +1509,8 @@ async fn per_node_session_tickets_and_resumed_psk_server_pin_verification() {
         .unwrap();
     assert!(
         c1_res.is_session_resumed(),
-        "n1@127.0.0.1 ticket must survive dialing n3@127.0.0.1"
+        "n1@127.0.0.1 reconnect must report a resumed session after dialing \
+         n3@127.0.0.1 (per-node ticket stores do not thrash)"
     );
     let (mut n1_listener, s1_res) = a1_res.await.unwrap();
     c1_res.close().await.unwrap();
@@ -1539,7 +1548,7 @@ async fn per_node_session_tickets_and_resumed_psk_server_pin_verification() {
         .unwrap();
     assert!(
         c3_res.is_session_resumed(),
-        "n3@127.0.0.1 ticket must also resume cleanly"
+        "n3@127.0.0.1 reconnect must also report a resumed session"
     );
     let s3_res = a3_res.await.unwrap();
     c3_res.close().await.unwrap();
@@ -1564,9 +1573,10 @@ async fn per_node_session_tickets_and_resumed_psk_server_pin_verification() {
     let imp_addr = impersonator_listener.local_addr();
     let target_n2 = NodeName::parse("n2@n2.cluster.local").unwrap();
 
-    // First: seed a genuine TLS 1.3 PSK ticket in `endpoint`'s `n2@n2.cluster.local`
-    // store using a pin-disabled client config (`SNI = n1.cluster.local`), so the
-    // subsequent pinned reconnect genuinely exercises PSK resumption!
+    // First: seed a TLS 1.3 session ticket in `endpoint`'s
+    // `n2@n2.cluster.local` store using a pin-disabled client config
+    // (`SNI = n1.cluster.local`), so the subsequent pinned reconnect has a
+    // cached ticket available for resumption.
     let unpinned_cli_tls = cli_tls.clone().with_node_name_pin(false);
     let mut unpinned_opts = QuicConnectOptions::from_dist_tls(&unpinned_cli_tls).unwrap();
     unpinned_opts.tls.server_name_override =
@@ -1591,10 +1601,13 @@ async fn per_node_session_tickets_and_resumed_psk_server_pin_verification() {
     );
 
     // Second: reconnect to `n2@n2.cluster.local` WITH `ServerSidePinVerifier`
-    // enabled! Even though `rustls` resumes the cached PSK session (`0-RTT` / `1-RTT`),
-    // `verify_resumed_server_cert` re-checks `ServerSidePinVerifier` against
-    // `quinn_conn.peer_identity()` (`SAN = [127.0.0.1, n1.cluster.local]`) and
-    // rejects it with `QuicDistError::TlsCertVerification`!
+    // enabled. The typed rejection does not identify the TLS stage, and this
+    // assertion does not prove the resumed-session certificate path ran:
+    // both the initiator's normal certificate verification and the explicit
+    // resumed-session re-check (`verify_resumed_server_cert`) report
+    // `QuicDistError::TlsCertVerification`. The fixture establishes that
+    // certificate rejection still occurs when prior ticket activity exists
+    // for this peer.
     let mut pinned_opts = QuicConnectOptions::from_dist_tls(&cli_tls).unwrap();
     pinned_opts.tls.server_name_override =
         Some(rustls::pki_types::ServerName::try_from("n1.cluster.local".to_owned()).unwrap());
@@ -1605,11 +1618,11 @@ async fn per_node_session_tickets_and_resumed_psk_server_pin_verification() {
     let err = endpoint
         .connect_at(imp_addr, &cli_id, &target_n2, "cookie", &pinned_opts)
         .await
-        .expect_err("resumed PSK session with mismatched SAN must be rejected");
+        .expect_err("pinned reconnect with prior ticket activity must be rejected");
     let _ = imp_accept2.await;
     assert!(
         matches!(err, QuicDistError::TlsCertVerification(_)),
-        "expected TlsCertVerification on resumed PSK session, got {err:?}"
+        "expected TlsCertVerification, got {err:?}"
     );
 }
 
