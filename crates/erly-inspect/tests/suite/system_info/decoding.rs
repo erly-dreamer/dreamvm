@@ -1113,9 +1113,11 @@ fn nodes_with_info_connection_id_undefined() {
 
 #[test]
 fn nodes_with_info_connection_id_bigint_within_i64() {
-    // ERTS uses Uint32 for connection_id (per erl_node_tables.h:141).
-    // Values above i32::MAX (2_147_483_648..=4_294_967_295) encode as
-    // BigInt on the wire. The decoder must still accept them.
+    // The decoder deliberately accepts any integer that fits i64: a
+    // superset of what the pinned producers emit and of OTP's public
+    // `integer()` spec, so non-OTP or forward-compatible peers still
+    // decode. 2_147_483_648 (above i32::MAX) arrives as BigInt on the
+    // wire; the decoder must accept it without narrowing the domain.
     let big = erly_etf::BigInt {
         sign: erly_etf::Sign::Positive,
         digits: vec![0x00, 0x00, 0x00, 0x80], // 0x80000000 = 2_147_483_648
@@ -1138,11 +1140,12 @@ fn nodes_with_info_connection_id_bigint_within_i64() {
 }
 
 #[test]
-fn nodes_with_info_connection_id_key_absent() {
-    // opts.connection_id requested but the BIF omitted the key from
-    // the map (e.g. the node entry has no info for it).
+fn nodes_with_info_requested_connection_id_key_absent_is_an_error() {
+    // The pinned producers insert every requested key into every row.
+    // A requested-but-absent key is a malformed reply, not OTP's
+    // explicit `undefined` value, so it surfaces as a decode error.
     let reply = nodes_with_info_reply(vec![("peer@127.0.0.1", vec![])]);
-    let infos = parse_nodes_with_info_reply(
+    let err = parse_nodes_with_info_reply(
         reply,
         &NodeFilter::Connected,
         &NodesInfoOptions {
@@ -1151,9 +1154,123 @@ fn nodes_with_info_connection_id_key_absent() {
         },
         NODES,
     )
+    .expect_err("requested connection_id must be present");
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn nodes_with_info_unrequested_connection_id_absent_still_decodes() {
+    // Without the request flag, projection ignores the map entirely.
+    let reply = nodes_with_info_reply(vec![("peer@127.0.0.1", vec![])]);
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: false,
+            node_type: false,
+        },
+        NODES,
+    )
     .unwrap();
-    // Key absent collapses to Some(None) per the current shape.
-    assert_eq!(infos[0].connection_id, Some(None));
+    assert_eq!(infos[0].connection_id, None);
+    assert_eq!(infos[0].node_type, None);
+}
+
+#[test]
+fn nodes_with_info_requested_node_type_key_absent_is_an_error() {
+    let reply = nodes_with_info_reply(vec![("peer@127.0.0.1", vec![])]);
+    let err = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: false,
+            node_type: true,
+        },
+        NODES,
+    )
+    .expect_err("requested node_type must be present");
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn nodes_with_info_requested_node_type_non_atom_is_an_error() {
+    let reply = nodes_with_info_reply(vec![("peer@127.0.0.1", vec![("node_type", uint(3))])]);
+    let err = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: false,
+            node_type: true,
+        },
+        NODES,
+    )
+    .expect_err("requested node_type must be an atom");
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn nodes_with_info_non_map_metadata_slot_is_an_error() {
+    // OTP's map-option route always builds the metadata slot as a map,
+    // even when no fields were requested. A non-map carrier is a
+    // malformed reply and must be rejected before projection.
+    let reply = Term::List {
+        elements: vec![Term::Tuple(vec![
+            atom_term("peer@127.0.0.1"),
+            atom_term("not_a_map"),
+        ])],
+        tail: Box::new(Term::Nil),
+    };
+    for opts in [
+        NodesInfoOptions::default(),
+        NodesInfoOptions {
+            connection_id: true,
+            node_type: true,
+        },
+    ] {
+        let err = parse_nodes_with_info_reply(reply.clone(), &NodeFilter::Connected, &opts, NODES)
+            .expect_err("non-map metadata slot");
+        assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+    }
+}
+
+#[test]
+fn nodes_reply_with_improper_tail_is_unexpected() {
+    let reply = Term::List {
+        elements: vec![atom_term("peer@127.0.0.1")],
+        tail: Box::new(atom_term("improper_tail")),
+    };
+    let err = parse_nodes_reply(reply.clone(), NODES).expect_err("improper nodes tail");
+    let SystemInfoError::UnexpectedReply { term, .. } = err else {
+        panic!("expected UnexpectedReply");
+    };
+    // The error carries the malformed reply as received, tail included.
+    assert_eq!(*term, reply);
+}
+
+#[test]
+fn nodes_with_info_reply_with_improper_tail_is_unexpected() {
+    let mut reply = nodes_with_info_reply(vec![(
+        "peer@127.0.0.1",
+        vec![("connection_id", uint(13_892_108))],
+    )]);
+    let Term::List { tail, .. } = &mut reply else {
+        panic!("expected list reply");
+    };
+    **tail = atom_term("improper_tail");
+    let err = parse_nodes_with_info_reply(
+        reply.clone(),
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: true,
+            node_type: false,
+        },
+        NODES,
+    )
+    .expect_err("improper nodes-with-info tail");
+    let SystemInfoError::UnexpectedReply { term, .. } = err else {
+        panic!("expected UnexpectedReply");
+    };
+    assert_eq!(*term, reply);
 }
 
 #[test]

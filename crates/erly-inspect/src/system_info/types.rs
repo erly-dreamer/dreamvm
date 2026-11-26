@@ -505,15 +505,22 @@ pub enum NodeTypeInfo {
 /// A node entry from `nodes_with_info`.
 ///
 /// `connection_id` and `node_type` are `Option<Option<_>>` because each
-/// may be absent from the map (not requested via `NodesInfoOptions`) or
-/// present but `undefined` (the BIF returns `undefined` for disconnected
-/// nodes' connection IDs).
+/// may be absent from the query (`None`: not requested via
+/// `NodesInfoOptions`) or present but `undefined` (`Some(None)`: the BIF
+/// returns `undefined` for the local node and for known or pending
+/// disconnected entries' connection IDs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeInfo {
     /// The node name.
     pub name: NodeName,
     /// Connection ID from the dist layer.
     /// `None` = not requested; `Some(None)` = BIF returned `undefined`.
+    ///
+    /// The decoder accepts any integer that fits `i64`. That is a
+    /// deliberate superset of what the pinned OTP producers emit
+    /// (positive integers in a fixed-width storage range, with the
+    /// public spec declaring only `integer()`), so non-OTP or
+    /// forward-compatible peers still decode.
     pub connection_id: Option<Option<i64>>,
     /// Node type classification.
     /// `None` = not requested.

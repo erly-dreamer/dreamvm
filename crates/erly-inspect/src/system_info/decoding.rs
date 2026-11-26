@@ -419,7 +419,8 @@ pub fn parse_system_info_reply(
             Ok(SystemInfoValue::Snifs(snifs))
         }
 
-        // sequential_tracer: {sequential_tracer, false | pid() | port()}
+        // sequential_tracer:
+        // {sequential_tracer, false | pid() | port() | {module(), term()}}
         SystemInfoKey::SequentialTracer => {
             let fields = expect_tuple_ref(&term, 2, ErrorKey::SystemInfo(key.clone()), call)?;
             let label = expect_atom_str(&fields[0], ErrorKey::SystemInfo(key.clone()), call)?;
@@ -1127,7 +1128,10 @@ pub fn parse_memory_one_reply(
 
 /// Parse the reply from `erlang:nodes/0` or `erlang:nodes(Filter)`.
 ///
-/// Returns a list of `NodeName` values.
+/// Returns a list of `NodeName` values. The reply must be a proper
+/// list: the pinned OTP producers cons node atoms onto `nil`, so a
+/// nonempty terminal tail is a malformed reply and is rejected rather
+/// than silently dropped.
 pub fn parse_nodes_reply(
     mut term: Term,
     call: &'static str,
@@ -1140,18 +1144,21 @@ pub fn parse_nodes_reply(
     }
     match &term {
         Term::Nil => return Ok(Vec::new()),
-        Term::List { .. } => {}
-        _ => {
+        Term::List { tail, .. } if matches!(tail.as_ref(), Term::Nil) => {}
+        // The pinned OTP producers cons node atoms onto `nil`, so the
+        // reply must be a proper list. Report the reply as received,
+        // malformed tail included, rather than silently dropping it.
+        other => {
             return Err(SystemInfoError::UnexpectedReply {
                 call,
-                term: Box::new(term),
+                term: Box::new(other.clone()),
             });
         }
     }
-    let elements: Vec<Term> = match &mut term {
-        Term::List { elements, .. } => std::mem::take(elements),
-        _ => unreachable!(),
+    let Term::List { elements, .. } = &mut term else {
+        unreachable!("validated proper list above");
     };
+    let elements: Vec<Term> = std::mem::take(elements);
     let mut names = Vec::with_capacity(elements.len());
     for e in &elements {
         let a = match e {
@@ -1180,6 +1187,15 @@ pub fn parse_nodes_reply(
 
 /// Parse the reply from `erlang:nodes(Filters, Opts)` -- a list of
 /// `{NodeName, #{connection_id => _, node_type => _}}` pairs.
+///
+/// Like `parse_nodes_reply`, the reply must be a proper list; a
+/// nonempty terminal tail is rejected. OTP builds the metadata slot
+/// as a map for every requested (and, for the map-option route, every
+/// emitted) row, so the map carrier is validated independently of
+/// which fields the caller asked the projection to populate. A
+/// requested field that the map omits, or that carries a value of the
+/// wrong type, is a decode error: the pinned producers insert every
+/// requested key into every row.
 pub fn parse_nodes_with_info_reply(
     mut term: Term,
     _filter: &NodeFilter,
@@ -1194,18 +1210,20 @@ pub fn parse_nodes_with_info_reply(
     }
     match &term {
         Term::Nil => return Ok(Vec::new()),
-        Term::List { .. } => {}
-        _ => {
+        Term::List { tail, .. } if matches!(tail.as_ref(), Term::Nil) => {}
+        // Like `parse_nodes_reply`, the reply must be a proper list;
+        // report the reply as received rather than dropping its tail.
+        other => {
             return Err(SystemInfoError::UnexpectedReply {
                 call,
-                term: Box::new(term),
+                term: Box::new(other.clone()),
             });
         }
     }
-    let elements: Vec<Term> = match &mut term {
-        Term::List { elements, .. } => std::mem::take(elements),
-        _ => unreachable!(),
+    let Term::List { elements, .. } = &mut term else {
+        unreachable!("validated proper list above");
     };
+    let elements: Vec<Term> = std::mem::take(elements);
     let mut result = Vec::with_capacity(elements.len());
     for e in elements {
         if !matches!(&e, Term::Tuple(t) if t.len() == 2) {
@@ -1238,40 +1256,53 @@ pub fn parse_nodes_with_info_reply(
             }
         };
         let info_map = &tup[1];
+        if !matches!(info_map, Term::Map(_)) {
+            return Err(SystemInfoError::DecodeKey {
+                call,
+                key: ErrorKey::Nodes,
+                got: describe_term(info_map),
+            });
+        }
+        let missing_key = || SystemInfoError::DecodeKey {
+            call,
+            key: ErrorKey::Nodes,
+            got: describe_term(info_map),
+        };
         let connection_id = if opts.connection_id {
-            let v = map_get(info_map, "connection_id");
+            let v = map_get(info_map, "connection_id").ok_or_else(missing_key)?;
             Some(match v {
-                Some(Term::Atom(a)) if a.as_str() == "undefined" => None,
-                Some(t) => {
+                Term::Atom(a) if a.as_str() == "undefined" => None,
+                t => {
                     let n = expect_integer(t, ErrorKey::Nodes, call)?;
                     Some(n)
                 }
-                None => None,
             })
         } else {
             None
         };
         let node_type = if opts.node_type {
-            let v = map_get(info_map, "node_type");
-            match v {
-                Some(Term::Atom(a)) => {
-                    let nt = match a.as_str() {
-                        "visible" => NodeTypeInfo::Visible,
-                        "hidden" => NodeTypeInfo::Hidden,
-                        "this" => NodeTypeInfo::This,
-                        "known" => NodeTypeInfo::Known,
-                        other => {
-                            return Err(SystemInfoError::DecodeKey {
-                                call,
-                                key: ErrorKey::Nodes,
-                                got: TermDescription::Atom(other.to_owned()),
-                            });
-                        }
-                    };
-                    Some(nt)
+            let v = map_get(info_map, "node_type").ok_or_else(missing_key)?;
+            let Term::Atom(a) = v else {
+                return Err(SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::Nodes,
+                    got: describe_term(v),
+                });
+            };
+            let nt = match a.as_str() {
+                "visible" => NodeTypeInfo::Visible,
+                "hidden" => NodeTypeInfo::Hidden,
+                "this" => NodeTypeInfo::This,
+                "known" => NodeTypeInfo::Known,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::Nodes,
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
                 }
-                _ => None,
-            }
+            };
+            Some(nt)
         } else {
             None
         };
@@ -1464,11 +1495,8 @@ fn expect_integer(t: &Term, key: ErrorKey, call: &'static str) -> Result<i64, Sy
     match t {
         Term::SmallInteger(n) => Ok(*n as i64),
         Term::Integer(n) => Ok(*n as i64),
-        // BigInts are surfaced for values outside i32 range. ERTS-internal
-        // u32 values like `nodes/2`'s `connection_id` (per
-        // `erts/emulator/beam/erl_node_tables.h:141`, `Uint32`) encode as
-        // BigInt when the magnitude exceeds i32::MAX. Try to fit in i64;
-        // surface as DecodeKey if the value is too large.
+        // ETF integers wider than i32 arrive as BigInt. Accept anything
+        // that fits i64; surface as DecodeKey if the value is too large.
         Term::BigInt(b) => bigint_to_i64(b).ok_or_else(|| SystemInfoError::DecodeKey {
             call,
             key: key.clone(),
@@ -1537,6 +1565,12 @@ fn decode_string(t: &Term, key: ErrorKey, call: &'static str) -> Result<String, 
 
 /// Look up a key in an Erlang map term. Returns `None` if the map doesn't
 /// contain the key or if the term is not a map.
+///
+/// Precondition: callers project reply maps whose producers emit each
+/// recognized key at most once, and ETF decoding rejects duplicate map
+/// keys, so the first match is the only match. For a directly
+/// constructed `Term::Map` carrying repeated keys, the first matching
+/// entry wins.
 fn map_get<'a>(term: &'a Term, key: &str) -> Option<&'a Term> {
     match term {
         Term::Map(pairs) => {
