@@ -117,9 +117,12 @@
 //!
 //! At most one [`TraceSession`] may be alive per `TraceClient` at a
 //! time; the `&mut self` borrow on [`TraceClient::trace`] enforces
-//! this at compile time. The remote node's `dbg` state is global, so
-//! concurrent traces against the same peer must use separate
-//! `TraceClient` instances on separate connections.
+//! this at compile time. That borrow is a client-side guarantee only:
+//! the peer's default `dbg` tracer is node-global, and a second
+//! `dbg:tracer` install on the same peer refuses with
+//! `{error, already_started}` while one is installed, regardless of
+//! which connection owns it. Concurrent traces against one peer need
+//! dbg's explicit named sessions, which these clients do not expose.
 mod error;
 mod limits;
 mod recipe;

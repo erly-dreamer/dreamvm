@@ -109,9 +109,12 @@
 //!
 //! At most one [`TraceTokioSession`] may be alive per [`TraceTokioClient`]
 //! at a time; the `&mut self` borrow on [`TraceTokioClient::trace`]
-//! enforces this at compile time. The remote node's `dbg` state is
-//! global, so concurrent traces against the same peer must use separate
-//! clients on separate connections.
+//! enforces this at compile time. That borrow is a client-side guarantee
+//! only: the peer's default `dbg` tracer is node-global, and a second
+//! `dbg:tracer` install on the same peer refuses with
+//! `{error, already_started}` while one is installed, regardless of
+//! which connection owns it. Concurrent traces against one peer need
+//! dbg's explicit named sessions, which these clients do not expose.
 //!
 //! The session enforces the recipe's `max_events` and `max_duration`
 //! limits while the caller drives it through

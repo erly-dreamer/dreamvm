@@ -133,8 +133,11 @@ impl<A: Adapter> TraceClient<A> {
         self.rpc_timeout = timeout;
     }
 
-    /// Explicit close. Equivalent to letting `TraceClient` drop;
-    /// surfaced for symmetry with `erly-erldist-blocking::DistConnection`.
+    /// Explicit close. Equivalent to letting `TraceClient` drop; surfaced
+    /// for symmetry with the adapter's own `close`. The default
+    /// [`DistConnection`] destructor flushes pending writes and shuts the
+    /// dist socket down while ignoring errors; use the connection's own
+    /// `close` when the flush/shutdown result matters.
     pub fn close(self) {
         // Drop ordering on `self` runs the adapter's Drop
         // (`DistConnection::drop` performs the dist socket
