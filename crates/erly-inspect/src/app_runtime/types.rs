@@ -109,7 +109,13 @@ pub struct ApplicationEntry {
 /// An integer or the atom `infinity`.
 ///
 /// Used for `max_p` and `max_t` application spec keys, where the OTP spec
-/// permits a positive integer or the literal atom `infinity`.
+/// permits a positive integer or the literal atom `infinity`
+/// (`application.erl:88-93`). OTP stores the value verbatim with no width
+/// check; the decoder surfaces the controller's value, so [`Integer`]
+/// carries an `i64` bound: a finite reply outside that range surfaces a
+/// typed `DecodeKey` error for the key rather than a truncated value.
+///
+/// [`Integer`]: IntegerOrInfinity::Integer
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegerOrInfinity {
     /// A finite integer value.
@@ -187,6 +193,11 @@ pub enum ApplicationKeyValue {
 ///
 /// Every well-known key surfaces as a typed `Option`; the long tail goes into
 /// `other`. All fields are `Option` or `Vec` so `Default` is derivable.
+///
+/// OTP's controller returns one row per named key
+/// (`application_controller.erl:426-442`). If a peer repeats a known key,
+/// the last accepted value wins; extension entries are never deduplicated
+/// and keep every occurrence in `other`.
 ///
 /// `mod_callback` and `start_phases` carry `Option<Option<...>>`: the outer
 /// `Option` distinguishes "key not present in the reply" from the inner

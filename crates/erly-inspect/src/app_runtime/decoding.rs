@@ -12,7 +12,7 @@
 
 use crate::deps::erly_rpc::is_badrpc;
 use erly_etf::{
-    Term, decode_string, describe_term, expect_atom, expect_list_ref, expect_tuple_ref, term_to_u64,
+    Term, decode_string, describe_term, expect_atom, expect_list_ref, expect_tuple_ref, term_to_i64,
 };
 use erly_symbols::Atom;
 
@@ -166,7 +166,8 @@ pub fn parse_get_all_env_reply(
 /// outer `{ok, [...]}` envelope is malformed, or with `GetAllKey(key)` when a
 /// specific spec key's value does not decode. Unknown keys (vendor-specific,
 /// OTP-version drift) are preserved in [`AppKeys::other`] rather than
-/// rejected.
+/// rejected. A repeated known key takes its last accepted value (OTP's own
+/// controller emits each key once; see [`AppKeys`]).
 ///
 /// Reference: `lib/kernel/src/application.erl::get_all_key/1` spec,
 /// lines 996-1002.
@@ -629,6 +630,14 @@ fn decode_atom_list(
 }
 
 /// Decode `integer() | infinity`.
+///
+/// All three integer wire shapes decode through the same signed
+/// conversion: a value that fits `i64` (either sign) surfaces as
+/// [`IntegerOrInfinity::Integer`], and a wider value fails with the
+/// typed `DecodeKey` error for the key. OTP stores `maxP` / `maxT` from
+/// the resource options verbatim, so the decoder returns what the
+/// controller returns; the `i64` storage bound is documented on
+/// [`IntegerOrInfinity`].
 fn decode_integer_or_infinity(
     t: &Term,
     key: ErrorKey,
@@ -636,21 +645,12 @@ fn decode_integer_or_infinity(
 ) -> Result<IntegerOrInfinity, AppRuntimeError> {
     match t {
         Term::Atom(a) if a.as_str() == "infinity" => Ok(IntegerOrInfinity::Infinity),
-        Term::SmallInteger(n) => Ok(IntegerOrInfinity::Integer(*n as i64)),
-        Term::Integer(n) => Ok(IntegerOrInfinity::Integer(*n as i64)),
-        Term::BigInt(_) => {
-            // A positive BigInt that fits in i64 is a valid pos_integer()
-            // for maxP / maxT (e.g. 3_000_000_000 arrives as BigInt since it
-            // exceeds i32::MAX). term_to_u64 returns None for negative values
-            // or values exceeding u64::MAX; i64::try_from guards the upper
-            // half of the u64 range that i64 cannot represent.
-            let n = term_to_u64(t)
-                .and_then(|u| i64::try_from(u).ok())
-                .ok_or_else(|| AppRuntimeError::DecodeKey {
-                    call,
-                    key: key.clone(),
-                    got: describe_term(t),
-                })?;
+        Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_) => {
+            let n = term_to_i64(t).ok_or_else(|| AppRuntimeError::DecodeKey {
+                call,
+                key: key.clone(),
+                got: describe_term(t),
+            })?;
             Ok(IntegerOrInfinity::Integer(n))
         }
         other => Err(AppRuntimeError::DecodeKey {
@@ -696,8 +696,10 @@ fn decode_env_proplist(
 
 /// Decode the `mod` spec key: `[] | {atom(), term()}`.
 ///
-/// `[]` (Nil) -> `None` (library application).
-/// `{Module, StartArgs}` -> `Some(ModCallback)`.
+/// `[]` (the empty proper list, in either its decoded `Nil` form or its
+/// directly-constructed `List { elements: [], tail: Nil }` form) ->
+/// `None` (library application). `{Module, StartArgs}` ->
+/// `Some(ModCallback)`.
 ///
 /// `StartArgs` is typed as `term()` per `application.erl:88-93` and stored
 /// verbatim by `application_controller.erl:make_appl_i/1` with no list
@@ -707,7 +709,10 @@ fn decode_mod_callback(
     key: ErrorKey,
     call: &'static str,
 ) -> Result<Option<ModCallback>, AppRuntimeError> {
-    if matches!(t, Term::Nil) {
+    // Semantic empty-list recognition: over the wire `[]` decodes to `Nil`,
+    // but the public parsers also accept directly-constructed `Term`
+    // values, where an empty proper list is a distinct constructible shape.
+    if expect_list_ref(&t).is_ok_and(|elems| elems.is_empty()) {
         return Ok(None);
     }
     expect_tuple_ref(&t, 2).map_err(|got| AppRuntimeError::DecodeKey {
@@ -1260,5 +1265,94 @@ mod tests {
             matches!(result, Err(AppRuntimeError::UnexpectedReply { .. })),
             "{result:?}"
         );
+    }
+
+    // ---- decode_integer_or_infinity: uniform signed conversion ----
+
+    fn bigint_term(sign: erly_etf::Sign, value: u64) -> Term {
+        let digits = value.to_le_bytes().to_vec();
+        Term::BigInt(erly_etf::BigInt { sign, digits })
+    }
+
+    fn max_t_get_key(value: Term) -> ApplicationKeyValue {
+        let reply = Term::Tuple(vec![atom_term("ok"), value]);
+        parse_get_key_reply(reply, ApplicationKey::MaxT, "application:get_key")
+            .expect("expected Ok reply envelope")
+            .expect("expected a present key")
+    }
+
+    /// The same negative value decodes identically regardless of which
+    /// integer variant carried it. OTP stores `maxT` verbatim, so the
+    /// decoder returns what the controller returns; sign handling must not
+    /// depend on the wire encoding.
+    #[test]
+    fn decode_integer_or_infinity_sign_policy_is_variant_independent() {
+        let expected = ApplicationKeyValue::IntegerOrInfinity(IntegerOrInfinity::Integer(-5));
+
+        let as_integer = max_t_get_key(Term::Integer(-5));
+        assert_eq!(as_integer, expected);
+
+        let as_bigint = max_t_get_key(bigint_term(erly_etf::Sign::Negative, 5));
+        assert_eq!(as_bigint, expected);
+    }
+
+    /// A finite value wider than the `i64` storage bound fails with the
+    /// typed DecodeKey error for the key rather than truncating.
+    #[test]
+    fn decode_integer_or_infinity_rejects_values_beyond_i64() {
+        let term = bigint_term(erly_etf::Sign::Positive, (i64::MAX as u64) + 1);
+        let result = parse_get_key_reply(
+            Term::Tuple(vec![atom_term("ok"), term]),
+            ApplicationKey::MaxT,
+            "application:get_key",
+        );
+        assert!(
+            matches!(
+                result,
+                Err(AppRuntimeError::DecodeKey {
+                    key: ErrorKey::GetKey(ApplicationKey::MaxT),
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    // ---- decode_mod_callback: semantic empty-list recognition ----
+
+    /// The public parsers accept directly-constructed `Term` values, where
+    /// an empty proper list is a distinct constructible shape from the
+    /// decoded `Nil`; both spell the library application's `{mod, []}`.
+    #[test]
+    fn get_key_mod_accepts_constructed_empty_proper_list() {
+        let constructed_empty = Term::List {
+            elements: vec![],
+            tail: Box::new(Term::Nil),
+        };
+        let reply = Term::Tuple(vec![atom_term("ok"), constructed_empty]);
+        let decoded = parse_get_key_reply(reply, ApplicationKey::Mod, "application:get_key")
+            .expect("expected Ok reply envelope")
+            .expect("expected a present key");
+        assert_eq!(decoded, ApplicationKeyValue::Mod(None));
+    }
+
+    // ---- parse_get_all_key_reply: repeated known key policy ----
+
+    /// OTP's controller emits each named key once; when a peer repeats one,
+    /// the last accepted value wins (documented on `AppKeys`).
+    #[test]
+    fn get_all_key_repeated_known_key_takes_last_value() {
+        let entries = Term::List {
+            elements: vec![
+                Term::Tuple(vec![atom_term("vsn"), Term::Binary(b"1.0.0".to_vec())]),
+                Term::Tuple(vec![atom_term("vsn"), Term::Binary(b"2.0.0".to_vec())]),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        let reply = Term::Tuple(vec![atom_term("ok"), entries]);
+        let keys = parse_get_all_key_reply(reply, "application:get_all_key")
+            .expect("decode keys")
+            .expect("present keys");
+        assert_eq!(keys.vsn.as_deref(), Some("2.0.0"));
     }
 }
