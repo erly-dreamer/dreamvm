@@ -3079,12 +3079,18 @@ impl<'a, 'h> HeapMutArena<'a, 'h> {
 }
 
 /// Builds DREAM's large-map trie from unique key-value pairs.
-pub(crate) fn build_hamt_in_heap_with_funs(
+pub(crate) fn build_hamt_in_heap_with_atoms(
     heap: &mut HeapMut<'_>,
+    atoms: Option<&AtomTable>,
     pairs: &[(RawWord, RawWord)],
-    funs: Option<&FunIdentityTable>,
 ) -> RawWord {
-    build_hamt_iter_with_funs(&mut HeapMutArena::new(heap, None, None, None), pairs, funs)
+    build_hamt_iter_with_atoms(
+        &mut HeapMutArena::new(heap, None, None, None),
+        atoms,
+        None,
+        pairs,
+        atoms.and_then(AtomTable::fun_table),
+    )
 }
 
 impl RawWordSource for HeapMutArena<'_, '_> {
@@ -4691,7 +4697,13 @@ fn finalize_decoded_map(
     if pairs.len() <= MAX_FLATMAP_ARITY {
         arena.alloc_flatmap(pairs)
     } else {
-        Ok(build_hamt_iter_with_funs(arena, pairs, funs))
+        Ok(build_hamt_iter_with_atoms(
+            arena,
+            Some(ctx.atoms),
+            Some(ctx),
+            pairs,
+            funs,
+        ))
     }
 }
 
@@ -4714,8 +4726,10 @@ enum HamtBuildTask {
 
 /// Builds DREAM's 32-way CHAMP large-map trie over `pairs` (unique keys) without recursion
 /// and with zero `TAG_CONS` leaf allocations.
-fn build_hamt_iter_with_funs(
+fn build_hamt_iter_with_atoms(
     arena: &mut impl DecodeArena,
+    atoms: Option<&AtomTable>,
+    ctx: Option<EtfContext<'_>>,
     pairs: &[(RawWord, RawWord)],
     funs: Option<&FunIdentityTable>,
 ) -> RawWord {
@@ -4778,7 +4792,7 @@ fn build_hamt_iter_with_funs(
                     let pair_cnt = end.saturating_sub(start);
                     if let Some(slice) = entries.get_mut(start..end) {
                         slice.sort_by(|(_, ka, _), (_, kb, _)| {
-                            etf_map_key_cmp(arena, None, *ka, *kb)
+                            etf_map_key_cmp_with_ctx(arena, atoms, ctx, funs, *ka, *kb)
                         });
                     }
                     let mut coll_words = Vec::with_capacity(1 + 2 * pair_cnt);

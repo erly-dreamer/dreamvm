@@ -48,9 +48,6 @@ const CHAMP_MAX_BODY_WORDS: usize = 2 + 2 * HAMT_FANOUT;
 /// The most child steps from a trie's head to a leaf: 13 bitmap levels plus a collision node.
 pub const HAMT_MAX_PATH: usize = 14;
 
-/// Work iterations per reduction for sliced structural `HAMT` merge.
-pub const MAP_MERGE_ITERATIONS_PER_RED: u64 = 16;
-
 const HAMT_COLLISION_FLAG: u64 = 1 << 7;
 const HAMT_HEAD_FLAG: u64 = 1 << 8;
 const CHAMP_HEAD_LOW9: u64 = HAMT_HEAD_FLAG | HAMT_COLLISION_FLAG | HDR_HAMT_NODE;
@@ -1370,13 +1367,14 @@ pub fn alloc_hamt_from_pairs(heap: &mut HeapMut<'_>, pairs: &[(RawWord, RawWord)
     alloc_hamt_from_pairs_with_atoms(heap, None, pairs)
 }
 
-/// [`alloc_hamt_from_pairs`] resolving local closure keys via `AtomTable::fun_table()`.
+/// [`alloc_hamt_from_pairs`] resolving local closure keys via `AtomTable::fun_table()`
+/// and ordering collision buckets consistently with `atoms`.
 pub fn alloc_hamt_from_pairs_with_atoms(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
     pairs: &[(RawWord, RawWord)],
 ) -> RawWord {
-    crate::etf_wire::build_hamt_in_heap_with_funs(heap, pairs, atoms.and_then(AtomTable::fun_table))
+    crate::etf_wire::build_hamt_in_heap_with_atoms(heap, atoms, pairs)
 }
 
 // ============================================================================
@@ -1675,7 +1673,7 @@ fn hamt_insert_collision(
             .ok_or(HeapErr::BadMap)?
             .to_vec()
     };
-    let mut at_pair = pair_cnt;
+    let mut at_pair: Option<usize> = None;
     for i in 0..pair_cnt {
         let leaf_key = kvs[2 * i];
         let leaf_val = kvs[2 * i + 1];
@@ -1687,13 +1685,15 @@ fn hamt_insert_collision(
                 return Ok(Some((pack_collision_node(heap, &kvs), false)));
             }
             core::cmp::Ordering::Less => {
-                at_pair = i;
-                break;
+                if at_pair.is_none() {
+                    at_pair = Some(i);
+                }
             }
             core::cmp::Ordering::Greater => {}
         }
     }
-    kvs.splice(2 * at_pair..2 * at_pair, [key, val]);
+    let insert_at = at_pair.unwrap_or(pair_cnt);
+    kvs.splice(2 * insert_at..2 * insert_at, [key, val]);
     Ok(Some((pack_collision_node(heap, &kvs), true)))
 }
 
@@ -2158,12 +2158,41 @@ struct BulkEntry {
     pair: u32,
 }
 
+struct BulkSplit {
+    shift: u32,
+    start: usize,
+    end: usize,
+    cursor: usize,
+    phase: BulkSplitPhase,
+    counts: [usize; HAMT_FANOUT],
+    offsets: [usize; HAMT_FANOUT],
+    next: [usize; HAMT_FANOUT],
+}
+
+#[derive(Clone, Copy)]
+enum BulkSplitPhase {
+    Count,
+    Scatter,
+    Commit,
+}
+
+struct BulkCollide {
+    order: Vec<u32>,
+    scratch: Vec<u32>,
+    width: usize,
+    left: usize,
+    i: usize,
+    j: usize,
+}
+
 enum BulkTask {
     Build {
         shift: u32,
         start: usize,
         end: usize,
     },
+    Split(Box<BulkSplit>),
+    Collide(Box<BulkCollide>),
     Assemble {
         head_size: Option<usize>,
         datamap: u32,
@@ -2196,6 +2225,7 @@ const NO_ENTRY: u32 = u32::MAX;
 #[derive(Default)]
 pub struct HamtBulk {
     entries: Vec<BulkEntry>,
+    scratch: Vec<BulkEntry>,
     by_hash: HashMap<u64, u32, BuildHasherDefault<HashIsKey>>,
     same_hash: Vec<u32>,
     tasks: Vec<BulkTask>,
@@ -2247,6 +2277,18 @@ impl HamtBulk {
         v: RawWord,
     ) -> Result<(), HeapErr> {
         let hash = dream_map_hash64_with_funs(heap, k, atoms.and_then(AtomTable::fun_table));
+        self.add_with_hash(heap, atoms, roots, base, (k, v), hash)
+    }
+
+    fn add_with_hash(
+        &mut self,
+        heap: &HeapMut<'_>,
+        atoms: Option<&AtomTable>,
+        roots: &mut ProcWordVec,
+        base: usize,
+        (k, v): (RawWord, RawWord),
+        hash: u64,
+    ) -> Result<(), HeapErr> {
         let mut at = self.by_hash.get(&hash).copied().unwrap_or(NO_ENTRY);
         let first = at;
         while at != NO_ENTRY {
@@ -2318,6 +2360,7 @@ impl HamtBulk {
                 self.tasks.push(task);
                 return Ok(None);
             }
+            let rem = usize::try_from(units - spent).unwrap_or(usize::MAX);
             match task {
                 BulkTask::Assemble {
                     head_size,
@@ -2346,40 +2389,191 @@ impl HamtBulk {
                     );
                     roots.push(node);
                     self.leaves += data_cnt as u64;
-                    spent += 1;
+                    spent += 1 + (data_cnt + sub_cnt) as u64;
                 }
                 BulkTask::Build { shift, start, end } => {
-                    spent += (end - start) as u64;
+                    let len = end - start;
                     if shift >= HAMT_MAX_SHIFT {
-                        let pair_cnt = end - start;
-                        let mut order: Vec<u32> =
+                        let order: Vec<u32> =
                             self.entries[start..end].iter().map(|e| e.pair).collect();
-                        order.sort_by(|&pa, &pb| {
-                            let ka = roots[base + 2 * (pa as usize)];
-                            let kb = roots[base + 2 * (pb as usize)];
-                            crate::compare::beam_cmp_in_heap_with_atom_table(
+                        if order.len() <= 1 {
+                            let mut coll_kvs = Vec::with_capacity(2 * order.len());
+                            for p in order {
+                                let off = base + 2 * (p as usize);
+                                coll_kvs.push(roots[off]);
+                                coll_kvs.push(roots[off + 1]);
+                            }
+                            self.leaves += len as u64;
+                            roots.push(pack_collision_node(heap, &coll_kvs));
+                            spent += 1;
+                        } else {
+                            self.tasks.push(BulkTask::Collide(Box::new(BulkCollide {
+                                order,
+                                scratch: Vec::new(),
+                                width: 1,
+                                left: 0,
+                                i: 0,
+                                j: 1,
+                            })));
+                        }
+                    } else if len <= rem {
+                        self.split_inline(shift, start, end);
+                        spent += (len as u64).max(1);
+                    } else {
+                        self.tasks.push(BulkTask::Split(Box::new(BulkSplit {
+                            shift,
+                            start,
+                            end,
+                            cursor: start,
+                            phase: BulkSplitPhase::Count,
+                            counts: [0usize; HAMT_FANOUT],
+                            offsets: [0usize; HAMT_FANOUT],
+                            next: [0usize; HAMT_FANOUT],
+                        })));
+                    }
+                }
+                BulkTask::Split(mut split) => match split.phase {
+                    BulkSplitPhase::Count => {
+                        let take = (split.end - split.cursor).min(rem);
+                        let stop = split.cursor + take;
+                        for e in &self.entries[split.cursor..stop] {
+                            let b = (e.hash.unbounded_shr(split.shift) & HAMT_MASK) as usize;
+                            split.counts[b] += 1;
+                        }
+                        split.cursor = stop;
+                        spent += take as u64;
+                        if split.cursor < split.end {
+                            self.tasks.push(BulkTask::Split(split));
+                        } else {
+                            let mut acc = 0usize;
+                            for (o, &c) in split.offsets.iter_mut().zip(split.counts.iter()) {
+                                *o = acc;
+                                acc += c;
+                            }
+                            split.next = split.offsets;
+                            split.cursor = split.start;
+                            split.phase = BulkSplitPhase::Scatter;
+                            self.scratch
+                                .resize(split.end - split.start, BulkEntry { hash: 0, pair: 0 });
+                            self.tasks.push(BulkTask::Split(split));
+                        }
+                    }
+                    BulkSplitPhase::Scatter => {
+                        let take = (split.end - split.cursor).min(rem);
+                        let stop = split.cursor + take;
+                        for e in &self.entries[split.cursor..stop] {
+                            let b = (e.hash.unbounded_shr(split.shift) & HAMT_MASK) as usize;
+                            self.scratch[split.next[b]] = *e;
+                            split.next[b] += 1;
+                        }
+                        split.cursor = stop;
+                        spent += take as u64;
+                        if split.cursor < split.end {
+                            self.tasks.push(BulkTask::Split(split));
+                        } else {
+                            split.cursor = 0;
+                            split.phase = BulkSplitPhase::Commit;
+                            self.tasks.push(BulkTask::Split(split));
+                        }
+                    }
+                    BulkSplitPhase::Commit => {
+                        let len = split.end - split.start;
+                        let take = (len - split.cursor).min(rem);
+                        let stop = split.cursor + take;
+                        self.entries[split.start + split.cursor..split.start + stop]
+                            .copy_from_slice(&self.scratch[split.cursor..stop]);
+                        split.cursor = stop;
+                        spent += take as u64;
+                        if split.cursor < len {
+                            self.tasks.push(BulkTask::Split(split));
+                        } else {
+                            self.scratch.clear();
+                            self.push_split_children(
+                                split.shift,
+                                split.start,
+                                split.end,
+                                &split.counts,
+                                &split.offsets,
+                            );
+                        }
+                    }
+                },
+                BulkTask::Collide(mut col) => {
+                    let n = col.order.len();
+                    while col.width < n && spent < units {
+                        let mid = (col.left + col.width).min(n);
+                        if mid >= n {
+                            col.width = col.width.saturating_mul(2);
+                            col.left = 0;
+                            col.i = 0;
+                            col.j = col.width.min(n);
+                            continue;
+                        }
+                        let right = (col.left + 2 * col.width).min(n);
+                        while col.i < mid && col.j < right && spent < units {
+                            let ka = roots[base + 2 * (col.order[col.i] as usize)];
+                            let kb = roots[base + 2 * (col.order[col.j] as usize)];
+                            spent += 1;
+                            if crate::compare::beam_cmp_in_heap_with_atom_table(
                                 heap, atoms, ka, kb, true,
                             )
-                        });
-                        let mut coll_kvs = Vec::with_capacity(2 * pair_cnt);
-                        for p in order {
+                            .is_le()
+                            {
+                                col.scratch.push(col.order[col.i]);
+                                col.i += 1;
+                            } else {
+                                col.scratch.push(col.order[col.j]);
+                                col.j += 1;
+                            }
+                        }
+                        if col.i < mid && col.j < right {
+                            break;
+                        }
+                        while col.i < mid && spent < units {
+                            col.scratch.push(col.order[col.i]);
+                            col.i += 1;
+                            spent += 1;
+                        }
+                        while col.j < right && spent < units {
+                            col.scratch.push(col.order[col.j]);
+                            col.j += 1;
+                            spent += 1;
+                        }
+                        if col.i < mid || col.j < right {
+                            break;
+                        }
+                        col.order[col.left..right].copy_from_slice(&col.scratch);
+                        col.scratch.clear();
+                        col.left += 2 * col.width;
+                        if col.left >= n {
+                            col.width = col.width.saturating_mul(2);
+                            col.left = 0;
+                        }
+                        col.i = col.left;
+                        col.j = (col.left + col.width).min(n);
+                    }
+                    if col.width < n {
+                        self.tasks.push(BulkTask::Collide(col));
+                    } else {
+                        let mut coll_kvs = Vec::with_capacity(2 * n);
+                        for p in col.order {
                             let off = base + 2 * (p as usize);
                             coll_kvs.push(roots[off]);
                             coll_kvs.push(roots[off + 1]);
                         }
-                        self.leaves += pair_cnt as u64;
+                        self.leaves += n as u64;
                         roots.push(pack_collision_node(heap, &coll_kvs));
-                    } else {
-                        self.split(shift, start, end);
+                        spent += 1;
                     }
                 }
             }
         }
+        self.scratch.clear();
         debug_assert_eq!(roots.len(), results + 1);
         Ok(roots.pop())
     }
 
-    fn split(&mut self, shift: u32, start: usize, end: usize) {
+    fn split_inline(&mut self, shift: u32, start: usize, end: usize) {
         let bucket = |e: &BulkEntry| (e.hash.unbounded_shr(shift) & HAMT_MASK) as usize;
         let mut counts = [0usize; HAMT_FANOUT];
         for e in &self.entries[start..end] {
@@ -2391,15 +2585,27 @@ impl HamtBulk {
             *o = acc;
             acc += c;
         }
-        let mut sorted = vec![BulkEntry { hash: 0, pair: 0 }; end - start];
+        self.scratch
+            .resize(end - start, BulkEntry { hash: 0, pair: 0 });
         let mut next = offsets;
         for e in &self.entries[start..end] {
             let b = bucket(e);
-            sorted[next[b]] = *e;
+            self.scratch[next[b]] = *e;
             next[b] += 1;
         }
-        self.entries[start..end].copy_from_slice(&sorted);
+        self.entries[start..end].copy_from_slice(&self.scratch[..end - start]);
+        self.scratch.clear();
+        self.push_split_children(shift, start, end, &counts, &offsets);
+    }
 
+    fn push_split_children(
+        &mut self,
+        shift: u32,
+        start: usize,
+        end: usize,
+        counts: &[usize; HAMT_FANOUT],
+        offsets: &[usize; HAMT_FANOUT],
+    ) {
         let mut datamap = 0u32;
         let mut nodemap = 0u32;
         let mut inline_pairs = [0u32; HAMT_FANOUT];
@@ -2561,8 +2767,18 @@ impl MergeFrame {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MergePhase {
-    Recurse,
+    Classify,
     Resume,
+    CountSubtree,
+    MergeCollision,
+}
+
+struct CollisionMergeState {
+    la: Vec<(RawWord, RawWord)>,
+    lb: Vec<(RawWord, RawWord)>,
+    ia: usize,
+    ib: usize,
+    merged: Vec<RawWord>,
 }
 
 /// Outcome of one sliced structural merge step.
@@ -2574,6 +2790,8 @@ pub enum MergeSlice {
 /// Resumable structural 32-way CHAMP merge (`maps:merge(A, B)` where `B` wins on shared keys).
 pub struct HamtMerge {
     frames: Vec<MergeFrame>,
+    count_stack: Vec<RawWord>,
+    collision: Option<CollisionMergeState>,
     phase: MergePhase,
     size: i64,
 }
@@ -2586,19 +2804,29 @@ impl HamtMerge {
                 MergeSide::from_node(a),
                 MergeSide::from_node(b),
             )],
-            phase: MergePhase::Recurse,
+            count_stack: Vec::new(),
+            collision: None,
+            phase: MergePhase::Classify,
             size: (size_a + size_b) as i64,
         }
     }
 
     /// Heap words held across slices so GC relocates them cleanly.
     pub fn words(&self) -> impl Iterator<Item = RawWord> + '_ {
-        self.frames.iter().flat_map(|f| {
+        let frame_words = self.frames.iter().flat_map(|f| {
             [f.a.w0, f.a.w1, f.b.w0, f.b.w1]
                 .into_iter()
                 .chain(f.built_kvs.iter().copied())
                 .chain(f.built_subs.iter().copied())
-        })
+        });
+        let count_words = self.count_stack.iter().copied();
+        let collision_words = self.collision.iter().flat_map(|c| {
+            c.la.iter()
+                .flat_map(|&(k, v)| [k, v])
+                .chain(c.lb.iter().flat_map(|&(k, v)| [k, v]))
+                .chain(c.merged.iter().copied())
+        });
+        frame_words.chain(count_words).chain(collision_words)
     }
 
     /// Writes back relocated words in [`Self::words`] order.
@@ -2615,9 +2843,24 @@ impl HamtMerge {
             f.built_subs.copy_from_slice(&head[4 + kv_n..]);
             words = rest;
         }
+        let (count_head, rest) = words.split_at(self.count_stack.len());
+        self.count_stack.copy_from_slice(count_head);
+        words = rest;
+        if let Some(c) = &mut self.collision {
+            let (la_head, rest) = words.split_at(2 * c.la.len());
+            for (slot, pair) in c.la.iter_mut().zip(la_head.as_chunks::<2>().0) {
+                *slot = (pair[0], pair[1]);
+            }
+            let (lb_head, rest) = rest.split_at(2 * c.lb.len());
+            for (slot, pair) in c.lb.iter_mut().zip(lb_head.as_chunks::<2>().0) {
+                *slot = (pair[0], pair[1]);
+            }
+            let (merged_head, _) = rest.split_at(c.merged.len());
+            c.merged.copy_from_slice(merged_head);
+        }
     }
 
-    /// Runs up to `iterations` structural merge steps.
+    /// Runs up to `iterations` structural merge work units.
     pub fn run(
         &mut self,
         heap: &mut HeapMut<'_>,
@@ -2633,170 +2876,231 @@ impl HamtMerge {
         atoms: Option<&AtomTable>,
         iterations: u64,
     ) -> Result<(MergeSlice, u64), HeapErr> {
+        if iterations == 0 {
+            return Ok((MergeSlice::Paused, 0));
+        }
         let mut left = iterations;
         let mut res: Option<RawWord> = None;
-        if self.phase == MergePhase::Recurse {
-            res = self.classify(heap, atoms)?;
-        }
-        let mut resume = self.phase == MergePhase::Resume;
         loop {
-            if !resume {
+            if let Some(r) = res.take() {
                 let lvl = self.frames.len() - 1;
-                if let Some(r) = res.take() {
-                    if lvl == 0 {
-                        return Ok((MergeSlice::Done(r), iterations - left));
-                    }
-                    let child = self.frames.pop().ok_or(HeapErr::BadMap)?;
-                    let parent = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
-                    parent.res_nodemap |= parent.clash_bit;
-                    parent.built_subs.push(r);
-                    parent.mix |= child.mix;
-                } else if lvl < HAMT_MAX_LEVEL {
-                    let top = self.top()?;
-                    top.built_kvs.clear();
-                    top.built_subs.clear();
-                    top.res_datamap = 0;
-                    top.res_nodemap = 0;
-                    top.rbm = top.a.active_bitmap() | top.b.active_bitmap();
-                } else {
-                    res = Some(self.merge_collision(heap, atoms)?);
-                    self.top()?.mix = 3;
-                    continue;
+                if lvl == 0 {
+                    return Ok((MergeSlice::Done(r), iterations - left));
                 }
-                if left == 0 {
-                    self.phase = MergePhase::Resume;
-                    return Ok((MergeSlice::Paused, iterations));
-                }
-                left = left.saturating_sub(1);
-            }
-            resume = false;
-            let mut size_delta = 0i64;
-            let mut clash = None;
-            {
-                let top = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
-                let abm = top.a.active_bitmap();
-                let bbm = top.b.active_bitmap();
-                while top.rbm != 0 {
-                    let bit = top.rbm & top.rbm.wrapping_neg();
-                    top.rbm ^= bit;
-                    left = left.saturating_sub(1);
-                    match ((abm & bit) != 0, (bbm & bit) != 0) {
-                        (true, false) => {
-                            match top.a.slot_at(heap, bit)? {
-                                SideSlot::Pair(k, v) => {
-                                    top.res_datamap |= bit;
-                                    top.built_kvs.extend_from_slice(&[k, v]);
-                                }
-                                SideSlot::Subnode(sub) => {
-                                    top.res_nodemap |= bit;
-                                    top.built_subs.push(sub);
-                                }
-                            }
-                            top.mix |= 1;
-                        }
-                        (false, true) => {
-                            match top.b.slot_at(heap, bit)? {
-                                SideSlot::Pair(k, v) => {
-                                    top.res_datamap |= bit;
-                                    top.built_kvs.extend_from_slice(&[k, v]);
-                                }
-                                SideSlot::Subnode(sub) => {
-                                    top.res_nodemap |= bit;
-                                    top.built_subs.push(sub);
-                                }
-                            }
-                            top.mix |= 2;
-                        }
-                        (true, true) => {
-                            let sa = top.a.slot_at(heap, bit)?;
-                            let sb = top.b.slot_at(heap, bit)?;
-                            if let (SideSlot::Pair(ka, va), SideSlot::Pair(kb, vb)) = (sa, sb)
-                                && hamt_keys_eq_in_heap_with_atoms(heap, atoms, ka, kb)
-                            {
-                                size_delta -= 1;
-                                top.res_datamap |= bit;
-                                top.built_kvs.extend_from_slice(&[kb, vb]);
-                                if ka != kb || va != vb {
-                                    top.mix |= 2;
-                                }
-                                continue;
-                            }
-                            top.clash_bit = bit;
-                            clash = Some(MergeFrame::new(
-                                MergeSide::from_slot(sa),
-                                MergeSide::from_slot(sb),
-                            ));
-                            break;
-                        }
-                        (false, false) => {}
-                    }
-                }
-            }
-            self.size += size_delta;
-            if let Some(frame) = clash {
-                self.frames.push(frame);
-                res = self.classify(heap, atoms)?;
+                let child = self.frames.pop().ok_or(HeapErr::BadMap)?;
+                let parent = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
+                parent.res_nodemap |= parent.clash_bit;
+                parent.built_subs.push(r);
+                parent.mix |= child.mix;
+                self.phase = MergePhase::Resume;
                 continue;
             }
-            res = Some(self.finish_node(heap)?);
+            match self.phase {
+                MergePhase::Classify => {
+                    if left == 0 {
+                        return Ok((MergeSlice::Paused, iterations));
+                    }
+                    left -= 1;
+                    let lvl = self.frames.len() - 1;
+                    let top = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
+                    if !top.a.is_pair && !top.b.is_pair && top.a.w0 == top.b.w0 {
+                        let shared = top.b.w0;
+                        self.count_stack.clear();
+                        self.count_stack.push(shared);
+                        self.phase = MergePhase::CountSubtree;
+                        continue;
+                    }
+                    classify_side(heap, atoms, &mut top.a, lvl)?;
+                    classify_side(heap, atoms, &mut top.b, lvl)?;
+                    if lvl < HAMT_MAX_LEVEL {
+                        top.built_kvs.clear();
+                        top.built_subs.clear();
+                        top.res_datamap = 0;
+                        top.res_nodemap = 0;
+                        top.rbm = top.a.active_bitmap() | top.b.active_bitmap();
+                        self.phase = MergePhase::Resume;
+                    } else {
+                        let mut la = top.a.collision_kvs(heap)?;
+                        let mut lb = top.b.collision_kvs(heap)?;
+                        sort_collision_pairs_if_needed(heap, atoms, &mut la);
+                        sort_collision_pairs_if_needed(heap, atoms, &mut lb);
+                        let cap = 2 * (la.len() + lb.len());
+                        self.collision = Some(CollisionMergeState {
+                            la,
+                            lb,
+                            ia: 0,
+                            ib: 0,
+                            merged: Vec::with_capacity(cap),
+                        });
+                        self.phase = MergePhase::MergeCollision;
+                    }
+                }
+                MergePhase::CountSubtree => {
+                    while let Some(node) = self.count_stack.pop() {
+                        if left == 0 {
+                            self.count_stack.push(node);
+                            return Ok((MergeSlice::Paused, iterations));
+                        }
+                        left -= 1;
+                        let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+                        match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
+                            HamtNodeView::Champ {
+                                inline_kvs,
+                                subnodes,
+                                ..
+                            } => {
+                                self.size -= (inline_kvs.len() / 2) as i64;
+                                self.count_stack.extend_from_slice(subnodes);
+                            }
+                            HamtNodeView::Collision { pair_cnt, .. } => {
+                                self.size -= pair_cnt as i64;
+                            }
+                        }
+                    }
+                    res = Some(self.top()?.a.w0);
+                }
+                MergePhase::MergeCollision => {
+                    let state = self.collision.as_mut().ok_or(HeapErr::BadMap)?;
+                    let mut dup_delta = 0i64;
+                    let mut paused = false;
+                    while state.ia < state.la.len() && state.ib < state.lb.len() {
+                        if left == 0 {
+                            paused = true;
+                            break;
+                        }
+                        left -= 1;
+                        let (ka, va) = state.la[state.ia];
+                        let (kb, vb) = state.lb[state.ib];
+                        let cmp = crate::compare::beam_cmp_in_heap_with_atom_table(
+                            heap, atoms, ka, kb, true,
+                        );
+                        if cmp.is_lt() {
+                            state.merged.extend_from_slice(&[ka, va]);
+                            state.ia += 1;
+                        } else {
+                            state.merged.extend_from_slice(&[kb, vb]);
+                            state.ib += 1;
+                            if cmp.is_eq() {
+                                state.ia += 1;
+                                dup_delta -= 1;
+                            }
+                        }
+                    }
+                    while !paused && state.ia < state.la.len() {
+                        if left == 0 {
+                            paused = true;
+                            break;
+                        }
+                        left -= 1;
+                        let (k, v) = state.la[state.ia];
+                        state.merged.extend_from_slice(&[k, v]);
+                        state.ia += 1;
+                    }
+                    while !paused && state.ib < state.lb.len() {
+                        if left == 0 {
+                            paused = true;
+                            break;
+                        }
+                        left -= 1;
+                        let (k, v) = state.lb[state.ib];
+                        state.merged.extend_from_slice(&[k, v]);
+                        state.ib += 1;
+                    }
+                    self.size += dup_delta;
+                    if paused {
+                        return Ok((MergeSlice::Paused, iterations));
+                    }
+                    let state = self.collision.take().ok_or(HeapErr::BadMap)?;
+                    let node = pack_collision_node(heap, &state.merged);
+                    self.top()?.mix = 3;
+                    res = Some(node);
+                }
+                MergePhase::Resume => {
+                    let mut size_delta = 0i64;
+                    let mut clash = None;
+                    let mut paused = false;
+                    {
+                        let top = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
+                        let abm = top.a.active_bitmap();
+                        let bbm = top.b.active_bitmap();
+                        while top.rbm != 0 {
+                            if left == 0 {
+                                paused = true;
+                                break;
+                            }
+                            let bit = top.rbm & top.rbm.wrapping_neg();
+                            top.rbm ^= bit;
+                            left -= 1;
+                            match ((abm & bit) != 0, (bbm & bit) != 0) {
+                                (true, false) => {
+                                    match top.a.slot_at(heap, bit)? {
+                                        SideSlot::Pair(k, v) => {
+                                            top.res_datamap |= bit;
+                                            top.built_kvs.extend_from_slice(&[k, v]);
+                                        }
+                                        SideSlot::Subnode(sub) => {
+                                            top.res_nodemap |= bit;
+                                            top.built_subs.push(sub);
+                                        }
+                                    }
+                                    top.mix |= 1;
+                                }
+                                (false, true) => {
+                                    match top.b.slot_at(heap, bit)? {
+                                        SideSlot::Pair(k, v) => {
+                                            top.res_datamap |= bit;
+                                            top.built_kvs.extend_from_slice(&[k, v]);
+                                        }
+                                        SideSlot::Subnode(sub) => {
+                                            top.res_nodemap |= bit;
+                                            top.built_subs.push(sub);
+                                        }
+                                    }
+                                    top.mix |= 2;
+                                }
+                                (true, true) => {
+                                    let sa = top.a.slot_at(heap, bit)?;
+                                    let sb = top.b.slot_at(heap, bit)?;
+                                    if let (SideSlot::Pair(ka, va), SideSlot::Pair(kb, vb)) =
+                                        (sa, sb)
+                                        && hamt_keys_eq_in_heap_with_atoms(heap, atoms, ka, kb)
+                                    {
+                                        size_delta -= 1;
+                                        top.res_datamap |= bit;
+                                        top.built_kvs.extend_from_slice(&[kb, vb]);
+                                        if ka != kb || va != vb {
+                                            top.mix |= 2;
+                                        }
+                                        continue;
+                                    }
+                                    top.clash_bit = bit;
+                                    clash = Some(MergeFrame::new(
+                                        MergeSide::from_slot(sa),
+                                        MergeSide::from_slot(sb),
+                                    ));
+                                    break;
+                                }
+                                (false, false) => {}
+                            }
+                        }
+                    }
+                    self.size += size_delta;
+                    if paused {
+                        return Ok((MergeSlice::Paused, iterations));
+                    }
+                    if let Some(frame) = clash {
+                        self.frames.push(frame);
+                        self.phase = MergePhase::Classify;
+                        continue;
+                    }
+                    res = Some(self.finish_node(heap)?);
+                }
+            }
         }
     }
 
     fn top(&mut self) -> Result<&mut MergeFrame, HeapErr> {
         self.frames.last_mut().ok_or(HeapErr::BadMap)
-    }
-
-    fn classify(
-        &mut self,
-        heap: &HeapMut<'_>,
-        atoms: Option<&AtomTable>,
-    ) -> Result<Option<RawWord>, HeapErr> {
-        let lvl = self.frames.len() - 1;
-        let mut size = self.size;
-        let top = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
-        if !top.a.is_pair && !top.b.is_pair && top.a.w0 == top.b.w0 {
-            size -= subtree_size(heap, top.b.w0)? as i64;
-            self.size = size;
-            return Ok(Some(top.a.w0));
-        }
-        classify_side(heap, atoms, &mut top.a, lvl)?;
-        classify_side(heap, atoms, &mut top.b, lvl)?;
-        Ok(None)
-    }
-
-    fn merge_collision(
-        &mut self,
-        heap: &mut HeapMut<'_>,
-        atoms: Option<&AtomTable>,
-    ) -> Result<RawWord, HeapErr> {
-        let top = self.frames.last_mut().ok_or(HeapErr::BadMap)?;
-        let la = top.a.collision_kvs(heap)?;
-        let lb = top.b.collision_kvs(heap)?;
-        let (mut ia, mut ib) = (0, 0);
-        let mut merged = Vec::with_capacity(2 * (la.len() + lb.len()));
-        while ia < la.len() && ib < lb.len() {
-            let (ka, va) = la[ia];
-            let (kb, vb) = lb[ib];
-            let cmp = crate::compare::beam_cmp_in_heap_with_atom_table(heap, atoms, ka, kb, true);
-            if cmp.is_lt() {
-                merged.extend_from_slice(&[ka, va]);
-                ia += 1;
-            } else {
-                merged.extend_from_slice(&[kb, vb]);
-                ib += 1;
-                if cmp.is_eq() {
-                    ia += 1;
-                    self.size -= 1;
-                }
-            }
-        }
-        for &(k, v) in &la[ia..] {
-            merged.extend_from_slice(&[k, v]);
-        }
-        for &(k, v) in &lb[ib..] {
-            merged.extend_from_slice(&[k, v]);
-        }
-        Ok(pack_collision_node(heap, &merged))
     }
 
     fn finish_node(&mut self, heap: &mut HeapMut<'_>) -> Result<RawWord, HeapErr> {
@@ -2815,6 +3119,21 @@ impl HamtMerge {
                 &top.built_subs,
             ),
         })
+    }
+}
+
+fn sort_collision_pairs_if_needed(
+    heap: &HeapMut<'_>,
+    atoms: Option<&AtomTable>,
+    pairs: &mut [(RawWord, RawWord)],
+) {
+    let ordered = pairs.windows(2).all(|w| {
+        crate::compare::beam_cmp_in_heap_with_atom_table(heap, atoms, w[0].0, w[1].0, true).is_le()
+    });
+    if !ordered {
+        pairs.sort_by(|&(ka, _), &(kb, _)| {
+            crate::compare::beam_cmp_in_heap_with_atom_table(heap, atoms, ka, kb, true)
+        });
     }
 }
 
@@ -2853,28 +3172,6 @@ fn classify_side(
         }
     }
     Ok(())
-}
-
-fn subtree_size(heap: &HeapMut<'_>, node: RawWord) -> Result<usize, HeapErr> {
-    let mut size = 0;
-    let mut stack = vec![node];
-    while let Some(cur) = stack.pop() {
-        let tail = heap.object_tail(cur, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-        match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
-            HamtNodeView::Champ {
-                inline_kvs,
-                subnodes,
-                ..
-            } => {
-                size += inline_kvs.len() / 2;
-                stack.extend_from_slice(subnodes);
-            }
-            HamtNodeView::Collision { pair_cnt, .. } => {
-                size += pair_cnt;
-            }
-        }
-    }
-    Ok(size)
 }
 
 #[cfg(test)]
@@ -3344,6 +3641,463 @@ mod tests {
                         RawWord::small(k)
                     );
                 }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn collision_insert_and_merge_avoid_duplicates_across_ordering_authorities() {
+        let atoms = AtomTable::new();
+        // Intern `"zzz"` before `"aaa"` so atom ID order (`zzz < aaa`) differs from lexical order (`aaa < zzz`).
+        let z_atom = RawWord::atom(atoms.intern("zzz"));
+        let a_atom = RawWord::atom(atoms.intern("aaa"));
+        let m_atom = RawWord::atom(atoms.intern("mmm"));
+        assert!(z_atom.0 < a_atom.0);
+
+        let mut owner = RegionOwner::with_capacity(1 << 16, 1 << 10);
+        owner
+            .with_heap_mut(|heap| {
+                // Build a collision bucket under atom-ID order (`None`), then insert/merge with `Some(&atoms)`.
+                let forced_hash = 0xDEAD_BEEF_CAFE_BABEu64;
+                let mut map_id_order = alloc_empty_hamt_raw(heap);
+                map_id_order = hamt_insert_with_custom_hash_raw(
+                    heap,
+                    map_id_order,
+                    z_atom,
+                    RawWord::small(1),
+                    forced_hash,
+                )
+                .unwrap();
+                map_id_order = hamt_insert_with_custom_hash_raw(
+                    heap,
+                    map_id_order,
+                    a_atom,
+                    RawWord::small(2),
+                    forced_hash,
+                )
+                .unwrap();
+
+                // Insert existing `a_atom` with a new value using lexical atom ordering:
+                // must replace in place instead of stopping early and duplicating `a_atom`.
+                let (updated_root, inserted) = hamt_insert_rec(
+                    heap,
+                    Some(&atoms),
+                    map_id_order,
+                    a_atom,
+                    RawWord::small(20),
+                    forced_hash,
+                    0,
+                    Some(forced_hash),
+                )
+                .unwrap()
+                .expect("value changed");
+                assert!(!inserted, "existing key must update, not insert duplicate");
+                assert_eq!(
+                    hamt_head_size(heap.object_tail(updated_root, TAG_BOXED).unwrap()),
+                    Some(2)
+                );
+
+                // Merge a map ordered by ID (`[z=>1, a=>2]`) with one ordered lexically (`[a=>200, m=>3]`).
+                let mut map_lex_order = alloc_empty_hamt_raw(heap);
+                let (m1, _) = hamt_insert_rec(
+                    heap,
+                    Some(&atoms),
+                    map_lex_order,
+                    a_atom,
+                    RawWord::small(200),
+                    forced_hash,
+                    0,
+                    Some(forced_hash),
+                )
+                .unwrap()
+                .unwrap();
+                let (m2, _) = hamt_insert_rec(
+                    heap,
+                    Some(&atoms),
+                    m1,
+                    m_atom,
+                    RawWord::small(3),
+                    forced_hash,
+                    0,
+                    Some(forced_hash),
+                )
+                .unwrap()
+                .unwrap();
+                map_lex_order = m2;
+
+                let mut merge = HamtMerge::new(map_id_order, map_lex_order, 2, 2);
+                let merged = loop {
+                    match merge.run_with_atoms(heap, Some(&atoms), 1).unwrap().0 {
+                        MergeSlice::Done(r) => break r,
+                        MergeSlice::Paused => {}
+                    }
+                };
+                assert_eq!(
+                    hamt_head_size(heap.object_tail(merged, TAG_BOXED).unwrap()),
+                    Some(3)
+                );
+                let mut seen = Vec::new();
+                let mut walk = HamtWalk::new();
+                walk.next_leaves(heap, merged, 16, |k, v| seen.push((k, v)))
+                    .unwrap();
+                assert_eq!(
+                    seen,
+                    vec![
+                        (a_atom, RawWord::small(200)),
+                        (m_atom, RawWord::small(3)),
+                        (z_atom, RawWord::small(1)),
+                    ]
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn hamt_bulk_slices_root_partition_and_collision_sort_within_budget() {
+        let mut owner = RegionOwner::with_capacity(1 << 18, 1 << 10);
+        owner
+            .with_heap_mut(|heap| {
+                let mut bulk = HamtBulk::new();
+                let mut roots = ProcWordVec::new_in(crate::OriginAlloc::new());
+                for k in 0..256i64 {
+                    bulk.add(
+                        heap,
+                        &mut roots,
+                        0,
+                        RawWord::small(k),
+                        RawWord::small(k * 10),
+                    )
+                    .unwrap();
+                }
+                // With budget = 16, partitioning 256 entries must pause multiple times before
+                // assembling even a single leaf.
+                let mut pauses_before_first_leaf = 0usize;
+                let mut total_slices = 0usize;
+                let map = loop {
+                    total_slices += 1;
+                    match bulk.build(heap, &mut roots, 0, 16).unwrap() {
+                        Some(m) => break m,
+                        None => {
+                            if bulk.leaves_built() == 0 {
+                                pauses_before_first_leaf += 1;
+                            }
+                        }
+                    }
+                };
+                assert!(
+                    pauses_before_first_leaf >= 10,
+                    "expected root partition to pause across slices, got {pauses_before_first_leaf}"
+                );
+                assert!(total_slices > 20);
+                let expected = trie_of(heap, 0..256);
+                assert_eq!(
+                    hamt_head_size(heap.object_tail(map, TAG_BOXED).unwrap()),
+                    Some(256)
+                );
+                for k in 0..256i64 {
+                    assert_eq!(
+                        hamt_get_in_heap(heap, map, RawWord::small(k)).unwrap(),
+                        RawWord::small(k * 10)
+                    );
+                }
+                let _ = expected;
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn hamt_merge_slices_bitmap_loops_and_shared_subtree_counting() {
+        let mut owner = RegionOwner::with_capacity(1 << 18, 1 << 10);
+        owner
+            .with_heap_mut(|heap| {
+                let a = trie_of(heap, 0..128);
+                // Identical-subtree merge must pause across subtree counting when budget is 1.
+                let mut same_merge = HamtMerge::new(a, a, 128, 128);
+                let mut pauses = 0usize;
+                let mut total_used = 0u64;
+                let merged_same = loop {
+                    let (slice, used) = same_merge.run(heap, 1).unwrap();
+                    assert!(used <= 1);
+                    total_used += used;
+                    match slice {
+                        MergeSlice::Done(r) => break r,
+                        MergeSlice::Paused => pauses += 1,
+                    }
+                };
+                assert_eq!(merged_same, a);
+                assert!(
+                    pauses >= 4,
+                    "expected shared subtree count to pause, got {pauses}"
+                );
+                assert!(total_used >= 5);
+
+                // Disjoint/overlapping merge with budget = 1 must pause mid-frame inside the bitmap loop.
+                let b = trie_of(heap, 64..192);
+                let mut diff_merge = HamtMerge::new(a, b, 128, 128);
+                let mut diff_pauses = 0usize;
+                let merged_diff = loop {
+                    let (slice, used) = diff_merge.run(heap, 1).unwrap();
+                    assert!(used <= 1);
+                    match slice {
+                        MergeSlice::Done(r) => break r,
+                        MergeSlice::Paused => diff_pauses += 1,
+                    }
+                };
+                assert!(diff_pauses >= 32);
+                assert_eq!(
+                    hamt_head_size(heap.object_tail(merged_diff, TAG_BOXED).unwrap()),
+                    Some(192)
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn hamt_bulk_slices_collision_sort_in_lexical_atom_order() {
+        let atoms = AtomTable::new();
+        // Intern in non-lexical order so lexical sort differs from atom-ID order.
+        let names = ["zebra", "mango", "apple", "pear", "banana", "cherry"];
+        let atom_words: Vec<RawWord> = names
+            .iter()
+            .map(|name| RawWord::atom(atoms.intern(name)))
+            .collect();
+        let forced_hash = 0x1234_5678_9ABC_DEF0u64;
+
+        let mut owner = RegionOwner::with_capacity(1 << 16, 1 << 10);
+        owner
+            .with_heap_mut(|heap| {
+                let mut bulk = HamtBulk::new();
+                let mut roots = ProcWordVec::new_in(crate::OriginAlloc::new());
+                for (idx, &k) in atom_words.iter().enumerate() {
+                    bulk.add_with_hash(
+                        heap,
+                        Some(&atoms),
+                        &mut roots,
+                        0,
+                        (k, RawWord::small(idx as i64)),
+                        forced_hash,
+                    )
+                    .unwrap();
+                }
+
+                // Step with `units = 1` so `BulkTask::Collide` must pause mid-sort across slices.
+                let mut collide_pauses = 0usize;
+                let map = loop {
+                    match bulk
+                        .build_with_atoms(heap, Some(&atoms), &mut roots, 0, 1)
+                        .unwrap()
+                    {
+                        Some(m) => break m,
+                        None => {
+                            if matches!(bulk.tasks.last(), Some(BulkTask::Collide(_))) {
+                                collide_pauses += 1;
+                            }
+                        }
+                    }
+                };
+                assert!(
+                    collide_pauses >= 10,
+                    "expected mid-sort pauses inside BulkTask::Collide, got {collide_pauses}"
+                );
+                assert_eq!(
+                    hamt_head_size(heap.object_tail(map, TAG_BOXED).unwrap()),
+                    Some(names.len())
+                );
+
+                let mut seen = Vec::new();
+                let mut walk = HamtWalk::new();
+                walk.next_leaves(heap, map, 16, |k, v| {
+                    let atom_name = atoms.resolve(k.as_atom().unwrap()).unwrap().to_owned();
+                    seen.push((atom_name, v.as_small().unwrap()));
+                })
+                .unwrap();
+                assert_eq!(
+                    seen,
+                    vec![
+                        ("apple".to_owned(), 2),
+                        ("banana".to_owned(), 4),
+                        ("cherry".to_owned(), 5),
+                        ("mango".to_owned(), 1),
+                        ("pear".to_owned(), 3),
+                        ("zebra".to_owned(), 0),
+                    ]
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn hamt_merge_relocates_count_stack_and_collision_words_across_minor_gc() {
+        let atoms = AtomTable::new();
+        let key_names = ["zeta", "delta", "alpha", "gamma", "beta", "epsilon"];
+        let key_atoms: Vec<RawWord> = key_names
+            .iter()
+            .map(|n| RawWord::atom(atoms.intern(n)))
+            .collect();
+
+        // 1. Minor GC while paused inside `MergePhase::CountSubtree` over boxed tuple keys.
+        let mut owner = RegionOwner::with_capacity(1 << 16, 1 << 12);
+        let (boxed_trie, _) = owner
+            .with_heap_mut(|heap| {
+                // Allocate junk prefix so minor GC genuinely relocates every young word.
+                for i in 0..64i64 {
+                    let _ = heap.alloc_tuple2(RawWord::small(i), RawWord::small(-i));
+                }
+                let mut trie = alloc_empty_hamt_raw(heap);
+                for k in 0..80i64 {
+                    let key_tup = heap.alloc_tuple2(RawWord::small(k), RawWord::small(k + 1000));
+                    let val_tup = heap.alloc_tuple2(RawWord::small(k * 2), RawWord::small(k * 3));
+                    trie = hamt_insert_raw(heap, trie, key_tup, val_tup).unwrap();
+                }
+                trie
+            })
+            .unwrap();
+
+        let mut same_merge = HamtMerge::new(boxed_trie, boxed_trie, 80, 80);
+        let mut gc_during_count = false;
+        let merged_same = loop {
+            let (slice, _) = owner
+                .with_heap_mut(|heap| same_merge.run(heap, 1).unwrap().0)
+                .unwrap();
+            match slice {
+                MergeSlice::Done(r) => break r,
+                MergeSlice::Paused => {
+                    if !gc_during_count
+                        && same_merge.phase == MergePhase::CountSubtree
+                        && !same_merge.count_stack.is_empty()
+                    {
+                        let mut gc_roots: Vec<RawWord> = same_merge.words().collect();
+                        let _ = owner.collect_minor(&mut gc_roots, None);
+                        same_merge.set_words(&gc_roots);
+                        gc_during_count = true;
+                    }
+                }
+            }
+        };
+        assert!(
+            gc_during_count,
+            "must exercise minor GC while paused in MergePhase::CountSubtree"
+        );
+        owner
+            .with_heap_mut(|heap| {
+                assert_eq!(
+                    hamt_head_size(heap.object_tail(merged_same, TAG_BOXED).unwrap()),
+                    Some(80)
+                );
+                for k in 0..80i64 {
+                    let probe = heap.alloc_tuple2(RawWord::small(k), RawWord::small(k + 1000));
+                    let val = hamt_get_in_heap(heap, merged_same, probe).unwrap();
+                    let expected = heap.alloc_tuple2(RawWord::small(k * 2), RawWord::small(k * 3));
+                    assert!(hamt_keys_eq_in_heap(heap, val, expected));
+                }
+            })
+            .unwrap();
+
+        // 2. Minor GC while paused mid-merge inside `MergePhase::MergeCollision` over boxed keys.
+        let mut owner2 = RegionOwner::with_capacity(1 << 16, 1 << 12);
+        let forced_hash = 0xCAFE_BABE_DEAD_BEEFu64;
+        let ((map_a, map_b), _) = owner2
+            .with_heap_mut(|heap| {
+                for i in 0..64i64 {
+                    let _ = heap.alloc_tuple2(RawWord::small(i), RawWord::small(i));
+                }
+                let mut a = alloc_empty_hamt_raw(heap);
+                for &idx in &[0usize, 1, 2, 3] {
+                    let k = heap.alloc_tuple2(key_atoms[idx], RawWord::small(idx as i64));
+                    let v = heap.alloc_tuple2(RawWord::small(1), RawWord::small(idx as i64));
+                    a = hamt_insert_rec(
+                        heap,
+                        Some(&atoms),
+                        a,
+                        k,
+                        v,
+                        forced_hash,
+                        0,
+                        Some(forced_hash),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .0;
+                }
+                let mut b = alloc_empty_hamt_raw(heap);
+                for &idx in &[2usize, 3, 4, 5] {
+                    let k = heap.alloc_tuple2(key_atoms[idx], RawWord::small(idx as i64));
+                    let v = heap.alloc_tuple2(RawWord::small(2), RawWord::small(idx as i64));
+                    b = hamt_insert_rec(
+                        heap,
+                        Some(&atoms),
+                        b,
+                        k,
+                        v,
+                        forced_hash,
+                        0,
+                        Some(forced_hash),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .0;
+                }
+                (a, b)
+            })
+            .unwrap();
+
+        let mut coll_merge = HamtMerge::new(map_a, map_b, 4, 4);
+        let mut gc_during_collision = false;
+        let merged_coll = loop {
+            let (slice, _) = owner2
+                .with_heap_mut(|heap| coll_merge.run_with_atoms(heap, Some(&atoms), 1).unwrap().0)
+                .unwrap();
+            match slice {
+                MergeSlice::Done(r) => break r,
+                MergeSlice::Paused => {
+                    if !gc_during_collision
+                        && coll_merge.phase == MergePhase::MergeCollision
+                        && coll_merge
+                            .collision
+                            .as_ref()
+                            .is_some_and(|c| !c.merged.is_empty())
+                    {
+                        let mut gc_roots: Vec<RawWord> = coll_merge.words().collect();
+                        let _ = owner2.collect_minor(&mut gc_roots, None);
+                        coll_merge.set_words(&gc_roots);
+                        gc_during_collision = true;
+                    }
+                }
+            }
+        };
+        assert!(
+            gc_during_collision,
+            "must exercise minor GC while paused in MergePhase::MergeCollision"
+        );
+        owner2
+            .with_heap_mut(|heap| {
+                assert_eq!(
+                    hamt_head_size(heap.object_tail(merged_coll, TAG_BOXED).unwrap()),
+                    Some(6)
+                );
+                let mut seen = Vec::new();
+                let mut walk = HamtWalk::new();
+                walk.next_leaves(heap, merged_coll, 16, |k, v| {
+                    let kt = heap.object_tail(k, TAG_TUPLE).unwrap();
+                    let vt = heap.object_tail(v, TAG_TUPLE).unwrap();
+                    let name = atoms.resolve(kt[1].as_atom().unwrap()).unwrap().to_owned();
+                    let winner = vt[1].as_small().unwrap();
+                    let idx = vt[2].as_small().unwrap();
+                    seen.push((name, winner, idx));
+                })
+                .unwrap();
+                // B wins on shared indices 2 ("alpha") and 3 ("gamma").
+                assert_eq!(
+                    seen,
+                    vec![
+                        ("alpha".to_owned(), 2, 2),
+                        ("beta".to_owned(), 2, 4),
+                        ("delta".to_owned(), 1, 1),
+                        ("epsilon".to_owned(), 2, 5),
+                        ("gamma".to_owned(), 2, 3),
+                        ("zeta".to_owned(), 1, 0),
+                    ]
+                );
             })
             .unwrap();
     }
