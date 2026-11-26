@@ -2,25 +2,26 @@
 //!
 //! Pure-data grain states (immediates, lists, tuples, flatmaps, 32-way HAMTs, bigints,
 //! floats, and inline/refc/sub-binaries) pack into a self-contained `[RawWord]` fast lane
-//! with `SPACE_LITERAL` and `SPACE_OLD` evacuated into `SPACE_YOUNG`, a delta-atom UTF-8
-//! table (`atom_id > frozen_atom_ceiling`), deduplicated `RefcBin` payloads, `code_blake3_hash`,
-//! and a Castagnoli `CRC32C` checksum.
+//! with `SPACE_LITERAL` and `SPACE_OLD` evacuated into `SPACE_YOUNG`, UTF-8 names
+//! for referenced atoms beyond the shared bootstrap, deduplicated `RefcBin` payloads,
+//! a code hash, and a Castagnoli `CRC32C` checksum.
 //!
 //! States containing non-teleport terms (`HDR_CLOSURE`, `Pid`, `Port`, `LocalRef`,
-//! `ExternalId`, `ColdHandle`, `MatchCtx`, or `NativeRecord`) automatically omit the fast
-//! lane and emit the portable `etf_wire` v131 lane.
+//! `ExternalId`, `ColdHandle`, `MatchCtx`, or `NativeRecord`) use portable ETF v131
+//! when the encoder supports those terms.
 
 use core::cmp::Ordering;
 use core::fmt;
 use std::collections::{HashMap, HashSet};
 
 use dreamvm_core_word::{
-    AtomTable, AtomTableFull, EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS, HDR_BIG_INT, HDR_CLOSURE,
-    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
-    HDR_TUPLE, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG,
-    IMM_PID_TAG, IMM_PORT_TAG, NodeIdentityTable, RawWord, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG,
-    TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_IMM, TAG_SMALL, TAG_TUPLE,
+    AtomTable, AtomTableFull, BOOTSTRAP_ATOMS, EMPTY_TUPLE_RAW, FLATMAP_FLAG_ALL_ATOMS,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_NATIVE_REC, HDR_REFC_BIN,
+    HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK,
+    IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG, IMM_PORT_TAG, NodeIdentityTable, RawWord,
+    SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_IMM, TAG_SMALL,
+    TAG_TUPLE,
 };
 
 use crate::binary::ON_HEAP_BIN_LIMIT;
@@ -53,7 +54,7 @@ const FAST_LANE_HEADER_BYTES: usize = 20;
 
 /// Hard upper bound on fast-lane `RawWord` count (`16 Mi` words = `128 MiB`).
 pub const MAX_FAST_LANE_WORDS: usize = 16 * 1024 * 1024;
-/// Hard upper bound on delta-atom entries in one snapshot.
+/// Hard upper bound on atom names recorded in one snapshot.
 pub const MAX_DELTA_ATOMS: usize = 1_048_576;
 /// Hard upper bound on off-heap `RefcBin` entries in one snapshot.
 pub const MAX_REFC_BINS: usize = 1_048_576;
@@ -172,8 +173,9 @@ enum FastPackOutcome {
 
 struct FastLaneData {
     root: RawWord,
+    lane_bytes: usize,
     words: Vec<RawWord>,
-    delta_atoms: Vec<(u32, String)>,
+    atom_names: Vec<(u32, String)>,
     refc_bins: Vec<Vec<u8>>,
 }
 
@@ -183,11 +185,11 @@ struct FastPacker<'a> {
     lit: &'a [RawWord],
     bins: &'a crate::region::OffHeapBinTable,
     atoms: &'a AtomTable,
-    frozen_ceiling: u32,
+    lane_bytes: usize,
     words: Vec<RawWord>,
     visited: HashMap<(usize, usize), RawWord>,
-    delta_seen: HashSet<u32>,
-    delta_atoms: Vec<(u32, String)>,
+    atoms_seen: HashSet<u32>,
+    atom_names: Vec<(u32, String)>,
     refc_seen: HashMap<(u32, usize), u32>,
     refc_bins: Vec<Vec<u8>>,
     work: Vec<(usize, RawWord)>,
@@ -203,18 +205,43 @@ impl<'a> FastPacker<'a> {
         }
     }
 
+    fn append_words(&mut self, words: &[RawWord]) -> Result<usize, GrainSnapError> {
+        let dst = self.words.len();
+        if words.len() > MAX_FAST_LANE_WORDS - dst {
+            return Err(GrainSnapError::HeapInvalid);
+        }
+        self.lane_bytes = fast_lane_size_add(self.lane_bytes, words.len() * 8)?;
+        self.words.extend_from_slice(words);
+        Ok(dst)
+    }
+
     fn record_atom(&mut self, atom_id: u32) -> Result<(), GrainSnapError> {
         if atom_id == 0 || (atom_id as usize) > self.atoms.count() {
             return Err(GrainSnapError::HeapInvalid);
         }
-        if atom_id > self.frozen_ceiling && self.delta_seen.insert(atom_id) {
+        if atom_id as usize > BOOTSTRAP_ATOMS.len() && !self.atoms_seen.contains(&atom_id) {
+            if self.atom_names.len() == MAX_DELTA_ATOMS {
+                return Err(GrainSnapError::HeapInvalid);
+            }
             let name = self
                 .atoms
                 .resolve(atom_id)
                 .ok_or(GrainSnapError::HeapInvalid)?;
-            self.delta_atoms.push((atom_id, name));
+            let name_len = u16::try_from(name.len()).map_err(|_| GrainSnapError::HeapInvalid)?;
+            self.lane_bytes = fast_lane_size_add(self.lane_bytes, 6 + usize::from(name_len))?;
+            self.atoms_seen.insert(atom_id);
+            self.atom_names.push((atom_id, name));
         }
         Ok(())
+    }
+
+    fn reserve_refc_bin(&mut self, byte_len: usize) -> Result<u32, GrainSnapError> {
+        let slot = self.refc_bins.len();
+        if slot == MAX_REFC_BINS {
+            return Err(GrainSnapError::HeapInvalid);
+        }
+        self.lane_bytes = fast_lane_size_add(fast_lane_size_add(self.lane_bytes, 4)?, byte_len)?;
+        Ok(slot as u32)
     }
 
     fn copy_refc_bin(&mut self, old_bin_id: u32, byte_len: usize) -> Result<u32, GrainSnapError> {
@@ -225,8 +252,7 @@ impl<'a> FastPacker<'a> {
             .bins
             .get_slice(old_bin_id, byte_len)
             .ok_or(GrainSnapError::HeapInvalid)?;
-        let new_id =
-            u32::try_from(self.refc_bins.len()).map_err(|_| GrainSnapError::HeapInvalid)?;
+        let new_id = self.reserve_refc_bin(byte_len)?;
         self.refc_bins.push(slice.to_vec());
         self.refc_seen.insert((old_bin_id, byte_len), new_id);
         Ok(new_id)
@@ -241,18 +267,18 @@ impl<'a> FastPacker<'a> {
         let limb_slice = tail
             .get(1..1 + data_words)
             .ok_or(GrainSnapError::HeapInvalid)?;
+        let snap_bin_id = self.reserve_refc_bin(byte_len)?;
+        let dst = self.append_words(&[
+            RawWord::refc_bin_header(byte_len),
+            RawWord(u64::from(snap_bin_id)),
+        ])?;
         let mut bytes = Vec::with_capacity(byte_len);
         for (i, w) in limb_slice.iter().enumerate() {
             let le = w.0.to_le_bytes();
             let take = (byte_len - i * 8).min(8);
             bytes.extend_from_slice(&le[..take]);
         }
-        let snap_bin_id =
-            u32::try_from(self.refc_bins.len()).map_err(|_| GrainSnapError::HeapInvalid)?;
         self.refc_bins.push(bytes);
-        let dst = self.words.len();
-        self.words.push(RawWord::refc_bin_header(byte_len));
-        self.words.push(RawWord(snap_bin_id as u64));
         Ok(RawWord::direct(TAG_BOXED, SPACE_YOUNG, dst))
     }
 
@@ -287,9 +313,7 @@ impl<'a> FastPacker<'a> {
             let pair = src
                 .get(src_idx..src_idx + 2)
                 .ok_or(GrainSnapError::HeapInvalid)?;
-            let dst = self.words.len();
-            self.words.push(pair[0]);
-            self.words.push(pair[1]);
+            let dst = self.append_words(pair)?;
             let new_ptr = RawWord::direct(TAG_CONS, SPACE_YOUNG, dst);
             self.visited.insert((space, src_idx), new_ptr);
             self.work.push((dst + 1, pair[1]));
@@ -306,8 +330,7 @@ impl<'a> FastPacker<'a> {
             }
             let arity = RawWord::header_payload(hdr);
             let obj = tail.get(..1 + arity).ok_or(GrainSnapError::HeapInvalid)?;
-            let dst = self.words.len();
-            self.words.extend_from_slice(obj);
+            let dst = self.append_words(obj)?;
             let new_ptr = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, dst);
             self.visited.insert((space, src_idx), new_ptr);
             for i in (0..arity).rev() {
@@ -323,8 +346,7 @@ impl<'a> FastPacker<'a> {
         match hdr & HDR_SUBTAG_MASK {
             HDR_FLOAT => {
                 let pair = tail.get(..2).ok_or(GrainSnapError::HeapInvalid)?;
-                let dst = self.words.len();
-                self.words.extend_from_slice(pair);
+                let dst = self.append_words(pair)?;
                 let new_ptr = RawWord::direct(TAG_BOXED, SPACE_YOUNG, dst);
                 self.visited.insert((space, src_idx), new_ptr);
                 Ok(Some(new_ptr))
@@ -335,8 +357,7 @@ impl<'a> FastPacker<'a> {
                     return Err(GrainSnapError::HeapInvalid);
                 }
                 let obj = tail.get(..1 + limbs).ok_or(GrainSnapError::HeapInvalid)?;
-                let dst = self.words.len();
-                self.words.extend_from_slice(obj);
+                let dst = self.append_words(obj)?;
                 let new_ptr = RawWord::direct(TAG_BOXED, SPACE_YOUNG, dst);
                 self.visited.insert((space, src_idx), new_ptr);
                 Ok(Some(new_ptr))
@@ -353,8 +374,7 @@ impl<'a> FastPacker<'a> {
                 let obj = tail
                     .get(..1 + data_words)
                     .ok_or(GrainSnapError::HeapInvalid)?;
-                let dst = self.words.len();
-                self.words.extend_from_slice(obj);
+                let dst = self.append_words(obj)?;
                 let new_ptr = RawWord::direct(TAG_BOXED, SPACE_YOUNG, dst);
                 self.visited.insert((space, src_idx), new_ptr);
                 Ok(Some(new_ptr))
@@ -364,17 +384,17 @@ impl<'a> FastPacker<'a> {
                 let byte_len = RawWord::header_payload(hdr);
                 let old_bin_id = pair[1].0 as u32;
                 let snap_bin_id = self.copy_refc_bin(old_bin_id, byte_len)?;
-                let dst = self.words.len();
-                self.words.push(RawWord::refc_bin_header(byte_len));
-                self.words.push(RawWord(snap_bin_id as u64));
+                let dst = self.append_words(&[
+                    RawWord::refc_bin_header(byte_len),
+                    RawWord(u64::from(snap_bin_id)),
+                ])?;
                 let new_ptr = RawWord::direct(TAG_BOXED, SPACE_YOUNG, dst);
                 self.visited.insert((space, src_idx), new_ptr);
                 Ok(Some(new_ptr))
             }
             HDR_SUB_BIN => {
                 let quad = tail.get(..4).ok_or(GrainSnapError::HeapInvalid)?;
-                let dst = self.words.len();
-                self.words.extend_from_slice(quad);
+                let dst = self.append_words(quad)?;
                 let new_ptr = RawWord::direct(TAG_BOXED, SPACE_YOUNG, dst);
                 self.visited.insert((space, src_idx), new_ptr);
                 self.work.push((dst + 1, quad[1]));
@@ -386,8 +406,7 @@ impl<'a> FastPacker<'a> {
                     return Err(GrainSnapError::HeapInvalid);
                 }
                 let obj = tail.get(..2 + arity).ok_or(GrainSnapError::HeapInvalid)?;
-                let dst = self.words.len();
-                self.words.extend_from_slice(obj);
+                let dst = self.append_words(obj)?;
                 let new_ptr = RawWord::direct(TAG_BOXED, SPACE_YOUNG, dst);
                 self.visited.insert((space, src_idx), new_ptr);
                 for i in (0..arity).rev() {
@@ -400,8 +419,7 @@ impl<'a> FastPacker<'a> {
                 let view = decode_hamt_node(tail).ok_or(GrainSnapError::HeapInvalid)?;
                 let total = RawWord::hamt_node_words(hdr);
                 let obj = tail.get(..total).ok_or(GrainSnapError::HeapInvalid)?;
-                let dst = self.words.len();
-                self.words.extend_from_slice(obj);
+                let dst = self.append_words(obj)?;
                 let new_ptr = RawWord::direct(TAG_BOXED, SPACE_YOUNG, dst);
                 self.visited.insert((space, src_idx), new_ptr);
 
@@ -449,48 +467,62 @@ impl<'a> FastPacker<'a> {
         }
         Ok(FastPackOutcome::Packed(FastLaneData {
             root: new_root,
+            lane_bytes: self.lane_bytes,
             words: self.words,
-            delta_atoms: self.delta_atoms,
+            atom_names: self.atom_names,
             refc_bins: self.refc_bins,
         }))
     }
 }
 
-fn encode_fast_lane(data: &FastLaneData) -> Result<Vec<u8>, GrainSnapError> {
-    let word_count = u32::try_from(data.words.len()).map_err(|_| GrainSnapError::HeapInvalid)?;
-    let delta_count =
-        u32::try_from(data.delta_atoms.len()).map_err(|_| GrainSnapError::HeapInvalid)?;
-    let refc_count =
-        u32::try_from(data.refc_bins.len()).map_err(|_| GrainSnapError::HeapInvalid)?;
+fn snapshot_buffer(len: usize) -> Result<Vec<u8>, GrainSnapError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| GrainSnapError::HeapInvalid)?;
+    Ok(bytes)
+}
 
-    let mut atom_bytes = 0usize;
-    for (_, name) in &data.delta_atoms {
-        let len_u16 = u16::try_from(name.len()).map_err(|_| GrainSnapError::HeapInvalid)?;
-        atom_bytes += 4 + 2 + usize::from(len_u16);
+fn fast_lane_size_add(total: usize, extra: usize) -> Result<usize, GrainSnapError> {
+    total
+        .checked_add(extra)
+        .filter(|&len| u32::try_from(len).is_ok() && len <= isize::MAX as usize)
+        .ok_or(GrainSnapError::HeapInvalid)
+}
+
+fn encode_fast_lane(data: &FastLaneData) -> Result<Vec<u8>, GrainSnapError> {
+    if !fast_lane_counts_fit(
+        data.words.len(),
+        data.atom_names.len(),
+        data.refc_bins.len(),
+    ) {
+        return Err(GrainSnapError::HeapInvalid);
     }
-    let refc_bytes: usize = data.refc_bins.iter().map(|b| 4 + b.len()).sum();
-    let total = FAST_LANE_HEADER_BYTES + data.words.len() * 8 + atom_bytes + refc_bytes;
-    let mut out = Vec::with_capacity(total);
+    let word_count = data.words.len() as u32;
+    let atom_count = data.atom_names.len() as u32;
+    let refc_count = data.refc_bins.len() as u32;
+
+    let mut out = snapshot_buffer(data.lane_bytes)?;
 
     out.extend_from_slice(&data.root.0.to_le_bytes());
     out.extend_from_slice(&word_count.to_le_bytes());
-    out.extend_from_slice(&delta_count.to_le_bytes());
+    out.extend_from_slice(&atom_count.to_le_bytes());
     out.extend_from_slice(&refc_count.to_le_bytes());
 
     for &w in &data.words {
         out.extend_from_slice(&w.0.to_le_bytes());
     }
-    for (atom_id, name) in &data.delta_atoms {
+    for (atom_id, name) in &data.atom_names {
         let len_u16 = name.len() as u16;
         out.extend_from_slice(&atom_id.to_le_bytes());
         out.extend_from_slice(&len_u16.to_le_bytes());
         out.extend_from_slice(name.as_bytes());
     }
     for bin in &data.refc_bins {
-        let len_u32 = u32::try_from(bin.len()).map_err(|_| GrainSnapError::HeapInvalid)?;
-        out.extend_from_slice(&len_u32.to_le_bytes());
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
         out.extend_from_slice(bin);
     }
+    debug_assert_eq!(out.len(), data.lane_bytes);
     Ok(out)
 }
 
@@ -500,7 +532,9 @@ fn encode_fast_lane(data: &FastLaneData) -> Result<Vec<u8>, GrainSnapError> {
 /// `SPACE_OLD` into `SPACE_YOUNG`). Under [`GrainSnapPackMode::DurableDualLane`], the
 /// portable `etf_wire` v131 payload is also emitted. If the reachable graph contains
 /// non-fast-lane terms (`HDR_CLOSURE`, `Pid`, `Port`, `LocalRef`, `ExternalId`,
-/// `ColdHandle`, `MatchCtx`, or `NativeRecord`), only the portable ETF lane is emitted.
+/// `ColdHandle`, `MatchCtx`, or `NativeRecord`), packing uses the portable ETF encoder
+/// and returns its error if the term cannot be encoded.
+/// A fast lane that exceeds the size or count limits returns [`GrainSnapError::HeapInvalid`].
 #[allow(clippy::too_many_arguments)]
 pub fn pack_grain_snapshot_v1(
     owner: &RegionOwner,
@@ -530,11 +564,11 @@ pub fn pack_grain_snapshot_v1(
         lit,
         bins: &owner.bins,
         atoms,
-        frozen_ceiling,
+        lane_bytes: FAST_LANE_HEADER_BYTES,
         words: Vec::new(),
         visited: HashMap::new(),
-        delta_seen: HashSet::new(),
-        delta_atoms: Vec::new(),
+        atoms_seen: HashSet::new(),
+        atom_names: Vec::new(),
         refc_seen: HashMap::new(),
         refc_bins: Vec::new(),
         work: Vec::new(),
@@ -576,9 +610,11 @@ pub fn pack_grain_snapshot_v1(
     let fast_len_u32 = u32::try_from(fast_slice.len()).map_err(|_| GrainSnapError::HeapInvalid)?;
     let etf_len_u32 = u32::try_from(etf_slice.len()).map_err(|_| GrainSnapError::HeapInvalid)?;
 
-    let total_len =
-        OUTER_HEADER_BYTES + fast_slice.len() + etf_slice.len() + OUTER_TRAILER_CRC_BYTES;
-    let mut out = Vec::with_capacity(total_len);
+    let total_len = (OUTER_HEADER_BYTES + OUTER_TRAILER_CRC_BYTES)
+        .checked_add(fast_slice.len())
+        .and_then(|len| len.checked_add(etf_slice.len()))
+        .ok_or(GrainSnapError::HeapInvalid)?;
+    let mut out = snapshot_buffer(total_len)?;
     out.extend_from_slice(&DREAM_GRAIN_SNAP_MAGIC);
     out.push(DREAM_GRAIN_SNAP_VERSION);
     out.push(flags);
@@ -743,8 +779,7 @@ struct VerifiedFastLane<'a> {
 fn verify_traced_word(
     w: RawWord,
     frozen_ceiling: u32,
-    atoms: &AtomTable,
-    delta_ids: &HashSet<u32>,
+    atom_ids: &HashSet<u32>,
     obj_kinds: &[ObjKind],
 ) -> Result<(), GrainSnapError> {
     if !w.is_direct_ptr() {
@@ -763,16 +798,11 @@ fn verify_traced_word(
                     if id == 0 {
                         return Err(GrainSnapError::CorruptSnapshot("zero atom id"));
                     }
-                    if id <= frozen_ceiling {
-                        if (id as usize) > atoms.frozen_len() {
-                            return Err(GrainSnapError::CorruptSnapshot(
-                                "frozen atom out of range",
-                            ));
-                        }
+                    if id as usize <= BOOTSTRAP_ATOMS.len() || atom_ids.contains(&id) {
                         return Ok(());
                     }
-                    if delta_ids.contains(&id) {
-                        return Ok(());
+                    if id <= frozen_ceiling {
+                        return Err(GrainSnapError::IncompatibleFastLane);
                     }
                     return Err(GrainSnapError::CorruptSnapshot("unknown dynamic atom id"));
                 }
@@ -891,24 +921,20 @@ fn verify_hamt_subnodes(
 }
 
 fn push_dag_child(
-    stack: &mut Vec<(usize, usize, bool)>,
+    stack: &mut Vec<(usize, bool)>,
     color: &[u8],
     child: RawWord,
-    hamt_depth: usize,
 ) -> Result<(), GrainSnapError> {
     if !child.is_direct_ptr() {
         return Ok(());
     }
     let idx = child.ptr_index();
-    if hamt_depth > HAMT_MAX_PATH {
-        return Err(GrainSnapError::CorruptSnapshot("hamt depth exceeds limit"));
-    }
     match color.get(idx).copied() {
         Some(1) => Err(GrainSnapError::CorruptSnapshot(
             "cyclic term graph in fast lane",
         )),
         Some(0) => {
-            stack.push((idx, hamt_depth, false));
+            stack.push((idx, false));
             Ok(())
         }
         Some(_) => Ok(()),
@@ -930,14 +956,30 @@ fn verify_acyclic_dag(
         if color[start_idx] != 0 {
             return Ok(());
         }
-        stack.push((start_idx, 0usize, false));
-        while let Some((idx, hamt_depth, exiting)) = stack.pop() {
+        stack.push((start_idx, false));
+        while let Some((idx, exiting)) = stack.pop() {
             if exiting {
-                color[idx] = 2;
+                // Completed nodes store 2 plus the longest path through trie edges.
+                // A shared subtree contributes the same height to every parent.
+                let mut height = 0;
+                if matches!(obj_kinds[idx], ObjKind::HamtHead | ObjKind::HamtInner) {
+                    let total = RawWord::hamt_node_words(words[idx].0);
+                    if let Some(HamtNodeView::Champ { subnodes, .. }) =
+                        decode_hamt_node(&words[idx..idx + total])
+                    {
+                        for &sub in subnodes {
+                            height = height.max(color[sub.ptr_index()] - 2 + 1);
+                        }
+                    }
+                }
+                if usize::from(height) > HAMT_MAX_PATH {
+                    return Err(GrainSnapError::CorruptSnapshot("hamt depth exceeds limit"));
+                }
+                color[idx] = height + 2;
                 continue;
             }
             match color[idx] {
-                2 => continue,
+                2.. => continue,
                 1 => {
                     return Err(GrainSnapError::CorruptSnapshot(
                         "cyclic term graph in fast lane",
@@ -946,28 +988,25 @@ fn verify_acyclic_dag(
                 _ => {}
             }
             color[idx] = 1;
-            stack.push((idx, hamt_depth, true));
+            stack.push((idx, true));
 
             match obj_kinds[idx] {
                 ObjKind::Cons => {
-                    push_dag_child(&mut stack, &color, words[idx], 0)?;
-                    push_dag_child(&mut stack, &color, words[idx + 1], 0)?;
+                    push_dag_child(&mut stack, &color, words[idx])?;
+                    push_dag_child(&mut stack, &color, words[idx + 1])?;
                 }
                 ObjKind::Tuple(arity) => {
                     for i in 0..arity {
-                        push_dag_child(&mut stack, &color, words[idx + 1 + i], 0)?;
+                        push_dag_child(&mut stack, &color, words[idx + 1 + i])?;
                     }
                 }
                 ObjKind::FlatMap(arity) => {
-                    push_dag_child(&mut stack, &color, words[idx + 1], 0)?;
+                    push_dag_child(&mut stack, &color, words[idx + 1])?;
                     for i in 0..arity {
-                        push_dag_child(&mut stack, &color, words[idx + 2 + i], 0)?;
+                        push_dag_child(&mut stack, &color, words[idx + 2 + i])?;
                     }
                 }
                 ObjKind::HamtHead | ObjKind::HamtInner => {
-                    if hamt_depth > HAMT_MAX_PATH {
-                        return Err(GrainSnapError::CorruptSnapshot("hamt depth exceeds limit"));
-                    }
                     let total = RawWord::hamt_node_words(words[idx].0);
                     let view = decode_hamt_node(&words[idx..idx + total])
                         .ok_or(GrainSnapError::CorruptSnapshot("invalid hamt node"))?;
@@ -978,21 +1017,21 @@ fn verify_acyclic_dag(
                             ..
                         } => {
                             for &kv in inline_kvs {
-                                push_dag_child(&mut stack, &color, kv, 0)?;
+                                push_dag_child(&mut stack, &color, kv)?;
                             }
                             for &sub in subnodes {
-                                push_dag_child(&mut stack, &color, sub, hamt_depth + 1)?;
+                                push_dag_child(&mut stack, &color, sub)?;
                             }
                         }
                         HamtNodeView::Collision { inline_kvs, .. } => {
                             for &kv in inline_kvs {
-                                push_dag_child(&mut stack, &color, kv, 0)?;
+                                push_dag_child(&mut stack, &color, kv)?;
                             }
                         }
                     }
                 }
                 ObjKind::SubBin => {
-                    push_dag_child(&mut stack, &color, words[idx + 1], 0)?;
+                    push_dag_child(&mut stack, &color, words[idx + 1])?;
                 }
                 ObjKind::Float
                 | ObjKind::BigInt
@@ -1015,6 +1054,10 @@ fn verify_acyclic_dag(
     Ok(())
 }
 
+fn fast_lane_counts_fit(words: usize, atoms: usize, bins: usize) -> bool {
+    words <= MAX_FAST_LANE_WORDS && atoms <= MAX_DELTA_ATOMS && bins <= MAX_REFC_BINS
+}
+
 fn parse_and_verify_fast_lane<'a>(
     fast_bytes: &'a [u8],
     frozen_ceiling: u32,
@@ -1028,13 +1071,10 @@ fn parse_and_verify_fast_lane<'a>(
     let mut off = 0usize;
     let root = RawWord(read_u64_le(fast_bytes, &mut off, "root_word")?);
     let word_count = read_u32_le(fast_bytes, &mut off, "word_count")? as usize;
-    let delta_count = read_u32_le(fast_bytes, &mut off, "delta_atom_count")? as usize;
+    let atom_count = read_u32_le(fast_bytes, &mut off, "atom_name_count")? as usize;
     let refc_count = read_u32_le(fast_bytes, &mut off, "refc_bin_count")? as usize;
 
-    if word_count > MAX_FAST_LANE_WORDS
-        || delta_count > MAX_DELTA_ATOMS
-        || refc_count > MAX_REFC_BINS
-    {
+    if !fast_lane_counts_fit(word_count, atom_count, refc_count) {
         return Err(GrainSnapError::CorruptSnapshot(
             "fast lane count exceeds hard cap",
         ));
@@ -1054,34 +1094,40 @@ fn parse_and_verify_fast_lane<'a>(
         words.push(RawWord(u64::from_le_bytes(*chunk)));
     }
 
-    let mut delta_atoms = Vec::with_capacity(delta_count);
-    let mut delta_ids = HashSet::with_capacity(delta_count);
-    for _ in 0..delta_count {
-        let old_id = read_u32_le(fast_bytes, &mut off, "delta atom id")?;
-        if old_id <= frozen_ceiling || !delta_ids.insert(old_id) {
+    let mut delta_atoms = Vec::with_capacity(atom_count);
+    let mut atom_ids = HashSet::with_capacity(atom_count);
+    for _ in 0..atom_count {
+        let old_id = read_u32_le(fast_bytes, &mut off, "recorded atom id")?;
+        if old_id as usize <= BOOTSTRAP_ATOMS.len() || !atom_ids.insert(old_id) {
             return Err(GrainSnapError::CorruptSnapshot(
-                "invalid or duplicate delta atom id",
+                "invalid or duplicate recorded atom id",
             ));
         }
-        let name_len = usize::from(read_u16_le(fast_bytes, &mut off, "delta atom len")?);
+        let name_len = usize::from(read_u16_le(fast_bytes, &mut off, "atom name len")?);
         let name_bytes = fast_bytes
             .get(off..off + name_len)
-            .ok_or(GrainSnapError::CorruptSnapshot("truncated delta atom name"))?;
+            .ok_or(GrainSnapError::CorruptSnapshot("truncated atom name"))?;
         off += name_len;
         let name = core::str::from_utf8(name_bytes)
-            .map_err(|_| GrainSnapError::CorruptSnapshot("non-utf8 delta atom"))?;
-        delta_atoms.push((old_id, name));
+            .map_err(|_| GrainSnapError::CorruptSnapshot("non-utf8 atom name"))?;
+        if old_id <= frozen_ceiling {
+            if atoms.frozen_base().get_str(old_id) != Some(name) {
+                return Err(GrainSnapError::IncompatibleFastLane);
+            }
+        } else {
+            delta_atoms.push((old_id, name));
+        }
     }
 
     let mut refc_bins = Vec::with_capacity(refc_count);
     for _ in 0..refc_count {
         let bin_len = read_u32_le(fast_bytes, &mut off, "refc bin len")? as usize;
-        let bin_bytes =
-            fast_bytes
-                .get(off..off + bin_len)
-                .ok_or(GrainSnapError::CorruptSnapshot(
-                    "truncated refc bin payload",
-                ))?;
+        let bin_bytes = fast_bytes
+            .get(off..)
+            .and_then(|tail| tail.get(..bin_len))
+            .ok_or(GrainSnapError::CorruptSnapshot(
+                "truncated refc bin payload",
+            ))?;
         off += bin_len;
         refc_bins.push(bin_bytes);
     }
@@ -1196,30 +1242,18 @@ fn parse_and_verify_fast_lane<'a>(
     }
 
     // Pass 2: validate `root` and every traced word / structural constraint.
-    verify_traced_word(root, frozen_ceiling, atoms, &delta_ids, &obj_kinds)?;
+    verify_traced_word(root, frozen_ceiling, &atom_ids, &obj_kinds)?;
     pos = 0;
     while pos < word_count {
         match obj_kinds[pos] {
             ObjKind::Cons => {
-                verify_traced_word(words[pos], frozen_ceiling, atoms, &delta_ids, &obj_kinds)?;
-                verify_traced_word(
-                    words[pos + 1],
-                    frozen_ceiling,
-                    atoms,
-                    &delta_ids,
-                    &obj_kinds,
-                )?;
+                verify_traced_word(words[pos], frozen_ceiling, &atom_ids, &obj_kinds)?;
+                verify_traced_word(words[pos + 1], frozen_ceiling, &atom_ids, &obj_kinds)?;
                 pos += 2;
             }
             ObjKind::Tuple(arity) => {
                 for i in 0..arity {
-                    verify_traced_word(
-                        words[pos + 1 + i],
-                        frozen_ceiling,
-                        atoms,
-                        &delta_ids,
-                        &obj_kinds,
-                    )?;
+                    verify_traced_word(words[pos + 1 + i], frozen_ceiling, &atom_ids, &obj_kinds)?;
                 }
                 pos += 1 + arity;
             }
@@ -1257,13 +1291,7 @@ fn parse_and_verify_fast_lane<'a>(
                     }
                 }
                 for i in 0..arity {
-                    verify_traced_word(
-                        words[pos + 2 + i],
-                        frozen_ceiling,
-                        atoms,
-                        &delta_ids,
-                        &obj_kinds,
-                    )?;
+                    verify_traced_word(words[pos + 2 + i], frozen_ceiling, &atom_ids, &obj_kinds)?;
                 }
                 pos += 2 + arity;
             }
@@ -1275,13 +1303,13 @@ fn parse_and_verify_fast_lane<'a>(
                 match view {
                     HamtNodeView::Champ { inline_kvs, .. } => {
                         for &kv in inline_kvs {
-                            verify_traced_word(kv, frozen_ceiling, atoms, &delta_ids, &obj_kinds)?;
+                            verify_traced_word(kv, frozen_ceiling, &atom_ids, &obj_kinds)?;
                         }
                         verify_hamt_subnodes(&words, pos, &obj_kinds)?;
                     }
                     HamtNodeView::Collision { inline_kvs, .. } => {
                         for &kv in inline_kvs {
-                            verify_traced_word(kv, frozen_ceiling, atoms, &delta_ids, &obj_kinds)?;
+                            verify_traced_word(kv, frozen_ceiling, &atom_ids, &obj_kinds)?;
                         }
                     }
                 }
@@ -1655,7 +1683,7 @@ fn materialize_fast_lane(
         has_maps,
     } = verified;
 
-    // 1. Intern all dynamic atoms atomically before mutating `target`.
+    // 1. Intern dynamic atoms before mutating the target heap. The atom table is append-only.
     let mut atom_remap: HashMap<u32, u32> = HashMap::new();
     for (old_id, name) in delta_atoms {
         let new_id = atoms
@@ -1714,9 +1742,12 @@ fn materialize_fast_lane(
 ///
 /// Fast-lane restore activates when `FLAG_HAS_FAST_LANE` is present and both
 /// `code_blake3_hash` and `frozen_atom_ceiling` match `expected_code_blake3_hash` and
-/// `atoms.frozen_len()`. Otherwise, if `FLAG_HAS_PORTABLE_ETF` is set, the portable ETF
-/// fallback lane is decoded into `target`. The fast lane rejects noncanonical
-/// immediate encodings as [`GrainSnapError::CorruptSnapshot`] before materializing.
+/// `atoms.frozen_len()`, and the names at all referenced frozen atom IDs agree.
+/// If the fast lane is incompatible, the portable ETF lane can restore into an
+/// empty target heap. Portable restore may collect with only the decoded root.
+/// The fast lane verifies its graph before materializing. Atom interning is
+/// append-only, so atoms interned before a restore error remain in the table.
+/// A fast-lane rekey error can leave unreachable allocations in the target.
 pub fn restore_grain_snapshot_v1(
     bytes: &[u8],
     target: &mut RegionOwner,
@@ -1735,18 +1766,24 @@ pub fn restore_grain_snapshot_v1(
         && hdr.frozen_atom_ceiling == target_frozen_ceiling;
 
     if fast_compatible {
-        let verified =
-            parse_and_verify_fast_lane(parsed.fast_lane, hdr.frozen_atom_ceiling, atoms)?;
-        let root = materialize_fast_lane(verified, target, atoms)?;
-        return Ok(RestoredGrainSnap {
-            root,
-            schema: hdr.schema,
-            lane: SnapLane::FastLane,
-        });
+        match parse_and_verify_fast_lane(parsed.fast_lane, hdr.frozen_atom_ceiling, atoms) {
+            Ok(verified) => {
+                let root = materialize_fast_lane(verified, target, atoms)?;
+                return Ok(RestoredGrainSnap {
+                    root,
+                    schema: hdr.schema,
+                    lane: SnapLane::FastLane,
+                });
+            }
+            Err(GrainSnapError::IncompatibleFastLane) => {}
+            Err(err) => return Err(err),
+        }
     }
 
     if (hdr.flags & FLAG_HAS_PORTABLE_ETF) != 0 {
-        target.reserve_young(parsed.etf_lane.len().max(64));
+        if target.young_top != 0 || target.old_top != 0 {
+            return Err(GrainSnapError::HeapInvalid);
+        }
         let (decoded_res, overflow) = target
             .with_heap_mut(|heap| {
                 decode_etf_v131_to_heap(
@@ -1772,4 +1809,20 @@ pub fn restore_grain_snapshot_v1(
     }
 
     Err(GrainSnapError::IncompatibleFastLane)
+}
+
+#[cfg(test)]
+#[test]
+fn grain_snap_writer_rejects_reader_count_limit() {
+    let data = FastLaneData {
+        root: RawWord::NIL,
+        lane_bytes: FAST_LANE_HEADER_BYTES + (MAX_REFC_BINS + 1) * 4,
+        words: Vec::new(),
+        atom_names: Vec::new(),
+        refc_bins: vec![Vec::new(); MAX_REFC_BINS + 1],
+    };
+    assert!(matches!(
+        encode_fast_lane(&data),
+        Err(GrainSnapError::HeapInvalid)
+    ));
 }

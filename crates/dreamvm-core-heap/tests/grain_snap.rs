@@ -576,14 +576,16 @@ fn cross_vm_delta_atom_remapping_preserves_flatmap_and_hamt_lookups() {
 }
 
 #[test]
-fn full_atom_table_returns_typed_error_without_mutating_target() {
+fn atom_refusal_keeps_interned_prefix_and_leaves_target_heap_untouched() {
     let (atoms_a, nodes_a, local_a) = make_vm_ctx();
-    let dyn_atom = RawWord::atom(atoms_a.intern("overflow_dyn_atom"));
+    let first = RawWord::atom(atoms_a.intern("accepted_atom"));
+    let second = RawWord::atom(atoms_a.intern("refused_atom"));
 
     let mut src = RegionOwner::with_capacity(64, 0);
     let mut root = RawWord::nil();
     src.with_heap_mut(|heap| {
-        root = heap.alloc_tuple(&[dyn_atom, RawWord::small(1)]);
+        let binary = alloc_binary_raw(heap, &[0xC0; 256]);
+        root = heap.alloc_tuple(&[first, second, binary]);
     })
     .unwrap();
 
@@ -600,7 +602,8 @@ fn full_atom_table_returns_typed_error_without_mutating_target() {
     )
     .unwrap();
 
-    let limited = AtomTable::with_limit(AtomLimit::from_exact_cap(48));
+    // Bootstrap and the local node name use 49 slots.
+    let limited = AtomTable::with_limit(AtomLimit::from_exact_cap(50));
     let nodes_b = NodeIdentityTable::new();
     let local_b = VmIdentity::new(&limited, "limited@127.0.0.1", 1);
     let mut target = RegionOwner::with_capacity(64, 0);
@@ -616,7 +619,10 @@ fn full_atom_table_returns_typed_error_without_mutating_target() {
     )
     .unwrap_err();
     assert_eq!(err, GrainSnapError::AtomTableFull);
+    assert!(limited.lookup("accepted_atom").is_some());
+    assert_eq!(limited.lookup("refused_atom"), None);
     assert_eq!(target.young_top, 0);
+    assert_eq!(target.offheap_bin_count(), 0);
 }
 
 #[test]
@@ -1461,4 +1467,184 @@ fn restored_snapshot_survives_minor_and_full_gc_across_all_types() {
         .unwrap()
         .0;
     assert!(final_ok);
+}
+
+#[test]
+fn portable_restore_requires_an_empty_target() {
+    let (atoms, nodes, local_id) = make_vm_ctx();
+    let mut target = RegionOwner::with_capacity(64, 0);
+    let (root, _) = target
+        .with_heap_mut(|heap| heap.alloc_tuple2(RawWord::small(1), RawWord::small(2)))
+        .unwrap();
+    let frame = pack_grain_snapshot_v1(
+        &target,
+        None,
+        root,
+        1,
+        hash_a(),
+        GrainSnapPackMode::DurableDualLane,
+        &atoms,
+        &nodes,
+        &local_id,
+    )
+    .unwrap();
+    let before = target.young_top;
+    assert_eq!(
+        restore_grain_snapshot_v1(
+            &frame,
+            &mut target,
+            hash_b(),
+            &atoms,
+            &nodes,
+            &local_id,
+            EtfDecodeOpts::default(),
+        ),
+        Err(GrainSnapError::HeapInvalid)
+    );
+    assert_eq!(target.young_top, before);
+}
+
+#[test]
+fn invalid_portable_term_does_not_reserve_for_the_frame_length() {
+    let (atoms, nodes, local_id) = make_vm_ctx();
+    let owner = RegionOwner::with_capacity(64, 0);
+    let mut frame = pack_grain_snapshot_v1(
+        &owner,
+        None,
+        RawWord::small(1),
+        1,
+        hash_a(),
+        GrainSnapPackMode::DurableDualLane,
+        &atoms,
+        &nodes,
+        &local_id,
+    )
+    .unwrap();
+    let etf_len = inspect_grain_snapshot_v1(&frame).unwrap().etf_lane_len as usize;
+    let etf_tag = frame.len() - 4 - etf_len + 1;
+    frame[etf_tag] = 0;
+    rewrite_crc(&mut frame);
+
+    let mut target = RegionOwner::with_capacity(1, 0);
+    let before = target.young_words();
+    assert!(matches!(
+        restore_grain_snapshot_v1(
+            &frame,
+            &mut target,
+            hash_b(),
+            &atoms,
+            &nodes,
+            &local_id,
+            EtfDecodeOpts::default(),
+        ),
+        Err(GrainSnapError::EtfDecode(_))
+    ));
+    assert_eq!(target.young_words(), before);
+}
+
+#[test]
+fn frozen_atom_slots_must_have_the_same_names_for_fast_restore() {
+    use dreamvm_core_word::frozen_atoms::FrozenAtomBase;
+
+    let source = AtomTable::with_frozen_base(Arc::new(
+        FrozenAtomBase::from_atoms(["source_state"]).unwrap(),
+    ));
+    let destination = AtomTable::with_frozen_base(Arc::new(
+        FrozenAtomBase::from_atoms(["other_state"]).unwrap(),
+    ));
+    let nodes = NodeIdentityTable::new();
+    let local_source = VmIdentity::new(&source, "grain_source", 1);
+    let local_destination = VmIdentity::new(&destination, "grain_destination", 1);
+    let owner = RegionOwner::with_capacity(64, 0);
+    let root = RawWord::atom(source.intern("source_state"));
+    let restore = |mode, destination: &AtomTable, local_destination: &VmIdentity| {
+        let frame = pack_grain_snapshot_v1(
+            &owner,
+            None,
+            root,
+            1,
+            hash_a(),
+            mode,
+            &source,
+            &nodes,
+            &local_source,
+        )
+        .unwrap();
+        restore_grain_snapshot_v1(
+            &frame,
+            &mut RegionOwner::with_capacity(64, 0),
+            hash_a(),
+            destination,
+            &nodes,
+            local_destination,
+            EtfDecodeOpts::default(),
+        )
+    };
+    assert_eq!(
+        restore(
+            GrainSnapPackMode::TeleportOnly,
+            &destination,
+            &local_destination
+        ),
+        Err(GrainSnapError::IncompatibleFastLane)
+    );
+    let restored = restore(
+        GrainSnapPackMode::DurableDualLane,
+        &destination,
+        &local_destination,
+    )
+    .unwrap();
+    assert_eq!(restored.lane, SnapLane::PortableEtf);
+    assert_eq!(
+        destination
+            .resolve(restored.root.as_atom().unwrap())
+            .as_deref(),
+        Some("source_state")
+    );
+
+    let compatible = restore(GrainSnapPackMode::TeleportOnly, &source, &local_source).unwrap();
+    assert_eq!(compatible.lane, SnapLane::FastLane);
+    assert_eq!(compatible.root, root);
+}
+
+#[test]
+fn shared_hamt_subtree_must_fit_each_path() {
+    use dreamvm_core_heap::hamt::{HAMT_MAX_PATH, champ_header, champ_meta_word};
+
+    let (atoms, nodes, local_id) = make_vm_ctx();
+    let ptr = |idx| RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx);
+    let mut words = vec![
+        champ_header(true, 0, 0b11),
+        RawWord::small(2),
+        champ_meta_word(0b11),
+        ptr(11),
+        ptr(5),
+        champ_header(false, 0, 1),
+        champ_meta_word(1),
+        ptr(8),
+        champ_header(false, 1, 0),
+        RawWord::small(1),
+        RawWord::small(2),
+    ];
+    // The shared subtree fits under the first edge. At maximum depth on the
+    // second path its own child would exceed the walker's limit.
+    for _ in 1..HAMT_MAX_PATH {
+        let next = words.len() + 3;
+        words.extend([champ_header(false, 0, 1), champ_meta_word(1), ptr(next)]);
+    }
+    let last = words.len() - 1;
+    words[last] = ptr(5);
+    let frame = build_crafted_fast_lane_frame(ptr(0), &words, &[], &[], atoms.frozen_len() as u32);
+    assert_eq!(
+        restore_grain_snapshot_v1(
+            &frame,
+            &mut RegionOwner::with_capacity(64, 0),
+            hash_a(),
+            &atoms,
+            &nodes,
+            &local_id,
+            EtfDecodeOpts::default(),
+        ),
+        Err(GrainSnapError::CorruptSnapshot("hamt depth exceeds limit"))
+    );
 }
