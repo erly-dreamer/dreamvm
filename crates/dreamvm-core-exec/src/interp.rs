@@ -985,6 +985,13 @@ pub fn run_turn_with_kernel_osr_tracked(
                         }
                         pc += 1;
                     }
+                    Err(BifErr::SystemLimit) => match handle_isolate_quota_refusal(env, pc, reds) {
+                        Ok(next_pc) => {
+                            pc = next_pc;
+                            continue;
+                        }
+                        Err(out) => return out,
+                    },
                     Err(e) => return TurnOutcome::fault(e as u32),
                 }
             }

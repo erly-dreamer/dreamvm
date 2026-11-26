@@ -2421,6 +2421,10 @@ pub extern "C" fn rt_exec_complex(
                         }
                         Ok(pc + 1)
                     }
+                    Some((Err(dreamvm_core_heap::HeapErr::SystemLimit), _)) => {
+                        let reds = *env.reductions_left;
+                        dreamvm_core_exec::interp::handle_isolate_quota_refusal(env, pc, reds)
+                    }
                     _ => Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH)),
                 }
             }

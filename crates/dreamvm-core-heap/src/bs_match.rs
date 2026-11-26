@@ -9,7 +9,10 @@ use dreamvm_core_word::{
     SPACE_YOUNG, TAG_BOXED, TAG_MASK, TAG_OVERFLOW,
 };
 
-use crate::binary::alloc_binary_raw;
+use crate::binary::{
+    ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_sub_bin_raw, check_offheap_binary_quota,
+    extract_bytes_from_root_tail,
+};
 use crate::region::{HeapErr, HeapMut};
 
 /// Allocates a 4-word inline `HDR_MATCH_CTX` (`[HDR_MATCH_CTX, backing_bin, bit_offset, bit_limit]`)
@@ -67,9 +70,13 @@ pub fn bs_get_u16_be_raw(heap: &mut HeapMut<'_>, mctx: RawWord) -> Result<RawWor
 }
 
 /// Reads a big-endian unsigned 32-bit integer (`<<Seq:32/big, ...>>`).
-/// On the byte-aligned network-packet (`RefcBin`) fast path, compiles directly to a single
-/// unaligned `mov` + hardware **`bswap`** + in-place `bit_offset += 32` store with
-/// **zero `panic_bounds_check` calls**.
+///
+/// Fast path: a byte-aligned, young-resident match context over a readable
+/// `RefcBin` backing with at least 32 bits left. It reads the four bytes with
+/// `u32::from_be_bytes` on the borrowed backing slice and advances the
+/// context's cursor in place, without re-reading the context header. Anything
+/// else takes the general `bs_get_bits_slow` route (widths through 60 bits,
+/// any backing).
 #[inline(always)]
 pub fn bs_get_u32_be_raw(heap: &mut HeapMut<'_>, mctx: RawWord) -> Result<RawWord, HeapErr> {
     let w = mctx.0;
@@ -172,9 +179,14 @@ fn read_aligned_u16_be_fast(heap: &HeapMut<'_>, orig: RawWord, byte_pos: usize) 
     }
 }
 
-/// Extracts `byte_len` bytes (`<<Payload:Len/binary, ...>>`) from `mctx`, allocating a
-/// 4-word zero-copy `SubBin` when byte-aligned (or an inline `HeapBin` if bit-unaligned)
-/// and advancing `bit_offset += byte_len * 8` in place.
+/// Extracts `byte_len` bytes (`<<Payload:Len/binary, ...>>`) from `mctx` and
+/// advances `bit_offset += byte_len * 8` in place. A byte-aligned extraction
+/// allocates a zero-copy `SubBin` over the backing root. A bit-shifted
+/// extraction copies the bytes into an owned binary — an inline `HeapBin`
+/// while they fit [`ON_HEAP_BIN_LIMIT`], a shared off-heap `RefcBin` above it
+/// — failing with `BadArg` when the root window cannot supply them and with
+/// `SystemLimit` when the off-heap binary quota refuses the above-inline copy,
+/// leaving `bit_offset` unchanged on either error.
 pub fn bs_get_binary_bytes_raw(
     heap: &mut HeapMut<'_>,
     mctx: RawWord,
@@ -192,18 +204,53 @@ pub fn bs_get_binary_bytes_raw(
 
     if (bit_off & 7) == 0 {
         let byte_off = (bit_off >> 3) as usize;
-        let sub_val = alloc_sub_bin_for_match(heap, orig, byte_off, byte_len);
+        let sub_val = alloc_sub_bin_raw(heap, 0, 0, orig, byte_off, byte_len)?;
         write_match_ctx_offset(heap, mc_loc, bit_off + bits_needed);
         return Ok(sub_val);
     }
 
-    let mut out = vec![0u8; byte_len];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let Some(b) = read_bits_from_root(heap, orig, (bit_off as usize) + i * 8, 8) else {
-            return Err(HeapErr::BadArg);
-        };
-        *slot = b as u8;
+    // The shifted copy leaves the heap above the inline limit; like every
+    // off-heap binary allocation, it answers to the isolate's binary quota.
+    if byte_len > ON_HEAP_BIN_LIMIT {
+        check_offheap_binary_quota(byte_len)?;
     }
+
+    // Resolve the root window once, shifting an already-owned unpacked literal
+    // span in place and copying borrowed/inline spans directly from adjacent bytes.
+    let out = if byte_len == 0 {
+        Vec::new()
+    } else {
+        let shift = (bit_off as usize) & 7;
+        let rshift = 8 - shift;
+        let first_byte = (bit_off as usize) >> 3;
+        let end_byte = (bit_off as usize + bits_needed as usize).div_ceil(8);
+        let view = heap
+            .object_tail(orig, TAG_BOXED)
+            .and_then(|tail| {
+                extract_bytes_from_root_tail(tail, heap.bins, first_byte, end_byte - first_byte)
+            })
+            .ok_or(HeapErr::BadArg)?;
+        if view.as_slice().len() <= byte_len {
+            return Err(HeapErr::BadArg);
+        }
+        match view {
+            crate::binary::BinView::Owned(mut buf) => {
+                for i in 0..byte_len {
+                    buf[i] = (buf[i] << shift) | (buf[i + 1] >> rshift);
+                }
+                buf.truncate(byte_len);
+                buf
+            }
+            other => {
+                let src = other.as_slice();
+                let mut buf = Vec::with_capacity(byte_len);
+                for i in 0..byte_len {
+                    buf.push((src[i] << shift) | (src[i + 1] >> rshift));
+                }
+                buf
+            }
+        }
+    };
     let res = alloc_binary_raw(heap, &out);
     write_match_ctx_offset(heap, mc_loc, bit_off + bits_needed);
     Ok(res)
@@ -347,27 +394,6 @@ fn unwrap_matchable_binary(heap: &HeapMut<'_>, raw: RawWord) -> Option<(RawWord,
     }
 }
 
-fn alloc_sub_bin_for_match(
-    heap: &mut HeapMut<'_>,
-    orig_bin: RawWord,
-    byte_offset: usize,
-    byte_len: usize,
-) -> RawWord {
-    let top = heap.young_top;
-    if (orig_bin.0 & TAG_MASK) != TAG_OVERFLOW
-        && let Some(dst) = heap.young.get_mut(top..).and_then(|s| s.get_mut(..4))
-    {
-        dst[0] = RawWord::sub_bin_header(0, 0);
-        dst[1] = orig_bin;
-        dst[2] = RawWord(byte_offset as u64);
-        dst[3] = RawWord(byte_len as u64);
-        heap.young_top = top + 4;
-        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
-    }
-    heap.overflow_mut()
-        .alloc_sub_bin(0, 0, orig_bin, byte_offset, byte_len)
-}
-
 fn read_bits_from_root(
     heap: &HeapMut<'_>,
     orig: RawWord,
@@ -411,6 +437,12 @@ fn read_bits_from_root(
     }
 }
 
+/// Copies the whole-byte remainder of a matchable window to an owned `Vec<u8>`.
+/// Accepts a byte-aligned root, `SubBin`, or match context (the same windows
+/// `bs_start_match_raw` wraps); a bit-shifted window or an unreadable root is
+/// `None`. The root supplies the requested byte range through `binary.rs`'s
+/// packed byte-range helper `extract_bytes_from_root_tail`, borrowing it out
+/// of a `RefcBin` and unpacking it out of a `HeapBin`.
 pub fn extract_aligned_bytes_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<Vec<u8>> {
     let (orig, bit_off, bit_lim) = unwrap_matchable_binary(heap, raw)?;
     if (bit_off & 7) != 0 || ((bit_lim - bit_off) & 7) != 0 {
@@ -419,40 +451,18 @@ pub fn extract_aligned_bytes_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option
     let byte_off = (bit_off >> 3) as usize;
     let byte_len = ((bit_lim - bit_off) >> 3) as usize;
     let tail = heap.object_tail(orig, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_REFC_BIN => {
-            let total = RawWord::header_payload(hdr);
-            let bin_id = tail.get(1)?.0 as u32;
-            let slice = heap.bins.get_slice(bin_id, total)?;
-            Some(
-                slice
-                    .get(byte_off..byte_off.checked_add(byte_len)?)?
-                    .to_vec(),
-            )
-        }
-        HDR_HEAP_BIN => {
-            let total = RawWord::header_payload(hdr);
-            if byte_off.checked_add(byte_len)? > total {
-                return None;
-            }
-            let data_words = total.div_ceil(8);
-            let words = tail.get(1..1 + data_words)?;
-            let mut full = Vec::with_capacity(data_words * 8);
-            for w in words {
-                full.extend_from_slice(&w.0.to_le_bytes());
-            }
-            full.truncate(total);
-            Some(full[byte_off..byte_off + byte_len].to_vec())
-        }
-        _ => None,
-    }
+    let view = extract_bytes_from_root_tail(tail, heap.bins, byte_off, byte_len)?;
+    Some(view.into_vec())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::{read_binary, sub_bitstring_slice_raw};
+    use crate::binary::{
+        ON_HEAP_BIN_LIMIT, binary_byte_size_raw, binary_part_signed_raw, read_binary,
+        sub_bitstring_slice_raw, unwrap_bit_window_in_heap,
+    };
+    use crate::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
     use crate::region::RegionOwner;
 
     #[test]
@@ -512,5 +522,145 @@ mod tests {
             })
             .unwrap();
         assert_eq!(unaligned_val.as_small(), Some(0b1101_0011));
+    }
+
+    #[test]
+    fn window_and_byte_readers_share_one_queued_old_cursor() {
+        let mut owner = RegionOwner::with_capacity(256, 512);
+        let ((mut mctx, total_bits), ov0) = owner
+            .with_heap_mut(|heap| {
+                let bin = alloc_binary_raw(heap, &[0xA5; 16]);
+                let mc = bs_start_match_raw(heap, bin).unwrap();
+                (mc, 16 * 8)
+            })
+            .unwrap();
+
+        // Promote the match context to `SPACE_OLD`, where cursor advances queue
+        // as intra-scope old-word writes.
+        owner.collect_minor(core::slice::from_mut(&mut mctx), ov0.as_ref());
+        owner.collect_minor(core::slice::from_mut(&mut mctx), None);
+        assert_eq!(mctx.ptr_space(), SPACE_OLD);
+
+        // One heap scope: the match reader queues a cursor advance, a failing
+        // match must leave it alone, and the generic window, byte-size, and
+        // part readers must observe the same active value.
+        let ((avail_bits, byte_size, past_window_refused, preserved_after_fail), _) = owner
+            .with_heap_mut(|heap| {
+                bs_get_u8_raw(heap, mctx).unwrap();
+                let preserved_after_fail = bs_get_binary_bytes_raw(heap, mctx, 16).is_err();
+                let (_, _, avail_bits) = unwrap_bit_window_in_heap(heap, mctx).unwrap();
+                let byte_size = binary_byte_size_raw(heap, mctx).unwrap();
+                // The last readable byte boundary: one more byte must refuse.
+                let past_window_refused = binary_part_signed_raw(heap, mctx, 15, 1).is_err();
+                (
+                    avail_bits,
+                    byte_size,
+                    past_window_refused,
+                    preserved_after_fail,
+                )
+            })
+            .unwrap();
+        assert!(preserved_after_fail);
+        assert_eq!(avail_bits, total_bits - 8);
+        assert_eq!(byte_size.as_small(), Some(((total_bits - 8) / 8) as i64));
+        assert!(past_window_refused);
+    }
+
+    #[test]
+    fn shifted_binary_extraction_copies_off_heap_across_the_inline_threshold() {
+        let mut owner = RegionOwner::with_capacity(256, 512);
+        let mut wire = vec![0u8; 80];
+        wire[1..].fill(0xFF);
+        let expected: Vec<u8> = (0..70usize)
+            .map(|k| {
+                (0..8usize)
+                    .map(|i| {
+                        let abs = 3 + 8 * k + i;
+                        let bit = (wire[abs >> 3] >> (7 - (abs & 7))) & 1;
+                        bit << (7 - i)
+                    })
+                    .sum()
+            })
+            .collect();
+
+        let (sub, _) = owner
+            .with_heap_mut(|heap| {
+                let bin = alloc_binary_raw(heap, &wire);
+                sub_bitstring_slice_raw(heap, bin, 3, 70 * 8).unwrap()
+            })
+            .unwrap();
+
+        let ((payload, consumed), _) = owner
+            .with_heap_mut(|heap| {
+                let mc = bs_start_match_raw(heap, sub).unwrap();
+                let payload = bs_get_binary_bytes_raw(heap, mc, 70).unwrap();
+                let consumed = bs_test_tail_raw(heap, mc, 0);
+                let off_heap = heap
+                    .object_tail(payload, TAG_BOXED)
+                    .and_then(|tail| tail.first())
+                    .is_some_and(|hdr| (hdr.0 & HDR_SUBTAG_MASK) == HDR_REFC_BIN);
+                assert!(
+                    off_heap,
+                    "a {ON_HEAP_BIN_LIMIT}-byte-plus copy leaves the heap"
+                );
+                (payload, consumed)
+            })
+            .unwrap();
+
+        assert_eq!(consumed, Some(true));
+        owner
+            .with_turn_read(payload, |read, bw| {
+                assert_eq!(read_binary(read, bw).unwrap().as_slice(), &expected);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn shifted_extraction_refuses_above_inline_copies_at_the_binary_quota() {
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_binary_bytes: ON_HEAP_BIN_LIMIT,
+            ..IsolateMemoryQuota::default()
+        });
+        let mut owner = RegionOwner::with_capacity(256, 512);
+        let mut wire = vec![0u8; 80];
+        wire[1..].fill(0xFF);
+
+        let (sub, _) = owner
+            .with_heap_mut(|heap| {
+                let bin = alloc_binary_raw(heap, &wire);
+                sub_bitstring_slice_raw(heap, bin, 3, 70 * 8).unwrap()
+            })
+            .unwrap();
+
+        // A 70-byte shifted copy exceeds the 64-byte inline limit and the
+        // quota; it must refuse without advancing the match cursor.
+        let ((refusal, cursor_untouched), _) = with_isolate_quota(Some(&quota), || {
+            owner
+                .with_heap_mut(|heap| {
+                    let mc = bs_start_match_raw(heap, sub).unwrap();
+                    let refusal = bs_get_binary_bytes_raw(heap, mc, 70);
+                    let cursor_untouched = bs_test_tail_raw(heap, mc, 70 * 8);
+                    (refusal, cursor_untouched)
+                })
+                .unwrap()
+        });
+        assert_eq!(refusal, Err(HeapErr::SystemLimit));
+        assert_eq!(cursor_untouched, Some(true));
+
+        // The same extraction succeeds without a binding quota (the refusal
+        // came from the quota, not the shape).
+        let (payload, _) = owner
+            .with_heap_mut(|heap| {
+                let mc = bs_start_match_raw(heap, sub).unwrap();
+                bs_get_binary_bytes_raw(heap, mc, 70).unwrap()
+            })
+            .unwrap();
+        let mut expected = vec![0x07u8];
+        expected.extend_from_slice(&[0xFF; 69]);
+        owner
+            .with_turn_read(payload, |read, bw| {
+                assert_eq!(read_binary(read, bw).unwrap().as_slice(), &expected);
+            })
+            .unwrap();
     }
 }

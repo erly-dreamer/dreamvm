@@ -73,6 +73,15 @@ impl<'a> BinView<'a> {
             Self::Owned(v) => v.as_slice(),
         }
     }
+
+    #[inline]
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(v) => v,
+            other => other.as_slice().to_vec(),
+        }
+    }
 }
 
 /// Checks the thread's active isolate binary quota (if any) before allocating an off-heap
@@ -487,7 +496,14 @@ pub fn unwrap_bit_window_in_heap(
         }
         HDR_MATCH_CTX => {
             let mc = tail.get(..4)?;
-            let bit_off = mc[2].0 as usize;
+            // An old-resident context's cursor advances queue as intra-scope
+            // old-word writes; read them through the same overlay the match
+            // readers use, not the stale base tail.
+            let bit_off = if raw.ptr_space() == SPACE_OLD {
+                heap.read_old_word(raw.ptr_index() + 2).unwrap_or(mc[2]).0
+            } else {
+                mc[2].0
+            } as usize;
             let bit_lim = mc[3].0 as usize;
             Some((mc[1], bit_off, bit_lim.saturating_sub(bit_off)))
         }
@@ -685,7 +701,15 @@ pub fn binary_byte_size_raw(heap: &HeapMut<'_>, bin: RawWord) -> Result<RawWord,
             let Some(mc) = tail.get(..4) else {
                 return Err(HeapErr::BadArg);
             };
-            let rem_bits = mc[3].0.saturating_sub(mc[2].0);
+            // Same active-cursor read as [`unwrap_bit_window_in_heap`]: an
+            // old-resident context's advances queue as intra-scope old-word
+            // writes, and a stale base tail would report a larger remainder.
+            let bit_off = if bin.ptr_space() == SPACE_OLD {
+                heap.read_old_word(bin.ptr_index() + 2).unwrap_or(mc[2]).0
+            } else {
+                mc[2].0
+            };
+            let rem_bits = mc[3].0.saturating_sub(bit_off);
             ((rem_bits + 7) >> 3) as usize
         }
         _ => return Err(HeapErr::BadArg),
@@ -925,7 +949,7 @@ fn validate_root_bin_tail(orig_tail: &[RawWord], bins: &OffHeapBinTable) -> Opti
     }
 }
 
-fn extract_bytes_from_root_tail<'a>(
+pub(crate) fn extract_bytes_from_root_tail<'a>(
     orig_tail: &'a [RawWord],
     bins: &'a OffHeapBinTable,
     byte_off: usize,
