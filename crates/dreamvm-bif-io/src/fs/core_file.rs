@@ -19,9 +19,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::os::fd::{AsFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
@@ -33,7 +35,7 @@ use dreamvm_core_bif::{
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::{
-    ColdHandleId, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
+    ColdHandleId, ColdKind, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
     read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::region::HeapMut;
@@ -47,6 +49,8 @@ use erly_inspect::file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, P
 use crate::fs::encoding::FilenameWarningMode;
 use crate::fs::fs_ops;
 use crate::fs::posix::io_error_to_posix;
+#[cfg(unix)]
+use crate::fs::posix::rustix_errno_to_posix;
 
 /// Hard cap on decoded filename path byte length (`64 KiB`).
 pub const MAX_FILE_PATH_BYTES: usize = 64 * 1024;
@@ -217,15 +221,37 @@ struct CoreOpenModes {
 /// Audit callback invoked when a sandboxed VFS policy denies an operation (`(op, path)`).
 pub type VfsAuditCallback = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 
+/// Stable file object handle inside a [`BoundedMemFs`].
+///
+/// Both namespace directory entries and open [`CoreFileBacking::MemFs`] handles
+/// hold an `Arc<MemFsInode>`. When the last reference drops (after unlink and
+/// closing all open handles), [`Drop`] reclaims the inode payload and releases
+/// its byte accounting outside the namespace lock.
+struct MemFsInode {
+    fs: Weak<BoundedMemFs>,
+    id: u64,
+}
+
+impl Drop for MemFsInode {
+    fn drop(&mut self) {
+        if let Some(fs) = self.fs.upgrade() {
+            fs.reclaim_inode(self.id);
+        }
+    }
+}
+
 /// Thread-safe in-memory virtual filesystem bounded by `max_bytes` (`ISO-1`).
 pub struct BoundedMemFs {
     max_bytes: usize,
     used_bytes: std::sync::atomic::AtomicUsize,
+    self_weak: Weak<Self>,
     inner: RwLock<BoundedMemFsInner>,
 }
 
 struct BoundedMemFsInner {
-    files: HashMap<PathBuf, Arc<[u8]>>,
+    files: HashMap<PathBuf, Arc<MemFsInode>>,
+    inodes: HashMap<u64, Arc<[u8]>>,
+    next_inode: u64,
     dirs: std::collections::HashSet<PathBuf>,
     cwd: PathBuf,
 }
@@ -245,18 +271,22 @@ impl BoundedMemFs {
     pub fn new(max_bytes: usize) -> Arc<Self> {
         let mut dirs = std::collections::HashSet::new();
         dirs.insert(PathBuf::from("/"));
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
             max_bytes,
             used_bytes: std::sync::atomic::AtomicUsize::new(0),
+            self_weak: weak.clone(),
             inner: RwLock::new(BoundedMemFsInner {
                 files: HashMap::new(),
+                inodes: HashMap::new(),
+                next_inode: 1,
                 dirs,
                 cwd: PathBuf::from("/"),
             }),
         })
     }
 
-    /// Current live file payload bytes stored in this virtual filesystem.
+    /// Current live file payload bytes stored in this virtual filesystem
+    /// (including unlinked files that still have open handles).
     #[must_use]
     pub fn used_bytes(&self) -> usize {
         self.used_bytes.load(Ordering::Relaxed)
@@ -268,18 +298,14 @@ impl BoundedMemFs {
         self.max_bytes
     }
 
-    fn normalize(&self, raw: &Path) -> Result<PathBuf, PosixError> {
+    fn normalize_against(cwd: &Path, raw: &Path) -> Result<PathBuf, PosixError> {
         if raw.as_os_str().is_empty() {
             return Err(PosixError::Enoent);
         }
         let base = if raw.is_absolute() {
-            PathBuf::from("/")
+            Path::new("/")
         } else {
-            self.inner
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .cwd
-                .clone()
+            cwd
         };
         let mut parts: Vec<std::ffi::OsString> = base
             .components()
@@ -307,17 +333,39 @@ impl BoundedMemFs {
         Ok(out)
     }
 
+    fn alloc_inode(&self, guard: &mut BoundedMemFsInner, bytes: Arc<[u8]>) -> Arc<MemFsInode> {
+        let id = guard.next_inode;
+        guard.next_inode = guard.next_inode.wrapping_add(1).max(1);
+        guard.inodes.insert(id, bytes);
+        Arc::new(MemFsInode {
+            fs: self.self_weak.clone(),
+            id,
+        })
+    }
+
+    fn reclaim_inode(&self, id: u64) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(old) = guard.inodes.remove(&id) {
+            let cur_used = self.used_bytes.load(Ordering::Relaxed);
+            self.used_bytes
+                .store(cur_used.saturating_sub(old.len()), Ordering::Relaxed);
+        }
+    }
+
     /// Seeds or overwrites `path` with `bytes`, enforcing `max_bytes` (`PosixError::Enospc`).
     ///
     /// # Errors
     /// Returns [`PosixError`] if path normalization fails, `raw` names a directory, its parent
     /// directory does not exist, or writing `bytes` exceeds `max_bytes`.
     pub fn write_all(&self, raw: &Path, bytes: &[u8]) -> Result<(), PosixError> {
-        let p = self.normalize(raw)?;
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = Self::normalize_against(&guard.cwd, raw)?;
         if guard.dirs.contains(&p) {
             return Err(PosixError::Eisdir);
         }
@@ -326,14 +374,25 @@ impl BoundedMemFs {
         {
             return Err(PosixError::Enoent);
         }
-        let old_len = guard.files.get(&p).map_or(0, |b| b.len());
-        let cur_used = self.used_bytes.load(Ordering::Relaxed);
-        let next_used = cur_used.saturating_sub(old_len).saturating_add(bytes.len());
-        if next_used > self.max_bytes {
-            return Err(PosixError::Enospc);
+        if let Some(existing_id) = guard.files.get(&p).map(|n| n.id) {
+            let old_len = guard.inodes.get(&existing_id).map_or(0, |b| b.len());
+            let cur_used = self.used_bytes.load(Ordering::Relaxed);
+            let next_used = cur_used.saturating_sub(old_len).saturating_add(bytes.len());
+            if next_used > self.max_bytes {
+                return Err(PosixError::Enospc);
+            }
+            self.used_bytes.store(next_used, Ordering::Relaxed);
+            guard.inodes.insert(existing_id, Arc::from(bytes));
+        } else {
+            let cur_used = self.used_bytes.load(Ordering::Relaxed);
+            let next_used = cur_used.saturating_add(bytes.len());
+            if next_used > self.max_bytes {
+                return Err(PosixError::Enospc);
+            }
+            self.used_bytes.store(next_used, Ordering::Relaxed);
+            let inode = self.alloc_inode(&mut guard, Arc::from(bytes));
+            guard.files.insert(p, inode);
         }
-        self.used_bytes.store(next_used, Ordering::Relaxed);
-        guard.files.insert(p, Arc::from(bytes));
         Ok(())
     }
 
@@ -343,35 +402,82 @@ impl BoundedMemFs {
     /// Returns [`PosixError`] if path normalization fails, `raw` names a directory, or no file
     /// exists at `raw`.
     pub fn read_all(&self, raw: &Path) -> Result<Vec<u8>, PosixError> {
-        let p = self.normalize(raw)?;
+        self.read_all_bounded(raw, usize::MAX)
+    }
+
+    fn read_all_bounded(&self, raw: &Path, max_bytes: usize) -> Result<Vec<u8>, PosixError> {
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = Self::normalize_against(&guard.cwd, raw)?;
         if guard.dirs.contains(&p) {
             return Err(PosixError::Eisdir);
         }
-        guard
-            .files
-            .get(&p)
-            .map(|b| b.to_vec())
-            .ok_or(PosixError::Enoent)
+        let inode = guard.files.get(&p).ok_or(PosixError::Enoent)?;
+        let bytes = guard.inodes.get(&inode.id).ok_or(PosixError::Enoent)?;
+        if bytes.len() > max_bytes {
+            return Err(PosixError::Enomem);
+        }
+        Ok(bytes.to_vec())
     }
 
-    fn read_arc(&self, norm: &Path) -> Result<Arc<[u8]>, PosixError> {
+    /// Atomically opens or creates a file object under the namespace write lock,
+    /// ensuring `exclusive` creation cannot race with absence checks.
+    fn open_handle(&self, raw: &Path, modes: CoreOpenModes) -> Result<Arc<MemFsInode>, PosixError> {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = Self::normalize_against(&guard.cwd, raw)?;
+        if guard.dirs.contains(&p) {
+            return Err(PosixError::Eisdir);
+        }
+        if modes.write {
+            if let Some(existing) = guard.files.get(&p).cloned() {
+                if modes.exclusive {
+                    return Err(PosixError::Eexist);
+                }
+                if !modes.read && !modes.append {
+                    let old_len = guard.inodes.get(&existing.id).map_or(0, |b| b.len());
+                    if old_len > 0 {
+                        let cur_used = self.used_bytes.load(Ordering::Relaxed);
+                        self.used_bytes
+                            .store(cur_used.saturating_sub(old_len), Ordering::Relaxed);
+                        guard.inodes.insert(existing.id, Arc::from(&[][..]));
+                    }
+                }
+                Ok(existing)
+            } else {
+                if let Some(parent) = p.parent()
+                    && !guard.dirs.contains(parent)
+                {
+                    return Err(PosixError::Enoent);
+                }
+                let inode = self.alloc_inode(&mut guard, Arc::from(&[][..]));
+                guard.files.insert(p, Arc::clone(&inode));
+                Ok(inode)
+            }
+        } else {
+            guard.files.get(&p).cloned().ok_or(PosixError::Enoent)
+        }
+    }
+
+    fn read_inode(&self, inode: &MemFsInode) -> Result<Arc<[u8]>, PosixError> {
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.dirs.contains(norm) {
-            return Err(PosixError::Eisdir);
-        }
-        guard.files.get(norm).cloned().ok_or(PosixError::Enoent)
+        guard
+            .inodes
+            .get(&inode.id)
+            .cloned()
+            .ok_or(PosixError::Enoent)
     }
 
-    fn mutate_at(
+    fn mutate_inode_at(
         &self,
-        norm: &Path,
+        inode: &MemFsInode,
         offset: u64,
         data: &[u8],
         append: bool,
@@ -380,10 +486,11 @@ impl BoundedMemFs {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.dirs.contains(norm) {
-            return Err(PosixError::Eisdir);
-        }
-        let existing = guard.files.get(norm).map_or(&[][..], |b| &b[..]);
+        let existing = guard
+            .inodes
+            .get(&inode.id)
+            .cloned()
+            .ok_or(PosixError::Enoent)?;
         let start = if append {
             existing.len()
         } else {
@@ -399,20 +506,24 @@ impl BoundedMemFs {
             return Err(PosixError::Enospc);
         }
         let mut buf = vec![0u8; new_len];
-        buf[..existing.len()].copy_from_slice(existing);
+        buf[..existing.len()].copy_from_slice(&existing);
         buf[start..end].copy_from_slice(data);
         self.used_bytes.store(next_used, Ordering::Relaxed);
-        guard.files.insert(norm.to_path_buf(), Arc::from(buf));
+        guard.inodes.insert(inode.id, Arc::from(buf));
         Ok(end as u64)
     }
 
-    fn truncate_to(&self, norm: &Path, new_len_u64: u64) -> Result<(), PosixError> {
+    fn truncate_inode(&self, inode: &MemFsInode, new_len_u64: u64) -> Result<(), PosixError> {
         let new_len = usize::try_from(new_len_u64).map_err(|_| PosixError::Enospc)?;
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let existing = guard.files.get(norm).ok_or(PosixError::Enoent)?.clone();
+        let existing = guard
+            .inodes
+            .get(&inode.id)
+            .cloned()
+            .ok_or(PosixError::Enoent)?;
         let cur_used = self.used_bytes.load(Ordering::Relaxed);
         let next_used = cur_used
             .saturating_sub(existing.len())
@@ -424,8 +535,21 @@ impl BoundedMemFs {
         let copy = existing.len().min(new_len);
         buf[..copy].copy_from_slice(&existing[..copy]);
         self.used_bytes.store(next_used, Ordering::Relaxed);
-        guard.files.insert(norm.to_path_buf(), Arc::from(buf));
+        guard.inodes.insert(inode.id, Arc::from(buf));
         Ok(())
+    }
+
+    fn stat_inode(&self, inode: &MemFsInode) -> Result<FileInfo, PosixError> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes = guard.inodes.get(&inode.id).ok_or(PosixError::Enoent)?;
+        let linked = guard.files.values().any(|entry| entry.id == inode.id);
+        let mut info = virtual_file_info(bytes.len() as u64, false, 0o100644);
+        info.access = Some(Access::ReadWrite);
+        info.links = Some(u32::from(linked));
+        Ok(info)
     }
 
     /// Creates a directory at `raw`.
@@ -434,11 +558,11 @@ impl BoundedMemFs {
     /// Returns [`PosixError`] if path normalization fails, `raw` already exists, or its parent
     /// directory is missing.
     pub fn make_dir(&self, raw: &Path) -> Result<(), PosixError> {
-        let p = self.normalize(raw)?;
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = Self::normalize_against(&guard.cwd, raw)?;
         if guard.dirs.contains(&p) || guard.files.contains_key(&p) {
             return Err(PosixError::Eexist);
         }
@@ -457,14 +581,14 @@ impl BoundedMemFs {
     /// Returns [`PosixError`] if path normalization fails, `raw` is `"/"`, not a directory,
     /// missing, or non-empty.
     pub fn del_dir(&self, raw: &Path) -> Result<(), PosixError> {
-        let p = self.normalize(raw)?;
-        if p == Path::new("/") {
-            return Err(PosixError::Eacces);
-        }
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = Self::normalize_against(&guard.cwd, raw)?;
+        if p == Path::new("/") {
+            return Err(PosixError::Eacces);
+        }
         if guard.files.contains_key(&p) {
             return Err(PosixError::Enotdir);
         }
@@ -489,65 +613,80 @@ impl BoundedMemFs {
     /// Returns [`PosixError`] if path normalization fails, `raw` names a directory, or no file
     /// exists at `raw`.
     pub fn delete(&self, raw: &Path) -> Result<(), PosixError> {
-        let p = self.normalize(raw)?;
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.dirs.contains(&p) {
-            return Err(PosixError::Eperm);
-        }
-        let Some(old) = guard.files.remove(&p) else {
-            return Err(PosixError::Enoent);
+        let removed = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let p = Self::normalize_against(&guard.cwd, raw)?;
+            if guard.dirs.contains(&p) {
+                return Err(PosixError::Eperm);
+            }
+            let Some(old) = guard.files.remove(&p) else {
+                return Err(PosixError::Enoent);
+            };
+            old
         };
-        let _ = self
-            .used_bytes
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(old.len()))
-            });
+        // Drop outside `self.inner` so `MemFsInode::drop` can safely reclaim
+        // the inode payload if this was the last reference.
+        drop(removed);
         Ok(())
     }
 
     /// Renames `src` to `dst`.
     ///
+    /// Resolves both operands against a single working-directory snapshot under
+    /// the namespace write lock and refuses to publish a file over an existing
+    /// directory (`PosixError::Eisdir`).
+    ///
     /// # Errors
-    /// Returns [`PosixError`] if path normalization fails, `src` is missing, or `dst`'s parent
-    /// directory does not exist.
+    /// Returns [`PosixError`] if path normalization fails, `src` is missing,
+    /// `dst` is an existing directory, or `dst`'s parent directory does not
+    /// exist.
     pub fn rename(&self, src_raw: &Path, dst_raw: &Path) -> Result<(), PosixError> {
-        let src = self.normalize(src_raw)?;
-        let dst = self.normalize(dst_raw)?;
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(parent) = dst.parent()
-            && !guard.dirs.contains(parent)
-        {
-            return Err(PosixError::Enoent);
-        }
-        let Some(bytes) = guard.files.remove(&src) else {
-            return Err(PosixError::Enoent);
+        let replaced = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let src = Self::normalize_against(&guard.cwd, src_raw)?;
+            let dst = Self::normalize_against(&guard.cwd, dst_raw)?;
+            if !guard.files.contains_key(&src) {
+                return Err(PosixError::Enoent);
+            }
+            if guard.dirs.contains(&dst) {
+                return Err(PosixError::Eisdir);
+            }
+            if let Some(parent) = dst.parent()
+                && !guard.dirs.contains(parent)
+            {
+                return Err(PosixError::Enoent);
+            }
+            if src == dst {
+                return Ok(());
+            }
+            let Some(inode) = guard.files.remove(&src) else {
+                return Err(PosixError::Enoent);
+            };
+            guard.files.insert(dst, inode)
         };
-        if let Some(replaced) = guard.files.insert(dst, bytes) {
-            let _ = self
-                .used_bytes
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(replaced.len()))
-                });
-        }
+        // Drop any displaced inode outside `self.inner`.
+        drop(replaced);
         Ok(())
     }
 
     fn stat(&self, raw: &Path) -> Result<FileInfo, PosixError> {
-        let p = self.normalize(raw)?;
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = Self::normalize_against(&guard.cwd, raw)?;
         if guard.dirs.contains(&p) {
             return Ok(virtual_file_info(0, true, 0o040755));
         }
-        if let Some(bytes) = guard.files.get(&p) {
+        if let Some(inode) = guard.files.get(&p)
+            && let Some(bytes) = guard.inodes.get(&inode.id)
+        {
             let mut info = virtual_file_info(bytes.len() as u64, false, 0o100644);
             info.access = Some(Access::ReadWrite);
             return Ok(info);
@@ -556,11 +695,11 @@ impl BoundedMemFs {
     }
 
     fn list_dir(&self, raw: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
-        let p = self.normalize(raw)?;
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = Self::normalize_against(&guard.cwd, raw)?;
         if guard.files.contains_key(&p) {
             return Err(PosixError::Enotdir);
         }
@@ -593,11 +732,11 @@ impl BoundedMemFs {
     }
 
     fn set_cwd(&self, raw: &Path) -> Result<(), PosixError> {
-        let p = self.normalize(raw)?;
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let p = Self::normalize_against(&guard.cwd, raw)?;
         if guard.files.contains_key(&p) {
             return Err(PosixError::Enotdir);
         }
@@ -679,10 +818,10 @@ enum CoreFileBacking {
     Host(File),
     /// Shared immutable bytes from an embedded runtime or application archive.
     Immutable(std::io::Cursor<Arc<[u8]>>),
-    /// Open handle inside a [`BoundedMemFs`].
+    /// Open handle referencing a stable file object inside a [`BoundedMemFs`].
     MemFs {
         fs: Arc<BoundedMemFs>,
-        path: PathBuf,
+        inode: Arc<MemFsInode>,
         cursor: u64,
         append: bool,
     },
@@ -694,6 +833,8 @@ pub struct CoreFileResource {
     closed: AtomicBool,
     owner_pid: RawWord,
     open_count: Arc<AtomicU64>,
+    owners: Arc<Mutex<HashMap<u64, Vec<ColdHandleId>>>>,
+    handle_id: OnceLock<ColdHandleId>,
     read_access: bool,
     write_access: bool,
     /// Per-instance I/O statistics.
@@ -705,6 +846,7 @@ impl CoreFileResource {
         backing: CoreFileBacking,
         owner_pid: RawWord,
         open_count: Arc<AtomicU64>,
+        owners: Arc<Mutex<HashMap<u64, Vec<ColdHandleId>>>>,
         read_access: bool,
         write_access: bool,
     ) -> Self {
@@ -713,6 +855,8 @@ impl CoreFileResource {
             closed: AtomicBool::new(false),
             owner_pid,
             open_count,
+            owners,
+            handle_id: OnceLock::new(),
             read_access,
             write_access,
             counters: CoreFileCounters::default(),
@@ -746,6 +890,25 @@ impl CoreFileResource {
         }
     }
 
+    fn detach_from_owner_index(&self) {
+        if self.owner_pid == RawWord::NIL {
+            return;
+        }
+        let Some(&id) = self.handle_id.get() else {
+            return;
+        };
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(list) = owners.get_mut(&self.owner_pid.0) {
+            list.retain(|&h| h != id);
+            if list.is_empty() {
+                owners.remove(&self.owner_pid.0);
+            }
+        }
+    }
+
     /// Closes the underlying OS `File` outside the mutex guard (Guardrail #11).
     pub fn close_file(&self) -> bool {
         let taken = {
@@ -764,6 +927,7 @@ impl CoreFileResource {
 
 impl Drop for CoreFileResource {
     fn drop(&mut self) {
+        self.detach_from_owner_index();
         self.decrement_open_once();
         let taken = self
             .inner
@@ -802,16 +966,72 @@ pub struct CoreVirtualFsHooks {
     pub materialize_file: Option<CoreVirtualFsMaterializeFn>,
 }
 
+#[derive(Clone)]
+struct VfsState {
+    policy: CoreVfsPolicy,
+    #[cfg(unix)]
+    preopen_root: Option<Arc<OwnedFd>>,
+}
+
+struct PreopenRoot<'a> {
+    #[cfg(unix)]
+    fd: &'a OwnedFd,
+    canonical_root: &'a Path,
+}
+
+impl VfsState {
+    /// Runs a `PreopenDir` operation against the owned Unix root descriptor
+    /// (or canonical path fallback on non-Unix), enforcing `read_only`,
+    /// failing closed if no root descriptor is open, and invoking `audit` on
+    /// any `Eacces` denial.
+    fn run_preopen<T>(
+        &self,
+        op: &str,
+        audit_path: &Path,
+        requires_write: bool,
+        f: impl FnOnce(PreopenRoot<'_>) -> Result<T, PosixError>,
+    ) -> Result<T, PosixError> {
+        let CoreVfsPolicy::PreopenDir {
+            canonical_root,
+            read_only,
+            audit,
+        } = &self.policy
+        else {
+            return Err(PosixError::Eacces);
+        };
+        let audit_deny = |err: &PosixError| {
+            if *err == PosixError::Eacces
+                && let Some(cb) = audit
+            {
+                cb(op, audit_path);
+            }
+        };
+        if requires_write && *read_only {
+            let err = PosixError::Eacces;
+            audit_deny(&err);
+            return Err(err);
+        }
+        #[cfg(unix)]
+        let res = match self.preopen_root.as_deref() {
+            Some(fd) => f(PreopenRoot { fd, canonical_root }),
+            None => Err(PosixError::Eacces),
+        };
+        #[cfg(not(unix))]
+        let res = f(PreopenRoot { canonical_root });
+        res.inspect_err(audit_deny)
+    }
+}
+
 /// Next-Gen file handle registry backed by [`SharedColdResourceTable`].
 pub struct CoreFileRegistry {
     table: SharedColdResourceTable,
     open_count: Arc<AtomicU64>,
     total_opened: AtomicU64,
-    owners: Mutex<HashMap<u64, Vec<ColdHandleId>>>,
+    owners: Arc<Mutex<HashMap<u64, Vec<ColdHandleId>>>>,
     /// Serializes `set_cwd`/`get_cwd` coherence across concurrent scheduler threads.
     cwd_lock: Mutex<()>,
     virtual_fs: RwLock<CoreVirtualFsHooks>,
-    vfs_policy: RwLock<CoreVfsPolicy>,
+    vfs_state: RwLock<VfsState>,
 }
 
 impl CoreFileRegistry {
@@ -822,25 +1042,59 @@ impl CoreFileRegistry {
             table: SharedColdResourceTable::new(),
             open_count: Arc::new(AtomicU64::new(0)),
             total_opened: AtomicU64::new(0),
-            owners: Mutex::new(HashMap::new()),
+            owners: Arc::new(Mutex::new(HashMap::new())),
             cwd_lock: Mutex::new(()),
             virtual_fs: RwLock::new(CoreVirtualFsHooks::default()),
-            vfs_policy: RwLock::new(CoreVfsPolicy::HostUnrestricted),
+            vfs_state: RwLock::new(VfsState {
+                policy: CoreVfsPolicy::HostUnrestricted,
+                #[cfg(unix)]
+                preopen_root: None,
+            }),
         }
     }
 
     /// Configures the [`CoreVfsPolicy`] enforced by this file registry.
+    ///
+    /// When installing [`CoreVfsPolicy::PreopenDir`] on Unix, opens and retains
+    /// an owned directory descriptor for `canonical_root` so every subsequent
+    /// confined operation executes against that capability root via `*at`
+    /// syscalls rather than host pathnames.
     pub fn set_vfs_policy(&self, policy: CoreVfsPolicy) {
+        #[cfg(unix)]
+        let preopen_root = match &policy {
+            CoreVfsPolicy::PreopenDir { canonical_root, .. } => rustix::fs::open(
+                canonical_root,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .ok()
+            .map(Arc::new),
+            _ => None,
+        };
         *self
-            .vfs_policy
+            .vfs_state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = VfsState {
+            policy,
+            #[cfg(unix)]
+            preopen_root,
+        };
     }
 
     /// Returns a clone of this registry's [`CoreVfsPolicy`].
     #[must_use]
     pub fn vfs_policy(&self) -> CoreVfsPolicy {
-        self.vfs_policy
+        self.vfs_state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy
+            .clone()
+    }
+
+    fn vfs_state(&self) -> VfsState {
+        self.vfs_state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -903,14 +1157,19 @@ impl CoreFileRegistry {
     ) -> ColdRef {
         self.open_count.fetch_add(1, Ordering::Relaxed);
         self.total_opened.fetch_add(1, Ordering::Relaxed);
-        let res = Arc::new(CoreFileResource::new(
-            backing,
-            owner_pid,
-            Arc::clone(&self.open_count),
-            read_access,
-            write_access,
-        ));
-        let (cold, _arc) = self.table.alloc_resource_arc(res, None);
+        let cold = self
+            .table
+            .alloc_resource_immediate_drop(CoreFileResource::new(
+                backing,
+                owner_pid,
+                Arc::clone(&self.open_count),
+                Arc::clone(&self.owners),
+                read_access,
+                write_access,
+            ));
+        if let Some(res) = self.get_file(cold.id()) {
+            let _ = res.handle_id.set(cold.id());
+        }
         if owner_pid != RawWord::NIL {
             let mut owners = self
                 .owners
@@ -960,14 +1219,17 @@ impl CoreFileRegistry {
             CoreFileBacking::Immutable(cursor) => Some(
                 dreamvm_resources::SendfileSource::ImmutableBytes(Arc::clone(cursor.get_ref())),
             ),
-            CoreFileBacking::MemFs { fs, path, .. } => fs
-                .read_arc(path)
+            CoreFileBacking::MemFs { fs, inode, .. } => fs
+                .read_inode(inode)
                 .ok()
                 .map(dreamvm_resources::SendfileSource::ImmutableBytes),
         }
     }
 
     fn get_file(&self, id: ColdHandleId) -> Option<Arc<CoreFileResource>> {
+        if id.kind != ColdKind::Resource {
+            return None;
+        }
         self.table
             .get_resource_arc::<CoreFileResource>(id.slot_idx, id.generation)
             .map(|r| Arc::clone(r.as_arc()))
@@ -1616,8 +1878,510 @@ fn virtual_file_info(size: u64, is_dir: bool, mode: u32) -> FileInfo {
     }
 }
 
+#[cfg(unix)]
+enum PreopenTarget {
+    /// The resolved path refers to an opened directory FD inside the preopen
+    /// capability root (e.g. `"/"`, `"."`, or `"sub/.."`).
+    Dir(OwnedFd),
+    /// The resolved path refers to a single normal component `leaf` inside the
+    /// opened directory FD `parent`.
+    Entry {
+        parent: OwnedFd,
+        leaf: std::ffi::OsString,
+    },
+}
+
+#[cfg(unix)]
+enum PreopenStep {
+    Normal(std::ffi::OsString),
+    Parent,
+}
+
+#[cfg(unix)]
+fn dup_dir_fd(fd: std::os::fd::BorrowedFd<'_>) -> Result<OwnedFd, PosixError> {
+    rustix::io::fcntl_dupfd_cloexec(fd, 0).map_err(rustix_errno_to_posix)
+}
+
+#[cfg(unix)]
+fn push_path_steps_front(
+    pending: &mut std::collections::VecDeque<PreopenStep>,
+    path: &Path,
+) -> Result<(), PosixError> {
+    let mut local = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(s) => local.push(PreopenStep::Normal(s.to_os_string())),
+            std::path::Component::ParentDir => local.push(PreopenStep::Parent),
+            std::path::Component::Prefix(_) => return Err(PosixError::Eacces),
+        }
+    }
+    for step in local.into_iter().rev() {
+        pending.push_front(step);
+    }
+    Ok(())
+}
+
+/// Resolves `raw` strictly within the owned directory capability `root_fd`
+/// using `*at` syscalls (`openat` with `OFlags::DIRECTORY | OFlags::NOFOLLOW`
+/// and `readlinkat`). Never delegates to host pathnames outside `root_fd`.
+#[cfg(unix)]
+fn resolve_preopen_at(
+    root_fd: &OwnedFd,
+    canonical_root: &Path,
+    raw: &Path,
+    follow_leaf: bool,
+) -> Result<PreopenTarget, PosixError> {
+    use rustix::fs::{Mode, OFlags, openat, readlinkat};
+    use std::collections::VecDeque;
+
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    if raw.as_os_str().is_empty() {
+        return Err(PosixError::Enoent);
+    }
+    let mut pending = VecDeque::new();
+    push_path_steps_front(&mut pending, raw)?;
+
+    let mut dir_stack: Vec<OwnedFd> = Vec::new();
+    let mut symlink_hops = 0usize;
+
+    while let Some(step) = pending.pop_front() {
+        match step {
+            PreopenStep::Parent => {
+                if dir_stack.pop().is_none() {
+                    return Err(PosixError::Eacces);
+                }
+            }
+            PreopenStep::Normal(name) => {
+                let is_last = pending.is_empty();
+                let cur_dir = dir_stack.last().map_or(root_fd.as_fd(), |f| f.as_fd());
+                if !is_last {
+                    match openat(
+                        cur_dir,
+                        &name,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        Ok(child_fd) => {
+                            dir_stack.push(child_fd);
+                        }
+                        Err(err)
+                            if matches!(
+                                err,
+                                rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR
+                            ) =>
+                        {
+                            if let Ok(target_cstr) = readlinkat(cur_dir, &name, Vec::new()) {
+                                symlink_hops += 1;
+                                if symlink_hops > MAX_SYMLINK_HOPS {
+                                    return Err(PosixError::Eloop);
+                                }
+                                let target_os =
+                                    std::ffi::OsString::from_vec(target_cstr.into_bytes());
+                                let target_path = Path::new(&target_os);
+                                if target_path.is_absolute() {
+                                    let Ok(rel) = target_path.strip_prefix(canonical_root) else {
+                                        return Err(PosixError::Eacces);
+                                    };
+                                    dir_stack.clear();
+                                    push_path_steps_front(&mut pending, rel)?;
+                                } else {
+                                    push_path_steps_front(&mut pending, target_path)?;
+                                }
+                            } else {
+                                return Err(rustix_errno_to_posix(err));
+                            }
+                        }
+                        Err(err) => return Err(rustix_errno_to_posix(err)),
+                    }
+                } else if follow_leaf {
+                    match readlinkat(cur_dir, &name, Vec::new()) {
+                        Ok(target_cstr) => {
+                            symlink_hops += 1;
+                            if symlink_hops > MAX_SYMLINK_HOPS {
+                                return Err(PosixError::Eloop);
+                            }
+                            let target_os = std::ffi::OsString::from_vec(target_cstr.into_bytes());
+                            let target_path = Path::new(&target_os);
+                            if target_path.is_absolute() {
+                                let Ok(rel) = target_path.strip_prefix(canonical_root) else {
+                                    return Err(PosixError::Eacces);
+                                };
+                                dir_stack.clear();
+                                push_path_steps_front(&mut pending, rel)?;
+                            } else {
+                                push_path_steps_front(&mut pending, target_path)?;
+                            }
+                        }
+                        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOENT) => {
+                            let parent = dup_dir_fd(cur_dir)?;
+                            return Ok(PreopenTarget::Entry { parent, leaf: name });
+                        }
+                        Err(err) => return Err(rustix_errno_to_posix(err)),
+                    }
+                } else {
+                    let parent = dup_dir_fd(cur_dir)?;
+                    return Ok(PreopenTarget::Entry { parent, leaf: name });
+                }
+            }
+        }
+    }
+
+    let dir = match dir_stack.pop() {
+        Some(fd) => fd,
+        None => dup_dir_fd(root_fd.as_fd())?,
+    };
+    Ok(PreopenTarget::Dir(dir))
+}
+
+#[cfg(unix)]
+fn preopen_open_file(
+    root_fd: &OwnedFd,
+    canonical_root: &Path,
+    path: &Path,
+    modes: CoreOpenModes,
+) -> Result<File, PosixError> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let target = resolve_preopen_at(root_fd, canonical_root, path, true)?;
+    if modes.directory {
+        let dir_fd = match target {
+            PreopenTarget::Dir(fd) => fd,
+            PreopenTarget::Entry { parent, leaf } => openat(
+                &parent,
+                &leaf,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(rustix_errno_to_posix)?,
+        };
+        return Ok(File::from(dir_fd));
+    }
+    let PreopenTarget::Entry { parent, leaf } = target else {
+        return Err(PosixError::Eisdir);
+    };
+    let mut oflags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    if modes.write {
+        oflags |= if modes.read {
+            OFlags::RDWR
+        } else {
+            OFlags::WRONLY
+        };
+        if modes.append {
+            oflags |= OFlags::APPEND;
+        } else if !modes.read {
+            oflags |= OFlags::TRUNC;
+        }
+        if modes.exclusive {
+            oflags |= OFlags::CREATE | OFlags::EXCL;
+        } else {
+            oflags |= OFlags::CREATE;
+        }
+    } else {
+        oflags |= OFlags::RDONLY;
+    }
+    if modes.sync {
+        oflags |= OFlags::SYNC;
+    }
+    let fd = openat(&parent, &leaf, oflags, Mode::from_bits_truncate(0o666)).map_err(|e| {
+        if e == rustix::io::Errno::LOOP {
+            PosixError::Eacces
+        } else {
+            rustix_errno_to_posix(e)
+        }
+    })?;
+    let file = File::from(fd);
+    if !modes.skip_type_check
+        && let Ok(meta) = file.metadata()
+        && meta.is_dir()
+    {
+        drop(file);
+        return Err(PosixError::Eisdir);
+    }
+    Ok(file)
+}
+
+impl PreopenRoot<'_> {
+    fn open_file(&self, path: &Path, modes: CoreOpenModes) -> Result<File, PosixError> {
+        #[cfg(unix)]
+        {
+            preopen_open_file(self.fd, self.canonical_root, path, modes)
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = resolve_preopen_path(self.canonical_root, path, true)?;
+            open_os_file_direct(&resolved, modes)
+        }
+    }
+
+    fn read_file(&self, path: &Path, max_bytes: usize) -> Result<Vec<u8>, PosixError> {
+        #[cfg(unix)]
+        {
+            let modes = CoreOpenModes {
+                read: true,
+                ..CoreOpenModes::default()
+            };
+            let file = preopen_open_file(self.fd, self.canonical_root, path, modes)?;
+            fs_ops::read_file_handle_bounded(file, max_bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = resolve_preopen_path(self.canonical_root, path, true)?;
+            fs_ops::read_file_bounded(&resolved, max_bytes)
+        }
+    }
+
+    fn read_info(
+        &self,
+        path: &Path,
+        fmt: FileTimeFormat,
+        follow: bool,
+    ) -> Result<FileInfo, PosixError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType as OsFileType, fstat, statat};
+
+            match resolve_preopen_at(self.fd, self.canonical_root, path, follow)? {
+                PreopenTarget::Dir(dir_fd) => {
+                    let st = fstat(&dir_fd).map_err(rustix_errno_to_posix)?;
+                    Ok(fs_ops::unix_stat_to_file_info(&st, fmt))
+                }
+                PreopenTarget::Entry { parent, leaf } => {
+                    // Use `SYMLINK_NOFOLLOW` on both branches so a concurrent
+                    // leaf swap cannot escape `root_fd`, and derive `access`
+                    // from stat metadata consistently across `Dir` and `Entry`.
+                    let st = statat(&parent, &leaf, AtFlags::SYMLINK_NOFOLLOW)
+                        .map_err(rustix_errno_to_posix)?;
+                    let mut info = fs_ops::unix_stat_to_file_info(&st, fmt);
+                    if !follow && OsFileType::from_raw_mode(st.st_mode) == OsFileType::Symlink {
+                        info.access = Some(
+                            match resolve_preopen_at(self.fd, self.canonical_root, path, true) {
+                                Ok(PreopenTarget::Dir(dir_fd)) => {
+                                    fstat(&dir_fd).map_or(Access::None, |tst| {
+                                        fs_ops::unix_mode_access(
+                                            tst.st_mode,
+                                            tst.st_uid,
+                                            tst.st_gid,
+                                        )
+                                    })
+                                }
+                                Ok(PreopenTarget::Entry {
+                                    parent: tp,
+                                    leaf: tl,
+                                }) => statat(&tp, &tl, AtFlags::SYMLINK_NOFOLLOW).map_or(
+                                    Access::None,
+                                    |tst| {
+                                        if OsFileType::from_raw_mode(tst.st_mode)
+                                            == OsFileType::Symlink
+                                        {
+                                            Access::None
+                                        } else {
+                                            fs_ops::unix_mode_access(
+                                                tst.st_mode,
+                                                tst.st_uid,
+                                                tst.st_gid,
+                                            )
+                                        }
+                                    },
+                                ),
+                                Err(_) => Access::None,
+                            },
+                        );
+                    }
+                    Ok(info)
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = resolve_preopen_path(self.canonical_root, path, follow)?;
+            if follow {
+                fs_ops::read_file_info(&resolved, fmt)
+            } else {
+                fs_ops::read_link_info(&resolved, fmt)
+            }
+        }
+    }
+
+    fn list_dir(&self, path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Dir, Mode, OFlags, openat};
+
+            let dir_fd = match resolve_preopen_at(self.fd, self.canonical_root, path, true)? {
+                PreopenTarget::Dir(fd) => fd,
+                PreopenTarget::Entry { parent, leaf } => openat(
+                    &parent,
+                    &leaf,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(rustix_errno_to_posix)?,
+            };
+            let dir = Dir::read_from(&dir_fd).map_err(rustix_errno_to_posix)?;
+            let mut names = Vec::new();
+            for entry in dir {
+                let entry = entry.map_err(rustix_errno_to_posix)?;
+                let bytes = entry.file_name().to_bytes();
+                if bytes != b"." && bytes != b".." {
+                    names.push(bytes.to_vec());
+                }
+            }
+            Ok(names)
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = resolve_preopen_path(self.canonical_root, path, true)?;
+            fs_ops::list_dir(&resolved)
+        }
+    }
+
+    fn read_link(&self, path: &Path) -> Result<Vec<u8>, PosixError> {
+        #[cfg(unix)]
+        {
+            let PreopenTarget::Entry { parent, leaf } =
+                resolve_preopen_at(self.fd, self.canonical_root, path, false)?
+            else {
+                return Err(PosixError::Einval);
+            };
+            // Refuse to disclose host targets escaping outside `root_fd`.
+            if let Err(PosixError::Eacces) =
+                resolve_preopen_at(self.fd, self.canonical_root, path, true)
+            {
+                return Err(PosixError::Eacces);
+            }
+            rustix::fs::readlinkat(&parent, &leaf, Vec::new())
+                .map(|c| c.into_bytes())
+                .map_err(rustix_errno_to_posix)
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = resolve_preopen_path(self.canonical_root, path, false)?;
+            if let Ok(canon) = std::fs::canonicalize(&resolved)
+                && !canon.starts_with(self.canonical_root)
+            {
+                return Err(PosixError::Eacces);
+            }
+            fs_ops::read_link(&resolved)
+        }
+    }
+
+    fn make_dir(&self, path: &Path) -> Result<(), PosixError> {
+        #[cfg(unix)]
+        {
+            match resolve_preopen_at(self.fd, self.canonical_root, path, false)? {
+                PreopenTarget::Dir(_) => Err(PosixError::Eexist),
+                PreopenTarget::Entry { parent, leaf } => {
+                    rustix::fs::mkdirat(&parent, &leaf, rustix::fs::Mode::from_bits_truncate(0o777))
+                        .map_err(rustix_errno_to_posix)
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = resolve_preopen_path(self.canonical_root, path, true)?;
+            fs_ops::make_dir(&resolved)
+        }
+    }
+
+    fn del_dir(&self, path: &Path) -> Result<(), PosixError> {
+        #[cfg(unix)]
+        {
+            match resolve_preopen_at(self.fd, self.canonical_root, path, false)? {
+                PreopenTarget::Dir(_) => Err(PosixError::Eacces),
+                PreopenTarget::Entry { parent, leaf } => {
+                    match rustix::fs::unlinkat(&parent, &leaf, rustix::fs::AtFlags::REMOVEDIR) {
+                        Ok(()) => Ok(()),
+                        Err(err) => {
+                            let mut posix = rustix_errno_to_posix(err);
+                            if posix.to_atom_str() == "enotempty" {
+                                posix = PosixError::Eexist;
+                            }
+                            Err(posix)
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = resolve_preopen_path(self.canonical_root, path, false)?;
+            if resolved == self.canonical_root {
+                return Err(PosixError::Eacces);
+            }
+            fs_ops::del_dir(&resolved)
+        }
+    }
+
+    fn delete(&self, path: &Path) -> Result<(), PosixError> {
+        #[cfg(unix)]
+        {
+            match resolve_preopen_at(self.fd, self.canonical_root, path, false)? {
+                PreopenTarget::Dir(_) => Err(PosixError::Eperm),
+                PreopenTarget::Entry { parent, leaf } => {
+                    match rustix::fs::unlinkat(&parent, &leaf, rustix::fs::AtFlags::empty()) {
+                        Ok(()) => Ok(()),
+                        Err(err) => {
+                            let posix = rustix_errno_to_posix(err);
+                            if posix == PosixError::Eisdir {
+                                Err(PosixError::Eperm)
+                            } else {
+                                Err(posix)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = resolve_preopen_path(self.canonical_root, path, false)?;
+            fs_ops::delete(&resolved)
+        }
+    }
+
+    fn rename(&self, src: &Path, dst: &Path) -> Result<(), PosixError> {
+        #[cfg(unix)]
+        {
+            match (
+                resolve_preopen_at(self.fd, self.canonical_root, src, false)?,
+                resolve_preopen_at(self.fd, self.canonical_root, dst, false)?,
+            ) {
+                (
+                    PreopenTarget::Entry {
+                        parent: pa,
+                        leaf: la,
+                    },
+                    PreopenTarget::Entry {
+                        parent: pb,
+                        leaf: lb,
+                    },
+                ) => match rustix::fs::renameat(&pa, &la, &pb, &lb) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        let mut posix = rustix_errno_to_posix(err);
+                        if posix.to_atom_str() == "enotempty" {
+                            posix = PosixError::Eexist;
+                        }
+                        Err(posix)
+                    }
+                },
+                (PreopenTarget::Dir(_), _) | (_, PreopenTarget::Dir(_)) => Err(PosixError::Eacces),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let ra = resolve_preopen_path(self.canonical_root, src, false)?;
+            let rb = resolve_preopen_path(self.canonical_root, dst, false)?;
+            fs_ops::rename(&ra, &rb)
+        }
+    }
+}
+
 /// Resolves a candidate path under `canonical_root`, rejecting `..` traversal above `canonical_root`
 /// and any symlink (in an ancestor or leaf when `follow_leaf` is true) escaping outside `canonical_root`.
+#[cfg(not(unix))]
 fn resolve_preopen_path(
     canonical_root: &Path,
     raw: &Path,
@@ -1665,11 +2429,11 @@ fn resolve_preopen_path(
 }
 
 fn read_file_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>, PosixError> {
-    let policy = reg.vfs_policy();
+    let state = reg.vfs_state();
     let hooks = reg.virtual_hooks();
-    let bundle_allowed = !matches!(policy, CoreVfsPolicy::DenyAll { .. })
+    let bundle_allowed = !matches!(state.policy, CoreVfsPolicy::DenyAll { .. })
         && !matches!(
-            policy,
+            state.policy,
             CoreVfsPolicy::BoundedMemFs {
                 allow_bundle_reads: false,
                 ..
@@ -1679,6 +2443,9 @@ fn read_file_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>
         if let Some(rf) = &hooks.read_file
             && let Some(bytes) = rf(path)
         {
+            if bytes.len() > MAX_FILE_IO_BYTES {
+                return Err(PosixError::Enomem);
+            }
             return Ok(bytes);
         }
         if hooks.owns.as_ref().is_some_and(|owns| owns(path)) {
@@ -1693,35 +2460,26 @@ fn read_file_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>
             return Err(PosixError::Enoent);
         }
     }
-    match policy {
-        CoreVfsPolicy::HostUnrestricted => fs_ops::read_file(path),
+    match &state.policy {
+        CoreVfsPolicy::HostUnrestricted => fs_ops::read_file_bounded(path, MAX_FILE_IO_BYTES),
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
                 cb("read_file", path);
             }
             Err(PosixError::Eacces)
         }
-        CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => fs.read_all(path).inspect_err(|e| {
-            if *e == PosixError::Eacces
-                && let Some(cb) = &audit
-            {
-                cb("read_file", path);
-            }
-        }),
-        CoreVfsPolicy::PreopenDir {
-            canonical_root,
-            audit,
-            ..
-        } => {
-            let resolved = resolve_preopen_path(&canonical_root, path, true).inspect_err(|e| {
+        CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => fs
+            .read_all_bounded(path, MAX_FILE_IO_BYTES)
+            .inspect_err(|e| {
                 if *e == PosixError::Eacces
-                    && let Some(cb) = &audit
+                    && let Some(cb) = audit
                 {
                     cb("read_file", path);
                 }
-            })?;
-            fs_ops::read_file(&resolved)
-        }
+            }),
+        CoreVfsPolicy::PreopenDir { .. } => state.run_preopen("read_file", path, false, |root| {
+            root.read_file(path, MAX_FILE_IO_BYTES)
+        }),
     }
 }
 
@@ -1747,11 +2505,11 @@ fn read_info_with_virtual(
     fmt: FileTimeFormat,
     follow: bool,
 ) -> Result<FileInfo, PosixError> {
-    let policy = reg.vfs_policy();
+    let state = reg.vfs_state();
     let hooks = reg.virtual_hooks();
-    let bundle_allowed = !matches!(policy, CoreVfsPolicy::DenyAll { .. })
+    let bundle_allowed = !matches!(state.policy, CoreVfsPolicy::DenyAll { .. })
         && !matches!(
-            policy,
+            state.policy,
             CoreVfsPolicy::BoundedMemFs {
                 allow_bundle_reads: false,
                 ..
@@ -1777,8 +2535,8 @@ fn read_info_with_virtual(
             return Err(PosixError::Enoent);
         }
     }
-    let effective_path = match policy {
-        CoreVfsPolicy::HostUnrestricted => path.to_path_buf(),
+    match &state.policy {
+        CoreVfsPolicy::HostUnrestricted => {}
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
                 cb("read_info", path);
@@ -1788,42 +2546,36 @@ fn read_info_with_virtual(
         CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => {
             return fs.stat(path).inspect_err(|e| {
                 if *e == PosixError::Eacces
-                    && let Some(cb) = &audit
+                    && let Some(cb) = audit
                 {
                     cb("read_info", path);
                 }
             });
         }
-        CoreVfsPolicy::PreopenDir {
-            canonical_root,
-            audit,
-            ..
-        } => resolve_preopen_path(&canonical_root, path, follow).inspect_err(|e| {
-            if *e == PosixError::Eacces
-                && let Some(cb) = &audit
-            {
-                cb("read_info", path);
-            }
-        })?,
-    };
+        CoreVfsPolicy::PreopenDir { .. } => {
+            return state.run_preopen("read_info", path, false, |root| {
+                root.read_info(path, fmt, follow)
+            });
+        }
+    }
     let mut info = if follow {
-        fs_ops::read_file_info(&effective_path, fmt)?
+        fs_ops::read_file_info(path, fmt)?
     } else {
-        fs_ops::read_link_info(&effective_path, fmt)?
+        fs_ops::read_link_info(path, fmt)?
     };
     #[cfg(unix)]
     {
-        info.access = Some(host_access(&effective_path));
+        info.access = Some(host_access(path));
     }
     Ok(info)
 }
 
 fn list_dir_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
-    let policy = reg.vfs_policy();
+    let state = reg.vfs_state();
     let hooks = reg.virtual_hooks();
-    let bundle_allowed = !matches!(policy, CoreVfsPolicy::DenyAll { .. })
+    let bundle_allowed = !matches!(state.policy, CoreVfsPolicy::DenyAll { .. })
         && !matches!(
-            policy,
+            state.policy,
             CoreVfsPolicy::BoundedMemFs {
                 allow_bundle_reads: false,
                 ..
@@ -1853,7 +2605,7 @@ fn list_dir_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<Vec<
             return Err(PosixError::Enoent);
         }
     }
-    match policy {
+    match &state.policy {
         CoreVfsPolicy::HostUnrestricted => fs_ops::list_dir(path),
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
@@ -1863,24 +2615,13 @@ fn list_dir_with_virtual(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<Vec<
         }
         CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => fs.list_dir(path).inspect_err(|e| {
             if *e == PosixError::Eacces
-                && let Some(cb) = &audit
+                && let Some(cb) = audit
             {
                 cb("list_dir", path);
             }
         }),
-        CoreVfsPolicy::PreopenDir {
-            canonical_root,
-            audit,
-            ..
-        } => {
-            let resolved = resolve_preopen_path(&canonical_root, path, true).inspect_err(|e| {
-                if *e == PosixError::Eacces
-                    && let Some(cb) = &audit
-                {
-                    cb("list_dir", path);
-                }
-            })?;
-            fs_ops::list_dir(&resolved)
+        CoreVfsPolicy::PreopenDir { .. } => {
+            state.run_preopen("list_dir", path, false, |root| root.list_dir(path))
         }
     }
 }
@@ -1893,11 +2634,11 @@ fn open_file_backing(
     if path.as_os_str().is_empty() {
         return Err(PosixError::Enoent);
     }
-    let policy = reg.vfs_policy();
+    let state = reg.vfs_state();
     let hooks = reg.virtual_hooks();
-    let bundle_allowed = !matches!(policy, CoreVfsPolicy::DenyAll { .. })
+    let bundle_allowed = !matches!(state.policy, CoreVfsPolicy::DenyAll { .. })
         && !matches!(
-            policy,
+            state.policy,
             CoreVfsPolicy::BoundedMemFs {
                 allow_bundle_reads: false,
                 ..
@@ -1908,7 +2649,7 @@ fn open_file_backing(
             if let CoreVfsPolicy::ReadOnlyBundle { audit: Some(cb) }
             | CoreVfsPolicy::BoundedMemFs {
                 audit: Some(cb), ..
-            } = &policy
+            } = &state.policy
             {
                 cb("open_write", path);
             }
@@ -1933,7 +2674,7 @@ fn open_file_backing(
             bytes,
         ))));
     }
-    match policy {
+    match &state.policy {
         CoreVfsPolicy::HostUnrestricted => {}
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if !modes.write
@@ -1954,53 +2695,29 @@ fn open_file_backing(
             return Err(PosixError::Eacces);
         }
         CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => {
-            let norm = fs.normalize(path).inspect_err(|e| {
+            if modes.directory {
+                return Err(PosixError::Enotsup);
+            }
+            let inode = fs.open_handle(path, modes).inspect_err(|e| {
                 if *e == PosixError::Eacces
-                    && let Some(cb) = &audit
+                    && let Some(cb) = audit
                 {
                     cb("open", path);
                 }
             })?;
-            if modes.directory {
-                return Err(PosixError::Enotsup);
-            }
-            if modes.write {
-                let exists = fs.read_arc(&norm).is_ok();
-                if modes.exclusive && exists {
-                    return Err(PosixError::Eexist);
-                }
-                if !exists || (!modes.read && !modes.append) {
-                    fs.write_all(&norm, &[])?;
-                }
-            } else {
-                let _ = fs.read_arc(&norm)?;
-            }
             return Ok(CoreFileBacking::MemFs {
-                fs,
-                path: norm,
+                fs: Arc::clone(fs),
+                inode,
                 cursor: 0,
                 append: modes.append,
             });
         }
-        CoreVfsPolicy::PreopenDir {
-            canonical_root,
-            read_only,
-            audit,
-        } => {
-            if read_only && (modes.write || modes.append || modes.exclusive) {
-                if let Some(cb) = audit {
-                    cb("open_write", path);
-                }
-                return Err(PosixError::Eacces);
-            }
-            let resolved = resolve_preopen_path(&canonical_root, path, true).inspect_err(|e| {
-                if *e == PosixError::Eacces
-                    && let Some(cb) = &audit
-                {
-                    cb("open", path);
-                }
-            })?;
-            return open_os_file_direct(&resolved, modes).map(CoreFileBacking::Host);
+        CoreVfsPolicy::PreopenDir { .. } => {
+            let is_write = modes.write || modes.append || modes.exclusive;
+            let op = if is_write { "open_write" } else { "open" };
+            return state
+                .run_preopen(op, path, is_write, |root| root.open_file(path, modes))
+                .map(CoreFileBacking::Host);
         }
     }
     match open_os_file_direct(path, modes) {
@@ -2258,9 +2975,9 @@ fn do_read_handle(
             CoreFileBacking::Host(file) => file.read(dst),
             CoreFileBacking::Immutable(cursor) => cursor.read(dst),
             CoreFileBacking::MemFs {
-                fs, path, cursor, ..
+                fs, inode, cursor, ..
             } => {
-                let bytes = fs.read_arc(path)?;
+                let bytes = fs.read_inode(inode)?;
                 let start = usize::try_from(*cursor).unwrap_or(bytes.len());
                 let avail = bytes.get(start..).unwrap_or(&[]);
                 let n = avail.len().min(dst.len());
@@ -2317,7 +3034,7 @@ fn do_write_handle(
     };
     if let CoreFileBacking::MemFs {
         fs,
-        path,
+        inode,
         cursor,
         append,
     } = backing
@@ -2325,7 +3042,7 @@ fn do_write_handle(
         if !res.write_access {
             return Err(PosixError::Ebadf);
         }
-        let end = fs.mutate_at(path, *cursor, data, *append)?;
+        let end = fs.mutate_inode_at(inode, *cursor, data, *append)?;
         *cursor = end;
         res.counters.write_ops.fetch_add(1, Ordering::Relaxed);
         res.counters
@@ -2435,9 +3152,9 @@ fn do_pread_handle(
                 Ok(Some(avail[..take].to_vec()))
             }
         }
-        CoreFileBacking::MemFs { fs, path, .. } => {
+        CoreFileBacking::MemFs { fs, inode, .. } => {
             res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-            let bytes = fs.read_arc(path)?;
+            let bytes = fs.read_inode(inode)?;
             let Some(start) = usize::try_from(offset).ok() else {
                 return Ok(None);
             };
@@ -2482,11 +3199,11 @@ fn do_pwrite_handle(
     let Some(backing) = guard.as_ref() else {
         return Err(PosixError::Einval);
     };
-    if let CoreFileBacking::MemFs { fs, path, .. } = backing {
+    if let CoreFileBacking::MemFs { fs, inode, .. } = backing {
         if !res.write_access {
             return Err(PosixError::Ebadf);
         }
-        fs.mutate_at(path, offset, data, false)?;
+        fs.mutate_inode_at(inode, offset, data, false)?;
         res.counters.write_ops.fetch_add(1, Ordering::Relaxed);
         res.counters
             .bytes_written
@@ -2688,8 +3405,8 @@ pub fn cbif_prim_file_read_line_1<'ctx, 'call, 'vm>(
             CoreFileBacking::Host(file) => file.read(&mut byte),
             CoreFileBacking::Immutable(cursor) => cursor.read(&mut byte),
             CoreFileBacking::MemFs {
-                fs, path, cursor, ..
-            } => match fs.read_arc(path) {
+                fs, inode, cursor, ..
+            } => match fs.read_inode(inode) {
                 Ok(bytes) => {
                     let pos = usize::try_from(*cursor).unwrap_or(bytes.len());
                     if let Some(&b) = bytes.get(pos) {
@@ -2936,9 +3653,9 @@ fn do_seek(res: &CoreFileResource, mark: SeekFrom) -> Result<u64, PosixError> {
         CoreFileBacking::Host(file) => file.seek(mark),
         CoreFileBacking::Immutable(cursor) => cursor.seek(mark),
         CoreFileBacking::MemFs {
-            fs, path, cursor, ..
+            fs, inode, cursor, ..
         } => {
-            let len = fs.read_arc(path)?.len() as i64;
+            let len = fs.read_inode(inode)?.len() as i64;
             let base = match mark {
                 SeekFrom::Start(pos) => {
                     *cursor = pos;
@@ -3131,13 +3848,13 @@ pub fn cbif_prim_file_truncate_1<'ctx, 'call, 'vm>(
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
     if let CoreFileBacking::MemFs {
-        fs, path, cursor, ..
+        fs, inode, cursor, ..
     } = backing
     {
         if !res.write_access {
             return alloc_error_atom(env.ctx, env.atoms, "eacces");
         }
-        return match fs.truncate_to(path, *cursor) {
+        return match fs.truncate_inode(inode, *cursor) {
             Ok(()) => {
                 res.counters.write_ops.fetch_add(1, Ordering::Relaxed);
                 BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
@@ -3307,8 +4024,8 @@ pub fn cbif_prim_file_read_handle_info_nif_1<'ctx, 'call, 'vm>(
     let Some(backing) = guard.as_ref() else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
-    if let CoreFileBacking::MemFs { fs, path, .. } = backing {
-        return match fs.stat(path) {
+    if let CoreFileBacking::MemFs { fs, inode, .. } = backing {
+        return match fs.stat_inode(inode) {
             Ok(info) => {
                 let w = alloc_file_info_record(env.ctx, env.atoms, &info);
                 BifRet::ok(env.ctx.brand_raw(w))
@@ -3587,13 +4304,21 @@ pub fn cbif_prim_file_read_link_info_2<'ctx, 'call, 'vm>(
     cbif_read_file_info_common(env, p.raw(), o.raw(), false)
 }
 
-fn check_host_attr_write_path(
+#[cfg(unix)]
+enum AttrWriteTarget {
+    HostPath(PathBuf),
+    Preopen(PreopenTarget),
+}
+
+#[cfg(unix)]
+fn check_host_attr_write_target(
     reg: &CoreFileRegistry,
     op: &str,
     path: &Path,
-) -> Result<PathBuf, PosixError> {
-    match reg.vfs_policy() {
-        CoreVfsPolicy::HostUnrestricted => Ok(path.to_path_buf()),
+) -> Result<AttrWriteTarget, PosixError> {
+    let state = reg.vfs_state();
+    match &state.policy {
+        CoreVfsPolicy::HostUnrestricted => Ok(AttrWriteTarget::HostPath(path.to_path_buf())),
         CoreVfsPolicy::DenyAll { audit }
         | CoreVfsPolicy::ReadOnlyBundle { audit }
         | CoreVfsPolicy::BoundedMemFs { audit, .. } => {
@@ -3602,25 +4327,11 @@ fn check_host_attr_write_path(
             }
             Err(PosixError::Eacces)
         }
-        CoreVfsPolicy::PreopenDir {
-            canonical_root,
-            read_only,
-            audit,
-        } => {
-            if read_only {
-                if let Some(cb) = audit {
-                    cb(op, path);
-                }
-                return Err(PosixError::Eacces);
-            }
-            resolve_preopen_path(&canonical_root, path, true).inspect_err(|e| {
-                if *e == PosixError::Eacces
-                    && let Some(cb) = &audit
-                {
-                    cb(op, path);
-                }
+        CoreVfsPolicy::PreopenDir { .. } => state
+            .run_preopen(op, path, true, |root| {
+                resolve_preopen_at(root.fd, root.canonical_root, path, true)
             })
-        }
+            .map(AttrWriteTarget::Preopen),
     }
 }
 
@@ -3645,26 +4356,47 @@ pub fn cbif_prim_file_set_permissions_nif_2<'ctx, 'call, 'vm>(
     #[cfg(unix)]
     {
         let reg = file_registry_from_env(env);
-        let path = match check_host_attr_write_path(&reg, "set_permissions", &path) {
-            Ok(p) => p,
+        let target = match check_host_attr_write_target(&reg, "set_permissions", &path) {
+            Ok(t) => t,
             Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
         };
-        use rustix::fs::{AtFlags, CWD, Mode, chmodat};
+        use rustix::fs::{AtFlags, CWD, Mode, OFlags, chmodat, fchmod, openat};
         let masked = mode & 0o6777;
-        let res = chmodat(
-            CWD,
-            &path,
-            Mode::from_bits_truncate(masked),
-            AtFlags::empty(),
-        )
-        .or_else(|_| {
-            chmodat(
-                CWD,
-                &path,
-                Mode::from_bits_truncate(masked & !0o6000),
-                AtFlags::empty(),
+        let res = match target {
+            AttrWriteTarget::HostPath(p) => {
+                chmodat(CWD, &p, Mode::from_bits_truncate(masked), AtFlags::empty()).or_else(|_| {
+                    chmodat(
+                        CWD,
+                        &p,
+                        Mode::from_bits_truncate(masked & !0o6000),
+                        AtFlags::empty(),
+                    )
+                })
+            }
+            AttrWriteTarget::Preopen(PreopenTarget::Dir(dir_fd)) => {
+                fchmod(&dir_fd, Mode::from_bits_truncate(masked))
+                    .or_else(|_| fchmod(&dir_fd, Mode::from_bits_truncate(masked & !0o6000)))
+            }
+            // Open with `O_NOFOLLOW` before `fchmod` so a concurrent symlink
+            // swap at `leaf` cannot escape the preopen capability root.
+            AttrWriteTarget::Preopen(PreopenTarget::Entry { parent, leaf }) => openat(
+                &parent,
+                &leaf,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
             )
-        });
+            .map_err(|e| {
+                if e == rustix::io::Errno::LOOP {
+                    rustix::io::Errno::ACCESS
+                } else {
+                    e
+                }
+            })
+            .and_then(|fd| {
+                fchmod(&fd, Mode::from_bits_truncate(masked))
+                    .or_else(|_| fchmod(&fd, Mode::from_bits_truncate(masked & !0o6000)))
+            }),
+        };
         match res {
             Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
             Err(errno) => {
@@ -3704,14 +4436,21 @@ pub fn cbif_prim_file_set_owner_nif_3<'ctx, 'call, 'vm>(
     #[cfg(unix)]
     {
         let reg = file_registry_from_env(env);
-        let path = match check_host_attr_write_path(&reg, "set_owner", &path) {
-            Ok(p) => p,
+        let target = match check_host_attr_write_target(&reg, "set_owner", &path) {
+            Ok(t) => t,
             Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
         };
-        use rustix::fs::{AtFlags, CWD, Gid, Uid, chownat};
+        use rustix::fs::{AtFlags, CWD, Gid, Uid, chownat, fchown};
         let u = (uid != -1).then(|| Uid::from_raw(uid as u32));
         let g = (gid != -1).then(|| Gid::from_raw(gid as u32));
-        match chownat(CWD, &path, u, g, AtFlags::empty()) {
+        let res = match target {
+            AttrWriteTarget::HostPath(p) => chownat(CWD, &p, u, g, AtFlags::empty()),
+            AttrWriteTarget::Preopen(PreopenTarget::Dir(dir_fd)) => fchown(&dir_fd, u, g),
+            AttrWriteTarget::Preopen(PreopenTarget::Entry { parent, leaf }) => {
+                chownat(&parent, &leaf, u, g, AtFlags::SYMLINK_NOFOLLOW)
+            }
+        };
+        match res {
             Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
             Err(errno) => {
                 let reason = crate::fs::errno::errno_to_atom(errno);
@@ -3752,11 +4491,11 @@ pub fn cbif_prim_file_set_time_nif_4<'ctx, 'call, 'vm>(
     #[cfg(unix)]
     {
         let reg = file_registry_from_env(env);
-        let path = match check_host_attr_write_path(&reg, "set_time", &path) {
-            Ok(p) => p,
+        let target = match check_host_attr_write_target(&reg, "set_time", &path) {
+            Ok(t) => t,
             Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
         };
-        use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+        use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, futimens, utimensat};
         let ts = Timestamps {
             last_access: Timespec {
                 tv_sec: atime,
@@ -3767,7 +4506,14 @@ pub fn cbif_prim_file_set_time_nif_4<'ctx, 'call, 'vm>(
                 tv_nsec: 0,
             },
         };
-        match utimensat(CWD, &path, &ts, AtFlags::empty()) {
+        let res = match target {
+            AttrWriteTarget::HostPath(p) => utimensat(CWD, &p, &ts, AtFlags::empty()),
+            AttrWriteTarget::Preopen(PreopenTarget::Dir(dir_fd)) => futimens(&dir_fd, &ts),
+            AttrWriteTarget::Preopen(PreopenTarget::Entry { parent, leaf }) => {
+                utimensat(&parent, &leaf, &ts, AtFlags::SYMLINK_NOFOLLOW)
+            }
+        };
+        match res {
             Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
             Err(errno) => {
                 let reason = crate::fs::errno::errno_to_atom(errno);
@@ -3877,7 +4623,8 @@ pub fn cbif_prim_file_list_dir_all_1<'ctx, 'call, 'vm>(
 }
 
 fn vfs_read_link(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>, PosixError> {
-    match reg.vfs_policy() {
+    let state = reg.vfs_state();
+    match &state.policy {
         CoreVfsPolicy::HostUnrestricted => fs_ops::read_link(path),
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
@@ -3886,34 +4633,15 @@ fn vfs_read_link(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>, PosixEr
             Err(PosixError::Eacces)
         }
         CoreVfsPolicy::BoundedMemFs { .. } => Err(PosixError::Einval),
-        CoreVfsPolicy::PreopenDir {
-            canonical_root,
-            audit,
-            ..
-        } => {
-            let resolved = resolve_preopen_path(&canonical_root, path, false).inspect_err(|e| {
-                if *e == PosixError::Eacces
-                    && let Some(cb) = &audit
-                {
-                    cb("read_link", path);
-                }
-            })?;
-            // Ensure symlink target itself does not disclose host paths outside `canonical_root`.
-            if let Ok(canon) = std::fs::canonicalize(&resolved)
-                && !canon.starts_with(&canonical_root)
-            {
-                if let Some(cb) = &audit {
-                    cb("read_link", path);
-                }
-                return Err(PosixError::Eacces);
-            }
-            fs_ops::read_link(&resolved)
+        CoreVfsPolicy::PreopenDir { .. } => {
+            state.run_preopen("read_link", path, false, |root| root.read_link(path))
         }
     }
 }
 
 fn vfs_make_dir(reg: &CoreFileRegistry, path: &Path) -> Result<(), PosixError> {
-    match reg.vfs_policy() {
+    let state = reg.vfs_state();
+    match &state.policy {
         CoreVfsPolicy::HostUnrestricted => fs_ops::make_dir(path),
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
@@ -3923,36 +4651,20 @@ fn vfs_make_dir(reg: &CoreFileRegistry, path: &Path) -> Result<(), PosixError> {
         }
         CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => fs.make_dir(path).inspect_err(|e| {
             if *e == PosixError::Eacces
-                && let Some(cb) = &audit
+                && let Some(cb) = audit
             {
                 cb("make_dir", path);
             }
         }),
-        CoreVfsPolicy::PreopenDir {
-            canonical_root,
-            read_only,
-            audit,
-        } => {
-            if read_only {
-                if let Some(cb) = audit {
-                    cb("make_dir", path);
-                }
-                return Err(PosixError::Eacces);
-            }
-            let resolved = resolve_preopen_path(&canonical_root, path, true).inspect_err(|e| {
-                if *e == PosixError::Eacces
-                    && let Some(cb) = &audit
-                {
-                    cb("make_dir", path);
-                }
-            })?;
-            fs_ops::make_dir(&resolved)
+        CoreVfsPolicy::PreopenDir { .. } => {
+            state.run_preopen("make_dir", path, true, |root| root.make_dir(path))
         }
     }
 }
 
 fn vfs_del_dir(reg: &CoreFileRegistry, path: &Path) -> Result<(), PosixError> {
-    match reg.vfs_policy() {
+    let state = reg.vfs_state();
+    match &state.policy {
         CoreVfsPolicy::HostUnrestricted => fs_ops::del_dir(path),
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
@@ -3962,39 +4674,20 @@ fn vfs_del_dir(reg: &CoreFileRegistry, path: &Path) -> Result<(), PosixError> {
         }
         CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => fs.del_dir(path).inspect_err(|e| {
             if *e == PosixError::Eacces
-                && let Some(cb) = &audit
+                && let Some(cb) = audit
             {
                 cb("del_dir", path);
             }
         }),
-        CoreVfsPolicy::PreopenDir {
-            canonical_root,
-            read_only,
-            audit,
-        } => {
-            if read_only {
-                if let Some(cb) = audit {
-                    cb("del_dir", path);
-                }
-                return Err(PosixError::Eacces);
-            }
-            let resolved = resolve_preopen_path(&canonical_root, path, false).inspect_err(|e| {
-                if *e == PosixError::Eacces
-                    && let Some(cb) = &audit
-                {
-                    cb("del_dir", path);
-                }
-            })?;
-            if resolved == canonical_root {
-                return Err(PosixError::Eacces);
-            }
-            fs_ops::del_dir(&resolved)
+        CoreVfsPolicy::PreopenDir { .. } => {
+            state.run_preopen("del_dir", path, true, |root| root.del_dir(path))
         }
     }
 }
 
 fn vfs_delete(reg: &CoreFileRegistry, path: &Path) -> Result<(), PosixError> {
-    match reg.vfs_policy() {
+    let state = reg.vfs_state();
+    match &state.policy {
         CoreVfsPolicy::HostUnrestricted => fs_ops::delete(path),
         CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
             if let Some(cb) = audit {
@@ -4004,30 +4697,13 @@ fn vfs_delete(reg: &CoreFileRegistry, path: &Path) -> Result<(), PosixError> {
         }
         CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => fs.delete(path).inspect_err(|e| {
             if *e == PosixError::Eacces
-                && let Some(cb) = &audit
+                && let Some(cb) = audit
             {
                 cb("delete", path);
             }
         }),
-        CoreVfsPolicy::PreopenDir {
-            canonical_root,
-            read_only,
-            audit,
-        } => {
-            if read_only {
-                if let Some(cb) = audit {
-                    cb("delete", path);
-                }
-                return Err(PosixError::Eacces);
-            }
-            let resolved = resolve_preopen_path(&canonical_root, path, false).inspect_err(|e| {
-                if *e == PosixError::Eacces
-                    && let Some(cb) = &audit
-                {
-                    cb("delete", path);
-                }
-            })?;
-            fs_ops::delete(&resolved)
+        CoreVfsPolicy::PreopenDir { .. } => {
+            state.run_preopen("delete", path, true, |root| root.delete(path))
         }
     }
 }
@@ -4289,7 +4965,8 @@ fn cbif_path_pair_common<'ctx, 'call, 'vm>(
         };
         (a, b)
     };
-    let res = match file_registry_from_env(env).vfs_policy() {
+    let state = file_registry_from_env(env).vfs_state();
+    let res = match &state.policy {
         CoreVfsPolicy::HostUnrestricted => match op {
             PairOp::Rename => fs_ops::rename(&a, &b),
             PairOp::HardLink => fs_ops::make_link(&a, &b),
@@ -4304,7 +4981,7 @@ fn cbif_path_pair_common<'ctx, 'call, 'vm>(
         CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => match op {
             PairOp::Rename => fs.rename(&a, &b).inspect_err(|e| {
                 if *e == PosixError::Eacces
-                    && let Some(cb) = &audit
+                    && let Some(cb) = audit
                 {
                     cb("rename", &b);
                 }
@@ -4316,31 +4993,14 @@ fn cbif_path_pair_common<'ctx, 'call, 'vm>(
                 Err(PosixError::Eacces)
             }
         },
-        CoreVfsPolicy::PreopenDir {
-            canonical_root,
-            read_only,
-            audit,
-        } => {
-            if read_only || !matches!(op, PairOp::Rename) {
+        CoreVfsPolicy::PreopenDir { audit, .. } => {
+            if !matches!(op, PairOp::Rename) {
                 if let Some(cb) = audit {
                     cb("pair_op", &b);
                 }
                 Err(PosixError::Eacces)
             } else {
-                match (
-                    resolve_preopen_path(&canonical_root, &a, false),
-                    resolve_preopen_path(&canonical_root, &b, false),
-                ) {
-                    (Ok(ra), Ok(rb)) => fs_ops::rename(&ra, &rb),
-                    (Err(e), _) | (_, Err(e)) => {
-                        if e == PosixError::Eacces
-                            && let Some(cb) = &audit
-                        {
-                            cb("rename", &b);
-                        }
-                        Err(e)
-                    }
-                }
+                state.run_preopen("rename", &b, true, |root| root.rename(&a, &b))
             }
         }
     };
@@ -4595,7 +5255,7 @@ fn check_read_file_dirty_offload(reg: &CoreFileRegistry, path: &Path) -> Option<
     }
     let threshold = current_dirty_offload_threshold()?;
     let meta = std::fs::metadata(path).ok()?;
-    if meta.is_file() && meta.len() > threshold as u64 {
+    if meta.is_file() && meta.len() > threshold as u64 && meta.len() <= MAX_FILE_IO_BYTES as u64 {
         #[cfg(unix)]
         let raw_p = path.as_os_str().as_bytes().to_vec();
         #[cfg(not(unix))]
@@ -5540,5 +6200,362 @@ mod tests {
 
         assert_eq!(read_from(&mut owner, &reg_a), b"vm-a");
         assert_eq!(read_from(&mut owner, &reg_b), b"vm-b");
+    }
+
+    #[test]
+    fn memfs_rename_rejects_existing_directory_destination() {
+        let fs = BoundedMemFs::new(4096);
+        fs.write_all(Path::new("/src.txt"), b"payload").unwrap();
+        fs.make_dir(Path::new("/target_dir")).unwrap();
+
+        assert_eq!(
+            fs.rename(Path::new("/src.txt"), Path::new("/target_dir")),
+            Err(PosixError::Eisdir)
+        );
+        // Source file stays intact and directory stays a clean directory.
+        assert_eq!(fs.read_all(Path::new("/src.txt")).unwrap(), b"payload");
+        assert_eq!(
+            fs.list_dir(Path::new("/target_dir")).unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(fs.used_bytes(), 7);
+    }
+
+    #[test]
+    fn memfs_rename_shares_single_cwd_snapshot() {
+        let fs = BoundedMemFs::new(4096);
+        fs.make_dir(Path::new("/a")).unwrap();
+        fs.make_dir(Path::new("/b")).unwrap();
+        fs.write_all(Path::new("/a/x"), b"1").unwrap();
+        fs.write_all(Path::new("/b/x"), b"2").unwrap();
+        fs.set_cwd(Path::new("/a")).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let fs_cwd = Arc::clone(&fs);
+        let done_cwd = Arc::clone(&done);
+        let flipper = std::thread::spawn(move || {
+            let mut toggle = false;
+            while !done_cwd.load(Ordering::Relaxed) {
+                let target = if toggle { "/a" } else { "/b" };
+                let _ = fs_cwd.set_cwd(Path::new(target));
+                toggle = !toggle;
+            }
+        });
+
+        for _ in 0..200 {
+            let _ = fs.rename(Path::new("x"), Path::new("y"));
+            let _ = fs.rename(Path::new("y"), Path::new("x"));
+        }
+        done.store(true, Ordering::Relaxed);
+        flipper.join().unwrap();
+
+        // Neither file may ever migrate across directories due to split CWD reads.
+        let in_a = fs
+            .read_all(Path::new("/a/x"))
+            .or_else(|_| fs.read_all(Path::new("/a/y")));
+        let in_b = fs
+            .read_all(Path::new("/b/x"))
+            .or_else(|_| fs.read_all(Path::new("/b/y")));
+        assert_eq!(in_a.unwrap(), b"1");
+        assert_eq!(in_b.unwrap(), b"2");
+    }
+
+    #[test]
+    fn cold_custody_drop_prunes_owner_index_entry() {
+        let reg = CoreFileRegistry::new();
+        let owner_pid = RawWord::small(42);
+        let file = tempfile::tempfile().expect("tempfile");
+        let cold = reg.insert_file(file, owner_pid, true, true);
+        let id = cold.id();
+
+        assert_eq!(reg.open_handle_count(), 1);
+        assert_eq!(
+            reg.owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&owner_pid.0)
+                .map(Vec::as_slice),
+            Some(&[id][..])
+        );
+
+        // Dropping the last ColdRef retires the slot without explicit close/exit.
+        drop(cold);
+
+        assert_eq!(reg.open_handle_count(), 0);
+        assert!(
+            !reg.owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&owner_pid.0),
+            "owner index must be pruned when last cold custody retires"
+        );
+    }
+
+    #[test]
+    fn get_file_rejects_non_resource_handle_kind() {
+        let reg = CoreFileRegistry::new();
+        let file = tempfile::tempfile().expect("tempfile");
+        let cold = reg.insert_file(file, RawWord::NIL, true, true);
+        let id = cold.id();
+        assert_eq!(id.kind, ColdKind::Resource);
+        assert!(reg.get_file(id).is_some());
+
+        let wrong_magic = ColdHandleId {
+            kind: ColdKind::MagicRef,
+            ..id
+        };
+        let wrong_callable = ColdHandleId {
+            kind: ColdKind::NativeCallable,
+            ..id
+        };
+        assert!(reg.get_file(wrong_magic).is_none());
+        assert!(reg.get_file(wrong_callable).is_none());
+        drop(cold);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preopen_dir_uses_owned_root_fd_even_after_root_is_renamed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("orig_root");
+        let moved = tmp.path().join("moved_root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("secret.txt"), b"from-owned-root").unwrap();
+
+        let reg = CoreFileRegistry::new();
+        reg.set_vfs_policy(CoreVfsPolicy::PreopenDir {
+            canonical_root: std::fs::canonicalize(&root).unwrap(),
+            read_only: false,
+            audit: None,
+        });
+
+        // Move the directory and install a decoy at the old pathname.
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("secret.txt"), b"FROM-DECOY-PATH").unwrap();
+
+        // Reads, stats, listings, and writes must stay bound to the owned root FD.
+        assert_eq!(
+            read_file_with_virtual(&reg, Path::new("/secret.txt")).unwrap(),
+            b"from-owned-root"
+        );
+        let listed = list_dir_with_virtual(&reg, Path::new("/")).unwrap();
+        assert_eq!(listed, vec![b"secret.txt".to_vec()]);
+
+        vfs_make_dir(&reg, Path::new("/sub")).unwrap();
+        assert!(moved.join("sub").is_dir());
+        assert!(!root.join("sub").exists());
+
+        vfs_del_dir(&reg, Path::new("/sub")).unwrap();
+        assert!(!moved.join("sub").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preopen_dir_read_link_info_does_not_follow_escaping_symlink_for_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside_readable");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&outside, b"secret").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+
+        let inside_ro = root.join("inside_ro");
+        std::fs::write(&inside_ro, b"ok").unwrap();
+        std::fs::set_permissions(&inside_ro, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::os::unix::fs::symlink("inside_ro", root.join("in_root_link")).unwrap();
+        std::os::unix::fs::symlink("missing_target", root.join("dangling_link")).unwrap();
+
+        let reg = CoreFileRegistry::new();
+        reg.set_vfs_policy(CoreVfsPolicy::PreopenDir {
+            canonical_root: std::fs::canonicalize(&root).unwrap(),
+            read_only: true,
+            audit: None,
+        });
+
+        // Following the escaping symlink is denied.
+        assert_eq!(
+            read_info_with_virtual(&reg, Path::new("/escape"), FileTimeFormat::Posix, true),
+            Err(PosixError::Eacces)
+        );
+        // No-follow link info on an escaping symlink does NOT probe the 0o644
+        // outside target (which `access(2)` would report as ReadWrite) and
+        // reports `Access::None` strictly within `root_fd`.
+        let esc_info =
+            read_info_with_virtual(&reg, Path::new("/escape"), FileTimeFormat::Posix, false)
+                .unwrap();
+        assert_eq!(esc_info.file_type, Some(FileType::Symlink));
+        assert_eq!(esc_info.access, Some(Access::None));
+
+        // No-follow link info on an in-root symlink reports its in-root target's
+        // access (`Access::Read` for 0o400), and a dangling link reports `None`.
+        let in_root_info = read_info_with_virtual(
+            &reg,
+            Path::new("/in_root_link"),
+            FileTimeFormat::Posix,
+            false,
+        )
+        .unwrap();
+        assert_eq!(in_root_info.file_type, Some(FileType::Symlink));
+        assert_eq!(in_root_info.access, Some(Access::Read));
+
+        let dangling_info = read_info_with_virtual(
+            &reg,
+            Path::new("/dangling_link"),
+            FileTimeFormat::Posix,
+            false,
+        )
+        .unwrap();
+        assert_eq!(dangling_info.file_type, Some(FileType::Symlink));
+        assert_eq!(dangling_info.access, Some(Access::None));
+
+        std::fs::set_permissions(&inside_ro, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn whole_file_reads_enforce_max_file_io_bytes_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        std::fs::write(&path, b"0123456789").unwrap();
+
+        assert_eq!(fs_ops::read_file_bounded(&path, 10).unwrap().len(), 10);
+        assert_eq!(fs_ops::read_file_bounded(&path, 9), Err(PosixError::Enomem));
+
+        let mem = BoundedMemFs::new(1024);
+        mem.write_all(Path::new("/data.bin"), b"0123456789")
+            .unwrap();
+        assert_eq!(
+            mem.read_all_bounded(Path::new("/data.bin"), 10)
+                .unwrap()
+                .len(),
+            10
+        );
+        assert_eq!(
+            mem.read_all_bounded(Path::new("/data.bin"), 9),
+            Err(PosixError::Enomem)
+        );
+
+        let reg = CoreFileRegistry::new();
+        reg.set_virtual_fs(CoreVirtualFsHooks {
+            read_file: Some(Arc::new(|p| {
+                (p == Path::new("/oversized.bin")).then(|| vec![0u8; MAX_FILE_IO_BYTES + 1])
+            })),
+            ..CoreVirtualFsHooks::default()
+        });
+        assert_eq!(
+            read_file_with_virtual(&reg, Path::new("/oversized.bin")),
+            Err(PosixError::Enomem)
+        );
+    }
+
+    #[test]
+    fn memfs_exclusive_open_is_atomic_under_contention() {
+        let fs = BoundedMemFs::new(64 * 1024);
+        let reg = Arc::new(CoreFileRegistry::new());
+        reg.set_vfs_policy(CoreVfsPolicy::BoundedMemFs {
+            fs: Arc::clone(&fs),
+            allow_bundle_reads: false,
+            audit: None,
+        });
+
+        let threads = 8usize;
+        let rounds = 200usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let modes = CoreOpenModes {
+            write: true,
+            exclusive: true,
+            ..CoreOpenModes::default()
+        };
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let reg = Arc::clone(&reg);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut wins = vec![false; rounds];
+                    for (i, slot) in wins.iter_mut().enumerate() {
+                        let path = PathBuf::from(format!("/race_{i}.lock"));
+                        barrier.wait();
+                        *slot = open_file_backing(&reg, &path, modes).is_ok();
+                    }
+                    wins
+                })
+            })
+            .collect();
+        let all_wins: Vec<Vec<bool>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for i in 0..rounds {
+            let winners = all_wins.iter().filter(|w| w[i]).count();
+            assert_eq!(
+                winners, 1,
+                "round {i}: exactly one exclusive creator may win"
+            );
+        }
+    }
+
+    #[test]
+    fn memfs_open_handle_survives_unlink_and_rename_with_byte_accounting() {
+        let fs = BoundedMemFs::new(1024);
+        let reg = Arc::new(CoreFileRegistry::new());
+        reg.set_vfs_policy(CoreVfsPolicy::BoundedMemFs {
+            fs: Arc::clone(&fs),
+            allow_bundle_reads: false,
+            audit: None,
+        });
+
+        let rw_modes = CoreOpenModes {
+            read: true,
+            write: true,
+            ..CoreOpenModes::default()
+        };
+        let backing = open_file_backing(&reg, Path::new("/file.txt"), rw_modes).unwrap();
+        let cold = reg.insert_backing(backing, RawWord::NIL, true, true);
+        let id = cold.id();
+        let res = reg.get_file(id).unwrap();
+
+        do_write_handle(&res, id, b"original-data").unwrap();
+        assert_eq!(fs.used_bytes(), 13);
+
+        // Unlink while handle is open: bytes remain accounted and handle stays readable/writable.
+        fs.delete(Path::new("/file.txt")).unwrap();
+        assert_eq!(fs.used_bytes(), 13);
+        assert_eq!(fs.read_all(Path::new("/file.txt")), Err(PosixError::Enoent));
+
+        // Creating a new file at the same name must not alias the unlinked open handle.
+        fs.write_all(Path::new("/file.txt"), b"new").unwrap();
+        assert_eq!(fs.used_bytes(), 16);
+        assert_eq!(
+            do_pread_handle(&res, id, 0, 64).unwrap().as_deref(),
+            Some(&b"original-data"[..])
+        );
+
+        // Stat on the unlinked open handle reports links == 0 and live size.
+        {
+            let guard = res.inner.lock().unwrap();
+            let Some(CoreFileBacking::MemFs { fs, inode, .. }) = guard.as_ref() else {
+                panic!("expected MemFs backing");
+            };
+            let info = fs.stat_inode(inode).unwrap();
+            assert_eq!(info.size, Some(13));
+            assert_eq!(info.links, Some(0));
+        }
+
+        // Closing the unlinked handle reclaims its 13 bytes while keeping the new file's 3 bytes.
+        drop(res);
+        drop(cold);
+        assert_eq!(fs.used_bytes(), 3);
+
+        // Rename preserves the same file object on an open handle.
+        let backing2 = open_file_backing(&reg, Path::new("/file.txt"), rw_modes).unwrap();
+        let cold2 = reg.insert_backing(backing2, RawWord::NIL, true, true);
+        let id2 = cold2.id();
+        let res2 = reg.get_file(id2).unwrap();
+        fs.rename(Path::new("/file.txt"), Path::new("/moved.txt"))
+            .unwrap();
+        do_pwrite_handle(&res2, id2, 3, b"-ext").unwrap();
+        assert_eq!(fs.read_all(Path::new("/moved.txt")).unwrap(), b"new-ext");
+        drop(res2);
+        drop(cold2);
     }
 }

@@ -69,6 +69,13 @@ pub(crate) fn raw_errno_to_posix(code: i32) -> PosixError {
     }
 }
 
+/// Convert a `rustix::io::Errno` into a [`PosixError`] via the shared
+/// target-qualified table.
+#[cfg(unix)]
+pub(crate) fn rustix_errno_to_posix(err: rustix::io::Errno) -> PosixError {
+    raw_errno_to_posix(err.raw_os_error())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

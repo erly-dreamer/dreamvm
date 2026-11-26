@@ -23,11 +23,45 @@ use crate::fs::posix::io_error_to_posix;
 // Read surface
 // ---------------------------------------------------------------------------
 
-/// Read the full contents of `path`.
+/// Read the full contents of `path`, rejecting files larger than `max_bytes`
+/// with [`PosixError::Enomem`] before materializing more than `max_bytes + 1`
+/// bytes.
 ///
 /// Reference: `prim_file:read_file/1` -> `prim_file_nif.c:efile_readfile`.
-pub fn read_file(path: &Path) -> Result<Vec<u8>, PosixError> {
-    std::fs::read(path).map_err(|e| io_error_to_posix(&e))
+pub(crate) fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, PosixError> {
+    let file = std::fs::File::open(path).map_err(|e| io_error_to_posix(&e))?;
+    read_file_handle_bounded(file, max_bytes)
+}
+
+/// Read the full contents of an already-opened `file`, rejecting payloads
+/// larger than `max_bytes` with [`PosixError::Enomem`].
+pub(crate) fn read_file_handle_bounded(
+    file: std::fs::File,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PosixError> {
+    use std::io::Read;
+
+    let initial_cap = match file.metadata() {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(PosixError::Eisdir);
+            }
+            if meta.is_file() && meta.len() > max_bytes as u64 {
+                return Err(PosixError::Enomem);
+            }
+            usize::try_from(meta.len()).unwrap_or(0).min(max_bytes)
+        }
+        Err(_) => 0,
+    };
+    let mut buf = Vec::with_capacity(initial_cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| io_error_to_posix(&e))?;
+    if buf.len() > max_bytes {
+        return Err(PosixError::Enomem);
+    }
+    Ok(buf)
 }
 
 /// Stat `path` (follows symlinks), rendering times per `time_format`.
@@ -347,17 +381,7 @@ fn metadata_to_file_info(meta: &std::fs::Metadata, time_format: FileTimeFormat) 
         let mtime = optional_time_to_file_time(meta.modified().ok(), time_format);
         let ctime = posix_to_file_time(0, time_format);
         (
-            access,
-            atime,
-            mtime,
-            ctime,
-            0u32,
-            1u32,
-            0u64,
-            0u64,
-            0u64,
-            0u32,
-            0u32,
+            access, atime, mtime, ctime, 0u32, 1u32, 0u64, 0u64, 0u64, 0u32, 0u32,
         )
     };
 
@@ -403,6 +427,47 @@ pub(crate) fn unix_mode_access(mode: u32, uid: u32, gid: u32) -> Access {
 #[cfg(unix)]
 pub(crate) const fn otp_u32_field(value: u64) -> u32 {
     value as u32
+}
+
+/// Build a [`FileInfo`] directly from a `rustix::fs::Stat` record (e.g. from
+/// `statat` or `fstat` against a confined capability directory descriptor),
+/// matching [`metadata_to_file_info`] on Unix.
+#[cfg(unix)]
+pub(crate) fn unix_stat_to_file_info(
+    st: &rustix::fs::Stat,
+    time_format: FileTimeFormat,
+) -> FileInfo {
+    let mode = st.st_mode;
+    let file_type = match rustix::fs::FileType::from_raw_mode(st.st_mode) {
+        rustix::fs::FileType::Symlink => FileType::Symlink,
+        rustix::fs::FileType::Directory => FileType::Directory,
+        rustix::fs::FileType::RegularFile => FileType::Regular,
+        rustix::fs::FileType::BlockDevice | rustix::fs::FileType::CharacterDevice => {
+            FileType::Device
+        }
+        _ => FileType::Other,
+    };
+    let size = u64::try_from(st.st_size).unwrap_or(0);
+    let access = unix_mode_access(mode, st.st_uid, st.st_gid);
+    let atime = posix_to_file_time(clamp_to_otp_filetime(st.st_atime), time_format);
+    let mtime = posix_to_file_time(clamp_to_otp_filetime(st.st_mtime), time_format);
+    let ctime = posix_to_file_time(clamp_to_otp_filetime(st.st_ctime), time_format);
+
+    FileInfo {
+        size: Some(size),
+        file_type: Some(file_type),
+        access: Some(access),
+        atime: Some(atime),
+        mtime: Some(mtime),
+        ctime: Some(ctime),
+        mode: Some(mode),
+        links: Some(otp_u32_field(st.st_nlink)),
+        major_device: Some(u64::from(otp_u32_field(st.st_dev))),
+        minor_device: Some(u64::from(otp_u32_field(st.st_rdev))),
+        inode: Some(u64::from(otp_u32_field(st.st_ino))),
+        uid: Some(st.st_uid),
+        gid: Some(st.st_gid),
+    }
 }
 
 /// Format an optional [`std::time::SystemTime`] in the requested
