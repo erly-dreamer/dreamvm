@@ -3,16 +3,16 @@
 //! Pure-Rust process delivery, reply, monitor, and exit vocabulary when `feature = "fiber"`
 //! (`dreamvm-fiber` / `corosensei`) is disabled.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::region::RegionOwner;
+use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_size};
 use dreamvm_core_word::{
     ATOM_DOWN, AtomTable, BrandWord, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, NodeIdentityTable,
-    RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    RawWord, TAG_BOXED, TAG_TUPLE,
 };
 use dreamvm_nif::ExceptionClass;
 use dreamvm_nif::core_codec::{
@@ -320,7 +320,8 @@ pub struct ReplyTo {
     pub client_pid: ErlPid,
     /// Immediate local caller `RawWord`, or `RawWord::nil()` for a caller on another node.
     pub raw_client: RawWord,
-    /// Direct local/alias reference ID when `Tag` is `Ref` or `[alias | Ref]`.
+    /// Direct local/alias reference ID when `Tag` is `Ref`, `[alias | Ref]`,
+    /// `[alias, Ref]`, or `[[alias | Ref] | _]`.
     pub tag_ref_id: Option<u64>,
     /// Exact `Tag` term echoed in `{Tag, Reply}`.
     pub tag: dreamvm_core_actor::DetachedTerm,
@@ -425,7 +426,7 @@ pub enum Delivery<T> {
 /// The `Info` of a `nodeup` or `nodedown` message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeInfo {
-    /// `connection_id`, when requested.
+    /// `connection_id`, when requested and numeric (`undefined` maps to `None`).
     pub connection_id: Option<i64>,
     /// `node_type`, when requested.
     pub node_type: Option<NodeType>,
@@ -466,18 +467,18 @@ pub enum NodeDownReason {
 }
 
 impl NodeDownReason {
-    fn from_term(reason: OwnedTerm) -> Self {
-        match reason.as_atom().as_ref().map(Atom::as_str) {
-            Some("connection_setup_failed") => Self::ConnectionSetupFailed,
-            Some("no_network") => Self::NoNetwork,
-            Some("net_kernel_terminated") => Self::NetKernelTerminated,
-            Some("shutdown") => Self::Shutdown,
-            Some("connection_closed") => Self::ConnectionClosed,
-            Some("disconnect") => Self::Disconnect,
-            Some("net_tick_timeout") => Self::NetTickTimeout,
-            Some("send_net_tick_failed") => Self::SendNetTickFailed,
-            Some("get_status_failed") => Self::GetStatusFailed,
-            _ => Self::Other(reason),
+    fn from_atom_name(name: &str) -> Option<Self> {
+        match name {
+            "connection_setup_failed" => Some(Self::ConnectionSetupFailed),
+            "no_network" => Some(Self::NoNetwork),
+            "net_kernel_terminated" => Some(Self::NetKernelTerminated),
+            "shutdown" => Some(Self::Shutdown),
+            "connection_closed" => Some(Self::ConnectionClosed),
+            "disconnect" => Some(Self::Disconnect),
+            "net_tick_timeout" => Some(Self::NetTickTimeout),
+            "send_net_tick_failed" => Some(Self::SendNetTickFailed),
+            "get_status_failed" => Some(Self::GetStatusFailed),
+            _ => None,
         }
     }
 }
@@ -485,68 +486,147 @@ impl NodeDownReason {
 fn classify_kernel_event<'a, 'turn, T>(
     dec: &TurnDecoder<'a, 'turn>,
     read: &dreamvm_core_heap::TurnRead<'_, 'turn>,
+    atoms: &AtomTable,
     bw: BrandWord<'turn>,
 ) -> Option<Delivery<T>> {
+    let arity = read.tuple_arity(bw)?;
+    if arity < 2 {
+        return None;
+    }
     let first = read.tuple_element_1based(bw, 1)?;
     let second = read.tuple_element_1based(bw, 2)?;
-    let third = read.tuple_element_1based(bw, 3);
-    if let Ok(event) = Atom::decode_beam(dec, first)
-        && matches!(event.as_str(), "nodeup" | "nodedown")
+    if let Some(event_id) = first.as_atom()
+        && let Some(event_name) = atoms.resolve(event_id)
+        && matches!(event_name.as_str(), "nodeup" | "nodedown")
     {
-        if read.tuple_element_1based(bw, 4).is_some() {
+        if arity > 3 {
             return None;
         }
         let node = NodeName::from_atom(Atom::decode_beam(dec, second).ok()?).ok()?;
-        let mut entries: Vec<(Atom, OwnedTerm)> = match third {
-            None => Vec::new(),
-            Some(info) => match BTreeMap::<Atom, OwnedTerm>::decode_beam(dec, info) {
-                Ok(map) => map.into_iter().collect(),
-                Err(_) => Vec::<(Atom, OwnedTerm)>::decode_beam(dec, info).ok()?,
-            },
+        let mut connection_id_bw: Option<BrandWord<'turn>> = None;
+        let mut node_type_bw: Option<BrandWord<'turn>> = None;
+        let mut reason_bw: Option<BrandWord<'turn>> = None;
+        if let Some(info_bw) = read.tuple_element_1based(bw, 3) {
+            if map_size(read, info_bw.raw()).is_some() {
+                for (k_raw, v_raw) in collect_map_pairs(read, info_bw.raw()) {
+                    let k_name = atoms.resolve(k_raw.as_atom()?)?;
+                    let v_bw = BrandWord::from_raw_unchecked_brand(v_raw);
+                    match k_name.as_str() {
+                        "connection_id" => {
+                            connection_id_bw.get_or_insert(v_bw);
+                        }
+                        "node_type" => {
+                            node_type_bw.get_or_insert(v_bw);
+                        }
+                        "nodedown_reason" => {
+                            reason_bw.get_or_insert(v_bw);
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                let mut cur = info_bw;
+                while let Some((head, tail)) = read.as_cons(cur) {
+                    if read.tuple_arity(head) != Some(2) {
+                        return None;
+                    }
+                    let k_bw = read.tuple_element_1based(head, 1)?;
+                    let v_bw = read.tuple_element_1based(head, 2)?;
+                    let k_name = atoms.resolve(k_bw.as_atom()?)?;
+                    match k_name.as_str() {
+                        "connection_id" => {
+                            connection_id_bw.get_or_insert(v_bw);
+                        }
+                        "node_type" => {
+                            node_type_bw.get_or_insert(v_bw);
+                        }
+                        "nodedown_reason" => {
+                            reason_bw.get_or_insert(v_bw);
+                        }
+                        _ => {}
+                    }
+                    cur = tail;
+                }
+                if !cur.raw().is_nil() {
+                    return None;
+                }
+            }
+        }
+        let connection_id = match connection_id_bw {
+            None => None,
+            Some(id_bw) => {
+                if let Ok(id) = i64::decode_beam(dec, id_bw) {
+                    Some(id)
+                } else if id_bw.as_atom().and_then(|id| atoms.resolve(id)).as_deref()
+                    == Some("undefined")
+                {
+                    None
+                } else {
+                    return None;
+                }
+            }
         };
-        let mut take = |key: &str| {
-            let at = entries.iter().position(|(k, _)| k.as_str() == key)?;
-            Some(entries.swap_remove(at).1)
-        };
-        let info = NodeInfo {
-            connection_id: take("connection_id").and_then(|id| id.decode::<i64>().ok()),
-            node_type: take("node_type").and_then(|kind| kind.as_atom()).and_then(
-                |kind| match kind.as_str() {
+        let node_type = match node_type_bw {
+            None => None,
+            Some(kind_bw) => {
+                let kind_name = atoms.resolve(kind_bw.as_atom()?)?;
+                match kind_name.as_str() {
                     "visible" => Some(NodeType::Visible),
                     "hidden" => Some(NodeType::Hidden),
-                    _ => None,
-                },
-            ),
+                    _ => return None,
+                }
+            }
         };
-        return Some(if event.as_str() == "nodeup" {
+        let info = NodeInfo {
+            connection_id,
+            node_type,
+        };
+        return Some(if event_name == "nodeup" {
             Delivery::NodeUp { node, info }
         } else {
-            Delivery::NodeDown {
-                node,
-                info,
-                reason: take("nodedown_reason").map(NodeDownReason::from_term),
-            }
+            let reason = match reason_bw {
+                None => None,
+                Some(r_bw) => {
+                    if let Some(known) = r_bw
+                        .as_atom()
+                        .and_then(|id| atoms.resolve(id))
+                        .and_then(|name| NodeDownReason::from_atom_name(&name))
+                    {
+                        Some(known)
+                    } else {
+                        Some(NodeDownReason::Other(
+                            OwnedTerm::decode_beam(dec, r_bw).ok()?,
+                        ))
+                    }
+                }
+            };
+            Delivery::NodeDown { node, info, reason }
         });
     }
-    let monitor = ErlRef::decode_beam(dec, first).ok()?;
-    let event = Atom::decode_beam(dec, second).ok()?;
-    let group = OwnedTerm::decode_beam(dec, third?).ok()?;
-    let pids = Vec::<ErlPid>::decode_beam(dec, read.tuple_element_1based(bw, 4)?).ok()?;
-    if read.tuple_element_1based(bw, 5).is_some() {
+    if arity != 4 {
         return None;
     }
-    match event.as_str() {
-        "join" => Some(Delivery::PgJoin {
+    let event_name = second.as_atom().and_then(|id| atoms.resolve(id))?;
+    let is_join = match event_name.as_str() {
+        "join" => true,
+        "leave" => false,
+        _ => return None,
+    };
+    let monitor = ErlRef::decode_beam(dec, first).ok()?;
+    let group = OwnedTerm::decode_beam(dec, read.tuple_element_1based(bw, 3)?).ok()?;
+    let pids = Vec::<ErlPid>::decode_beam(dec, read.tuple_element_1based(bw, 4)?).ok()?;
+    if is_join {
+        Some(Delivery::PgJoin {
             monitor,
             group,
             pids,
-        }),
-        "leave" => Some(Delivery::PgLeave {
+        })
+    } else {
+        Some(Delivery::PgLeave {
             monitor,
             group,
             pids,
-        }),
-        _ => None,
+        })
     }
 }
 
@@ -843,16 +923,12 @@ fn materialize_slab_into_owner(
     slab: &DetachedTermSlab,
 ) -> Option<RawWord> {
     loop {
-        let saved_top = owner.young_top;
-        let saved_vheap = owner.bin_vheap_young;
-        let saved_gc = owner.needs_gc;
+        let mark = owner.young_mark();
         let out = owner.with_heap_mut(|h| slab.copy_into_heap(h).ok())?;
         match out {
             (Some(w), None) => return Some(w),
             (_, Some(ov)) => {
-                owner.young_top = saved_top;
-                owner.bin_vheap_young = saved_vheap;
-                owner.needs_gc = saved_gc;
+                owner.rewind_young(mark);
                 owner.grow_young(ov.words.len() + 64);
             }
             (None, None) => return None,
@@ -860,10 +936,9 @@ fn materialize_slab_into_owner(
     }
 }
 
-fn extract_local_or_alias_ref_id<'turn>(
+fn local_ref_id<'turn>(
     read: &dreamvm_core_heap::TurnRead<'_, 'turn>,
     bw: BrandWord<'turn>,
-    alias_atom: Option<u32>,
 ) -> Option<u64> {
     let raw = bw.raw();
     if raw.tag() == TAG_BOXED {
@@ -875,38 +950,34 @@ fn extract_local_or_alias_ref_id<'turn>(
         {
             return rs.get(ri + 1).map(|w| w.0);
         }
-    } else if raw.tag() == TAG_CONS
-        && let Some(a_atom) = alias_atom
-        && let Some((head, tail)) = read.as_cons(bw)
-        && head.as_atom() == Some(a_atom)
-    {
-        let candidate = if tail.raw().tag() == TAG_CONS {
-            read.as_cons(tail).map(|(h2, _)| h2).unwrap_or(tail)
-        } else {
-            tail
-        };
-        if candidate.raw().tag() == TAG_BOXED {
-            let rs = read.space_slice(candidate.raw().0);
-            let ri = candidate.raw().ptr_index();
-            if rs
-                .get(ri)
-                .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
-            {
-                return rs.get(ri + 1).map(|w| w.0);
-            }
-        }
     }
     None
 }
 
-fn lookup_existing_atom(atoms: &AtomTable, target: &str) -> Option<u32> {
-    atoms.with_read_slice(|slice| {
-        slice
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find_map(|(idx, s)| (s == target).then_some(idx as u32))
-    })
+fn extract_local_or_alias_ref_id<'turn>(
+    read: &dreamvm_core_heap::TurnRead<'_, 'turn>,
+    bw: BrandWord<'turn>,
+    alias_atom: Option<u32>,
+) -> Option<u64> {
+    if let Some(id) = local_ref_id(read, bw) {
+        return Some(id);
+    }
+    let a_atom = alias_atom?;
+    let (head, tail) = read.as_cons(bw)?;
+    if head.as_atom() == Some(a_atom) {
+        // OTP 24+ `[alias | Ref]` improper list or exact 2-element `[alias, Ref]` proper list.
+        if let Some((h2, t2)) = read.as_cons(tail) {
+            return t2.raw().is_nil().then(|| local_ref_id(read, h2)).flatten();
+        }
+        return local_ref_id(read, tail);
+    }
+    // OTP `gen_server:multi_call` nested form `[[alias | Alias] | _]` (OTP `gen:reply/2`).
+    if let Some((h2, t2)) = read.as_cons(head)
+        && h2.as_atom() == Some(a_atom)
+    {
+        return local_ref_id(read, t2);
+    }
+    None
 }
 
 fn atom_name_of(atoms: &AtomTable, id: u32) -> Option<String> {
@@ -942,14 +1013,14 @@ where
         )
     };
 
-    let atom_gen_call = lookup_existing_atom(atoms, "$gen_call");
-    let atom_gen_cast = lookup_existing_atom(atoms, "$gen_cast");
-    let atom_exit = lookup_existing_atom(atoms, "EXIT");
-    let atom_process = lookup_existing_atom(atoms, "process");
-    let atom_alias = lookup_existing_atom(atoms, "alias");
-    let atom_signal = lookup_existing_atom(atoms, SIGNAL_TAG);
+    let atom_gen_call = atoms.lookup("$gen_call");
+    let atom_gen_cast = atoms.lookup("$gen_cast");
+    let atom_exit = atoms.lookup("EXIT");
+    let atom_process = atoms.lookup("process");
+    let atom_alias = atoms.lookup("alias");
+    let atom_signal = atoms.lookup(SIGNAL_TAG);
 
-    let mut temp = RegionOwner::with_capacity(32, 8);
+    let mut temp = RegionOwner::with_capacity(slab.words.len().saturating_add(16).max(32), 8);
     let Some(root_raw) = materialize_slab_into_owner(&mut temp, &slab) else {
         return Delivery::Foreign(wrap_owned(slab));
     };
@@ -1005,6 +1076,7 @@ where
                     && first_atom.is_some()
                     && first_atom == atom_gen_call
                     && let Some(from_bw) = read.tuple_element_1based(bw, 2)
+                    && read.tuple_arity(from_bw) == Some(2)
                     && let Some(client_bw) = read.tuple_element_1based(from_bw, 1)
                     && let Some(tag_bw) = read.tuple_element_1based(from_bw, 2)
                     && let Some(req_bw) = read.tuple_element_1based(bw, 3)
@@ -1091,7 +1163,7 @@ where
         if let Ok(info_val) = T::decode_beam(&dec, bw) {
             RawClass::Info(info_val)
         } else if bw.raw().tag() == TAG_TUPLE
-            && let Some(event) = classify_kernel_event(&dec, read, bw)
+            && let Some(event) = classify_kernel_event(&dec, read, atoms, bw)
         {
             RawClass::Kernel(event)
         } else {
@@ -1156,5 +1228,182 @@ where
         Some(RawClass::Info(msg)) => Delivery::Info(msg),
         Some(RawClass::Kernel(event)) => event,
         Some(RawClass::Foreign) | None => Delivery::Foreign(wrap_owned(slab)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_nif::core_codec::encode_to_detached_slab;
+
+    fn test_tables() -> (
+        Arc<AtomTable>,
+        Arc<SharedColdResourceTable>,
+        Arc<NodeIdentityTable>,
+        Atom,
+    ) {
+        (
+            Arc::new(AtomTable::with_bootstrap()),
+            Arc::new(SharedColdResourceTable::new()),
+            Arc::new(NodeIdentityTable::new()),
+            Atom::known("nonode@nohost"),
+        )
+    }
+
+    #[test]
+    fn classify_gen_call_rejects_non_pair_from_and_extracts_nested_multi_call_alias() {
+        let (atoms, resources, nodes, local_node) = test_tables();
+        let pid = ErlPid::new(local_node.clone(), 1, 0, 0);
+        let alias_id: u64 = dreamvm_core_actor::ALIAS_REF_FLAG | 42;
+        let alias_ref = ErlRef::new(
+            local_node.clone(),
+            0,
+            &[alias_id as u32, (alias_id >> 32) as u32, 0],
+        )
+        .unwrap();
+
+        // 3-tuple From must not classify as Delivery::Call.
+        let bad_from = encode_to_detached_slab(
+            &(
+                Atom::known("$gen_call"),
+                (pid.clone(), alias_ref.clone(), 99_u64),
+                7_u64,
+            ),
+            Arc::clone(&atoms),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            classify_delivery_slab::<u64>(
+                bad_from,
+                &atoms,
+                Some(&resources),
+                Some(&nodes),
+                &local_node,
+                0,
+            ),
+            Delivery::Foreign(_)
+        ));
+
+        // Nested `[[alias | Alias] | Node]` multi_call tag extracts alias id.
+        let mut owner = RegionOwner::with_capacity(64, 8);
+        let root = {
+            let alias_atom = RawWord::atom(atoms.intern("alias"));
+            let gen_call_atom = RawWord::atom(atoms.intern("$gen_call"));
+            let node_atom = RawWord::atom(atoms.intern("nonode@nohost"));
+            let client_raw = RawWord::local_pid(0, 1, 0);
+            let ref_w = owner
+                .with_heap_mut(|h| {
+                    let idx = h.young_top;
+                    h.young[idx] = RawWord::local_ref_header();
+                    h.young[idx + 1] = RawWord(alias_id);
+                    h.young_top = idx + 2;
+                    RawWord::direct(TAG_BOXED, dreamvm_core_word::SPACE_YOUNG, idx)
+                })
+                .unwrap()
+                .0;
+            let inner = owner.try_alloc_cons(alias_atom, ref_w).unwrap();
+            let outer = owner.try_alloc_cons(inner, node_atom).unwrap();
+            let from = owner.try_alloc_tuple2(client_raw, outer).unwrap();
+            owner.reserve_young(4);
+            let idx = owner.young_top;
+            owner.young[idx] = RawWord::tuple_header(3);
+            owner.young[idx + 1] = gen_call_atom;
+            owner.young[idx + 2] = from;
+            owner.young[idx + 3] = RawWord::small(11);
+            owner.young_top = idx + 4;
+            RawWord::direct(TAG_TUPLE, dreamvm_core_word::SPACE_YOUNG, idx)
+        };
+        let slab = subterm_to_slab(&mut owner, root).unwrap();
+        match classify_delivery_slab::<u64>(
+            slab,
+            &atoms,
+            Some(&resources),
+            Some(&nodes),
+            &local_node,
+            0,
+        ) {
+            Delivery::Call { msg, from } => {
+                assert_eq!(msg, 11);
+                assert_eq!(from.tag_ref_id, Some(alias_id));
+            }
+            other => panic!("expected Delivery::Call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_pg_and_node_events_validate_arity_and_fields() {
+        let (atoms, resources, nodes, local_node) = test_tables();
+        let pid = ErlPid::new(local_node.clone(), 1, 0, 0);
+        let mref = ErlRef::new(local_node.clone(), 0, &[5, 0, 0]).unwrap();
+
+        let join_slab = encode_to_detached_slab(
+            &(
+                mref.clone(),
+                Atom::known("join"),
+                Atom::known("grp"),
+                vec![pid.clone()],
+            ),
+            Arc::clone(&atoms),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            classify_delivery_slab::<u64>(
+                join_slab,
+                &atoms,
+                Some(&resources),
+                Some(&nodes),
+                &local_node,
+                0,
+            ),
+            Delivery::PgJoin { .. }
+        ));
+
+        let extra_pg = encode_to_detached_slab(
+            &(
+                mref,
+                Atom::known("join"),
+                Atom::known("grp"),
+                vec![pid],
+                1_u64,
+            ),
+            Arc::clone(&atoms),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            classify_delivery_slab::<u64>(
+                extra_pg,
+                &atoms,
+                Some(&resources),
+                Some(&nodes),
+                &local_node,
+                0,
+            ),
+            Delivery::Foreign(_)
+        ));
+
+        let bad_nodeup = encode_to_detached_slab(
+            &(
+                Atom::known("nodeup"),
+                Atom::known("a@host"),
+                vec![(Atom::known("node_type"), Atom::known("bogus"))],
+            ),
+            Arc::clone(&atoms),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            classify_delivery_slab::<u64>(
+                bad_nodeup,
+                &atoms,
+                Some(&resources),
+                Some(&nodes),
+                &local_node,
+                0,
+            ),
+            Delivery::Foreign(_)
+        ));
     }
 }

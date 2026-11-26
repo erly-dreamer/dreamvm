@@ -933,6 +933,9 @@ impl FiberTimerProvider for HostTimerService {
         let Some(entry) = g.active.get(&key) else {
             return Ok(None);
         };
+        if &entry.timer_ref != timer_ref {
+            return Ok(None);
+        }
         if self.dest_exited(entry) {
             g.active.remove(&key);
             return Ok(None);
@@ -951,6 +954,13 @@ impl FiberTimerProvider for HostTimerService {
             return Err(FiberSendError::VmStopped);
         }
         let key = Self::ref_key(timer_ref);
+        if !g
+            .active
+            .get(&key)
+            .is_some_and(|entry| &entry.timer_ref == timer_ref)
+        {
+            return Ok(None);
+        }
         let Some(entry) = g.active.remove(&key) else {
             return Ok(None);
         };
@@ -1471,9 +1481,16 @@ impl CoreNodeInner {
     /// Whether `module:function/arity` is a BIF or exported by loaded code.
     #[cfg(feature = "beam-core")]
     pub(crate) fn exported(&self, module: &str, function: &str, arity: usize) -> bool {
-        #[cfg(feature = "beam-core")]
-        if u32::try_from(arity)
-            .is_ok_and(|arity| dreamvm_bif_stdlib::is_canonical_bif(module, function, arity))
+        if let Ok(arity_u32) = u32::try_from(arity)
+            && (dreamvm_bif_stdlib::is_canonical_bif(module, function, arity_u32)
+                || dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
+                    .into_iter()
+                    .any(|r| {
+                        r.is_public
+                            && r.module == module
+                            && r.function == function
+                            && r.arity == arity_u32
+                    }))
         {
             return true;
         }
@@ -1484,16 +1501,15 @@ impl CoreNodeInner {
                 u8::try_from(arity),
             )
         {
-            return pool
+            let cs = pool
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
                 // The latest view: a module autoloaded after boot exports too.
-                .is_some_and(|pool| {
-                    pool.latest_code_server()
-                        .resolve_export(m, f, arity)
-                        .is_some()
-                });
+                .map(|pool| pool.latest_code_server().clone())
+                .or_else(|| self.attached_code_view.as_ref().map(|v| v.current()))
+                .or_else(|| self.code_server.clone());
+            return cs.is_some_and(|cs| cs.resolve_export(m, f, arity).is_some());
         }
         false
     }
@@ -3038,7 +3054,12 @@ enum StackfulWaitState {
         deadline: Instant,
     },
     WaitingApplyBeam {
+        module: String,
+        function: String,
+        arity: u32,
         catch_exceptions: bool,
+        #[cfg(feature = "beam-core")]
+        exported_before: bool,
     },
     #[cfg(feature = "beam-core")]
     WaitingEvalIsolated {
@@ -3046,6 +3067,7 @@ enum StackfulWaitState {
         module: String,
         function: String,
         arity: u32,
+        exported_before: bool,
         deadline: Instant,
     },
     PendingTrapExit {
@@ -3088,16 +3110,12 @@ fn raw_word_to_slab_on_owner(owner: &mut RegionOwner, raw: RawWord) -> Option<De
 #[cfg_attr(not(any(feature = "fiber", feature = "beam-core")), allow(dead_code))]
 fn slab_to_raw_word_on_owner(owner: &mut RegionOwner, slab: &DetachedTermSlab) -> Option<RawWord> {
     loop {
-        let saved_top = owner.young_top;
-        let saved_vheap = owner.bin_vheap_young;
-        let saved_gc = owner.needs_gc;
+        let mark = owner.young_mark();
         let out = owner.with_heap_mut(|h| slab.copy_into_heap(h).ok())?;
         match out {
             (Some(w), None) => return Some(w),
             (_, Some(ov)) => {
-                owner.young_top = saved_top;
-                owner.bin_vheap_young = saved_vheap;
-                owner.needs_gc = saved_gc;
+                owner.rewind_young(mark);
                 owner.grow_young(ov.words.len() + 64);
             }
             (None, None) => return None,
@@ -3599,22 +3617,47 @@ impl FiberCoroutine for StackfulFiberDriver {
                         return FiberStep::WaitRecv;
                     }
                 }
-                StackfulWaitState::WaitingApplyBeam { catch_exceptions } => {
-                    match raw_ctx.apply_outcome.take() {
-                        Some(dreamvm_core_actor::BoundaryOutcome::Returned(w)) => {
-                            match raw_word_to_slab_on_owner(raw_ctx.heap, w) {
-                                Some(slab) => FiberResume::ApplyResult(Ok(Box::new(slab))),
-                                None => FiberResume::ApplyResult(Err(
-                                    dreamvm_fiber::FiberApplyError::VmStopped,
-                                )),
-                            }
+                StackfulWaitState::WaitingApplyBeam {
+                    module,
+                    function,
+                    arity,
+                    catch_exceptions,
+                    #[cfg(feature = "beam-core")]
+                    exported_before,
+                } => match raw_ctx.apply_outcome.take() {
+                    Some(dreamvm_core_actor::BoundaryOutcome::Returned(w)) => {
+                        match raw_word_to_slab_on_owner(raw_ctx.heap, w) {
+                            Some(slab) => FiberResume::ApplyResult(Ok(Box::new(slab))),
+                            None => FiberResume::ApplyResult(Err(
+                                dreamvm_fiber::FiberApplyError::VmStopped,
+                            )),
                         }
-                        Some(dreamvm_core_actor::BoundaryOutcome::Caught { class, reason }) => {
-                            if catch_exceptions {
-                                let cls_str = class
-                                    .as_atom()
-                                    .and_then(|id| self.inner.atom_name(id))
-                                    .unwrap_or_else(|| "error".to_owned());
+                    }
+                    Some(dreamvm_core_actor::BoundaryOutcome::Caught { class, reason }) => {
+                        if catch_exceptions {
+                            let cls_str = class
+                                .as_atom()
+                                .and_then(|id| self.inner.atom_name(id))
+                                .unwrap_or_else(|| "error".to_owned());
+                            #[cfg(feature = "beam-core")]
+                            let target_undef = cls_str == "error"
+                                && reason.as_atom() == Some(dreamvm_core_word::ATOM_UNDEF)
+                                && !exported_before
+                                && !self.inner.exported(&module, &function, arity as usize);
+                            #[cfg(not(feature = "beam-core"))]
+                            let target_undef = {
+                                let _ = (&module, &function, arity);
+                                false
+                            };
+                            if target_undef {
+                                FiberResume::ApplyResult(Err(
+                                    dreamvm_fiber::FiberApplyError::Undef {
+                                        module,
+                                        function,
+                                        arity,
+                                    },
+                                ))
+                            } else {
                                 let reason = DetachedTerm::from_owner(raw_ctx.heap, reason);
                                 FiberResume::ApplyResult(Err(
                                     dreamvm_fiber::FiberApplyError::Caught {
@@ -3622,21 +3665,22 @@ impl FiberCoroutine for StackfulFiberDriver {
                                         reason: self.inner.owned_term(&reason),
                                     },
                                 ))
-                            } else {
-                                return self.emit_raise_exit_step(raw_ctx.heap, reason);
                             }
-                        }
-                        None => {
-                            FiberResume::ApplyResult(Err(dreamvm_fiber::FiberApplyError::VmStopped))
+                        } else {
+                            return self.emit_raise_exit_step(raw_ctx.heap, reason);
                         }
                     }
-                }
+                    None => {
+                        FiberResume::ApplyResult(Err(dreamvm_fiber::FiberApplyError::VmStopped))
+                    }
+                },
                 #[cfg(feature = "beam-core")]
                 StackfulWaitState::WaitingEvalIsolated {
                     runner_pid,
                     module,
                     function,
                     arity,
+                    exported_before,
                     deadline,
                 } => {
                     let rec = match &self.inner.backend {
@@ -3668,9 +3712,11 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 ),
                                 None => ("exit".to_owned(), done.exit_reason),
                             };
-                            let reason_atom =
-                                reason_det.as_atom().and_then(|id| self.inner.atom_name(id));
-                            if cls_str == "error" && reason_atom.as_deref() == Some("undef") {
+                            if cls_str == "error"
+                                && reason_det.as_atom() == Some(dreamvm_core_word::ATOM_UNDEF)
+                                && !exported_before
+                                && !self.inner.exported(&module, &function, arity as usize)
+                            {
                                 FiberResume::ApplyResult(Err(
                                     dreamvm_fiber::FiberApplyError::Undef {
                                         module,
@@ -3702,6 +3748,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                             module,
                             function,
                             arity,
+                            exported_before,
                             deadline,
                         };
                         return FiberStep::WaitRecv;
@@ -3931,7 +3978,17 @@ impl FiberCoroutine for StackfulFiberDriver {
                             continue 'step_loop;
                         };
                         self.unread_stash.clear();
-                        self.wait_state = StackfulWaitState::WaitingApplyBeam { catch_exceptions };
+                        #[cfg(feature = "beam-core")]
+                        let exported_before =
+                            self.inner.exported(&module, &function, raw_args.len());
+                        self.wait_state = StackfulWaitState::WaitingApplyBeam {
+                            module: module.clone(),
+                            function: function.clone(),
+                            arity: raw_args.len() as u32,
+                            catch_exceptions,
+                            #[cfg(feature = "beam-core")]
+                            exported_before,
+                        };
                         return FiberStep::ApplyBeam {
                             mod_name: module,
                             fun_name: function,
@@ -3958,6 +4015,8 @@ impl FiberCoroutine for StackfulFiberDriver {
                         {
                             let det_args = import_pack_to_detached_terms(&args).unwrap_or_default();
                             let arity = det_args.len() as u32;
+                            let exported_before =
+                                self.inner.exported(&module, &function, det_args.len());
                             let spawned = match &self.inner.backend {
                                 CorePoolBackend::Beam(mtx) => {
                                     let guard = mtx
@@ -3983,6 +4042,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                                     module,
                                     function,
                                     arity,
+                                    exported_before,
                                     deadline,
                                 };
                                 return FiberStep::WaitRecv;
@@ -5704,6 +5764,7 @@ impl CoreNode {
         det_args: &[DetachedTerm],
         timeout: Duration,
     ) -> Result<DetachedTermSlab, EvalError> {
+        let exported_before = self.inner.exported(module, function, det_args.len());
         let runner_pid = match &self.inner.backend {
             CorePoolBackend::Beam(mtx) => {
                 let guard = mtx
@@ -5740,6 +5801,7 @@ impl CoreNode {
                 };
                 // `undef` names the evaluated function only when it is not exported.
                 if reason.as_atom() == Some(dreamvm_core_word::ATOM_UNDEF)
+                    && !exported_before
                     && !self.inner.exported(module, function, det_args.len())
                 {
                     return Err(EvalError::Undef {
@@ -8227,5 +8289,56 @@ mod tty_tests {
         .expect("fiber starts");
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
         assert_eq!(&*captured.lock().expect("capture"), b"through the host");
+    }
+}
+
+#[cfg(test)]
+mod custody_unit_tests {
+    use super::*;
+    use dreamvm_nif::core_codec::encode_to_detached_slab;
+
+    #[test]
+    fn host_timer_read_and_cancel_require_canonical_ref_equality() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let local_node = Atom::known("nonode@nohost");
+        let creation = Arc::new(AtomicU32::new(7));
+        let svc = HostTimerService::new(
+            Arc::clone(&atoms),
+            Arc::clone(&dir),
+            local_node.clone(),
+            Arc::clone(&creation),
+        );
+        let slab = encode_to_detached_slab(&1_u64, Arc::clone(&atoms), None).unwrap();
+        let tref = svc
+            .arm_for_host(
+                FiberDest::Named("nobody".to_owned()),
+                Duration::from_secs(30),
+                slab,
+                false,
+            )
+            .expect("arm timer");
+
+        let ids = tref.ids();
+        let wrong_creation =
+            ErlRef::new(local_node.clone(), 99, &[ids[0], ids[1], ids[2]]).unwrap();
+        let wrong_high_word =
+            ErlRef::new(local_node.clone(), 7, &[ids[0], ids[1], 1]).unwrap();
+        let equal_short = ErlRef::new(local_node, 7, &[ids[0], ids[1]]).unwrap();
+
+        assert_eq!(svc.read_timer(&wrong_creation).unwrap(), None);
+        assert_eq!(svc.read_timer(&wrong_high_word).unwrap(), None);
+        assert_eq!(svc.cancel_timer(&wrong_creation).unwrap(), None);
+        assert_eq!(svc.cancel_timer(&wrong_high_word).unwrap(), None);
+        // Equivalent zero-padded encoding still matches canonically.
+        assert!(svc.read_timer(&equal_short).unwrap().is_some());
+        assert!(svc.cancel_timer(&tref).unwrap().is_some());
+        assert_eq!(svc.read_timer(&tref).unwrap(), None);
+        svc.shutdown_and_join();
     }
 }

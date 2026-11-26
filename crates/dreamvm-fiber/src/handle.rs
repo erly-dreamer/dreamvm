@@ -2040,14 +2040,6 @@ impl FiberImportHost for Fiber<'_> {
             timeout,
         }) {
             Ok(FiberResume::ApplyResult(Ok(slab))) => Ok(self.wrap_import_reply(*slab)),
-            Ok(FiberResume::ApplyResult(Err(FiberApplyError::Caught {
-                class: ExceptionClass::Error,
-                ref reason,
-            }))) if reason.as_atom() == Some(Atom::known("undef")) => Err(ImportError::Undef {
-                module: registration.module.to_owned(),
-                function: registration.function.to_owned(),
-                arity: registration.arity,
-            }),
             Ok(FiberResume::ApplyResult(Err(err))) => Err(self.apply_error_to_import_error(err)),
             Ok(_) => unwind_cancelled(),
             Err(Cancelled) => Err(ImportError::VmStopped),
@@ -2080,14 +2072,6 @@ impl FiberProcessImportHost for Fiber<'_> {
             catch_exceptions: true,
         }) {
             Ok(FiberResume::ApplyResult(Ok(slab))) => Ok(self.wrap_import_reply(*slab)),
-            Ok(FiberResume::ApplyResult(Err(FiberApplyError::Caught {
-                class: ExceptionClass::Error,
-                ref reason,
-            }))) if reason.as_atom() == Some(Atom::known("undef")) => Err(ImportError::Undef {
-                module: registration.module.to_owned(),
-                function: registration.function.to_owned(),
-                arity: registration.arity,
-            }),
             Ok(FiberResume::ApplyResult(Err(err))) => Err(self.apply_error_to_import_error(err)),
             Ok(_) => unwind_cancelled(),
             Err(Cancelled) => Err(ImportError::VmStopped),
