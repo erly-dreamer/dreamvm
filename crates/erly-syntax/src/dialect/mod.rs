@@ -275,11 +275,13 @@ impl Dialect {
         }
     }
 
-    /// Render a [`Term`] in this dialect, in full.
-    ///
-    /// Nesting is unbounded: the whole tree is rendered however deep it
-    /// goes, matching OTP's `~p`. Use [`Dialect::term_limited`] when the
-    /// reader is better served by a truncated view.
+    /// Render a [`Term`] in this dialect with unbounded nesting: the whole
+    /// tree is rendered however deep it goes, matching OTP's `~p`. Large
+    /// payload leaves are an independent policy: binaries over 32 bytes
+    /// that are not printable UTF-8 render as a `<<...>> (N bytes)`
+    /// placeholder, and bitstrings render as `<<N bits>>`. Use
+    /// [`Dialect::term_limited`] when the reader is better served by a
+    /// truncated view.
     pub fn term<'a>(&self, term: &'a Term) -> TermDisplay<'a> {
         TermDisplay {
             dialect: *self,

@@ -8,7 +8,7 @@
 //!     intentional-surface-deltas pair (export added, behaviour added,
 //!     callback added, record fields reordered, `-vsn` value bumped).
 //!
-//! See `tests/fixtures/README.md` for the source recipe used to
+//! See `tests/fixtures/beam_diff_README.md` for the source recipe used to
 //! regenerate these fixtures. The OTP-version-bump pair the scope doc
 //! calls for is deferred to v0.2 (single OTP toolchain pinned in
 //! `mise.toml` today).

@@ -7,7 +7,9 @@
 //! unavailable, and so a change in what erly *means* by a field is visible
 //! as a diff rather than as two implementations moving together.
 //!
-//! Regenerate the corpus with `cargo xtask gen-gleam-cache-fixtures`.
+//! The committed corpus is a retained capture: no regeneration command
+//! exists today. Verify it against `gleam-core` with
+//! `cargo xtask check-gleam-cache-oracle`.
 
 use erly_syntax::gleam_cache::types::{
     BinOp, Constant, Deprecation, Opaque, Origin, Publicity, Purity, Type, ValueConstructorVariant,

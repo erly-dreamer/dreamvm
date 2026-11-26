@@ -1,6 +1,7 @@
 %%% Hand-rolled fixture for erly-edoc tests.
-%%% Exercises the full EDoc tag vocabulary across ~40 comment sections.
-%%% This triple-percent banner is NOT EDoc and must be skipped by the scanner.
+%%% Exercises a broad sample of the EDoc tag vocabulary across ~40 comment sections.
+%%% This triple-percent banner is an untagged block: the scanner reads it,
+%%% collects no tag, and commits no section.
 %%% DO NOT edit the module body for realism; it does not need to compile.
 
 %% @doc A plausible utility module that covers list, dict, and math helpers.

@@ -1,11 +1,10 @@
 # elixir_dbgi_oracle.toml -- committed differential oracle for erly-syntax elixir_dbgi
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   mise exec -- cargo xtask gen-elixir-dbgi-oracle
-#
-# Elixir 1.20.3 (compiled with Erlang/OTP 29)
-# Probe:   crates/xtask/oracles/elixir-dbgi/probe.exs
-# Inputs:  crates/xtask/oracles/elixir-dbgi/inputs.toml
+# Committed capture, produced with Elixir 1.20.3 (compiled with
+# Erlang/OTP 29); the pinned toolchain for current work is in mise.toml.
+# No regeneration command exists for this oracle today, so updates are
+# manual edits that keep the fingerprint consistent with the linked
+# .beam fixture.
 #
 # Schema:
 #   [[entry]]

@@ -1,9 +1,9 @@
 //! Real-fixture test: parse the Elixir Dbgi chunk from a compiled .beam file.
 //!
-//! The fixture (`tests/fixtures/Elixir.ErlyElixirDbgiSample.beam`) is
-//! compiled from `tests/fixtures/sample.ex` by:
-//!   `cargo xtask gen-elixir-dbgi-oracle`
-//! which also regenerates `tests/fixtures/elixir_dbgi_oracle.toml`.
+//! The fixture (`tests/fixtures/Elixir.ErlyElixirDbgiSample.beam`) is a
+//! committed capture compiled from `tests/fixtures/sample.ex`; the linked
+//! structural oracle lives in `tests/fixtures/elixir_dbgi_oracle.toml`.
+//! No regeneration command exists for these captures today.
 //!
 //! This test verifies that `parse_module` successfully decodes the real Dbgi
 //! payload and that the decoded shape matches expectations from the source.

@@ -1,7 +1,9 @@
 # erly-beam-diff fixtures
 
-Real `.beam` files used by `tests/realfixture.rs`. Compiled with the
-`mise.toml`-pinned OTP toolchain (currently OTP 29).
+Real `.beam` files used by `tests/suite/beam_diff_realfixture.rs`. The
+committed bytes were compiled with OTP 28 (each file's `CInf` chunk
+records compiler version 9.0.4). The `mise.toml`-pinned OTP toolchain
+is the regeneration target, not the producer of these captures.
 
 ## Pairs
 
@@ -29,9 +31,8 @@ regeneration".
 
 The `diff_alpha.erl` source used to produce these fixtures is
 intentionally *not* committed. Fixtures are the contract; the source
-is a regeneration recipe and lives in
-`crates/xtask/oracles/beam-diff/` once the regen xtask lands (see Open
-Questions). For v0.1 regeneration is a manual step:
+below is the manual regeneration recipe. Compile with the
+`mise.toml`-pinned toolchain:
 
 ```erlang
 -module(diff_alpha).

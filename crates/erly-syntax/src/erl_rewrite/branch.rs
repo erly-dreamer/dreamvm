@@ -57,10 +57,13 @@ pub enum BranchKind {
 
 /// What kind of branch arm a coverage/tracing caller is looking at.
 ///
-/// Only `Clause` is emitted. The canonical coverage pipeline runs
-/// [`DesugarBooleanOps`](crate::erl_rewrite::DesugarBooleanOps) first, so
-/// `andalso` / `orelse` arms reach the instrument pass as `case`
-/// clauses and are labelled as such.
+/// Only `Clause` is emitted. This pass does not desugar `andalso` /
+/// `orelse`: the expression walker recurses through binary operators and
+/// instruments only the `case` / `if` / `receive` / `try` / `fun` arm
+/// families, so a short-circuit operator reaches it unchanged. A caller
+/// that wants boolean-operator arms reported as `case` clauses must run
+/// [`DesugarBooleanOps`](crate::erl_rewrite::DesugarBooleanOps) on the
+/// module first (OTP's `sys_coverage.erl` owns its own expansion policy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BranchLabel {
     /// A `case`/`if`/`receive`/`try`/`fun` arm: clause `index` of `total`.

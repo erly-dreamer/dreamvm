@@ -2,7 +2,10 @@
 
 Committed `.cache` files produced by the Gleam release pinned in
 `mise.toml`, plus the `.gleam` sources they are built from.
-Regenerate with `cargo xtask gen-gleam-cache-fixtures`.
+
+Verification is `cargo xtask check-gleam-cache-oracle`, which runs the
+isolated differential suite against `gleam-core`. No regeneration
+command exists today; the committed bytes are retained captures.
 
 `gleam_stdlib_option.gleam` and `gleam_stdlib_result.gleam` are
 adapted from `gleam-lang/stdlib` (Apache-2.0; `GLEAM-LICENCE.txt`
@@ -17,7 +20,6 @@ regeneration.
 `gleam_1_15_capnp.cache.legacy` is the odd one out: a Cap'n Proto
 cache from Gleam 1.15.0, kept so a test can prove the current
 decoder rejects the old format rather than decoding it into
-something. The `.legacy` suffix keeps it out of the corpus loader
-and out of the regeneration xtask -- it is a permanent artefact of a
-compiler this workspace no longer pins, and there is no way to
-regenerate it once 1.15 is gone.
+something. The `.legacy` suffix keeps it out of the corpus loader --
+it is a permanent artefact of a compiler this workspace no longer
+pins, and there is no way to regenerate it once 1.15 is gone.
