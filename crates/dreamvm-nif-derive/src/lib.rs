@@ -768,8 +768,11 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 // Compile-time `layout_hash: u64` (`ADR 0066`) + `#[resource]` / `#[derive(Resource, Service)]`
 // ===========================================================================
 
-fn canonical_ty_string(ty: &Type) -> String {
-    quote!(#ty)
+/// Whitespace-stripped token spelling of any syntax node, so the hash sees a
+/// canonical form regardless of authored formatting.
+fn canonical_token_string(tokens: impl quote::ToTokens) -> String {
+    tokens
+        .to_token_stream()
         .to_string()
         .chars()
         .filter(|c| !c.is_whitespace())
@@ -786,7 +789,7 @@ fn compute_layout_hash_expr(input: &DeriveInput, resources_ident: &Ident) -> Tok
                 for field in &named.named {
                     let f_ident = field.ident.as_ref().expect("named field");
                     let f_str = f_ident.unraw().to_string();
-                    let ty_str = canonical_ty_string(&field.ty);
+                    let ty_str = canonical_token_string(&field.ty);
                     steps.push(quote! {
                         __h = __h.field(
                             #f_str,
@@ -800,7 +803,7 @@ fn compute_layout_hash_expr(input: &DeriveInput, resources_ident: &Ident) -> Tok
                 for (idx, field) in unnamed.unnamed.iter().enumerate() {
                     let member = syn::Index::from(idx);
                     let f_str = idx.to_string();
-                    let ty_str = canonical_ty_string(&field.ty);
+                    let ty_str = canonical_token_string(&field.ty);
                     steps.push(quote! {
                         __h = __h.field(
                             #f_str,
@@ -821,12 +824,21 @@ fn compute_layout_hash_expr(input: &DeriveInput, resources_ident: &Ident) -> Tok
                 steps.push(quote! {
                     __h = __h.str(#v_str).u64(#v_idx_u64);
                 });
+                // The discriminant value is part of the stored bytes of a
+                // fieldless enum, so a discriminant-only edit must change the
+                // hash even when size and alignment do not move.
+                if let Some((_, disc)) = &variant.discriminant {
+                    let disc_str = canonical_token_string(disc);
+                    steps.push(quote! {
+                        __h = __h.str(#disc_str);
+                    });
+                }
                 for (f_idx, field) in variant.fields.iter().enumerate() {
                     let f_str = field
                         .ident
                         .as_ref()
                         .map_or_else(|| f_idx.to_string(), |id| id.unraw().to_string());
-                    let ty_str = canonical_ty_string(&field.ty);
+                    let ty_str = canonical_token_string(&field.ty);
                     let f_idx_u64 = f_idx as u64;
                     steps.push(quote! {
                         __h = __h.field(#f_str, #ty_str, #f_idx_u64);
@@ -840,7 +852,7 @@ fn compute_layout_hash_expr(input: &DeriveInput, resources_ident: &Ident) -> Tok
                     .ident
                     .as_ref()
                     .map_or_else(|| f_idx.to_string(), |id| id.unraw().to_string());
-                let ty_str = canonical_ty_string(&field.ty);
+                let ty_str = canonical_token_string(&field.ty);
                 let f_idx_u64 = f_idx as u64;
                 steps.push(quote! {
                     __h = __h.field(#f_str, #ty_str, #f_idx_u64);
@@ -905,19 +917,26 @@ fn expand_derive_resource(
     input: DeriveInput,
     target: ExpansionTarget,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    let mut attr_tokens = TokenStream2::new();
+    let mut attr_tokens: Option<TokenStream2> = None;
     for attr in &input.attrs {
-        if attr.path().is_ident("resource") {
-            let syn::Meta::List(list) = &attr.meta else {
-                return Err(syn::Error::new_spanned(
-                    attr,
-                    "expected `#[resource(name = \"...\")]`",
-                ));
-            };
-            attr_tokens = list.tokens.clone();
+        if !attr.path().is_ident("resource") {
+            continue;
         }
+        if attr_tokens.is_some() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "duplicate `#[resource(...)]`: a resource has exactly one helper attribute",
+            ));
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "expected `#[resource(name = \"...\")]`",
+            ));
+        };
+        attr_tokens = Some(list.tokens.clone());
     }
-    expand_resource(input, attr_tokens, target, false)
+    expand_resource(input, attr_tokens.unwrap_or_default(), target, false)
 }
 
 /// Derive compile-time `SERVICE_LAYOUT_HASH` and `dreamvm dev` hot-reload metadata for a
@@ -951,7 +970,7 @@ fn expand_service(
         ));
     }
     let mut svc_name: Option<String> = None;
-    let mut migrate = false;
+    let mut migrate: Option<bool> = None;
     for attr in &input.attrs {
         if !attr.path().is_ident("service") {
             continue;
@@ -964,7 +983,10 @@ fn expand_service(
                 svc_name = Some(meta.value()?.parse::<syn::LitStr>()?.value());
                 Ok(())
             } else if meta.path.is_ident("migrate") {
-                migrate = meta.value()?.parse::<syn::LitBool>()?.value;
+                if migrate.is_some() {
+                    return Err(meta.error("duplicate `migrate` option"));
+                }
+                migrate = Some(meta.value()?.parse::<syn::LitBool>()?.value);
                 Ok(())
             } else {
                 Err(meta.error(
@@ -973,6 +995,7 @@ fn expand_service(
             }
         })?;
     }
+    let migrate = migrate.unwrap_or(false);
     let service_name = svc_name.unwrap_or_else(|| inferred_wire_name(ident));
     let resources_path = sdk_component_path(SdkComponent::Resources, target);
     let res_alias = format_ident!("dreamvm_resources");
@@ -2040,9 +2063,71 @@ fn expand_beam_module(
 
 #[cfg(test)]
 mod tests {
-    use super::inferred_wire_name;
+    use super::{
+        ExpansionTarget, compute_layout_hash_expr, expand_derive_resource, expand_service,
+        inferred_wire_name,
+    };
     use proc_macro2::Span;
-    use syn::Ident;
+    use quote::quote;
+    use syn::{DeriveInput, Ident};
+
+    #[test]
+    fn resource_helper_attributes_must_be_single() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[resource(name = "probe_a")]
+            #[resource(on_owner_down = probe_down)]
+            struct Probe;
+        };
+        let error = expand_derive_resource(input, ExpansionTarget::Component)
+            .expect_err("a repeated helper attribute must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate `#[resource(...)]`"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn service_migrate_option_must_be_decided_once() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[service(migrate = true, migrate = false)]
+            struct ProbeService;
+        };
+        let error = expand_service(input, ExpansionTarget::Component)
+            .expect_err("conflicting migrate settings must be rejected");
+        assert!(
+            error.to_string().contains("duplicate `migrate` option"),
+            "got: {error}"
+        );
+
+        let input: DeriveInput = syn::parse_quote! {
+            #[service(migrate = true)]
+            #[service(migrate = false)]
+            struct ProbeService;
+        };
+        let error = expand_service(input, ExpansionTarget::Component)
+            .expect_err("conflicting helpers must reject the migrate conflict");
+        assert!(
+            error.to_string().contains("duplicate `migrate` option"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn enum_layout_hash_covers_explicit_discriminants() {
+        let input: DeriveInput = syn::parse_quote! {
+            enum ProbeStage {
+                Idle = 1,
+                Running = 4,
+            }
+        };
+        let resources = Ident::new("dreamvm_resources", Span::call_site());
+        let expr = compute_layout_hash_expr(&input, &resources).to_string();
+        assert!(expr.contains(r#"str ("1")"#), "got: {expr}");
+        assert!(expr.contains(r#"str ("4")"#), "got: {expr}");
+        assert!(expr.contains(r#"str ("Idle")"#), "got: {expr}");
+    }
 
     #[test]
     fn inferred_names_handle_raw_identifiers_acronyms_and_digits() {
