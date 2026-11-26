@@ -4,7 +4,7 @@
 //! snapshot plus a typed outcome. The original snapshot is never modified.
 //! All functions are total over their input shapes: no panics on user data.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use erly_symbols::{Atom, Pid};
 
@@ -36,16 +36,14 @@ pub enum LoadOutcome {
     /// The new version is identical to the current version. No state change.
     /// Returned for analyzer convenience so callers always get a uniform
     /// (snapshot, outcome) pair.
-    ///
-    /// Also returned for the deleted-state case (`current=None`,
-    /// `old=Some(v)`): loading a new version with the same label `v` is
-    /// treated as a no-op.
     AlreadyCurrent,
 
     /// New code was loaded into the empty `current` slot of a module in the
-    /// deleted state (`current=None, old=Some(v_old)`), while the pre-existing
-    /// old version is preserved untouched. Holders of the old version are
-    /// carried forward; nothing is purged or killed.
+    /// deleted state (`current=None, old=Some(v_old)`), whatever label the
+    /// new code carries, including a label equal to `v_old` (the same label
+    /// then occupies both slots, naming two distinct code areas). The
+    /// pre-existing old version is preserved untouched. Holders of the old
+    /// version are carried forward; nothing is purged or killed.
     ///
     /// This is what `erlang:finish_loading/1` does in the deleted state,
     /// *regardless of refcount*. Its `not_purged` guard is
@@ -81,19 +79,28 @@ pub enum LoadOutcome {
 /// - Loaded, current only (no old) -> [`LoadOutcome::LoadedAfterShift`];
 ///   current shifts to old.
 /// - Loaded, both current and old exist -> [`LoadOutcome::LoadedWithAutoPurge`];
-///   prior old is purged (and its holders killed), current shifts to old,
-///   new version becomes current.
-/// - Deleted state (`current=None, old=Some(v_old)`), new label equals v_old
-///   -> [`LoadOutcome::AlreadyCurrent`].
-/// - Deleted state, new label differs
+///   prior old is purged (and its holders killed and removed from every
+///   module's `holders_of_old`), current shifts to old, new version becomes
+///   current.
+/// - Deleted state (`current=None, old=Some(v_old)`), any new label
 ///   -> [`LoadOutcome::LoadedIntoDeletedSlot`]; the load succeeds
-///   unconditionally (regardless of `holders_of_old`). `finish_loading`'s
+///   unconditionally (regardless of `holders_of_old`), including when the
+///   new label equals `v_old`. `finish_loading`'s
 ///   `not_purged` guard is `curr.code_hdr && old.code_hdr`
 ///   (`beam_bif_load.c:446`); `curr.code_hdr` is NULL in the deleted state, so
 ///   it short-circuits and the load proceeds. New snapshot has
 ///   `current=Some(new_version)`, `old=Some(v_old)`, `holders_of_old`
 ///   preserved (`beam_make_current_old` at `beam_bif_load.c:2468-2475` leaves
 ///   the old slot untouched when `curr.code_hdr` is NULL).
+///
+/// Holder evidence precondition for both shift outcomes
+/// ([`LoadOutcome::LoadedAfterShift`] and [`LoadOutcome::LoadedWithAutoPurge`]):
+/// the new old slot's `holders_of_old` starts empty because [`Snapshot`] does
+/// not track processes executing `current`. `erlang:check_process_code/2`
+/// only inspects the live node's `old` slot, so refreshing holder evidence
+/// from the live peer is meaningful only after the corresponding load shift
+/// has actually occurred on the live node; a simulated shift cannot
+/// synthesize holder evidence for a version still in `current` on the peer.
 pub fn would_load(
     snap: &Snapshot,
     module: &Atom,
@@ -101,7 +108,14 @@ pub fn would_load(
 ) -> (Snapshot, LoadOutcome) {
     let (new_state, outcome) = load_transition(snap.modules.get(module), new_version);
     let new_snap = match new_state {
-        Some(new_state) => with_module(snap, module.clone(), new_state),
+        Some(new_state) => {
+            let mut modules = snap.modules.clone();
+            modules.insert(module.clone(), new_state);
+            if let LoadOutcome::LoadedWithAutoPurge { killed } = &outcome {
+                remove_killed_holders(&mut modules, killed);
+            }
+            Snapshot { modules }
+        }
         None => snap.clone(),
     };
     (new_snap, outcome)
@@ -126,8 +140,10 @@ fn load_transition(
         }
         Some(s) => match (&s.current, &s.old) {
             (None, None) => {
-                // Zombie entry: module was fully unloaded (delete+purge) but
-                // the entry remains in the map. Treat as initial load.
+                // Slotless entry: a caller-supplied snapshot can carry a map
+                // entry with neither slot occupied; no `would_*` operation
+                // produces this state (purge and soft purge remove old-only
+                // entries). Treat as initial load.
                 let new_state = ModuleState {
                     current: Some(new_version),
                     old: None,
@@ -137,31 +153,27 @@ fn load_transition(
             }
             (None, Some(v_old)) => {
                 // Deleted state: current moved to old via would_delete.
-                // The old slot is live; current is vacant.
-                //
-                // Same-label case: loading "the same label" that already
-                // occupies the old slot would violate the CurrentEqualsOld
-                // invariant. Under the label-as-identity contract this is
-                // treated as AlreadyCurrent -- the version is present, just
-                // in the old slot. Callers that need to distinguish same-
-                // label reloads should soft-purge the old slot first.
-                if v_old == &new_version {
-                    return (None, LoadOutcome::AlreadyCurrent);
-                }
-                // Different-label case. OTP's code_server.erl:323-329 checks
-                // `erlang:module_loaded(Mod)` before deciding whether to
-                // do_purge; in the deleted state that returns false, so no
-                // auto-purge occurs for either load_binary (Purge=true) or
-                // load_file (Purge=false). The load then calls
-                // erlang:finish_loading/1, whose `not_purged` guard is
-                // `curr.code_hdr && old.code_hdr` (beam_bif_load.c:446). In the
-                // deleted state curr.code_hdr is NULL, so the guard
-                // short-circuits to false: the load SUCCEEDS unconditionally,
-                // regardless of refcount / holders. beam_make_current_old
-                // (beam_bif_load.c:2468-2475) skips the make-current-old block
-                // when curr.code_hdr is NULL and returns NIL, leaving the OLD
-                // slot untouched; erts_finish_loading then writes the new code
-                // into `curr` only (beam_load.c:307,315).
+                // The old slot is live; current is vacant. Loading any label,
+                // including one equal to the old slot's label (which then
+                // names two distinct code areas), populates the current slot
+                // while the old slot and its holders stay untouched. OTP's
+                // code_server.erl:323-329 checks `erlang:module_loaded(Mod)`
+                // before deciding whether to do_purge; in the deleted state
+                // that returns false, so no auto-purge occurs for either
+                // load_binary (Purge=true) or load_file (Purge=false). The
+                // load then calls erlang:finish_loading/1, whose `not_purged`
+                // guard is `curr.code_hdr && old.code_hdr`
+                // (beam_bif_load.c:446). In the deleted state curr.code_hdr is
+                // NULL, so the guard short-circuits to false: the load
+                // SUCCEEDS unconditionally, regardless of refcount / holders.
+                // beam_make_current_old (beam_bif_load.c:2468-2475) skips the
+                // make-current-old block when curr.code_hdr is NULL and
+                // returns NIL, leaving the OLD slot untouched;
+                // erts_finish_loading then writes the new code into `curr`
+                // only (beam_load.c:307,315). Verified against pinned OTP
+                // 29.1.2: reloading the same `.beam` in the deleted state
+                // returns `{module, M}` and the old holder survives until a
+                // later purge.
                 //
                 // Post-state: current=Some(new), old=Some(v_old) preserved,
                 // holders_of_old carried forward. (holders_of_old gates the
@@ -229,27 +241,39 @@ pub enum PurgeOutcome {
 /// Predict the outcome of `code:purge/1`.
 ///
 /// A brutal purge unconditionally removes the `old` version and kills any
-/// processes still holding references to it.
+/// processes still holding references to it. Killed processes are also removed
+/// from every other module's `holders_of_old` set in the returned snapshot.
+/// When `current` is absent (deleted state), purging `old` removes the module
+/// entry from [`Snapshot::modules`] so no slotless entry remains.
 ///
-/// - Not loaded -> [`PurgeOutcome::NotLoaded`].
-/// - No old -> [`PurgeOutcome::NoOld`].
+/// - Not loaded (absent or neither slot occupied) -> [`PurgeOutcome::NotLoaded`].
+/// - Current loaded, no old -> [`PurgeOutcome::NoOld`].
 /// - Old present -> [`PurgeOutcome::Purged`]; old removed, holders killed.
 pub fn would_purge(snap: &Snapshot, module: &Atom) -> (Snapshot, PurgeOutcome) {
     let state = snap.modules.get(module);
 
     match state {
         None => (snap.clone(), PurgeOutcome::NotLoaded),
-        Some(s) => match &s.old {
-            None => (snap.clone(), PurgeOutcome::NoOld),
-            Some(_) => {
+        Some(s) => match (&s.current, &s.old) {
+            (None, None) => (snap.clone(), PurgeOutcome::NotLoaded),
+            (Some(_), None) => (snap.clone(), PurgeOutcome::NoOld),
+            (cur, Some(_)) => {
                 let killed = s.holders_of_old.clone();
-                let new_state = ModuleState {
-                    current: s.current.clone(),
-                    old: None,
-                    holders_of_old: BTreeSet::new(),
-                };
-                let new_snap = with_module(snap, module.clone(), new_state);
-                (new_snap, PurgeOutcome::Purged { killed })
+                let mut modules = snap.modules.clone();
+                if cur.is_some() {
+                    modules.insert(
+                        module.clone(),
+                        ModuleState {
+                            current: cur.clone(),
+                            old: None,
+                            holders_of_old: BTreeSet::new(),
+                        },
+                    );
+                } else {
+                    modules.remove(module);
+                }
+                remove_killed_holders(&mut modules, &killed);
+                (Snapshot { modules }, PurgeOutcome::Purged { killed })
             }
         },
     }
@@ -284,20 +308,30 @@ pub enum SoftPurgeOutcome {
 ///
 /// A soft purge removes the `old` version only if no processes are still
 /// holding references to it. If holders exist the purge is refused and the
-/// snapshot is unchanged.
+/// snapshot is unchanged. When `current` is absent (deleted state), a
+/// successful soft purge removes the module entry from [`Snapshot::modules`].
 ///
-/// - Not loaded -> [`SoftPurgeOutcome::NotLoaded`].
-/// - No old -> [`SoftPurgeOutcome::NoOld`].
+/// - Not loaded (absent or neither slot occupied) -> [`SoftPurgeOutcome::NotLoaded`].
+/// - Current loaded, no old -> [`SoftPurgeOutcome::NoOld`].
 /// - Old present, holders non-empty -> [`SoftPurgeOutcome::BlockedByHolders`].
 /// - Old present, holders empty -> [`SoftPurgeOutcome::Purged`].
+///
+/// Holder evidence precondition: live OTP holder checks
+/// (`erlang:check_process_code/2`) observe `old`-slot holders only after the
+/// corresponding module shift or delete has actually occurred on the live
+/// node. A simulated shift in this model cannot synthesize live holder
+/// evidence for a version still in `current` on the peer, so refresh holder
+/// evidence from the node after performing the real operation before
+/// trusting [`SoftPurgeOutcome::Purged`] over the shifted state.
 pub fn would_soft_purge(snap: &Snapshot, module: &Atom) -> (Snapshot, SoftPurgeOutcome) {
     let state = snap.modules.get(module);
 
     match state {
         None => (snap.clone(), SoftPurgeOutcome::NotLoaded),
-        Some(s) => match &s.old {
-            None => (snap.clone(), SoftPurgeOutcome::NoOld),
-            Some(_) => {
+        Some(s) => match (&s.current, &s.old) {
+            (None, None) => (snap.clone(), SoftPurgeOutcome::NotLoaded),
+            (Some(_), None) => (snap.clone(), SoftPurgeOutcome::NoOld),
+            (cur, Some(_)) => {
                 if !s.holders_of_old.is_empty() {
                     (
                         snap.clone(),
@@ -305,13 +339,16 @@ pub fn would_soft_purge(snap: &Snapshot, module: &Atom) -> (Snapshot, SoftPurgeO
                             holders: s.holders_of_old.clone(),
                         },
                     )
-                } else {
+                } else if cur.is_some() {
                     let new_state = ModuleState {
-                        current: s.current.clone(),
+                        current: cur.clone(),
                         old: None,
                         holders_of_old: BTreeSet::new(),
                     };
                     let new_snap = with_module(snap, module.clone(), new_state);
+                    (new_snap, SoftPurgeOutcome::Purged)
+                } else {
+                    let new_snap = without_module(snap, module);
                     (new_snap, SoftPurgeOutcome::Purged)
                 }
             }
@@ -351,8 +388,12 @@ pub enum DeleteOutcome {
 /// - `current` is `None` -> [`DeleteOutcome::NoCurrent`].
 /// - `current` is `Some`, `old` is `Some` -> [`DeleteOutcome::BlockedByExistingOld`].
 /// - `current` is `Some`, `old` is `None` -> [`DeleteOutcome::Deleted`]; current
-///   moves to old, holders_of_old starts empty (the version was current and had
-///   no holders yet).
+///   moves to old, and `holders_of_old` starts empty because [`Snapshot`] does
+///   not track processes executing `current`. `erlang:check_process_code/2`
+///   only inspects the live node's `old` slot, so refreshing holder evidence
+///   is meaningful only after the delete has actually occurred on the live
+///   peer: a simulated delete cannot synthesize holder evidence for a
+///   version still in `current` on the node.
 pub fn would_delete(snap: &Snapshot, module: &Atom) -> (Snapshot, DeleteOutcome) {
     let state = snap.modules.get(module);
 
@@ -408,12 +449,11 @@ pub enum AtomicLoadOutcome {
     },
 
     /// Aborted: at least one module has both version slots occupied
-    /// (`current=Some, old=Some`), so loading a new version would require
-    /// purging the existing old. `erlang:finish_loading/1`'s `not_purged`
-    /// guard fires precisely here (`curr.code_hdr && old.code_hdr`,
-    /// `beam_bif_load.c:446`), and unlike `code:load_binary/3`,
-    /// `code:atomic_load/1` does **not** auto-purge. This is exactly the
-    /// `LoadedWithAutoPurge` sub-outcome of [`would_load`].
+    /// (`current=Some, old=Some`). `erlang:finish_loading/1`'s `not_purged`
+    /// guard fires unconditionally on slot occupancy (`curr.code_hdr &&
+    /// old.code_hdr`, `beam_bif_load.c:446`), even if the requested label
+    /// matches `current`, and unlike `code:load_binary/3`,
+    /// `code:atomic_load/1` does **not** auto-purge.
     ///
     /// A module in the deleted state (`current=None, old=Some`) does NOT
     /// abort: `curr.code_hdr` is NULL so the guard short-circuits and the
@@ -424,7 +464,7 @@ pub enum AtomicLoadOutcome {
     /// offending modules.
     NotPurged {
         /// Modules that could not be loaded because both version slots were
-        /// occupied (an auto-purge would be required).
+        /// occupied.
         modules: BTreeSet<Atom>,
     },
 }
@@ -441,12 +481,11 @@ pub enum AtomicLoadOutcome {
 ///
 /// 2. **Slot-occupancy check** (`beam_bif_load.c:443-455`): a module that
 ///    already has both version slots occupied (`current=Some, old=Some`)
-///    fails with `not_purged` rather than auto-purging the old version. That
-///    is precisely the case [`would_load`] reports as
-///    [`LoadOutcome::LoadedWithAutoPurge`]. A module in the deleted state
-///    (`current=None, old=Some`) does NOT abort: `curr.code_hdr` is NULL so
-///    the guard short-circuits and the load succeeds
-///    ([`LoadOutcome::LoadedIntoDeletedSlot`]).
+///    fails with `not_purged` unconditionally (including when the requested
+///    label equals `current`) rather than auto-purging the old version. A
+///    module in the deleted state (`current=None, old=Some`) does NOT abort:
+///    `curr.code_hdr` is NULL so the guard short-circuits and the load
+///    proceeds.
 ///
 /// Both guards reject the whole batch like OTP. The duplicate summary is a
 /// set of unique module names, though: OTP's reply lists one error per
@@ -493,22 +532,24 @@ pub fn would_atomic_load(
     let mut not_purged: BTreeSet<Atom> = BTreeSet::new();
 
     for (module, version) in modules {
-        let (new_state, outcome) = load_transition(predicted_modules.get(module), version.clone());
-        if matches!(outcome, LoadOutcome::LoadedWithAutoPurge { .. }) {
-            // This module cannot be loaded atomically: both version slots are
-            // full, so loading a new version would need an auto-purge of the
-            // existing old (LoadedWithAutoPurge). finish_loading's not_purged
-            // guard (curr.code_hdr && old.code_hdr, beam_bif_load.c:446) fires
-            // here, and atomic_load does not auto-purge, so the whole batch is
-            // rejected. A deleted-state module (LoadedIntoDeletedSlot) does NOT
-            // abort -- curr.code_hdr is NULL there, so the guard does not fire.
+        if let Some(existing) = predicted_modules.get(module)
+            && existing.current.is_some()
+            && existing.old.is_some()
+        {
+            // Both version slots are occupied: finish_loading's `not_purged`
+            // guard (`curr.code_hdr && old.code_hdr`, beam_bif_load.c:446)
+            // fires regardless of version labels. A deleted-state module
+            // (`current=None, old=Some`) does not abort because `curr.code_hdr`
+            // is NULL.
             not_purged.insert(module.clone());
-        } else {
-            if let Some(new_state) = new_state {
-                predicted_modules.insert(module.clone(), new_state);
-            }
-            outcomes.push((module.clone(), outcome));
+            continue;
         }
+        let (new_state, outcome) = load_transition(predicted_modules.get(module), version.clone());
+        debug_assert!(!matches!(outcome, LoadOutcome::LoadedWithAutoPurge { .. }));
+        if let Some(new_state) = new_state {
+            predicted_modules.insert(module.clone(), new_state);
+        }
+        outcomes.push((module.clone(), outcome));
     }
 
     if !not_purged.is_empty() {
@@ -530,7 +571,7 @@ pub fn would_atomic_load(
 }
 
 // ---------------------------------------------------------------------------
-// Helper
+// Helpers
 // ---------------------------------------------------------------------------
 
 /// Return a new snapshot with `module` updated to `new_state`. Cloning the
@@ -539,4 +580,21 @@ fn with_module(snap: &Snapshot, module: Atom, new_state: ModuleState) -> Snapsho
     let mut modules = snap.modules.clone();
     modules.insert(module, new_state);
     Snapshot { modules }
+}
+
+/// Return a new snapshot with `module` removed.
+fn without_module(snap: &Snapshot, module: &Atom) -> Snapshot {
+    let mut modules = snap.modules.clone();
+    modules.remove(module);
+    Snapshot { modules }
+}
+
+/// Remove processes killed by a purge from every module's `holders_of_old`.
+fn remove_killed_holders(modules: &mut BTreeMap<Atom, ModuleState>, killed: &BTreeSet<Pid>) {
+    if killed.is_empty() {
+        return;
+    }
+    for state in modules.values_mut() {
+        state.holders_of_old.retain(|pid| !killed.contains(pid));
+    }
 }

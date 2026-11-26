@@ -34,18 +34,20 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
-    /// Validate the snapshot's internal invariants.
+    /// Validate the snapshot's internal invariant.
     ///
-    /// Two invariants are checked across all modules:
+    /// The single invariant checked across all modules: `holders_of_old`
+    /// non-empty implies `old` is `Some`. A process cannot hold a reference
+    /// to an old version that does not exist.
     ///
-    /// - `holders_of_old` non-empty implies `old` is `Some`. A process cannot
-    ///   hold a reference to an old version that does not exist.
-    /// - `current` and `old` (when both are `Some`) must differ. A module
-    ///   cannot have two live versions with the same label.
+    /// Equal labels in distinct `current` and `old` slots are valid: a
+    /// same-label reload into a deleted module leaves the same label naming
+    /// two distinct code areas (one per slot), exactly as the live code
+    /// server does.
     ///
     /// Hand-constructed snapshots should call this before passing them to
     /// operations. Snapshots derived from a live node via `erly-cluster`
-    /// satisfy both invariants by construction.
+    /// satisfy the invariant by construction.
     ///
     /// # Errors
     ///
@@ -57,14 +59,6 @@ impl Snapshot {
                 return Err(CodeServerModelError::HoldersWithoutOld {
                     module: module.clone(),
                     holders: state.holders_of_old.clone(),
-                });
-            }
-            if let (Some(current), Some(old)) = (&state.current, &state.old)
-                && current == old
-            {
-                return Err(CodeServerModelError::CurrentEqualsOld {
-                    module: module.clone(),
-                    version: current.clone(),
                 });
             }
         }

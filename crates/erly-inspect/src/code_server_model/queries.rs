@@ -32,6 +32,14 @@ use crate::code_server_model::model::{ModuleVersion, Snapshot};
 /// For `code:load_file/1` semantics -- where OTP's `finish_loading_1` checks
 /// slot occupancy alone, not holder count -- use
 /// [`is_safe_to_load_file`] instead.
+///
+/// Holder evidence precondition: live OTP holder checks
+/// (`erlang:check_process_code/2`) observe `old`-slot holders only after the
+/// corresponding module shift or delete has actually occurred on the live
+/// node. A simulated shift in this model cannot synthesize live holder
+/// evidence for a version still in `current` on the peer, so refresh holder
+/// evidence from the node after performing the real operation before
+/// relying on a "kills nobody" prediction over the shifted state.
 pub fn is_safe_to_load(snap: &Snapshot, module: &Atom) -> bool {
     match snap.modules.get(module) {
         None => true,
@@ -107,11 +115,13 @@ pub fn processes_holding_old<'a>(snap: &'a Snapshot, module: &Atom) -> &'a BTree
         .map_or(&NONE, |s| &s.holders_of_old)
 }
 
-/// All currently-loaded module versions across the snapshot.
+/// All distinct module versions across the snapshot, as `(module, version)`
+/// pairs.
 ///
-/// Returns one `(module, version)` pair per live version slot (current and
-/// old if present). Useful for "what versions are in flight?" queries during
-/// upgrade analysis.
+/// A pair appears once per distinct version label: a module whose `current`
+/// and `old` slots carry the same label (a same-label reload into a deleted
+/// module) yields a single `(module, version)` entry. Useful for "what
+/// versions are in flight?" queries during upgrade analysis.
 pub fn versions_present(snap: &Snapshot) -> BTreeSet<(Atom, ModuleVersion)> {
     let mut result = BTreeSet::new();
     for (module, state) in &snap.modules {

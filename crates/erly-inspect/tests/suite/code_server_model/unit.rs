@@ -143,9 +143,12 @@ fn load_already_current() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn load_deleted_state_same_label_is_already_current() {
+fn load_deleted_state_same_label_loads_into_deleted_slot() {
     // current=None, old=Some("1.0.0"), load "1.0.0".
-    // Model simplification: same label in old slot treated as AlreadyCurrent.
+    // OTP (pinned 29.1.2): the deleted-state load succeeds for any label;
+    // the same label then occupies both slots, naming two distinct code
+    // areas. Verified live: `code:load_binary(M, "v1", Bin)` after delete
+    // returns {module, M} and leaves the old slot for a later purge.
     let module = Atom::known("myapp");
     let state = ModuleState {
         current: None,
@@ -154,8 +157,22 @@ fn load_deleted_state_same_label_is_already_current() {
     };
     let original = snap_with(module.clone(), state);
     let (new_snap, outcome) = would_load(&original, &module, ver("1.0.0"));
-    assert_eq!(outcome, LoadOutcome::AlreadyCurrent);
-    assert_eq!(new_snap, original);
+    assert_eq!(outcome, LoadOutcome::LoadedIntoDeletedSlot);
+    let s = new_snap.modules.get(&module).unwrap();
+    assert_eq!(
+        s.current,
+        Some(ver("1.0.0")),
+        "same-label reload populates the current slot"
+    );
+    assert_eq!(
+        s.old,
+        Some(ver("1.0.0")),
+        "same-label reload preserves the old slot"
+    );
+    assert!(s.holders_of_old.is_empty());
+    new_snap
+        .validate()
+        .expect("equal labels in distinct slots validate");
 }
 
 #[test]
@@ -426,20 +443,18 @@ fn validate_holders_without_old() {
 }
 
 #[test]
-fn validate_current_equals_old() {
+fn validate_allows_same_label_in_distinct_slots() {
+    // A same-label reload into a deleted module leaves the same label in both
+    // slots, naming two distinct code areas. That state is valid.
     let module = Atom::known("myapp");
     let state = ModuleState {
         current: Some(ver("1.0.0")),
         old: Some(ver("1.0.0")),
         holders_of_old: BTreeSet::new(),
     };
-    let snap = snap_with(module.clone(), state);
-    let err = snap.validate().unwrap_err();
-    assert!(
-        matches!(&err, CodeServerModelError::CurrentEqualsOld { module: m, version: v }
-            if m == &module && v == &ver("1.0.0")),
-        "unexpected error: {err:?}"
-    );
+    let snap = snap_with(module, state);
+    snap.validate()
+        .expect("equal labels in distinct slots validate");
 }
 
 #[test]
@@ -573,9 +588,10 @@ fn delete_then_purge_workflow() {
         }
     );
     snap2.validate().expect("valid after purge");
-    let state = snap2.modules.get(&module).unwrap();
-    assert!(state.current.is_none());
-    assert!(state.old.is_none());
+    assert!(
+        !snap2.modules.contains_key(&module),
+        "purging an old-only module removes its empty map entry"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -626,9 +642,10 @@ fn is_safe_to_load_deleted_state_with_holders_is_safe() {
 
 #[test]
 fn load_zombie_entry_treated_as_initial_load() {
-    // Zombie state: current=None, old=None. Arises after delete+purge leaves
-    // the map entry behind. would_load must treat this as InitialLoad and
-    // produce a valid snapshot with current=Some(new_version), old=None.
+    // Slotless state: current=None, old=None. A caller-supplied snapshot can
+    // carry such an entry (no operation produces it; purge and soft purge
+    // remove old-only entries). would_load must treat this as InitialLoad
+    // and produce a valid snapshot with current=Some(new_version), old=None.
     let module = Atom::known("myapp");
     let state = ModuleState {
         current: None,
@@ -912,22 +929,24 @@ fn atomic_load_duplicate_reported_once_even_if_appears_three_times() {
 }
 
 // ---------------------------------------------------------------------------
-// would_load -- deleted-state same-label with holders (model simplification)
+// would_load -- deleted-state same-label with holders
 // ---------------------------------------------------------------------------
 
-/// Model-simplification: deleted-state same-label load is `AlreadyCurrent`
-/// even when `holders_of_old` is non-empty.
+/// Deleted-state same-label load with holders: the load populates the
+/// current slot and carries the old slot and its holders forward untouched,
+/// leaving one label in both slots.
 ///
-/// See "Model simplifications" in `erly-inspect` module docs
-/// (Label-as-identity contract, deleted-state same-label case). The snapshot
-/// must be unchanged: holders survive because the no-op takes the label-as-
-/// identity path rather than purging or loading anything.
+/// OTP fidelity (pinned 29.1.2): `finish_loading`'s `not_purged` guard is
+/// `curr.code_hdr && old.code_hdr`; `curr.code_hdr` is NULL in the deleted
+/// state, so the guard short-circuits and the load succeeds regardless of
+/// label or holders. Verified live: reloading the same `.beam` after delete
+/// returns `{module, M}` and the old holder survives until a later purge.
 #[test]
-fn would_load_in_deleted_state_with_holders_same_label_is_already_current() {
+fn would_load_in_deleted_state_with_holders_same_label_loads_into_deleted_slot() {
     // current=None, old=Some("1.0.0"), holders={pid_a}, load "1.0.0".
-    // Reverts-to-break: if the same-label guard is removed the code falls
-    // through to LoadedIntoDeletedSlot or hits the CurrentEqualsOld invariant,
-    // so this test would fail or panic.
+    // Reverts-to-break: restoring a same-label AlreadyCurrent guard in the
+    // deleted-state load path yields AlreadyCurrent with an unchanged
+    // snapshot, failing the outcome and post-state assertions below.
     let module = Atom::known("myapp");
     let pid_a = pid("node@host", 5, 0);
     let mut holders = BTreeSet::new();
@@ -939,11 +958,25 @@ fn would_load_in_deleted_state_with_holders_same_label_is_already_current() {
     };
     let original = snap_with(module.clone(), state);
     let (new_snap, outcome) = would_load(&original, &module, ver("1.0.0"));
-    assert_eq!(outcome, LoadOutcome::AlreadyCurrent);
+    assert_eq!(outcome, LoadOutcome::LoadedIntoDeletedSlot);
+    let s = new_snap.modules.get(&module).unwrap();
     assert_eq!(
-        new_snap, original,
-        "snapshot unchanged: holders survive same-label no-op"
+        s.current,
+        Some(ver("1.0.0")),
+        "same-label reload populates the current slot"
     );
+    assert_eq!(
+        s.old,
+        Some(ver("1.0.0")),
+        "same-label reload preserves the old slot"
+    );
+    assert_eq!(
+        s.holders_of_old, original.modules[&module].holders_of_old,
+        "holders of old survive the same-label deleted-state reload"
+    );
+    new_snap
+        .validate()
+        .expect("equal labels in distinct slots validate");
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,4 +1063,146 @@ fn would_atomic_load_in_deleted_state_succeeds() {
     new_snap
         .validate()
         .expect("valid after atomic load from deleted state");
+}
+
+#[test]
+fn purge_and_auto_purge_remove_killed_pids_from_other_modules_holders() {
+    let mod_a = Atom::known("mod_a");
+    let mod_b = Atom::known("mod_b");
+    let victim = pid("node@host", 77, 0);
+    let survivor = pid("node@host", 88, 0);
+
+    let mut a_holders = BTreeSet::new();
+    a_holders.insert(victim.clone());
+    let mut b_holders = BTreeSet::new();
+    b_holders.insert(victim.clone());
+    b_holders.insert(survivor.clone());
+
+    let mut modules = BTreeMap::new();
+    modules.insert(
+        mod_a.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", a_holders),
+    );
+    modules.insert(
+        mod_b.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", b_holders),
+    );
+    let snap = Snapshot { modules };
+
+    // Brutal purge of mod_a kills `victim`, so mod_b must no longer list `victim`.
+    let (after_purge, outcome) = would_purge(&snap, &mod_a);
+    assert_eq!(
+        outcome,
+        PurgeOutcome::Purged {
+            killed: BTreeSet::from([victim.clone()])
+        }
+    );
+    assert_eq!(
+        processes_holding_old(&after_purge, &mod_b),
+        &BTreeSet::from([survivor.clone()])
+    );
+
+    // Auto-purge via would_load also kills `victim` and clears it from mod_b.
+    let (after_load, load_outcome) = would_load(&snap, &mod_a, ver("3.0.0"));
+    assert_eq!(
+        load_outcome,
+        LoadOutcome::LoadedWithAutoPurge {
+            killed: BTreeSet::from([victim.clone()])
+        }
+    );
+    assert_eq!(
+        processes_holding_old(&after_load, &mod_b),
+        &BTreeSet::from([survivor])
+    );
+
+    // When victim was the sole holder on mod_b, purging mod_a makes mod_b soft-purgeable and safe.
+    let mut only_victim_modules = BTreeMap::new();
+    only_victim_modules.insert(
+        mod_a.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", BTreeSet::from([victim.clone()])),
+    );
+    only_victim_modules.insert(
+        mod_b.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", BTreeSet::from([victim])),
+    );
+    let snap_shared = Snapshot {
+        modules: only_victim_modules,
+    };
+    let (after_shared_purge, _) = would_purge(&snap_shared, &mod_a);
+    assert!(is_safe_to_load(&after_shared_purge, &mod_b));
+    let (_, soft_outcome) = would_soft_purge(&after_shared_purge, &mod_b);
+    assert_eq!(soft_outcome, SoftPurgeOutcome::Purged);
+}
+
+#[test]
+fn purging_old_only_module_removes_entry_and_subsequent_purge_reports_not_loaded() {
+    let module = Atom::known("myapp");
+    let deleted = snap_with(
+        module.clone(),
+        ModuleState {
+            current: None,
+            old: Some(ver("1.0.0")),
+            holders_of_old: BTreeSet::new(),
+        },
+    );
+
+    let (after_purge, purge_out) = would_purge(&deleted, &module);
+    assert_eq!(
+        purge_out,
+        PurgeOutcome::Purged {
+            killed: BTreeSet::new()
+        }
+    );
+    assert!(!after_purge.modules.contains_key(&module));
+    assert_eq!(
+        would_purge(&after_purge, &module),
+        (after_purge.clone(), PurgeOutcome::NotLoaded)
+    );
+
+    let (after_soft, soft_out) = would_soft_purge(&deleted, &module);
+    assert_eq!(soft_out, SoftPurgeOutcome::Purged);
+    assert!(!after_soft.modules.contains_key(&module));
+    assert_eq!(
+        would_soft_purge(&after_soft, &module),
+        (after_soft.clone(), SoftPurgeOutcome::NotLoaded)
+    );
+
+    // A hand-constructed slotless entry also reports NotLoaded rather than NoOld.
+    let slotless = snap_with(
+        module.clone(),
+        ModuleState {
+            current: None,
+            old: None,
+            holders_of_old: BTreeSet::new(),
+        },
+    );
+    assert_eq!(
+        would_purge(&slotless, &module),
+        (slotless.clone(), PurgeOutcome::NotLoaded)
+    );
+    assert_eq!(
+        would_soft_purge(&slotless, &module),
+        (slotless.clone(), SoftPurgeOutcome::NotLoaded)
+    );
+}
+
+#[test]
+fn atomic_load_rejects_occupied_slot_pair_even_when_repeating_current_label() {
+    let a = Atom::known("mod_a");
+    let b = Atom::known("mod_b");
+    let original = snap_with(a.clone(), state_current_and_old("2.0.0", "1.0.0"));
+
+    // Repeating current label "2.0.0" still hits finish_loading's `curr && old`
+    // occupancy guard and must abort the whole batch as NotPurged.
+    let (new_snap, outcome) = would_atomic_load(
+        &original,
+        &[(a.clone(), ver("2.0.0")), (b.clone(), ver("1.0.0"))],
+    );
+    assert_eq!(
+        outcome,
+        AtomicLoadOutcome::NotPurged {
+            modules: BTreeSet::from([a])
+        }
+    );
+    assert_eq!(new_snap, original);
 }

@@ -100,13 +100,15 @@ proptest! {
                 Op::Delete { module } => would_delete(&snap, module).0,
             };
 
+            // Starting from `Snapshot::default()`, none of the four transitions
+            // adds holders, so every module's `holders_of_old` stays empty.
+            // Holder-bearing sequences are covered by pre-seeded properties in
+            // `otp_fidelity::validate_holds_after_sequence_on_pre_seeded_snapshot`.
             for state in new_snap.modules.values() {
-                if !state.holders_of_old.is_empty() {
-                    prop_assert!(
-                        state.old.is_some(),
-                        "holders_of_old non-empty but old is None after op {op:?}"
-                    );
-                }
+                prop_assert!(
+                    state.holders_of_old.is_empty(),
+                    "fresh-state sequence must not synthesize holders after op {op:?}"
+                );
             }
 
             prop_assert!(
@@ -132,14 +134,13 @@ proptest! {
         v3 in arb_version(),
         pids in proptest::collection::vec(arb_pid(), 0..5usize),
     ) {
-        // Build a snapshot where a module has current=v1, old=v2, with the
-        // generated pids as holders. Then load v3 (different from v1) and
-        // verify the killed set matches the holders.
+        // Build a snapshot where a module has current=v1, old=v2 (equal
+        // labels allowed; they name distinct code areas), with the generated
+        // pids as holders. Then load v3 and verify the killed set matches
+        // the holders.
         //
-        // If v1 == v2 the snapshot would be invalid (CurrentEqualsOld);
-        // if v3 == v1 the outcome would be AlreadyCurrent (no auto-purge).
-        // Skip those cases.
-        prop_assume!(v1 != v2);
+        // If v3 == v1 the outcome would be AlreadyCurrent (no auto-purge).
+        // Skip that case.
         prop_assume!(v3 != v1);
 
         let module = Atom::from_utf8(b"mymod").unwrap();

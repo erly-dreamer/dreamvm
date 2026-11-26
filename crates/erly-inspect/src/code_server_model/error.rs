@@ -5,11 +5,9 @@ use std::fmt;
 
 use erly_symbols::{Atom, Pid};
 
-use crate::code_server_model::ModuleVersion;
-
 /// Errors returned by [`Snapshot::validate`](crate::code_server_model::Snapshot::validate).
 ///
-/// Both variants represent construction-time inconsistencies that the
+/// The variant represents a construction-time inconsistency that the
 /// `would_*` operations assume can never occur. Hand-built snapshots
 /// should validate before use.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,15 +20,6 @@ pub enum CodeServerModelError {
         /// The non-empty set of holders that claim old-code references.
         holders: BTreeSet<Pid>,
     },
-
-    /// `current` and `old` carry the same version label. The two live slots
-    /// must be distinguishable; equal labels indicate a constructor error.
-    CurrentEqualsOld {
-        /// The module whose state is inconsistent.
-        module: Atom,
-        /// The version label shared by both slots.
-        version: ModuleVersion,
-    },
 }
 
 impl fmt::Display for CodeServerModelError {
@@ -40,10 +29,6 @@ impl fmt::Display for CodeServerModelError {
                 f,
                 "module `{module}` has {n} holder(s) of old code but old is None",
                 n = holders.len(),
-            ),
-            Self::CurrentEqualsOld { module, version } => write!(
-                f,
-                "module `{module}` has current == old == {version}; versions must differ",
             ),
         }
     }
@@ -57,10 +42,12 @@ mod tests {
     use std::str::FromStr;
 
     #[test]
-    fn current_equals_old_display_no_stray_quotes() {
-        let err = CodeServerModelError::CurrentEqualsOld {
+    fn holders_without_old_display_no_stray_quotes() {
+        let err = CodeServerModelError::HoldersWithoutOld {
             module: Atom::from_str("my_module").unwrap(),
-            version: ModuleVersion(std::borrow::Cow::Borrowed("1.2.3")),
+            holders: [Pid::new(Atom::from_str("n@h").unwrap(), 1, 0, 1)]
+                .into_iter()
+                .collect(),
         };
         let rendered = err.to_string();
         assert!(
@@ -68,8 +55,8 @@ mod tests {
             "rendered string contains stray quotes: {rendered:?}",
         );
         assert!(
-            rendered.contains("1.2.3"),
-            "version missing from: {rendered:?}"
+            rendered.contains("1 holder"),
+            "holder count missing from: {rendered:?}"
         );
     }
 }

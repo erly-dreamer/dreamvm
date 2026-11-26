@@ -85,8 +85,23 @@
 //! delete, atomic load). It does not model failure conditions outside
 //! that lifecycle: `sticky_directory`, `pending_on_load`, `badfile`, or
 //! on-load replacement. Treat version labels as identities: equal labels
-//! mean the same version, different labels mean different versions, and
-//! reloading the current label is a no-op.
+//! mean the same version. In [`would_load`], reloading the current label
+//! is a no-op returning [`LoadOutcome::AlreadyCurrent`]; in
+//! [`would_atomic_load`], two occupied slots (`current` and `old`) reject
+//! the batch with [`AtomicLoadOutcome::NotPurged`] before comparing labels
+//! (matching OTP `erlang:finish_loading/1`), and repeating the current
+//! label is a no-op only when `old` is vacant. Reloading a deleted module
+//! populates the vacant `current` slot while leaving `old` (and its
+//! holders) untouched, ending the deleted state; the resulting loaded
+//! module can carry the same label in both `current` and `old`, naming
+//! two distinct code areas. Snapshots record known holders of `old` code
+//! only (matching `erlang:check_process_code/2`), not processes executing
+//! `current`. That
+//! OTP check only inspects the live node's `old` slot, so refreshing holder
+//! evidence is meaningful only after the corresponding shift or delete has
+//! actually occurred on the live peer; a simulated shift cannot synthesize
+//! holder evidence for a version still in `current` on the node. Refresh
+//! before trusting a "kills nobody" prediction over a shifted snapshot.
 mod error;
 mod model;
 mod operations;
