@@ -98,8 +98,8 @@ pub use flags::ObservedFlags;
 pub use profile::{FprofProfile, open, parse};
 pub use stream::EventStream;
 
-// Re-export canonical types from erly-trace-events so callers do
-// not need a direct dep on that crate.
+// Re-export canonical types from `erly-trace`'s `events` module so callers do
+// not need to import them from `crate::events` directly.
 pub use crate::events::{ExceptionClass, StreamItem, Timestamp};
 
 // Re-export the identity types carried by public event fields so

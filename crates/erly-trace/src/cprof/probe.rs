@@ -37,7 +37,7 @@
 /// second_element_tag = one of {97,98,110} // integer tag (ModCallCount)
 /// ```
 ///
-/// The three-tuple form is distinguished from `erly-boot-script` (which is
+/// The three-tuple form is distinguished from `erly-release` boot scripts (which are
 /// also a 3-tuple with an atom-first element) by peeking at the **second**
 /// element tag: cprof's second element is always an integer; boot-script's
 /// second element is `SMALL_TUPLE_EXT` (104, the `{Name, Vsn}` pair).
@@ -54,7 +54,7 @@
 /// # Mutual exclusion
 ///
 /// Returns `false` for `msacc` bytes (top-level `LIST_EXT`/`NIL_EXT`,
-/// not a tuple), for `erly-boot-script` bytes (3-tuple whose second element
+/// not a tuple), for `erly-release` boot-script bytes (3-tuple whose second element
 /// is `SMALL_TUPLE_EXT`, not an integer), and for raw ETF bytes that start
 /// with non-tuple outer terms.
 ///

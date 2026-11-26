@@ -659,7 +659,7 @@ fn term_to_i64_or_field_shape(
 
 /// Decode a `BigInt` as an `i64`. Returns `None` when the magnitude
 /// exceeds `i64::MAX` (overflow). Mirrors the equivalent in
-/// `erly-trace-events` for consistent handling of large monotonic
+/// `erly-trace`'s `events` module for consistent handling of large monotonic
 /// timestamps.
 fn bigint_to_i64(b: &BigInt) -> Option<i64> {
     // Only values fitting in 8 bytes can be represented.

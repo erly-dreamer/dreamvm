@@ -48,7 +48,7 @@ pub enum FprofError {
         source: std::io::Error,
     },
 
-    /// Framing-layer error forwarded from `erly-trace-events`.
+    /// Framing-layer error forwarded from `erly-trace` (`crate::events`).
     ///
     /// Boxed because `crate::events::TraceError` is a large enum
     /// (over 128 bytes); inlining it would inflate every
