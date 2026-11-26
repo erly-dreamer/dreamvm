@@ -489,3 +489,164 @@ fn owned_term_cross_table_remap_rebuilds_hamt_and_remaps_closure_and_native_reco
         })
         .expect("heap mut available");
 }
+
+fn envelope_reply(
+    envelope: impl BeamEncode,
+    atoms: Arc<AtomTable>,
+    resources: Arc<SharedColdResourceTable>,
+) -> dreamvm_nif::imports::ImportReply {
+    let local_node = Atom::known("nonode@nohost");
+    let slab = dreamvm_nif::core_codec::encode_to_detached_slab_with_node(
+        &envelope,
+        Arc::clone(&atoms),
+        Some(Arc::clone(&resources)),
+        None,
+        &local_node,
+        0,
+    )
+    .expect("envelope encodes onto a detached slab");
+    dreamvm_nif::imports::ImportReply {
+        slab,
+        atoms,
+        resources: Some(resources),
+        nodes: None,
+        local_node,
+        creation: 0,
+    }
+}
+
+#[test]
+fn result_reply_decode_paths_are_relative_to_the_retained_envelope() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let resources = Arc::new(SharedColdResourceTable::new());
+
+    // A payload-root failure reports the envelope element that failed, not "".
+    let err = dreamvm_nif::imports::decode_import_result_reply::<String, String>(envelope_reply(
+        (Atom::known("ok"), 42_i64),
+        Arc::clone(&atoms),
+        Arc::clone(&resources),
+    ))
+    .expect_err("integer payload does not decode as String");
+    let failure = err.decode_failure().expect("ResultDecode failure");
+    assert_eq!(
+        failure.path(),
+        "[1]",
+        "path must address the retained envelope root"
+    );
+
+    // An unknown tag reports the tag element.
+    let err = dreamvm_nif::imports::decode_import_result_reply::<String, String>(envelope_reply(
+        (42_i64, "unused"),
+        Arc::clone(&atoms),
+        Arc::clone(&resources),
+    ))
+    .expect_err("unknown envelope tag");
+    let failure = err.decode_failure().expect("ResultDecode failure");
+    assert_eq!(
+        failure.path(),
+        "[0]",
+        "tag errors address envelope element 0"
+    );
+
+    // A non-2-tuple reply decodes from the retained root, so the path stays "".
+    let err = dreamvm_nif::imports::decode_import_result_reply::<String, String>(envelope_reply(
+        7_i64,
+        Arc::clone(&atoms),
+        resources,
+    ))
+    .expect_err("non-tuple reply");
+    let failure = err.decode_failure().expect("ResultDecode failure");
+    assert_eq!(failure.path(), "");
+}
+
+#[test]
+fn import_arg_builder_caps_oversized_reservation_hints() {
+    let atoms = AtomTable::with_bootstrap();
+    let resources = SharedColdResourceTable::new();
+    let nodes = NodeIdentityTable::new();
+    let local_node = Atom::known("nonode@nohost");
+
+    for hint in [usize::MAX, usize::MAX / 8] {
+        let mut builder =
+            ImportArgBuilder::new(hint, &atoms, Some(&resources), Some(&nodes), &local_node, 0);
+        builder.push(&42_i64).expect("push i64");
+        builder
+            .push(&Bytes::copy_from_slice(b"ok"))
+            .expect("push bytes");
+        let pack = builder.finish().expect("finish pack");
+        assert_eq!(pack.len(), 2);
+    }
+}
+
+#[test]
+fn retire_import_argument_contains_duplicate_and_nested_panic_disposal() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // A `catch_unwind` payload can own a panicking `Drop` whose own panic
+    // payload ALSO has a panicking `Drop` (via `panic_any`). Disposing a
+    // discarded retirement outcome must stay contained so every later argument
+    // still retires and `finish_import_retirement` resumes the first panic.
+    struct InnerPayload;
+    impl Drop for InnerPayload {
+        fn drop(&mut self) {
+            panic!("inner payload disposal boom");
+        }
+    }
+    struct OuterPayload;
+    impl Drop for OuterPayload {
+        fn drop(&mut self) {
+            std::panic::panic_any(InnerPayload);
+        }
+    }
+    struct PanicsWithNestedPayloadDrop;
+    impl Drop for PanicsWithNestedPayloadDrop {
+        fn drop(&mut self) {
+            std::panic::panic_any(OuterPayload);
+        }
+    }
+    struct PanicsFirst;
+    impl Drop for PanicsFirst {
+        fn drop(&mut self) {
+            panic!("first argument drop boom");
+        }
+    }
+    struct RecordsDrop(Arc<AtomicBool>);
+    impl Drop for RecordsDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let third_retired = Arc::new(AtomicBool::new(false));
+    let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
+    let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dreamvm_nif::imports::retire_import_argument(PanicsFirst, &mut first_panic);
+        dreamvm_nif::imports::retire_import_argument(PanicsWithNestedPayloadDrop, &mut first_panic);
+        dreamvm_nif::imports::retire_import_argument(
+            RecordsDrop(Arc::clone(&third_retired)),
+            &mut first_panic,
+        );
+    }));
+    assert!(
+        retired.is_ok(),
+        "nested payload disposal must stay contained inside retire_import_argument"
+    );
+    assert!(
+        third_retired.load(Ordering::SeqCst),
+        "arguments after a nested-panic drop must still be retired"
+    );
+    assert!(
+        first_panic.is_some(),
+        "the first panic is preserved for re-raise"
+    );
+
+    let resumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dreamvm_nif::imports::finish_import_retirement(first_panic);
+    }));
+    let payload = resumed.expect_err("finish_import_retirement re-raises the held panic");
+    assert_eq!(
+        payload.downcast_ref::<&'static str>().copied(),
+        Some("first argument drop boom"),
+        "the first panic payload must be preserved"
+    );
+}

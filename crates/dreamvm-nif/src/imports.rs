@@ -438,6 +438,10 @@ where
                 Some(ATOM_OK) => match T::decode_beam(&dec, payload) {
                     Ok(val) => RawOutcome::Ok(val),
                     Err(error) => {
+                        // The retained failure term is the whole reply envelope,
+                        // so record the payload's envelope element before taking
+                        // the summary to keep the stored path envelope-relative.
+                        let error = dec.record_index_err(1, payload, error);
                         let (path, observed) = dec.take_err_summary(payload, &error);
                         RawOutcome::Mismatch(path, observed, error)
                     }
@@ -445,6 +449,7 @@ where
                 Some(ATOM_ERROR) => match E::decode_beam(&dec, payload) {
                     Ok(domain_err) => RawOutcome::Domain(domain_err),
                     Err(error) => {
+                        let error = dec.record_index_err(1, payload, error);
                         let (path, observed) = dec.take_err_summary(payload, &error);
                         RawOutcome::Mismatch(path, observed, error)
                     }
@@ -454,6 +459,7 @@ where
                         expected: "{ok, V} or {error, E}",
                         actual: "2-tuple with unknown tag",
                     };
+                    let err = dec.record_index_err(0, tag, err);
                     let (path, observed) = dec.take_err_summary(tag, &err);
                     RawOutcome::Mismatch(path, observed, err)
                 }
@@ -708,6 +714,13 @@ pub struct ImportArgBuilder<'a> {
     spilled: Option<(RegionOwner, Vec<RawWord>)>,
 }
 
+/// Hard cap on the initial reservation hint in [`ImportArgBuilder::new`].
+///
+/// BEAM MFA arity is bounded at 255; capping the initial reservation keeps an
+/// arbitrary caller-supplied hint from triggering capacity overflow while the
+/// region and root vector still grow on demand if more arguments are pushed.
+const MAX_IMPORT_ARG_RESERVE: usize = 256;
+
 impl<'a> ImportArgBuilder<'a> {
     /// Construct a multi-argument builder bound to a VM's tables.
     #[must_use]
@@ -720,9 +733,10 @@ impl<'a> ImportArgBuilder<'a> {
         creation: u32,
     ) -> Self {
         let spilled = (arity > 8).then(|| {
+            let reserve = arity.min(MAX_IMPORT_ARG_RESERVE);
             (
-                RegionOwner::with_capacity(64 + arity * 4, 0),
-                Vec::with_capacity(arity),
+                RegionOwner::with_capacity(64 + reserve * 4, 0),
+                Vec::with_capacity(reserve),
             )
         });
         Self {
@@ -1077,6 +1091,18 @@ pub trait FiberProcessImportHost: PrepareProcessImportHost {
     ) -> Result<ImportReply, ImportError>;
 }
 
+/// Disposes of a caught panic payload without unwinding even when the
+/// payload's own `Drop` (or a nested panic payload's `Drop`) panics.
+fn dispose_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(secondary) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)))
+        && let Err(tertiary) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(secondary)))
+    {
+        std::mem::forget(tertiary);
+    }
+}
+
 /// Retires one encoded import argument for generated import wrappers.
 ///
 /// A panicking `Drop` is held in `first_panic` instead of unwinding, so the
@@ -1091,7 +1117,14 @@ pub fn retire_import_argument<T>(
         let _retired = value;
     }));
     if let Err(payload) = retired {
-        first_panic.get_or_insert(payload);
+        if first_panic.is_some() {
+            // Disposing a discarded outcome stays contained (including nested
+            // panicking payload destructors) so the retirement loop keeps
+            // running through the whole argument cohort.
+            dispose_panic_payload(payload);
+        } else {
+            *first_panic = Some(payload);
+        }
     }
 }
 
