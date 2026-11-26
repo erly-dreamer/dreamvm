@@ -94,3 +94,41 @@ fn missing_nodes_remain_visible_after_error_subtree_pruning() {
         parsed.errors
     );
 }
+
+/// A multibyte error-node text with more than 40 bytes but at most 40
+/// characters must keep its full text and NOT receive the omission
+/// marker: nothing was omitted.
+#[cfg(feature = "erlang")]
+#[test]
+fn multibyte_snippet_under_char_cap_is_not_marked_omitted() {
+    // `f(<24 x é>] -> ok.` recovers into one ERROR node of 58 bytes but
+    // only 34 characters: the whole text fits the character cap, so an
+    // appended "..." would lie about an omission.
+    let body = "é".repeat(24);
+    let bad_erlang = format!("-module(m).\nf({}] -> ok.", body);
+    let parsed = parse(Language::Erlang, &bad_erlang);
+    let expected = format!("syntax error near \"f({body}] -> ok.\"");
+    assert!(
+        parsed.errors.iter().any(|err| err.message == expected),
+        "expected the full unmarked snippet {expected:?}; got {:?}",
+        parsed.errors
+    );
+}
+
+/// A multibyte error-node text with more than 40 characters still gets the
+/// omission marker, truncated at a character boundary.
+#[cfg(feature = "erlang")]
+#[test]
+fn multibyte_snippet_over_char_cap_is_truncated() {
+    let body = "é".repeat(60);
+    let bad_erlang = format!("-module(m).\nf({}] -> ok.", body);
+    let parsed = parse(Language::Erlang, &bad_erlang);
+    assert!(
+        parsed
+            .errors
+            .iter()
+            .any(|err| err.message.ends_with("...\"")),
+        "expected a truncated snippet with an omission marker, got {:?}",
+        parsed.errors
+    );
+}

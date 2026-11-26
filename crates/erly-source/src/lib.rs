@@ -33,7 +33,10 @@
 //!
 //! - [`parse()`] / [`parse_with_options()`] - parse a source string into a
 //!   [`ParsedSource`]. Both are total: broken input yields a recovery tree
-//!   with [`ParseError`] entries, never a panic or `Err`.
+//!   with [`ParseError`] entries, never an `Err`. They panic only on the
+//!   documented caller preconditions: a language whose grammar feature is
+//!   not compiled in, or a source beyond the crate's `u32` byte-offset
+//!   domain.
 //! - [`ParsedSource`] - the parse result: the source text, the rowan green
 //!   tree, the live tree-sitter tree, the per-node kind strings, and the
 //!   recovered errors.
@@ -111,6 +114,10 @@ impl Language {
     /// - `"gleam"` -> [`Language::Gleam`]
     ///
     /// Returns `None` for unrecognised extensions.
+    ///
+    /// Detection is purely syntactic and independent of the enabled grammar
+    /// features: a detected language may still be unparseable in a build
+    /// compiled without its grammar feature.
     pub fn from_extension(ext: &str) -> Option<Language> {
         match ext {
             "erl" | "hrl" | "escript" => Some(Language::Erlang),

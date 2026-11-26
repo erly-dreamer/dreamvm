@@ -1,5 +1,6 @@
 #![allow(missing_docs)]
 
+mod byte_range;
 mod determinism;
 mod error_snippet;
 #[cfg(feature = "erlang")]

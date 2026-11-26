@@ -20,7 +20,7 @@
 //!   containing the raw indented text (indentation NOT stripped by tree-sitter;
 //!   we do it per Elixir's rule).
 
-use crate::{ByteRange, Language, parse};
+use crate::{ByteRange, Language, parse, span::check_source_len};
 
 use crate::exdoc::types::{AttributeBody, AttributeName, DocAttribute, DocAttributes};
 
@@ -49,6 +49,7 @@ pub fn extract_docs(source: &str) -> DocAttributes {
 /// green tree, parse diagnostics, and kind-string storage built by
 /// [`extract_docs`].
 pub fn probe(source: &str) -> bool {
+    check_source_len(source.len());
     if !has_probe_candidate(source) {
         return false;
     }

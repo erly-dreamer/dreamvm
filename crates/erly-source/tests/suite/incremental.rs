@@ -60,3 +60,33 @@ fn incremental_reparse_preserves_unedited_subtrees() {
         "incremental re-parse round-trip failed"
     );
 }
+
+/// A previous tree produced by a different grammar must be ignored (fresh
+/// parse), never offered to the incremental path: tree-sitter's reuse
+/// machinery does not check producer-language identity itself.
+#[cfg(all(feature = "erlang", feature = "elixir"))]
+#[test]
+fn previous_tree_from_a_different_grammar_is_ignored() {
+    let erlang_tree = parse(Language::Erlang, "-module(m).\nf() -> 1.\n").tree;
+
+    let elixir_source = "defmodule Foo do\nend\n";
+    let opts = ParseOptions {
+        previous_tree: Some(erlang_tree),
+    };
+    let parsed = parse_with_options(Language::Elixir, elixir_source, &opts);
+
+    assert!(
+        parsed.errors.is_empty(),
+        "cross-grammar re-parse produced unexpected errors: {:?}",
+        parsed.errors
+    );
+    // The result must be a correct Elixir parse, not a corrupted mixture.
+    assert_eq!(parsed.language, Language::Elixir);
+    let node = parsed.tree.root_node();
+    assert_eq!(node.kind(), "source");
+    assert!(!node.has_error());
+
+    // Round-trip still holds for the fresh parse.
+    let root = SyntaxNode::new_root(parsed.green.clone());
+    assert_eq!(root.text().to_string(), elixir_source);
+}

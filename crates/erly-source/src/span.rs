@@ -20,6 +20,27 @@ pub struct ByteRange {
     pub end: u32,
 }
 
+/// Largest source length representable by the crate's `u32` byte
+/// coordinates: `u32::MAX - 1`. At `u32::MAX` bytes, `u32::MAX` newlines
+/// would wrap the one-based line counter to zero, and a single-line
+/// source would push the exclusive end column to `u32::MAX`, colliding
+/// with the `end - 1` byte position.
+pub(crate) const MAX_SOURCE_BYTES: usize = (u32::MAX - 1) as usize;
+
+/// Reject source lengths outside the crate's `u32` byte-coordinate domain.
+///
+/// [`ByteRange`], tree-sitter node positions, and rowan's `TextSize` are all
+/// 32-bit; a longer source cannot be represented losslessly, and narrowing
+/// its offsets would silently corrupt spans (and break `LineMap`'s sorted
+/// line-start table). Callers must chunk or refuse such inputs.
+pub(crate) fn check_source_len(len: usize) {
+    assert!(
+        len <= MAX_SOURCE_BYTES,
+        "source exceeds the {}-byte offset domain of erly-source spans",
+        MAX_SOURCE_BYTES
+    );
+}
+
 impl ByteRange {
     /// Returns `true` if `offset` falls within `[start, end)`.
     #[inline]
@@ -28,9 +49,12 @@ impl ByteRange {
     }
 
     /// Returns `true` if `self` and `other` share at least one byte.
+    ///
+    /// An empty range (`start == end`) shares no bytes with anything,
+    /// including another empty range at the same offset.
     #[inline]
     pub fn overlaps(self, other: ByteRange) -> bool {
-        self.start < other.end && other.start < self.end
+        self.start.max(other.start) < self.end.min(other.end)
     }
 }
 
@@ -72,7 +96,15 @@ impl LineMap {
     ///
     /// Cost: O(n) over the source bytes. The resulting map answers queries in
     /// O(log n).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `source` exceeds the crate's `u32` byte-coordinate
+    /// domain (`u32::MAX - 1` bytes): the crate's byte coordinates are
+    /// `u32`, and narrowing a longer source's offsets would silently
+    /// corrupt the line table.
     pub fn new(source: &str) -> Self {
+        check_source_len(source.len());
         // Keep construction single-pass while avoiding growth from capacity
         // one for ordinary source files. Newline-dense generated input can
         // still grow geometrically beyond this conservative estimate.
@@ -157,5 +189,32 @@ impl LineMap {
             return None;
         }
         Some(byte_offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_source_len_accepts_the_domain_boundary() {
+        check_source_len(0);
+        check_source_len(u32::MAX as usize - 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "offset domain of erly-source spans")]
+    fn check_source_len_refuses_the_u32_max_boundary() {
+        check_source_len(u32::MAX as usize);
+    }
+
+    #[test]
+    fn overlaps_shared_byte_matrix() {
+        let range = |start, end| ByteRange { start, end };
+        assert!(range(0, 10).overlaps(range(5, 15)));
+        assert!(!range(0, 5).overlaps(range(5, 10)));
+        // Empty ranges share no bytes, even nested at the same offset.
+        assert!(!range(5, 5).overlaps(range(0, 10)));
+        assert!(!range(5, 5).overlaps(range(5, 5)));
     }
 }

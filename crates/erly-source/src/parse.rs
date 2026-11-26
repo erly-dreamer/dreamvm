@@ -11,13 +11,14 @@
 //!
 //! Both functions are **total** -- they always return a [`ParsedSource`] and
 //! never return `Err`. Tree-sitter always produces a tree (inserting `ERROR`
-//! nodes for unrecognised input), so the only failure mode is a grammar
-//! loading failure, which would be a link-time invariant violation and is
-//! surfaced as a panic with a descriptive message.
+//! nodes for unrecognised input). The documented panics are precondition
+//! surfaces, not parse outcomes: a source whose language's grammar feature
+//! is not compiled in, or a source beyond the crate's `u32` byte-offset
+//! domain, is a caller contract violation.
 
 use std::sync::Arc;
 
-use crate::{Language, cst::build_green_tree, span::ByteRange};
+use crate::{Language, cst::build_green_tree, span::ByteRange, span::check_source_len};
 
 /// The result of parsing a single source file.
 ///
@@ -87,6 +88,11 @@ pub struct ParseOptions {
     /// before passing the tree here. Passing a previous tree that has not
     /// been edited to reflect the new source produces incorrect results; the
     /// crate cannot detect this at runtime.
+    ///
+    /// A previous tree produced by a different grammar is ignored: the call
+    /// parses from scratch instead of offering it for reuse, because
+    /// tree-sitter's incremental path assumes the old tree shares the
+    /// parser's language.
     pub previous_tree: Option<tree_sitter::Tree>,
 }
 
@@ -96,9 +102,11 @@ pub struct ParseOptions {
 ///
 /// # Panics
 ///
-/// Panics only on tree-sitter invariant violations (grammar fails to load, or
-/// parsing returns no tree without cancellation having been set). Neither path
-/// can be triggered by user input; both are link- or library-level invariants.
+/// Panics if `erly-source` was compiled without the Cargo feature for
+/// `language` (`erlang`, `elixir`, or `gleam`), or if `source` exceeds the
+/// crate's `u32` byte-offset domain (see [`crate::LineMap`] and
+/// [`ByteRange`]). Both are caller contract violations, not parse outcomes;
+/// parse itself never fails.
 pub fn parse(language: Language, source: &str) -> ParsedSource {
     parse_with_options(language, source, &ParseOptions::default())
 }
@@ -113,17 +121,19 @@ pub fn parse(language: Language, source: &str) -> ParsedSource {
 /// # Panics
 ///
 /// Panics if `erly-source` was compiled without the Cargo feature for
-/// `language` (`erlang`, `elixir`, or `gleam`), or on tree-sitter invariant
-/// violations: the linked grammar failing to load (a link-time invariant, all
-/// enabled grammars are statically linked), or `Parser::parse` returning `None`
-/// without cancellation having been set (a library-level invariant). Neither
-/// tree-sitter path can be triggered by user input; the `expect` calls document
-/// the contracts, not runtime failure modes.
+/// `language` (`erlang`, `elixir`, or `gleam`), if `source` exceeds the
+/// crate's `u32` byte-offset domain, or on tree-sitter invariant
+/// violations: the linked grammar failing to load (a link-time invariant,
+/// all enabled grammars are statically linked), or `Parser::parse`
+/// returning `None` without cancellation having been set (a library-level
+/// invariant). Neither tree-sitter path can be triggered by user input;
+/// the `expect` calls document the contracts, not runtime failure modes.
 pub fn parse_with_options(
     language: Language,
     source: &str,
     options: &ParseOptions,
 ) -> ParsedSource {
+    check_source_len(source.len());
     let ts_lang = ts_language_for(language)
         .expect("erly-source compiled without the grammar feature required for this Language");
     let mut parser = tree_sitter::Parser::new();
@@ -131,7 +141,13 @@ pub fn parse_with_options(
         .set_language(&ts_lang)
         .expect("tree-sitter grammar failed to load: this is a link-time invariant violation");
 
-    let prev = options.previous_tree.as_ref();
+    // Offer the previous tree for reuse only when it came from the same
+    // grammar; tree-sitter's incremental path never checks producer
+    // language identity itself.
+    let prev = options
+        .previous_tree
+        .as_ref()
+        .filter(|tree| *tree.language() == ts_lang);
     let tree = parser
         .parse(source, prev)
         .expect("tree-sitter produced no tree: this should not happen for any input");
@@ -188,18 +204,17 @@ fn collect_errors_inner(node: tree_sitter::Node<'_>, source: &str, out: &mut Vec
         let start = node.start_byte() as u32;
         let end = node.end_byte() as u32;
         let text = &source[node.start_byte()..node.end_byte()];
-        let snippet: String = if text.len() > 40 {
-            // Truncate at a UTF-8-safe boundary after at most 40 characters
-            // (not 40 bytes; multi-byte chars can push the end past byte 40).
-            let safe_end = text
-                .char_indices()
-                .take(40)
-                .last()
-                .map(|(i, c)| i + c.len_utf8())
-                .unwrap_or(text.len());
-            format!("{}...", &text[..safe_end])
-        } else {
-            text.to_owned()
+        // Take at most 40 characters (not 40 bytes; multi-byte chars can
+        // push the end past byte 40) and append the omission marker only
+        // when that excerpt actually omits text.
+        let excerpt_end = text
+            .char_indices()
+            .take(40)
+            .last()
+            .map(|(i, c)| i + c.len_utf8());
+        let snippet: String = match excerpt_end {
+            Some(safe_end) if safe_end < text.len() => format!("{}...", &text[..safe_end]),
+            _ => text.to_owned(),
         };
         out.push(ParseError {
             span: ByteRange { start, end },
