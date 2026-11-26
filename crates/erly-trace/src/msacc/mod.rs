@@ -1,15 +1,24 @@
-//! Decode the structured terms returned by OTP's
-//! `erlang:statistics(microstate_accounting)` and `msacc:stats/0,2`
-//! into typed per-thread microstate accounting data.
+//! Decode the structured terms returned by `msacc:stats/0` and
+//! `msacc:stats/2` (the normalized microstate accounting views) into
+//! typed per-thread microstate accounting data.
 //!
-//! `msacc` is Erlang/OTP's microstate profiler. It counts the
-//! microseconds each scheduler, async, dirty-CPU, dirty-I/O, poll, and
-//! aux thread spends in named states (`alloc`, `gc`, `sleep`, `port`,
-//! `send`, ...). The result comes back as an in-process Erlang term
-//! rather than a file: callers serialise it with `term_to_binary/1` to
-//! inspect it later, archive it, or feed it to an off-VM dashboard.
-//! This crate reads those bytes (or a pre-decoded [`erly_etf::Term`])
-//! into a typed [`MsaccData`].
+//! `msacc` is Erlang/OTP's microstate profiler. It counts the time each
+//! scheduler, async, dirty-CPU, dirty-I/O, poll, and aux thread spends
+//! in named states (`alloc`, `gc`, `sleep`, `port`, `send`, ...). The
+//! result comes back as an in-process Erlang term rather than a file:
+//! callers serialise it with `term_to_binary/1` to inspect it later,
+//! archive it, or feed it to an off-VM dashboard. This crate reads
+//! those bytes (or a pre-decoded [`erly_etf::Term`]) into a typed
+//! [`MsaccData`].
+//!
+//! The parser requires the normalized shape: every thread map carries a
+//! `'$type'` marker (`msacc_data` or `msacc_stats`) and microsecond or
+//! percentage counters, both of which `msacc:stats/0,2` adds over the
+//! raw `erlang:statistics(microstate_accounting)` result (whose thread
+//! maps have only `counters`, `id`, and `type` keys, with counters in
+//! native perf-counter units per `erts_msacc_gather_stats` in
+//! `erts/emulator/beam/erl_msacc.c`). Raw BIF output does not decode
+//! here; wrap it with `msacc:stats/0` first.
 //!
 //! ## Quick start
 //!
@@ -37,9 +46,8 @@
 //! threads gives a system-wide view of where the runtime spends its
 //! wall-clock time.
 //!
-//! msacc ships two result shapes. The **raw** form
-//! (`erlang:statistics(microstate_accounting)` wrapped by
-//! `msacc:stats/0`) carries microseconds per state. The **stats** form
+//! msacc ships two result shapes. The **data** form (`msacc:stats/0`)
+//! carries microseconds per state. The **stats** form
 //! (`msacc:stats(realtime, _)` or `msacc:stats(runtime, _)`) carries
 //! per-state percentages plus a per-thread system percentage. The
 //! parser disambiguates on the `$type` map key and rejects lists that
@@ -127,8 +135,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<MsaccData, MsaccError> {
 /// example, to feed the same term to several decoders). For the common
 /// case of parsing ETF bytes directly, [`parse_bytes`] is shorter.
 ///
-/// Accepts both the `msacc_data` form (raw microseconds, from
-/// `erlang:statistics(microstate_accounting)` wrapped by
+/// Accepts both the `msacc_data` form (microseconds, from
 /// `msacc:stats/0`) and the `msacc_stats` form (percentages, from
 /// `msacc:stats/2`), and rejects lists that mix the two.
 ///

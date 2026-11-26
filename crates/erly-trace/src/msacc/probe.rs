@@ -1,6 +1,8 @@
 /// Returns `true` if `bytes` look like ETF-encoded `msacc:stats/0` or
-/// `msacc:stats/2` output (or `erlang:statistics(microstate_accounting)`
-/// output serialised via `term_to_binary/1`).
+/// `msacc:stats/2` output serialised via `term_to_binary/1`. The check
+/// is a broad list-prefix probe and intentionally allows values that
+/// fail the full parser; raw `erlang:statistics(microstate_accounting)`
+/// maps (no `'$type'` marker) may pass this probe without decoding.
 ///
 /// # Structural check
 ///

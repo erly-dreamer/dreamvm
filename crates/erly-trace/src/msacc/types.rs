@@ -5,8 +5,8 @@
 /// A parsed msacc result.
 ///
 /// One [`MsaccThread`] per thread the runtime accounted for. Order
-/// follows the source term (which is the order
-/// `erlang:statistics(microstate_accounting)` returned).
+/// follows the source term (which is the order `msacc:stats/0`
+/// returned).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MsaccData {
@@ -37,11 +37,14 @@ impl MsaccData {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MsaccKind {
-    /// Raw `erlang:statistics(microstate_accounting)` form. Counter
-    /// values are microseconds-since-reset.
+    /// `msacc:stats/0` form (the `'$type' => msacc_data` marker).
+    /// Counter values are microseconds: `msacc:stats/0` converts the
+    /// runtime's native perf counters with
+    /// `erlang:convert_time_unit(_, perf_counter, 1000000)`.
     Data,
-    /// Computed `msacc:stats/0,2` form. Counter values are
-    /// percentages, with a per-thread `system` field.
+    /// `msacc:stats/2` form (the `'$type' => msacc_stats` marker).
+    /// Counter values are percentages, with a per-thread `system`
+    /// field.
     Stats,
 }
 
@@ -140,13 +143,13 @@ pub enum MsaccState {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MsaccCounter {
-    /// Raw microseconds-since-reset for the state, from
-    /// `erlang:statistics(microstate_accounting)`. Standard build shape.
+    /// Microseconds-since-reset for the state, as normalized by
+    /// `msacc:stats/0` from the runtime's native perf counters.
+    /// Standard build shape.
     Microseconds(u64),
-    /// Raw microseconds plus a state-transition count, from
-    /// `erlang:statistics(microstate_accounting)` on an OTP build with
-    /// `ERTS_MSACC_STATE_COUNTERS` defined. The ERTS C layer emits a
-    /// `{PerfCount, StateCount}` 2-tuple; `msacc:stats/0` converts
+    /// Microseconds plus a state-transition count, from an OTP build
+    /// with `ERTS_MSACC_STATE_COUNTERS` defined. The ERTS C layer emits
+    /// a `{PerfCount, StateCount}` 2-tuple; `msacc:stats/0` converts
     /// `PerfCount` to microseconds before wrapping.
     MicrosecondsWithCount {
         /// Microseconds-since-reset for the state.
