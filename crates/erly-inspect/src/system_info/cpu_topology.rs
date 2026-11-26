@@ -9,7 +9,6 @@
 //! `erts/lib_src/common/erl_misc_utils.c` in OTP 29.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -39,17 +38,17 @@ pub struct CpuCoord {
 /// optional NUMA node id).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SysfsCpuEntry {
-    /// Logical CPU id from `/sys/devices/system/cpu/online`.
+    /// Logical CPU id from the `cpuN` entry.
     pub logical: u32,
     /// `physical_package_id`.
     pub processor: i32,
     /// `core_id`.
     pub core: i32,
-    /// NUMA node id from `/sys/devices/system/node/nodeN/cpulist`, if any.
+    /// NUMA node id from the containing `nodeN` directory, if any.
     pub node: Option<i32>,
 }
 
-/// Validated CPU topology in OTP's canonical order.
+/// CPU coordinates with projections for OTP's internal and external terms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CpuTopology {
     coords: Vec<CpuCoord>,
@@ -229,7 +228,7 @@ fn i2e_shape(mut recs: &[CpuCoord], mut frst: bool, lvl: usize) -> CpuTermShape 
     let mut out = Vec::new();
     while !recs.is_empty() {
         let v = level_field(&recs[0], lvl);
-        let k = recs.partition_point(|c| level_field(c, lvl) == v);
+        let k = recs.iter().take_while(|c| level_field(c, lvl) == v).count();
         let (same_v, rest) = recs.split_at(k);
         if (v == -1 && frst && rest.is_empty())
             || (frst && rest.is_empty() && lvl != LVL_PROCESSOR && lvl != LVL_PROCESSOR_NODE)
@@ -256,8 +255,8 @@ fn i2e_shape(mut recs: &[CpuCoord], mut frst: bool, lvl: usize) -> CpuTermShape 
 pub const MAX_LOGICAL_CPU_ID: u32 = u16::MAX as u32;
 
 impl CpuTopology {
-    /// Normalize raw logical CPU coordinates (`adjust_processor_nodes`,
-    /// canonical sort, and `numerate_threads`) into a [`CpuTopology`].
+    /// Normalize trusted raw coordinates by adjusting NUMA placement,
+    /// sorting node-first, and numbering hardware threads within each core.
     #[must_use]
     pub fn from_raw(mut coords: Vec<CpuCoord>, no_nodes: usize) -> Self {
         adjust_processor_nodes(&mut coords, no_nodes);
@@ -269,8 +268,9 @@ impl CpuTopology {
     /// Construct a [`CpuTopology`] from pure parsed sysfs CPU entries and NUMA
     /// node count without performing filesystem I/O.
     ///
-    /// Returns `None` when `entries` is empty or any entry's `logical` CPU id
-    /// exceeds [`MAX_LOGICAL_CPU_ID`] (`65535`).
+    /// Validates the normalized coordinates and retains them in OTP's
+    /// processor-first order. Returns `None` for empty or inconsistent
+    /// records, including logical IDs above [`MAX_LOGICAL_CPU_ID`].
     #[must_use]
     pub fn from_sysfs_entries(entries: &[SysfsCpuEntry], no_nodes: usize) -> Option<Self> {
         if entries.is_empty() {
@@ -288,10 +288,10 @@ impl CpuTopology {
                 logical,
             });
         }
-        Some(Self::from_raw(coords, no_nodes))
+        verified(Self::from_raw(coords, no_nodes).coords).ok()
     }
 
-    /// Canonical coordinate slice.
+    /// Coordinates in stored order.
     #[must_use]
     pub fn coords(&self) -> &[CpuCoord] {
         &self.coords
@@ -381,48 +381,81 @@ pub fn parse_cpu_list(s: &str) -> Vec<u32> {
 
 /// Read a CPU topology tree from a sysfs-shaped directory root (e.g.
 /// `/sys/devices/system`).
+///
+/// Scans `cpuN` entries under NUMA nodes or the CPU directory, including
+/// offline CPUs that expose topology attributes. Unreadable CPU records
+/// are skipped. The result must cover at least the online CPU count and
+/// fit within the configured CPU count.
 #[must_use]
 pub fn detect_from_sysfs_root(system_dir: &Path) -> Option<CpuTopology> {
-    let online = std::fs::read_to_string(system_dir.join("cpu/online")).ok()?;
-    let cpus = parse_cpu_list(&online);
-    if cpus.is_empty() {
+    let cpu_dir = system_dir.join("cpu");
+    let online = std::fs::read_to_string(cpu_dir.join("online")).ok()?;
+    let online = parse_cpu_list(&online).len();
+    if online == 0 {
         return None;
     }
-    let mut node_of = HashMap::new();
+    let configured = if let Ok(present) = std::fs::read_to_string(cpu_dir.join("present")) {
+        parse_cpu_list(&present).len()
+    } else {
+        std::fs::read_dir(&cpu_dir)
+            .ok()?
+            .flatten()
+            .filter(|entry| sysfs_id(&entry.file_name(), "cpu").is_some())
+            .count()
+    };
+    let mut entries = Vec::new();
     let mut no_nodes = 0usize;
     if let Ok(node_dir) = std::fs::read_dir(system_dir.join("node")) {
         for entry in node_dir.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let Some(id) = name
-                .strip_prefix("node")
-                .and_then(|n| n.parse::<i32>().ok())
+            let Some(id) =
+                sysfs_id(&entry.file_name(), "node").and_then(|id| i32::try_from(id).ok())
             else {
                 continue;
             };
-            let list_path = system_dir.join(format!("node/node{id}/cpulist"));
-            let Ok(list) = std::fs::read_to_string(list_path) else {
-                continue;
-            };
             no_nodes += 1;
-            for cpu in parse_cpu_list(&list) {
-                node_of.insert(cpu, id);
-            }
+            collect_sysfs_entries(&entry.path(), Some(id), configured, &mut entries)?;
         }
+    } else {
+        collect_sysfs_entries(&cpu_dir, None, configured, &mut entries)?;
     }
-    let mut entries = Vec::with_capacity(cpus.len());
-    for cpu in cpus {
-        let base = system_dir.join(format!("cpu/cpu{cpu}/topology"));
-        let processor = read_sysfs_i32(&base.join("physical_package_id"))?;
-        let core = read_sysfs_i32(&base.join("core_id"))?;
-        entries.push(SysfsCpuEntry {
-            logical: cpu,
-            processor,
-            core,
-            node: node_of.get(&cpu).copied(),
-        });
+    if entries.len() < online {
+        return None;
     }
     CpuTopology::from_sysfs_entries(&entries, no_nodes)
+}
+
+fn sysfs_id(name: &std::ffi::OsStr, prefix: &str) -> Option<u32> {
+    name.to_str()?.strip_prefix(prefix)?.parse().ok()
+}
+
+fn collect_sysfs_entries(
+    dir: &Path,
+    node: Option<i32>,
+    configured: usize,
+    entries: &mut Vec<SysfsCpuEntry>,
+) -> Option<()> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Some(logical) = sysfs_id(&entry.file_name(), "cpu") else {
+            continue;
+        };
+        let base = entry.path().join("topology");
+        let (Some(processor), Some(core)) = (
+            read_sysfs_i32(&base.join("physical_package_id")),
+            read_sysfs_i32(&base.join("core_id")),
+        ) else {
+            continue;
+        };
+        if entries.len() >= configured {
+            return None;
+        }
+        entries.push(SysfsCpuEntry {
+            logical,
+            processor,
+            core,
+            node,
+        });
+    }
+    Some(())
 }
 
 fn read_sysfs_i32(path: &Path) -> Option<i32> {
@@ -434,7 +467,7 @@ fn read_sysfs_i32(path: &Path) -> Option<i32> {
 }
 
 /// Probe the current host's CPU topology on Linux (`/sys/devices/system`).
-/// Returns `None` on non-Linux hosts or when sysfs topology files are absent.
+/// Returns `None` when a consistent Linux sysfs topology is unavailable.
 #[must_use]
 pub fn detect_cpu_topology() -> Option<CpuTopology> {
     #[cfg(target_os = "linux")]
@@ -447,7 +480,10 @@ pub fn detect_cpu_topology() -> Option<CpuTopology> {
     }
 }
 
-/// Cached host CPU topology probed once on first call.
+/// Host CPU topology captured on the first call.
+///
+/// Use [`detect_cpu_topology`] to read the current topology, including after
+/// a CPU configuration change or a failed initial probe.
 #[must_use]
 pub fn detected_cpu_topology() -> Option<&'static CpuTopology> {
     static DETECTED: OnceLock<Option<CpuTopology>> = OnceLock::new();
@@ -523,12 +559,17 @@ fn i32_to_term(n: i32) -> Term {
 
 impl CpuSyntaxWorkspace {
     fn from_term(root: &Term) -> Result<Self, InvalidCpuTopology> {
+        // Charge each legal logical ID for up to six hierarchy levels.
+        // A level can take nine steps: a singleton list (five) and a
+        // three-element tuple with an empty options list (four, excluding
+        // the child). Shared ancestors and wider lists cost less per leaf.
+        const MAX_STEPS: usize = (1 + u16::MAX as usize) * (LVL_LOGICAL + 1) * 9;
         let mut ws = Self::default();
         let mut stack = vec![TermWalk::Visit(root)];
         let mut steps = 0usize;
         while let Some(step) = stack.pop() {
             steps += 1;
-            if steps > 262_144 {
+            if steps > MAX_STEPS {
                 return Err(InvalidCpuTopology);
             }
             match step {
@@ -825,14 +866,7 @@ fn verified(mut coords: Vec<CpuCoord>) -> Result<CpuTopology, InvalidCpuTopology
     if logical.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(InvalidCpuTopology);
     }
-    coords.sort_unstable_by(|a, b| {
-        a.processor
-            .cmp(&b.processor)
-            .then(a.node.cmp(&b.node))
-            .then(a.processor_node.cmp(&b.processor_node))
-            .then(a.core.cmp(&b.core))
-            .then(a.thread.cmp(&b.thread))
-    });
+    coords.sort_unstable_by(pn_cmp);
     if coords.windows(2).any(|pair| {
         let (a, b) = (pair[0], pair[1]);
         (a.processor, a.node, a.processor_node, a.core, a.thread)
@@ -1006,6 +1040,134 @@ pub fn scheduler_bind_type_index(name: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detected_entries_publish_processors_in_order() {
+        let entries = [
+            SysfsCpuEntry {
+                logical: 2,
+                processor: 0,
+                core: 0,
+                node: Some(1),
+            },
+            SysfsCpuEntry {
+                logical: 1,
+                processor: 0,
+                core: 0,
+                node: Some(1),
+            },
+            SysfsCpuEntry {
+                logical: 0,
+                processor: 1,
+                core: 0,
+                node: Some(0),
+            },
+        ];
+        let topology = CpuTopology::from_sysfs_entries(&entries, 2).unwrap();
+        let coords: Vec<_> = topology
+            .coords()
+            .iter()
+            .map(|c| (c.logical, c.thread))
+            .collect();
+        assert_eq!(coords, [(1, 0), (2, 1), (0, 0)]);
+    }
+
+    #[test]
+    fn topology_projection_keeps_nonadjacent_node_runs_separate() {
+        let entries: Vec<_> = [1, 0, 1, 1, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(id, node)| SysfsCpuEntry {
+                logical: id as u32,
+                processor: id as i32,
+                core: 0,
+                node: Some(node),
+            })
+            .collect();
+        let topology = CpuTopology::from_sysfs_entries(&entries, 2).unwrap();
+        let CpuTermShape::List(nodes) = topology.to_term_shape() else {
+            panic!("expected a list of NUMA runs");
+        };
+        assert_eq!(nodes.len(), 3);
+        assert!(
+            nodes
+                .iter()
+                .all(|node| matches!(node, CpuTermShape::Tagged("node", _)))
+        );
+    }
+
+    #[test]
+    fn detected_entries_reject_inconsistent_coordinates() {
+        let entry = SysfsCpuEntry {
+            logical: 0,
+            processor: 0,
+            core: 0,
+            node: None,
+        };
+        assert!(CpuTopology::from_sysfs_entries(&[entry, entry], 0).is_none());
+        let other = SysfsCpuEntry {
+            logical: 1,
+            processor: 1,
+            node: Some(0),
+            ..entry
+        };
+        assert!(CpuTopology::from_sysfs_entries(&[entry, other], 1).is_none());
+    }
+
+    #[test]
+    fn sysfs_scans_configured_cpus_and_checks_online_coverage() {
+        let root = tempfile::tempdir().unwrap();
+        let cpu = root.path().join("cpu");
+        let first = cpu.join("cpu0/topology");
+        let unavailable = cpu.join("cpu1/topology");
+        let offline = cpu.join("cpu2/topology");
+        for path in [&first, &unavailable, &offline] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("physical_package_id"), "0").unwrap();
+        }
+        std::fs::write(cpu.join("online"), "0-1").unwrap();
+        std::fs::write(cpu.join("present"), "0-2").unwrap();
+        std::fs::write(first.join("core_id"), "0").unwrap();
+        std::fs::write(offline.join("core_id"), "2").unwrap();
+        let topology = detect_from_sysfs_root(root.path()).unwrap();
+        let logical: Vec<_> = topology
+            .coords()
+            .iter()
+            .map(|coord| coord.logical)
+            .collect();
+        assert_eq!(logical, [0, 2]);
+        std::fs::write(cpu.join("online"), "0-2").unwrap();
+        assert!(detect_from_sysfs_root(root.path()).is_none());
+        std::fs::write(cpu.join("online"), "0").unwrap();
+        std::fs::write(cpu.join("present"), "0").unwrap();
+        assert!(detect_from_sysfs_root(root.path()).is_none());
+    }
+
+    #[test]
+    fn external_topology_accepts_the_full_logical_id_domain() {
+        let elements = (0..=u16::MAX)
+            .map(|cpu| {
+                Term::Tuple(vec![
+                    Term::Atom(Atom::from_static("processor")),
+                    Term::Tuple(vec![
+                        Term::Atom(Atom::from_static("logical")),
+                        i32_to_term(i32::from(cpu)),
+                    ]),
+                ])
+            })
+            .collect();
+        let topology = validate_cpu_topology_term(&Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(topology.coords().len(), usize::from(u16::MAX) + 1);
+        assert_eq!(
+            topology.coords().last().unwrap().logical,
+            i32::from(u16::MAX)
+        );
+    }
 
     #[test]
     fn cpu_list_parses_ranges_and_deduplicates() {

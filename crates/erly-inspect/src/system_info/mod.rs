@@ -5,9 +5,9 @@
 //!
 //! Encodes each call as an Erlang term and decodes the typed reply.
 //! Pure functions over [`erly_etf::Term`]; no I/O, no connection
-//! management. To call a live node from Rust, use
-//! `erly-system-info-blocking` or `erly-system-info-tokio`, which drive
-//! this codec over a dist connection.
+//! management. To query a live node, use `system_info::blocking::SystemInfoClient`
+//! with the `blocking` feature or `system_info::tokio::SystemInfoTokioClient`
+//! with the `tokio` feature.
 //!
 //! ## Quick start
 //!
@@ -93,13 +93,6 @@
 //! specific field mismatches. `BadRpc` retains the peer's reason term
 //! verbatim without rebuilding its nested storage.
 //!
-//! ## Related crates
-//!
-//! - `erly-system-info-blocking` - blocking client that owns the dist
-//!   connection and drives this codec. Start here if you want to query a
-//!   live node.
-//! - `erly-system-info-tokio` - async tokio sibling.
-//!
 //! ## Runtime stance
 //!
 //! BIF codecs, `parse_cpu_list`, `CpuTopology::from_sysfs_entries`, and
@@ -108,7 +101,10 @@
 //! threads, and no logging. The optional host-discovery helpers
 //! ([`detect_cpu_topology`], [`detect_from_sysfs_root`], and
 //! [`detected_cpu_topology`]) read Linux sysfs files synchronously via
-//! `std::fs`.
+//! `std::fs`. Use [`detect_cpu_topology`] for a fresh local probe. To
+//! request a CPU information refresh from a live OTP node, call
+//! `client.system_info(SystemInfoKey::UpdateCpuInfo)`. Await the call when
+//! using the Tokio client.
 pub mod cpu_topology;
 mod decoding;
 mod encoding;
