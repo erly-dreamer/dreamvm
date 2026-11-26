@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = true
-description = "Sans-I/O BEAM trace events, TTB sessions, profiler decoders (cprof, eprof, fprof, msacc), cover, and instrument readers."
+description = "Sans-I/O codecs for BEAM trace events, profiler output (cprof, eprof, fprof, msacc), cover data, and allocator/carrier diagnostics, with synchronous file-based session and trace readers."
 
 [features]
 default = ["events"]

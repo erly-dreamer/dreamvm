@@ -50,9 +50,14 @@
 //!
 //! Two entry points cover the common cases:
 //!
-//! - **Strict** ([`open`]): returns a clean [`TtbSession`] or a typed
-//!   [`TtbError`]. Use when the recording is known-good and any
-//!   metadata-shape problem should fail fast.
+//! - **Strict** ([`open`]): validates the `.ti` metadata and returns
+//!   a typed [`TtbError`] when a sidecar fails to parse or name its
+//!   node. A missing trace file does not block the open, and orphan
+//!   and wrap issues stay recorded in the retained
+//!   [`SessionIntegrity`] report rather than rejecting it; corrupt
+//!   trace bytes surface when that trace is read
+//!   ([`TtbSession::read_node`]). Use when the recording is
+//!   known-good and any metadata-shape problem should fail fast.
 //! - **Best-effort** ([`open_best_effort`]): returns a [`TtbSession`]
 //!   holding only the readable nodes and attaches the full
 //!   [`SessionIntegrity`] report (including broken nodes) via

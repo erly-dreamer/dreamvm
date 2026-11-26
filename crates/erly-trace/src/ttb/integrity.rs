@@ -121,7 +121,8 @@ pub enum IntegrityIssue {
         path: PathBuf,
         source: Arc<TtbError>,
     },
-    /// The `.ti` file has no `node` config key.
+    /// The `.ti` file has no usable `node` config key: the key is
+    /// absent, or its value is not an atom.
     NodeKeyMissing { path: PathBuf },
     /// The per-node trace file is absent.
     TraceFileMissing { path: PathBuf },
@@ -181,9 +182,11 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<SessionIntegrity, TtbError> {
 }
 
 /// Quick plausibility check at the directory level. Returns `true`
-/// if the directory looks like a TTB session. False positives are
-/// bugs; false negatives on edge inputs are accepted. Returns
-/// `Result` because filesystem reads can fail. Does not call `open`.
+/// if the directory looks like a TTB session. Delegates to the
+/// [`inspect`] directory scan and reduces its report with
+/// [`SessionIntegrity::is_ttb_session`]. False positives are bugs;
+/// false negatives on edge inputs are accepted. Returns `Result`
+/// because filesystem reads can fail. Does not call `open`.
 pub fn probe(path: impl AsRef<Path>) -> Result<bool, TtbError> {
     Ok(inspect(path)?.is_ttb_session())
 }

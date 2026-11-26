@@ -1,6 +1,7 @@
-//! Sans-I/O BEAM trace events, TTB session readers, profiler decoders
-//! (`cprof`, `eprof`, `fprof`, `msacc`), coverage models (`cover`), and
-//! allocator/carrier diagnostics (`instrument`).
+//! Sans-I/O codecs for BEAM trace events, profiler output (`cprof`,
+//! `eprof`, `fprof`, `msacc`), coverage data (`cover`), and
+//! allocator/carrier diagnostics (`instrument`), plus synchronous
+//! file-system readers for TTB sessions and profiler/cover files.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

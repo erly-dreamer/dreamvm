@@ -36,7 +36,9 @@ pub enum TtbError {
     #[error("TTB metadata frame at offset {offset} has unrecognised shape: {detail}")]
     MetadataFrameShape { offset: usize, detail: String },
 
-    #[error("TTB metadata at {path:?} did not record a `node` key")]
+    #[error(
+        "TTB metadata at {path:?} has no usable `node` key (key absent, or its value is not an atom)"
+    )]
     NodeKeyMissing { path: PathBuf },
 
     #[error("trace decode for node `{node}`: {source}")]
