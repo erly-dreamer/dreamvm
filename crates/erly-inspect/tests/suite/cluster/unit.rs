@@ -2431,25 +2431,63 @@ mod session_companion_tests {
         }
     }
 
+    /// Extract each outgoing `rpc:call` the adapter recorded, in send
+    /// order: `(module, function, args)` from the
+    /// `{'$gen_call', _, {call, M, F, A, _}}` envelope.
+    fn sent_calls(sent: &[erly_dist::DistMessage]) -> Vec<(String, String, Vec<Term>)> {
+        sent.iter()
+            .filter_map(|msg| {
+                let erly_dist::DistMessage::RegSend { message, .. } = msg else {
+                    return None;
+                };
+                let Term::Tuple(envelope) = message else {
+                    return None;
+                };
+                let Term::Tuple(request) = &envelope[2] else {
+                    return None;
+                };
+                let (Term::Atom(m), Term::Atom(f)) = (&request[1], &request[2]) else {
+                    return None;
+                };
+                let args = match &request[3] {
+                    Term::List { elements, .. } => elements.clone(),
+                    Term::Nil => vec![],
+                    _ => return None,
+                };
+                Some((m.as_str().to_owned(), f.as_str().to_owned(), args))
+            })
+            .collect()
+    }
+
     /// code:which(erly_companion) -> `non_existing`: should surface
-    /// CompanionRequired.
+    /// CompanionRequired naming the missing module, and the sequence must
+    /// exit before the companion ETS call is ever sent.
     #[test]
     fn companion_not_found_surfaces_companion_required() {
         let mut rpc = test_rpc();
         // First reply: code:which -> non_existing
-        let (mut adapter, _sent) = MockAdapter::new(vec![atom_term("non_existing")]);
+        let (mut adapter, sent) = MockAdapter::new(vec![atom_term("non_existing")]);
         let mut session = Session::new(&mut rpc, &mut adapter);
 
         let table = EtsTableId::Name(Atom::known("my_table"));
         let err = session
             .ets_first_keys(table, 10, Duration::from_secs(1))
             .expect_err("should fail with CompanionRequired");
-        assert!(
-            matches!(
-                err,
-                SessionError::Cluster(ClusterError::CompanionRequired { .. })
-            ),
-            "got: {err:?}"
+        match err {
+            SessionError::Cluster(ClusterError::CompanionRequired { module }) => {
+                assert_eq!(module.as_str(), "erly_companion");
+            }
+            other => panic!("expected CompanionRequired, got {other:?}"),
+        }
+        // Only the companion probe was sent; the ETS call is short-circuited.
+        assert_eq!(
+            sent_calls(&sent.lock().expect("sent lock")),
+            vec![(
+                "code".to_owned(),
+                "which".to_owned(),
+                vec![Term::Atom(Atom::known("erly_companion"))]
+            )],
+            "a missing companion must stop the sequence after the probe"
         );
     }
 
@@ -2470,7 +2508,7 @@ mod session_companion_tests {
             tail: Box::new(Term::Nil),
         };
         let ets_reply = Term::Tuple(vec![atom_term("ok"), make_list(vec![atom_term("key1")])]);
-        let (mut adapter, _sent) = MockAdapter::new(vec![probe_reply, ets_reply]);
+        let (mut adapter, sent) = MockAdapter::new(vec![probe_reply, ets_reply]);
         let mut session = Session::new(&mut rpc, &mut adapter);
 
         let table = EtsTableId::Name(Atom::known("my_table"));
@@ -2479,6 +2517,24 @@ mod session_companion_tests {
             .expect("ets_first_keys");
         assert_eq!(keys.len(), 1);
         assert!(matches!(&keys[0], Term::Atom(a) if a.as_str() == "key1"));
+        // Both RPC legs must have gone out, in order, addressed to the
+        // companion probe and then the companion ETS verb.
+        assert_eq!(
+            sent_calls(&sent.lock().expect("sent lock")),
+            vec![
+                (
+                    "code".to_owned(),
+                    "which".to_owned(),
+                    vec![Term::Atom(Atom::known("erly_companion"))]
+                ),
+                (
+                    "erly_companion".to_owned(),
+                    "ets_first_keys".to_owned(),
+                    vec![Term::Atom(Atom::known("my_table")), Term::SmallInteger(10)]
+                ),
+            ],
+            "probe and companion call must be issued in order"
+        );
     }
 
     /// code:which -> `cover_compiled` atom: module is loaded under Cover.
@@ -2496,6 +2552,7 @@ mod session_companion_tests {
             .ets_first_keys(table, 5, Duration::from_secs(1))
             .expect("cover_compiled companion should be accepted");
         assert_eq!(keys.len(), 1);
+        assert!(matches!(&keys[0], Term::Atom(a) if a.as_str() == "k"));
     }
 
     /// code:which -> `{badrpc, {'EXIT', system_limit}}`: the remote `rex`
@@ -2589,11 +2646,27 @@ mod session_companion_tests {
                 Ok(())
             }
 
-            fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, Self::Error> {
-                let Some((delay, _)) = self.replies.front() else {
+            fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, Self::Error> {
+                let Some((delay, _)) = self.replies.front_mut() else {
+                    // Script exhausted: block for the requested slice like
+                    // the shared mock's idle branch, so the driver's poll
+                    // slices pace the wait until the deadline fires instead
+                    // of returning immediately in a spin loop.
+                    if !timeout.is_zero() {
+                        std::thread::sleep(timeout);
+                    }
                     return Ok(vec![]);
                 };
-                std::thread::sleep(*delay);
+                if *delay > timeout {
+                    if !timeout.is_zero() {
+                        std::thread::sleep(timeout);
+                    }
+                    *delay -= timeout;
+                    return Ok(vec![]);
+                }
+                if !delay.is_zero() {
+                    std::thread::sleep(*delay);
+                }
                 let (_, reply_term) = self.replies.pop_front().expect("front just observed");
                 let Some((alias_ref, from)) = self.pending_alias.take() else {
                     return Ok(vec![]);

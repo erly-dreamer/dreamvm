@@ -815,9 +815,21 @@ fn whereis_anywhere_returns_lexicographically_first_failure() {
 
     let result = fleet.whereis_anywhere(name, Duration::from_millis(25));
 
+    let Err(FleetError::BadReply { reason }) = &result else {
+        panic!("expected the lexicographically first peer's bad reply, got: {result:?}");
+    };
+    // Peer `..._a` scripted the malformed integer reply while peer `..._b`
+    // has no scripted reply and times out; matching the reason detail confirms
+    // the returned error carries `..._a`'s malformed integer reply.
     assert!(
-        matches!(result, Err(FleetError::BadReply { .. })),
-        "expected the lexicographically first peer's bad reply, got: {result:?}"
+        matches!(
+            reason,
+            ReplyParseError::UnexpectedShape {
+                context: "whereis reply",
+                got: TermDescription::Integer
+            }
+        ),
+        "expected the malformed integer reply from the lexically first peer, got: {reason:?}"
     );
 }
 

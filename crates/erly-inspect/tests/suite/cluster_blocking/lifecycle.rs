@@ -345,7 +345,8 @@ fn session_cluster_error_retains_call() {
     assert!(live_err.to_string().contains("during process_list"));
 }
 
-/// `SessionError::BadReply` retains the originating call.
+/// `SessionError::BadReply` retains the originating call and the typed
+/// parser reason.
 #[test]
 fn session_bad_reply_retains_call() {
     use erly_inspect::cluster::blocking::error::map_session_error;
@@ -358,15 +359,22 @@ fn session_bad_reply_retains_call() {
         },
     };
     let live_err = map_session_error(inner, "registered");
-    assert!(
-        matches!(
-            live_err,
-            ClusterClientError::Cluster {
-                call: "registered",
-                source: SessionError::BadReply { .. }
-            }
-        ),
-        "expected contextual BadReply, got {live_err:?}"
+    let ClusterClientError::Cluster {
+        call,
+        source: SessionError::BadReply { reason },
+    } = &live_err
+    else {
+        panic!("expected contextual BadReply, got {live_err:?}");
+    };
+    assert_eq!(*call, "registered");
+    // The mapper preserves the injected parser reason verbatim.
+    assert_eq!(
+        reason,
+        &ReplyParseError::UnexpectedShape {
+            context: "test reply",
+            got: TermDescription::Atom("unexpected".into()),
+        },
+        "mapped BadReply must retain the structured parser reason"
     );
     assert!(live_err.to_string().contains("during registered"));
 }
