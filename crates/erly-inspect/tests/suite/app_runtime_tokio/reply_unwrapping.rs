@@ -1,4 +1,7 @@
+use std::sync::{Arc, Mutex};
+
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_symbols::Atom;
 
@@ -36,8 +39,49 @@ fn proper_list(elems: Vec<Term>) -> Term {
 }
 
 fn build_live(replies: Vec<Term>) -> AppRuntimeClient<MockAsyncAdapter> {
-    let (adapter, _sent) = MockAsyncAdapter::new(replies);
-    AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    let (live, _sent) = build_live_with_sent(replies);
+    live
+}
+
+fn build_live_with_sent(
+    replies: Vec<Term>,
+) -> (
+    AppRuntimeClient<MockAsyncAdapter>,
+    Arc<Mutex<Vec<DistMessage>>>,
+) {
+    let (adapter, sent) = MockAsyncAdapter::new(replies);
+    let live = AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (live, sent)
+}
+
+/// Extract the sent `(module, function, args)` from a RegSend envelope.
+fn sent_call(msg: &DistMessage) -> (String, String, Term) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 4);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (
+        m.as_str().to_string(),
+        f.as_str().to_string(),
+        request[3].clone(),
+    )
 }
 
 fn build_failing_live() -> AppRuntimeClient<MockAsyncAdapter> {
@@ -81,6 +125,9 @@ async fn get_all_key_undefined_returns_none() {
 }
 
 /// `get_all_key` with `{ok, Keys}` returns `Some(AppKeys)`.
+///
+/// The explicit empty `env` entry must decode to `Some(vec![])`: presence of
+/// the key is distinct from absence (`None`), even when the proplist is empty.
 #[tokio::test]
 async fn get_all_key_ok_returns_some_app_keys() {
     let kv_list = proper_list(vec![
@@ -95,6 +142,11 @@ async fn get_all_key_ok_returns_some_app_keys() {
         .expect("get_all_key");
     let keys = result.expect("should be Some");
     assert_eq!(keys.vsn.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        keys.env,
+        Some(Vec::new()),
+        "explicit empty env stays present"
+    );
 }
 
 /// `get_key` with `undefined` returns `None`.
@@ -430,40 +482,66 @@ async fn permit_ok_flows_through_drive_loop() {
         .expect("permit");
 }
 
-/// `set_env` with a bare `ok` reply flows through the async drive loop.
+/// `set_env` with a bare `ok` reply flows through the async drive loop and
+/// sends `application:set_env([Config])` with the caller's config list.
 #[tokio::test]
 async fn set_env_ok_flows_through_drive_loop() {
-    let live = build_live(vec![atom_term("ok")]);
+    let (live, sent) = build_live_with_sent(vec![atom_term("ok")]);
     live.set_env(vec![]).await.expect("set_env");
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("application", "set_env"));
+    // `set_env(vec![])` sends `[[]]`: the config list is empty, wrapped as
+    // the single arity-1 argument.
+    assert_eq!(args, proper_list(vec![Term::Nil]));
 }
 
-/// `set_env_kv` with a bare `ok` reply flows through the async drive loop.
+/// `set_env_kv` with a bare `ok` reply flows through the async drive loop and
+/// sends `application:set_env(App, Key, Val)`.
 #[tokio::test]
 async fn set_env_kv_ok_flows_through_drive_loop() {
-    let live = build_live(vec![atom_term("ok")]);
+    let (live, sent) = build_live_with_sent(vec![atom_term("ok")]);
     live.set_env_kv(Atom::known("kernel"), Atom::known("k"), Term::Integer(1))
         .await
         .expect("set_env_kv");
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("application", "set_env"));
+    assert_eq!(
+        args,
+        proper_list(vec![atom_term("kernel"), atom_term("k"), Term::Integer(1)])
+    );
 }
 
-/// `unset_env` with a bare `ok` reply flows through the async drive loop.
+/// `unset_env` with a bare `ok` reply flows through the async drive loop and
+/// sends `application:unset_env(App, Key)`.
 #[tokio::test]
 async fn unset_env_ok_flows_through_drive_loop() {
-    let live = build_live(vec![atom_term("ok")]);
+    let (live, sent) = build_live_with_sent(vec![atom_term("ok")]);
     live.unset_env(Atom::known("kernel"), Atom::known("k"))
         .await
         .expect("unset_env");
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("application", "unset_env"));
+    assert_eq!(args, proper_list(vec![atom_term("kernel"), atom_term("k")]));
 }
 
 /// `set_env` with a non-`ok` reply surfaces `UnexpectedReply` -- the spec's
 /// return type is bare `ok`, so a value reply that is not `ok` (and not a
-/// badrpc envelope) has no documented shape.
+/// badrpc envelope) has no documented shape. The error retains the call
+/// label and the original reply term.
 #[tokio::test]
 async fn set_env_unexpected_reply_is_unexpected_reply() {
-    let live = build_live(vec![atom_term("not_ok")]);
+    let (live, _sent) = build_live_with_sent(vec![atom_term("not_ok")]);
     let err = live.set_env(vec![]).await.unwrap_err();
-    assert!(
-        matches!(err, AppRuntimeClientError::UnexpectedReply { .. }),
-        "expected UnexpectedReply, got {err:?}"
+    let AppRuntimeClientError::UnexpectedReply { call, term } = err else {
+        panic!("expected UnexpectedReply, got {err:?}");
+    };
+    assert_eq!(call, "application:set_env");
+    assert_eq!(
+        *term,
+        atom_term("not_ok"),
+        "original reply term is retained"
     );
 }

@@ -1013,7 +1013,7 @@ mod tests {
         assert_binary_allocation(&callback.args, allocation);
     }
 
-    // ---- decode_integer_or_infinity BigInt arm (F-0003) ----
+    // ---- decode_integer_or_infinity BigInt arm ----
 
     #[test]
     fn decode_integer_or_infinity_bigint_3_billion_decodes() {
@@ -1043,7 +1043,7 @@ mod tests {
         );
     }
 
-    // ---- parse_loaded_applications_reply (F-0004) ----
+    // ---- parse_loaded_applications_reply ----
 
     #[test]
     fn loaded_applications_decodes_entry() {

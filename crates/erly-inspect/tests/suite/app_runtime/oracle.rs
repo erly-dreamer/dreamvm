@@ -21,10 +21,6 @@ struct Oracle {
 struct Entry {
     description: String,
     bif: String,
-    /// Provenance: the atom arg passed to the BIF. Not used by assertions
-    /// (values are pinned against the known oracle_app spec).
-    #[allow(dead_code)]
-    call_arg: String,
     reply_hex: String,
 }
 

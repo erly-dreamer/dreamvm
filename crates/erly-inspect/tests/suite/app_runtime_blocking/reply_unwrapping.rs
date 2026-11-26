@@ -49,6 +49,9 @@ fn get_all_key_undefined_returns_none() {
 }
 
 /// `{ok, Value}` envelope flows through the drive loop and surfaces as `Some(_)`.
+///
+/// The explicit empty `env` entry must decode to `Some(vec![])`: presence of
+/// the key is distinct from absence (`None`), even when the proplist is empty.
 #[test]
 fn get_all_key_ok_returns_some_app_keys() {
     let kv_list = proper_list(vec![
@@ -60,6 +63,11 @@ fn get_all_key_ok_returns_some_app_keys() {
     let result = live.get_all_key(atom("myapp")).expect("get_all_key");
     let keys = result.expect("should be Some");
     assert_eq!(keys.vsn.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        keys.env,
+        Some(Vec::new()),
+        "explicit empty env stays present"
+    );
 }
 
 // ---------------------------------------------------------------------------
