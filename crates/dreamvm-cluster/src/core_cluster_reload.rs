@@ -140,7 +140,8 @@ pub enum CoreSlotStatus {
 /// Tunable configuration for [`CoreClusterReload`].
 #[derive(Debug, Clone)]
 pub struct CoreClusterReloadConfig {
-    /// Bounded-prepare self-abort timeout for `Prepared` participants.
+    /// Time allowed to collect votes or wait for the coordinator's decision.
+    /// A deadline the monotonic clock cannot represent expires immediately.
     pub prepare_timeout: Duration,
 }
 
@@ -245,7 +246,7 @@ pub enum CoreClusterReloadAction {
         /// Upgrade or downgrade direction.
         direction: CoreCodeChangeDirection,
     },
-    /// Re-promote the prior generation (`old -> curr`) on rollback commit.
+    /// Reload the prior generation's bytecode on rollback commit.
     RollbackCommit {
         /// Module to revert.
         module: String,
@@ -256,6 +257,8 @@ pub enum CoreClusterReloadAction {
     Rollback {
         /// Aborted update id.
         update_id: CoreUpdateId,
+        /// Rejecting participant and its reason, when a negative vote caused the rollback.
+        rejection: Option<(String, String)>,
     },
     /// Loud failure when a rollback prepare finds no `old` generation or is pinned.
     ReverseMigrationFailed {
@@ -1005,15 +1008,16 @@ enum Phase {
         kind: CoordKind,
         expected: HashSet<String>,
         votes_yes: HashSet<String>,
+        deadline: Instant,
     },
     Prepared {
         update_id: CoreUpdateId,
         staged: Staged,
-        deadline: Option<Instant>,
+        deadline: Instant,
     },
 }
 
-/// Pure sans-IO 2PC cluster reload state machine backed by
+/// Pure sans-I/O 2PC cluster reload state machine backed by
 /// [`dreamvm_core_code::beam_loader::load_beam_module`] for prepare-time validation.
 pub struct CoreClusterReload {
     local_node: String,
@@ -1050,7 +1054,7 @@ impl CoreClusterReload {
         }
     }
 
-    /// Initiates a forward cluster-wide hot reload as coordinator.
+    /// Initiates a forward cluster-wide hot reload as coordinator at `now`.
     ///
     /// # Errors
     ///
@@ -1064,6 +1068,7 @@ impl CoreClusterReload {
         bytecode: Vec<u8>,
         migration_fn: Option<String>,
         expected: Vec<String>,
+        now: Instant,
     ) -> Result<Vec<CoreClusterReloadAction>, CoreClusterReloadError> {
         if let Some(in_flight) = self.in_flight_id() {
             return Err(CoreClusterReloadError::AlreadyInFlight(in_flight));
@@ -1088,10 +1093,10 @@ impl CoreClusterReload {
                 migration_fn,
             },
         };
-        Ok(self.begin_coordinating(update_id, CoordKind::Forward, expected, prepare))
+        Ok(self.begin_coordinating(update_id, CoordKind::Forward, expected, prepare, now))
     }
 
-    /// Initiates a reverse-2PC rollback across the cluster as coordinator.
+    /// Initiates a reverse-2PC rollback across the cluster as coordinator at `now`.
     ///
     /// # Errors
     ///
@@ -1103,6 +1108,7 @@ impl CoreClusterReload {
         module: impl Into<String>,
         migration_fn: Option<String>,
         expected: Vec<String>,
+        now: Instant,
     ) -> Result<Vec<CoreClusterReloadAction>, CoreClusterReloadError> {
         if let Some(in_flight) = self.in_flight_id() {
             return Err(CoreClusterReloadError::AlreadyInFlight(in_flight));
@@ -1120,7 +1126,7 @@ impl CoreClusterReload {
                 migration_fn,
             },
         };
-        Ok(self.begin_coordinating(update_id, CoordKind::Rollback, expected, prepare))
+        Ok(self.begin_coordinating(update_id, CoordKind::Rollback, expected, prepare, now))
     }
 
     /// Processes an inbound [`CoreClusterReloadMsg`] authenticated as sent by `from_node`.
@@ -1153,7 +1159,7 @@ impl CoreClusterReload {
                 if replier != from_node {
                     Vec::new()
                 } else {
-                    self.on_vote(update_id, from_node, None)
+                    self.on_vote(update_id, from_node, None, now)
                 }
             }
             CoreClusterReloadMsg::VoteNo {
@@ -1164,7 +1170,7 @@ impl CoreClusterReload {
                 if replier != from_node {
                     Vec::new()
                 } else {
-                    self.on_vote(update_id, from_node, Some(reason))
+                    self.on_vote(update_id, from_node, Some(reason), now)
                 }
             }
             CoreClusterReloadMsg::Commit { update_id } => self.on_commit(update_id, from_node),
@@ -1247,7 +1253,7 @@ impl CoreClusterReload {
                 self.phase = Phase::Prepared {
                     update_id,
                     staged,
-                    deadline: now.checked_add(self.config.prepare_timeout),
+                    deadline: self.prepare_deadline(now),
                 };
                 vec![self.reply_yes(update_id, coordinator_node)]
             }
@@ -1304,7 +1310,7 @@ impl CoreClusterReload {
         self.phase = Phase::Prepared {
             update_id,
             staged,
-            deadline: now.checked_add(self.config.prepare_timeout),
+            deadline: self.prepare_deadline(now),
         };
         vec![self.reply_yes(update_id, coordinator_node)]
     }
@@ -1314,12 +1320,14 @@ impl CoreClusterReload {
         update_id: CoreUpdateId,
         replier: &str,
         no_reason: Option<String>,
+        now: Instant,
     ) -> Vec<CoreClusterReloadAction> {
         let Phase::Coordinating {
             update_id: coord_id,
             kind,
             expected,
             votes_yes,
+            deadline,
         } = &mut self.phase
         else {
             return Vec::new();
@@ -1327,15 +1335,12 @@ impl CoreClusterReload {
         if *coord_id != update_id || !expected.contains(replier) {
             return Vec::new();
         }
+        if now >= *deadline {
+            return self.abort_coordinating(update_id, None);
+        }
         let kind = *kind;
-        if let Some(_reason) = no_reason {
-            self.phase = Phase::Idle;
-            return vec![
-                CoreClusterReloadAction::Broadcast {
-                    msg: CoreClusterReloadMsg::Abort { update_id },
-                },
-                CoreClusterReloadAction::Rollback { update_id },
-            ];
+        if let Some(reason) = no_reason {
+            return self.abort_coordinating(update_id, Some((replier.to_owned(), reason)));
         }
 
         votes_yes.insert(replier.to_owned());
@@ -1465,13 +1470,19 @@ impl CoreClusterReload {
                 ..
             } if *id == update_id && staged.coordinator == coordinator_node => {
                 self.phase = Phase::Idle;
-                vec![CoreClusterReloadAction::Rollback { update_id }]
+                vec![CoreClusterReloadAction::Rollback {
+                    update_id,
+                    rejection: None,
+                }]
             }
             Phase::Coordinating { update_id: id, .. }
                 if *id == update_id && self.local_node == coordinator_node =>
             {
                 self.phase = Phase::Idle;
-                vec![CoreClusterReloadAction::Rollback { update_id }]
+                vec![CoreClusterReloadAction::Rollback {
+                    update_id,
+                    rejection: None,
+                }]
             }
             _ => Vec::new(),
         }
@@ -1488,13 +1499,7 @@ impl CoreClusterReload {
             } => {
                 let update_id = *update_id;
                 if expected.contains(down_node) {
-                    self.phase = Phase::Idle;
-                    vec![
-                        CoreClusterReloadAction::Broadcast {
-                            msg: CoreClusterReloadMsg::Abort { update_id },
-                        },
-                        CoreClusterReloadAction::Rollback { update_id },
-                    ]
+                    self.abort_coordinating(update_id, None)
                 } else {
                     Vec::new()
                 }
@@ -1507,7 +1512,10 @@ impl CoreClusterReload {
                     let coordinator = staged.coordinator.clone();
                     self.record_aborted_locally(update_id, coordinator);
                     self.phase = Phase::Idle;
-                    vec![CoreClusterReloadAction::Rollback { update_id }]
+                    vec![CoreClusterReloadAction::Rollback {
+                        update_id,
+                        rejection: None,
+                    }]
                 } else {
                     Vec::new()
                 }
@@ -1516,20 +1524,33 @@ impl CoreClusterReload {
         }
     }
 
-    /// Advances monotonic time and fires bounded-prepare self-abort if expired.
+    /// Advances monotonic time and aborts an expired vote or decision wait.
+    /// Drivers call this while a transaction is active, even without incoming messages.
     pub fn tick(&mut self, now: Instant) -> Vec<CoreClusterReloadAction> {
+        if let Phase::Coordinating {
+            update_id,
+            deadline,
+            ..
+        } = &self.phase
+            && now >= *deadline
+        {
+            return self.abort_coordinating(*update_id, None);
+        }
         if let Phase::Prepared {
             update_id,
             staged,
             deadline,
         } = &self.phase
-            && deadline.is_some_and(|dl| now >= dl)
+            && now >= *deadline
         {
             let update_id = *update_id;
             let coordinator = staged.coordinator.clone();
             self.record_aborted_locally(update_id, coordinator);
             self.phase = Phase::Idle;
-            return vec![CoreClusterReloadAction::Rollback { update_id }];
+            return vec![CoreClusterReloadAction::Rollback {
+                update_id,
+                rejection: None,
+            }];
         }
         Vec::new()
     }
@@ -1541,12 +1562,34 @@ impl CoreClusterReload {
         self.aborted_locally.push((update_id, coordinator));
     }
 
+    fn prepare_deadline(&self, now: Instant) -> Instant {
+        now.checked_add(self.config.prepare_timeout).unwrap_or(now)
+    }
+
+    fn abort_coordinating(
+        &mut self,
+        update_id: CoreUpdateId,
+        rejection: Option<(String, String)>,
+    ) -> Vec<CoreClusterReloadAction> {
+        self.phase = Phase::Idle;
+        vec![
+            CoreClusterReloadAction::Broadcast {
+                msg: CoreClusterReloadMsg::Abort { update_id },
+            },
+            CoreClusterReloadAction::Rollback {
+                update_id,
+                rejection,
+            },
+        ]
+    }
+
     fn begin_coordinating(
         &mut self,
         update_id: CoreUpdateId,
         kind: CoordKind,
         expected: Vec<String>,
         prepare: CoreClusterReloadAction,
+        now: Instant,
     ) -> Vec<CoreClusterReloadAction> {
         let expected: HashSet<String> = expected.into_iter().collect();
         if expected.is_empty() {
@@ -1562,6 +1605,7 @@ impl CoreClusterReload {
             kind,
             expected,
             votes_yes: HashSet::new(),
+            deadline: self.prepare_deadline(now),
         };
         vec![prepare]
     }
@@ -2042,9 +2086,10 @@ impl CoreClusterNode {
     /// [`CoreClusterReloadAction::RollbackCommit`] against [`CodeServer`],
     /// running `on_load_runner` during `Commit` staging.
     ///
-    /// On `RollbackCommit`, re-promotes `old -> curr` and discards the
-    /// rolled-back `curr` generation so `old` becomes `None` (matching OTP
-    /// `code_server` rollback semantics).
+    /// On `RollbackCommit`, purges `old` and reloads its saved bytecode as a fresh
+    /// generation. A successful reload retires the rolled-back generation too.
+    /// If reloading fails, the current generation stays active and the old slot
+    /// has already been purged.
     ///
     /// # Errors
     ///
@@ -2077,8 +2122,7 @@ impl CoreClusterNode {
                     return Err(CoreCodeLoadError::PurgeBlockedByCanary(module.clone()));
                 }
                 let prev_curr_epoch = self.code_server.module_epoch_of(mod_atom);
-                // Re-promote `old` (`v1`) to `curr` and retire the rolled-back `curr`
-                // (`v2`) so `old` becomes `None` (no leftover `v2` in `old`!).
+                // The code server loads the saved bytes as a fresh generation.
                 let _ = self.code_server.purge(mod_atom, |_| 0);
                 let restored = load_beam_bytes(&mut self.code_server, &self.atoms, &old_bytes)?;
                 let _ = self.code_server.purge(mod_atom, |_| 0);
@@ -2205,6 +2249,7 @@ mod tests {
                 v2.clone(),
                 Some("code_change".to_owned()),
                 expected,
+                now,
             )
             .expect("submit");
         let CoreClusterReloadAction::Broadcast { msg: prepare_msg } = &coord_actions[0] else {
@@ -2325,6 +2370,7 @@ mod tests {
                     "n2@host".to_owned(),
                     "n3@host".to_owned(),
                 ],
+                now,
             )
             .unwrap();
         let CoreClusterReloadAction::Broadcast { msg: prepare } = &coord_actions[0] else {
@@ -2370,8 +2416,8 @@ mod tests {
                 CoreClusterReloadAction::Broadcast {
                     msg: CoreClusterReloadMsg::Abort { update_id: 10 }
                 },
-                CoreClusterReloadAction::Rollback { update_id: 10 }
-            ]
+                CoreClusterReloadAction::Rollback { update_id: 10, rejection: Some((node, reason)) }
+            ] if node == "n3@host" && reason == "not_purged"
         ));
         assert!(coord.is_idle());
 
@@ -2380,7 +2426,10 @@ mod tests {
             let rb = node.on_message(abort_msg.clone(), "n1@host", now);
             assert_eq!(
                 rb,
-                vec![CoreClusterReloadAction::Rollback { update_id: 10 }]
+                vec![CoreClusterReloadAction::Rollback {
+                    update_id: 10,
+                    rejection: None
+                }]
             );
             assert!(node.machine.is_idle());
         }
@@ -2407,6 +2456,7 @@ mod tests {
                 v2,
                 None,
                 vec!["n2@host".to_owned(), "n3@host".to_owned()],
+                now,
             )
             .unwrap();
         let CoreClusterReloadAction::Broadcast { msg: prepare } = &coord_actions[0] else {
@@ -2432,7 +2482,10 @@ mod tests {
                 CoreClusterReloadAction::Broadcast {
                     msg: CoreClusterReloadMsg::Abort { update_id: 20 }
                 },
-                CoreClusterReloadAction::Rollback { update_id: 20 }
+                CoreClusterReloadAction::Rollback {
+                    update_id: 20,
+                    rejection: None
+                }
             ]
         ));
         assert!(coord.is_idle());
@@ -2441,7 +2494,10 @@ mod tests {
         let p_down = n2.machine.on_nodedown("n1@host");
         assert_eq!(
             p_down,
-            vec![CoreClusterReloadAction::Rollback { update_id: 20 }]
+            vec![CoreClusterReloadAction::Rollback {
+                update_id: 20,
+                rejection: None
+            }]
         );
         assert!(n2.machine.is_idle());
         assert_eq!(n2.canary_epoch_snapshot(mod_name), n2_before);
@@ -2459,7 +2515,7 @@ mod tests {
     }
 
     #[test]
-    fn reverse_2pc_rollback_re_promotes_v1_into_curr() {
+    fn reverse_2pc_rollback_loads_v1_as_a_fresh_generation() {
         let now = Instant::now();
         let mod_name = "delete_reload_target";
         let v1 = v1_bytes();
@@ -2467,6 +2523,7 @@ mod tests {
 
         let mut node = CoreClusterNode::new("n1@host", CoreClusterReloadConfig::default());
         let m1 = node.load_local_beam(&v1).unwrap();
+        let v1_id = node.code_server.active_id_of(m1.name_atom).unwrap();
         let m2 = node.load_local_beam(&v2).unwrap();
         assert_ne!(m1.md5, m2.md5);
 
@@ -2477,6 +2534,7 @@ mod tests {
                 mod_name,
                 Some("code_change".to_owned()),
                 vec!["n1@host".to_owned()],
+                now,
             )
             .unwrap();
         let CoreClusterReloadAction::Broadcast { msg: rb_prep } = &prep_actions[0] else {
@@ -2495,6 +2553,7 @@ mod tests {
         let restored = node.apply_action(&apply_actions[0]).unwrap().unwrap();
         assert_eq!(restored.md5, m1.md5, "rollback must restore v1 into curr");
         let mod_atom = lookup_existing_atom(&node.atoms, mod_name).unwrap();
+        assert_ne!(node.code_server.active_id_of(mod_atom).unwrap(), v1_id);
         assert!(
             node.code_server.get_old(mod_atom).is_none(),
             "rollback must discard rolled-back v2 and leave old == None"
@@ -2502,7 +2561,7 @@ mod tests {
 
         // A second rollback with no prior generation fails loud (`ReverseMigrationFailed` + `VoteNo`).
         let prep2 = coord
-            .submit_rollback(31, mod_name, None, vec!["n1@host".to_owned()])
+            .submit_rollback(31, mod_name, None, vec!["n1@host".to_owned()], now)
             .unwrap();
         let CoreClusterReloadAction::Broadcast { msg: rb_prep2 } = &prep2[0] else {
             panic!("expected RollbackPrepare");
@@ -2522,7 +2581,7 @@ mod tests {
         // And an immediate forward reload `v1 -> v2` after rollback succeeds without needing purge!
         let mut coord_fwd = CoreClusterReload::new("n1@host", CoreClusterReloadConfig::default());
         let fwd_actions = coord_fwd
-            .submit(32, mod_name, v2, None, vec!["n1@host".to_owned()])
+            .submit(32, mod_name, v2, None, vec!["n1@host".to_owned()], now)
             .unwrap();
         let CoreClusterReloadAction::Broadcast { msg: fwd_prep } = &fwd_actions[0] else {
             panic!("expected Prepare");
@@ -2574,6 +2633,7 @@ mod tests {
                 v1.clone(),
                 None,
                 vec!["n2@host".to_owned()],
+                now,
             )
             .unwrap();
         let good = CoreClusterReloadMsg::Prepare {
@@ -2603,7 +2663,10 @@ mod tests {
         let expired = part.machine.tick(now + Duration::from_secs(5));
         assert_eq!(
             expired,
-            vec![CoreClusterReloadAction::Rollback { update_id: 41 }]
+            vec![CoreClusterReloadAction::Rollback {
+                update_id: 41,
+                rejection: None
+            }]
         );
         assert!(part.machine.is_idle());
 
@@ -2809,5 +2872,42 @@ mod tests {
         );
         let restored = node.apply_action(&rb_commit[0]).unwrap().unwrap();
         assert_eq!(restored.md5, m1.md5);
+    }
+    #[test]
+    fn coordinator_times_out_when_a_peer_never_votes() {
+        let timeout = Duration::from_secs(5);
+        let mut machine = CoreClusterReload::new(
+            "n1@host",
+            CoreClusterReloadConfig {
+                prepare_timeout: timeout,
+            },
+        );
+        let now = Instant::now() + 2 * timeout;
+        let expected = vec!["n2@host".to_owned()];
+        machine
+            .submit_rollback(1, "module", None, expected.clone(), now)
+            .unwrap();
+        assert!(
+            machine
+                .tick(now + timeout - Duration::from_millis(1))
+                .is_empty()
+        );
+        assert_eq!(
+            machine.tick(now + timeout),
+            vec![
+                CoreClusterReloadAction::Broadcast {
+                    msg: CoreClusterReloadMsg::Abort { update_id: 1 }
+                },
+                CoreClusterReloadAction::Rollback {
+                    update_id: 1,
+                    rejection: None
+                },
+            ]
+        );
+        assert!(
+            machine
+                .submit_rollback(2, "module", None, expected, now + timeout)
+                .is_ok()
+        );
     }
 }
