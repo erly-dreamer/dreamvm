@@ -7,6 +7,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
     ActivationSemaphore, ArbiterActivationResult, ArbiterShard, BranchId, BranchMeta, BranchRecord,
@@ -208,6 +209,7 @@ pub struct ClusterGrainCoordinator {
     // Latest send time and, while its round can renew the lease, its local view.
     // Read and write under the ring lock so a round cannot cross publication.
     lease_round: Mutex<Option<(u64, Option<u32>)>>,
+    lease_ttl_ms: AtomicU64,
     directory: Arc<GrainDirectory>,
     quorum: Arc<QuorumLease>,
     semaphore: Arc<ActivationSemaphore>,
@@ -269,6 +271,9 @@ impl ClusterGrainCoordinator {
             configured_voters: voters,
             ring: Mutex::new(initial_ring),
             lease_round: Mutex::new(None),
+            lease_ttl_ms: AtomicU64::new(
+                u64::try_from(DEFAULT_LEASE_TTL.as_millis()).unwrap_or(u64::MAX),
+            ),
             directory,
             quorum,
             semaphore,
@@ -295,6 +300,19 @@ impl ClusterGrainCoordinator {
     #[must_use]
     pub fn quorum(&self) -> &Arc<QuorumLease> {
         &self.quorum
+    }
+
+    /// Configured quorum lease TTL used to detect expired leases on
+    /// `PartitionPolicy::Availability` turns. Defaults to [`DEFAULT_LEASE_TTL`].
+    #[must_use]
+    pub fn lease_ttl(&self) -> Duration {
+        Duration::from_millis(self.lease_ttl_ms.load(Ordering::Acquire))
+    }
+
+    /// Configure the quorum lease TTL used by `PartitionPolicy::Availability` turn admission.
+    pub fn set_lease_ttl(&self, lease_ttl: Duration) {
+        let ttl_ms = u64::try_from(lease_ttl.as_millis()).unwrap_or(u64::MAX);
+        self.lease_ttl_ms.store(ttl_ms, Ordering::Release);
     }
 
     /// Shared [`ActivationSemaphore`].
@@ -472,7 +490,7 @@ impl ClusterGrainCoordinator {
                 Ok(TurnExecutionMode::Primary)
             }
             PartitionPolicy::Availability => {
-                if self.quorum.is_lease_valid(DEFAULT_LEASE_TTL, now_ms) {
+                if self.quorum.is_lease_valid(self.lease_ttl(), now_ms) {
                     return Ok(TurnExecutionMode::Primary);
                 }
                 let mut branches = self

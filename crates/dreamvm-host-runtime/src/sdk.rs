@@ -10687,8 +10687,8 @@ impl Vm {
             }
         }
 
-        #[cfg(all(feature = "beam-core", feature = "grains"))]
-        crate::grain_host::GrainHost::shutdown_beam_grains_if_present(
+        #[cfg(feature = "grains")]
+        crate::grain_host::GrainHost::shutdown_grains_if_present(
             &self.node.core,
             graceful,
             self.node.shutdown_track.drain_timeout,

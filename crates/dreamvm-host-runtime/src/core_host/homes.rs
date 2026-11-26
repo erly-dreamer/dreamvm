@@ -8127,6 +8127,14 @@ impl CoreVm {
     }
 
     fn shutdown_inner(&mut self, wait_idle: bool) -> CoreShutdownOutcome {
+        #[cfg(feature = "grains")]
+        if !self.node.inner.stopped.load(Ordering::Acquire) {
+            crate::grain_host::GrainHost::shutdown_grains_if_present(
+                &self.node,
+                wait_idle,
+                self.drain_timeout,
+            );
+        }
         let drain = wait_idle.then_some(self.drain_timeout);
         self.node.inner.shutdown(drain)
     }

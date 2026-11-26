@@ -617,6 +617,16 @@ impl Default for CoreVm {
     }
 }
 
+impl Drop for CoreVm {
+    fn drop(&mut self) {
+        if let CoreClusterBackend::Multi(pool) = &mut self.cluster {
+            pool.shutdown_and_join();
+        }
+        #[cfg(feature = "grains")]
+        crate::grain_host::GrainHost::shutdown_standalone_for_atoms(Arc::as_ptr(&self.atoms), None);
+    }
+}
+
 /// Why an expected `(module, function, arity)` export failed verification against [`CoreVm`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreBeamExportMismatch {
@@ -1510,6 +1520,8 @@ impl CoreVm {
                 }
             }
         }
+        #[cfg(feature = "grains")]
+        crate::grain_host::GrainHost::shutdown_standalone_for_atoms(Arc::as_ptr(&self.atoms), None);
         self.shared_cs.resources.fence_all_native_callables();
         self.drain_resource_finalizers();
         let _ = self.shared_cs.resources.drain_finalizers();

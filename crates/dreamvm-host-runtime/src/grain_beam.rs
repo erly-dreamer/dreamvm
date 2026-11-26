@@ -381,6 +381,41 @@ impl BeamGrainState {
         }
     }
 
+    pub(crate) fn clear_all_registrations(&self) {
+        self.residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.worker_pools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.actors_by_pid
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.actors_by_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.stubs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.pending_rewrites
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.filesystem_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     pub(crate) fn get_type(&self, grain_type: &Atom) -> Option<BeamGrainType> {
         self.types
             .lock()
@@ -1332,6 +1367,9 @@ impl GrainHost {
             .residents
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.is_stopped() {
+            return Err(GrainError::GrainNotFound);
+        }
         if let Some(existing) = residents.get(key) {
             if dir.is_alive(existing.pid) && !existing.zombie_killed.load(Ordering::Acquire) {
                 let cell = existing.cell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2143,6 +2181,7 @@ fn impl_bif_register_type<'call>(
                 store,
             },
         );
+    host.sync_cluster_lease_ttl();
     env.ret_atom_str("ok")
 }
 

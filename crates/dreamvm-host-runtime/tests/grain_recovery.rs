@@ -158,3 +158,195 @@ fn reminder_dispatch_replaces_cached_peer_residence() {
         "original:OneShot { due_epoch_ms: 1 }:1:[42]|",
     );
 }
+
+#[cfg(feature = "tokio")]
+struct AsyncWalGrain;
+
+#[cfg(feature = "tokio")]
+impl dreamvm_host_runtime::grain_host::GrainSpec for AsyncWalGrain {
+    const GRAIN_TYPE: &'static str = "async_wal_shutdown";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+    type Key = String;
+    type State = u64;
+    type Call = u64;
+    type Reply = u64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> u64 {
+        0
+    }
+
+    async fn handle_call(
+        delta: u64,
+        ctx: &dreamvm_host_runtime::grain_host::GrainCtx<Self>,
+    ) -> Result<u64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_stop_breaks_grain_host_cycle_and_releases_wal_store() {
+    use dreamvm_core_actor::grain::FsWalGrainStore;
+    use dreamvm_host_runtime::sdk::{ShutdownOutcome, Vm, VmConfig};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn GrainStorageAdapter> =
+        Arc::new(FsWalGrainStore::open(tmp.path()).expect("open initial FsWalGrainStore"));
+
+    let vm = Vm::start(VmConfig::new()).await.expect("start vm");
+    let host_weak = Arc::downgrade(&vm.node().grain_host());
+    vm.node()
+        .register_grain::<AsyncWalGrain>(Arc::clone(&store))
+        .expect("register async grain");
+    vm.node()
+        .register_sync_grain::<ReminderGrain>(Arc::clone(&store))
+        .expect("register sync grain");
+
+    let async_ref = vm.node().grain::<AsyncWalGrain>("acct-1");
+    assert_eq!(async_ref.call(7).await.expect("async call"), 7);
+    let sync_ref = vm
+        .node()
+        .sync_grain::<ReminderGrain>("acct-2")
+        .expect("sync grain ref");
+    assert_eq!(
+        sync_ref
+            .call_blocking(true, Duration::from_secs(1))
+            .expect("sync call"),
+        ""
+    );
+    drop(async_ref);
+    drop(sync_ref);
+
+    assert!(
+        Arc::strong_count(&store) > 1,
+        "running VM grain host must hold store references"
+    );
+
+    assert_eq!(vm.stop().await.expect("stop vm"), ShutdownOutcome::Drained);
+    assert_eq!(
+        Arc::strong_count(&store),
+        1,
+        "stopping and dropping VM must release every grain host store reference"
+    );
+    assert!(
+        host_weak.upgrade().is_none(),
+        "GrainHost must drop cleanly without a CoreNodeInner or resident Arc cycle"
+    );
+
+    drop(store);
+    let reopened = FsWalGrainStore::open(tmp.path()).expect("reopen FsWalGrainStore after vm stop");
+    drop(reopened);
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn current_thread_vm_stop_and_drop_release_wal_store() {
+    use dreamvm_core_actor::grain::FsWalGrainStore;
+    use dreamvm_host_runtime::sdk::{ShutdownOutcome, Vm, VmConfig};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Graceful `vm.stop().await` from a `current_thread` Tokio runtime.
+    let store1: Arc<dyn GrainStorageAdapter> =
+        Arc::new(FsWalGrainStore::open(tmp.path()).expect("open initial FsWalGrainStore"));
+    let vm1 = Vm::start(VmConfig::new()).await.expect("start vm1");
+    let host_weak1 = Arc::downgrade(&vm1.node().grain_host());
+    vm1.node()
+        .register_grain::<AsyncWalGrain>(Arc::clone(&store1))
+        .expect("register async grain");
+    assert_eq!(
+        vm1.node()
+            .grain::<AsyncWalGrain>("ct-stop")
+            .call(11)
+            .await
+            .expect("call vm1"),
+        11
+    );
+    assert_eq!(
+        vm1.stop().await.expect("stop vm1"),
+        ShutdownOutcome::Drained
+    );
+    assert_eq!(Arc::strong_count(&store1), 1);
+    assert!(host_weak1.upgrade().is_none());
+    drop(store1);
+
+    // 2. Reopen immediately, then `drop(vm2)` without calling `.stop().await`.
+    let store2: Arc<dyn GrainStorageAdapter> =
+        Arc::new(FsWalGrainStore::open(tmp.path()).expect("reopen after current_thread stop"));
+    let vm2 = Vm::start(VmConfig::new()).await.expect("start vm2");
+    let host_weak2 = Arc::downgrade(&vm2.node().grain_host());
+    vm2.node()
+        .register_grain::<AsyncWalGrain>(Arc::clone(&store2))
+        .expect("register async grain");
+    assert_eq!(
+        vm2.node()
+            .grain::<AsyncWalGrain>("ct-drop")
+            .call(22)
+            .await
+            .expect("call vm2"),
+        22
+    );
+    drop(vm2);
+    assert_eq!(Arc::strong_count(&store2), 1);
+    assert!(host_weak2.upgrade().is_none());
+    drop(store2);
+
+    let reopened = FsWalGrainStore::open(tmp.path())
+        .expect("reopen FsWalGrainStore after current_thread drop");
+    drop(reopened);
+}
+
+#[cfg(feature = "beam-core")]
+#[test]
+fn dropping_standalone_core_vm_releases_wal_store() {
+    use dreamvm_core_actor::grain::FsWalGrainStore;
+    use dreamvm_host_runtime::core_vm::CoreVm;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn GrainStorageAdapter> =
+        Arc::new(FsWalGrainStore::open(tmp.path()).expect("open initial FsWalGrainStore"));
+
+    let vm = CoreVm::new();
+    let host = vm.grain_host();
+    let host_weak = Arc::downgrade(&host);
+    host.register_sync_grain::<ReminderGrain>(Arc::clone(&store))
+        .expect("register sync grain on CoreVm");
+    let grain = host
+        .sync_grain::<ReminderGrain>("standalone-drop")
+        .expect("sync grain ref");
+    assert_eq!(
+        grain
+            .call_blocking(true, Duration::from_secs(1))
+            .expect("sync call"),
+        ""
+    );
+    drop(grain);
+    drop(host);
+
+    assert!(
+        Arc::strong_count(&store) > 1,
+        "standalone CoreVm grain host must retain store before drop"
+    );
+
+    // Drop CoreVm without calling `.stop()` — Drop must evict and release the store.
+    drop(vm);
+    assert_eq!(
+        Arc::strong_count(&store),
+        1,
+        "dropping standalone CoreVm must release every grain host store reference"
+    );
+    assert!(
+        host_weak.upgrade().is_none(),
+        "standalone GrainHost must drop when CoreVm drops"
+    );
+
+    drop(store);
+    let reopened =
+        FsWalGrainStore::open(tmp.path()).expect("reopen FsWalGrainStore after CoreVm drop");
+    drop(reopened);
+}

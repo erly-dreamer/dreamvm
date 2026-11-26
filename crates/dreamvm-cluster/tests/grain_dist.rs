@@ -620,3 +620,52 @@ fn cache_hints_and_chunked_live_handoff_preserve_causal_fifo_across_64kib_frames
         Some(b"post-3".to_vec())
     );
 }
+
+#[test]
+fn availability_respects_configured_lease_ttl_on_silent_partition() {
+    let n1 = member("n1@127.0.0.1", 1, 1);
+    let n2 = member("n2@127.0.0.1", 1, 2);
+    let n3 = member("n3@127.0.0.1", 1, 3);
+
+    let c1 = ClusterGrainCoordinator::new(
+        n1.clone(),
+        [n1.node.clone(), n2.node.clone(), n3.node.clone()],
+        1_000,
+    );
+    c1.update_membership([n1.clone(), n2.clone(), n3.clone()], 1_000);
+    c1.set_lease_ttl(Duration::from_millis(100));
+    assert_eq!(c1.lease_ttl(), Duration::from_millis(100));
+
+    let key = GrainKey::from_static("cart", "avail-ttl-1");
+
+    // Within the configured 100ms lease window, Availability stays on the Primary timeline.
+    assert_eq!(
+        c1.check_turn_admission(&key, PartitionPolicy::Availability, 1, 1_100),
+        Ok(TurnExecutionMode::Primary)
+    );
+
+    // After 150ms without renewal (> 100ms configured TTL, well under 5s DEFAULT_LEASE_TTL),
+    // silent partition must enter MinorityBranch even before nodedown drops live_voters.
+    let mode = c1
+        .check_turn_admission(&key, PartitionPolicy::Availability, 1, 1_150)
+        .expect("availability admission");
+    assert!(
+        matches!(mode, TurnExecutionMode::MinorityBranch(_)),
+        "expected MinorityBranch after configured lease_ttl elapsed, got {mode:?}"
+    );
+
+    // Renewing majority quorum via heartbeat restores Primary admission.
+    let hb = c1.build_lease_heartbeat(1_200);
+    let c2 = ClusterGrainCoordinator::new(
+        n2.clone(),
+        [n1.node.clone(), n2.node.clone(), n3.node.clone()],
+        1_200,
+    );
+    c2.update_membership([n1.clone(), n2.clone()], 1_200);
+    let ack = c2.handle_lease_heartbeat(&hb).expect("voter ack");
+    assert!(c1.record_lease_acks(&[ack], 1_200));
+    assert_eq!(
+        c1.check_turn_admission(&key, PartitionPolicy::Availability, 1, 1_250),
+        Ok(TurnExecutionMode::Primary)
+    );
+}

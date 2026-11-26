@@ -56,6 +56,7 @@ use erly_symbols::NodeName;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::CoreNode;
+use crate::core_host::homes::CoreNodeInner;
 
 /// Strongly-typed reconciliation callback required when
 /// [`PartitionPolicy::Availability`] is configured on a [`GrainSpec`] or [`SyncGrainSpec`].
@@ -3005,6 +3006,7 @@ struct AsyncGrainHandle {
     epoch: GrainEpoch,
     tx: tokio::sync::mpsc::UnboundedSender<GrainEnvelope>,
     last_active_mono_ms: Arc<AtomicU64>,
+    finished: Arc<(Mutex<bool>, Condvar)>,
 }
 
 #[cfg(feature = "tokio")]
@@ -3335,10 +3337,13 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
     ) -> AsyncGrainHandle {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let last_active_mono_ms = Arc::new(AtomicU64::new(current_monotonic_ms()));
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
+        let finished_task = Arc::clone(&finished);
         let handle = AsyncGrainHandle {
             epoch,
             tx,
             last_active_mono_ms: Arc::clone(&last_active_mono_ms),
+            finished,
         };
         let store = Arc::clone(&self.store);
         let tokio_handle = host
@@ -3346,15 +3351,19 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok())
             .expect("tokio runtime handle required to spawn async GrainSpec");
-        tokio_handle.spawn(run_async_grain_actor::<G>(
-            host,
-            store,
-            key,
-            epoch,
-            loaded,
-            rx,
-            last_active_mono_ms,
-        ));
+        tokio_handle.spawn(async move {
+            struct FinishGuard(Arc<(Mutex<bool>, Condvar)>);
+            impl Drop for FinishGuard {
+                fn drop(&mut self) {
+                    let mut done = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    *done = true;
+                    self.0.1.notify_all();
+                }
+            }
+            let _guard = FinishGuard(finished_task);
+            run_async_grain_actor::<G>(host, store, key, epoch, loaded, rx, last_active_mono_ms)
+                .await;
+        });
         handle
     }
 }
@@ -5043,7 +5052,9 @@ static STANDALONE_GRAIN_HOSTS: LazyLock<RwLock<HashMap<usize, StandaloneHostEntr
 /// Per-VM Virtual Actor runtime coordinator shared across all [`crate::Node`] handles and
 /// standalone [`crate::core_vm::CoreVm`] instances.
 pub struct GrainHost {
-    core: Option<CoreNode>,
+    core: Option<Weak<CoreNodeInner>>,
+    #[cfg(feature = "tokio")]
+    standalone_atoms: Option<Weak<AtomTable>>,
     #[cfg(feature = "tokio")]
     tokio_handle: Option<tokio::runtime::Handle>,
     default_store: Mutex<Arc<dyn GrainStorageAdapter>>,
@@ -5085,7 +5096,8 @@ impl fmt::Debug for GrainHost {
 
 impl GrainHost {
     fn new_host_instance(
-        core: Option<CoreNode>,
+        core: Option<Weak<CoreNodeInner>>,
+        #[cfg(feature = "tokio")] standalone_atoms: Option<Weak<AtomTable>>,
         #[cfg(feature = "tokio")] tokio_handle: Option<tokio::runtime::Handle>,
     ) -> Arc<Self> {
         let now_ms = current_epoch_ms();
@@ -5101,6 +5113,8 @@ impl GrainHost {
 
         let host = Arc::new(Self {
             core,
+            #[cfg(feature = "tokio")]
+            standalone_atoms,
             #[cfg(feature = "tokio")]
             tokio_handle,
             default_store: Mutex::new(Arc::new(InMemoryGrainStore::new())),
@@ -5156,32 +5170,31 @@ impl GrainHost {
         }
 
         let host = Self::new_host_instance(
-            Some(core.clone()),
+            Some(Arc::downgrade(&core.inner)),
+            #[cfg(feature = "tokio")]
+            None,
             #[cfg(feature = "tokio")]
             Some(core.inner.tokio.clone()),
         );
         #[cfg(feature = "beam-core")]
         host.beam.bind_atoms(&core.inner.atoms);
 
-        let stop_ref = Arc::clone(&host);
+        let stop_ref = Arc::downgrade(&host);
         core.inner
             .on_stop_hooks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(Box::new(move || {
-                stop_ref.stopped.store(true, Ordering::Release);
+                if let Some(host) = stop_ref.upgrade() {
+                    host.shutdown_and_release(None, false, Duration::from_secs(2));
+                }
             }));
 
         reports.push(Box::new(Arc::clone(&host)));
         host
     }
 
-    #[cfg(feature = "beam-core")]
-    pub(crate) fn shutdown_beam_grains_if_present(
-        core: &CoreNode,
-        graceful: bool,
-        timeout: Duration,
-    ) {
+    pub(crate) fn shutdown_grains_if_present(core: &CoreNode, graceful: bool, timeout: Duration) {
         let host_opt = core
             .inner
             .boot_reports
@@ -5192,9 +5205,259 @@ impl GrainHost {
         let Some(host) = host_opt else {
             return;
         };
-        host.stopped.store(true, Ordering::Release);
-        host.beam
-            .shutdown_all_actors(&host, core, graceful, timeout);
+        host.shutdown_and_release(Some(core), graceful, timeout);
+    }
+
+    #[cfg(any(feature = "beam-core", feature = "tokio"))]
+    pub(crate) fn shutdown_standalone_for_atoms(
+        atoms: *const AtomTable,
+        only_if_host: Option<&Arc<Self>>,
+    ) {
+        let ptr_key = atoms as usize;
+        let host_opt = {
+            let mut map = STANDALONE_GRAIN_HOSTS
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let should_remove = match (map.get(&ptr_key), only_if_host) {
+                (Some(_), None) => true,
+                (Some((w, existing)), Some(target)) => {
+                    w.strong_count() == 0 || Arc::ptr_eq(existing, target)
+                }
+                (None, _) => false,
+            };
+            if should_remove {
+                map.remove(&ptr_key).map(|(_, host)| host)
+            } else {
+                None
+            }
+        };
+        if let Some(host) = host_opt {
+            host.shutdown_and_release(None, false, Duration::from_secs(2));
+        } else if let Some(host) = only_if_host {
+            host.shutdown_and_release(None, false, Duration::from_secs(2));
+        }
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "tokio")]
+    fn is_core_stopped(self: &Arc<Self>) -> bool {
+        if self.is_stopped() {
+            return true;
+        }
+        if self.core.as_ref().is_some_and(|weak| {
+            weak.upgrade()
+                .is_none_or(|inner| inner.stopped.load(Ordering::Acquire))
+        }) {
+            return true;
+        }
+        if let Some(weak_atoms) = self.standalone_atoms.as_ref()
+            && weak_atoms.strong_count() == 0
+        {
+            Self::shutdown_standalone_for_atoms(weak_atoms.as_ptr(), Some(self));
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn shutdown_and_release(
+        self: &Arc<Self>,
+        core: Option<&CoreNode>,
+        graceful: bool,
+        timeout: Duration,
+    ) {
+        self.stopped.store(true, Ordering::Release);
+        *self
+            .reminders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ReminderScheduler::new();
+
+        let deadline = Instant::now() + timeout;
+
+        #[cfg(feature = "tokio")]
+        let mut async_finish_guards: Vec<Arc<(Mutex<bool>, Condvar)>> = {
+            let mut guards = Vec::new();
+            for handle in self
+                .async_residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+            {
+                guards.push(Arc::clone(&handle.finished));
+            }
+            for (_, handles) in self
+                .async_worker_pools
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+            {
+                for handle in handles {
+                    guards.push(Arc::clone(&handle.finished));
+                }
+            }
+            guards
+        };
+
+        if graceful {
+            #[cfg(feature = "tokio")]
+            {
+                let resident_keys: Vec<GrainKey> = self
+                    .async_residents
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .keys()
+                    .cloned()
+                    .collect();
+                for key in resident_keys {
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(500));
+                    if !rem.is_zero() {
+                        let _ = self.passivate_grain_blocking(&key, rem);
+                    }
+                }
+            }
+
+            let sync_keys: Vec<GrainKey> = self
+                .sync_residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .cloned()
+                .collect();
+            for key in sync_keys {
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500));
+                if !rem.is_zero() {
+                    let _ = self.passivate_grain_blocking(&key, rem);
+                }
+            }
+        }
+
+        #[cfg(feature = "beam-core")]
+        {
+            if let Some(core) = core {
+                self.beam.shutdown_all_actors(self, core, graceful, timeout);
+            }
+            self.beam.clear_all_registrations();
+        }
+        #[cfg(not(feature = "beam-core"))]
+        let _ = core;
+
+        #[cfg(feature = "tokio")]
+        {
+            let remaining_residents: Vec<(GrainKey, AsyncGrainHandle)> = self
+                .async_residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain()
+                .collect();
+            for (key, handle) in remaining_residents {
+                self.directory.invalidate(&key);
+                async_finish_guards.push(Arc::clone(&handle.finished));
+                let _ = handle
+                    .tx
+                    .send(GrainEnvelope::EvictWithoutPassivate { done: None });
+                drop(handle);
+            }
+            let remaining_workers: Vec<(GrainKey, AsyncWorkerEntry)> = self
+                .async_worker_pools
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain()
+                .collect();
+            for (_, (_, handles)) in remaining_workers {
+                for handle in handles {
+                    async_finish_guards.push(Arc::clone(&handle.finished));
+                    let _ = handle
+                        .tx
+                        .send(GrainEnvelope::EvictWithoutPassivate { done: None });
+                    drop(handle);
+                }
+            }
+
+            if !async_finish_guards.is_empty() {
+                let wait_deadline = Instant::now()
+                    + timeout
+                        .min(Duration::from_secs(2))
+                        .max(Duration::from_millis(200));
+                let wait_all = || {
+                    for finished in &async_finish_guards {
+                        let mut done = finished.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        while !*done {
+                            let rem = wait_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (guard, res) = finished
+                                .1
+                                .wait_timeout(done, rem)
+                                .unwrap_or_else(PoisonError::into_inner);
+                            done = guard;
+                            if res.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                };
+                let grains_run_on_multithread = self.tokio_handle.as_ref().is_some_and(|h| {
+                    h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                });
+                match tokio::runtime::Handle::try_current() {
+                    Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                        tokio::task::block_in_place(wait_all);
+                    }
+                    Ok(_) if grains_run_on_multithread => {
+                        wait_all();
+                    }
+                    Ok(_) => {
+                        // Grain tasks share this current-thread Tokio runtime and cannot make
+                        // progress while blocked here; channels are already closed and evicted.
+                    }
+                    Err(_) => wait_all(),
+                }
+            }
+        }
+
+        for (key, _) in self
+            .sync_residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+        {
+            self.directory.invalidate(&key);
+        }
+        self.sync_worker_pools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.sync_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        #[cfg(feature = "tokio")]
+        self.async_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.local_branches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        {
+            *self
+                .cluster_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        *self
+            .default_store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(InMemoryGrainStore::new());
     }
 
     /// Look up or initialize the singleton [`GrainHost`] attached to `atoms` (supporting
@@ -5232,6 +5495,8 @@ impl GrainHost {
 
         let host = Self::new_host_instance(
             None,
+            #[cfg(feature = "tokio")]
+            Some(Arc::downgrade(atoms)),
             #[cfg(feature = "tokio")]
             tokio::runtime::Handle::try_current().ok(),
         );
@@ -5289,14 +5554,17 @@ impl GrainHost {
     }
 
     pub(crate) fn node_name_str(&self) -> String {
-        self.core.as_ref().map_or_else(
+        self.core.as_ref().and_then(Weak::upgrade).map_or_else(
             || "nonode@nohost".to_owned(),
-            |c| c.name().as_str().to_owned(),
+            |c| c.node_name_obj.as_str().to_owned(),
         )
     }
 
     pub(crate) fn local_creation(&self) -> u32 {
-        self.core.as_ref().map_or(0, |c| c.inner.creation())
+        self.core
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(0, |c| c.creation())
     }
 
     #[cfg(feature = "beam-core")]
@@ -5330,12 +5598,7 @@ impl GrainHost {
                 let Some(strong) = weak.upgrade() else {
                     break;
                 };
-                if strong.stopped.load(Ordering::Acquire)
-                    || strong
-                        .core
-                        .as_ref()
-                        .is_some_and(|c| c.inner.stopped.load(Ordering::Acquire))
-                {
+                if strong.is_core_stopped() {
                     break;
                 }
                 strong.tick_due_reminders(current_epoch_ms());
@@ -5521,11 +5784,12 @@ impl GrainHost {
 
         #[cfg(feature = "beam-core")]
         {
-            let dir_opt = self
-                .beam
-                .vm_handles()
-                .map(|(_, d, _, _)| d)
-                .or_else(|| self.core.as_ref().map(|c| Arc::clone(&c.inner.dir)));
+            let dir_opt = self.beam.vm_handles().map(|(_, d, _, _)| d).or_else(|| {
+                self.core
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .map(|c| Arc::clone(&c.dir))
+            });
             self.beam.collect_hot_grains(dir_opt.as_deref(), &mut out);
         }
 
@@ -5567,6 +5831,7 @@ impl GrainHost {
                     _marker: PhantomData,
                 }),
             );
+        self.sync_cluster_lease_ttl();
         Ok(())
     }
 
@@ -5617,6 +5882,7 @@ impl GrainHost {
                     _marker: PhantomData,
                 }),
             );
+        self.sync_cluster_lease_ttl();
         Ok(())
     }
 
@@ -6173,6 +6439,9 @@ impl GrainHost {
                 .sync_worker_pools
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if self.is_stopped() {
+                return Err(GrainError::GrainNotFound);
+            }
             let list = pools.entry(key.clone()).or_default();
             if list.len() < cap {
                 let idx = list.len() as u64 + 1;
@@ -6193,6 +6462,9 @@ impl GrainHost {
             .sync_residents
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.is_stopped() {
+            return Err(GrainError::GrainNotFound);
+        }
         if let Some((_, existing)) = residents.get(key) {
             return Ok(Arc::clone(existing));
         }
@@ -6310,6 +6582,9 @@ impl GrainHost {
                 .async_worker_pools
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if self.stopped.load(Ordering::Acquire) {
+                return Err(GrainError::GrainNotFound);
+            }
             let (pool, handles) = pools
                 .entry(key.clone())
                 .or_insert_with(|| (StatelessWorkerPool::new(cap), Vec::new()));
@@ -6333,6 +6608,9 @@ impl GrainHost {
             .async_residents
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(GrainError::GrainNotFound);
+        }
         if let Some(existing) = residents.get(key)
             && !existing.tx.is_closed()
         {
@@ -7205,6 +7483,7 @@ impl GrainHost {
             Arc::clone(&self.quorum),
             Arc::clone(&self.semaphore),
         ));
+        coord.set_lease_ttl(self.min_registered_lease_ttl());
         self.arbiter.set_ring_view_epoch(coord.ring_view_epoch());
 
         let cs = Arc::new(ClusterHostState {
@@ -7371,6 +7650,29 @@ impl GrainHost {
         Ok(coord)
     }
 
+    pub(crate) fn sync_cluster_lease_ttl(&self) {
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        {
+            if let Some(cs) = self
+                .cluster_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                let effective = cs.coord.lease_ttl().min(self.min_registered_lease_ttl());
+                cs.coord.set_lease_ttl(effective);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn effective_cluster_lease_ttl(&self, cs: &ClusterHostState) -> Duration {
+        cs.coord
+            .lease_ttl()
+            .min(self.min_registered_lease_ttl())
+            .max(Duration::from_millis(30))
+    }
+
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     fn min_registered_lease_ttl(&self) -> Duration {
         let mut min_ttl = DEFAULT_LEASE_TTL;
@@ -7413,23 +7715,19 @@ impl GrainHost {
         let cs_weak = Arc::downgrade(cs);
         th.spawn(async move {
             loop {
-                let sleep_dur = if let Some(strong) = weak.upgrade() {
-                    (strong.min_registered_lease_ttl() / 3)
-                        .min(Duration::from_millis(500))
-                        .max(Duration::from_millis(15))
-                } else {
-                    break;
-                };
+                let sleep_dur =
+                    if let (Some(strong), Some(cs_strong)) = (weak.upgrade(), cs_weak.upgrade()) {
+                        (strong.effective_cluster_lease_ttl(&cs_strong) / 3)
+                            .min(Duration::from_millis(500))
+                            .max(Duration::from_millis(15))
+                    } else {
+                        break;
+                    };
                 tokio::time::sleep(sleep_dur).await;
                 let (Some(strong), Some(cs_strong)) = (weak.upgrade(), cs_weak.upgrade()) else {
                     break;
                 };
-                if strong.stopped.load(Ordering::Acquire)
-                    || strong
-                        .core
-                        .as_ref()
-                        .is_some_and(|c| c.inner.stopped.load(Ordering::Acquire))
-                {
+                if strong.is_core_stopped() {
                     break;
                 }
                 strong.renew_cluster_lease_once(&cs_strong).await;
@@ -7446,7 +7744,7 @@ impl GrainHost {
         };
         let connected: HashSet<NodeName> = cs.core_node.cluster_members().into_iter().collect();
         let ring = cs.coord.current_ring();
-        let rpc_timeout = (self.min_registered_lease_ttl() / 2)
+        let rpc_timeout = (self.effective_cluster_lease_ttl(cs) / 2)
             .min(Duration::from_millis(400))
             .max(Duration::from_millis(20));
 
