@@ -1274,21 +1274,46 @@ mod tests {
     #[test]
     fn reader_pool_allows_simultaneous_checkouts_and_reuses_returned_readers() {
         let (archive, payloads) = mixed_compression_archive();
-        let checked_out = std::sync::Barrier::new(8);
+        // Every thread must hold a reader at once, before any can return it
+        // (holding the pool lock across a read deadlocks). A plain barrier
+        // would hang forever if one checkout failed first, so the
+        // coordinator waits with a deadline and names the lost checkout.
+        let rendezvous = std::time::Duration::from_secs(10);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let mut go_txs: Vec<std::sync::mpsc::Sender<()>> = Vec::new();
         std::thread::scope(|scope| {
             for (index, expected) in payloads.iter().enumerate() {
-                let (archive, checked_out) = (&archive, &checked_out);
+                let (go_tx, go_rx) = std::sync::mpsc::channel();
+                go_txs.push(go_tx);
+                let (archive, ready_tx) = (&archive, &ready_tx);
                 scope.spawn(move || {
-                    let mut reader = archive.checkout_archive().unwrap();
-                    // Every thread must hold a reader at once, before any can
-                    // return it. Holding the pool lock across a read deadlocks.
-                    checked_out.wait();
+                    let mut reader = archive
+                        .checkout_archive()
+                        .expect("checkout a pool archive reader");
+                    ready_tx
+                        .send(())
+                        .expect("coordinator waiting for checkouts");
+                    go_rx
+                        .recv_timeout(rendezvous)
+                        .expect("all readers checked out in time");
                     let mut file = reader
                         .by_name(&format!("lib/test/ebin/module{index}.beam"))
                         .unwrap();
                     let size = file.size();
                     assert_eq!(read_archive_entry(&mut file, size).unwrap(), *expected);
                 });
+            }
+            for arrived in 1..=payloads.len() {
+                if ready_rx.recv_timeout(rendezvous).is_err() {
+                    panic!(
+                        "only {} of {} threads checked out a pool reader within 10s",
+                        arrived - 1,
+                        payloads.len()
+                    );
+                }
+            }
+            for go_tx in &go_txs {
+                go_tx.send(()).expect("reader thread alive to release");
             }
         });
         let pool = archive.archive_pool().unwrap();

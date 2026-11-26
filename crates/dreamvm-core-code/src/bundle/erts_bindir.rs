@@ -21,9 +21,13 @@ pub const BINDIR_PROGRAM: &str = "inet_gethost";
 /// no release metadata, the root must contain exactly one usable ERTS bin.
 /// An embedded archive can identify its ERTS version through release metadata
 /// or the bundled `erts.app`. With neither, it must have one usable candidate.
-/// On Unix the embedded program is copied beneath `XDG_CACHE_HOME`,
-/// `HOME/.cache`, or a private per-user temporary directory fallback when
-/// neither cache location is set or writable.
+///
+/// Embedded support is Unix-only: on non-Unix targets the embedded branch
+/// returns `None` and only an installed root can supply the directory. On
+/// Unix the embedded program is copied beneath
+/// `<XDG_CACHE_HOME or HOME/.cache>/dreamvm/erts-bin`, or into a private
+/// per-user directory (`dreamvm-erts-bin-u<uid>`) beside the system
+/// temporary directory when neither cache location is set or writable.
 /// Returns `None` when no usable program is found.
 #[must_use]
 pub fn otp_bindir(root: &Path, embedded_otp: Option<&EmbeddedArchive>) -> Option<PathBuf> {
