@@ -576,12 +576,16 @@ impl CodePath {
     /// rejects the directory. A `.ez` archive entry counts as existing, so
     /// `-pa /lib/app-1.0.ez/app-1.0/ebin` survives exactly as it does in OTP.
     pub fn from_sources(sources: &CodePathSources) -> Self {
+        // One bounded archive cache answers the startup admission probes and
+        // the library expansion, then becomes the code path's own cache so
+        // runtime lookups reuse the containers already parsed.
+        let archives = Arc::new(ez_archive::ArchiveCache::default());
         let mut dirs: Vec<PathBuf> = Vec::new();
         let push_checked = |dirs: &mut Vec<PathBuf>, candidates: &[PathBuf]| {
             dirs.extend(
                 candidates
                     .iter()
-                    .filter(|dir| path_entry_exists(dir))
+                    .filter(|dir| path_entry_exists_in(dir, &archives))
                     .cloned(),
             );
         };
@@ -592,9 +596,9 @@ impl CodePath {
         // 2. Programmatic library roots and ERL_LIBS: each library dir's
         // <app>/ebin children. These are discovered by probing the filesystem,
         // so they are already known to exist.
-        dirs.extend(expand_library_dirs(&sources.library_dirs));
+        dirs.extend(expand_library_dirs(&sources.library_dirs, &archives));
         if let Some(libs) = &sources.erl_libs {
-            dirs.extend(expand_erl_libs(libs));
+            dirs.extend(expand_erl_libs(libs, &archives));
         }
 
         // 3. dream.toml [code] paths.
@@ -611,7 +615,7 @@ impl CodePath {
             primary_archive: None,
             embedded_archives: Vec::new(),
             materializations: Arc::new(EmbeddedMaterializationStore::default()),
-            archives: Arc::new(ez_archive::ArchiveCache::default()),
+            archives,
         }
     }
 
@@ -1580,9 +1584,11 @@ fn entry_app_name(entry: &Path) -> std::borrow::Cow<'_, str> {
 /// exists as a real directory or an `ebin` inside an `<app>.ez` archive.
 ///
 /// Entries that do not exist or are not directories are silently skipped, as
-/// OTP does (`list_dir` returns `error`, the entry is dropped).
-fn expand_erl_libs(erl_libs: &OsStr) -> Vec<PathBuf> {
-    expand_library_dirs(std::env::split_paths(erl_libs))
+/// OTP does (`list_dir` returns `error`, the entry is dropped). `archives` is
+/// the code path's own cache so an archive admitted here stays parsed for
+/// runtime lookups.
+fn expand_erl_libs(erl_libs: &OsStr, archives: &ez_archive::ArchiveCache) -> Vec<PathBuf> {
+    expand_library_dirs(std::env::split_paths(erl_libs), archives)
 }
 
 /// Whether `dir` names a directory the loader can read code from, judged
@@ -1591,10 +1597,16 @@ fn expand_erl_libs(erl_libs: &OsStr) -> Vec<PathBuf> {
 /// The filesystem half of OTP's `code_server:is_dir/1`: a real directory, or a
 /// directory inside an `.ez` archive, which `erl_prim_loader:read_file_info/1`
 /// reports as a directory just like a real one. Use
-/// [`CodePath::is_valid_path_entry`] when a code path is in hand -- it also
+/// [`CodePath::is_valid_path_entry`] when a code path is in hand: it also
 /// accepts embedded and primary-archive virtual directories.
 pub fn path_entry_exists(dir: &Path) -> bool {
     dir.is_dir() || ez_archive::archive_dir_exists(&ez_archive::ArchiveCache::default(), dir)
+}
+
+/// [`path_entry_exists`] against a shared archive cache, so a container
+/// admitted during startup assembly stays parsed for runtime lookups.
+fn path_entry_exists_in(dir: &Path, archives: &ez_archive::ArchiveCache) -> bool {
+    dir.is_dir() || ez_archive::archive_dir_exists(archives, dir)
 }
 
 /// One candidate application bundle inside a library directory.
@@ -1727,13 +1739,12 @@ fn bundle_ebin_dir(
 /// version wins, and a plain directory beats an `.ez` archive of the same
 /// version. Adding every version instead let a `foo-1.0/ebin` shadow the
 /// `foo-2.0/ebin` OTP would have selected.
-fn expand_library_dirs<I, P>(library_dirs: I) -> Vec<PathBuf>
+fn expand_library_dirs<I, P>(library_dirs: I, archives: &ez_archive::ArchiveCache) -> Vec<PathBuf>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
     let mut out = Vec::new();
-    let archive_cache = ez_archive::ArchiveCache::default();
     for lib_dir in library_dirs {
         let lib_dir = lib_dir.as_ref();
         let Ok(read) = std::fs::read_dir(lib_dir) else {
@@ -1751,7 +1762,7 @@ where
         }
         let mut app_ebins: Vec<PathBuf> = chosen
             .values()
-            .filter_map(|bundle| bundle_ebin_dir(lib_dir, bundle, &archive_cache))
+            .filter_map(|bundle| bundle_ebin_dir(lib_dir, bundle, archives))
             .collect();
         // Sort for deterministic ordering: read_dir order is unspecified, and
         // a stable path ordering keeps `get_path` reproducible across runs.
@@ -2636,7 +2647,7 @@ mod tests {
             fs::create_dir_all(root.path().join(name).join("ebin")).unwrap();
         }
         assert_eq!(
-            expand_library_dirs([root.path()]),
+            expand_library_dirs([root.path()], &ez_archive::ArchiveCache::default()),
             [
                 root.path().join("large-18446744073709551616/ebin"),
                 root.path().join("same-1.02/ebin"),
