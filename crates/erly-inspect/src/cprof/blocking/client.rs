@@ -424,12 +424,13 @@ impl<A: Adapter> CprofClient<A> {
 // Reply decoding helpers
 // ---------------------------------------------------------------------------
 
-/// Decode an integer count reply from `start/*`, `stop/0`, or `restart/0`.
+/// Decode an integer count reply from any `start`, `stop`, `restart`, or
+/// `pause` control call, unscoped or scoped.
 ///
 /// OTP returns a non-negative integer (number of functions with breakpoints).
-/// Small values arrive as `SmallInteger`; larger values as `Integer`. The
-/// practical ceiling is the total number of loaded functions, which fits
-/// comfortably in `u64`.
+/// The practical ceiling is the total number of loaded functions, which fits
+/// comfortably in `u64`; the exact admitted term shapes are listed on the
+/// `term_to_u64` call below.
 fn extract_count(mut reply: Term, call: &'static str) -> Result<u64, CprofClientError> {
     if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CprofClientError::BadRpc {

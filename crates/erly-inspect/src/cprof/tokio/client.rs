@@ -427,7 +427,8 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
 // Reply decoding helpers
 // ---------------------------------------------------------------------------
 
-/// Decode an integer count reply from `start/*`, `stop/0`, or `restart/0`.
+/// Decode an integer count reply from any `start`, `stop`, `restart`, or
+/// `pause` control call, unscoped or scoped.
 fn extract_count(mut reply: Term, call: &'static str) -> Result<u64, CprofTokioClientError> {
     if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CprofTokioClientError::BadRpc {
