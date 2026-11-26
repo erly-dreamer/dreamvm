@@ -288,20 +288,27 @@ impl DistConnection {
         self.close_in_place()
     }
 
-    /// Surrender the underlying `TcpStream` and `Connection` to the caller.
+    /// Surrender the underlying `TcpStream` and `Connection` to the caller
+    /// when no driver-owned output bytes or inbound events are still queued.
     ///
-    /// Disables `Drop`-based shutdown: the caller becomes responsible for
-    /// ticking, flushing, and eventually closing the socket.
+    /// Returns `Err(Box::new(self))` untouched if buffered outbound bytes or
+    /// unread inbound events remain, preserving ownership so the caller can
+    /// flush or drain via `poll` before retrying extraction.
     ///
-    /// The socket is handed back in **blocking** mode. The driver keeps it
-    /// non-blocking for the connection's whole life; restoring the mode on the
-    /// way out means a caller that reads the surrendered stream directly sees
-    /// the same `SO_RCVTIMEO` / `SO_SNDTIMEO`-bounded blocking socket the
-    /// handshake left behind, rather than an unannounced `WouldBlock` on the
-    /// first read. The restore is best-effort: it is the last thing this type
-    /// does with the socket, and a failure has no error channel that would not
-    /// also have to take the surrendered stream back.
-    pub fn into_inner(mut self) -> (TcpStream, Connection) {
+    /// On `Ok`, disables `Drop`-based shutdown: the caller becomes responsible
+    /// for ticking, flushing, and eventually closing the socket. The socket is
+    /// handed back in **blocking** mode. The driver keeps it non-blocking for
+    /// the connection's whole life; restoring the mode on the way out means a
+    /// caller that reads the surrendered stream directly sees the same
+    /// `SO_RCVTIMEO` / `SO_SNDTIMEO`-bounded blocking socket the handshake
+    /// left behind, rather than an unannounced `WouldBlock` on the first read.
+    /// The restore is best-effort: it is the last thing this type does with
+    /// the socket, and a failure has no error channel that would not also have
+    /// to take the surrendered stream back.
+    pub fn into_inner(mut self) -> Result<(TcpStream, Connection), Box<Self>> {
+        if !self.state.write_buf.is_empty() || !self.state.event_queue.is_empty() {
+            return Err(Box::new(self));
+        }
         let socket = self
             .socket
             .take()
@@ -313,7 +320,7 @@ impl DistConnection {
             .take()
             .expect("into_inner called on already-closed DistConnection");
         // Drop sees socket as None and exits without touching anything.
-        (socket, connection)
+        Ok((socket, connection))
     }
 
     /// Internal close that works on `&mut self` so `Drop` can call it.
@@ -370,5 +377,65 @@ impl Adapter for DistConnection {
 
     fn negotiated_flags(&self) -> DFlags {
         DistConnection::negotiated_flags(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocking::driver::BlockingDistState;
+    use crate::blocking::tick::TickConfig;
+    use crate::blocking::waker::WakeupPipe;
+    use erly_symbols::NodeName;
+    use std::net::TcpListener;
+
+    fn dummy_connection() -> DistConnection {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (_server, _) = listener.accept().expect("accept");
+        client.set_nonblocking(true).expect("nonblocking");
+        let peer_info = PeerInfo {
+            name: NodeName::parse("peer@127.0.0.1").expect("peer"),
+            creation: 1,
+        };
+        let state = BlockingDistState::new(
+            Connection::establish(DFlags::default(), 1, 1),
+            peer_info,
+            DFlags::default(),
+            TickConfig::default(),
+            std::time::Instant::now(),
+            NodeName::parse("local@127.0.0.1").expect("local"),
+            1,
+        );
+        let pipe = WakeupPipe::new().expect("wakeup pipe");
+        DistConnection {
+            socket: Some(client),
+            state,
+            wakeup_rx: pipe.rx,
+            wakeup_tx: pipe.tx,
+        }
+    }
+
+    #[test]
+    fn into_inner_refuses_queued_output_or_events_and_preserves_ownership() {
+        let mut conn = dummy_connection();
+        conn.state.write_buf.extend_from_slice(b"pending");
+        let mut conn = *conn
+            .into_inner()
+            .expect_err("non-empty write_buf must refuse extraction");
+        assert_eq!(&conn.state.write_buf[..], b"pending");
+        conn.state.write_buf.clear();
+
+        conn.state.event_queue.push_back(DistEvent::Tick);
+        let mut conn = *conn
+            .into_inner()
+            .expect_err("non-empty event_queue must refuse extraction");
+        assert_eq!(conn.state.event_queue.len(), 1);
+        conn.state.event_queue.clear();
+
+        let (_socket, _codec) = conn
+            .into_inner()
+            .expect("empty queues must permit extraction");
     }
 }

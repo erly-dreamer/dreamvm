@@ -1817,7 +1817,7 @@ fn into_inner_returns_usable_components() {
     let opts = fast_tick_opts(addr);
     let conn = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
-    let (_stream, _connection) = conn.into_inner();
+    let (_stream, _connection) = conn.into_inner().expect("empty queues allow extraction");
     // If we reach here without panicking the components were handed over.
     // Verifying the socket is usable requires interacting with the harness
     // post-handshake, which is outside the harness contract for this test.
@@ -1845,7 +1845,7 @@ fn into_inner_hands_back_a_blocking_socket() {
     let opts = fast_tick_opts(addr);
     let conn = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
-    let (stream, _connection) = conn.into_inner();
+    let (stream, _connection) = conn.into_inner().expect("empty queues allow extraction");
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .expect("set_read_timeout");
@@ -1908,7 +1908,7 @@ fn send_after_into_inner_returns_closed() {
     let conn = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
     // Take the inner components; conn is consumed.
-    let (_stream, _connection) = conn.into_inner();
+    let (_stream, _connection) = conn.into_inner().expect("empty queues allow extraction");
 
     // We cannot call send on the consumed conn. Instead, verify the Closed
     // variant through a standalone poll on a second connection whose socket

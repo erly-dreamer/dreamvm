@@ -232,8 +232,8 @@ impl TlsDistState {
     pub(crate) fn check_backpressure(&mut self) {
         let cap = self.max_pending_writes_bytes;
         let len = self.pending_write_bytes();
-        let warn_threshold = cap * self.backpressure_warn_pct as usize / 100;
-        let recover_threshold = cap * self.backpressure_recover_pct as usize / 100;
+        let warn_threshold = scale_backpressure_pct(cap, self.backpressure_warn_pct);
+        let recover_threshold = scale_backpressure_pct(cap, self.backpressure_recover_pct);
 
         if !self.backpressure_warned && len > warn_threshold {
             self.push_lifecycle(DistConnectionEvent::BackpressureWarning {
@@ -241,7 +241,7 @@ impl TlsDistState {
                 threshold: warn_threshold,
             });
             self.backpressure_warned = true;
-        } else if self.backpressure_warned && len < recover_threshold {
+        } else if self.backpressure_warned && (len < recover_threshold || len == 0) {
             self.push_lifecycle(DistConnectionEvent::BackpressureRecovered);
             self.backpressure_warned = false;
         }
@@ -543,6 +543,9 @@ impl TlsDistState {
 
     /// Original periodic deadline when current traffic permits a tick.
     pub(crate) fn next_tick_deadline(&self) -> Option<Instant> {
+        if self.closed_signaled {
+            return None;
+        }
         self.connection.as_ref()?;
         // OTP's first clauses permit a tick on an empty output queue. Its
         // hidden-peer clause permits it with queued output only while no new
@@ -1453,7 +1456,16 @@ where
 // I/O helpers
 // ---------------------------------------------------------------------------
 
+fn scale_backpressure_pct(cap: usize, pct: u8) -> usize {
+    let pct = usize::from(pct);
+    (cap / 100) * pct + ((cap % 100) * pct) / 100
+}
+
 /// Flush the state's write buffer to the TLS stream.
+///
+/// Advances `state.write_buf` and write accounting immediately after every
+/// plaintext chunk accepted by `tokio-rustls` so cancelling the future mid-send
+/// never leaves already-accepted plaintext queued in the adapter buffer.
 pub(crate) async fn flush_tls_write_buf<S>(
     stream: &mut TlsStream<S>,
     state: &mut TlsDistState,
@@ -1465,16 +1477,22 @@ where
         state.prepared_write.is_none(),
         "blocking flush is not used for a bounded prepared frame"
     );
-    if !state.write_buf.is_empty() {
-        stream
-            .write_all(&state.write_buf)
-            .await
-            .map_err(TlsDistTokioError::Write)?;
-        let n = state.write_buf.len();
-        state.bytes_sent += n as u64;
-        state.last_write_at = Instant::now();
-        state.write_buf.clear();
-        state.check_backpressure();
+    while !state.write_buf.is_empty() {
+        match stream.write(&state.write_buf).await {
+            Ok(0) => {
+                return Err(TlsDistTokioError::Write(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                )));
+            }
+            Ok(n) => {
+                state.write_buf.advance(n);
+                state.bytes_sent += n as u64;
+                state.last_write_at = Instant::now();
+                state.check_backpressure();
+            }
+            Err(e) => return Err(TlsDistTokioError::Write(e)),
+        }
     }
     // TLS can accept the last plaintext while its socket is backpressured.
     // Drain those encrypted records before reporting a successful send.
@@ -1588,6 +1606,7 @@ where
     // producer, which is likewise re-driven rather than waker-scheduled).
     let mut cx = Context::from_waker(Waker::noop());
     let start_len = state.write_buf.len();
+    let mut write_err = None;
 
     loop {
         // 1. Drive rustls' buffered TLS records onto the socket before feeding
@@ -1597,7 +1616,10 @@ where
             match Pin::new(&mut *stream).poll_flush(&mut cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Pending => break,
-                Poll::Ready(Err(e)) => return Err(TlsDistTokioError::Write(e)),
+                Poll::Ready(Err(e)) => {
+                    write_err = Some(e);
+                    break;
+                }
             }
         }
 
@@ -1616,7 +1638,10 @@ where
                 state.write_buf.advance(n);
             }
             Poll::Pending => break,
-            Poll::Ready(Err(e)) => return Err(TlsDistTokioError::Write(e)),
+            Poll::Ready(Err(e)) => {
+                write_err = Some(e);
+                break;
+            }
         }
     }
 
@@ -1625,6 +1650,9 @@ where
         state.bytes_sent += flushed as u64;
         state.last_write_at = Instant::now();
         state.check_backpressure();
+    }
+    if let Some(e) = write_err {
+        return Err(TlsDistTokioError::Write(e));
     }
     Ok(flushed)
 }
@@ -2234,6 +2262,214 @@ mod tests {
                 }
             )),
             "newest event must be retained on overflow"
+        );
+    }
+
+    #[test]
+    fn tls_next_tick_deadline_returns_none_when_closed_signaled() {
+        let (conn, _) = make_connection_pair();
+        let mut state = make_state(conn);
+        assert!(state.next_tick_deadline().is_some());
+        state.signal_closed(crate::NodeDownReason::ConnectionClosed, vec![]);
+        assert!(state.next_tick_deadline().is_none());
+    }
+
+    #[test]
+    fn tls_backpressure_handles_extreme_caps_and_empty_recovery() {
+        let (conn, _) = make_connection_pair();
+        let mut state = make_state(conn);
+        state.drain_lifecycle_events();
+
+        state.max_pending_writes_bytes = usize::MAX;
+        state.write_buf.extend_from_slice(b"x");
+        state.check_backpressure();
+        assert!(!state.backpressure_warned);
+
+        state.max_pending_writes_bytes = 2;
+        state.backpressure_warn_pct = 50;
+        state.backpressure_recover_pct = 25;
+        state.write_buf.extend_from_slice(b"yy");
+        state.check_backpressure();
+        assert!(state.backpressure_warned);
+
+        state.write_buf.clear();
+        state.check_backpressure();
+        assert!(!state.backpressure_warned);
+    }
+
+    /// Cancelling `flush_tls_write_buf` after a partial TLS write commits the
+    /// already-accepted plaintext prefix and resumes cleanly without
+    /// duplicating or corrupting bytes on the wire.
+    ///
+    /// Fail-when-reverted: using `stream.write_all(&state.write_buf)` leaves
+    /// `state.write_buf` untouched on cancellation, so the resumed flush
+    /// re-transmits the already-accepted prefix and corrupts the stream.
+    #[::tokio::test]
+    async fn cancelled_flush_tls_write_buf_commits_partial_prefix_and_resumes_cleanly() {
+        use std::io;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+
+        use ::tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+        use rustls::pki_types::{PrivateKeyDer, ServerName};
+        use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
+
+        use super::flush_tls_write_buf;
+
+        struct ThrottledDuplex {
+            inner: ::tokio::io::DuplexStream,
+            write_budget: Arc<AtomicUsize>,
+        }
+
+        impl AsyncRead for ThrottledDuplex {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for ThrottledDuplex {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let budget = self.write_budget.load(Ordering::Acquire);
+                if budget == 0 {
+                    return Poll::Pending;
+                }
+                let limit = buf.len().min(budget);
+                match Pin::new(&mut self.inner).poll_write(cx, &buf[..limit]) {
+                    Poll::Ready(Ok(n)) => {
+                        if budget != usize::MAX {
+                            self.write_budget.fetch_sub(n, Ordering::AcqRel);
+                        }
+                        Poll::Ready(Ok(n))
+                    }
+                    other => other,
+                }
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if self.write_budget.load(Ordering::Acquire) == 0 {
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let (client_io, server_io) = ::tokio::io::duplex(256 * 1024);
+        let write_budget = Arc::new(AtomicUsize::new(usize::MAX));
+        let client_throttled = ThrottledDuplex {
+            inner: client_io,
+            write_budget: Arc::clone(&write_budget),
+        };
+
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+        let server_name = ServerName::try_from("localhost".to_owned()).unwrap();
+
+        let (client_res, server_res) = ::tokio::join!(
+            connector.connect(server_name, client_throttled),
+            acceptor.accept(server_io),
+        );
+        let mut client_tls = TlsStream::Client(client_res.expect("client tls handshake"));
+        let mut server_tls = server_res.expect("server tls handshake");
+
+        // Cap rustls's internal send buffer so a 32 KiB write requires multiple
+        // `poll_write` calls once the underlying transport becomes backpressured.
+        if let TlsStream::Client(ref mut s) = client_tls {
+            s.get_mut().1.set_buffer_limit(Some(4096));
+        }
+
+        let payload: Vec<u8> = (0u32..(32 * 1024))
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8)
+            .collect();
+        let (conn, _) = make_connection_pair();
+        let mut state = make_state(conn);
+        state.write_buf.extend_from_slice(&payload);
+
+        // Allow only 1 KiB of encrypted transport output so the first
+        // `stream.write` accepts a partial plaintext prefix and the next write
+        // parks with `Poll::Pending`.
+        write_budget.store(1024, Ordering::Release);
+        {
+            let fut = flush_tls_write_buf(&mut client_tls, &mut state);
+            ::tokio::pin!(fut);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(
+                matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+                "multi-poll TLS flush must park when transport budget exhausts"
+            );
+        }
+
+        let accepted_before_cancel = payload.len() - state.write_buf.len();
+        assert!(
+            accepted_before_cancel > 0 && accepted_before_cancel < payload.len(),
+            "expected partial plaintext commit before cancellation, got {accepted_before_cancel} / {}",
+            payload.len()
+        );
+        assert_eq!(state.bytes_sent, accepted_before_cancel as u64);
+
+        // Unblock transport and resume the flush; the peer must decrypt the
+        // exact original payload with no duplicated or dropped bytes.
+        write_budget.store(usize::MAX, Ordering::Release);
+        let reader_task = ::tokio::spawn(async move {
+            let mut received = Vec::new();
+            server_tls
+                .read_to_end(&mut received)
+                .await
+                .expect("server read_to_end");
+            received
+        });
+
+        flush_tls_write_buf(&mut client_tls, &mut state)
+            .await
+            .expect("resumed flush_tls_write_buf");
+        client_tls.shutdown().await.expect("tls shutdown");
+
+        let received = reader_task.await.expect("reader task");
+        assert!(state.write_buf.is_empty());
+        assert_eq!(state.bytes_sent, payload.len() as u64);
+        assert_eq!(
+            received.len(),
+            payload.len(),
+            "resumed TLS stream length must match original payload without duplication"
+        );
+        assert_eq!(
+            received, payload,
+            "resumed TLS payload must match byte-for-byte"
         );
     }
 }

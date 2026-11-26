@@ -246,8 +246,8 @@ impl AsyncDistState {
     pub(crate) fn check_backpressure(&mut self) {
         let cap = self.max_pending_writes_bytes;
         let len = self.pending_write_bytes();
-        let warn_threshold = cap * self.backpressure_warn_pct as usize / 100;
-        let recover_threshold = cap * self.backpressure_recover_pct as usize / 100;
+        let warn_threshold = scale_backpressure_pct(cap, self.backpressure_warn_pct);
+        let recover_threshold = scale_backpressure_pct(cap, self.backpressure_recover_pct);
 
         if !self.backpressure_warned && len > warn_threshold {
             self.push_lifecycle(DistConnectionEvent::BackpressureWarning {
@@ -255,7 +255,7 @@ impl AsyncDistState {
                 threshold: warn_threshold,
             });
             self.backpressure_warned = true;
-        } else if self.backpressure_warned && len < recover_threshold {
+        } else if self.backpressure_warned && (len < recover_threshold || len == 0) {
             self.push_lifecycle(DistConnectionEvent::BackpressureRecovered);
             self.backpressure_warned = false;
         }
@@ -626,6 +626,9 @@ impl AsyncDistState {
 
     /// Original periodic deadline when current traffic permits a tick.
     pub(crate) fn next_tick_deadline(&self) -> Option<Instant> {
+        if self.closed_signaled {
+            return None;
+        }
         self.connection.as_ref()?;
         // OTP's first clauses permit a tick on an empty output queue. Its
         // hidden-peer clause permits it with queued output only while no new
@@ -695,14 +698,19 @@ fn rescale(remaining: Duration, old: Duration, new: Duration) -> Duration {
 // Async I/O helpers generic over the stream type
 // ---------------------------------------------------------------------------
 
+fn scale_backpressure_pct(cap: usize, pct: u8) -> usize {
+    let pct = usize::from(pct);
+    (cap / 100) * pct + ((cap % 100) * pct) / 100
+}
+
 /// Flush the state's write buffer to the stream, returning only when every
 /// byte has landed or an error occurs.
 ///
-/// Uses `write_all`, which loops internally until all bytes are written.
-/// Returns `Ok(())` only when every byte in `state.write_buf` has been
-/// delivered to the OS. On failure the caller receives the typed
-/// `DistTokioError::Write(io::Error)` and is expected to map it to
-/// `Closed` and `SendNetTickFailed` as appropriate.
+/// Advances `state.write_buf` and write accounting immediately after every
+/// accepted write chunk so dropping the future mid-flush never leaves
+/// already-accepted bytes queued in the adapter buffer. On failure the caller
+/// receives the typed `DistTokioError::Write(io::Error)` and is expected to
+/// map it to `Closed` and `SendNetTickFailed` as appropriate.
 pub(crate) async fn flush_write_buf<S>(
     stream: &mut S,
     state: &mut AsyncDistState,
@@ -714,20 +722,24 @@ where
         state.prepared_write.is_none(),
         "blocking flush is not used for a bounded prepared frame"
     );
-    if state.write_buf.is_empty() {
-        return Ok(());
-    }
-    match stream.write_all(&state.write_buf).await {
-        Ok(()) => {
-            let n = state.write_buf.len();
-            state.bytes_sent += n as u64;
-            state.last_write_at = Instant::now();
-            state.write_buf.clear();
-            state.check_backpressure();
-            Ok(())
+    while !state.write_buf.is_empty() {
+        match stream.write(&state.write_buf).await {
+            Ok(0) => {
+                return Err(DistTokioError::Write(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                )));
+            }
+            Ok(n) => {
+                state.write_buf.advance(n);
+                state.bytes_sent += n as u64;
+                state.last_write_at = Instant::now();
+                state.check_backpressure();
+            }
+            Err(e) => return Err(DistTokioError::Write(e)),
         }
-        Err(e) => Err(DistTokioError::Write(e)),
     }
+    Ok(())
 }
 
 /// NON-BLOCKING partial flush of the write buffer: push as many pending bytes to
@@ -793,6 +805,7 @@ where
 
     let total = state.write_buf.len();
     let mut flushed = 0usize;
+    let mut write_err = None;
     while flushed < total {
         match Pin::new(&mut *stream).poll_write(&mut cx, &state.write_buf[flushed..]) {
             // A successful zero-length write is not expected; treat it as
@@ -802,7 +815,10 @@ where
             // Pending = WouldBlock for a no-op waker; the socket is not
             // accepting more bytes right now. Stop and leave the residual queued.
             Poll::Pending => break,
-            Poll::Ready(Err(e)) => return Err(DistTokioError::Write(e)),
+            Poll::Ready(Err(e)) => {
+                write_err = Some(e);
+                break;
+            }
         }
     }
     if flushed > 0 {
@@ -810,6 +826,9 @@ where
         state.bytes_sent += flushed as u64;
         state.last_write_at = Instant::now();
         state.check_backpressure();
+    }
+    if let Some(e) = write_err {
+        return Err(DistTokioError::Write(e));
     }
     Ok(flushed)
 }
@@ -826,6 +845,8 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
+    use super::{flush_write_buf, try_flush_write_buf};
+    use crate::tokio::{DistConnectionEvent, DistTokioError};
     use crate::{
         DFlag, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
         PeerInfo, PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget,
@@ -2097,5 +2118,132 @@ mod tests {
                 "read scratch lost capacity on cycle {cycle}: the buffer window advanced"
             );
         }
+    }
+
+    #[::tokio::test]
+    async fn cancelled_flush_write_buf_commits_already_accepted_prefix() {
+        struct AcceptThenPending {
+            accepted: Vec<u8>,
+            first_limit: usize,
+            first_done: bool,
+        }
+
+        impl AsyncWrite for AcceptThenPending {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if !self.first_done {
+                    self.first_done = true;
+                    let n = buf.len().min(self.first_limit);
+                    self.accepted.extend_from_slice(&buf[..n]);
+                    Poll::Ready(Ok(n))
+                } else {
+                    Poll::Pending
+                }
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut state = make_state_with_flags(DFlags::default());
+        state.write_buf.extend_from_slice(b"abcdef");
+        let mut stream = AcceptThenPending {
+            accepted: Vec::new(),
+            first_limit: 2,
+            first_done: false,
+        };
+
+        {
+            let fut = flush_write_buf(&mut stream, &mut state);
+            tokio::pin!(fut);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        }
+
+        assert_eq!(stream.accepted, b"ab");
+        assert_eq!(&state.write_buf[..], b"cdef");
+        assert_eq!(state.bytes_sent, 2);
+    }
+
+    #[test]
+    fn try_flush_write_buf_commits_accepted_prefix_before_returning_error() {
+        struct AcceptThenFail {
+            calls: usize,
+        }
+
+        impl AsyncWrite for AcceptThenFail {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    Poll::Ready(Ok(buf.len().min(3)))
+                } else {
+                    Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "peer gone")))
+                }
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut state = make_state_with_flags(DFlags::default());
+        state.write_buf.extend_from_slice(b"123456");
+        let mut stream = AcceptThenFail { calls: 0 };
+
+        let err = try_flush_write_buf(&mut stream, &mut state).unwrap_err();
+        assert!(matches!(err, DistTokioError::Write(_)));
+        assert_eq!(&state.write_buf[..], b"456");
+        assert_eq!(state.bytes_sent, 3);
+    }
+
+    #[test]
+    fn backpressure_handles_extreme_caps_and_recovers_on_empty_queue() {
+        let mut state = make_state_with_flags(DFlags::default());
+        state.drain_lifecycle_events();
+
+        // Large cap must not overflow.
+        state.max_pending_writes_bytes = usize::MAX;
+        state.write_buf.extend_from_slice(b"x");
+        state.check_backpressure();
+        assert!(!state.backpressure_warned);
+
+        // Small positive cap whose recover threshold truncates to 0 must still
+        // recover once the write queue empties.
+        state.max_pending_writes_bytes = 2;
+        state.backpressure_warn_pct = 50;
+        state.backpressure_recover_pct = 25;
+        state.write_buf.extend_from_slice(b"yy");
+        state.check_backpressure();
+        assert!(state.backpressure_warned);
+
+        state.write_buf.clear();
+        state.check_backpressure();
+        assert!(!state.backpressure_warned);
+        let events = state.drain_lifecycle_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, DistConnectionEvent::BackpressureRecovered))
+        );
+    }
+
+    #[test]
+    fn next_tick_deadline_returns_none_after_closed_signaled() {
+        let mut state = make_state_with_flags(DFlags::default());
+        assert!(state.next_tick_deadline().is_some());
+        state.signal_closed(crate::NodeDownReason::ConnectionClosed, vec![]);
+        assert!(state.next_tick_deadline().is_none());
     }
 }

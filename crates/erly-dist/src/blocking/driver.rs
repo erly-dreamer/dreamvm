@@ -3,7 +3,7 @@
 //! Exposes [`BlockingDistState`], [`DriverError`], and the driver functions
 //! (`poll`, `send`, `send_blocking`, `health_check`, `close`).
 //!
-//! `pub` so the TLS adapter ([`crate::blocking::tls`]) can wire a
+//! `pub` so the TLS adapter (`crate::blocking::tls`) can wire a
 //! `BlockingTransport for TlsStream` impl and delegate to the same loop.
 
 use std::collections::VecDeque;
@@ -25,6 +25,11 @@ use crate::blocking::events::{DistConnectionEvent, DistConnectionStats, TimeoutS
 use crate::blocking::internal::{deadline_after, wait_writable_until};
 use crate::blocking::tick::TickConfig;
 use crate::blocking::transport::BlockingTransport;
+
+fn scale_backpressure_pct(cap: usize, pct: u8) -> usize {
+    let pct = usize::from(pct);
+    (cap / 100) * pct + ((cap % 100) * pct) / 100
+}
 
 pub(crate) const LIFECYCLE_QUEUE_CAPACITY: usize = 4096;
 
@@ -52,7 +57,7 @@ static NEXT_DIST_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 /// Internal error type for the shared driver functions.
 ///
-/// `pub` so the TLS adapter ([`crate::blocking::tls`]) can write
+/// `pub` so the TLS adapter (`crate::blocking::tls`) can write
 /// `impl From<DriverError> for TlsDistBlockingError` without redefining the
 /// shape. Callers see the per-adapter error type (`DistBlockingError` or
 /// `TlsDistBlockingError`), not this type directly.
@@ -188,7 +193,7 @@ fn rescale(remaining: Duration, old: Duration, new: Duration) -> Duration {
 ///
 /// Holds every field that the driver loop needs except the transport itself.
 /// The transport is kept outside so `DistConnection` (plaintext) and
-/// `TlsDistConnection` (TLS, in the [`crate::blocking::tls`] sibling) can
+/// `TlsDistConnection` (TLS, in the `crate::blocking::tls` sibling) can
 /// own their transport-specific type while delegating all I/O-loop logic here.
 ///
 /// `pub` so the TLS adapter can hold a `BlockingDistState` field directly
@@ -319,7 +324,7 @@ impl BlockingDistState {
     /// Returns `min(remaining, tick_interval, until_next_tick, 1ms floor)`.
     /// Used by adapter crates to compute their readiness-wait timeout so the
     /// poll loop wakes for tick management on schedule. Public so the TLS
-    /// sibling module ([`crate::blocking::tls`]) can use the same logic
+    /// sibling module (`crate::blocking::tls`) can use the same logic
     /// without duplicating field access.
     pub fn poll_select_slice(
         &self,
@@ -501,8 +506,8 @@ impl BlockingDistState {
     pub(crate) fn check_backpressure(&mut self) {
         let cap = self.tick.max_pending_writes_bytes;
         let len = self.write_buf.len();
-        let warn_threshold = cap * self.tick.backpressure_warn_pct as usize / 100;
-        let recover_threshold = cap * self.tick.backpressure_recover_pct as usize / 100;
+        let warn_threshold = scale_backpressure_pct(cap, self.tick.backpressure_warn_pct);
+        let recover_threshold = scale_backpressure_pct(cap, self.tick.backpressure_recover_pct);
 
         if !self.backpressure_warned && len > warn_threshold {
             self.push_lifecycle(DistConnectionEvent::BackpressureWarning {
@@ -510,7 +515,7 @@ impl BlockingDistState {
                 threshold: warn_threshold,
             });
             self.backpressure_warned = true;
-        } else if self.backpressure_warned && len < recover_threshold {
+        } else if self.backpressure_warned && (len < recover_threshold || len == 0) {
             self.push_lifecycle(DistConnectionEvent::BackpressureRecovered);
             self.backpressure_warned = false;
         }
@@ -578,7 +583,7 @@ impl BlockingDistState {
     /// handshake frame into the freshly-built connection state.
     ///
     /// Single remainder owner for every handshake-completion site: adapters
-    /// that complete the handshake externally (e.g. [`crate::blocking::tls`])
+    /// that complete the handshake externally (e.g. `crate::blocking::tls`)
     /// call this instead of driving `Connection::feed_bytes` directly, so the
     /// tick accounting and the BadFrame close path cannot drift between
     /// adapters. On a `BadFrame` event the method sets `closed_signaled` (the
