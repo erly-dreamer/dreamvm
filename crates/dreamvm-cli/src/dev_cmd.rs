@@ -1909,10 +1909,24 @@ impl DevOverlayServer {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
                             let mut req_buf = [0u8; 1024];
-                            let n = stream.read(&mut req_buf).unwrap_or(0);
-                            let req = String::from_utf8_lossy(&req_buf[..n]);
+                            let mut total = 0usize;
+                            while total < req_buf.len() {
+                                match stream.read(&mut req_buf[total..]) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        total += n;
+                                        if req_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                                    Err(_) => break,
+                                }
+                            }
+                            let req = String::from_utf8_lossy(&req_buf[..total]);
                             let path = req
                                 .lines()
                                 .next()
@@ -1955,6 +1969,8 @@ impl DevOverlayServer {
                                 body.len()
                             );
                             let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(40));

@@ -332,15 +332,11 @@ fn build_split_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("gen_event", "handler", 0), vec![]),
-                ctx.proper_list(ctx.tuple_any()),
+                ctx.proper_list(ctx.any()),
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("error")),
-                ctx.tuple(vec![
-                    ctx.atom_any(),
-                    ctx.tuple_any(),
-                    ctx.proper_list(ctx.tuple_any()),
-                ]),
+                ctx.tuple(vec![ctx.atom_any(), ctx.any(), ctx.proper_list(ctx.any())]),
             ]),
         }],
     }

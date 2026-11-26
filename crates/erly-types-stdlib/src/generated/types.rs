@@ -2309,8 +2309,8 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
         0,
         ctx.user_type(tr("file", "file_descriptor", 0), vec![]),
     );
-    ctx.define_body(&tr("file", "file_descriptor", 0), 0, ctx.tuple_any());
-    ctx.define_body(&tr("file", "file_info", 0), 0, ctx.tuple_any());
+    ctx.define_body(&tr("file", "file_descriptor", 0), 0, ctx.any());
+    ctx.define_body(&tr("file", "file_info", 0), 0, ctx.any());
     ctx.define_body(
         &tr("file", "file_info_option", 0),
         0,
@@ -3618,7 +3618,7 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
             ]),
         ])),
     );
-    ctx.define_body(&tr("inet", "hostent", 0), 0, ctx.tuple_any());
+    ctx.define_body(&tr("inet", "hostent", 0), 0, ctx.any());
     ctx.define_body(
         &tr("inet", "hostname", 0),
         0,
@@ -5253,7 +5253,7 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
         0,
         ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]),
     );
-    ctx.define_body(&tr("sets", "set_v1", 1), 1, ctx.tuple_any());
+    ctx.define_body(&tr("sets", "set_v1", 1), 1, ctx.any());
     ctx.define_body(
         &tr("sets", "set_v2", 1),
         1,
@@ -5309,7 +5309,7 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
         ctx.union(vec![ctx.atom_lit(a("undefined")), ctx.pid()]),
     );
     ctx.define_body(&tr("supervisor", "child_id", 0), 0, ctx.any());
-    ctx.define_body(&tr("supervisor", "child_rec", 0), 0, ctx.tuple_any());
+    ctx.define_body(&tr("supervisor", "child_rec", 0), 0, ctx.any());
     ctx.define_body(
         &tr("supervisor", "child_spec", 0),
         0,
@@ -5461,7 +5461,7 @@ pub(super) fn register(ctx: &erly_types::TypeCtx) {
             ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
         ]),
     );
-    ctx.define_body(&tr("supervisor", "state", 0), 0, ctx.tuple_any());
+    ctx.define_body(&tr("supervisor", "state", 0), 0, ctx.any());
     ctx.define_body(
         &tr("supervisor", "stop_rsn", 0),
         0,

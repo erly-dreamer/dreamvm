@@ -289,7 +289,7 @@ fn build_gethostbyaddr_2(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.tuple_any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
             ]),
         }],
     }
@@ -356,7 +356,7 @@ fn build_gethostbyname_3(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.tuple_any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
             ]),
         }],
     }
@@ -1406,13 +1406,7 @@ fn build_peernames_1(ctx: &TypeCtx) -> Signature {
 fn build_peernames_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![
-                ctx.user_type(tr("inet", "socket", 0), vec![]),
-                ctx.union(vec![
-                    ctx.tuple_any(),
-                    ctx.user_type(tr("gen_sctp", "assoc_id", 0), vec![]),
-                ]),
-            ],
+            args: vec![ctx.user_type(tr("inet", "socket", 0), vec![]), ctx.param(1)],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
@@ -1603,13 +1597,7 @@ fn build_socknames_1(ctx: &TypeCtx) -> Signature {
 fn build_socknames_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![
-                ctx.user_type(tr("inet", "socket", 0), vec![]),
-                ctx.union(vec![
-                    ctx.tuple_any(),
-                    ctx.user_type(tr("gen_sctp", "assoc_id", 0), vec![]),
-                ]),
-            ],
+            args: vec![ctx.user_type(tr("inet", "socket", 0), vec![]), ctx.param(1)],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),

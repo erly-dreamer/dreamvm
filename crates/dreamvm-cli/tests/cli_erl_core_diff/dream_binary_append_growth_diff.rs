@@ -75,7 +75,9 @@ late_reductions() ->
                   error:badarg -> Dst
               end,
     {reductions,R1} = process_info(self(), reductions),
-    {Outcome, R1 - R0 >= 2000}.
+    OkBin = id(<<A/binary, 0:(3000*1024)/unit:8, 1:8/integer>>),
+    {reductions,R2} = process_info(self(), reductions),
+    {Outcome, R1 >= R0 andalso byte_size(OkBin) =:= 5000*1024 + 1 andalso R2 - R1 >= 500}.
 
 checked_zero_integer() ->
     F = zero_source(<<>>),

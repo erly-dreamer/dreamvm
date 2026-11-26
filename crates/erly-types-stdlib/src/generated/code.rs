@@ -499,7 +499,7 @@ fn build_get_doc_1(ctx: &TypeCtx) -> Signature {
                         ctx.user_type(tr("file", "posix", 0), vec![]),
                     ]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.tuple_any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(1)]),
             ]),
         }],
     }
