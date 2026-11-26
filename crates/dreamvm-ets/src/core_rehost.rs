@@ -4800,7 +4800,11 @@ fn validate_select_replace_keeps_key(
         let body_w = *tail.get(3).ok_or(HeapErr::BadArg)?;
         let _ = collect_proper_list(heap, guards_w)?;
         let body = collect_proper_list(heap, body_w)?;
-        let last_body = *body.last().ok_or(HeapErr::BadArg)?;
+        // OTP `db_match_eq_body` (`erl_db_util.c`) requires exactly one body expression.
+        let [only_body] = body.as_slice() else {
+            return Err(HeapErr::BadArg);
+        };
+        let last_body = *only_body;
 
         if let Some(a_id) = last_body.as_atom()
             && atoms.resolve(a_id).as_deref() == Some("$_")
@@ -4808,15 +4812,14 @@ fn validate_select_replace_keeps_key(
             continue;
         }
 
-        let head_key_opt = tuple_element_1based(heap, head_w, keypos_1based).ok();
+        // Any non-`'$_'` replacement requires a key-bearing head tuple before admitting
+        // constant-tuple or projected-key (`{element, KeyPos, '$_'}`) constructions.
+        let head_key = tuple_element_1based(heap, head_w, keypos_1based)?;
 
         if let Some(const_val) = expr_is_const_literal(heap, atoms, last_body)
             && heap.object_tail(const_val, TAG_TUPLE).is_some()
         {
             let body_key = tuple_element_1based(heap, const_val, keypos_1based)?;
-            let Some(head_key) = head_key_opt else {
-                return Err(HeapErr::BadArg);
-            };
             if contains_map(heap, body_key)
                 || !pattern_has_no_match_vars(heap, atoms, head_key)
                 || !beam_eq_exact_in_heap(heap, head_key, body_key)
@@ -4840,9 +4843,6 @@ fn validate_select_replace_keeps_key(
             continue;
         }
 
-        let Some(head_key) = head_key_opt else {
-            return Err(HeapErr::BadArg);
-        };
         if !contains_map(heap, body_key_expr)
             && head_pat_matches_body_expr_exact(heap, atoms, head_key, body_key_expr)
         {
@@ -4953,6 +4953,7 @@ fn rewrite_expr_whole_row_iter(
         MakeCons,
         MakeEscapedTuple(usize),
         MakeOpTuple(RawWord, usize),
+        MakeMap(usize),
     }
 
     let mut stack = vec![Step::Visit(root)];
@@ -4989,17 +4990,23 @@ fn rewrite_expr_whole_row_iter(
                             vals.push(w);
                             continue;
                         }
-                        let inner_elems = {
-                            let i_tail =
-                                heap.object_tail(inner, TAG_TUPLE).ok_or(HeapErr::BadArg)?;
-                            let i_hdr = i_tail.first().ok_or(HeapErr::BadArg)?.0;
-                            let i_arity = RawWord::header_payload(i_hdr);
-                            i_tail.get(1..1 + i_arity).ok_or(HeapErr::BadArg)?.to_vec()
-                        };
-                        stack.push(Step::MakeEscapedTuple(inner_elems.len()));
-                        for &e in inner_elems.iter().rev() {
-                            stack.push(Step::Visit(e));
+                        if let Some(i_tail) = heap.object_tail(inner, TAG_TUPLE)
+                            && let Some(&i_hdr) = i_tail.first()
+                            && (i_hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
+                        {
+                            let i_arity = RawWord::header_payload(i_hdr.0);
+                            let inner_elems = i_tail
+                                .get(1..1 + i_arity)
+                                .ok_or(HeapErr::BadArg)?
+                                .to_vec();
+                            stack.push(Step::MakeEscapedTuple(inner_elems.len()));
+                            for &e in inner_elems.iter().rev() {
+                                stack.push(Step::Visit(e));
+                            }
+                            continue;
                         }
+                        // Zero-argument operator such as `{node}` or `{self}` has no children.
+                        vals.push(w);
                         continue;
                     }
                     if let [first_el, _] = elems.as_slice()
@@ -5016,6 +5023,18 @@ fn rewrite_expr_whole_row_iter(
                         }
                         continue;
                     }
+                }
+                if let Some(pairs) = dreamvm_core_heap::etf_wire::collect_map_pairs_iter(heap, w) {
+                    if pairs.is_empty() {
+                        vals.push(w);
+                        continue;
+                    }
+                    stack.push(Step::MakeMap(pairs.len()));
+                    for (k, v) in pairs.into_iter().rev() {
+                        stack.push(Step::Visit(v));
+                        stack.push(Step::Visit(k));
+                    }
+                    continue;
                 }
                 vals.push(w);
             }
@@ -5039,6 +5058,29 @@ fn rewrite_expr_whole_row_iter(
                 tup_elems.extend_from_slice(slice);
                 vals.truncate(base);
                 vals.push(heap.alloc_tuple(&tup_elems));
+            }
+            Step::MakeMap(n) => {
+                let count = n.checked_mul(2).ok_or(HeapErr::BadArg)?;
+                let base = vals.len().checked_sub(count).ok_or(HeapErr::BadArg)?;
+                let mut pairs = Vec::with_capacity(n);
+                for chunk in vals[base..].chunks_exact(2) {
+                    pairs.push((chunk[0], chunk[1]));
+                }
+                vals.truncate(base);
+                let map_w = if n <= dreamvm_core_heap::flatmap::MAX_FLATMAP_ARITY {
+                    dreamvm_core_heap::flatmap::alloc_flatmap_pairs_with_atoms_raw(
+                        heap,
+                        Some(atoms),
+                        &pairs,
+                    )?
+                } else {
+                    dreamvm_core_heap::hamt::alloc_hamt_from_pairs_with_atoms(
+                        heap,
+                        Some(atoms),
+                        &pairs,
+                    )
+                };
+                vals.push(map_w);
             }
         }
     }
@@ -6438,12 +6480,15 @@ thread_local! {
     static FAST_ETS_TLS: RefCell<FastEtsTls> = const { RefCell::new(FastEtsTls::const_new()) };
 }
 
-static BOUND_CORE_ETS: LazyLock<RwLock<HashMap<u64, Weak<CoreEtsRegistry>>>> =
+static BOUND_CORE_ETS: LazyLock<RwLock<HashMap<u64, (u64, Weak<CoreEtsRegistry>)>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Monotonic generation bumped on every `bind_core_ets_registry` / `CoreEtsBindingGuard::drop`
 /// so thread-local `LAZY_CORE_ETS` and `FAST_ETS_TLS` caches invalidate immediately without holding strong `Arc`s.
 static BOUND_ETS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic binding identifier sealing [`CoreEtsBindingGuard::drop`] to its own installation.
+static NEXT_BINDING_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Runs `f` with `registry` installed as the thread-local active [`CoreEtsRegistry`]
 /// for `CoreBifFn` / `#[bif]` calls.
@@ -6476,6 +6521,7 @@ impl Drop for CoreEtsTlsRestore {
 /// instance so [`CoreBifEnv`] calls dispatch directly onto `CoreEtsRegistry`.
 pub struct CoreEtsBindingGuard {
     key: u64,
+    binding_id: u64,
     _keep: Arc<CoreEtsRegistry>,
 }
 
@@ -6484,15 +6530,27 @@ static FALLBACK_CORE_ETS: LazyLock<RwLock<HashMap<u64, Arc<CoreEtsRegistry>>>> =
 
 impl Drop for CoreEtsBindingGuard {
     fn drop(&mut self) {
-        BOUND_CORE_ETS
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.key);
-        FALLBACK_CORE_ETS
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.key);
-        BOUND_ETS_EPOCH.fetch_add(1, AtomicOrdering::Release);
+        let removed = {
+            let mut bound = BOUND_CORE_ETS
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if bound
+                .get(&self.key)
+                .is_some_and(|(id, _)| *id == self.binding_id)
+            {
+                bound.remove(&self.key);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            FALLBACK_CORE_ETS
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.key);
+            BOUND_ETS_EPOCH.fetch_add(1, AtomicOrdering::Release);
+        }
     }
 }
 
@@ -6503,13 +6561,15 @@ pub fn bind_core_ets_registry(
     core_ets: Arc<CoreEtsRegistry>,
 ) -> CoreEtsBindingGuard {
     let key = heap_ets.instance_id();
+    let binding_id = NEXT_BINDING_ID.fetch_add(1, AtomicOrdering::Relaxed);
     BOUND_CORE_ETS
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, Arc::downgrade(&core_ets));
+        .insert(key, (binding_id, Arc::downgrade(&core_ets)));
     BOUND_ETS_EPOCH.fetch_add(1, AtomicOrdering::Release);
     CoreEtsBindingGuard {
         key,
+        binding_id,
         _keep: core_ets,
     }
 }
@@ -6566,7 +6626,7 @@ fn resolve_core_ets_for_env_slow(key: u64) -> Arc<CoreEtsRegistry> {
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key)
-        .and_then(Weak::upgrade)
+        .and_then(|(_, weak)| weak.upgrade())
     {
         arc
     } else if let Some(arc) = FALLBACK_CORE_ETS

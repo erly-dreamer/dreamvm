@@ -3643,3 +3643,190 @@ fn compat_error_causes_match_otp29_and_fast_path_does_not_retry() {
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, Some("position"));
 }
+
+#[test]
+fn select_replace_rejects_multi_expr_body_and_keyless_head_projection() {
+    let mut vm = TestVm::new();
+    let owner = pid(1);
+
+    let tab = vm
+        .call(owner, "new", 2, |h, a| {
+            vec![atom(a, "sr_valid"), list(h, &[atom(a, "set"), atom(a, "public")])]
+        })
+        .unwrap();
+    vm.call(owner, "insert", 2, |h, a| {
+        vec![tab, h.alloc_tuple2(atom(a, "k1"), RawWord::small(10))]
+    })
+    .unwrap();
+
+    // 1. Multi-expression body must be rejected even if the last expression preserves the key.
+    let multi_body = vm.call(owner, "select_replace", 2, |h, a| {
+        let head = h.alloc_tuple2(atom(a, "k1"), atom(a, "$1"));
+        let repl_inner = h.alloc_tuple2(atom(a, "k1"), atom(a, "$1"));
+        let repl = h.alloc_tuple(&[repl_inner]);
+        let body = list(h, &[RawWord::small(1), repl]);
+        let clause = h.alloc_tuple(&[head, RawWord::nil(), body]);
+        vec![tab, list(h, &[clause])]
+    });
+    assert_eq!(multi_body, Err(BifErr::BadArg));
+
+    // 2. `{element, KeyPos, '$_'}` without a key-bearing head tuple (`'_'` or `'$1'`) must fail.
+    for head_name in ["_", "$1"] {
+        let res = vm.call(owner, "select_replace", 2, |h, a| {
+            let proj = h.alloc_tuple(&[atom(a, "element"), RawWord::small(1), atom(a, "$_")]);
+            let repl_inner = h.alloc_tuple2(proj, RawWord::small(99));
+            let repl = h.alloc_tuple(&[repl_inner]);
+            let body = list(h, &[repl]);
+            let clause = h.alloc_tuple(&[atom(a, head_name), RawWord::nil(), body]);
+            vec![tab, list(h, &[clause])]
+        });
+        assert_eq!(res, Err(BifErr::BadArg), "head {head_name} must be rejected");
+    }
+
+    // 3. Key-bearing head tuple with `{element, 1, '$_'}` and whole-row `'$_'` with wildcard head still succeed.
+    let ok_proj = vm
+        .call(owner, "select_replace", 2, |h, a| {
+            let head = h.alloc_tuple2(atom(a, "k1"), atom(a, "_"));
+            let proj = h.alloc_tuple(&[atom(a, "element"), RawWord::small(1), atom(a, "$_")]);
+            let repl_inner = h.alloc_tuple2(proj, RawWord::small(99));
+            let repl = h.alloc_tuple(&[repl_inner]);
+            let body = list(h, &[repl]);
+            let clause = h.alloc_tuple(&[head, RawWord::nil(), body]);
+            vec![tab, list(h, &[clause])]
+        })
+        .unwrap();
+    assert_eq!(ok_proj, RawWord::small(1));
+
+    let ok_whole = vm
+        .call(owner, "select_replace", 2, |h, a| {
+            let body = list(h, &[atom(a, "$_")]);
+            let clause = h.alloc_tuple(&[atom(a, "_"), RawWord::nil(), body]);
+            vec![tab, list(h, &[clause])]
+        })
+        .unwrap();
+    assert_eq!(ok_whole, RawWord::small(1));
+}
+
+#[test]
+fn standalone_match_spec_supports_zero_arg_ops_and_whole_row_in_maps() {
+    let mut vm = TestVm::new();
+    let owner = pid(1);
+
+    // 1. Zero-argument operator `{node}` must compile and evaluate via `match_spec_run_r/3`.
+    let ms_node = vm
+        .call(owner, "match_spec_compile", 1, |h, a| {
+            let node_call = h.alloc_tuple(&[atom(a, "node")]);
+            let body = list(h, &[node_call]);
+            let clause = h.alloc_tuple(&[atom(a, "_"), RawWord::nil(), body]);
+            vec![list(h, &[clause])]
+        })
+        .expect("{node} must compile");
+    let node_out = vm
+        .call(owner, "match_spec_run_r", 3, |h, _| {
+            vec![list(h, &[RawWord::small(1)]), ms_node, RawWord::nil()]
+        })
+        .unwrap();
+    assert_eq!(vm.decode(node_out), "[nonode@nohost]");
+
+    // 2. `'$_'` inside map keys and values must refer to the original item, not `{Item}`,
+    //    while `{const, #{k => '$_'}}` stays literal.
+    let ms_map = vm
+        .call(owner, "match_spec_compile", 1, |h, a| {
+            let map_val = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_with_atoms_raw(
+                h,
+                Some(a),
+                &[(atom(a, "k"), atom(a, "$_"))],
+            )
+            .unwrap();
+            let map_key = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_with_atoms_raw(
+                h,
+                Some(a),
+                &[(atom(a, "$_"), atom(a, "ok"))],
+            )
+            .unwrap();
+            let lit_map = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_with_atoms_raw(
+                h,
+                Some(a),
+                &[(atom(a, "c"), atom(a, "$_"))],
+            )
+            .unwrap();
+            let const_map = h.alloc_tuple2(atom(a, "const"), lit_map);
+            let res_inner = h.alloc_tuple(&[map_val, map_key, const_map]);
+            let res_expr = h.alloc_tuple(&[res_inner]);
+            let body = list(h, &[res_expr]);
+            let clause = h.alloc_tuple(&[atom(a, "_"), RawWord::nil(), body]);
+            vec![list(h, &[clause])]
+        })
+        .expect("map match spec must compile");
+
+    let map_out = vm
+        .call(owner, "match_spec_run_r", 3, |h, _| {
+            vec![list(h, &[RawWord::small(42)]), ms_map, RawWord::nil()]
+        })
+        .unwrap();
+    let elems_ok = vm
+        .region
+        .with_heap_mut(|h| {
+            let items = collect_list(h, map_out);
+            assert_eq!(items.len(), 1);
+            let tup = tuple_elems(h, items[0]);
+            assert_eq!(tup.len(), 3);
+            let p_val = dreamvm_core_heap::etf_wire::collect_map_pairs_iter(h, tup[0]).unwrap();
+            let p_key = dreamvm_core_heap::etf_wire::collect_map_pairs_iter(h, tup[1]).unwrap();
+            let p_const = dreamvm_core_heap::etf_wire::collect_map_pairs_iter(h, tup[2]).unwrap();
+            assert_eq!(p_val, vec![(atom(&vm.atoms, "k"), RawWord::small(42))]);
+            assert_eq!(p_key, vec![(RawWord::small(42), atom(&vm.atoms, "ok"))]);
+            assert_eq!(
+                p_const,
+                vec![(atom(&vm.atoms, "c"), atom(&vm.atoms, "$_"))]
+            );
+            true
+        })
+        .unwrap()
+        .0;
+    assert!(elems_ok);
+}
+
+#[test]
+fn dropping_older_binding_guard_preserves_replacement_binding() {
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let stub = CoreHeapStubRegistry::new();
+    let reg1 = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    let reg2 = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    let p1 = pid(1);
+
+    region
+        .with_heap_mut(|h| {
+            reg2.create_table(
+                h,
+                &atoms,
+                p1,
+                atoms.intern("from_reg2"),
+                dreamvm_ets::CoreEtsCreateOptions {
+                    named_table: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        })
+        .unwrap();
+
+    let guard1 = bind_core_ets_registry(&stub, Arc::clone(&reg1));
+    let guard2 = bind_core_ets_registry(&stub, Arc::clone(&reg2));
+
+    // Dropping the older guard must NOT disturb `guard2`'s active binding.
+    drop(guard1);
+
+    let compat_whereis = lookup_compat_bif("whereis", 1);
+    let (res, cause) =
+        call_compat_with_cause(compat_whereis, &mut region, &stub, &atoms, p1, |_, a| {
+            vec![atom(a, "from_reg2")]
+        });
+    assert_eq!(cause, None);
+    let w = res.expect("whereis must succeed");
+    assert_ne!(w, RawWord::atom(ATOM_UNDEFINED));
+    drop(guard2);
+}
