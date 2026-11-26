@@ -18,6 +18,8 @@ pub const DIST_HUB_ROUTE_TAG: u8 = b'R';
 
 /// Maximum hop count permitted on a routed `DIST_HUB_ROUTE_TAG` envelope (`Worker -> Core -> Core -> Worker`).
 pub const MAX_HUB_ROUTE_TTL: u8 = 2;
+const MAX_HUB_MEMBERS: usize = 65_536;
+const MAX_HUB_WORKER_OWNERS: usize = 131_072;
 
 /// Role of a node inside a [`TopologyPolicy::HubTier`] cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -176,7 +178,7 @@ pub fn select_hub_relay<'a>(
 /// Decoded view over a `[131, b'R', ...]` routed hub envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HubRoutedEnvelope<'a> {
-    /// Remaining relay hops (`>= 0`).
+    /// Remaining relay hops, from zero through [`MAX_HUB_ROUTE_TTL`].
     pub ttl: u8,
     /// Authenticated originating node name (`"name@host"`).
     pub src_node: &'a str,
@@ -192,6 +194,7 @@ pub struct HubRoutedEnvelope<'a> {
 
 /// Wraps an inner distribution frame body (`[131, 'D'|'E'|'F', ...]`) into a body-only
 /// `[131, 'R', ...]` routed hub frame carrying the sender's `src_creation`.
+/// Returns `None` for empty inner bodies or a hop count above [`MAX_HUB_ROUTE_TTL`].
 #[must_use]
 pub fn encode_hub_routed_body(
     ttl: u8,
@@ -201,6 +204,9 @@ pub fn encode_hub_routed_body(
     sender_key: u64,
     inner_frame: &[u8],
 ) -> Option<Vec<u8>> {
+    if ttl > MAX_HUB_ROUTE_TTL || inner_frame.is_empty() {
+        return None;
+    }
     let src_b = src_node.as_bytes();
     let dst_b = dst_node.as_bytes();
     let src_len = u16::try_from(src_b.len()).ok()?;
@@ -227,8 +233,8 @@ pub fn encode_hub_routed_body(
     Some(out)
 }
 
-/// Rewrites the `ttl` byte of an already-encoded `[131, b'R', ttl, ...]` body in `O(1)`
-/// without decoding or copying the inner ETF payload.
+/// Copies an already-encoded routed body and decrements its hop count without decoding
+/// the inner frame. Returns `None` for an exhausted or out-of-range count.
 #[must_use]
 pub fn decrement_hub_routed_body_ttl(routed_body: &[u8]) -> Option<Vec<u8>> {
     if routed_body.len() < 20
@@ -238,13 +244,11 @@ pub fn decrement_hub_routed_body_ttl(routed_body: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let ttl = *routed_body.get(2)?;
-    if ttl == 0 {
+    if ttl == 0 || ttl > MAX_HUB_ROUTE_TTL {
         return None;
     }
     let mut forwarded = routed_body.to_vec();
-    if let Some(slot) = forwarded.get_mut(2) {
-        *slot = ttl - 1;
-    }
+    forwarded[2] = ttl - 1;
     Some(forwarded)
 }
 
@@ -252,7 +256,7 @@ pub fn decrement_hub_routed_body_ttl(routed_body: &[u8]) -> Option<Vec<u8>> {
 #[must_use]
 pub fn decode_hub_routed_body(body: &[u8]) -> Option<HubRoutedEnvelope<'_>> {
     let (&[ver, tag, ttl], rest) = body.split_first_chunk::<3>()?;
-    if ver != ETF_VERSION_MAGIC || tag != DIST_HUB_ROUTE_TAG {
+    if ver != ETF_VERSION_MAGIC || tag != DIST_HUB_ROUTE_TAG || ttl > MAX_HUB_ROUTE_TTL {
         return None;
     }
     let (src_len_b, rest) = rest.split_first_chunk::<2>()?;
@@ -284,12 +288,16 @@ pub fn decode_hub_routed_body(body: &[u8]) -> Option<HubRoutedEnvelope<'_>> {
 
 /// Encodes a full-snapshot `DIST_HUB_META_TAG` (`[131, b'H', 1, epoch: u64 BE, count: u32 BE, ...]`)
 /// frame body advertising all known live cluster members and each Core's attached Workers.
+/// Returns `None` above 65,536 members or 131,072 ownership entries.
 #[must_use]
 pub fn encode_hub_membership_body(
     epoch: u64,
     members: &[NodeName],
     worker_owners: &[(NodeName, NodeName)],
 ) -> Option<Vec<u8>> {
+    if members.len() > MAX_HUB_MEMBERS || worker_owners.len() > MAX_HUB_WORKER_OWNERS {
+        return None;
+    }
     let count = u32::try_from(members.len()).ok()?;
     let owners_count = u32::try_from(worker_owners.len()).ok()?;
     let mut out = Vec::with_capacity(19 + members.len() * 24 + worker_owners.len() * 40);
@@ -329,7 +337,7 @@ pub struct HubMembershipSnapshot {
     pub worker_owners: Vec<(NodeName, NodeName)>,
 }
 
-/// Parses a `[131, b'H', ...]` membership frame body.
+/// Parses one complete v1 membership body, including its worker-owner count.
 #[must_use]
 pub fn decode_hub_membership_body(body: &[u8]) -> Option<HubMembershipSnapshot> {
     let (&[ver, tag, kind], rest) = body.split_first_chunk::<3>()?;
@@ -340,7 +348,7 @@ pub fn decode_hub_membership_body(body: &[u8]) -> Option<HubMembershipSnapshot> 
     let epoch = u64::from_be_bytes(*epoch_b);
     let (cnt_b, mut cur) = rest.split_first_chunk::<4>()?;
     let count = u32::from_be_bytes(*cnt_b) as usize;
-    if count > 65_536 {
+    if count > MAX_HUB_MEMBERS {
         return None;
     }
     let mut members = Vec::with_capacity(count.min(256));
@@ -352,25 +360,26 @@ pub fn decode_hub_membership_body(body: &[u8]) -> Option<HubMembershipSnapshot> 
         let name = NodeName::parse(core::str::from_utf8(raw).ok()?).ok()?;
         members.push(name);
     }
-    let mut worker_owners = Vec::new();
-    if let Some((ocnt_b, mut ocur)) = cur.split_first_chunk::<4>() {
-        let ocount = u32::from_be_bytes(*ocnt_b) as usize;
-        if ocount > 131_072 {
-            return None;
-        }
-        worker_owners.reserve(ocount.min(256));
-        for _ in 0..ocount {
-            let (wlen_b, n1) = ocur.split_first_chunk::<2>()?;
-            let wlen = u16::from_be_bytes(*wlen_b) as usize;
-            let (wraw, n2) = n1.split_at_checked(wlen)?;
-            let (clen_b, n3) = n2.split_first_chunk::<2>()?;
-            let clen = u16::from_be_bytes(*clen_b) as usize;
-            let (craw, n4) = n3.split_at_checked(clen)?;
-            ocur = n4;
-            let wname = NodeName::parse(core::str::from_utf8(wraw).ok()?).ok()?;
-            let cname = NodeName::parse(core::str::from_utf8(craw).ok()?).ok()?;
-            worker_owners.push((wname, cname));
-        }
+    let (ocnt_b, mut ocur) = cur.split_first_chunk::<4>()?;
+    let ocount = u32::from_be_bytes(*ocnt_b) as usize;
+    if ocount > MAX_HUB_WORKER_OWNERS {
+        return None;
+    }
+    let mut worker_owners = Vec::with_capacity(ocount.min(256));
+    for _ in 0..ocount {
+        let (wlen_b, n1) = ocur.split_first_chunk::<2>()?;
+        let wlen = u16::from_be_bytes(*wlen_b) as usize;
+        let (wraw, n2) = n1.split_at_checked(wlen)?;
+        let (clen_b, n3) = n2.split_first_chunk::<2>()?;
+        let clen = u16::from_be_bytes(*clen_b) as usize;
+        let (craw, n4) = n3.split_at_checked(clen)?;
+        ocur = n4;
+        let wname = NodeName::parse(core::str::from_utf8(wraw).ok()?).ok()?;
+        let cname = NodeName::parse(core::str::from_utf8(craw).ok()?).ok()?;
+        worker_owners.push((wname, cname));
+    }
+    if !ocur.is_empty() {
+        return None;
     }
     Some(HubMembershipSnapshot {
         epoch,
@@ -402,4 +411,49 @@ pub(crate) const fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn membership_requires_the_complete_owner_section() {
+        let node = NodeName::parse("core@localhost").unwrap();
+        let body = encode_hub_membership_body(1, &[node], &[]).unwrap();
+        for missing in 1..=4 {
+            assert!(decode_hub_membership_body(&body[..body.len() - missing]).is_none());
+        }
+        assert!(decode_hub_membership_body(&body).is_some());
+        let mut trailing = body;
+        trailing.push(0);
+        assert!(decode_hub_membership_body(&trailing).is_none());
+    }
+
+    #[test]
+    fn membership_encoder_applies_receiver_count_limits() {
+        let node = NodeName::parse("core@localhost").unwrap();
+        let members = vec![node.clone(); 65_537];
+        assert!(encode_hub_membership_body(1, &members, &[]).is_none());
+        let owners = vec![(node.clone(), node); 131_073];
+        assert!(encode_hub_membership_body(1, &[], &owners).is_none());
+    }
+
+    #[test]
+    fn routed_envelope_requires_an_inner_frame() {
+        assert!(encode_hub_routed_body(0, "a@host", 1, "b@host", 0, &[]).is_none());
+    }
+
+    #[test]
+    fn routed_envelope_bounds_relay_hops_and_delivers_at_zero() {
+        let encode = |ttl| encode_hub_routed_body(ttl, "a@host", 1, "b@host", 0, &[131]);
+        assert!(encode(MAX_HUB_ROUTE_TTL + 1).is_none());
+        let mut body = encode(MAX_HUB_ROUTE_TTL).unwrap();
+        body[2] += 1;
+        assert!(decode_hub_routed_body(&body).is_none());
+        assert!(decrement_hub_routed_body_ttl(&body).is_none());
+        let final_hop = decrement_hub_routed_body_ttl(&encode(1).unwrap()).unwrap();
+        assert_eq!(decode_hub_routed_body(&final_hop).unwrap().ttl, 0);
+        assert!(decrement_hub_routed_body_ttl(&final_hop).is_none());
+    }
 }

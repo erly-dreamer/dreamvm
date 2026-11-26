@@ -3089,8 +3089,6 @@ impl CoreDistPeer {
                         let seq_id = u64::from_be_bytes(*seq_b);
                         let cur_total = self.inflight_fragment_bytes();
                         if cur_total.saturating_add(chunk.len()) > self.max_peer_frag_bytes {
-                            self.inflight_seq_bytes.clear();
-                            self.reassembler = FragmentReassembler::new();
                             return Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit));
                         }
                         match self

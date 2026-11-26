@@ -10,7 +10,7 @@
 //!   `OriginAlloc<Binary>`-tracked [`TrackedBinVec`] -> `Arc<TrackedBinBox>` (`0` double buffering).
 //! - Supports `discard_only` early-drop pre-filtering after control-tuple decode (e.g. `DOP_REG_SEND`
 //!   targeting an unknown or unregistered name, or stale-incarnation local PIDs), validating wire
-//!   ETF framing in `O(1)` memory without allocating slab words or binary buffers.
+//!   ETF framing with a bounded container stack and without retaining payload words or binaries.
 
 #![forbid(unsafe_code)]
 
@@ -242,9 +242,10 @@ impl EtfStreamDecoder {
         })
     }
 
-    /// Switches this decoder into zero-allocation `discard_only` mode and releases any
-    /// previously allocated slab storage before streaming a dropped payload.
+    /// Between top-level terms, releases slab storage and switches the decoder to
+    /// validating payload framing without materializing the decoded value.
     pub fn enter_discard_mode(&mut self) {
+        debug_assert!(self.is_idle());
         self.discard_only = true;
         self.slab = DetachedEtfSlab::new();
     }
@@ -259,7 +260,8 @@ impl EtfStreamDecoder {
     /// root term completes (`StreamTermStep::Done`) or `chunk` is exhausted (`NeedMore`).
     ///
     /// # Errors
-    /// Returns [`EtfDecodeErr`] on malformed ETF framing, invalid tags, or exceeded byte/container caps.
+    /// Returns [`EtfDecodeErr`] on malformed framing, invalid tags, or exceeded
+    /// byte or container caps. Discard the decoder after any error.
     pub fn feed_term_chunk(
         &mut self,
         chunk: &[u8],
@@ -272,8 +274,18 @@ impl EtfStreamDecoder {
             // 1. Advance any active multi-byte leaf first.
             if !matches!(self.active_leaf, ActiveLeaf::None) {
                 let rem = chunk.get(pos..).unwrap_or(&[]);
+                let remaining = match &self.active_leaf {
+                    ActiveLeaf::None => 0,
+                    ActiveLeaf::SkipBytes { remaining } => *remaining,
+                    ActiveLeaf::AtomBytes { len, buf, .. }
+                    | ActiveLeaf::StringBytes { len, buf }
+                    | ActiveLeaf::BigIntBytes { len, buf, .. } => len - buf.len(),
+                    ActiveLeaf::HeapBin { len, filled, .. }
+                    | ActiveLeaf::FixedTail { len, filled, .. } => usize::from(len - filled),
+                    ActiveLeaf::RefcBin { total_len, buf, .. } => total_len - buf.len(),
+                };
+                self.charge_bytes(remaining.min(rem.len()))?;
                 let (used, maybe_val) = self.step_active_leaf(rem, ctx)?;
-                self.charge_bytes(used)?;
                 pos += used;
                 let Some(val) = maybe_val else {
                     return Ok(StreamTermStep::NeedMore { consumed: pos });
@@ -292,10 +304,10 @@ impl EtfStreamDecoder {
                 let Some(&tag) = chunk.get(pos) else {
                     return Ok(StreamTermStep::NeedMore { consumed: pos });
                 };
+                self.charge_bytes(1)?;
                 self.check_tag_constraint(tag)?;
                 self.hdr_buf[0] = tag;
                 self.hdr_len = 1;
-                self.charge_bytes(1)?;
                 pos += 1;
             }
 
@@ -306,6 +318,7 @@ impl EtfStreamDecoder {
                 let avail = chunk.len().saturating_sub(pos);
                 let take = want.min(avail);
                 if take > 0 {
+                    self.charge_bytes(take)?;
                     let h_start = self.hdr_len as usize;
                     if let (Some(dst), Some(src)) = (
                         self.hdr_buf.get_mut(h_start..h_start + take),
@@ -314,7 +327,6 @@ impl EtfStreamDecoder {
                         dst.copy_from_slice(src);
                     }
                     self.hdr_len += take as u8;
-                    self.charge_bytes(take)?;
                     pos += take;
                 }
                 if (self.hdr_len as usize) < needed_hdr {
@@ -356,13 +368,14 @@ impl EtfStreamDecoder {
 
     #[inline]
     fn charge_bytes(&mut self, n: usize) -> Result<(), EtfDecodeErr> {
-        self.bytes_seen = self
+        let total = self
             .bytes_seen
             .checked_add(n)
             .ok_or(EtfDecodeErr::SystemLimit)?;
-        if self.bytes_seen > self.max_bytes {
+        if total > self.max_bytes {
             return Err(EtfDecodeErr::SystemLimit);
         }
+        self.bytes_seen = total;
         Ok(())
     }
 
@@ -752,13 +765,14 @@ impl EtfStreamDecoder {
 
     #[inline]
     fn push_containers(&mut self, count: usize) -> Result<(), EtfDecodeErr> {
-        self.pending_containers = self
+        let total = self
             .pending_containers
             .checked_add(count)
             .ok_or(EtfDecodeErr::SystemLimit)?;
-        if self.pending_containers > self.max_containers {
+        if total > self.max_containers {
             return Err(EtfDecodeErr::SystemLimit);
         }
+        self.pending_containers = total;
         Ok(())
     }
 
@@ -1257,7 +1271,7 @@ pub enum StreamCompletedFrame<E> {
         /// Optional root word of the message payload inside `slab`.
         payload_word: Option<RawWord>,
     },
-    /// Payload was discarded in `O(1)` memory after matching an early-drop pre-filter.
+    /// Payload was validated without materializing a term after matching an early-drop pre-filter.
     Discarded {
         /// Pre-computed event to report on completion.
         event: Option<E>,
@@ -1267,11 +1281,10 @@ pub enum StreamCompletedFrame<E> {
 struct InFlightStream<E> {
     expected_frag_id: u64,
     opcode: u8,
-    has_payload: bool,
     ctrl_word: Option<RawWord>,
     discard_event: Option<Option<E>>,
     decoder: EtfStreamDecoder,
-    buffered_bytes: usize,
+    accounted_bytes: usize,
 }
 
 /// Per-connection incremental `'D'` / `'E'` / `'F'` streaming decoder table.
@@ -1279,7 +1292,7 @@ pub struct StreamFragTable<E> {
     in_flight: HashMap<u64, InFlightStream<E>>,
     /// Maximum concurrent in-flight `'E'`/`'F'` sequences accepted.
     pub max_inflight_streams: usize,
-    /// Aggregate byte ceiling across all concurrent in-flight `'E'`/`'F'` streams.
+    /// Aggregate wire-byte ceiling across in-flight streams that are still materializing terms.
     pub max_peer_frag_bytes: usize,
 }
 
@@ -1306,10 +1319,10 @@ impl<E> StreamFragTable<E> {
         self.in_flight.len()
     }
 
-    /// Total wire bytes currently accounted across active `'E'`/`'F'` streams.
+    /// Wire bytes admitted for active streams that are still materializing terms.
     #[must_use]
     pub fn inflight_bytes(&self) -> usize {
-        self.in_flight.values().map(|s| s.buffered_bytes).sum()
+        self.in_flight.values().map(|s| s.accounted_bytes).sum()
     }
 
     /// Resets all in-flight streams (`on_nodedown`).
@@ -1319,10 +1332,13 @@ impl<E> StreamFragTable<E> {
 
     /// Feeds one complete length-delimited distribution frame body (`[131, 'D'|'E'|'F', ...]`),
     /// updating `in_cache` immediately on `'D'` and `'E'` and invoking `pre_filter` as soon as
-    /// the control tuple decodes.
+    /// a control tuple announcing a payload decodes. Like OTP, the decoder
+    /// ignores bytes in the final frame after the control and optional payload.
     ///
     /// # Errors
-    /// Returns `Err` on malformed distribution headers, invalid ETF payloads, or pre-filter rejection.
+    /// Returns `Err` on malformed distribution headers, invalid ETF payloads,
+    /// resource limits, or pre-filter rejection. Aggregate admission refusal
+    /// leaves all active sequences intact.
     #[allow(clippy::too_many_arguments)]
     pub fn push_dist_frame<Err, F>(
         &mut self,
@@ -1376,31 +1392,27 @@ impl<E> StreamFragTable<E> {
                     }));
                 }
                 let pay_bytes = body.get(consumed..).ok_or(EtfDecodeErr::Truncated)?;
-                match pre_filter(&dec.slab, opcode, ctrl_word, true)? {
+                let discard = match pre_filter(&dec.slab, opcode, ctrl_word, true)? {
                     PreFilterDecision::DiscardPayload { event } => {
                         dec.enter_discard_mode();
-                        let StreamTermStep::Done { .. } =
-                            dec.feed_term_chunk(pay_bytes, ctx, exports)?
-                        else {
-                            return Err(EtfDecodeErr::Truncated.into());
-                        };
-                        Ok(Some(StreamCompletedFrame::Discarded { event }))
+                        Some(event)
                     }
-                    PreFilterDecision::DecodePayload => {
-                        let StreamTermStep::Done {
-                            root: payload_word, ..
-                        } = dec.feed_term_chunk(pay_bytes, ctx, exports)?
-                        else {
-                            return Err(EtfDecodeErr::Truncated.into());
-                        };
-                        Ok(Some(StreamCompletedFrame::Decoded {
-                            opcode,
-                            slab: dec.slab,
-                            ctrl_word,
-                            payload_word: Some(payload_word),
-                        }))
-                    }
-                }
+                    PreFilterDecision::DecodePayload => None,
+                };
+                let StreamTermStep::Done { root, .. } =
+                    dec.feed_term_chunk(pay_bytes, ctx, exports)?
+                else {
+                    return Err(EtfDecodeErr::Truncated.into());
+                };
+                Ok(Some(match discard {
+                    Some(event) => StreamCompletedFrame::Discarded { event },
+                    None => StreamCompletedFrame::Decoded {
+                        opcode,
+                        slab: dec.slab,
+                        ctrl_word,
+                        payload_word: Some(root),
+                    },
+                }))
             }
             DIST_FRAG_HEADER_TAG => {
                 let Some((hdr16, after_hdr)) = rest.split_first_chunk::<16>() else {
@@ -1432,11 +1444,10 @@ impl<E> StreamFragTable<E> {
                 let mut stream = InFlightStream {
                     expected_frag_id: frag_id.saturating_sub(1),
                     opcode: 0,
-                    has_payload: false,
                     ctrl_word: None,
                     discard_event: None,
                     decoder: EtfStreamDecoder::new(&attab, opts)?,
-                    buffered_bytes: after_hdr.len(),
+                    accounted_bytes: after_hdr.len(),
                 };
 
                 let finished = Self::advance_stream_chunk(
@@ -1472,19 +1483,29 @@ impl<E> StreamFragTable<E> {
                     hdr16[8], hdr16[9], hdr16[10], hdr16[11], hdr16[12], hdr16[13], hdr16[14],
                     hdr16[15],
                 ]);
-                let cur_total = self.inflight_bytes();
-                if cur_total.saturating_add(chunk.len()) > self.max_peer_frag_bytes {
-                    self.in_flight.clear();
+                let stream = self
+                    .in_flight
+                    .get(&seq_id)
+                    .ok_or(EtfDecodeErr::BadFraming)?;
+                let charge = if stream.discard_event.is_some() {
+                    0
+                } else {
+                    chunk.len()
+                };
+                if charge != 0
+                    && self.inflight_bytes().saturating_add(charge) > self.max_peer_frag_bytes
+                {
                     return Err(EtfDecodeErr::SystemLimit.into());
                 }
-                let Some(mut stream) = self.in_flight.remove(&seq_id) else {
-                    return Err(EtfDecodeErr::BadFraming.into());
-                };
+                let mut stream = self
+                    .in_flight
+                    .remove(&seq_id)
+                    .ok_or(EtfDecodeErr::BadFraming)?;
                 if frag_id == 0 || frag_id != stream.expected_frag_id {
                     return Err(EtfDecodeErr::BadFraming.into());
                 }
                 stream.expected_frag_id = frag_id - 1;
-                stream.buffered_bytes = stream.buffered_bytes.saturating_add(chunk.len());
+                stream.accounted_bytes += charge;
 
                 let is_last = frag_id == 1;
                 let finished = Self::advance_stream_chunk(
@@ -1534,9 +1555,8 @@ impl<E> StreamFragTable<E> {
                         .ok_or(EtfDecodeErr::BadArg)?;
                     let has_payload = probe_opcode(opcode)?;
                     stream.opcode = opcode;
-                    stream.has_payload = has_payload;
                     stream.ctrl_word = Some(root);
-                    chunk = chunk.get(consumed..).unwrap_or(&[]);
+                    chunk = &chunk[consumed..];
 
                     if !has_payload {
                         if !is_last_frag {
@@ -1556,13 +1576,12 @@ impl<E> StreamFragTable<E> {
                     {
                         stream.discard_event = Some(event);
                         stream.decoder.enter_discard_mode();
-                        stream.buffered_bytes = 0;
+                        stream.accounted_bytes = 0;
                     }
                 }
             }
         }
 
-        // Control tuple is decoded and `has_payload == true`; stream payload chunk!
         if chunk.is_empty() && !stream.decoder.can_step_without_input() {
             return Ok(None);
         }
@@ -2410,4 +2429,198 @@ fn alloc_slab_flatmap(slab: &mut DetachedEtfSlab, pairs: &[(RawWord, RawWord)]) 
         slab.words.push(v);
     }
     RawWord::direct(TAG_BOXED, SPACE_DETACHED, fm_idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_context(test: impl FnOnce(EtfContext<'_>)) {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        let id = VmIdentity::new(&atoms, "stream@localhost", 1);
+        test(EtfContext {
+            atoms: &atoms,
+            nodes: &nodes,
+            local_id: &id,
+            cold_table: None,
+        });
+    }
+
+    #[test]
+    fn rejected_split_leaf_keeps_its_backing_and_byte_count() {
+        with_context(|ctx| {
+            let mut decoder = EtfStreamDecoder::new(
+                &[],
+                EtfDecodeOpts {
+                    max_bytes: 6,
+                    ..EtfDecodeOpts::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                decoder.feed_term_chunk(&[TAG_STRING_EXT, 0, 4, b'a'], ctx, None),
+                Ok(StreamTermStep::NeedMore { consumed: 4 })
+            );
+            assert_eq!(
+                decoder.feed_term_chunk(b"bcd", ctx, None),
+                Err(EtfDecodeErr::SystemLimit)
+            );
+            assert_eq!(decoder.bytes_seen, 4);
+            assert!(
+                matches!(&decoder.active_leaf, ActiveLeaf::StringBytes { buf, .. } if buf == b"a")
+            );
+        });
+    }
+
+    #[test]
+    fn rejected_container_budget_does_not_charge_pending_items() {
+        with_context(|ctx| {
+            let mut decoder = EtfStreamDecoder::new(
+                &[],
+                EtfDecodeOpts {
+                    max_containers: 1,
+                    ..EtfDecodeOpts::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                decoder.feed_term_chunk(&[TAG_SMALL_TUPLE_EXT, 2], ctx, None),
+                Err(EtfDecodeErr::SystemLimit)
+            );
+            assert_eq!(decoder.pending_containers, 0);
+        });
+    }
+
+    const CONTROL: &[u8] = &[TAG_SMALL_TUPLE_EXT, 1, TAG_SMALL_INTEGER_EXT, 1];
+
+    fn fragment(tag: u8, seq: u64, remaining: u64, chunk: &[u8]) -> Vec<u8> {
+        let mut body = vec![ETF_VERSION_MAGIC, tag];
+        body.extend_from_slice(&seq.to_be_bytes());
+        body.extend_from_slice(&remaining.to_be_bytes());
+        body.extend_from_slice(chunk);
+        body
+    }
+
+    fn push(
+        table: &mut StreamFragTable<()>,
+        ctx: EtfContext<'_>,
+        body: &[u8],
+        has_payload: bool,
+        discard: bool,
+    ) -> Result<Option<StreamCompletedFrame<()>>, EtfDecodeErr> {
+        table.push_dist_frame(
+            body,
+            &mut InAtomCache::new(),
+            ctx,
+            false,
+            None,
+            |_| Ok(has_payload),
+            |_, _, _, _| {
+                Ok(if discard {
+                    PreFilterDecision::DiscardPayload { event: None }
+                } else {
+                    PreFilterDecision::DecodePayload
+                })
+            },
+        )
+    }
+
+    #[test]
+    fn complete_frames_ignore_bytes_after_the_last_term() {
+        with_context(|ctx| {
+            for (has_payload, discard) in [(false, false), (true, false), (true, true)] {
+                let mut chunk = vec![0];
+                chunk.extend_from_slice(CONTROL);
+                if has_payload {
+                    chunk.push(TAG_NIL_EXT);
+                }
+                chunk.push(TAG_NIL_EXT);
+
+                let mut normal = vec![ETF_VERSION_MAGIC, DIST_HEADER_TAG];
+                normal.extend_from_slice(&chunk);
+                assert!(
+                    push(
+                        &mut StreamFragTable::default(),
+                        ctx,
+                        &normal,
+                        has_payload,
+                        discard
+                    )
+                    .unwrap()
+                    .is_some()
+                );
+
+                let mut table = StreamFragTable::default();
+                let start = fragment(DIST_FRAG_HEADER_TAG, 1, 2, &chunk[..3]);
+                let finish = fragment(DIST_FRAG_CONT_TAG, 1, 1, &chunk[3..]);
+                assert!(
+                    push(&mut table, ctx, &start, has_payload, discard)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    push(&mut table, ctx, &finish, has_payload, discard)
+                        .unwrap()
+                        .is_some()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn discarded_stream_does_not_charge_later_chunks_to_the_aggregate() {
+        with_context(|ctx| {
+            let mut table = StreamFragTable::new(16);
+            let start = fragment(
+                DIST_FRAG_HEADER_TAG,
+                1,
+                3,
+                &[&[0], CONTROL, &[TAG_BINARY_EXT, 0, 0, 0, 3]].concat(),
+            );
+            assert!(push(&mut table, ctx, &start, true, true).unwrap().is_none());
+            let next = fragment(DIST_FRAG_CONT_TAG, 1, 2, &[0]);
+            assert!(push(&mut table, ctx, &next, true, true).unwrap().is_none());
+            assert_eq!(table.inflight_count(), 1);
+            assert_eq!(table.inflight_bytes(), 0);
+            let last = fragment(DIST_FRAG_CONT_TAG, 1, 1, &[0, 0]);
+            assert!(matches!(
+                push(&mut table, ctx, &last, true, true),
+                Ok(Some(StreamCompletedFrame::Discarded { .. }))
+            ));
+        });
+    }
+
+    #[test]
+    fn aggregate_refusal_retains_existing_fragment_sequences() {
+        with_context(|ctx| {
+            let mut table = StreamFragTable::new(12);
+            for seq in 1..=2 {
+                let start = fragment(DIST_FRAG_HEADER_TAG, seq, 2, &[&[0], CONTROL].concat());
+                assert!(
+                    push(&mut table, ctx, &start, true, false)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let refused = fragment(
+                DIST_FRAG_CONT_TAG,
+                1,
+                1,
+                &[TAG_SMALL_TUPLE_EXT, 1, TAG_NIL_EXT],
+            );
+            assert!(matches!(
+                push(&mut table, ctx, &refused, true, false),
+                Err(EtfDecodeErr::SystemLimit)
+            ));
+            assert_eq!(table.inflight_count(), 2);
+            let last = fragment(DIST_FRAG_CONT_TAG, 2, 1, &[TAG_NIL_EXT]);
+            assert!(push(&mut table, ctx, &last, true, false).unwrap().is_some());
+            assert!(
+                push(&mut table, ctx, &refused, true, false)
+                    .unwrap()
+                    .is_some()
+            );
+        });
+    }
 }

@@ -1342,6 +1342,59 @@ fn peer_fragment_aggregate_cap_and_nodedown_eviction() {
     assert_eq!(peer_b.inflight_fragment_bytes(), 0);
 }
 
+#[test]
+fn buffered_fragment_aggregate_refusal_preserves_existing_sequences() {
+    let atoms = AtomTable::with_bootstrap();
+    let nodes = NodeIdentityTable::new();
+    let mut peer = CoreDistPeer::with_fragment_size(
+        VmIdentity::new(&atoms, "local@localhost", 1),
+        "peer@localhost",
+        1,
+        DFlags::default(),
+        1024,
+        &atoms,
+        &nodes,
+    );
+    peer.max_peer_frag_bytes = 28;
+    let frame = |tag, seq: u64, remaining: u64, body: &[u8]| {
+        let mut wire = u32::try_from(18 + body.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        wire.extend_from_slice(&[131, tag]);
+        wire.extend_from_slice(&seq.to_be_bytes());
+        wire.extend_from_slice(&remaining.to_be_bytes());
+        wire.extend_from_slice(body);
+        wire
+    };
+    for seq in 1..=2 {
+        let start = frame(b'E', seq, 2, &[0; 10]);
+        assert!(
+            peer.extract_wire_frames(&start, &atoms)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+    let refused = frame(b'F', 1, 1, &[0; 9]);
+    assert_eq!(
+        peer.extract_wire_frames(&refused, &atoms).err(),
+        Some(CoreDistErr::Decode(EtfDecodeErr::SystemLimit))
+    );
+    assert_eq!(peer.inflight_fragment_streams(), 2);
+    assert_eq!(
+        peer.extract_wire_frames(&frame(b'F', 2, 1, &[0]), &atoms)
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+    assert_eq!(
+        peer.extract_wire_frames(&refused, &atoms).unwrap().0.len(),
+        1
+    );
+}
+
 /// A sender's signals reach the peer in send order: a small message queued after
 /// a fragmented one is written after all of its fragments, as OTP's FIFO dist
 /// queue writes them; only heartbeat ticks go first.
