@@ -2404,6 +2404,15 @@ impl SharedColdResourceTable {
             .add_monitor(local_slot, generation, monitor)
     }
 
+    pub fn remove_monitor(&self, slot_idx: u32, generation: u32, ref_raw: RawWord) -> bool {
+        let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
+        self.inner.shards[shard_idx]
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_monitor(local_slot, generation, ref_raw)
+    }
+
     pub fn retire(&self, slot_idx: u32, generation: u32) -> bool {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
         let (retired, immediate) = self.inner.shards[shard_idx]

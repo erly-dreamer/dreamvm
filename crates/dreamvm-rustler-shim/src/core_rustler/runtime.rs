@@ -803,6 +803,11 @@ impl CoreResourceDomain {
             .unwrap_or_else(|e| e.into_inner());
         let mut pushed = 0usize;
         for entry in fired {
+            let _ = self.table.remove_monitor(
+                entry.monitor.handle.slot_idx,
+                entry.monitor.handle.generation,
+                RawWord::small(entry.monitor.id as i64),
+            );
             // OTP's `erts_fire_nif_monitor` (`erl_nif.c`) runs `down` only while the resource's
             // reference count is above zero; a resource whose last term and holder are gone is
             // dying, and its destructor deletes the monitor instead.
@@ -1028,11 +1033,20 @@ impl CoreResourceDomain {
         if handle != monitor.handle {
             return false;
         }
-        self.monitors
+        let removed = self
+            .monitors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&monitor.id)
-            .is_some()
+            .is_some();
+        if removed {
+            let _ = self.table.remove_monitor(
+                handle.slot_idx,
+                handle.generation,
+                RawWord::small(monitor.id as i64),
+            );
+        }
+        removed
     }
 
     fn enqueue_destructor(&self, dtor: Box<dyn FnOnce(Env<'_>) + Send>) {

@@ -638,15 +638,17 @@ struct VmProcessHost<'a> {
     state: &'a AttachedCoreVmState,
     caller_pid: Option<RawWord>,
     reductions_remaining: Cell<u32>,
+    charged_reductions: Cell<u32>,
 }
 
 impl<'a> VmProcessHost<'a> {
     #[inline(always)]
-    fn new(state: &'a AttachedCoreVmState, caller_pid: RawWord) -> Self {
+    fn new(state: &'a AttachedCoreVmState, caller_pid: RawWord, reductions_remaining: u32) -> Self {
         Self {
             state,
             caller_pid: caller_pid.as_pid().map(|_| caller_pid),
-            reductions_remaining: Cell::new(4_000),
+            reductions_remaining: Cell::new(reductions_remaining),
+            charged_reductions: Cell::new(0),
         }
     }
 
@@ -669,6 +671,8 @@ impl<'a> VmProcessHost<'a> {
     #[inline]
     fn consume_timeslice_shared(&self, percent_1_to_100: u32) -> bool {
         let charge = percent_1_to_100.saturating_mul(40);
+        self.charged_reductions
+            .set(self.charged_reductions.get().saturating_add(charge));
         let rem = self.reductions_remaining.get().saturating_sub(charge);
         self.reductions_remaining.set(rem);
         rem == 0
@@ -780,7 +784,7 @@ where
     let ret = match schedule {
         SchedulerFlags::Normal => match &vm_opt {
             Some(vm_state) => {
-                let host = VmProcessHost::new(vm_state, env.self_pid);
+                let host = VmProcessHost::new(vm_state, env.self_pid, env.reductions_remaining());
                 let call_ctx = NifCallCtx::new(
                     env.ctx,
                     &domain.atoms,
@@ -788,14 +792,19 @@ where
                     Some(env.ets),
                     host.caller_pid,
                 );
-                run_core_nif_on_ctx_with_host_ops(
+                let ret = run_core_nif_on_ctx_with_host_ops(
                     call_ctx,
                     domain,
                     Some(&host),
                     args,
                     &mut raised_out,
                     nif_fn,
-                )
+                );
+                let charged = host.charged_reductions.get();
+                if charged > 0 {
+                    env.ctx.charge_work(charged);
+                }
+                ret
             }
             None => {
                 let call_ctx =
@@ -892,8 +901,6 @@ where
             match name.as_str() {
                 "badarg" => return BifRet::err(BifErr::BadArg),
                 "badarity" => return BifRet::err(BifErr::BadArity),
-                "badmap" => return BifRet::err(BifErr::BadMap),
-                "badkey" => return BifRet::err(BifErr::BadKey),
                 "system_limit" => return BifRet::err(BifErr::SystemLimit),
                 "badarith" => return BifRet::err(BifErr::BadArith),
                 _ => {}
@@ -929,7 +936,8 @@ fn build_load_nif_error_tuple(
     text: &str,
 ) -> RawWord {
     let reason_atom = RawWord::atom(atoms.intern(reason));
-    let Some((err_tup, ov)) = owner.with_heap_mut(|hm| {
+    let heap_start = owner.young_top;
+    let Some((mut err_tup, ov)) = owner.with_heap_mut(|hm| {
         let mut list = RawWord::nil();
         for &b in text.as_bytes().iter().rev() {
             list = hm.alloc_cons(RawWord::small(i64::from(b)), list);
@@ -939,11 +947,10 @@ fn build_load_nif_error_tuple(
     }) else {
         return RawWord::atom(atoms.intern("load_failed"));
     };
-    let mut root = err_tup;
     if let Some(scratch) = ov {
-        owner.collect_minor(core::slice::from_mut(&mut root), Some(&scratch));
+        owner.absorb_overflow(scratch, heap_start, core::slice::from_mut(&mut err_tup));
     }
-    root
+    err_tup
 }
 
 impl CoreVmRustlerLease for AttachedCoreRustlerVm {
@@ -1033,7 +1040,7 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
             .with_bif_ctx(|ctx| DetachedTermSlab::from_heap(&ctx.heap, load_info_raw))
             .and_then(|(res, _)| res.ok());
 
-        let mut host = VmProcessHost::new(&self.state, caller_pid);
+        let mut host = VmProcessHost::new(&self.state, caller_pid, 4_000);
         let outcome = loader.run_on_load(
             &self.state.domain,
             &mut host,
@@ -1330,6 +1337,224 @@ mod tests {
         drop(dom_b);
         assert_eq!(weak_a.strong_count(), 0);
         assert_eq!(weak_b.strong_count(), 0);
+    }
+
+    #[test]
+    fn normal_consume_timeslice_charges_calling_process_extra_reds() {
+        static TEST_MOD: &str = "Elixir.TimesliceChargeTestMod";
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = SharedColdResourceTable::new();
+        let res_key = resources.table_id();
+        let lease = attach_core_rustler_vm_impl(
+            res_key,
+            test_callbacks(Arc::clone(&atoms), resources.clone()),
+        );
+        let vm_state = lookup_attached_vm_state(res_key).expect("attached vm");
+        let mut host = SimpleCoreProcessHost::new(Arc::clone(&vm_state.domain), None, 4_000);
+        CoreModuleNifLoader::new(TEST_MOD)
+            .run_on_load(
+                &vm_state.domain,
+                &mut host,
+                #[allow(clippy::redundant_closure)]
+                |env| Term::list_new_empty(env),
+                |_, _| true,
+            )
+            .expect("on_load commits");
+        drop(host);
+
+        let mut owner = RegionOwner::with_capacity(2048, 64);
+        let ets = EtsRegistry::new();
+        let persistent_terms = CorePersistentTermTable::new();
+        let mut observed_extra_reds = 0u32;
+        let _ = owner.with_bif_ctx(|ctx| {
+            let mut core_env = CoreBifEnv {
+                ctx,
+                self_pid: RawWord::pid(1, 0),
+                atoms: &atoms,
+                ets: &ets,
+                resources: &resources,
+                persistent_terms: &persistent_terms,
+                schedulers: 1,
+                sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
+                bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+                bad_culprit: RawWord::nil(),
+            };
+            let ret = invoke_core_nif_on_env(
+                &mut core_env,
+                &[],
+                SchedulerFlags::Normal,
+                TEST_MOD,
+                "test_native_impl",
+                |env, _| {
+                    assert!(!crate::schedule::consume_timeslice(env, 25));
+                    Ok(1_i64.encode(env))
+                },
+            );
+            assert_eq!(ret.into_result().unwrap().as_small(), Some(1));
+            observed_extra_reds = core_env.ctx.extra_reds;
+        });
+        assert_eq!(observed_extra_reds, 1_000);
+
+        let mut partly_spent_extra_reds = 0u32;
+        let _ = owner.with_bif_ctx(|ctx| {
+            ctx.reductions_remaining = 500;
+            let mut core_env = CoreBifEnv {
+                ctx,
+                self_pid: RawWord::pid(1, 0),
+                atoms: &atoms,
+                ets: &ets,
+                resources: &resources,
+                persistent_terms: &persistent_terms,
+                schedulers: 1,
+                sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
+                bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+                bad_culprit: RawWord::nil(),
+            };
+            let ret = invoke_core_nif_on_env(
+                &mut core_env,
+                &[],
+                SchedulerFlags::Normal,
+                TEST_MOD,
+                "test_native_impl",
+                |env, _| {
+                    assert!(
+                        crate::schedule::consume_timeslice(env, 25),
+                        "25% (1,000 reds) must exhaust a turn with 500 reductions remaining"
+                    );
+                    Ok(2_i64.encode(env))
+                },
+            );
+            assert_eq!(ret.into_result().unwrap().as_small(), Some(2));
+            partly_spent_extra_reds = core_env.ctx.extra_reds;
+        });
+        assert_eq!(partly_spent_extra_reds, 1_000);
+        drop(vm_state);
+        drop(lease);
+    }
+
+    #[test]
+    fn explicit_raise_badmap_and_badkey_preserve_bare_atom_reason() {
+        static TEST_MOD: &str = "Elixir.BadmapBadkeyReasonMod";
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = SharedColdResourceTable::new();
+        let res_key = resources.table_id();
+        let lease = attach_core_rustler_vm_impl(
+            res_key,
+            test_callbacks(Arc::clone(&atoms), resources.clone()),
+        );
+        let vm_state = lookup_attached_vm_state(res_key).expect("attached vm");
+        let mut host = SimpleCoreProcessHost::new(Arc::clone(&vm_state.domain), None, 4_000);
+        CoreModuleNifLoader::new(TEST_MOD)
+            .run_on_load(
+                &vm_state.domain,
+                &mut host,
+                #[allow(clippy::redundant_closure)]
+                |env| Term::list_new_empty(env),
+                |_, _| true,
+            )
+            .expect("on_load commits");
+        drop(host);
+
+        let mut owner = RegionOwner::with_capacity(2048, 64);
+        for name in ["badmap", "badkey"] {
+            let ret = run_nif_via_private(
+                &mut owner,
+                &atoms,
+                &resources,
+                TEST_MOD,
+                &[],
+                move |_, _| Err(Error::RaiseAtom(name)),
+            );
+            assert!(ret.is_err());
+            assert_cold_exception_atom(&atoms, name);
+
+            let ret_term = run_nif_via_private(
+                &mut owner,
+                &atoms,
+                &resources,
+                TEST_MOD,
+                &[],
+                move |env, _| {
+                    let atom = crate::Atom::from_str(env, name)?;
+                    Err(Error::RaiseTerm(Box::new(atom)))
+                },
+            );
+            assert!(ret_term.is_err());
+            assert_cold_exception_atom(&atoms, name);
+        }
+
+        drop(vm_state);
+        drop(lease);
+    }
+
+    #[test]
+    fn load_nif_error_tuple_overflow_preserves_existing_young_heap_objects() {
+        let atoms = AtomTable::with_bootstrap();
+        // Tiny nursery so allocating the error charlist + tuples MUST spill to OverflowScratch.
+        let mut owner = RegionOwner::with_capacity(16, 8);
+        let (existing_tup, ov) = owner
+            .with_heap_mut(|hm| hm.alloc_tuple2(RawWord::small(123), RawWord::small(456)))
+            .expect("allocate pre-existing young tuple");
+        assert!(ov.is_none());
+        let pre_gc_count = owner.gc_count;
+
+        let err_tup = build_load_nif_error_tuple(
+            &mut owner,
+            &atoms,
+            "load",
+            "Library load-call unsuccessful (1).",
+        );
+        assert_eq!(
+            owner.gc_count, pre_gc_count,
+            "overflowing load error must absorb in place instead of running unrooted minor GC"
+        );
+
+        // Pre-existing unrooted young object must still be intact at its original coordinate.
+        owner
+            .with_turn_read(existing_tup, |read, bw| {
+                assert_eq!(read.tuple_arity(bw), Some(2));
+                assert_eq!(
+                    read.tuple_element_1based(bw, 1)
+                        .and_then(|w| w.raw().as_small()),
+                    Some(123)
+                );
+                assert_eq!(
+                    read.tuple_element_1based(bw, 2)
+                        .and_then(|w| w.raw().as_small()),
+                    Some(456)
+                );
+            })
+            .expect("existing young tuple remains readable");
+
+        // Returned `{error, {load, "Library load-call unsuccessful (1)."}}` must also be valid.
+        owner
+            .with_turn_read(err_tup, |read, bw| {
+                assert_eq!(read.tuple_arity(bw), Some(2));
+                assert_eq!(
+                    read.tuple_element_1based(bw, 1)
+                        .and_then(|w| w.raw().as_atom()),
+                    Some(ATOM_ERROR)
+                );
+                let inner = read.tuple_element_1based(bw, 2).expect("inner tuple");
+                assert_eq!(read.tuple_arity(inner), Some(2));
+                let reason_id = read
+                    .tuple_element_1based(inner, 1)
+                    .and_then(|w| w.raw().as_atom())
+                    .expect("reason atom");
+                assert_eq!(atoms.resolve(reason_id).as_deref(), Some("load"));
+                let mut cur = read.tuple_element_1based(inner, 2).expect("charlist");
+                let mut bytes = Vec::new();
+                while let Some((h, t)) = read.as_cons(cur) {
+                    bytes.push(h.raw().as_small().expect("byte") as u8);
+                    cur = t;
+                }
+                assert!(cur.raw().is_nil());
+                assert_eq!(
+                    String::from_utf8(bytes).unwrap(),
+                    "Library load-call unsuccessful (1)."
+                );
+            })
+            .expect("error tuple remains readable");
     }
 
     impl PartialEq for NestedRes {

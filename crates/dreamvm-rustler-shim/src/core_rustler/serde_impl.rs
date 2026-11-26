@@ -754,11 +754,9 @@ impl<'a> ser::SerializeTupleVariant for SequenceSerializer<'a> {
 
 #[inline]
 fn visit_atom_str<'de, V: Visitor<'de>>(term: Term<'_>, visitor: V) -> Result<V::Value, Error> {
-    let id = term.raw.as_atom().ok_or(Error::InvalidAtom)? as usize;
-    term.env.0.atoms.with_read_slice(|slice| {
-        let name = slice.get(id).ok_or(Error::InvalidAtom)?;
-        visitor.visit_str(name.as_str())
-    })
+    let id = term.raw.as_atom().ok_or(Error::InvalidAtom)?;
+    let name = term.env.0.atoms.resolve(id).ok_or(Error::InvalidAtom)?;
+    visitor.visit_str(name.as_str())
 }
 
 fn build_map_bulk<'a>(
@@ -1454,16 +1452,20 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for VariantNameDeserializer<'a> {
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match self.0.get_type() {
             TermType::Atom => {
-                let id = self.0.raw.as_atom().ok_or(Error::InvalidVariantName)? as usize;
-                self.0.env.0.atoms.with_read_slice(|slice| {
-                    let s = slice.get(id).ok_or(Error::InvalidVariantName)?.as_str();
-                    let mapped = match s {
-                        "ok" => "Ok",
-                        "error" => "Err",
-                        other => other,
-                    };
-                    visitor.visit_str(mapped)
-                })
+                let id = self.0.raw.as_atom().ok_or(Error::InvalidVariantName)?;
+                let name = self
+                    .0
+                    .env
+                    .0
+                    .atoms
+                    .resolve(id)
+                    .ok_or(Error::InvalidVariantName)?;
+                let mapped = match name.as_str() {
+                    "ok" => "Ok",
+                    "error" => "Err",
+                    other => other,
+                };
+                visitor.visit_str(mapped)
             }
             TermType::Binary => visitor.visit_borrowed_str(parse_str(self.0)?),
             TermType::Integer | TermType::Float => visitor.visit_string(term_to_str(&self.0)?),
@@ -1750,5 +1752,149 @@ mod tests {
             });
             assert!(!ret.is_err());
         });
+    }
+
+    #[test]
+    fn serde_atom_and_variant_visitors_can_intern_dynamic_atoms_without_deadlock() {
+        use std::sync::Arc;
+
+        struct InterningStrSeed {
+            atoms: Arc<dreamvm_core_word::AtomTable>,
+            tag: &'static str,
+        }
+
+        impl<'de> de::DeserializeSeed<'de> for InterningStrSeed {
+            type Value = String;
+
+            fn deserialize<D: de::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                struct InterningVisitor {
+                    atoms: Arc<dreamvm_core_word::AtomTable>,
+                    tag: &'static str,
+                }
+                impl<'de> Visitor<'de> for InterningVisitor {
+                    type Value = String;
+
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        f.write_str("atom text")
+                    }
+
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        // Requesting a write lock on the same `AtomTable` deadlocks if
+                        // the deserializer kept the table read-locked across the visitor.
+                        let fresh = format!("serde_visitor_intern_{}_{v}", self.tag);
+                        let id = self.atoms.intern(&fresh);
+                        assert!(id > 0);
+                        Ok(v.to_owned())
+                    }
+                }
+                deserializer.deserialize_identifier(InterningVisitor {
+                    atoms: self.atoms,
+                    tag: self.tag,
+                })
+            }
+        }
+
+        struct InterningMapSeed {
+            atoms: Arc<dreamvm_core_word::AtomTable>,
+        }
+
+        impl<'de> de::DeserializeSeed<'de> for InterningMapSeed {
+            type Value = Vec<(String, i64)>;
+
+            fn deserialize<D: de::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                struct MapKeyVisitor {
+                    atoms: Arc<dreamvm_core_word::AtomTable>,
+                }
+                impl<'de> Visitor<'de> for MapKeyVisitor {
+                    type Value = Vec<(String, i64)>;
+
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        f.write_str("map with atom keys")
+                    }
+
+                    fn visit_map<A: de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut out = Vec::new();
+                        while let Some(k) = map.next_key_seed(InterningStrSeed {
+                            atoms: Arc::clone(&self.atoms),
+                            tag: "map_key",
+                        })? {
+                            let v: i64 = map.next_value()?;
+                            out.push((k, v));
+                        }
+                        Ok(out)
+                    }
+                }
+                deserializer.deserialize_struct(
+                    "ProbeStruct",
+                    &["alpha"],
+                    MapKeyVisitor { atoms: self.atoms },
+                )
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let domain = CoreResourceDomain::with_bootstrap_atoms();
+            // Ensure the table has a dynamic suffix so `with_read_slice` would hold the rwlock.
+            let _ = domain.atoms.intern("seed_dynamic_suffix_atom");
+            let mut owner = RegionOwner::with_capacity(2048, 64);
+            let _ = owner.with_bif_ctx(|ctx| {
+                let ret = run_core_nif(ctx, &domain, None, &[], |env, _| {
+                    // 1. Ordinary atom text (`visit_atom_str`).
+                    let atom_term = crate::Atom::from_str(env, "dyn_plain_atom")?.encode(env);
+                    let got = de::DeserializeSeed::deserialize(
+                        InterningStrSeed {
+                            atoms: Arc::clone(&domain.atoms),
+                            tag: "plain",
+                        },
+                        Deserializer::from(atom_term),
+                    )?;
+                    assert_eq!(got, "dyn_plain_atom");
+
+                    // 2. Enum variant name (`VariantNameDeserializer`).
+                    let variant_term = crate::Atom::from_str(env, "dyn_variant_atom")?.encode(env);
+                    let got_var = de::DeserializeSeed::deserialize(
+                        InterningStrSeed {
+                            atoms: Arc::clone(&domain.atoms),
+                            tag: "variant",
+                        },
+                        VariantNameDeserializer(variant_term),
+                    )?;
+                    assert_eq!(got_var, "dyn_variant_atom");
+
+                    // 3. Struct map key (`deserialize_struct` -> `MapDeserializer` -> `VariantNameDeserializer`).
+                    let struct_key = crate::Atom::from_str(env, "__struct__")?.encode(env);
+                    let struct_name = crate::Atom::from_str(env, "ProbeStruct")?.encode(env);
+                    let key = crate::Atom::from_str(env, "alpha")?.encode(env);
+                    let map_term = Term::map_from_arrays(
+                        env,
+                        &[struct_key, key],
+                        &[struct_name, 99_i64.encode(env)],
+                    )?;
+                    let pairs = de::DeserializeSeed::deserialize(
+                        InterningMapSeed {
+                            atoms: Arc::clone(&domain.atoms),
+                        },
+                        Deserializer::from(map_term),
+                    )?;
+                    assert_eq!(pairs, vec![("alpha".to_owned(), 99)]);
+
+                    Ok(0_i64.encode(env))
+                });
+                assert!(!ret.is_err());
+            });
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("Serde atom visitors must not deadlock on AtomTable write lock");
     }
 }

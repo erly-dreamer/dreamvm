@@ -114,6 +114,13 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         TurnRead::new([young_ro, old_ro, lit_ro, &[]], self.ctx.heap.bins)
     }
 
+    /// Returns the calling actor's live remaining reduction budget for the current turn.
+    #[inline(always)]
+    #[must_use]
+    pub fn reductions_remaining(&self) -> u32 {
+        self.ctx.reductions_remaining
+    }
+
     /// Downcasts the active per-VM filesystem subsystem handle attached to `self.ctx`.
     #[inline(always)]
     #[must_use]

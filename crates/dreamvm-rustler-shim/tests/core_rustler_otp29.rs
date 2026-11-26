@@ -1289,3 +1289,55 @@ fn owned_binary_collects_bytes_like_rustler() {
     let empty: OwnedBinary = std::iter::empty().collect();
     assert!(empty.as_slice().is_empty());
 }
+
+#[test]
+fn resource_demonitor_and_target_exit_clear_cold_slot_monitor_records() {
+    struct MonitoredProbe;
+    impl Resource for MonitoredProbe {
+        const IMPLEMENTS_DOWN: bool = true;
+        fn down<'a>(&'a self, _env: Env<'a>, _pid: LocalPid, _monitor: Monitor) {}
+    }
+
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    domain.register_resource_type::<MonitoredProbe>();
+    let target_a = RawWord::pid(41, 1);
+    let target_b = RawWord::pid(42, 1);
+    domain.register_live_pid(target_a);
+    domain.register_live_pid(target_b);
+
+    let mut owner = RegionOwner::with_capacity(512, 32);
+    let mut host = SimpleCoreProcessHost::new(Arc::clone(&domain), Some(RawWord::pid(1, 1)), 4_000);
+    let res_arc: Option<ResourceArc<MonitoredProbe>> = owner
+        .with_bif_ctx(|ctx| {
+            let mut held = None;
+            let ret = run_core_nif(ctx, &domain, Some(&mut host), &[], |env, _| {
+                let res = ResourceArc::new(MonitoredProbe);
+                let pid_a = LocalPid::from_raw_in_domain(target_a, domain.domain_id());
+                let pid_b = LocalPid::from_raw_in_domain(target_b, domain.domain_id());
+                let mon_a = env.monitor(&res, &pid_a).expect("monitor target_a");
+                let _mon_b = env.monitor(&res, &pid_b).expect("monitor target_b");
+                assert!(env.demonitor(&res, &mon_a));
+                assert!(!env.demonitor(&res, &mon_a));
+                held = Some(res);
+                Ok(0_i64.encode(env))
+            });
+            assert!(!ret.is_err());
+            held
+        })
+        .expect("with_bif_ctx")
+        .0;
+    let res_arc = res_arc.expect("resource created");
+
+    // Target B exits while `res_arc` remains alive; both the demonitored record (A)
+    // and the fired exit record (B) must be detached from the cold slot already.
+    domain.notify_process_exit(target_b);
+    let _ = domain.drain_callbacks();
+
+    drop(res_arc);
+    let stats = domain.table.drain_finalizers();
+    assert!(
+        stats.demonitored.is_empty(),
+        "cold slot must not retain already-demonitored or already-fired monitor records, found {:?}",
+        stats.demonitored
+    );
+}

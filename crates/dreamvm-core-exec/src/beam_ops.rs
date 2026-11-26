@@ -1459,6 +1459,7 @@ fn eval_core_bif_slot(
             ),
         };
         let self_pid = env.self_pid;
+        let reductions_remaining = *env.reductions_left;
         let schedulers = env.code_server.map_or(1, |cs| {
             cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
         });
@@ -1487,6 +1488,7 @@ fn eval_core_bif_slot(
                     wide_args = call_args[..n].iter().map(|&w| ctx.brand_raw(w)).collect();
                     &wide_args
                 };
+                ctx.reductions_remaining = reductions_remaining;
                 let mut cenv = CoreBifEnv {
                     ctx,
                     self_pid,
@@ -5789,6 +5791,7 @@ pub fn eval_nif_start_with_kernel(
     let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
     let args_copy = args_copy.as_mut_slice();
 
+    *env.reductions_left = *reds;
     let core_res = eval_core_bif_slot(env, atoms, slot, args_copy);
     take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
     let Some(core_res) = core_res else {
@@ -5942,6 +5945,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     if bif_ic.and_then(|ic| ic.probe_slot()).flatten().is_some() {
         let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
         let args_slice = args_copy.as_mut_slice();
+        *env.reductions_left = *reds;
         let core_res = try_eval_core_bif_ic(env, mod_atom, fun_atom, arity, args_slice, bif_ic);
         take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
         if let Some(core_res) = core_res {
@@ -7094,6 +7098,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     {
         let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
         let effective_ic = bif_ic.filter(|ic| ic.raw_state() != BIF_IC_HOST_INTERCEPT);
+        *env.reductions_left = *reds;
         let core_res = try_eval_core_bif_ic(
             env,
             mod_atom,

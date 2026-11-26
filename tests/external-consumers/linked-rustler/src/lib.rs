@@ -6,6 +6,11 @@ fn increment(value: i64) -> i64 {
 }
 
 #[rustler::nif]
+fn consume_quarter(env: rustler::Env<'_>) -> bool {
+    rustler::schedule::consume_timeslice(env, 25)
+}
+
+#[rustler::nif]
 fn fail() -> rustler::NifResult<i64> {
     Err(rustler::Error::BadArg)
 }
@@ -389,5 +394,97 @@ mod tests {
             Duration::from_secs(10),
         ).expect("actual load callback veto preserves original fallback and allows retry");
         assert!(result);
+    }
+
+    #[test]
+    fn normal_nif_consume_timeslice_observes_partly_spent_beam_turn() {
+        struct ScratchGuard(std::path::PathBuf);
+        impl Drop for ScratchGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch =
+            std::env::temp_dir().join(format!("dreamvm_linked_rustler_ts_{}", std::process::id()));
+        std::fs::create_dir(&scratch).expect("create exclusive erlc scratch");
+        let _guard = ScratchGuard(scratch.clone());
+
+        let probe_src = r#"-module(linked_rustler_probe).
+-on_load(init/0).
+-export([probe/0, consume_quarter/0]).
+
+init() ->
+    erlang:load_nif("./linked_rustler_probe", 0).
+
+consume_quarter() -> erlang:nif_error(nif_not_loaded).
+
+burn(0) -> ok;
+burn(N) -> burn(N - 1).
+
+probe() ->
+    %% Spawn a fresh process for each check so both start from a crisp 4,000-red slice.
+    Parent = self(),
+    {P1, M1} = spawn_monitor(fun() -> Parent ! {fresh, consume_quarter()} end),
+    Fresh = receive
+        {fresh, F} -> F;
+        {'DOWN', M1, process, P1, R1} -> error({fresh_crashed, R1})
+    after 5000 -> error(fresh_timeout)
+    end,
+    {P2, M2} = spawn_monitor(fun() -> burn(3500), Parent ! {spent, consume_quarter()} end),
+    Spent = receive
+        {spent, S} -> S;
+        {'DOWN', M2, process, P2, R2} -> error({spent_crashed, R2})
+    after 5000 -> error(spent_timeout)
+    end,
+    {Fresh, Spent} =:= {false, true}.
+"#;
+        let probe_path = scratch.join("linked_rustler_probe.erl");
+        std::fs::write(&probe_path, probe_src).expect("write probe source");
+        let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+            .expect("pinned OTP installation required");
+        let erlc = otp.executable("erlc").expect("erlc executable");
+        let status = std::process::Command::new(erlc)
+            .args([
+                "-o",
+                scratch.to_str().unwrap(),
+                probe_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke erlc");
+        assert!(status.success(), "erlc must compile timeslice probe");
+        let probe_beam = std::fs::read(scratch.join("linked_rustler_probe.beam"))
+            .expect("read compiled timeslice probe");
+        drop(_guard);
+
+        let mut configured = dreamvm_test::Vm::with_otp().expect("pinned OTP dependencies");
+        configured
+            .load_beam(include_bytes!(
+                "../../../../crates/dreamvm-test-support/fixtures/linked_rustler_loader.beam"
+            ))
+            .expect("load independent wrapper loader");
+        let vm = dreamvm_test::LiveVm::start(configured).expect("start runtime");
+        let loaded: bool = vm
+            .node()
+            .eval_blocking(
+                "linked_rustler_loader",
+                "load",
+                &[probe_beam],
+                Duration::from_secs(10),
+            )
+            .expect("load timeslice probe through code_server on_load");
+        assert!(loaded);
+        let ok: bool = vm
+            .node()
+            .eval_blocking(
+                "linked_rustler_probe",
+                "probe",
+                &[] as &[i64],
+                Duration::from_secs(10),
+            )
+            .expect("run partly-spent turn timeslice probe");
+        assert!(
+            ok,
+            "fresh slice must report false and 3500-red spent slice must report true"
+        );
     }
 }

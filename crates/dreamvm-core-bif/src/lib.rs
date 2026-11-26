@@ -273,9 +273,14 @@ impl<'a> SplitBifRead<'a> {
     }
 }
 
+/// Default per-turn reduction budget for standalone contexts (`CONTEXT_REDS`).
+const DEFAULT_SLICE_REDUCTIONS: u32 = 4_000;
+
 /// Pre-sliced BIF execution context wrapping `HeapMut<'call>` with an invariant `'call` brand.
 pub struct BifCtx<'call> {
     pub heap: HeapMut<'call>,
+    /// Calling actor's live remaining reduction budget for the current turn.
+    pub reductions_remaining: u32,
     /// Additional reductions billed directly by the BIF body (`ctx.charge_*`), avoiding TLS.
     pub extra_reds: u32,
     /// Optional per-VM filesystem subsystem handle (`Arc<CoreFileRegistry>`).
@@ -325,6 +330,7 @@ impl RegionOwnerBifExt for RegionOwner {
                 old_writes: None,
                 lit_upgrade: None,
             },
+            reductions_remaining: DEFAULT_SLICE_REDUCTIONS,
             extra_reds: 0,
             file_subsystem: None,
             socket_subsystem: None,
