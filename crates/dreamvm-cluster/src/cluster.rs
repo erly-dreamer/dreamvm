@@ -1055,9 +1055,11 @@ async fn await_cluster_topology(
     let mut all_running: Vec<NodeName> = members.iter().map(|(n, _, _)| n.clone()).collect();
     all_running.sort();
 
-    loop {
-        let mut incomplete = None;
-        for (name, node, _) in members {
+    // Membership, severed links, and hub policy are fixed for the whole wait,
+    // so each member's expected peer view is computed once instead of per poll.
+    let expected_peers: Vec<Vec<NodeName>> = members
+        .iter()
+        .map(|(name, _, _)| {
             let mut expected: Vec<NodeName> = members
                 .iter()
                 .filter(|(peer, _, _)| {
@@ -1068,13 +1070,21 @@ async fn await_cluster_topology(
                 .map(|(peer, _, _)| peer.clone())
                 .collect();
             expected.sort();
+            expected
+        })
+        .collect();
+
+    loop {
+        let mut incomplete = None;
+        for (idx, (name, node, _)) in members.iter().enumerate() {
+            let expected = &expected_peers[idx];
 
             let mut observed = node.nodes(CoreNodesKind::Connected);
             observed.retain(|peer| members.iter().any(|(m, _, _)| m == peer));
             observed.sort();
 
-            if observed != expected {
-                incomplete = Some((name.clone(), expected, observed));
+            if observed != *expected {
+                incomplete = Some((name.clone(), expected.clone(), observed));
                 break;
             }
 
