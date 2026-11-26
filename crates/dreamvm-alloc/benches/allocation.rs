@@ -109,7 +109,23 @@ fn main() {
         "host_busy" => {
             let live: Vec<Box<[u8; 64]>> =
                 processes.with_scope(|| (0..4096).map(|_| Box::new([0_u8; 64])).collect());
+            // Control: the retained blocks must be charged while the host
+            // work runs, or the final conservation check says nothing about
+            // what the busy setup was doing. The collector's own buffer is
+            // the only other charge inside the closed scope.
+            let held = accounting.snapshot().unwrap().processes;
+            let expected_held =
+                live.len() * 64 + live.capacity() * std::mem::size_of::<Box<[u8; 64]>>();
+            assert_eq!(
+                held, expected_held,
+                "the retained blocks and collector buffer stay charged during the host work"
+            );
             pairs(PAIRS);
+            assert_eq!(
+                accounting.snapshot().unwrap().processes,
+                held,
+                "the retained charge survives the busy host work"
+            );
             processes.with_scope(|| drop(live));
         }
         "tracked_growth" => processes.with_scope(growth),
