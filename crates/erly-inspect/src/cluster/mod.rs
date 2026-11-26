@@ -465,7 +465,9 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// Call `application_master:get_child/1` for an application master pid.
     ///
     /// Returns the root supervisor pid (`Some(pid)`) or `None` when the
-    /// master returns `error` (not yet started or application not running).
+    /// peer reports the child unavailable: the master is down or
+    /// terminating (outstanding requests are answered with `error`), or
+    /// the top supervisor process is not alive.
     pub fn application_master_child(
         &mut self,
         master: erly_symbols::Pid,

@@ -76,8 +76,13 @@ pub use crate::app_runtime::ApplicationEntry;
 
 /// A reference to a supervisor process.
 ///
-/// `supervisor:which_children/1` accepts either a pid or a registered name.
-/// Reference: `lib/stdlib/src/supervisor.erl::which_children/1` spec.
+/// This is the local convenience subset of OTP's `sup_ref()`: a direct
+/// pid or a locally registered name. OTP's full reference type also
+/// accepts node-qualified names (`{Name, Node}`) and registry names
+/// (`{global, Name}`, `{via, Module, Name}`); the dedicated supervisor
+/// codecs accept those as caller-supplied terms.
+/// Reference: `lib/stdlib/src/supervisor.erl::sup_ref()` and
+/// `which_children/1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisorRef {
     /// A direct pid reference.
@@ -148,17 +153,19 @@ pub struct ChildSpec {
 /// Modules field from `supervisor:which_children/1`.
 ///
 /// OTP defines `modules() :: [module()] | 'dynamic'`
-/// (`lib/stdlib/src/supervisor.erl`). A child belonging to a
-/// `simple_one_for_one` supervisor reports `dynamic`; other children
-/// report an explicit module list. Collapsing both onto `Vec<Atom>`
-/// would drop the distinction between "explicitly empty" and
-/// "determined at runtime," which hot-code-reload safety analysis
-/// depends on.
+/// (`lib/stdlib/src/supervisor.erl`). The reply projects the child
+/// specification's stored `modules` declaration verbatim, defaulting to
+/// `[StartModule]` when the key is omitted; `dynamic` is a declaration
+/// for children with a runtime-determined module set (for example
+/// `gen_event` handlers), independent of the supervisor's restart
+/// strategy. Collapsing both onto `Vec<Atom>` would drop the
+/// distinction between "explicitly empty" and "declared dynamic," which
+/// hot-code-reload safety analysis depends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildModules {
     /// Explicit module list (`[module()]`).
     Static(Vec<Atom>),
-    /// `dynamic` sentinel (`simple_one_for_one`).
+    /// `dynamic` sentinel (`'dynamic'`).
     Dynamic,
 }
 
@@ -183,7 +190,11 @@ pub struct SupervisionTree {
 pub struct ChildCounts {
     /// Total child specs known to the supervisor.
     pub specs: u64,
-    /// Children with an active process.
+    /// OTP's reported active count. For most supervisors this counts
+    /// children whose process is alive; for a `simple_one_for_one`
+    /// supervisor OTP reports the tracked dynamic child count minus
+    /// pending restarts, without a per-child liveness check
+    /// (`lib/stdlib/src/supervisor.erl::count_children/1`).
     pub active: u64,
     /// Children whose type is `supervisor`.
     pub supervisors: u64,
@@ -439,8 +450,12 @@ fn parse_count_children(t: Term) -> Result<ChildCounts, ReplyParseError> {
 ///
 /// Reply is `{RootSupervisorPid, AppCallbackModule}` or the atom `error`.
 /// Returns `Some(pid)` for the root supervisor pid, or `None` when the
-/// application master returns `error` (e.g. master not yet started).
-/// Reference: `lib/kernel/src/application_master.erl::get_child/1`.
+/// peer reports the requested child unavailable: the monitored call
+/// answers `error` when the application master is down, when it is
+/// terminating (outstanding requests are answered with `error`), or
+/// when the top supervisor process is not alive.
+/// Reference: `lib/kernel/src/application_master.erl::get_child/1`,
+/// `call/2`, `get_child_i/3`, `terminate/2`.
 pub fn application_master_child(
     rpc: &mut Rpc,
     master: Pid,
@@ -503,6 +518,11 @@ fn parse_master_child_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
 /// preserving for those variants. `BitBinary` narrows: the canonical
 /// descriptor carries the byte and trailing-bit counts, cluster's local
 /// variant is a bare marker, so the counts are dropped here.
+///
+/// `DecodeKey`'s `ErrorKey` discriminator is dropped: the only decoder
+/// routed through this bridge reports the whole `which_applications`
+/// list (and every row field) under one key family, so the per-route
+/// call label already carries the discriminating context.
 fn reply_parse_error_from_app_runtime(err: AppRuntimeError) -> ReplyParseError {
     use crate::app_runtime::TermDescription as SrcTd;
     use crate::cluster::error::TermDescription as Cluster;
