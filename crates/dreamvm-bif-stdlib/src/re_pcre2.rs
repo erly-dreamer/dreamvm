@@ -37,6 +37,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use super::selected::{Capture, RunResult, WorkerFailure};
 use pcre2::bytes::{Regex, RegexBuilder};
@@ -107,6 +108,11 @@ pub(super) fn flags_need_pcre2(flags: &CompileFlags) -> bool {
             flags.newline,
             NewlineConvention::Cr | NewlineConvention::Any | NewlineConvention::CrLf
         )
+        || ((flags.match_limit.is_some() || flags.match_limit_recursion.is_some())
+            && !flags.firstline
+            && !flags.dollar_endonly
+            && !flags.notbol
+            && !flags.noteol)
 }
 
 /// Compile `pattern_str` under `flags` with PCRE2. Returns the same
@@ -138,6 +144,8 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
     let native_pattern = native_pattern(pattern_str, flags)?;
     let prepared = prepare_pattern(&native_pattern, flags);
     let (unicode, newline, _) = leading_metadata(&prepared, flags);
+    let has_run_limits = flags.match_limit.is_some_and(|n| n > 0)
+        || flags.match_limit_recursion.is_some_and(|n| n > 0);
     let mut builder = RegexBuilder::new();
     builder
         .caseless(flags.case_insensitive)
@@ -151,7 +159,7 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
         // default even under UTF.
         .ucp(flags.ucp)
         .utf(flags.unicode)
-        .jit_if_available(true);
+        .jit_if_available(!has_run_limits);
     if flags.anchored {
         // Validate the original body before wrapping it in our group.
         let mut original_flags = flags.clone();
@@ -327,6 +335,17 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
     if flags.notempty {
         out.push_str("(*NOTEMPTY)");
     }
+    if flags.match_limit.is_some_and(|n| n > 0)
+        || flags.match_limit_recursion.is_some_and(|n| n > 0)
+    {
+        out.push_str("(*NO_JIT)");
+        if let Some(n) = flags.match_limit.filter(|&n| n > 0) {
+            let _ = write!(out, "(*LIMIT_MATCH={n})");
+        }
+        if let Some(n) = flags.match_limit_recursion.filter(|&n| n > 0) {
+            let _ = write!(out, "(*LIMIT_DEPTH={n})");
+        }
+    }
     // Keep the original start directives ahead of inline flags and the
     // candidate-start assertion. The metadata parser also identifies their
     // exact extent without reinterpreting ordinary control verbs.
@@ -393,16 +412,25 @@ fn from_pcre2(e: pcre2::Error) -> RegexError {
 /// Byte offsets into the raw subject.
 type Spans = Vec<Option<(usize, usize)>>;
 
+const PCRE2_ERROR_MATCHLIMIT: libc::c_int = -47;
+const PCRE2_ERROR_DEPTHLIMIT: libc::c_int = -53;
+
 /// Read the group spans of the match at `pos` (fills the provided ovector).
+/// Returns `Err(RunResult::MatchLimit | RunResult::MatchLimitRecursion)` when
+/// libpcre2 reports `PCRE2_ERROR_MATCHLIMIT` (`-47`) or `PCRE2_ERROR_DEPTHLIMIT`
+/// (`-53`).
 fn spans_at(
     prog: &Pcre2Program,
     subject: &[u8],
     locs: &mut pcre2::bytes::CaptureLocations,
     pos: usize,
-) -> Option<Spans> {
+) -> Result<Option<Spans>, RunResult> {
     match prog.regex.captures_read_at(locs, subject, pos) {
-        Ok(Some(_)) => Some((0..locs.len()).map(|i| locs.get(i)).collect()),
-        _ => None,
+        Ok(Some(_)) => Ok(Some((0..locs.len()).map(|i| locs.get(i)).collect())),
+        Ok(None) => Ok(None),
+        Err(err) if err.code() == PCRE2_ERROR_MATCHLIMIT => Err(RunResult::MatchLimit),
+        Err(err) if err.code() == PCRE2_ERROR_DEPTHLIMIT => Err(RunResult::MatchLimitRecursion),
+        Err(_) => Ok(None),
     }
 }
 
@@ -442,24 +470,40 @@ fn first_match(
     subject_str: Option<&str>,
     locs: &mut pcre2::bytes::CaptureLocations,
     opts: &RunOptions,
-) -> Option<Spans> {
+) -> Result<Option<Spans>, RunResult> {
     let start = opts.offset;
     let mut spans = if opts.notempty {
-        spans_at(nonempty?, subject, locs, start)?
+        let Some(ne) = nonempty else {
+            return Ok(None);
+        };
+        match spans_at(ne, subject, locs, start)? {
+            Some(s) => s,
+            None => return Ok(None),
+        }
     } else {
-        spans_at(prog, subject, locs, start)?
+        match spans_at(prog, subject, locs, start)? {
+            Some(s) => s,
+            None => return Ok(None),
+        }
     };
     if opts.notempty_atstart && !opts.notempty && spans[0] == Some((start, start)) {
-        if let Some(retry) = nonempty.and_then(|prog| spans_at(prog, subject, locs, start)) {
-            return Some(retry);
+        if let Some(ne) = nonempty
+            && let Some(retry) = spans_at(ne, subject, locs, start)?
+        {
+            return Ok(Some(retry));
         }
         if opts.anchored {
-            return None;
+            return Ok(None);
         }
-        let next = next_char_pos(subject, subject_str, start, prog.unicode)?;
-        spans = spans_at(prog, subject, locs, next)?;
+        let Some(next) = next_char_pos(subject, subject_str, start, prog.unicode) else {
+            return Ok(None);
+        };
+        match spans_at(prog, subject, locs, next)? {
+            Some(s) => spans = s,
+            None => return Ok(None),
+        }
     }
-    Some(spans)
+    Ok(Some(spans))
 }
 
 // ---------------------------------------------------------------------------
@@ -476,6 +520,12 @@ pub(super) fn run_selected(
     opts: &RunOptions,
     count: Option<i64>,
 ) -> Result<RunResult, WorkerFailure> {
+    if opts.match_limit == Some(0) {
+        return Ok(RunResult::MatchLimit);
+    }
+    if opts.match_limit_recursion == Some(0) {
+        return Ok(RunResult::MatchLimitRecursion);
+    }
     let spec = resolve_spec(&opts.capture_spec, prog);
     let mut locs = prog.regex.capture_locations();
     #[cfg(test)]
@@ -490,8 +540,11 @@ pub(super) fn run_selected(
         let mut matched = false;
         let mut pos = opts.offset;
         while pos <= subject.len() {
-            let spans = spans_at(prog, subject, &mut locs, pos);
-            let Some(spans) = spans else { break };
+            let spans = match spans_at(prog, subject, &mut locs, pos) {
+                Ok(Some(s)) => s,
+                Ok(None) => break,
+                Err(limit_res) => return Ok(limit_res),
+            };
             let Some((start, end)) = spans[0] else { break };
             if super::selected::capture_capacity(count)
                 .is_some_and(|capacity| participating(&spans) > capacity)
@@ -527,8 +580,10 @@ pub(super) fn run_selected(
             }
         });
     }
-    let Some(spans) = first_match(prog, nonempty, subject, subject_str, &mut locs, opts) else {
-        return Ok(RunResult::Nomatch);
+    let spans = match first_match(prog, nonempty, subject, subject_str, &mut locs, opts) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok(RunResult::Nomatch),
+        Err(limit_res) => return Ok(limit_res),
     };
     if super::selected::capture_capacity(count)
         .is_some_and(|capacity| participating(&spans) > capacity)
@@ -678,6 +733,8 @@ mod tests {
         let actual = match result {
             RunResult::Nomatch => "nomatch".to_owned(),
             RunResult::Match => "match".to_owned(),
+            RunResult::MatchLimit => "{error,match_limit}".to_owned(),
+            RunResult::MatchLimitRecursion => "{error,match_limit_recursion}".to_owned(),
             RunResult::Captures { global, matches } => {
                 let mut lists = matches
                     .iter()
@@ -869,5 +926,68 @@ mod tests {
             (false, Some(NewlineConvention::AnyCrLf), ".")
         );
         assert_eq!(leading_metadata("(*NUL).", &flags), (false, None, "."));
+    }
+
+    #[test]
+    fn pcre2_match_and_depth_limits_surface_distinct_limit_errors() {
+        check(
+            r"(a+)\1+b",
+            b"aaaaaaaaaaaaaaaaaaaaaaacb",
+            CompileFlags {
+                match_limit: Some(5),
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                match_limit: Some(5),
+                ..RunOptions::default()
+            },
+            "{error,match_limit}",
+        );
+        check(
+            r"(a+)\1+b",
+            b"aaaaaaaaaaaaaaaaaaaaaaacb",
+            CompileFlags {
+                match_limit_recursion: Some(5),
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                match_limit_recursion: Some(5),
+                ..RunOptions::default()
+            },
+            "nomatch",
+        );
+        check(
+            "(a(a(a(a))))",
+            b"aaaa",
+            CompileFlags {
+                match_limit_recursion: Some(1),
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                match_limit_recursion: Some(1),
+                ..RunOptions::default()
+            },
+            "{error,match_limit_recursion}",
+        );
+        check(
+            "a",
+            b"a",
+            CompileFlags::default(),
+            RunOptions {
+                match_limit: Some(0),
+                ..RunOptions::default()
+            },
+            "{error,match_limit}",
+        );
+        check(
+            "a",
+            b"a",
+            CompileFlags::default(),
+            RunOptions {
+                match_limit_recursion: Some(0),
+                ..RunOptions::default()
+            },
+            "{error,match_limit_recursion}",
+        );
     }
 }

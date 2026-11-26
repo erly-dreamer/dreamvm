@@ -319,6 +319,21 @@ pub(crate) fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     let mut s1 = (adler & 0xffff) as u64;
     let mut s2 = ((adler >> 16) & 0xffff) as u64;
 
+    if let [b] = *data {
+        // Match bundled zlib's single-byte branch (`adler32.c`): conditional
+        // single subtraction keeps both halves consistent across the full
+        // admitted 32-bit seed domain.
+        s1 += b as u64;
+        if s1 >= ADLER32_BASE {
+            s1 -= ADLER32_BASE;
+        }
+        s2 += s1;
+        if s2 >= ADLER32_BASE {
+            s2 -= ADLER32_BASE;
+        }
+        return ((s2 << 16) | s1) as u32;
+    }
+
     for chunk in data.chunks(ADLER32_NMAX) {
         for &b in chunk {
             s1 += b as u64;
@@ -399,5 +414,14 @@ mod tests {
             ),
             adler32_update(1, both)
         );
+    }
+
+    #[test]
+    fn adler32_single_byte_noncanonical_seed_matches_otp() {
+        // Pinned OTP 29.1.2: `erlang:adler32(16#ffffffef, <<1>>)` -> 4294901744,
+        // `erlang:adler32(16#ffffffef, <<1,2>>)` -> 917505.
+        assert_eq!(adler32_update(0xffff_ffef, &[1]), 4_294_901_744);
+        assert_eq!(adler32_update(0xffff_ffef, &[1, 2]), 917_505);
+        assert_eq!(adler32_update(0xffff_ffff, &[1]), 1_900_559);
     }
 }

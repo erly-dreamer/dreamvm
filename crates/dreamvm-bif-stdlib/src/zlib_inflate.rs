@@ -68,7 +68,14 @@ pub(crate) struct RawInflate {
     inner: Inflate,
     expect_header: bool,
     window_bits: u8,
+    initial_history_cap: usize,
     history_cap: usize,
+    /// True when `window_bits` is `0` or `32` (automatic zlib/gzip header
+    /// detection) and the stream's zlib header window size has not yet been
+    /// observed.
+    auto_window: bool,
+    hdr_buf: [u8; 2],
+    hdr_len: u8,
     history: Vec<u8>,
 }
 
@@ -79,13 +86,44 @@ impl RawInflate {
         let Some((expect_header, wbits, history_cap)) = decode_window_bits(window_bits) else {
             return Err(InflateInitError::Stream);
         };
+        let auto_window = expect_header && (wbits == 0 || wbits == 32);
         Ok(Self {
             inner: Inflate::new(expect_header, wbits),
             expect_header,
             window_bits: wbits,
+            initial_history_cap: history_cap,
             history_cap,
+            auto_window,
+            hdr_buf: [0u8; 2],
+            hdr_len: 0,
             history: Vec::new(),
         })
+    }
+
+    fn observe_auto_header(&mut self, consumed_input: &[u8]) {
+        if !self.auto_window || consumed_input.is_empty() {
+            return;
+        }
+        let need = 2 - usize::from(self.hdr_len);
+        let take = need.min(consumed_input.len());
+        let start = usize::from(self.hdr_len);
+        self.hdr_buf[start..start + take].copy_from_slice(&consumed_input[..take]);
+        self.hdr_len += take as u8;
+        if self.hdr_len == 2 {
+            let [cmf, flg] = self.hdr_buf;
+            let cm = cmf & 0x0F;
+            let cinfo = cmf >> 4;
+            let hdr_u16 = (u16::from(cmf) << 8) | u16::from(flg);
+            if cm == 8 && cinfo <= 7 && hdr_u16.is_multiple_of(31) {
+                let effective_cap = 1usize << usize::from(cinfo + 8);
+                self.history_cap = effective_cap;
+                if self.history.len() > effective_cap {
+                    let drop_n = self.history.len() - effective_cap;
+                    self.history.drain(..drop_n);
+                }
+            }
+            self.auto_window = false;
+        }
     }
 
     fn push_history(&mut self, bytes: &[u8]) {
@@ -120,6 +158,7 @@ impl RawInflate {
         let res = self.inner.decompress(input, output, InflateFlush::NoFlush);
         let consumed = (self.inner.total_in() - in_before) as usize;
         let produced = (self.inner.total_out() - out_before) as usize;
+        self.observe_auto_header(&input[..consumed]);
         self.push_history(&output[..produced]);
         let (status, adler) = match res {
             Ok(Status::Ok) => (InflateStatus::Ok, 0),
@@ -141,6 +180,9 @@ impl RawInflate {
     /// Restore the stream to its post-init state while preserving `windowBits`.
     pub(crate) fn reset(&mut self) -> InflateStatus {
         self.inner = Inflate::new(self.expect_header, self.window_bits);
+        self.history_cap = self.initial_history_cap;
+        self.auto_window = self.expect_header && (self.window_bits == 0 || self.window_bits == 32);
+        self.hdr_len = 0;
         self.history.clear();
         InflateStatus::Ok
     }
@@ -247,5 +289,41 @@ mod tests {
         }
         assert!(finished);
         assert_eq!(decoded, input);
+    }
+
+    #[test]
+    fn auto_window_caps_dictionary_readback_to_zlib_header_window() {
+        use crate::zlib_deflate::{DeflateFlush, RawDeflate};
+
+        let payload = b"0123456789abcdef".repeat(200);
+        let mut enc = RawDeflate::new(6, 9, 8, 0).expect("wbits=9 deflate");
+        let mut comp = vec![0u8; 4096];
+        let step = enc
+            .step(&payload, &mut comp, DeflateFlush::Sync)
+            .expect("deflate step");
+        comp.truncate(step.produced);
+
+        // Automatic zlib/gzip mode (`windowBits = 32` and `0`) must cap the
+        // dictionary window to the 9-bit (512 B) window declared in the zlib header.
+        for wbits in [0, 32] {
+            let mut dec = RawInflate::new(wbits).expect("auto inflate");
+            let mut out = vec![0u8; 4096];
+            // Feed 1 byte first to exercise split-header observation across steps.
+            let s1 = dec.step(&comp[..1], &mut out).expect("hdr byte 0");
+            let s2 = dec.step(&comp[1..], &mut out[s1.produced..]).expect("rest");
+            assert_eq!(s1.produced + s2.produced, payload.len());
+            let mut dict = [0u8; 32 * 1024];
+            let dlen = dec.get_dictionary(&mut dict).expect("get_dictionary");
+            assert_eq!(dlen, 512, "wbits={wbits}");
+            assert_eq!(&dict[..dlen], &payload[payload.len() - 512..]);
+
+            // Reset restores the automatic window cap for a subsequent larger stream.
+            assert_eq!(dec.reset(), InflateStatus::Ok);
+            let comp15 = etf_zlib_compress(&payload, 6).expect("wbits=15 compress");
+            let s3 = dec.step(&comp15, &mut out).expect("wbits=15 inflate");
+            assert_eq!(s3.produced, payload.len());
+            let dlen15 = dec.get_dictionary(&mut dict).expect("get_dictionary 15");
+            assert_eq!(dlen15, payload.len(), "wbits={wbits} after reset");
+        }
     }
 }

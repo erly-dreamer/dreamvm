@@ -33,6 +33,8 @@ pub(crate) struct ListFailure {
 pub(crate) enum RunResult {
     Nomatch,
     Match,
+    MatchLimit,
+    MatchLimitRecursion,
     Captures {
         #[cfg(test)]
         global: bool,
@@ -247,6 +249,12 @@ fn run_fancy(
         }
         Ok(captures)
     };
+    if options.match_limit == Some(0) {
+        return Ok(RunResult::MatchLimit);
+    }
+    if options.match_limit_recursion == Some(0) {
+        return Ok(RunResult::MatchLimitRecursion);
+    }
     #[cfg(test)]
     if options.global {
         assert!(
@@ -296,8 +304,13 @@ fn run_fancy(
             }
         });
     }
-    let Some(caps) = super::find_match(regex, nonempty, &subject.text, start, options) else {
-        return Ok(RunResult::Nomatch);
+    let caps = match super::find_match(regex, nonempty, &subject.text, start, options) {
+        Ok(Some(caps)) => caps,
+        Ok(None) => return Ok(RunResult::Nomatch),
+        Err(fancy_regex::Error::RuntimeError(
+            fancy_regex::RuntimeError::BacktrackLimitExceeded,
+        )) => return Ok(RunResult::MatchLimit),
+        Err(_) => return Ok(RunResult::Nomatch),
     };
     if capture_capacity(count)
         .is_some_and(|capacity| super::participating_group_count(&caps) > capacity)

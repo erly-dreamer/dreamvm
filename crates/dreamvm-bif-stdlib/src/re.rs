@@ -299,8 +299,12 @@ pub(crate) fn compile_engine(
     }
 }
 
-/// One `(notbol, noteol, notempty, anchored)` variant. `None` records an engine-proven
-/// impossible nonempty match; `Err` records a refused variant.
+/// Cache key for match-time variant programs derived from a compiled regex.
+type VariantKey = (bool, bool, bool, bool, Option<u32>, Option<u32>);
+
+/// One `(notbol, noteol, notempty, anchored, match_limit, match_limit_recursion)`
+/// variant. `None` records an engine-proven impossible nonempty match; `Err`
+/// records a refused variant.
 type VariantProgram = Result<Option<Arc<Engine>>, ()>;
 
 /// Compiled-regex program carried by the MAGIC reference at `element(5, MP)` of
@@ -319,11 +323,12 @@ pub(crate) struct CompiledRegex {
     /// `re:run/3` is handed one that contradicts them.
     pub(crate) source: String,
     pub(crate) flags: CompileFlags,
-    /// Programs derived from `source` for match-time flags, built once and
-    /// reused. Flags matching the original engine reuse it directly.
-    /// `Err` records a variant that would not compile, so a pattern
-    /// whose rewrite the backend rejects is not recompiled on every call.
-    variants: Mutex<HashMap<(bool, bool, bool, bool), VariantProgram>>,
+    /// Programs derived from `source` for match-time flags and limits, built
+    /// once and reused across calls (including `global` loops). Flags matching
+    /// the original engine reuse it directly. `Err` records a variant that
+    /// would not compile, so a pattern whose rewrite the backend rejects is not
+    /// recompiled on every call.
+    variants: Mutex<HashMap<VariantKey, VariantProgram>>,
 }
 
 impl CompiledRegex {
@@ -336,22 +341,43 @@ impl CompiledRegex {
         })
     }
 
-    /// Run `f` against the program for these match flags, building and caching
-    /// it on first use. `None` means a nonempty match is impossible. Capacity
-    /// rejection is a resource failure; an unsupported variant raises `badarg`.
+    /// Run `f` against the program for these match flags and limits, building
+    /// and caching it on first use. `None` means a nonempty match is
+    /// impossible. Capacity rejection is a resource failure; an unsupported
+    /// variant raises `badarg`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_variant<R>(
         &self,
         notbol: bool,
         noteol: bool,
         notempty: bool,
         anchored: bool,
+        match_limit: Option<u32>,
+        match_limit_recursion: Option<u32>,
         f: impl FnOnce(Option<&Engine>) -> R,
     ) -> Result<R, selected::WorkerFailure> {
         let anchored = anchored || self.flags.anchored;
-        if !notbol && !noteol && !notempty && anchored == self.flags.anchored {
+        // Zero limits are short-circuited at match time without recompiling.
+        let eff_ml = match_limit.filter(|&n| n > 0);
+        // Without `c-pcre2`, `match_limit_recursion > 0` does not affect the
+        // `fancy-regex` engine, so normalize it out of the cache key.
+        #[cfg(feature = "c-pcre2")]
+        let eff_mlr = match_limit_recursion.filter(|&n| n > 0);
+        #[cfg(not(feature = "c-pcre2"))]
+        let eff_mlr = {
+            let _ = match_limit_recursion;
+            None
+        };
+        if eff_ml == self.flags.match_limit
+            && eff_mlr == self.flags.match_limit_recursion
+            && !notbol
+            && !noteol
+            && !notempty
+            && anchored == self.flags.anchored
+        {
             return Ok(f(Some(&self.engine)));
         }
-        let key = (notbol, noteol, notempty, anchored);
+        let key = (notbol, noteol, notempty, anchored, eff_ml, eff_mlr);
         let cached = {
             let mut table = self.variants.lock().expect("re variant table poisoned");
             if !table.contains_key(&key) {
@@ -367,6 +393,8 @@ impl CompiledRegex {
                 flags.noteol = noteol;
                 flags.notempty = notempty;
                 flags.anchored |= anchored;
+                flags.match_limit = eff_ml;
+                flags.match_limit_recursion = eff_mlr;
                 let compiled = match compile_engine(&self.source, &flags) {
                     Ok(engine) => Ok(Some(Arc::new(engine))),
                     Err(error) if error.never_matches() => Ok(None),
@@ -535,6 +563,13 @@ pub(crate) struct CompileFlags {
     /// at AST-escape time on OTP 28.1+, then re-materialises the pattern via
     /// `:re.import/1` at run time. See [`selected::start`] for the export path.
     pub(crate) export: bool,
+    /// Optional `{match_limit, N}` cap (`N > 0`), wired to `fancy-regex`'s
+    /// `backtrack_limit` and `c-pcre2`'s `(*NO_JIT)(*LIMIT_MATCH=N)`.
+    pub(crate) match_limit: Option<u32>,
+    /// Optional `{match_limit_recursion, N}` cap (`N > 0`), wired to
+    /// `c-pcre2`'s `(*NO_JIT)(*LIMIT_DEPTH=N)` (not fed to `fancy-regex`'s
+    /// horizontal `backtrack_limit`).
+    pub(crate) match_limit_recursion: Option<u32>,
     /// `notbol` -- the subject's first character does not begin a line, so `^`
     /// must not match there. PCRE2 applies this at MATCH time
     /// (`PCRE2_NOTBOL`); DREAM's backend has no per-match flag, so it is a
@@ -1571,6 +1606,10 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     builder.multi_line(flags.multi_line);
     builder.dot_matches_new_line(flags.dot_matches_new_line);
     builder.find_not_empty(flags.notempty);
+    if let Some(limit) = flags.match_limit {
+        builder.backtrack_limit(limit as usize);
+    }
+    let _ = flags.match_limit_recursion;
     // `{newline, anycrlf}` / `{newline, crlf}` (approx): set the engine's
     // CRLF flag. This makes `.` skip `\r` and `\n`, and makes `^`/`$` in
     // multiline mode anchor at `\r\n`, `\r`, and `\n` (never between them).
@@ -1664,28 +1703,45 @@ fn find_match<'t>(
     text: &'t str,
     start: usize,
     options: &RunOptions,
-) -> Option<Captures<'t>> {
+) -> Result<Option<Captures<'t>>, fancy_regex::Error> {
     let mut caps = if options.notempty {
-        nonempty?.captures_from_pos(text, start).ok().flatten()?
+        let Some(ne) = nonempty else {
+            return Ok(None);
+        };
+        match ne.captures_from_pos(text, start)? {
+            Some(c) => c,
+            None => return Ok(None),
+        }
     } else {
-        regex.captures_from_pos(text, start).ok().flatten()?
+        match regex.captures_from_pos(text, start)? {
+            Some(c) => c,
+            None => return Ok(None),
+        }
     };
     if options.notempty_atstart && !options.notempty {
-        let matched = caps.get(0)?;
+        let Some(matched) = caps.get(0) else {
+            return Ok(None);
+        };
         if matched.start() == start && matched.end() == start {
-            if let Some(retry) =
-                nonempty.and_then(|regex| regex.captures_from_pos(text, start).ok().flatten())
+            if let Some(ne) = nonempty
+                && let Some(retry) = ne.captures_from_pos(text, start)?
             {
-                return Some(retry);
+                return Ok(Some(retry));
             }
             if options.anchored {
-                return None;
+                return Ok(None);
             }
-            let next = start + text[start..].chars().next()?.len_utf8();
-            caps = regex.captures_from_pos(text, next).ok().flatten()?;
+            let Some(ch) = text[start..].chars().next() else {
+                return Ok(None);
+            };
+            let next = start + ch.len_utf8();
+            match regex.captures_from_pos(text, next)? {
+                Some(c) => caps = c,
+                None => return Ok(None),
+            }
         }
     }
-    Some(caps)
+    Ok(Some(caps))
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1745,6 +1801,10 @@ pub(crate) struct RunOptions {
     /// option (`erl_bif_re.c`, `PARSE_FLAG_REPORT_ERRORS` in the inline-pattern
     /// branch).
     pub(crate) report_errors: bool,
+    /// `{match_limit, N}` -- caller-requested match/backtracking step limit.
+    pub(crate) match_limit: Option<u32>,
+    /// `{match_limit_recursion, N}` -- caller-requested recursion/depth limit.
+    pub(crate) match_limit_recursion: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone)]

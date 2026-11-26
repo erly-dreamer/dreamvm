@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 
 use adler::{Adler32, adler32_slice};
-use chrono::{Datelike as _, Local, TimeZone as _, Timelike as _, Utc};
+use chrono::{Datelike as _, Local, Timelike as _, Utc};
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, set_error_cause};
 #[cfg(feature = "regex")]
@@ -601,6 +601,9 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
+/// Years ERTS's `universaltime_to_posixtime/1` accepts (`erl_time_sup.c`).
+const UNIVERSAL_YEARS: std::ops::RangeInclusive<i64> = 1600..=(i32::MAX as i64 - 1);
+
 /// Years ERTS's `local_to_univ` and `univ_to_local` accept: from the earliest
 /// year every platform's `mktime` handles up to `INT_MAX - 1`.
 const LOCAL_YEARS: std::ops::RangeInclusive<i64> = 1902..=(i32::MAX as i64 - 1);
@@ -694,18 +697,8 @@ fn impl_erlang_posixtime_to_universaltime_1<'call>(
     let Some(secs) = args.first().and_then(|v| env.as_i64(v.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(dt) = Utc.timestamp_opt(secs, 0).single() else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    build_datetime(
-        env,
-        i64::from(dt.year()),
-        dt.month(),
-        dt.day(),
-        dt.hour(),
-        dt.minute(),
-        dt.second(),
-    )
+    let (y, mo, d, h, mi, s) = crate::time_calendar::posix_to_calendar(secs);
+    build_datetime(env, y, mo, d, h, mi, s)
 }
 
 fn impl_erlang_universaltime_to_posixtime_1<'call>(
@@ -716,6 +709,9 @@ fn impl_erlang_universaltime_to_posixtime_1<'call>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
+    if !UNIVERSAL_YEARS.contains(&y) {
+        return BifRet::err(BifErr::BadArg);
+    }
     let w = env.alloc_i64(calendar_to_posix(y, mo, d, h, mi, s));
     env.ret_raw(w)
 }
@@ -773,19 +769,23 @@ fn local_to_universaltime<'call>(
 // 2. `os:*` BIFs
 // ============================================================================
 
+fn env_is_latin1() -> bool {
+    use dreamvm_resources::vm_settings::{NativeNameEncoding, with_current_or_fallback};
+    with_current_or_fallback(|settings| {
+        settings.native_name_encoding() == Some(NativeNameEncoding::Latin1)
+    })
+}
+
 /// ERTS's native-filename form of an `os:*` environment key or value
 /// (`erts_native_filename_need`, UTF-8 or Latin-1 per the VM's filename
 /// encoding): a possibly deep list of non-zero code points. A top-level atom,
 /// a binary, a NUL, an out-of-range code point, or an improper list is
 /// `badarg`.
 fn env_native_bytes(env: &CoreBifEnv<'_, '_, '_>, term: RawWord) -> Option<Vec<u8>> {
-    use dreamvm_resources::vm_settings::{NativeNameEncoding, with_current_or_fallback};
     if env.atom_str(term).is_some() {
         return None;
     }
-    let latin1 = with_current_or_fallback(|settings| {
-        settings.native_name_encoding() == Some(NativeNameEncoding::Latin1)
-    });
+    let latin1 = env_is_latin1();
     let mut out = Vec::new();
     let mut pending = vec![term];
     while let Some(list) = pending.pop() {
@@ -834,29 +834,31 @@ fn os_string_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
     String::from_utf8_lossy(&bytes).into_owned().into()
 }
 
-/// `erts_convert_native_to_filename`: valid UTF-8 becomes its code points,
-/// anything else one code point per byte.
-fn env_term_chars(value: &std::ffi::OsStr) -> Vec<u32> {
+/// `erts_convert_native_to_filename`: in Latin-1 mode every native byte maps
+/// directly to its code point; otherwise valid UTF-8 becomes its code points
+/// and non-UTF-8 falls back to one code point per byte.
+fn env_term_chars(value: &std::ffi::OsStr, latin1: bool) -> Vec<u32> {
     let bytes = value.as_encoded_bytes();
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.chars().map(u32::from).collect(),
-        Err(_) => bytes.iter().map(|&b| u32::from(b)).collect(),
+    if !latin1 && let Ok(text) = std::str::from_utf8(bytes) {
+        return text.chars().map(u32::from).collect();
     }
+    bytes.iter().map(|&b| u32::from(b)).collect()
 }
 
 fn impl_os_env_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
+    let latin1 = env_is_latin1();
     let vars = dreamvm_resources::env_store::with_current(|e| e.snapshot());
     // ERTS conses each pair onto the result in key order, so the list
     // comes back in descending key order.
     let mut items = Vec::with_capacity(vars.len());
     for (k, v) in vars.iter().rev() {
-        let Ok(kl) = char_list(env, &env_term_chars(k)) else {
+        let Ok(kl) = char_list(env, &env_term_chars(k, latin1)) else {
             return BifRet::err(BifErr::SystemLimit);
         };
-        let Ok(vl) = char_list(env, &env_term_chars(v)) else {
+        let Ok(vl) = char_list(env, &env_term_chars(v, latin1)) else {
             return BifRet::err(BifErr::SystemLimit);
         };
         items.push(env.ctx.heap.alloc_tuple2(kl, vl));
@@ -880,9 +882,10 @@ fn impl_os_getenv_1<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let key = os_string_from_bytes(key);
+    let latin1 = env_is_latin1();
     match dreamvm_resources::env_store::with_current(|e| e.get(&key)) {
         Some(value) => {
-            let chars = env_term_chars(&value);
+            let chars = env_term_chars(&value, latin1);
             match char_list(env, &chars) {
                 Ok(list) => env.ret_raw(list),
                 Err(e) => BifRet::err(e),
@@ -1020,10 +1023,12 @@ fn impl_erlang_md5_update_2<'call>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(data) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(data) = args.get(1) else {
         return BifRet::err(BifErr::BadArg);
     };
-    ctx.feed(&data);
+    if !stream_iodata_ref(env, data.raw(), |chunk| ctx.feed(chunk)) {
+        return BifRet::err(BifErr::BadArg);
+    }
     env.ret_bytes(&ctx.to_bytes())
 }
 
@@ -1703,9 +1708,16 @@ impl Default for CounterCacheBlock {
 
 /// The array behind `erts_internal:counters_new/1`, the `write_concurrency`
 /// backend of OTP's `counters.erl`. Counters are signed 64-bit and wrap.
+///
+/// When `stripes > 1`, stripe `0` is the single shared base cell written by
+/// `put/3`, and stripes `1..=stripes` are the per-thread `add/3` cells
+/// (matching OTP `erl_bif_counters.c`). Overlapping `put` calls therefore
+/// overwrite one shared authority instead of leaving summed corrections across
+/// distinct writer stripes.
 struct CoreCountersRes {
     len: usize,
     stripes: usize,
+    total_stripes: usize,
     blocks_per_stripe: usize,
     retired: AtomicBool,
     blocks: Box<[CounterCacheBlock]>,
@@ -1714,14 +1726,16 @@ struct CoreCountersRes {
 impl CoreCountersRes {
     fn try_new(len: usize, stripes: usize) -> Option<Arc<Self>> {
         let stripes = stripes.clamp(1, COUNTER_WC_MAX_STRIPES).next_power_of_two();
+        let total_stripes = if stripes == 1 { 1 } else { stripes + 1 };
         let blocks_per_stripe = len.div_ceil(8);
-        let total_blocks = blocks_per_stripe.checked_mul(stripes)?;
+        let total_blocks = blocks_per_stripe.checked_mul(total_stripes)?;
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(total_blocks).ok()?;
         blocks.resize_with(total_blocks, CounterCacheBlock::default);
         Some(Arc::new(Self {
             len,
             stripes,
+            total_stripes,
             blocks_per_stripe,
             retired: AtomicBool::new(false),
             blocks: blocks.into_boxed_slice(),
@@ -1747,7 +1761,7 @@ impl CoreCountersRes {
         let lane = idx & 7;
         let stride = self.blocks_per_stripe;
         let mut base = blk_off;
-        for _ in 0..self.stripes {
+        for _ in 0..self.total_stripes {
             if let Some(blk) = self.blocks.get(base) {
                 sum = sum.wrapping_add(blk.0[lane].load(Ordering::Relaxed));
             }
@@ -1761,7 +1775,11 @@ impl CoreCountersRes {
         if idx >= self.len {
             return None;
         }
-        let s = stripe & (self.stripes - 1);
+        let s = if self.stripes == 1 {
+            0
+        } else {
+            1 + (stripe & (self.stripes - 1))
+        };
         if let Some(blk) = self.blocks.get(s * self.blocks_per_stripe + (idx >> 3)) {
             blk.0[idx & 7].fetch_add(delta, Ordering::Relaxed);
         }
@@ -1769,18 +1787,19 @@ impl CoreCountersRes {
     }
 
     #[inline(always)]
-    fn put(&self, stripe: usize, idx: usize, val: i64) -> Option<()> {
+    fn put(&self, idx: usize, val: i64) -> Option<()> {
         if idx >= self.len {
             return None;
         }
-        let my_stripe = stripe & (self.stripes - 1);
-        let others = (0..self.stripes)
-            .filter(|&s| s != my_stripe)
-            .fold(0i64, |sum, s| {
-                sum.wrapping_add(self.cell(s, idx).load(Ordering::Relaxed))
-            });
-        self.cell(my_stripe, idx)
-            .store(val.wrapping_sub(others), Ordering::Relaxed);
+        if self.stripes == 1 {
+            self.cell(0, idx).store(val, Ordering::Relaxed);
+            return Some(());
+        }
+        let adds = (1..=self.stripes).fold(0i64, |sum, s| {
+            sum.wrapping_add(self.cell(s, idx).load(Ordering::Relaxed))
+        });
+        self.cell(0, idx)
+            .store(val.wrapping_sub(adds), Ordering::Relaxed);
         Some(())
     }
 }
@@ -2014,7 +2033,8 @@ fn cbif_erts_internal_counters_new_1<'call>(
         .schedulers
         .clamp(1, COUNTER_WC_MAX_STRIPES)
         .next_power_of_two();
-    if size > u64::MAX / (8 * stripes as u64) {
+    let total_stripes = if stripes == 1 { 1 } else { stripes + 1 };
+    if size > u64::MAX / (8 * total_stripes as u64) {
         return BifRet::err(BifErr::SystemLimit);
     }
     // An array this host cannot allocate is refused rather than aborting the VM.
@@ -2091,7 +2111,7 @@ fn cbif_erts_internal_counters_put_3<'call>(
     let (Some(idx), Some(val)) = (counters_index(env, *ix_v), counters_sint64(env, *val_v)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    if with_counters(env, *ref_v, |c, stripe| c.put(stripe, idx, val)).is_some() {
+    if with_counters(env, *ref_v, |c, _| c.put(idx, val)).is_some() {
         BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
     } else {
         BifRet::err(BifErr::BadArg)
@@ -2408,10 +2428,7 @@ fn cbif_counters_put_3<'call>(
     };
     let ok = match backend {
         CounterBackend::WriteConcurrency => {
-            with_counters(env, env.ctx.brand_raw(inner_ref), |c, stripe| {
-                c.put(stripe, idx, val)
-            })
-            .is_some()
+            with_counters(env, env.ctx.brand_raw(inner_ref), |c, _| c.put(idx, val)).is_some()
         }
         CounterBackend::Atomics => with_atomics(env, inner_ref, |r| {
             if !r.signed {
@@ -2620,13 +2637,24 @@ mod re_support {
                     "capture" => {
                         ropts.capture_spec =
                             parse_capture_spec(env, v).ok_or(WorkerFailure::Badopt)?;
+                        // OTP's two-element `{capture, Spec}` resets the return
+                        // type to `index`, overriding any earlier 3-tuple.
+                        ropts.capture_type = CaptureType::Index;
                     }
-                    "match_limit" | "match_limit_recursion" => {
+                    "match_limit" => {
                         // `term_to_int`: a C `int`, and not negative.
                         let n = env.as_i64(v).ok_or(WorkerFailure::Badopt)?;
                         if n < 0 || n > i64::from(i32::MAX) {
                             return Err(WorkerFailure::Badopt);
                         }
+                        ropts.match_limit = Some(n as u32);
+                    }
+                    "match_limit_recursion" => {
+                        let n = env.as_i64(v).ok_or(WorkerFailure::Badopt)?;
+                        if n < 0 || n > i64::from(i32::MAX) {
+                            return Err(WorkerFailure::Badopt);
+                        }
+                        ropts.match_limit_recursion = Some(n as u32);
                     }
                     _ => return Err(WorkerFailure::Badopt),
                 }
@@ -3123,6 +3151,8 @@ mod re_support {
             ropts.noteol,
             false,
             ropts.anchored,
+            ropts.match_limit,
+            ropts.match_limit_recursion,
             |eng| {
                 let Some(engine) = eng else {
                     return Ok(RunResult::Nomatch);
@@ -3133,6 +3163,8 @@ mod re_support {
                         ropts.noteol,
                         true,
                         ropts.anchored || (ropts.notempty_atstart && !ropts.notempty),
+                        ropts.match_limit,
+                        ropts.match_limit_recursion,
                         |ne| {
                             run_engine(
                                 engine,
@@ -3168,6 +3200,22 @@ mod re_support {
         match single_res {
             Ok(Ok(RunResult::Nomatch)) => env.ret_atom_str("nomatch"),
             Ok(Ok(RunResult::Match)) => env.ret_atom_str("match"),
+            Ok(Ok(RunResult::MatchLimit)) => {
+                if ropts.report_errors {
+                    let reason = RawWord::atom(env.atoms.intern("match_limit"));
+                    env.ret_error_tuple(reason)
+                } else {
+                    env.ret_atom_str("nomatch")
+                }
+            }
+            Ok(Ok(RunResult::MatchLimitRecursion)) => {
+                if ropts.report_errors {
+                    let reason = RawWord::atom(env.atoms.intern("match_limit_recursion"));
+                    env.ret_error_tuple(reason)
+                } else {
+                    env.ret_atom_str("nomatch")
+                }
+            }
             Ok(Ok(mut run_res)) => {
                 annotate_list_conversion(&mut run_res, &subject, unicode_mode);
                 let RunResult::Captures { matches, .. } = run_res else {
@@ -3205,7 +3253,9 @@ mod re_support {
     /// The reductions a run that answered `run` from `offset` bills beyond the call.
     fn re_scan_reductions(run: &RunResult, subject: &[u8], offset: usize) -> u32 {
         let scanned = match run {
-            RunResult::Nomatch => subject.len().saturating_sub(offset),
+            RunResult::Nomatch | RunResult::MatchLimit | RunResult::MatchLimitRecursion => {
+                subject.len().saturating_sub(offset)
+            }
             RunResult::Match => 0,
             RunResult::Captures { matches, .. } => matches
                 .iter()
@@ -3249,16 +3299,28 @@ use re_support::{
 // 6. `zlib:*` Private NIFs
 // ============================================================================
 
+struct PendingDeflateOut {
+    finished: bool,
+    bytes: Vec<u8>,
+}
+
+enum PendingInflateOut {
+    Chunk { finished: bool, bytes: Vec<u8> },
+    NeedDict { adler: u32, bytes: Vec<u8> },
+}
+
 enum CoreZlibMode {
     Uninit,
     Deflate {
         mode: ZlibMode,
         enc: RawDeflate,
+        pending_out: Option<PendingDeflateOut>,
     },
     Inflate {
         dec: RawInflate,
         eos: bool,
         eos_behavior: EosBehavior,
+        pending_out: Option<PendingInflateOut>,
     },
     Closed,
 }
@@ -3507,7 +3569,11 @@ fn impl_zlib_deflate_init_nif_6<'call>(
             };
             match RawDeflate::new(level, wbits, mem_lvl, strategy) {
                 Ok(enc) => {
-                    *st = CoreZlibMode::Deflate { mode, enc };
+                    *st = CoreZlibMode::Deflate {
+                        mode,
+                        enc,
+                        pending_out: None,
+                    };
                     Ok("ok")
                 }
                 Err(DeflateInitError::Stream) => Err(ZlibErr::ErrorName("stream_error")),
@@ -3552,6 +3618,7 @@ fn impl_zlib_inflate_init_nif_3<'call>(
                         dec,
                         eos: false,
                         eos_behavior,
+                        pending_out: None,
                     };
                     Ok("ok")
                 }
@@ -3629,9 +3696,15 @@ fn impl_zlib_deflate_nif_4<'call>(
         env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            let CoreZlibMode::Deflate { enc, .. } = &mut *st else {
+            let CoreZlibMode::Deflate {
+                enc, pending_out, ..
+            } = &mut *st
+            else {
                 return Err(ZlibErr::ErrorName("not_initialized"));
             };
+            if let Some(staged) = pending_out.take() {
+                return Ok(Ok((staged.finished, staged.bytes)));
+            }
             let mut queue = r.queue.lock().unwrap_or_else(|e| e.into_inner());
             let mut output = vec![0u8; CHUNK];
             let mut consumed = 0usize;
@@ -3690,6 +3763,16 @@ fn impl_zlib_deflate_nif_4<'call>(
                         .intern(if finished { "finished" } else { "continue" }),
                 );
             let Ok(chunks) = zlib_chunk_list(env, &bytes) else {
+                // Preserve undelivered output on the resource so a caller that
+                // recovers from `system_limit` does not lose stream bytes.
+                if let Some(z_arg) = args.first() {
+                    let _ = env.with_resource::<CoreZlibRes, _>(z_arg.raw(), |r| {
+                        let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let CoreZlibMode::Deflate { pending_out, .. } = &mut *st {
+                            *pending_out = Some(PendingDeflateOut { finished, bytes });
+                        }
+                    });
+                }
                 return BifRet::err(BifErr::SystemLimit);
             };
             let tup = env.ctx.heap.alloc_tuple2(tag, chunks);
@@ -3733,11 +3816,17 @@ fn impl_zlib_inflate_nif_4<'call>(
                 dec,
                 eos,
                 eos_behavior,
-                ..
+                pending_out,
             } = &mut *st
             else {
                 return Err(ZlibErr::ErrorName("not_initialized"));
             };
+            if let Some(staged) = pending_out.take() {
+                return Ok(match staged {
+                    PendingInflateOut::Chunk { finished, bytes } => InfOut::Chunk(finished, bytes),
+                    PendingInflateOut::NeedDict { adler, bytes } => InfOut::NeedDict(adler, bytes),
+                });
+            }
             let mut queue = r.queue.lock().unwrap_or_else(|e| e.into_inner());
             if *eos && !queue.is_empty() {
                 match eos_behavior {
@@ -3817,6 +3906,14 @@ fn impl_zlib_inflate_nif_4<'call>(
                         .intern(if finished { "finished" } else { "continue" }),
                 );
             let Ok(chunks) = zlib_chunk_list(env, &bytes) else {
+                if let Some(z_arg) = args.first() {
+                    let _ = env.with_resource::<CoreZlibRes, _>(z_arg.raw(), |r| {
+                        let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let CoreZlibMode::Inflate { pending_out, .. } = &mut *st {
+                            *pending_out = Some(PendingInflateOut::Chunk { finished, bytes });
+                        }
+                    });
+                }
                 return BifRet::err(BifErr::SystemLimit);
             };
             let tup = env.ctx.heap.alloc_tuple2(tag, chunks);
@@ -3826,6 +3923,14 @@ fn impl_zlib_inflate_nif_4<'call>(
             let tag = RawWord::atom(env.atoms.intern("need_dictionary"));
             let ad = env.alloc_u64(u64::from(adler));
             let Ok(chunks) = zlib_chunk_list(env, &bytes) else {
+                if let Some(z_arg) = args.first() {
+                    let _ = env.with_resource::<CoreZlibRes, _>(z_arg.raw(), |r| {
+                        let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let CoreZlibMode::Inflate { pending_out, .. } = &mut *st {
+                            *pending_out = Some(PendingInflateOut::NeedDict { adler, bytes });
+                        }
+                    });
+                }
                 return BifRet::err(BifErr::SystemLimit);
             };
             let tup = env.ctx.heap.alloc_tuple(&[tag, ad, chunks]);
@@ -3848,17 +3953,26 @@ fn impl_zlib_deflate_end_nif_1<'call>(
             if !matches!(&*st, CoreZlibMode::Deflate { .. }) {
                 return Err(ZlibErr::ErrorName("not_initialized"));
             }
-            let CoreZlibMode::Deflate { enc, .. } =
-                std::mem::replace(&mut *st, CoreZlibMode::Uninit)
+            let CoreZlibMode::Deflate {
+                enc, pending_out, ..
+            } = std::mem::replace(&mut *st, CoreZlibMode::Uninit)
             else {
                 unreachable!("checked above");
             };
-            r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            // zlib's `deflateEnd` reports a stream freed before it finished as
-            // `Z_DATA_ERROR`, which `zlib_nif.c` raises as `data_error`.
+            let had_pending_in = {
+                let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let non_empty = !q.is_empty();
+                q.clear();
+                non_empty
+            };
+            let had_pending_out = pending_out.is_some();
+            // zlib's `deflateEnd` reports a stream freed before it finished (or
+            // with unprocessed input / undelivered output) as `Z_DATA_ERROR`,
+            // which `zlib_nif.c` raises as `data_error`.
             match enc.end() {
                 DeflateStepStatus::DataError => Err(ZlibErr::ErrorName("data_error")),
                 DeflateStepStatus::StreamError => Err(ZlibErr::ErrorName("stream_error")),
+                _ if had_pending_in || had_pending_out => Err(ZlibErr::ErrorName("data_error")),
                 _ => Ok(()),
             }
         })
@@ -3880,13 +3994,22 @@ fn impl_zlib_inflate_end_nif_1<'call>(
         env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            let CoreZlibMode::Inflate { eos, .. } = &*st else {
+            let CoreZlibMode::Inflate {
+                eos, pending_out, ..
+            } = &*st
+            else {
                 return Err(ZlibErr::ErrorName("not_initialized"));
             };
             let was_eos = *eos;
+            let had_pending_out = pending_out.is_some();
             *st = CoreZlibMode::Uninit;
-            r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            if !was_eos {
+            let had_pending_in = {
+                let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let non_empty = !q.is_empty();
+                q.clear();
+                non_empty
+            };
+            if !was_eos || had_pending_in || had_pending_out {
                 return Err(ZlibErr::ErrorName("data_error"));
             }
             Ok(())
@@ -3909,9 +4032,13 @@ fn impl_zlib_deflate_reset_nif_1<'call>(
         env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            let CoreZlibMode::Deflate { enc, .. } = &mut *st else {
+            let CoreZlibMode::Deflate {
+                enc, pending_out, ..
+            } = &mut *st
+            else {
                 return Err(ZlibErr::ErrorName("not_initialized"));
             };
+            *pending_out = None;
             r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
             enc.reset().map_err(|_| ZlibErr::ErrorName("stream_error"))
         })
@@ -3933,9 +4060,16 @@ fn impl_zlib_inflate_reset_nif_1<'call>(
         env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            let CoreZlibMode::Inflate { dec, eos, .. } = &mut *st else {
+            let CoreZlibMode::Inflate {
+                dec,
+                eos,
+                pending_out,
+                ..
+            } = &mut *st
+            else {
                 return Err(ZlibErr::ErrorName("not_initialized"));
             };
+            *pending_out = None;
             r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
             *eos = false;
             if dec.reset() == InflateStatus::Ok {
@@ -3965,7 +4099,7 @@ fn impl_zlib_deflate_set_dict_nif_2<'call>(
         env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            let CoreZlibMode::Deflate { mode, enc } = &mut *st else {
+            let CoreZlibMode::Deflate { mode, enc, .. } = &mut *st else {
                 return Err(ZlibErr::ErrorName("not_initialized"));
             };
             match enc.set_dictionary(&dict) {
@@ -5897,6 +6031,8 @@ fn decode_regex_boot_spec(spec: &[u8]) -> Option<Arc<CompiledRegex>> {
         dupnames: (bits & (1 << 10)) != 0,
         dollar_endonly: (bits & (1 << 11)) != 0,
         export: (bits & (1 << 12)) != 0,
+        match_limit: None,
+        match_limit_recursion: None,
         notbol: (bits & (1 << 13)) != 0,
         noteol: (bits & (1 << 14)) != 0,
         notempty: (bits & (1 << 15)) != 0,
@@ -5971,7 +6107,7 @@ fn ensure_erlang_boot_cold_serializers_registered() {
                 } => {
                     let res = CoreCountersRes::try_new(*size, *stripes)?;
                     for (idx, &val) in values.iter().enumerate() {
-                        let _ = res.put(0, idx, val);
+                        let _ = res.put(idx, val);
                     }
                     let mem = res.memory_bytes();
                     Some((
@@ -6254,5 +6390,587 @@ mod counters_striped_tls_tests {
             .unwrap()
             .0;
         assert_eq!(total, Some(4 * 1000 * 250));
+    }
+
+    #[test]
+    fn concurrent_counter_puts_leave_a_requested_value() {
+        use std::sync::Barrier;
+
+        let res = CoreCountersRes::try_new(4, 4).expect("counters");
+        let barrier = Arc::new(Barrier::new(4));
+        for round in 0..200 {
+            let mut handles = Vec::new();
+            for tid in 0..4usize {
+                let res = Arc::clone(&res);
+                let barrier = Arc::clone(&barrier);
+                let val = if tid % 2 == 0 {
+                    100 + round
+                } else {
+                    200 + round
+                };
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..200 {
+                        res.put(0, val).unwrap();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            let final_val = res.get(0).unwrap();
+            assert!(
+                final_val == 100 + round || final_val == 200 + round,
+                "round {round}: overlapping puts produced unrequested stable value {final_val}"
+            );
+        }
+        // Adds on distinct stripes compose cleanly with subsequent put/get.
+        res.add(0, 1, 10).unwrap();
+        res.add(1, 1, 25).unwrap();
+        res.add(2, 1, -5).unwrap();
+        assert_eq!(res.get(1), Some(30));
+        res.put(1, 7).unwrap();
+        assert_eq!(res.get(1), Some(7));
+        res.add(3, 1, 3).unwrap();
+        assert_eq!(res.get(1), Some(10));
+    }
+
+    #[test]
+    fn universaltime_and_posixtime_bounds_match_otp() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let ets = Arc::new(EtsRegistry::new());
+        let mut owner = RegionOwner::with_capacity(4096, 256);
+
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                let mk_dt = |env: &mut CoreBifEnv<'_, '_, '_>,
+                             y: i64,
+                             mo: i64,
+                             d: i64,
+                             h: i64,
+                             mi: i64,
+                             s: i64| {
+                    let yw = env.alloc_i64(y);
+                    let mow = env.alloc_i64(mo);
+                    let dw = env.alloc_i64(d);
+                    let date = env.ctx.heap.alloc_tuple(&[yw, mow, dw]);
+                    let hw = env.alloc_i64(h);
+                    let miw = env.alloc_i64(mi);
+                    let sw = env.alloc_i64(s);
+                    let time = env.ctx.heap.alloc_tuple(&[hw, miw, sw]);
+                    env.ctx.heap.alloc_tuple2(date, time)
+                };
+
+                // Below 1600 and above i32::MAX - 1 raise badarg (pinned OTP 29.1.2).
+                for bad_year in [-1, 0, 1599, i64::from(i32::MAX), 100_000_000_000] {
+                    let dt = mk_dt(&mut env, bad_year, 1, 1, 0, 0, 0);
+                    let arg = BifVal::from_raw_unchecked_call(dt);
+                    assert_eq!(
+                        impl_erlang_universaltime_to_posixtime_1(&mut env, &[arg]).into_result(),
+                        Err(BifErr::BadArg),
+                        "year {bad_year} must fail"
+                    );
+                }
+                let dt_min = mk_dt(&mut env, 1600, 1, 1, 0, 0, 0);
+                let min_res = impl_erlang_universaltime_to_posixtime_1(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(dt_min)],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert_eq!(env.as_i64(min_res), Some(-11_676_096_000));
+
+                let dt_max = mk_dt(&mut env, i64::from(i32::MAX) - 1, 12, 31, 23, 59, 59);
+                let max_res = impl_erlang_universaltime_to_posixtime_1(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(dt_max)],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert_eq!(env.as_i64(max_res), Some(67_767_976_201_996_799));
+
+                // Inverse covers the full signed 64-bit POSIX range beyond Chrono's NaiveDate cap.
+                // Exact OTP 29.1.2 overlap starts at `0001-01-01T00:00:00Z` (`-62_135_596_800`)
+                // through `i64::MAX`; `i64::MIN` (`1, 27`) reflects proleptic Gregorian (where
+                // year 0 is a leap year) rather than `erl_time_sup.c`'s 365-day year 0 (`1, 26`).
+                for (secs, expected) in [
+                    (-62_135_596_800i64, (1, 1, 1, 0, 0, 0)),
+                    (-11_676_096_000i64, (1600, 1, 1, 0, 0, 0)),
+                    (9_999_999_999_999i64, (318_857, 5, 20, 17, 46, 39)),
+                    (
+                        67_767_976_201_996_799i64,
+                        (i64::from(i32::MAX) - 1, 12, 31, 23, 59, 59),
+                    ),
+                    (i64::MAX, (292_277_026_596, 12, 4, 15, 30, 7)),
+                    (i64::MIN, (-292_277_022_657, 1, 27, 8, 29, 52)),
+                ] {
+                    let sw = env.alloc_i64(secs);
+                    let res = impl_erlang_posixtime_to_universaltime_1(
+                        &mut env,
+                        &[BifVal::from_raw_unchecked_call(sw)],
+                    )
+                    .into_result()
+                    .unwrap()
+                    .raw();
+                    let date = env.tuple_element(res, 0).unwrap();
+                    let time = env.tuple_element(res, 1).unwrap();
+                    let got = (
+                        env.as_i64(env.tuple_element(date, 0).unwrap()).unwrap(),
+                        env.as_i64(env.tuple_element(date, 1).unwrap()).unwrap(),
+                        env.as_i64(env.tuple_element(date, 2).unwrap()).unwrap(),
+                        env.as_i64(env.tuple_element(time, 0).unwrap()).unwrap(),
+                        env.as_i64(env.tuple_element(time, 1).unwrap()).unwrap(),
+                        env.as_i64(env.tuple_element(time, 2).unwrap()).unwrap(),
+                    );
+                    assert_eq!(got, expected, "posix {secs}");
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn os_env_readback_honors_explicit_latin1_encoding() {
+        use dreamvm_resources::env_store::EnvStore;
+        use dreamvm_resources::vm_settings::{NativeNameEncoding, VmContext, enter};
+
+        let vm_ctx = VmContext::new(Arc::new(EnvStore::from_pairs(std::iter::empty::<(
+            &str,
+            &str,
+        )>())));
+        vm_ctx
+            .settings()
+            .set_native_name_encoding(Some(NativeNameEncoding::Latin1));
+        let _guard = enter(vm_ctx);
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let ets = Arc::new(EtsRegistry::new());
+        let mut owner = RegionOwner::with_capacity(4096, 256);
+
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                let key = env.alloc_charlist("TEST_LATIN1").unwrap();
+                let val = char_list(&mut env, &[0xC3, 0xA9]).unwrap();
+                assert!(
+                    impl_os_putenv_2(
+                        &mut env,
+                        &[
+                            BifVal::from_raw_unchecked_call(key),
+                            BifVal::from_raw_unchecked_call(val),
+                        ],
+                    )
+                    .into_result()
+                    .is_ok()
+                );
+
+                // `os:getenv/1` must preserve [0xC3, 0xA9] rather than decoding UTF-8 [0xE9].
+                let got = impl_os_getenv_1(&mut env, &[BifVal::from_raw_unchecked_call(key)])
+                    .into_result()
+                    .unwrap()
+                    .raw();
+                let cps = env
+                    .try_fold_list(got, Vec::new(), |mut acc, item| {
+                        acc.push(env.as_i64(item).unwrap());
+                        Ok::<_, ()>(acc)
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(cps, vec![0xC3, 0xA9]);
+
+                // `os:env/0` must likewise decode the stored bytes in Latin-1 mode.
+                let all = impl_os_env_0(&mut env, &[]).into_result().unwrap().raw();
+                let entries = env
+                    .try_fold_list(all, Vec::new(), |mut acc, tup| {
+                        let v = env.tuple_element(tup, 1).unwrap();
+                        let vcps = env
+                            .try_fold_list(v, Vec::new(), |mut vs, item| {
+                                vs.push(env.as_i64(item).unwrap());
+                                Ok::<_, ()>(vs)
+                            })
+                            .unwrap()
+                            .unwrap();
+                        acc.push(vcps);
+                        Ok::<_, ()>(acc)
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(entries, vec![vec![0xC3, 0xA9]]);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn md5_update_streams_iodata_chunks_matching_stepwise_context() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let ets = Arc::new(EtsRegistry::new());
+        let mut owner = RegionOwner::with_capacity(4096, 256);
+
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                let c0 = impl_erlang_md5_init_0(&mut env, &[]).into_result().unwrap();
+                let a32 = env.alloc_bytes(&[b'a'; 32]).unwrap();
+                let b32 = env.alloc_bytes(&[b'b'; 32]).unwrap();
+                let iolist = env.alloc_proper_list(&[a32, b32]).unwrap();
+
+                let c_iolist = impl_erlang_md5_update_2(
+                    &mut env,
+                    &[c0, BifVal::from_raw_unchecked_call(iolist)],
+                )
+                .into_result()
+                .unwrap();
+                let c_step1 =
+                    impl_erlang_md5_update_2(&mut env, &[c0, BifVal::from_raw_unchecked_call(a32)])
+                        .into_result()
+                        .unwrap();
+                let c_step2 = impl_erlang_md5_update_2(
+                    &mut env,
+                    &[c_step1, BifVal::from_raw_unchecked_call(b32)],
+                )
+                .into_result()
+                .unwrap();
+
+                let bytes_iolist = env.as_aligned_bytes(c_iolist.raw()).unwrap().into_vec();
+                let bytes_step = env.as_aligned_bytes(c_step2.raw()).unwrap().into_vec();
+                assert_eq!(bytes_iolist, bytes_step);
+
+                let d1 = impl_erlang_md5_final_1(&mut env, &[c_iolist])
+                    .into_result()
+                    .unwrap()
+                    .raw();
+                let d2 = impl_erlang_md5_final_1(&mut env, &[c_step2])
+                    .into_result()
+                    .unwrap()
+                    .raw();
+                assert_eq!(
+                    env.as_aligned_bytes(d1).unwrap().into_vec(),
+                    env.as_aligned_bytes(d2).unwrap().into_vec()
+                );
+            })
+            .unwrap();
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn re_two_tuple_capture_resets_type_and_match_limits_enforce_budget() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let ets = Arc::new(EtsRegistry::new());
+        let mut owner = RegionOwner::with_capacity(4096, 256);
+
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                let subj = env.alloc_bytes(b"abc").unwrap();
+                let pat = env.alloc_bytes(b"(b)").unwrap();
+                let cap_a = RawWord::atom(env.atoms.intern("capture"));
+                let all_a = RawWord::atom(env.atoms.intern("all"));
+                let bin_a = RawWord::atom(env.atoms.intern("binary"));
+                let first_a = RawWord::atom(env.atoms.intern("first"));
+                let opt1 = env.alloc_tuple(&[cap_a, all_a, bin_a]).unwrap();
+                let opt2 = env.ctx.heap.alloc_tuple2(cap_a, first_a);
+                let opts = env.alloc_proper_list(&[opt1, opt2]).unwrap();
+
+                let res = impl_re_run_3(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(subj),
+                        BifVal::from_raw_unchecked_call(pat),
+                        BifVal::from_raw_unchecked_call(opts),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert!(env.is_atom_str(env.tuple_element(res, 0).unwrap(), "match"));
+                let caps = env.tuple_element(res, 1).unwrap();
+                let (head, tail) = env.as_cons(caps).unwrap();
+                assert!(tail.is_nil());
+                assert_eq!(env.tuple_len(head), Some(2), "must reset to index tuple");
+                assert_eq!(env.as_i64(env.tuple_element(head, 0).unwrap()), Some(1));
+                assert_eq!(env.as_i64(env.tuple_element(head, 1).unwrap()), Some(1));
+
+                // Backtracking pattern with trailing `'b'` so OTP 29.1.2 enters the
+                // backtracking loop: `{match_limit, 5}` hits `match_limit`, while
+                // `{match_limit_recursion, 5}` stays within depth and returns `nomatch`.
+                let bt_subj = env.alloc_bytes(b"aaaaaaaaaaaaaaaaaaaaaaacb").unwrap();
+                let bt_pat = env.alloc_bytes(br"(a+)\1+b").unwrap();
+                let ml_a = RawWord::atom(env.atoms.intern("match_limit"));
+                let mlr_a = RawWord::atom(env.atoms.intern("match_limit_recursion"));
+                let rep_a = RawWord::atom(env.atoms.intern("report_errors"));
+
+                let ml_opt = env.ctx.heap.alloc_tuple2(ml_a, RawWord::small(5));
+                let opts_rep = env.alloc_proper_list(&[ml_opt, rep_a]).unwrap();
+                let res_err = impl_re_run_3(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(bt_subj),
+                        BifVal::from_raw_unchecked_call(bt_pat),
+                        BifVal::from_raw_unchecked_call(opts_rep),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert!(env.is_atom_str(env.tuple_element(res_err, 0).unwrap(), "error"));
+                assert!(env.is_atom_str(env.tuple_element(res_err, 1).unwrap(), "match_limit"));
+
+                let opts_norep = env.alloc_proper_list(&[ml_opt]).unwrap();
+                let res_nomatch = impl_re_run_3(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(bt_subj),
+                        BifVal::from_raw_unchecked_call(bt_pat),
+                        BifVal::from_raw_unchecked_call(opts_norep),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert!(env.is_atom_str(res_nomatch, "nomatch"));
+
+                let mlr_opt = env.ctx.heap.alloc_tuple2(mlr_a, RawWord::small(5));
+                let opts_rec = env.alloc_proper_list(&[mlr_opt, rep_a]).unwrap();
+                let res_rec = impl_re_run_3(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(bt_subj),
+                        BifVal::from_raw_unchecked_call(bt_pat),
+                        BifVal::from_raw_unchecked_call(opts_rec),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert!(env.is_atom_str(res_rec, "nomatch"));
+
+                // Zero limits short-circuit on linear patterns like `"a"`, matching OTP 29.1.2.
+                let lin = env.alloc_bytes(b"a").unwrap();
+                let ml0 = env.ctx.heap.alloc_tuple2(ml_a, RawWord::small(0));
+                let opts_ml0 = env.alloc_proper_list(&[ml0, rep_a]).unwrap();
+                let res_ml0 = impl_re_run_3(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(lin),
+                        BifVal::from_raw_unchecked_call(lin),
+                        BifVal::from_raw_unchecked_call(opts_ml0),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert!(env.is_atom_str(env.tuple_element(res_ml0, 0).unwrap(), "error"));
+                assert!(env.is_atom_str(env.tuple_element(res_ml0, 1).unwrap(), "match_limit"));
+
+                let mlr0 = env.ctx.heap.alloc_tuple2(mlr_a, RawWord::small(0));
+                let opts_mlr0 = env.alloc_proper_list(&[mlr0, rep_a]).unwrap();
+                let res_mlr0 = impl_re_run_3(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(lin),
+                        BifVal::from_raw_unchecked_call(lin),
+                        BifVal::from_raw_unchecked_call(opts_mlr0),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert!(env.is_atom_str(env.tuple_element(res_mlr0, 0).unwrap(), "error"));
+                assert!(env.is_atom_str(
+                    env.tuple_element(res_mlr0, 1).unwrap(),
+                    "match_limit_recursion"
+                ));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn zlib_end_checks_pending_input_and_output_handoff_survives_system_limit() {
+        use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
+        use dreamvm_core_heap::quota::{
+            IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let ets = Arc::new(EtsRegistry::new());
+        let mut owner = RegionOwner::with_capacity(8192, 512);
+
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+
+                // 1. Deflate end with enqueued input that was never compressed -> data_error.
+                let zd = impl_zlib_open_nif_0(&mut env, &[]).into_result().unwrap();
+                assert!(
+                    impl_zlib_deflate_init_nif_6(
+                        &mut env,
+                        &[
+                            zd,
+                            BifVal::small(6),
+                            BifVal::small(8),
+                            BifVal::small(15),
+                            BifVal::small(8),
+                            BifVal::small(0),
+                        ],
+                    )
+                    .into_result()
+                    .is_ok()
+                );
+                let data = env.alloc_bytes(b"pending input").unwrap();
+                assert!(
+                    impl_zlib_enqueue_nif_2(
+                        &mut env,
+                        &[zd, BifVal::from_raw_unchecked_call(data)],
+                    )
+                    .into_result()
+                    .is_ok()
+                );
+                assert!(
+                    impl_zlib_deflate_end_nif_1(&mut env, &[zd])
+                        .into_result()
+                        .is_err()
+                );
+                let Some(BifColdOutcome::Exception { reason_raw, .. }) =
+                    take_pending_cold_outcome().map(|b| *b)
+                else {
+                    panic!("expected data_error raise");
+                };
+                assert!(env.is_atom_str(reason_raw, "data_error"));
+
+                // 2. Deflate quota refusal stages output; retrying after quota lifts delivers it intact.
+                assert!(
+                    impl_zlib_deflate_init_nif_6(
+                        &mut env,
+                        &[
+                            zd,
+                            BifVal::small(0), // stored (uncompressed) so output > 64B off-heap threshold
+                            BifVal::small(8),
+                            BifVal::small(15),
+                            BifVal::small(8),
+                            BifVal::small(0),
+                        ],
+                    )
+                    .into_result()
+                    .is_ok()
+                );
+                let payload: Vec<u8> = (0..256u32).map(|i| (i as u8).wrapping_mul(7)).collect();
+                let payload_w = env.alloc_bytes(&payload).unwrap();
+                assert!(
+                    impl_zlib_enqueue_nif_2(
+                        &mut env,
+                        &[zd, BifVal::from_raw_unchecked_call(payload_w)],
+                    )
+                    .into_result()
+                    .is_ok()
+                );
+                let tiny_quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+                    max_binary_bytes: 16,
+                    ..IsolateMemoryQuota::unlimited()
+                });
+                let refusal = with_isolate_quota(Some(&tiny_quota), || {
+                    impl_zlib_deflate_nif_4(
+                        &mut env,
+                        &[
+                            zd,
+                            BifVal::small(8192),
+                            BifVal::small(8192),
+                            BifVal::small(4),
+                        ],
+                    )
+                    .into_result()
+                });
+                assert_eq!(refusal, Err(BifErr::SystemLimit));
+
+                // Retry without quota: must return the exact staged compressed bytes.
+                let delivered = impl_zlib_deflate_nif_4(
+                    &mut env,
+                    &[
+                        zd,
+                        BifVal::small(8192),
+                        BifVal::small(8192),
+                        BifVal::small(4),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                assert!(env.is_atom_str(env.tuple_element(delivered, 0).unwrap(), "finished"));
+                let chunk_list = env.tuple_element(delivered, 1).unwrap();
+                let (comp_bin, _) = env.as_cons(chunk_list).unwrap();
+                let comp_bytes = env.as_aligned_bytes(comp_bin).unwrap().into_vec();
+                assert!(
+                    impl_zlib_deflate_end_nif_1(&mut env, &[zd])
+                        .into_result()
+                        .is_ok()
+                );
+
+                // 3. Inflate quota refusal stages output; retrying delivers exact payload.
+                let zi = impl_zlib_open_nif_0(&mut env, &[]).into_result().unwrap();
+                assert!(
+                    impl_zlib_inflate_init_nif_3(
+                        &mut env,
+                        &[zi, BifVal::small(15), BifVal::small(0)],
+                    )
+                    .into_result()
+                    .is_ok()
+                );
+                let mut comp_plus_trailing = comp_bytes.clone();
+                comp_plus_trailing.extend_from_slice(&[1, 2, 3]);
+                let comp_w = env.alloc_bytes(&comp_plus_trailing).unwrap();
+                assert!(
+                    impl_zlib_enqueue_nif_2(
+                        &mut env,
+                        &[zi, BifVal::from_raw_unchecked_call(comp_w)],
+                    )
+                    .into_result()
+                    .is_ok()
+                );
+                let inf_refusal = with_isolate_quota(Some(&tiny_quota), || {
+                    impl_zlib_inflate_nif_4(
+                        &mut env,
+                        &[
+                            zi,
+                            BifVal::small(8192),
+                            BifVal::small(16384),
+                            BifVal::small(0),
+                        ],
+                    )
+                    .into_result()
+                });
+                assert_eq!(inf_refusal, Err(BifErr::SystemLimit));
+
+                let inf_ok = impl_zlib_inflate_nif_4(
+                    &mut env,
+                    &[
+                        zi,
+                        BifVal::small(8192),
+                        BifVal::small(16384),
+                        BifVal::small(0),
+                    ],
+                )
+                .into_result()
+                .unwrap()
+                .raw();
+                let inf_chunks = env.tuple_element(inf_ok, 1).unwrap();
+                let (out_bin, _) = env.as_cons(inf_chunks).unwrap();
+                assert_eq!(env.as_aligned_bytes(out_bin).unwrap().into_vec(), payload);
+
+                // 4. Inflate reached EOS, but trailing bytes remain in queue -> inflateEnd raises data_error!
+                assert!(
+                    impl_zlib_inflate_end_nif_1(&mut env, &[zi])
+                        .into_result()
+                        .is_err()
+                );
+                let Some(BifColdOutcome::Exception { reason_raw, .. }) =
+                    take_pending_cold_outcome().map(|b| *b)
+                else {
+                    panic!("expected data_error raise on inflateEnd with pending input");
+                };
+                assert!(env.is_atom_str(reason_raw, "data_error"));
+            })
+            .unwrap();
     }
 }
