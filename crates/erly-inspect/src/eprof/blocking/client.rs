@@ -1,8 +1,9 @@
 //! `EprofClient` connection type and BIF wrappers.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::deps::erly_eprof::{EprofAnalysis, parse};
+use crate::deps::erly_eprof::{EprofAnalysis, EprofMode, parse};
 use crate::deps::erly_erldist::HandshakeIdentity;
 use crate::deps::erly_erldist::PeerInfo;
 use crate::deps::erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
@@ -64,10 +65,12 @@ pub const ANALYZE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// replaces `/` with `_`; `@` and `.` are left as-is because they are
 /// filesystem-safe on all target platforms and keep the path
 /// human-readable.
-fn eprof_log_path(peer_name: &str) -> String {
+fn eprof_log_path(peer_name: &str, instance: u64) -> String {
     format!(
-        "/tmp/erly_eprof_blocking_{}.log",
-        sanitize_for_path(peer_name)
+        "/tmp/erly_eprof_blocking_{}_{}_{}.log",
+        sanitize_for_path(peer_name),
+        std::process::id(),
+        instance
     )
 }
 
@@ -116,7 +119,18 @@ fn sanitize_for_path(s: &str) -> String {
 /// [`stop_profiling`]: EprofClient::stop_profiling
 /// [`analyze`]: EprofClient::analyze
 /// [`stop`]: EprofClient::stop
-pub struct EprofClient<A: Adapter = DistConnection>(BlockingClient<A, EprofClientError>);
+pub struct EprofClient<A: Adapter = DistConnection>(
+    BlockingClient<A, EprofClientError>,
+    /// Per-client report-file identity: two clients attached to the same
+    /// peer must not share one `eprof:log/1` path, or a racing session's
+    /// `eprof:log/1` (which opens in write mode and truncates) would
+    /// replace the other session's report between analyze and collection.
+    u64,
+);
+
+/// Module-global client sequence backing [`EprofClient`]'s report-file
+/// identity.
+static NEXT_CLIENT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 impl EprofClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-time profiling.
@@ -149,7 +163,10 @@ impl EprofClient<DistConnection> {
         // BlockingClient defaults to 5s; eprof's default is also 5s so no override
         // is needed. Bootstrap the default group leader before any profiling RPC.
         bootstrap_default_gleader(&mut inner)?;
-        Ok(Self(inner))
+        Ok(Self(
+            inner,
+            NEXT_CLIENT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+        ))
     }
 }
 
@@ -163,7 +180,10 @@ impl<A: Adapter> EprofClient<A> {
     /// several client constructors on a single connection without
     /// re-running EPMD lookup + dist handshake.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
+        Self(
+            BlockingClient::with_adapter(adapter, rpc, peer_info),
+            NEXT_CLIENT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+        )
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
@@ -205,11 +225,13 @@ impl<A: Adapter> EprofClient<A> {
 
     /// Per-instance temp file path for `eprof:log/1` and `file:read_file/1`.
     ///
-    /// Derived from the sanitised peer node name so two `EprofClient` sessions
-    /// connected to different remote nodes on the same host write to distinct
-    /// files. See module-level `eprof_log_path` for the sanitisation rules.
+    /// Derived from the sanitised peer node name plus this process's OS
+    /// pid and the client's instance sequence, so two `EprofClient`
+    /// sessions attached to the same peer -- in one process or in two
+    /// processes sharing a host -- write to distinct files. See
+    /// module-level `eprof_log_path`.
     fn log_path(&self) -> String {
-        eprof_log_path(self.0.peer().name.as_str())
+        eprof_log_path(self.0.peer().name.as_str(), self.1)
     }
 
     /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
@@ -265,11 +287,16 @@ impl<A: Adapter> EprofClient<A> {
         extract_start_reply(reply).map(|_| ())
     }
 
-    /// Redirect eprof output to the per-instance temp file via `eprof:log(Path)`.
+    /// Open an additional report output on this client's temp file via
+    /// `eprof:log(Path)`.
     ///
-    /// Must be called before `analyze`. The path is derived from the peer
-    /// node name via `log_path()` so sessions on different peers on the same
-    /// host write to distinct files.
+    /// Must be called before `analyze`. eprof formats each analysis to
+    /// this file *in addition to* the peer's ordinary output device
+    /// (`eprof.erl` formats to both while a file handle is installed);
+    /// the typed result here comes from reading that file back, not from
+    /// diverting peer stdout. The path is derived from the peer node name
+    /// plus this client's instance sequence so concurrent sessions on the
+    /// same peer write to distinct files.
     ///
     /// Reference: `eprof.erl` `log/1` (line 323).
     pub fn log(&mut self) -> Result<(), EprofClientError> {
@@ -382,7 +409,7 @@ impl<A: Adapter> EprofClient<A> {
         if !analyzed {
             return Err(EprofClientError::NothingToAnalyze);
         }
-        self.read_and_parse_log()
+        self.read_and_parse_log(EprofMode::Total)
     }
 
     /// Collect per-process call-time data via `eprof:analyze(procs, [])`,
@@ -408,7 +435,7 @@ impl<A: Adapter> EprofClient<A> {
         if !analyzed {
             return Err(EprofClientError::NothingToAnalyze);
         }
-        self.read_and_parse_log()
+        self.read_and_parse_log(EprofMode::Procs)
     }
 
     /// Stop call-time tracing with an explicit per-call timeout.
@@ -469,7 +496,7 @@ impl<A: Adapter> EprofClient<A> {
         if !analyzed {
             return Err(EprofClientError::NothingToAnalyze);
         }
-        self.read_and_parse_log()
+        self.read_and_parse_log(EprofMode::Total)
     }
 
     /// Collect per-process call-time data with an explicit per-call timeout.
@@ -496,7 +523,7 @@ impl<A: Adapter> EprofClient<A> {
         if !analyzed {
             return Err(EprofClientError::NothingToAnalyze);
         }
-        self.read_and_parse_log()
+        self.read_and_parse_log(EprofMode::Procs)
     }
 
     /// Stop the eprof gen_server via `eprof:stop/0`.
@@ -520,8 +547,9 @@ impl<A: Adapter> EprofClient<A> {
     ///
     /// This is the ergonomic entry point for the common profiling pattern:
     /// 1. `eprof:start/0`                          - ensure gen_server is running.
-    /// 2. `eprof:log(log_path())`                  - redirect output to a temp file.
-    /// 3. `eprof:start_profiling(scope, pattern)`  - enable call-time tracing.
+    /// 2. `eprof:start_profiling(scope, pattern)` - acquire the profile before
+    ///    touching the singleton's output.
+    /// 3. `eprof:log(log_path())`                 - open the additional report file.  - enable call-time tracing.
     /// 4. `timer:sleep(duration_ms)`               - let the remote accumulate data.
     /// 5. `eprof:stop_profiling/0`                 - disable tracing (always).
     /// 6. `eprof:analyze(total, [])`               - write data to the log file.
@@ -542,16 +570,23 @@ impl<A: Adapter> EprofClient<A> {
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
     /// [`EprofClientError::InvalidWindow`] without sending any RPC.
     ///
-    /// `stop_profiling` is attempted if `start_profiling` succeeded.
-    /// `eprof:stop/0` is attempted after any post-step-1 failure so the
-    /// gen_server does not leak if `eprof:log`, `start_profiling`, or the
-    /// sleep step fails. `already_started` is treated as Ok, so subsequent
-    /// sessions are idempotent even if a previous one left the gen_server
-    /// running: the idle leftover accepts a fresh profile and the teardown
-    /// then runs. A singleton that refuses a new profile
+    /// `stop_profiling` is attempted if `start_profiling` succeeded, and
+    /// its receipt gates the analysis: only `profiling_stopped` confirms
+    /// this sample's collection, so a report left by another operator
+    /// (whose profile ended first) surfaces as an error instead of being
+    /// returned as this sample's result. `eprof:stop/0` is attempted after
+    /// any post-step-1 failure so the gen_server does not leak if
+    /// `eprof:log`, `start_profiling`, or the sleep step fails, and its
+    /// acknowledgement is checked: a failed analysis result outranks the
+    /// stop error, while a successful analysis surfaces an unacknowledged
+    /// stop. `already_started` is treated as Ok, so subsequent sessions
+    /// are idempotent even if a previous one left the gen_server running:
+    /// the idle leftover accepts a fresh profile and the teardown then
+    /// runs. A singleton that refuses a new profile
     /// ([`EprofClientError::AlreadyProfiling`]) belongs to another
     /// operator's active session, so its server and output handle are left
-    /// untouched. The first failure is returned; cleanup errors are dropped.
+    /// untouched. The first failure is returned; cleanup errors are
+    /// dropped.
     pub fn sample(
         &mut self,
         scope: &EprofScope,
@@ -583,12 +618,23 @@ impl<A: Adapter> EprofClient<A> {
         // singleton is another session's: `eprof:stop/0` would tear that
         // session down and close its output handle (eprof.erl handle_call
         // `stop` -> `{stop, normal, stopped, S}`, terminate closes `fd`).
+        //
+        // The terminal acknowledgement is not discarded: a failed analysis
+        // result still outranks the stop error, but a successful analysis
+        // must surface an unacknowledged stop rather than report success
+        // against a server that may still be running.
         if custody == StartCustody::Created || profiling_acquired {
-            let _stop_reply = self.0.run_rpc(encode_eprof_stop_call());
-            // Ignore stop errors; the analysis result is more informative.
+            let stop_result = self
+                .0
+                .run_rpc(encode_eprof_stop_call())
+                .and_then(extract_stopped_reply);
+            match analysis_result {
+                Err(_) => analysis_result,
+                Ok(analysis) => stop_result.map(|()| analysis),
+            }
+        } else {
+            analysis_result
         }
-
-        analysis_result
     }
 
     /// Steps 2-8 of `sample`, executed after the eprof gen_server is running.
@@ -608,24 +654,38 @@ impl<A: Adapter> EprofClient<A> {
         pattern: &EprofPattern,
         duration: Duration,
     ) -> (bool, Result<EprofAnalysis, EprofClientError>) {
-        // Step 2: redirect output to per-instance temp file.
-        let path = self.log_path();
-        if let Err(e) = self
-            .0
-            .run_rpc(encode_log_call(&path))
-            .and_then(extract_log_reply)
-        {
-            return (false, Err(e));
-        }
-
-        // Step 3: start profiling (expands AllProcesses if needed). A
-        // refusal here (typically `{error, already_profiling}`) means the
-        // running singleton is not ours to proceed against.
+        // Step 2: acquire the profile BEFORE touching the singleton's
+        // output binding. A refusal here (typically
+        // `{error, already_profiling}`) means the running singleton is not
+        // ours to proceed against; `eprof:log/1` would have replaced its
+        // report sink (open in write mode truncates) without custody.
         let profiling_acquired = match self.start_profiling_inner(scope, pattern) {
             Ok(()) => true,
             // A refusal (typically `{error, already_profiling}`) means the
             // running singleton is not ours to proceed against.
             Err(e) => return (false, Err(e)),
+        };
+
+        // Step 3: redirect output to this client's per-instance temp file.
+        // eprof formats each analysis to this file in addition to the
+        // group leader, so it only has to precede the analysis step.
+        let path = self.log_path();
+        let log_opened = match self
+            .0
+            .run_rpc(encode_log_call(&path))
+            .and_then(extract_log_reply)
+        {
+            Ok(()) => true,
+            Err(e) => {
+                // This sample acquired the profile (step 2), so the process
+                // trace flags are its to clean up: best-effort stop_profiling
+                // before returning the log error, so a failed output redirect
+                // does not leave tracing enabled on the peer.
+                let _ = self
+                    .0
+                    .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT);
+                return (true, Err(e));
+            }
         };
 
         // Step 4: sleep remotely for the measurement window. The sleep leg
@@ -636,12 +696,15 @@ impl<A: Adapter> EprofClient<A> {
             sample_sleep_timeout(duration),
         );
 
-        // Step 5: stop profiling -- always attempted so tracing is removed.
-        // ANALYZE_RPC_TIMEOUT matches the fine-grained stop_profiling method.
-        let _stop_prof_reply = self
+        // Step 5: stop profiling -- always attempted so tracing is removed,
+        // and its receipt gates the analysis: only `profiling_stopped`
+        // confirms this sample's collection (see
+        // `extract_sample_collection_receipt`). ANALYZE_RPC_TIMEOUT matches
+        // the fine-grained stop_profiling method.
+        let stop_prof_result = self
             .0
-            .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT);
-        // Ignore stop_profiling errors; the sleep failure is more informative.
+            .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
+            .and_then(|reply| extract_sample_collection_receipt(reply, "eprof:stop_profiling/0"));
 
         // Propagate sleep error (transport or badrpc) after stop_profiling attempt.
         let sleep_ok = match sleep_result {
@@ -658,11 +721,24 @@ impl<A: Adapter> EprofClient<A> {
             Err(e) => Err(e),
         };
 
-        // Step 6+7+8: analyze, read file, parse -- only if sleep succeeded.
+        // Step 6+7+8: analyze, read file, parse -- only if the sleep
+        // succeeded and this sample holds a collection receipt.
         let result = match sleep_ok {
-            Ok(()) => self.analyze_and_collect(),
             Err(e) => Err(e),
+            Ok(()) => match stop_prof_result {
+                Ok(()) => self.analyze_and_collect(),
+                Err(e) => Err(e),
+            },
         };
+        if log_opened && result.is_err() {
+            // This sample opened the report file (step 3) and no
+            // collection stage consumed it on the error path; best-effort
+            // delete so the peer's temp directory does not accumulate the
+            // orphaned report. A duplicate delete after a successful
+            // collection is harmless (`file:delete` on a missing name is
+            // an ignored `{error, enoent}`).
+            let _ = self.0.run_rpc(encode_delete_file_call(path.as_bytes()));
+        }
         (profiling_acquired, result)
     }
 
@@ -681,16 +757,24 @@ impl<A: Adapter> EprofClient<A> {
             .run_rpc_with_timeout(encode_analyze_call(), ANALYZE_RPC_TIMEOUT)?;
         let analyzed = extract_analyze_reply(reply)?;
         if !analyzed {
+            // The report file was opened by `eprof:log/1` but analyze wrote
+            // nothing into it; delete it so the peer's temp directory does
+            // not accumulate empty report files.
+            let path = self.log_path();
+            let _ = self.0.run_rpc(encode_delete_file_call(path.as_bytes()));
             return Err(EprofClientError::NothingToAnalyze);
         }
-        self.read_and_parse_log()
+        self.read_and_parse_log(EprofMode::Total)
     }
 
     /// Retrieve the per-instance temp log file and parse it.
     ///
     /// `file:delete` is sent unconditionally so the temp file does not
     /// leak on the remote even when the read RPC fails.
-    fn read_and_parse_log(&mut self) -> Result<EprofAnalysis, EprofClientError> {
+    fn read_and_parse_log(
+        &mut self,
+        expected_mode: EprofMode,
+    ) -> Result<EprofAnalysis, EprofClientError> {
         let path = self.log_path();
         let read_result = self.0.run_rpc(encode_read_file_call(&path));
 
@@ -701,10 +785,24 @@ impl<A: Adapter> EprofClient<A> {
             .map_err(EprofClientError::FileRead)?;
         let text = String::from_utf8(bytes).map_err(|_| EprofClientError::FileReadUtf8)?;
 
-        parse(&text).map_err(|source| EprofClientError::Decode {
+        let analysis = parse(&text).map_err(|source| EprofClientError::Decode {
             call: "eprof:analyze/2",
             source,
-        })
+        })?;
+        if analysis.mode() != expected_mode {
+            // The report on the file was written in the other mode: with a
+            // name-derived path this is a stale report from another
+            // session, not the report this analysis request produced.
+            let got = match analysis.mode() {
+                EprofMode::Total => "total",
+                EprofMode::Procs => "procs",
+            };
+            return Err(EprofClientError::UnexpectedReply {
+                call: "eprof:analyze/2",
+                term: Box::new(Term::Atom(Atom::known(got))),
+            });
+        }
+        Ok(analysis)
     }
 }
 
@@ -786,12 +884,20 @@ fn extract_start_reply(mut reply: Term) -> Result<StartCustody, EprofClientError
     match &reply {
         Term::Tuple(fields) if fields.len() == 2 => {
             match &fields[0] {
-                Term::Atom(a) if a.as_str() == "ok" => return Ok(StartCustody::Created),
+                // gen_server start acknowledges with the new pid
+                // (`gen.erl` start contract).
+                Term::Atom(a) if a.as_str() == "ok" => {
+                    if matches!(&fields[1], Term::Pid(_)) {
+                        return Ok(StartCustody::Created);
+                    }
+                }
                 Term::Atom(a) if a.as_str() == "error" => {
-                    // {error, {already_started, _}} is a success path.
+                    // {error, {already_started, Pid}} is a success path;
+                    // the inner pair carries the registered pid.
                     if let Term::Tuple(inner) = &fields[1]
-                        && let Some(Term::Atom(reason)) = inner.first()
-                        && reason.as_str() == "already_started"
+                        && inner.len() == 2
+                        && matches!(&inner[0], Term::Atom(reason) if reason.as_str() == "already_started")
+                        && matches!(&inner[1], Term::Pid(_))
                     {
                         return Ok(StartCustody::AlreadyRunning);
                     }
@@ -1001,6 +1107,34 @@ fn extract_stop_profiling_reply(mut reply: Term) -> Result<(), EprofClientError>
     }
 }
 
+/// Decode the `stop_profiling` receipt a `sample` requires.
+///
+/// Only `profiling_stopped` confirms that this sample's collected data is
+/// what the stored analysis state holds. `profiling_already_stopped`
+/// (accepted by the fine-grained [`extract_stop_profiling_reply`], where
+/// the caller owns the profile) means another operator ended the profile,
+/// so the stored data is not this sample's and is rejected here as an
+/// unexpected reply; `{badrpc, _}` envelopes and any other shape surface
+/// the same way.
+fn extract_sample_collection_receipt(
+    mut reply: Term,
+    call: &'static str,
+) -> Result<(), EprofClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
+        return Err(EprofClientError::BadRpc {
+            call,
+            reason: Box::new(reason),
+        });
+    }
+    match &reply {
+        Term::Atom(a) if a.as_str() == "profiling_stopped" => Ok(()),
+        _ => Err(EprofClientError::UnexpectedReply {
+            call,
+            term: Box::new(reply),
+        }),
+    }
+}
+
 /// Decode an `eprof:analyze/2` reply.
 ///
 /// Returns `true` when the reply was `ok` (data written to file),
@@ -1130,10 +1264,30 @@ mod tests {
     fn log_path_for_mock_peer_is_stable() {
         let (adapter, _sent) = MockAdapter::new(vec![]);
         let live = EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
-        // mock_peer_info() is "target@127.0.0.1".
-        assert_eq!(
-            live.log_path(),
-            "/tmp/erly_eprof_blocking_target@127.0.0.1.log"
+        // mock_peer_info() is "target@127.0.0.1"; the per-client instance
+        // sequence suffix keeps concurrent same-peer sessions apart.
+        let path = live.log_path();
+        assert!(
+            path.starts_with("/tmp/erly_eprof_blocking_target@127.0.0.1_")
+                && path.ends_with(".log"),
+            "unexpected log path format: {path}"
         );
+        // The path is stable across calls on one client (log writes it and
+        // the collector reads the same name back).
+        assert_eq!(live.log_path(), path);
+    }
+
+    /// Two clients attached to the same peer get distinct report files: a
+    /// racing session's `eprof:log/1` opens in write mode and would
+    /// truncate the other session's report between analyze and collection.
+    #[test]
+    fn log_paths_differ_across_instances_on_the_same_peer() {
+        let make_live = || {
+            let (adapter, _sent) = MockAdapter::new(vec![]);
+            EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+        };
+        let live_a = make_live();
+        let live_b = make_live();
+        assert_ne!(live_a.log_path(), live_b.log_path());
     }
 }

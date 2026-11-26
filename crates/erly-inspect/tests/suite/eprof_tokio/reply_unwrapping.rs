@@ -655,13 +655,13 @@ async fn sample_happy_flow_returns_analysis() {
     // sample() calls eprof:start directly (step 1), then calls
     // sample_after_eprof_start which calls start_profiling_inner (NOT
     // start_profiling, so NO implicit second eprof:start).
-    // Sequence: start(ok) + log(ok) + start_profiling(profiling) +
+    // Sequence: start(ok) + start_profiling(profiling) + log(ok) +
     //           sleep(ok) + stop_profiling(ok) + analyze(ok) +
     //           file:read_file + file:delete + stop(ok)
     let replies = vec![
         ok_pid_reply(),                 // eprof:start (step 1)
-        atom_term("ok"),                // eprof:log (step 2)
-        atom_term("profiling"),         // eprof:start_profiling (step 3)
+        atom_term("profiling"),         // eprof:start_profiling (step 2)
+        atom_term("ok"),                // eprof:log (step 3)
         atom_term("ok"),                // timer:sleep (step 4)
         atom_term("profiling_stopped"), // eprof:stop_profiling (step 5)
         atom_term("ok"),                // eprof:analyze (step 6)
@@ -684,14 +684,16 @@ async fn sample_happy_flow_returns_analysis() {
 async fn sample_sleep_badrpc_surfaces_as_badrpc() {
     // sample() calls eprof:start directly (step 1), then calls
     // sample_after_eprof_start which calls start_profiling_inner (no second start).
-    // Sequence: start(ok) + log(ok) + start_profiling(profiling) +
-    //           sleep({badrpc,_}) + stop_profiling(ok) + stop(ok)
+    // Sequence: start(ok) + start_profiling(profiling) + log(ok) +
+    //           sleep({badrpc,_}) + stop_profiling(ok) +
+    //           file:delete(orphaned report) + stop(ok)
     let replies = vec![
         ok_pid_reply(),                 // eprof:start (step 1)
-        atom_term("ok"),                // eprof:log (step 2)
-        atom_term("profiling"),         // eprof:start_profiling (step 3)
+        atom_term("profiling"),         // eprof:start_profiling (step 2)
+        atom_term("ok"),                // eprof:log (step 3)
         badrpc(atom_term("timeout")),   // timer:sleep -> badrpc
         atom_term("profiling_stopped"), // eprof:stop_profiling (cleanup)
+        atom_term("ok"),                // file:delete (orphaned report)
         atom_term("stopped"),           // eprof:stop (step 9)
     ];
     let live = build_live(replies);
@@ -848,9 +850,9 @@ async fn analyze_with_timeout_short_deadline_times_out() {
 #[tokio::test]
 async fn analyze_procs_with_timeout_ok_returns_analysis() {
     let replies = vec![
-        atom_term("ok"),         // eprof:analyze(procs,...) -> ok
-        valid_file_read_reply(), // file:read_file -> {ok, Binary}
-        atom_term("ok"),         // file:delete -> ok
+        atom_term("ok"),               // eprof:analyze(procs,...) -> ok
+        valid_procs_file_read_reply(), // file:read_file -> {ok, Binary}
+        atom_term("ok"),               // file:delete -> ok
     ];
     let live = build_live(replies);
     let result = live
@@ -880,6 +882,46 @@ async fn analyze_procs_with_timeout_short_deadline_times_out() {
 // ---------------------------------------------------------------------------
 // analyze_procs reply paths
 // ---------------------------------------------------------------------------
+
+/// An empty report file parses as Procs mode with no processes
+/// (`erly-trace`'s documented empty-input rule), so the total-mode
+/// collector must reject it as a mode mismatch while the procs collector
+/// accepts it as an empty Procs analysis.
+#[tokio::test]
+async fn empty_report_file_is_rejected_by_total_and_accepted_by_procs() {
+    let empty_file_reply = || Term::Tuple(vec![atom_term("ok"), Term::Binary(Vec::new())]);
+
+    // Total collector: empty text decodes to Procs mode -> mode mismatch.
+    let live = build_live(vec![
+        atom_term("ok"),    // eprof:analyze -> ok
+        empty_file_reply(), // file:read_file -> {ok, <<>>}
+        atom_term("ok"),    // file:delete -> ok
+    ]);
+    let err = live.analyze().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::UnexpectedReply {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for an empty report in total mode, got {err:?}"
+    );
+
+    // Procs collector: empty text decodes to Procs mode -> accepted, empty.
+    let live = build_live(vec![
+        atom_term("ok"),    // eprof:analyze(procs) -> ok
+        empty_file_reply(), // file:read_file -> {ok, <<>>}
+        atom_term("ok"),    // file:delete -> ok
+    ]);
+    let analysis = live
+        .analyze_procs()
+        .await
+        .expect("empty report in procs mode");
+    assert_eq!(analysis.mode(), EprofMode::Procs);
+    assert!(analysis.processes().is_empty());
+}
 
 /// `analyze_procs` returns `{badrpc, _}` -> `BadRpc { call: "eprof:analyze/2", .. }`.
 ///
@@ -921,8 +963,10 @@ async fn analyze_procs_badrpc_surfaces_typed_error() {
 async fn sample_log_failure_still_calls_stop() {
     let replies = vec![
         ok_pid_reply(),                                             // step 1: eprof:start
-        Term::Tuple(vec![atom_term("error"), atom_term("enoent")]), // step 2: eprof:log -> {error, enoent}
-        atom_term("stopped"),                                       // step 9: eprof:stop (cleanup)
+        atom_term("profiling"),                                     // step 2: start_profiling
+        Term::Tuple(vec![atom_term("error"), atom_term("enoent")]), // step 3: eprof:log -> {error, enoent}
+        atom_term("profiling_stopped"), // cleanup: stop_profiling (trace flags)
+        atom_term("stopped"),           // step 9: eprof:stop (cleanup)
     ];
     let (live, sent) = build_live_with_sent(replies);
     let err = live
@@ -950,6 +994,155 @@ async fn sample_log_failure_still_calls_stop() {
             .map(extract_call_target)
             .collect::<Vec<_>>()
     );
+    // The acquired profile's trace flags are cleaned up too: stop_profiling
+    // runs best-effort before the log error surfaces.
+    assert!(
+        sent_log_contains(&sent, "eprof", "stop_profiling"),
+        "expected sample to issue stop_profiling after log failure; sent calls were {:?}",
+        sent.lock()
+            .unwrap()
+            .iter()
+            .map(extract_call_target)
+            .collect::<Vec<_>>()
+    );
+    // The report file was never opened (log failed), so no file:delete
+    // fires on this path.
+    assert!(
+        !sent_log_contains(&sent, "file", "delete"),
+        "log failure must not attempt a report delete; sent calls were {:?}",
+        sent.lock()
+            .unwrap()
+            .iter()
+            .map(extract_call_target)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// `sample` requires this sample's own collection receipt: a
+/// `profiling_already_stopped` receipt means another operator ended the
+/// profile, so the stored data is not this sample's and no analysis runs.
+/// The opened report file is cleaned up and the session (whose start this
+/// sample created) is still torn down.
+#[tokio::test]
+async fn sample_rejects_foreign_collection_receipt() {
+    let replies = vec![
+        ok_pid_reply(),                         // step 1: eprof:start
+        atom_term("profiling"),                 // step 2: start_profiling
+        atom_term("ok"),                        // step 3: eprof:log
+        atom_term("ok"),                        // step 4: timer:sleep
+        atom_term("profiling_already_stopped"), // step 5: foreign receipt
+        atom_term("ok"),                        // file:delete (orphaned report)
+        atom_term("stopped"),                   // step 9: eprof:stop
+    ];
+    let (live, sent) = build_live_with_sent(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .await
+        .expect_err("a foreign collection receipt must fail the sample");
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::UnexpectedReply {
+                call: "eprof:stop_profiling/0",
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+    let recorded: Vec<(String, String)> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(extract_call_target)
+        .collect();
+    assert!(
+        !recorded.contains(&("eprof".to_owned(), "analyze".to_owned())),
+        "no analysis may run without this sample's collection receipt; sent {recorded:?}"
+    );
+    assert!(
+        recorded.contains(&("file".to_owned(), "delete".to_owned())),
+        "the opened report file must be cleaned up; sent {recorded:?}"
+    );
+    assert!(
+        recorded.contains(&("eprof".to_owned(), "stop".to_owned())),
+        "the sample's own session must still be torn down; sent {recorded:?}"
+    );
+}
+
+/// A successful analysis must not report success past an unacknowledged
+/// terminal stop: the `eprof:stop/0` error surfaces when the analysis
+/// result was `Ok`.
+#[tokio::test]
+async fn sample_surfaces_failed_terminal_stop() {
+    let replies = vec![
+        ok_pid_reply(),                 // step 1: eprof:start
+        atom_term("profiling"),         // step 2: start_profiling
+        atom_term("ok"),                // step 3: eprof:log
+        atom_term("ok"),                // step 4: timer:sleep
+        atom_term("profiling_stopped"), // step 5: own receipt
+        atom_term("ok"),                // step 6: analyze -> ok
+        valid_file_read_reply(),        // file:read_file
+        atom_term("ok"),                // file:delete
+        atom_term("bad_stop_reply"),    // step 9: eprof:stop -> UnexpectedReply
+    ];
+    let live = build_live(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .await
+        .expect_err("an unacknowledged stop must fail the sample");
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::UnexpectedReply {
+                call: "eprof:stop/0",
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+}
+
+/// A failed analysis result still outranks a failed terminal stop: the
+/// analysis error is the more informative failure.
+#[tokio::test]
+async fn sample_analysis_failure_outranks_terminal_stop_error() {
+    let replies = vec![
+        ok_pid_reply(),                 // step 1: eprof:start
+        atom_term("profiling"),         // step 2: start_profiling
+        atom_term("ok"),                // step 3: eprof:log
+        atom_term("ok"),                // step 4: timer:sleep
+        atom_term("profiling_stopped"), // step 5: own receipt
+        badrpc(atom_term("timeout")),   // step 6: analyze -> BadRpc
+        atom_term("ok"),                // file:delete (orphaned report)
+        atom_term("bad_stop_reply"),    // step 9: eprof:stop -> also fails
+    ];
+    let live = build_live(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .await
+        .expect_err("analyze failure must fail the sample");
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::BadRpc {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "the analysis error must surface, got {err:?}"
+    );
 }
 
 /// `sample` start_profiling failure still issues `eprof:stop/0`.
@@ -963,8 +1156,7 @@ async fn sample_log_failure_still_calls_stop() {
 async fn sample_start_profiling_failure_still_calls_stop() {
     let replies = vec![
         ok_pid_reply(),                // step 1: eprof:start
-        atom_term("ok"),               // step 2: eprof:log
-        badrpc(atom_term("nodedown")), // step 3: eprof:start_profiling -> badrpc
+        badrpc(atom_term("nodedown")), // step 2: eprof:start_profiling -> badrpc
         atom_term("stopped"),          // step 9: eprof:stop (cleanup)
     ];
     let (live, sent) = build_live_with_sent(replies);
@@ -1130,8 +1322,7 @@ async fn analyze_with_timeout_nothing_to_analyze_returns_error() {
 async fn sample_refused_profile_does_not_stop_a_foreign_server() {
     let replies = vec![
         already_started_reply(), // step 1
-        atom_term("ok"),         // step 2: eprof:log
-        Term::Tuple(vec![atom_term("error"), atom_term("already_profiling")]), // step 3 refusal
+        Term::Tuple(vec![atom_term("error"), atom_term("already_profiling")]), // step 2 refusal
     ];
     let (live, sent) = build_live_with_sent(replies);
 
@@ -1151,6 +1342,18 @@ async fn sample_refused_profile_does_not_stop_a_foreign_server() {
     assert!(
         !sent_log_contains(&sent, "eprof", "stop"),
         "sample must not stop a foreign singleton on a refused profile; sent calls were {:?}",
+        sent.lock()
+            .unwrap()
+            .iter()
+            .map(extract_call_target)
+            .collect::<Vec<_>>()
+    );
+    // The refusal must also leave the singleton's report sink untouched:
+    // `eprof:log/1` truncates the named file, so redirecting before the
+    // profile is acquired would replace another session's output.
+    assert!(
+        !sent_log_contains(&sent, "eprof", "log"),
+        "sample must not redirect the sink before acquiring the profile; sent calls were {:?}",
         sent.lock()
             .unwrap()
             .iter()

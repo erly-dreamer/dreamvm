@@ -57,8 +57,10 @@
 //! If you are coming from the BEAM side: this is the Rust equivalent of
 //! driving `eprof:start/0`, `eprof:log/1`, `eprof:start_profiling/2`,
 //! `eprof:stop_profiling/0`, and `eprof:analyze/2` from an Erlang shell
-//! over `rpc:call/4`, except each step is `async` and the analysis
-//! comes back as an [`EprofAnalysis`] value rather than text on stdout.
+//! over `rpc:call/4`, except each step is `async` and the analysis comes
+//! back as an [`EprofAnalysis`] value parsed from the report file that
+//! `eprof:log/1` adds alongside the peer's ordinary output (peer stdout
+//! keeps flowing; the file is not a redirection of it).
 //!
 //! ## Main entry points
 //!

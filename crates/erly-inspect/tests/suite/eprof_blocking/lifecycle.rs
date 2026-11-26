@@ -14,6 +14,13 @@ fn build_live(replies: Vec<Term>) -> (EprofClient<MockAdapter>, Arc<Mutex<Vec<Di
     (live, sent)
 }
 
+/// A plausible peer-side pid for start receipts (the value is never
+/// inspected beyond `Term::Pid`).
+fn pid_term() -> Term {
+    let node = erly_symbols::Atom::from_utf8(b"peer@host").expect("atom");
+    Term::Pid(erly_symbols::Pid::new(node, 33, 0, 1))
+}
+
 /// Build a minimal valid eprof total-mode analysis text.
 ///
 /// Matches the format written by eprof:analyze(total, []):
@@ -81,12 +88,12 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
 fn fine_grained_sequence_sends_envelopes_in_order() {
     let replies = vec![
         // start: {ok, Pid} -- use {ok, ok} to avoid pid construction
-        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]),
+        Term::Tuple(vec![atom_term("ok"), pid_term()]),
         atom_term("ok"), // log -> ok
         // start_profiling: self-heal start first (already_started ok), then profiling.
         Term::Tuple(vec![
             atom_term("error"),
-            Term::Tuple(vec![atom_term("already_started"), atom_term("ok")]),
+            Term::Tuple(vec![atom_term("already_started"), pid_term()]),
         ]),
         atom_term("profiling"),         // start_profiling -> profiling
         atom_term("profiling_stopped"), // stop_profiling
@@ -131,20 +138,25 @@ fn fine_grained_sequence_sends_envelopes_in_order() {
     }
 }
 
-/// `sample` records nine envelopes: start, log, start_profiling, sleep,
+/// `sample` records nine envelopes: start, start_profiling, log, sleep,
 /// stop_profiling, analyze, read_file, delete_file, stop.
+///
+/// Profiling is acquired before the output redirect: `eprof:log/1`
+/// replaces the singleton's report sink, so a profile this sample never
+/// acquired must not have its sink replaced (and a refusal must return
+/// before the redirect fires at all).
 #[test]
 fn sample_sends_nine_envelopes_in_order() {
     let replies = vec![
-        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
-        atom_term("ok"),                                     // eprof:log
-        atom_term("profiling"),                              // start_profiling
-        atom_term("ok"),                                     // timer:sleep
-        atom_term("profiling_stopped"),                      // stop_profiling
-        atom_term("ok"),                                     // analyze
-        read_file_ok_reply(),                                // file:read_file
-        atom_term("ok"),                                     // file:delete
-        atom_term("stopped"),                                // eprof:stop
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // eprof:start
+        atom_term("profiling"),                         // start_profiling
+        atom_term("ok"),                                // eprof:log
+        atom_term("ok"),                                // timer:sleep
+        atom_term("profiling_stopped"),                 // stop_profiling
+        atom_term("ok"),                                // analyze
+        read_file_ok_reply(),                           // file:read_file
+        atom_term("ok"),                                // file:delete
+        atom_term("stopped"),                           // eprof:stop
     ];
     let (mut live, sent) = build_live(replies);
 
@@ -165,8 +177,8 @@ fn sample_sends_nine_envelopes_in_order() {
 
     let steps = [
         ("eprof", "start"),
-        ("eprof", "log"),
         ("eprof", "start_profiling"),
+        ("eprof", "log"),
         ("timer", "sleep"),
         ("eprof", "stop_profiling"),
         ("eprof", "analyze"),
@@ -201,11 +213,11 @@ fn unexpected_reply_connection_remains_usable() {
     // First call: start ok, start_profiling -> nope -> UnexpectedReply.
     // Second call: start already_started ok, start_profiling -> profiling.
     let replies = vec![
-        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // call 1: start ok
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // call 1: start ok
         atom_term("nope"), // call 1: start_profiling -> UnexpectedReply
         Term::Tuple(vec![
             atom_term("error"),
-            Term::Tuple(vec![atom_term("already_started"), atom_term("ok")]),
+            Term::Tuple(vec![atom_term("already_started"), pid_term()]),
         ]), // call 2: start already_started
         atom_term("profiling"), // call 2: start_profiling -> ok
     ];
@@ -288,8 +300,8 @@ fn peer_returns_constructed_peer_info() {
 fn named_scope_sends_correct_call_target() {
     let names = vec![Atom::known("my_app"), Atom::known("my_server")];
     let replies = vec![
-        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // self-heal start
-        atom_term("profiling"),                              // start_profiling
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // self-heal start
+        atom_term("profiling"),                         // start_profiling
     ];
     let (mut live, sent) = build_live(replies);
     live.start_profiling(&EprofScope::Named(names.clone()), &EprofPattern::ANY)
@@ -335,11 +347,11 @@ fn named_scope_sends_correct_call_target() {
 #[test]
 fn sample_mid_sleep_channel_close_surfaces_nodedown() {
     let replies = vec![
-        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
-        atom_term("ok"),                                     // eprof:log
-        atom_term("profiling"),                              // eprof:start_profiling
-                                                             // No 4th reply -- the adapter drops the channel after the
-                                                             // 4th send (sleep) and the next poll emits Closed.
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // eprof:start
+        atom_term("profiling"),                         // eprof:start_profiling
+        atom_term("ok"),                                // eprof:log
+                                                        // No 4th reply -- the adapter drops the channel after the
+                                                        // 4th send (sleep) and the next poll emits Closed.
     ];
     let (adapter, sent) = MockAdapter::replies_then_drop(replies);
     let mut live = EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
@@ -374,16 +386,18 @@ fn sample_mid_sleep_channel_close_surfaces_nodedown() {
 /// When analyze fails, eprof:stop is still sent.
 #[test]
 fn analyze_failure_attempts_eprof_stop() {
-    // Replies: start ok, log ok, start_profiling ok, sleep ok,
-    // stop_profiling ok, analyze -> unexpected, eprof:stop ok.
+    // Replies: start ok, start_profiling ok, log ok, sleep ok,
+    // stop_profiling ok, analyze -> unexpected, file:delete (report
+    // orphaned by the failure), eprof:stop ok.
     let replies = vec![
-        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
-        atom_term("ok"),                                     // eprof:log
-        atom_term("profiling"),                              // start_profiling
-        atom_term("ok"),                                     // timer:sleep
-        atom_term("profiling_stopped"),                      // stop_profiling
-        atom_term("bad_analyze_reply"),                      // analyze -> UnexpectedReply
-        atom_term("stopped"),                                // eprof:stop
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // eprof:start
+        atom_term("profiling"),                         // start_profiling
+        atom_term("ok"),                                // eprof:log
+        atom_term("ok"),                                // timer:sleep
+        atom_term("profiling_stopped"),                 // stop_profiling
+        atom_term("bad_analyze_reply"),                 // analyze -> UnexpectedReply
+        atom_term("ok"),                                // file:delete (orphaned report)
+        atom_term("stopped"),                           // eprof:stop
     ];
     let (mut live, sent) = build_live(replies);
     let result = live.sample(
@@ -393,30 +407,36 @@ fn analyze_failure_attempts_eprof_stop() {
     );
     assert!(result.is_err(), "expected error on analyze failure, got Ok");
     let messages = sent.lock().unwrap();
-    // All 7 envelopes should have been sent.
+    // All 8 envelopes should have been sent.
     assert_eq!(
         messages.len(),
-        7,
-        "expected 7 envelopes (eprof:stop sent even on analyze failure), got {}",
+        8,
+        "expected 8 envelopes (report delete + eprof:stop on analyze failure), got {}",
         messages.len()
     );
     let (m6, f6) = extract_call_target(&messages[6]);
-    assert_eq!(m6, "eprof");
-    assert_eq!(f6, "stop", "7th envelope must be eprof:stop");
+    assert_eq!((m6.as_str(), f6.as_str()), ("file", "delete"));
+    let (m7, f7) = extract_call_target(&messages[7]);
+    assert_eq!(m7, "eprof");
+    assert_eq!(f7, "stop", "8th envelope must be eprof:stop");
 }
 
-/// When `eprof:log` fails (step 2), `eprof:stop` is still attempted.
-///
-/// This guards the leak path where the gen_server is running after step 1
-/// but the log-redirect fails before profiling begins. The cleanup
-/// `eprof:stop` is best-effort; the original step-2 error surfaces.
+/// When `eprof:log` fails (step 3, after the profile was acquired),
+/// `eprof:stop` is still attempted: this sample acquired the profile, so
+/// the session is its to tear down. The cleanup `eprof:stop` is
+/// best-effort; the original log error surfaces.
 #[test]
 fn log_failure_still_attempts_eprof_stop() {
-    // start ok, log -> bad reply (UnexpectedReply), eprof:stop cleanup.
+    // start ok, start_profiling ok, log -> bad reply (UnexpectedReply),
+    // stop_profiling (trace-flag cleanup), eprof:stop cleanup. The sample
+    // acquired the profile, so it cleans its trace flags up before
+    // surfacing the log error.
     let replies = vec![
-        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
-        atom_term("bad_log_reply"),                          // eprof:log -> UnexpectedReply
-        atom_term("stopped"),                                // eprof:stop cleanup
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // eprof:start
+        atom_term("profiling"),                         // start_profiling
+        atom_term("bad_log_reply"),                     // eprof:log -> UnexpectedReply
+        atom_term("profiling_stopped"),                 // stop_profiling cleanup
+        atom_term("stopped"),                           // eprof:stop cleanup
     ];
     let (mut live, sent) = build_live(replies);
     let result = live.sample(
@@ -428,13 +448,24 @@ fn log_failure_still_attempts_eprof_stop() {
     let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
-        3,
-        "expected 3 envelopes: start + log + cleanup stop, got {}",
+        5,
+        "expected 5 envelopes: start + start_profiling + log + stop_profiling + stop, got {}",
         messages.len()
     );
-    let (m2, f2) = extract_call_target(&messages[2]);
-    assert_eq!(m2, "eprof");
-    assert_eq!(f2, "stop", "third envelope must be eprof:stop cleanup");
+    let targets: Vec<(String, String)> = messages.iter().map(extract_call_target).collect();
+    assert!(
+        targets.contains(&("eprof".to_owned(), "stop_profiling".to_owned())),
+        "stop_profiling must run when log fails after profile acquisition; sent {targets:?}"
+    );
+    let (m4, f4) = extract_call_target(&messages[4]);
+    assert_eq!(m4, "eprof");
+    assert_eq!(f4, "stop", "fifth envelope must be eprof:stop cleanup");
+    // The report file was never opened (log failed), so no file:delete
+    // fires on this path.
+    assert!(
+        !targets.contains(&("file".to_owned(), "delete".to_owned())),
+        "log failure must not attempt a report delete; sent {targets:?}"
+    );
 }
 
 /// When `eprof:start_profiling` fails (step 3), `eprof:stop` is still
@@ -445,12 +476,12 @@ fn log_failure_still_attempts_eprof_stop() {
 /// window opens.
 #[test]
 fn start_profiling_failure_still_attempts_eprof_stop() {
-    // start ok, log ok, start_profiling -> bad reply, eprof:stop cleanup.
+    // start ok, start_profiling -> bad reply, eprof:stop cleanup. The
+    // output redirect must not fire: the profile was never acquired.
     let replies = vec![
-        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
-        atom_term("ok"),                                     // eprof:log
-        atom_term("bad_start_profiling"),                    // start_profiling -> UnexpectedReply
-        atom_term("stopped"),                                // eprof:stop cleanup
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // eprof:start
+        atom_term("bad_start_profiling"),               // start_profiling -> UnexpectedReply
+        atom_term("stopped"),                           // eprof:stop cleanup
     ];
     let (mut live, sent) = build_live(replies);
     let result = live.sample(
@@ -465,13 +496,20 @@ fn start_profiling_failure_still_attempts_eprof_stop() {
     let messages = sent.lock().unwrap();
     assert_eq!(
         messages.len(),
-        4,
-        "expected 4 envelopes: start + log + start_profiling + cleanup stop, got {}",
+        3,
+        "expected 3 envelopes: start + start_profiling + cleanup stop, got {}",
         messages.len()
     );
-    let (m3, f3) = extract_call_target(&messages[3]);
-    assert_eq!(m3, "eprof");
-    assert_eq!(f3, "stop", "fourth envelope must be eprof:stop cleanup");
+    for msg in messages.iter() {
+        let (m, f) = extract_call_target(msg);
+        assert!(
+            !(m == "eprof" && f == "log"),
+            "log must not be sent when the profile was refused"
+        );
+    }
+    let (m2, f2) = extract_call_target(&messages[2]);
+    assert_eq!(m2, "eprof");
+    assert_eq!(f2, "stop", "third envelope must be eprof:stop cleanup");
 }
 
 /// `stop_profiling` with `profiling_already_stopped` reply is treated as Ok.
@@ -485,9 +523,189 @@ fn stop_profiling_already_stopped_is_ok() {
 /// `eprof:start/0` with `{error, {already_started, Pid}}` is treated as Ok.
 #[test]
 fn eprof_start_already_started_is_ok() {
-    let already = Term::Tuple(vec![atom_term("already_started"), atom_term("fake_pid")]);
+    let already = Term::Tuple(vec![atom_term("already_started"), pid_term()]);
     let reply = Term::Tuple(vec![atom_term("error"), already]);
     let (mut live, _) = build_live(vec![reply]);
     let result = live.start();
     assert!(result.is_ok(), "already_started must be Ok");
+}
+
+/// `sample` requires this sample's own collection receipt: a
+/// `profiling_already_stopped` receipt means another operator ended the
+/// profile, so the stored data is not this sample's and no analysis runs.
+/// The opened report file is cleaned up and the session (whose start this
+/// sample created) is still torn down.
+#[test]
+fn sample_rejects_foreign_collection_receipt() {
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // eprof:start
+        atom_term("profiling"),                         // start_profiling
+        atom_term("ok"),                                // eprof:log
+        atom_term("ok"),                                // timer:sleep
+        atom_term("profiling_already_stopped"),         // stop_profiling -> foreign receipt
+        atom_term("ok"),                                // file:delete (orphaned report)
+        atom_term("stopped"),                           // eprof:stop
+    ];
+    let (mut live, sent) = build_live(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .expect_err("a foreign collection receipt must fail the sample");
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:stop_profiling/0",
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+    let targets: Vec<(String, String)> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(extract_call_target)
+        .collect();
+    assert!(
+        !targets.contains(&("eprof".to_owned(), "analyze".to_owned())),
+        "no analysis may run without this sample's collection receipt; sent {targets:?}"
+    );
+    assert!(
+        targets.contains(&("file".to_owned(), "delete".to_owned())),
+        "the opened report file must be cleaned up; sent {targets:?}"
+    );
+    assert!(
+        targets.contains(&("eprof".to_owned(), "stop".to_owned())),
+        "the sample's own session must still be torn down; sent {targets:?}"
+    );
+}
+
+/// A successful analysis must not report success past an unacknowledged
+/// terminal stop: the `eprof:stop/0` error surfaces when the analysis
+/// result was `Ok`.
+#[test]
+fn sample_surfaces_failed_terminal_stop() {
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // eprof:start
+        atom_term("profiling"),                         // start_profiling
+        atom_term("ok"),                                // eprof:log
+        atom_term("ok"),                                // timer:sleep
+        atom_term("profiling_stopped"),                 // stop_profiling -> own receipt
+        atom_term("ok"),                                // analyze -> ok
+        read_file_ok_reply(),                           // file:read_file
+        atom_term("ok"),                                // file:delete
+        atom_term("bad_stop_reply"),                    // eprof:stop -> UnexpectedReply
+    ];
+    let (mut live, _) = build_live(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .expect_err("an unacknowledged stop must fail the sample");
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:stop/0",
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+}
+
+/// A failed analysis result still outranks a failed terminal stop: the
+/// analysis error is the more informative failure.
+#[test]
+fn sample_analysis_failure_outranks_terminal_stop_error() {
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // eprof:start
+        atom_term("profiling"),                         // start_profiling
+        atom_term("ok"),                                // eprof:log
+        atom_term("ok"),                                // timer:sleep
+        atom_term("profiling_stopped"),                 // stop_profiling -> own receipt
+        atom_term("bad_analyze_reply"),                 // analyze -> UnexpectedReply
+        atom_term("ok"),                                // file:delete (orphaned report)
+        atom_term("bad_stop_reply"),                    // eprof:stop -> also fails
+    ];
+    let (mut live, _) = build_live(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .expect_err("analyze failure must fail the sample");
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "the analysis error must surface, got {err:?}"
+    );
+}
+
+/// A `nothing_to_analyze` outcome still deletes the opened report file:
+/// the sample opened it via `eprof:log/1` and no collection stage
+/// consumes it, so it would otherwise leak on the peer's temp directory.
+#[test]
+fn nothing_to_analyze_deletes_report_file() {
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // eprof:start
+        atom_term("profiling"),                         // start_profiling
+        atom_term("ok"),                                // eprof:log
+        atom_term("ok"),                                // timer:sleep
+        atom_term("profiling_stopped"),                 // stop_profiling
+        atom_term("nothing_to_analyze"),                // analyze -> NothingToAnalyze
+        atom_term("ok"),                                // file:delete (orphaned empty report)
+        atom_term("ok"),      // file:delete (sample error-path best effort)
+        atom_term("stopped"), // eprof:stop
+    ];
+    let (mut live, sent) = build_live(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .expect_err("nothing_to_analyze must fail the sample");
+    assert!(
+        matches!(err, EprofClientError::NothingToAnalyze),
+        "got {err:?}"
+    );
+    let messages = sent.lock().unwrap();
+    let targets: Vec<(String, String)> = messages
+        .iter()
+        .map(|m| {
+            let DistMessage::RegSend { message, .. } = m else {
+                panic!("expected RegSend, got {m:?}");
+            };
+            let Term::Tuple(envelope) = message else {
+                panic!("expected envelope tuple");
+            };
+            let Term::Tuple(request) = &envelope[2] else {
+                panic!("expected request tuple");
+            };
+            let Term::Atom(mo) = &request[1] else {
+                panic!("expected module atom");
+            };
+            let Term::Atom(fu) = &request[2] else {
+                panic!("expected function atom");
+            };
+            (mo.as_str().to_owned(), fu.as_str().to_owned())
+        })
+        .collect();
+    assert!(
+        targets.contains(&("file".to_owned(), "delete".to_owned())),
+        "the opened report file must be deleted on NothingToAnalyze; sent {targets:?}"
+    );
 }

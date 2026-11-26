@@ -1,8 +1,9 @@
 //! `EprofTokioClient` connection type and async BIF wrappers.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::deps::erly_eprof::{EprofAnalysis, parse};
+use crate::deps::erly_eprof::{EprofAnalysis, EprofMode, parse};
 use crate::deps::erly_erldist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
 use crate::deps::erly_rpc::{LocalCaller, PendingId, Rpc, Status, take_badrpc_reason};
 use crate::deps::erly_rpc_tokio::{AsyncClient, ClosedReason, DEFAULT_RPC_TIMEOUT, ShutdownResult};
@@ -46,9 +47,19 @@ pub const ANALYZE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Mirrors `erly-eprof-blocking::eprof_log_path` but uses a different infix
 /// (`_tokio_`) so two concurrent sessions on the same host (one blocking,
-/// one tokio) connected to the same peer do not race on the same file.
-fn eprof_log_path(peer_name: &str) -> String {
-    format!("/tmp/erly_eprof_tokio_{}.log", sanitize_for_path(peer_name))
+/// one tokio) connected to the same peer do not race on the same file. The
+/// OS pid and per-client instance suffixes keep concurrent same-peer
+/// sessions apart -- within one process and across two processes sharing
+/// a host: `eprof:log/1` opens in write mode and truncates, so a shared
+/// name would let one session replace another's report between analyze
+/// and collection.
+fn eprof_log_path(peer_name: &str, instance: u64) -> String {
+    format!(
+        "/tmp/erly_eprof_tokio_{}_{}_{}.log",
+        sanitize_for_path(peer_name),
+        std::process::id(),
+        instance
+    )
 }
 
 /// Replace characters that could escape path semantics.
@@ -109,7 +120,13 @@ fn sanitize_for_path(s: &str) -> String {
 pub struct EprofTokioClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, EprofTokioClientError>,
     PeerInfo,
+    /// Per-client report-file identity (see `eprof_log_path`).
+    u64,
 );
+
+/// Module-global client sequence backing [`EprofTokioClient`]'s
+/// report-file identity.
+static NEXT_CLIENT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 impl EprofTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-time profiling.
@@ -139,7 +156,11 @@ impl EprofTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
         let mut conn = conn;
         bootstrap_gleader_on_rpc(&mut conn, &mut rpc, DEFAULT_RPC_TIMEOUT).await?;
         let inner = AsyncClient::spawn(conn, rpc);
-        Ok(Self(inner, peer_info))
+        Ok(Self(
+            inner,
+            peer_info,
+            NEXT_CLIENT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+        ))
     }
 }
 
@@ -161,7 +182,11 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// connect time; tests supply a pre-configured [`Rpc`] (typically via
     /// `mock_rpc()` from `erly-otp-harness`).
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(AsyncClient::spawn(adapter, rpc), peer_info)
+        Self(
+            AsyncClient::spawn(adapter, rpc),
+            peer_info,
+            NEXT_CLIENT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+        )
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
@@ -205,8 +230,14 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     }
 
     /// Per-instance temp file path for `eprof:log/1` and `file:read_file/1`.
+    ///
+    /// Derived from the sanitised peer node name plus this process's OS
+    /// pid and the client's instance sequence, so two `EprofTokioClient`
+    /// sessions attached to the same peer -- in one process or in two
+    /// processes sharing a host -- write to distinct files. See
+    /// module-level `eprof_log_path`.
     fn log_path(&self) -> String {
-        eprof_log_path(self.1.name.as_str())
+        eprof_log_path(self.1.name.as_str(), self.2)
     }
 
     /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
@@ -257,9 +288,17 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         extract_start_reply(reply).map(|_| ())
     }
 
-    /// Redirect eprof output to the per-instance temp file via `eprof:log(Path)`.
+    /// Open an additional report output on this client's temp file via
+    /// `eprof:log(Path)`.
     ///
-    /// Must be called before `analyze`. The path is derived from the peer
+    /// Must be called before `analyze`. eprof formats each analysis to
+    /// this file *in addition to* the peer's ordinary output device
+    /// (`eprof.erl` formats to both while a file handle is installed);
+    /// the typed result here comes from reading that file back, not from
+    /// diverting peer stdout. The path is derived from the peer node name
+    /// plus this client's instance sequence so concurrent sessions on the
+    /// same peer write to distinct files.
+    ///
     /// node name so sessions on different peers on the same host write to
     /// distinct files.
     ///
@@ -367,7 +406,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         if !analyzed {
             return Err(EprofTokioClientError::NothingToAnalyze);
         }
-        self.read_and_parse_log().await
+        self.read_and_parse_log(EprofMode::Total).await
     }
 
     /// Collect per-process call-time data via `eprof:analyze(procs, [])`,
@@ -393,7 +432,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         if !analyzed {
             return Err(EprofTokioClientError::NothingToAnalyze);
         }
-        self.read_and_parse_log().await
+        self.read_and_parse_log(EprofMode::Procs).await
     }
 
     /// Stop call-time tracing with an explicit per-call timeout.
@@ -456,7 +495,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         if !analyzed {
             return Err(EprofTokioClientError::NothingToAnalyze);
         }
-        self.read_and_parse_log().await
+        self.read_and_parse_log(EprofMode::Total).await
     }
 
     /// Collect per-process call-time data with an explicit per-call timeout.
@@ -484,7 +523,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         if !analyzed {
             return Err(EprofTokioClientError::NothingToAnalyze);
         }
-        self.read_and_parse_log().await
+        self.read_and_parse_log(EprofMode::Procs).await
     }
 
     /// Stop the eprof gen_server via `eprof:stop/0`.
@@ -505,8 +544,9 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     ///
     /// This is the ergonomic entry point for the common profiling pattern:
     /// 1. `eprof:start/0`                          - ensure gen_server is running.
-    /// 2. `eprof:log(log_path())`                  - redirect output to a temp file.
-    /// 3. `eprof:start_profiling(scope, pattern)` - enable call-time tracing.
+    /// 2. `eprof:start_profiling(scope, pattern)` - acquire the profile before
+    ///    touching the singleton's output.
+    /// 3. `eprof:log(log_path())`                 - open the additional report file. - enable call-time tracing.
     /// 4. `timer:sleep(duration_ms)`               - let the remote accumulate data.
     /// 5. `eprof:stop_profiling/0`                 - disable tracing (always).
     /// 6. `eprof:analyze(total, [])`               - write data to the log file.
@@ -527,10 +567,15 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
     /// [`EprofTokioClientError::InvalidWindow`] without sending any RPC.
     ///
-    /// `stop_profiling` is attempted if `start_profiling` succeeded.
-    /// `eprof:stop/0` is attempted after any post-step-1 failure so the
-    /// gen_server does not leak. The first failure is returned; cleanup
-    /// errors are dropped.
+    /// `stop_profiling` is attempted if `start_profiling` succeeded, and
+    /// its receipt gates the analysis: only `profiling_stopped` confirms
+    /// this sample's collection, so a report left by another operator
+    /// (whose profile ended first) surfaces as an error instead of being
+    /// returned as this sample's result. `eprof:stop/0` is attempted after
+    /// any post-step-1 failure so the gen_server does not leak, and its
+    /// acknowledgement is checked: a failed analysis result outranks the
+    /// stop error, while a successful analysis surfaces an unacknowledged
+    /// stop. The first failure is returned; cleanup errors are dropped.
     pub async fn sample(
         &self,
         scope: &EprofScope,
@@ -561,12 +606,24 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         // singleton is another session's: `eprof:stop/0` would tear that
         // session down and close its output handle (eprof.erl handle_call
         // `stop` -> `{stop, normal, stopped, S}`, terminate closes `fd`).
+        //
+        // The terminal acknowledgement is not discarded: a failed analysis
+        // result still outranks the stop error, but a successful analysis
+        // must surface an unacknowledged stop rather than report success
+        // against a server that may still be running.
         if custody == StartCustody::Created || profiling_acquired {
-            let _ = self.0.run_rpc(encode_eprof_stop_call()).await;
-            // Ignore stop errors; the analysis result is more informative.
+            let stop_result = self
+                .0
+                .run_rpc(encode_eprof_stop_call())
+                .await
+                .and_then(extract_stopped_reply);
+            match analysis_result {
+                Err(_) => analysis_result,
+                Ok(analysis) => stop_result.map(|()| analysis),
+            }
+        } else {
+            analysis_result
         }
-
-        analysis_result
     }
 
     /// Steps 2-8 of `sample`, executed after the eprof gen_server is running.
@@ -584,25 +641,40 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         pattern: &EprofPattern,
         duration: Duration,
     ) -> (bool, Result<EprofAnalysis, EprofTokioClientError>) {
-        // Step 2: redirect output to per-instance temp file.
-        let path = self.log_path();
-        if let Err(e) = self
-            .0
-            .run_rpc(encode_log_call(&path))
-            .await
-            .and_then(extract_log_reply)
-        {
-            return (false, Err(e));
-        }
-
-        // Step 3: start profiling (expands AllProcesses if needed). A
-        // refusal here (typically `{error, already_profiling}`) means the
-        // running singleton is not ours to proceed against.
+        // Step 2: acquire the profile BEFORE touching the singleton's
+        // output binding. A refusal here (typically
+        // `{error, already_profiling}`) means the running singleton is not
+        // ours to proceed against; `eprof:log/1` would have replaced its
+        // report sink (open in write mode truncates) without custody.
         let profiling_acquired = match self.start_profiling_inner(scope, pattern).await {
             Ok(()) => true,
             // A refusal (typically `{error, already_profiling}`) means the
             // running singleton is not ours to proceed against.
             Err(e) => return (false, Err(e)),
+        };
+
+        // Step 3: redirect output to this client's per-instance temp file.
+        // eprof formats each analysis to this file in addition to the
+        // group leader, so it only has to precede the analysis step.
+        let path = self.log_path();
+        let log_opened = match self
+            .0
+            .run_rpc(encode_log_call(&path))
+            .await
+            .and_then(extract_log_reply)
+        {
+            Ok(()) => true,
+            Err(e) => {
+                // This sample acquired the profile (step 2), so the process
+                // trace flags are its to clean up: best-effort stop_profiling
+                // before returning the log error, so a failed output redirect
+                // does not leave tracing enabled on the peer.
+                let _ = self
+                    .0
+                    .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
+                    .await;
+                return (true, Err(e));
+            }
         };
 
         // Step 4: sleep remotely for the measurement window.
@@ -615,12 +687,15 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             )
             .await;
 
-        // Step 5: stop profiling -- always attempted so tracing is removed.
-        let _ = self
+        // Step 5: stop profiling -- always attempted so tracing is removed,
+        // and its receipt gates the analysis: only `profiling_stopped`
+        // confirms this sample's collection (see
+        // `extract_sample_collection_receipt`).
+        let stop_prof_result = self
             .0
             .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
-            .await;
-        // Ignore stop_profiling errors; the sleep failure is more informative.
+            .await
+            .and_then(|reply| extract_sample_collection_receipt(reply, "eprof:stop_profiling/0"));
 
         // Propagate sleep error after stop_profiling attempt.
         let sleep_ok = match sleep_result {
@@ -637,11 +712,27 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             Err(e) => Err(e),
         };
 
-        // Steps 6+7+8: analyze, read file, parse -- only if sleep succeeded.
+        // Steps 6+7+8: analyze, read file, parse -- only if the sleep
+        // succeeded and this sample holds a collection receipt.
         let result = match sleep_ok {
-            Ok(()) => self.analyze_and_collect().await,
             Err(e) => Err(e),
+            Ok(()) => match stop_prof_result {
+                Ok(()) => self.analyze_and_collect().await,
+                Err(e) => Err(e),
+            },
         };
+        if log_opened && result.is_err() {
+            // This sample opened the report file (step 3) and no
+            // collection stage consumed it on the error path; best-effort
+            // delete so the peer's temp directory does not accumulate the
+            // orphaned report. A duplicate delete after a successful
+            // collection is harmless (`file:delete` on a missing name is
+            // an ignored `{error, enoent}`).
+            let _ = self
+                .0
+                .run_rpc(encode_delete_file_call(path.as_bytes()))
+                .await;
+        }
         (profiling_acquired, result)
     }
 
@@ -657,13 +748,24 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             .await?;
         let analyzed = extract_analyze_reply(reply)?;
         if !analyzed {
+            // The report file was opened by `eprof:log/1` but analyze wrote
+            // nothing into it; delete it so the peer's temp directory does
+            // not accumulate empty report files.
+            let path = self.log_path();
+            let _ = self
+                .0
+                .run_rpc(encode_delete_file_call(path.as_bytes()))
+                .await;
             return Err(EprofTokioClientError::NothingToAnalyze);
         }
-        self.read_and_parse_log().await
+        self.read_and_parse_log(EprofMode::Total).await
     }
 
     /// Retrieve the per-instance temp log file and parse it.
-    async fn read_and_parse_log(&self) -> Result<EprofAnalysis, EprofTokioClientError> {
+    async fn read_and_parse_log(
+        &self,
+        expected_mode: EprofMode,
+    ) -> Result<EprofAnalysis, EprofTokioClientError> {
         let path = self.log_path();
         let read_result = self.0.run_rpc(encode_read_file_call(&path)).await;
 
@@ -677,10 +779,24 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             .map_err(EprofTokioClientError::FileRead)?;
         let text = String::from_utf8(bytes).map_err(|_| EprofTokioClientError::FileReadUtf8)?;
 
-        parse(&text).map_err(|source| EprofTokioClientError::Decode {
+        let analysis = parse(&text).map_err(|source| EprofTokioClientError::Decode {
             call: "eprof:analyze/2",
             source,
-        })
+        })?;
+        if analysis.mode() != expected_mode {
+            // The report on the file was written in the other mode: with a
+            // name-derived path this is a stale report from another
+            // session, not the report this analysis request produced.
+            let got = match analysis.mode() {
+                EprofMode::Total => "total",
+                EprofMode::Procs => "procs",
+            };
+            return Err(EprofTokioClientError::UnexpectedReply {
+                call: "eprof:analyze/2",
+                term: Box::new(Term::Atom(Atom::known(got))),
+            });
+        }
+        Ok(analysis)
     }
 }
 
@@ -836,11 +952,19 @@ fn extract_start_reply(mut reply: Term) -> Result<StartCustody, EprofTokioClient
     }
     match &reply {
         Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
-            Term::Atom(a) if a.as_str() == "ok" => return Ok(StartCustody::Created),
+            // gen_server start acknowledges with the new pid.
+            Term::Atom(a) if a.as_str() == "ok" => {
+                if matches!(&fields[1], Term::Pid(_)) {
+                    return Ok(StartCustody::Created);
+                }
+            }
             Term::Atom(a) if a.as_str() == "error" => {
+                // {error, {already_started, Pid}} is a success path; the
+                // inner pair carries the registered pid.
                 if let Term::Tuple(inner) = &fields[1]
-                    && let Some(Term::Atom(reason)) = inner.first()
-                    && reason.as_str() == "already_started"
+                    && inner.len() == 2
+                    && matches!(&inner[0], Term::Atom(reason) if reason.as_str() == "already_started")
+                    && matches!(&inner[1], Term::Pid(_))
                 {
                     return Ok(StartCustody::AlreadyRunning);
                 }
@@ -999,6 +1123,34 @@ fn extract_profiling_reply(mut reply: Term) -> Result<(), EprofTokioClientError>
 }
 
 /// Decode an `eprof:stop_profiling/0` reply.
+/// Decode the `stop_profiling` receipt a `sample` requires.
+///
+/// Only `profiling_stopped` confirms that this sample's collected data is
+/// what the stored analysis state holds. `profiling_already_stopped`
+/// (accepted by the fine-grained [`extract_stop_profiling_reply`], where
+/// the caller owns the profile) means another operator ended the profile,
+/// so the stored data is not this sample's and is rejected here as an
+/// unexpected reply; `{badrpc, _}` envelopes and any other shape surface
+/// the same way.
+fn extract_sample_collection_receipt(
+    mut reply: Term,
+    call: &'static str,
+) -> Result<(), EprofTokioClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
+        return Err(EprofTokioClientError::BadRpc {
+            call,
+            reason: Box::new(reason),
+        });
+    }
+    match &reply {
+        Term::Atom(a) if a.as_str() == "profiling_stopped" => Ok(()),
+        _ => Err(EprofTokioClientError::UnexpectedReply {
+            call,
+            term: Box::new(reply),
+        }),
+    }
+}
+
 fn extract_stop_profiling_reply(mut reply: Term) -> Result<(), EprofTokioClientError> {
     if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(EprofTokioClientError::BadRpc {
@@ -1100,10 +1252,29 @@ mod tests {
     async fn log_path_for_mock_peer_is_stable() {
         let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
         let live = EprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
-        // mock_peer_info() is "target@127.0.0.1".
-        assert_eq!(
-            live.log_path(),
-            "/tmp/erly_eprof_tokio_target@127.0.0.1.log"
+        // mock_peer_info() is "target@127.0.0.1"; the per-client instance
+        // sequence suffix keeps concurrent same-peer sessions apart.
+        let path = live.log_path();
+        assert!(
+            path.starts_with("/tmp/erly_eprof_tokio_target@127.0.0.1_") && path.ends_with(".log"),
+            "unexpected log path format: {path}"
         );
+        // The path is stable across calls on one client (log writes it and
+        // the collector reads the same name back).
+        assert_eq!(live.log_path(), path);
+    }
+
+    /// Two clients attached to the same peer get distinct report files: a
+    /// racing session's `eprof:log/1` opens in write mode and would
+    /// truncate the other session's report between analyze and collection.
+    #[tokio::test]
+    async fn log_paths_differ_across_instances_on_the_same_peer() {
+        let make_live = || {
+            let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+            EprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+        };
+        let live_a = make_live();
+        let live_b = make_live();
+        assert_ne!(live_a.log_path(), live_b.log_path());
     }
 }

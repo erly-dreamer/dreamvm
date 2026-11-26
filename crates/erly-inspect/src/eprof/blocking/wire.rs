@@ -8,7 +8,7 @@
 //! - `start/0`           (line 93): starts the eprof gen_server;
 //!   returns `{ok, Pid}` or `{error, already_started}`.
 //! - `stop/0`            (line 98): stops the gen_server; returns `stopped`.
-//! - `log/1`             (line 323): redirect output to file;
+//! - `log/1`             (line 323): open an additional report output;
 //!   arg is `File :: atom() | file:filename()`.
 //! - `start_profiling/2` (line 345): `(Rootset, Pattern)` where Rootset is
 //!   `[atom() | pid()]` and Pattern is `trace_pattern_mfa()` i.e.
@@ -83,7 +83,9 @@ pub fn encode_eprof_stop_call() -> RpcEnvelope {
 
 /// Encode an `eprof:log(File)` RPC envelope.
 ///
-/// Redirects `analyze/*` output to a file. `file_path` is encoded as an
+/// Opens an additional report output: eprof formats each analysis to this
+/// file *in addition to* the ordinary output device while the handle is
+/// installed (`eprof.erl` formats to both). `file_path` is encoded as an
 /// Erlang string (`file:filename()`), matching `eprof:log/1`'s spec.
 ///
 /// Reference: `eprof.erl` `log/1` (line 323): `File :: atom() | file:filename()`.

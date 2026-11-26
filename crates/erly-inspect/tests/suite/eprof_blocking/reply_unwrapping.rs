@@ -17,6 +17,13 @@ fn build_live(replies: Vec<Term>) -> (EprofClient<MockAdapter>, Arc<Mutex<Vec<Di
     (live, sent)
 }
 
+/// A plausible peer-side pid for start receipts (the value is never
+/// inspected beyond `Term::Pid`).
+fn pid_term() -> Term {
+    let node = erly_symbols::Atom::from_utf8(b"peer@host").expect("atom");
+    Term::Pid(erly_symbols::Pid::new(node, 33, 0, 1))
+}
+
 /// Minimal valid eprof total-mode analysis text.
 fn valid_analysis_text() -> String {
     concat!(
@@ -84,7 +91,7 @@ fn read_file_error_reply() -> Term {
 
 #[test]
 fn start_ok_pid_reply_returns_unit() {
-    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("fake_pid")]);
+    let reply = Term::Tuple(vec![atom_term("ok"), pid_term()]);
     let (mut live, _) = build_live(vec![reply]);
     let result = live.start();
     assert!(result.is_ok(), "expected Ok(()), got {result:?}");
@@ -92,7 +99,7 @@ fn start_ok_pid_reply_returns_unit() {
 
 #[test]
 fn start_already_started_reply_returns_unit() {
-    let already = Term::Tuple(vec![atom_term("already_started"), atom_term("fake_pid")]);
+    let already = Term::Tuple(vec![atom_term("already_started"), pid_term()]);
     let reply = Term::Tuple(vec![atom_term("error"), already]);
     let (mut live, _) = build_live(vec![reply]);
     let result = live.start();
@@ -199,7 +206,7 @@ fn log_error_reply_is_unexpected() {
 
 /// `{ok, fake_pid}` start reply -- used to prime the implicit start/0 call.
 fn start_ok_reply() -> Term {
-    Term::Tuple(vec![atom_term("ok"), atom_term("fake_pid")])
+    Term::Tuple(vec![atom_term("ok"), pid_term()])
 }
 
 #[test]
@@ -426,6 +433,107 @@ fn analyze_procs_nothing_to_analyze_returns_error() {
     );
 }
 
+/// An empty report file parses as Procs mode with no processes
+/// (`erly-trace`'s documented empty-input rule), so the total-mode
+/// collector must reject it as a mode mismatch while the procs collector
+/// accepts it as an empty Procs analysis.
+#[test]
+fn empty_report_file_is_rejected_by_total_and_accepted_by_procs() {
+    // Total collector: empty text decodes to Procs mode -> mode mismatch.
+    let replies = vec![
+        atom_term("ok"),    // eprof:analyze -> ok
+        empty_file_reply(), // file:read_file -> {ok, <<>>}
+        atom_term("ok"),    // file:delete -> ok
+    ];
+    let (mut live, _) = build_live(replies);
+    let err = live.analyze().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for an empty report in total mode, got {err:?}"
+    );
+
+    // Procs collector: empty text decodes to Procs mode -> accepted, empty.
+    let replies = vec![
+        atom_term("ok"),    // eprof:analyze(procs) -> ok
+        empty_file_reply(), // file:read_file -> {ok, <<>>}
+        atom_term("ok"),    // file:delete -> ok
+    ];
+    let (mut live, _) = build_live(replies);
+    let analysis = live.analyze_procs().expect("empty report in procs mode");
+    assert_eq!(analysis.mode(), EprofMode::Procs);
+    assert!(analysis.processes().is_empty());
+}
+
+fn empty_file_reply() -> Term {
+    Term::Tuple(vec![atom_term("ok"), Term::Binary(Vec::new())])
+}
+
+/// A report written in the other mode than the analysis request is
+/// rejected: with a name-derived path this is a stale report from another
+/// session, not the report this request produced.
+#[test]
+fn analyze_procs_with_total_mode_file_is_rejected() {
+    let replies = vec![
+        atom_term("ok"),      // eprof:analyze -> ok
+        read_file_ok_reply(), // file:read_file -> Total-mode text
+        atom_term("ok"),      // file:delete -> ok
+    ];
+    let (mut live, _) = build_live(replies);
+    let err = live.analyze_procs().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for a total-mode report, got {err:?}"
+    );
+}
+
+/// The gen_server start receipt carries the pid in both shapes: a
+/// non-pid field is an unexpected reply, not a fresh instance.
+#[test]
+fn start_receipt_with_non_pid_field_is_unexpected() {
+    let ok_with_atom = Term::Tuple(vec![atom_term("ok"), atom_term("not_a_pid")]);
+    let (mut live, _) = build_live(vec![ok_with_atom]);
+    let err = live.start().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:start/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for an ok receipt without a pid, got {err:?}"
+    );
+
+    let already_with_atom = Term::Tuple(vec![
+        atom_term("error"),
+        Term::Tuple(vec![atom_term("already_started"), atom_term("not_a_pid")]),
+    ]);
+    let (mut live, _) = build_live(vec![already_with_atom]);
+    let err = live.start().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:start/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for a non-pid already_started field, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // eprof:stop/0 reply paths
 // ---------------------------------------------------------------------------
@@ -462,15 +570,15 @@ fn sample_valid_flow_returns_analysis() {
     // sample() calls start_profiling_inner directly (not the public
     // start_profiling), so no self-heal start RPC is issued. Nine envelopes.
     let replies = vec![
-        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // step 1: eprof:start
-        atom_term("ok"),                                     // step 2: eprof:log
-        atom_term("profiling"),                              // step 3: start_profiling
-        atom_term("ok"),                                     // step 4: timer:sleep
-        atom_term("profiling_stopped"),                      // step 5: stop_profiling
-        atom_term("ok"),                                     // step 6: analyze
-        read_file_ok_reply(),                                // step 7: file:read_file
-        atom_term("ok"),                                     // step 8: file:delete
-        atom_term("stopped"),                                // step 9: eprof:stop
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // step 1: eprof:start
+        atom_term("profiling"),                         // step 2: start_profiling
+        atom_term("ok"),                                // step 3: eprof:log
+        atom_term("ok"),                                // step 4: timer:sleep
+        atom_term("profiling_stopped"),                 // step 5: stop_profiling
+        atom_term("ok"),                                // step 6: analyze
+        read_file_ok_reply(),                           // step 7: file:read_file
+        atom_term("ok"),                                // step 8: file:delete
+        atom_term("stopped"),                           // step 9: eprof:stop
     ];
     let (mut live, _) = build_live(replies);
     let result = live.sample(
@@ -690,11 +798,13 @@ fn sample_sleep_badrpc_surfaces_typed_error() {
     // sample() calls start_profiling_inner directly (no self-heal start).
     // The sleep failure is propagated after stop_profiling cleanup.
     let replies = vec![
-        Term::Tuple(vec![atom_term("ok"), atom_term("fake_pid")]), // step 1: eprof:start
-        atom_term("ok"),                                           // step 2: eprof:log
-        atom_term("profiling"),                                    // step 3: start_profiling
-        badrpc(atom_term("nodedown")),                             // step 4: timer:sleep badrpc
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // step 1: eprof:start
+        atom_term("profiling"),                         // step 2: start_profiling
+        atom_term("ok"),                                // step 3: eprof:log
+        badrpc(atom_term("nodedown")),                  // step 4: timer:sleep badrpc
         atom_term("profiling_stopped"), // step 5: stop_profiling (cleanup attempted)
+        atom_term("ok"),                // step 6: file:delete (orphaned report)
+        atom_term("stopped"),           // step 7: eprof:stop (custody)
     ];
     let (mut live, _) = build_live(replies);
     let err = live
@@ -844,8 +954,7 @@ fn sample_refused_profile_does_not_stop_a_foreign_server() {
     };
     let replies = vec![
         already_started,                                                       // step 1
-        atom_term("ok"),                                                       // step 2: eprof:log
-        Term::Tuple(vec![atom_term("error"), atom_term("already_profiling")]), // step 3 refusal
+        Term::Tuple(vec![atom_term("error"), atom_term("already_profiling")]), // step 2 refusal
     ];
     let (mut live, sent) = build_live(replies);
 
@@ -887,5 +996,12 @@ fn sample_refused_profile_does_not_stop_a_foreign_server() {
     assert!(
         !targets.iter().any(|(mo, fu)| mo == "eprof" && fu == "stop"),
         "sample must not stop a foreign singleton on a refused profile; sent {targets:?}"
+    );
+    // The refusal must also leave the singleton's report sink untouched:
+    // `eprof:log/1` truncates the named file, so redirecting before the
+    // profile is acquired would replace another session's output.
+    assert!(
+        !targets.iter().any(|(mo, fu)| mo == "eprof" && fu == "log"),
+        "sample must not redirect the sink before acquiring the profile; sent {targets:?}"
     );
 }
