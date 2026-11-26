@@ -167,7 +167,9 @@ pub struct ModuleCoverage {
     /// path (for example, to drive an HTML report or source-line
     /// attribution).
     pub file: Option<String>,
-    /// Per-function coverage, one entry per exported / local function.
+    /// Per-function coverage entries (one per exported / local function in
+    /// function or form-patch modes; native `Line` / `LineCounters` mode
+    /// emits a single module-keyed carrier entry holding all line counts).
     pub functions: Vec<FunctionCoverage>,
 }
 

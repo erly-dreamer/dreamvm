@@ -98,11 +98,13 @@ pub fn args_coverage_support() -> Term {
 
 /// Parse the reply from `code:coverage_support/0`.
 ///
-/// Returns `true` when the peer replied `true`; `false` when the peer
-/// replied `false`. A `{badrpc, {'EXIT', {undef, _}}}` reply -- indicating
-/// the peer is pre-OTP 27 and does not export `code:coverage_support/0` --
-/// surfaces as `CoverClientError::CoverageSupportUndef` rather than silently
-/// returning `false`. Any other unexpected reply shape is
+/// Returns the peer's literal capability answer: `true` when the peer's
+/// OTP build supports native coverage, `false` when that build does not
+/// (an OTP 27+ peer without coverage support answers `false`; this parser
+/// never consults a peer version). A `{badrpc, {'EXIT', {undef, _}}}`
+/// reply surfaces as `CoverClientError::CoverageSupportUndef` rather than
+/// silently returning `false` (consistent with a peer predating OTP 27,
+/// without assuming the cause). Any other unexpected reply shape is
 /// `CoverClientError::UnexpectedReply`.
 pub fn parse_coverage_support(mut reply: Term) -> Result<bool, CoverClientError> {
     if is_badrpc_undef(&reply) {
@@ -276,10 +278,15 @@ pub fn args_get_coverage(mode: CoverageMode, module: &Atom) -> Term {
 /// such modules rather than aborting the whole snapshot.
 ///
 /// A `{badrpc, _}` that does NOT contain a badarg EXIT (e.g. `{badrpc,
-/// nodedown}`) surfaces as `BadRpc` with the reason preserved -- do not
+/// nodedown}`) surfaces as `BadRpc` with the reason preserved; do not
 /// blanket-map all `badrpc` to NotCovered, since that would hide genuine
 /// surprises. A non-badarg `EXIT` outside a badrpc envelope is
 /// `UnexpectedReply`.
+///
+/// In `Line` / `LineCounters` mode, OTP line keys are not function-scoped, so
+/// the decoded [`ModuleCoverage::functions`] contains a single module-keyed
+/// carrier entry (`function = module`, `arity = 0`), including when the
+/// returned list is empty (`functions.len() == 1` is not a function count).
 ///
 /// Any other non-list reply is `UnexpectedReply`.
 pub fn parse_get_coverage(
@@ -394,7 +401,9 @@ fn is_exit_badarg(term: &Term) -> bool {
 ///   not function-keyed; we collect all `LineCoverage` items under a single
 ///   placeholder `FunctionCoverage` (function = module atom, arity = 0) so
 ///   the existing `ModuleCoverage` shape can hold them without structural
-///   changes.
+///   changes. Exactly one placeholder carrier is emitted per module,
+///   including when the decoded list is empty, so in line mode
+///   `functions.len()` is 1 and must not be read as a function count.
 fn decode_coverage_list(
     mode: CoverageMode,
     module: Atom,
@@ -414,22 +423,13 @@ fn decode_coverage_list(
             // stays empty. One output row per input item, so reserve the
             // known count up front.
             let mut functions: Vec<FunctionCoverage> = Vec::with_capacity(items.len());
-            for mut item in items {
-                let item_shape = erly_etf::describe_term(&item);
-                let Term::Tuple(kv) = &mut item else {
-                    return Err(CoverClientError::UnexpectedReply {
+            for item in items {
+                let mut kv = erly_etf::into_tuple(item, 2)
+                    .map_err(|shape| CoverClientError::UnexpectedReply {
                         context: "code:get_coverage/2 function item",
-                        term: item_shape,
-                    });
-                };
-                if kv.len() != 2 {
-                    return Err(CoverClientError::UnexpectedReply {
-                        context: "code:get_coverage/2 function item arity",
-                        term: item_shape,
-                    });
-                }
-                let kv = std::mem::take(kv);
-                let mut kv = kv.into_iter();
+                        term: shape,
+                    })?
+                    .into_iter();
                 let key = kv.next().expect("2-tuple has a first element");
                 let value = kv.next().expect("2-tuple has a second element");
                 let (function, arity) = decode_fa_key(key)?;
@@ -467,22 +467,13 @@ fn decode_coverage_list(
             // shape can hold them. One output row per input item, so reserve
             // the known count up front.
             let mut line_coverage: Vec<LineCoverage> = Vec::with_capacity(items.len());
-            for mut item in items {
-                let item_shape = erly_etf::describe_term(&item);
-                let Term::Tuple(kv) = &mut item else {
-                    return Err(CoverClientError::UnexpectedReply {
+            for item in items {
+                let mut kv = erly_etf::into_tuple(item, 2)
+                    .map_err(|shape| CoverClientError::UnexpectedReply {
                         context: "code:get_coverage/2 line item",
-                        term: item_shape,
-                    });
-                };
-                if kv.len() != 2 {
-                    return Err(CoverClientError::UnexpectedReply {
-                        context: "code:get_coverage/2 line item arity",
-                        term: item_shape,
-                    });
-                }
-                let kv = std::mem::take(kv);
-                let mut kv = kv.into_iter();
+                        term: shape,
+                    })?
+                    .into_iter();
                 let line = kv.next().expect("2-tuple has a first element");
                 let value = kv.next().expect("2-tuple has a second element");
                 let line = decode_arity(&line)?;
@@ -493,7 +484,8 @@ fn decode_coverage_list(
                     call_count,
                 });
             }
-            // Single placeholder function holds all line hits for this module.
+            // Single placeholder function holds all line hits for this
+            // module (emitted even when the list decoded to no rows).
             let placeholder = FunctionCoverage {
                 function: module.clone(),
                 arity: 0,
@@ -521,26 +513,14 @@ fn decode_coverage_list(
     }
 }
 
-fn decode_fa_key(mut key: Term) -> Result<(Atom, u32), CoverClientError> {
-    let key_shape = erly_etf::describe_term(&key);
-    let Term::Tuple(elems) = &mut key else {
-        return Err(CoverClientError::UnexpectedReply {
+fn decode_fa_key(key: Term) -> Result<(Atom, u32), CoverClientError> {
+    let elems =
+        erly_etf::into_tuple(key, 2).map_err(|shape| CoverClientError::UnexpectedReply {
             context: "code:get_coverage/2 FA key",
-            term: key_shape,
-        });
-    };
-    if elems.len() != 2 {
-        return Err(CoverClientError::UnexpectedReply {
-            context: "code:get_coverage/2 FA key arity",
-            term: key_shape,
-        });
-    }
-    let elems = std::mem::take(elems);
-    let mut elems = elems.into_iter();
-    let fname = elems.next().expect("2-tuple has a first element");
-    let fname = decode_atom(&fname)?;
-    let arity = elems.next().expect("2-tuple has a second element");
-    let arity = decode_arity(&arity)?;
+            term: shape,
+        })?;
+    let fname = decode_atom(&elems[0])?;
+    let arity = decode_arity(&elems[1])?;
     Ok((fname, arity))
 }
 

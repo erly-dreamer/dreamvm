@@ -157,11 +157,15 @@ pub enum CoverClientError {
         module: Atom,
     },
 
-    /// `get_coverage/2` / equivalent called on a module that was never
-    /// instrumented by this session.
-    #[error("module {module} is not covered by this session")]
+    /// `code:get_coverage/2` (native path) rejected the module with
+    /// `badarg` on the peer: the peer cannot currently report coverage for
+    /// it. OTP raises `badarg` when the module is not loaded, was not
+    /// loaded with coverage enabled, or does not provide the requested
+    /// level; the reply carries only the module name, with no
+    /// session provenance. Snapshot callers skip such modules.
+    #[error("peer cannot report coverage for module {module} (code:get_coverage/2 raised badarg)")]
     NotCovered {
-        /// The module that was not instrumented by this session.
+        /// The module whose coverage read the peer rejected.
         module: Atom,
     },
 
@@ -173,10 +177,11 @@ pub enum CoverClientError {
         reason: &'static str,
     },
 
-    /// `code:coverage_support/0` is not exported on the peer, indicating the
-    /// peer runs an OTP version older than 27. Surfaced via a
-    /// `{badrpc, {'EXIT', {undef, _}}}` reply. Callers should inspect the peer
-    /// version or switch to [`CoverPath::FormPatch`].
+    /// Received a `{badrpc, {'EXIT', {undef, _}}}` reply from
+    /// `code:coverage_support/0`. Consistent with a peer predating OTP 27,
+    /// though the reply shape alone cannot identify the cause or peer
+    /// version. Callers should inspect the peer version or switch to
+    /// [`CoverPath::FormPatch`].
     #[error(
         "code:coverage_support/0 is undefined on peer (OTP < 27?); \
          native path requires OTP 27+"

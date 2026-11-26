@@ -209,7 +209,9 @@ mod tests {
 
     #[test]
     fn auto_no_coverage_support_line_falls_back_to_form_patch() {
-        // OTP < 27: coverage_support = false, mode = Line -> FormPatch
+        // No native support: coverage_support = false (a peer build without
+        // native coverage answers this; a peer without the export errors
+        // instead), mode = Line -> FormPatch
         // (EveryLine instrumentation is available).
         let result = resolve_path(CoverPath::Auto, false, CoverageMode::Line);
         assert!(matches!(result, Ok(CoverPath::FormPatch)));

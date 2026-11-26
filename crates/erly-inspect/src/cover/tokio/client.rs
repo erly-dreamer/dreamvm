@@ -172,9 +172,12 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 
     /// Probe `code:coverage_support/0` on the peer.
     ///
-    /// Returns `true` when the peer is OTP 27+ with native coverage support,
-    /// `false` for older OTP or a peer that does not support it. Any
-    /// non-bool unexpected reply is an error.
+    /// Returns the peer's literal capability answer: `true` when that OTP
+    /// build supports native coverage, `false` when it does not. This is
+    /// not a version probe (an OTP 27+ peer whose build lacks coverage
+    /// support answers `false`); a `{badrpc, {'EXIT', {undef, _}}}` reply
+    /// surfaces as [`CoverTokioClientError::CoverageSupportUndef`]. Any
+    /// other unexpected reply is an error.
     pub async fn coverage_support(&self) -> Result<bool, CoverTokioClientError> {
         let env = RpcEnvelope {
             module: Atom::known("code"),

@@ -97,12 +97,13 @@ pub enum CoverTokioClientError {
         term: TermDescription,
     },
 
-    /// `get_coverage/2` called on a module that was never instrumented by
-    /// this session (loaded before `set_coverage_mode` was called, or sticky
-    /// stdlib).
-    #[error("module {module} is not covered by this session")]
+    /// `code:get_coverage/2` rejected the module with `badarg` on the
+    /// peer: the peer cannot currently report coverage for it (not
+    /// loaded, not loaded with coverage enabled, or the requested level
+    /// is not available for it). The reply carries only the module name.
+    #[error("peer cannot report coverage for module {module} (code:get_coverage/2 raised badarg)")]
     NotCovered {
-        /// The module that was not instrumented.
+        /// The module whose coverage read the peer rejected.
         module: Atom,
     },
 
@@ -150,11 +151,12 @@ pub enum CoverTokioClientError {
     #[error("handshake identity has zero creation: {0}")]
     ZeroCreation(crate::deps::erly_rpc::ZeroCreation),
 
-    /// `code:coverage_support/0` is not exported on the peer, indicating the
-    /// peer runs an OTP version older than 27. The native path requires OTP
-    /// 27 or newer. Surfaced via a `{badrpc, {'EXIT', {undef, _}}}` reply.
-    /// Callers should switch to `CoverPath::FormPatch` via the blocking
-    /// sibling, which supports older OTP versions.
+    /// Received a `{badrpc, {'EXIT', {undef, _}}}` reply from
+    /// `code:coverage_support/0`. Consistent with a peer predating OTP 27,
+    /// though the reply shape alone cannot identify the cause or peer
+    /// version. The native path requires OTP 27 or newer; callers targeting
+    /// older peers should switch to `CoverPath::FormPatch` via the blocking
+    /// sibling.
     #[error(
         "code:coverage_support/0 is undefined on peer (OTP < 27?); \
          native path requires OTP 27+"

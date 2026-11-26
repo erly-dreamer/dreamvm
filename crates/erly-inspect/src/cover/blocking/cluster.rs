@@ -517,7 +517,8 @@ fn fan_out_failure_retryable(err: &FanOutError) -> bool {
 }
 
 // erly-no-badrpc-check: the `match` arms here are on config.anchor_policy
-// (an enum) and config.resolved_path (an enum), not on raw RPC reply Terms.
+// (an enum) and the local `resolved_path` value resolved from config.path and
+// the coverage-support probe (an enum), not on raw RPC reply Terms.
 // Each drive_pending result is immediately passed to a same-crate parse helper
 // (parse_coverage_support, parse_loaded_atoms, parse_set_coverage_mode) which
 // carries its own is_badrpc guard at the top of the decoder.
