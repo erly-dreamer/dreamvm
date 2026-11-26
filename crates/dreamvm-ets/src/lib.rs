@@ -46,8 +46,9 @@
 //! spawning process rather than stored inside a single actor's garbage-collected
 //! heap. A named table is addressed by an atom; an anonymous table is addressed
 //! by an opaque reference (`tid`). When the owning process exits, the table is
-//! either transferred to a configured `heir` process or destroyed immediately,
-//! releasing all table-owned memory.
+//! either transferred to a configured `heir` process or removed from the
+//! directory immediately, reclaiming its storage once the last [`CoreEtsTable`]
+//! handle drops.
 //!
 //! # Main entry points
 //!

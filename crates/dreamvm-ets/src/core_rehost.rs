@@ -3581,6 +3581,11 @@ impl CoreEtsRegistry {
         )
     }
     /// Exports `(next_id, tables_in_creation_order)` for `SNAP-1` boot snapshot capture.
+    ///
+    /// The registry directory read guard and each table's metadata guard are
+    /// held across the ordered walk, while sharded row storage is read shard by
+    /// shard. Callers requiring a coherent point-in-time image across shards
+    /// (such as boot snapshot capture) must invoke this at a quiescent barrier.
     #[must_use]
     pub fn export_boot_snapshot(&self) -> (u64, Vec<EtsTableSnapshot>) {
         let guard = self
@@ -5100,6 +5105,8 @@ pub struct CoreEtsBifEnv<'ctx, 'call, 'vm> {
     /// Optional `'ETS-TRANSFER'` delivery hook for `give_away/3`.
     pub on_transfer: Option<&'vm mut dyn FnMut(CoreEtsOwnerTransfer)>,
     /// Optional self-mailbox reply hook for `ets:internal_request_all/0`.
+    /// Replies are enqueued only while this hook is set; without it the BIF
+    /// still returns the correlation reference but sends nothing.
     pub on_self_message: Option<&'vm mut dyn FnMut(DetachedRow)>,
     /// Configured VM scheduler count for `ets:internal_request_all/0` (`0` defaults to `1`).
     pub scheduler_count: usize,
@@ -5446,6 +5453,13 @@ pub fn ets_bif_internal_select_delete<'call>(
 }
 
 /// BIF entrypoint for `ets:internal_request_all/0`.
+///
+/// Returns a fresh correlation reference. When [`CoreEtsBifEnv::on_self_message`]
+/// is set, the caller's mailbox receives `{Ref, AllHandles}` first and then one
+/// empty `{Ref, []}` per additional configured scheduler, so a collector under
+/// `Ref` observes one reply per scheduler. Without the hook no replies are
+/// enqueued and only the reference is returned; hosts that wait on the
+/// reference must supply the hook.
 pub fn ets_bif_internal_request_all<'call>(
     env: &mut CoreEtsBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
