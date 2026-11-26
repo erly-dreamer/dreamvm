@@ -4,7 +4,7 @@ use std::time::Duration;
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_dist::DistMessage;
 use erly_etf::{BigInt, Sign, Term};
-use erly_inspect::cprof::tokio::{CprofScope, CprofTokioClient, CprofTokioClientError};
+use erly_inspect::cprof::tokio::{CprofError, CprofScope, CprofTokioClient, CprofTokioClientError};
 use erly_symbols::Atom;
 
 fn atom_term(s: &str) -> Term {
@@ -33,6 +33,11 @@ fn build_failing_live() -> CprofTokioClient<MockAsyncAdapter> {
 }
 
 /// Extract the `(module, function)` pair from a RegSend RPC envelope.
+///
+/// Asserts the shared builder's request extent (`{call, M, F, Args,
+/// Gleader}`, 5 fields) so a truncated request cannot pass, but does
+/// not check the arguments themselves; exact-argument wire fidelity is
+/// covered by the `wire_encoding` tests.
 fn extract_call_target(msg: &DistMessage) -> (String, String) {
     let DistMessage::RegSend {
         to_name, message, ..
@@ -48,7 +53,11 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
     let Term::Tuple(request) = &envelope[2] else {
         panic!("request is a tuple");
     };
-    assert!(request.len() >= 3);
+    assert_eq!(
+        request.len(),
+        5,
+        "rpc request is {{call, M, F, Args, Gleader}}"
+    );
     let Term::Atom(m) = &request[1] else {
         panic!("M is atom");
     };
@@ -592,13 +601,15 @@ async fn sample_sleep_badrpc_surfaces_as_badrpc() {
 }
 
 // ---------------------------------------------------------------------------
-// NodeDown path (async adapter send error drains wakers)
+// NodeDown path (async adapter send error closes the driver)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn failing_adapter_surfaces_as_node_down() {
-    // In the async tier, adapter errors drain all pending wakers with
-    // Status::Unknown, so they surface as NodeDown (not Adapter).
+    // The async driver treats a failed adapter send as a lost connection:
+    // outstanding calls are resolved with `CallOutcome::Closed` (reason
+    // falling back to `ConnectionClosed`), which the client maps to
+    // `NodeDown` (not `Adapter`).
     let live = build_failing_live();
     let err = live.start(&CprofScope::All).await.unwrap_err();
     assert!(
@@ -743,14 +754,21 @@ async fn decode_error_does_not_invalidate_connection() {
 
     let first = live.analyse().await;
     assert!(
-        matches!(first, Err(CprofTokioClientError::Decode { .. })),
-        "first call should fail with Decode, got {first:?}"
+        matches!(
+            first,
+            Err(CprofTokioClientError::Decode {
+                call: "cprof:analyse/0",
+                source: CprofError::InvalidShape { .. },
+            })
+        ),
+        "first call should fail with Decode/InvalidShape for cprof:analyse/0, got {first:?}"
     );
 
     let second = live.start(&CprofScope::All).await;
-    assert!(
-        second.is_ok(),
-        "second call on same CprofTokioClient should succeed; got {second:?}"
+    assert_eq!(
+        second.expect("second call on same CprofTokioClient should succeed"),
+        0,
+        "recovered start must return the scripted count"
     );
 }
 
@@ -935,8 +953,13 @@ async fn sample_rpc_timeout_on_start_attempts_cleanup_stop() {
         .sample(&CprofScope::All, Duration::from_millis(1))
         .await;
     assert!(
-        matches!(result, Err(CprofTokioClientError::RpcTimeout { .. })),
-        "expected RpcTimeout from start, got {result:?}"
+        matches!(
+            result,
+            Err(CprofTokioClientError::RpcTimeout {
+                call: "cprof:start/0"
+            })
+        ),
+        "expected RpcTimeout for cprof:start/0, got {result:?}"
     );
 
     let messages = sent.lock().unwrap();

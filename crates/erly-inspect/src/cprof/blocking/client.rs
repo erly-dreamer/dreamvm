@@ -202,7 +202,9 @@ impl<A: Adapter> CprofClient<A> {
     /// [`restart`] (zero and run) or a fresh [`start`] on the same scope.
     ///
     /// The scope maps to the appropriate arity, exactly as [`start`]:
-    /// - `All`              -> `cprof:pause/0`: all modules + on_load.
+    /// - `All`              -> `cprof:pause/0`: freezes counters for all
+    ///   currently-loaded functions and disables tracing of future loads
+    ///   (OTP runs `tr(on_load, false)`).
     /// - `OnLoad`           -> `cprof:pause/1`: only modules loaded after this call.
     /// - `Module(m)`        -> `cprof:pause/1`: all functions in `m`.
     /// - `Function(m, f)`   -> `cprof:pause/2`: all arities of `m:f`.

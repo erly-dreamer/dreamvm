@@ -52,7 +52,11 @@ pub enum CprofScope {
     /// Profile an exact MFA (module, function, arity).
     ///
     /// Maps to `cprof:start/3` with module atom, function atom, and
-    /// arity encoded as a small integer. OTP arity fits in `u8` (0-255)
-    /// but we accept `u32` so call sites do not need to cast.
+    /// arity. The stored arity is a full `u32` so call sites do not
+    /// need to cast, but OTP's `arity()` domain is 0..=255 and every
+    /// control built from this scope (`start`, `stop`, `restart`,
+    /// `pause`) rejects larger values with
+    /// [`WireEncodeError::ArityOutOfRange`](crate::cprof::blocking::WireEncodeError)
+    /// before sending.
     Mfa(Atom, Atom, u32),
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 use dreamvm_test_support::otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use erly_dist::DistMessage;
 use erly_etf::{BigInt, Sign, Term};
-use erly_inspect::cprof::blocking::{CprofClient, CprofClientError, CprofScope};
+use erly_inspect::cprof::blocking::{CprofClient, CprofClientError, CprofError, CprofScope};
 use erly_symbols::Atom;
 
 fn build_live(replies: Vec<Term>) -> (CprofClient<MockAdapter>, Arc<Mutex<Vec<DistMessage>>>) {
@@ -476,14 +476,21 @@ fn decode_error_does_not_prevent_subsequent_call() {
 
     let first = live.analyse();
     assert!(
-        matches!(first, Err(CprofClientError::Decode { .. })),
-        "first call should fail with Decode, got {first:?}"
+        matches!(
+            first,
+            Err(CprofClientError::Decode {
+                call: "cprof:analyse/0",
+                source: CprofError::InvalidShape { .. },
+            })
+        ),
+        "first call should fail with Decode/InvalidShape for cprof:analyse/0, got {first:?}"
     );
 
     let second = live.start(&CprofScope::All);
-    assert!(
-        second.is_ok(),
-        "second call on same CprofClient should succeed; got {second:?}"
+    assert_eq!(
+        second.expect("second call on same CprofClient should succeed"),
+        0,
+        "recovered start must return the scripted count"
     );
 }
 

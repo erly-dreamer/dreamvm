@@ -17,7 +17,8 @@
 //! - `restart/1`  (line 205): one arg, `module()` atom (or `{on_load}`).
 //! - `restart/2`  (line 217): two args, `Mod :: module()`, `Func :: atom()`.
 //! - `restart/3`  (line 236): three args, `Mod`, `Func`, `Arity`.
-//! - `pause/0`    (line 249): no args; pauses all modules + on_load.
+//! - `pause/0`    (line 249): no args; pauses all loaded modules and
+//!   stops tracing of future loads (`tr(on_load, false)`).
 //! - `pause/1`    (line 266): one arg, `module()` atom (or `{on_load}`).
 //! - `pause/2`    (line 278): two args, `Mod :: module()`, `Func :: atom()`.
 //! - `pause/3`    (line 296): three args, `Mod`, `Func`, `Arity`.
@@ -39,12 +40,12 @@ pub use crate::deps::erly_rpc::RpcEnvelope;
 /// Encode-side error from the wire layer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WireEncodeError {
-    /// `cprof:start/3` encodes the function arity as a `SMALL_INTEGER`
-    /// (0..=255). An OTP function arity can in principle be any
-    /// non-negative integer; values > 255 cannot be expressed in the
-    /// BIF's typed argument and must be surfaced as a typed error
-    /// rather than silently truncated.
-    #[error("cprof:start/3 arity {arity} exceeds u8 wire range")]
+    /// cprof control requests (`start`, `stop`, `restart`, `pause`)
+    /// carry the MFA arity as a one-byte `SMALL_INTEGER`, which covers
+    /// exactly OTP's `arity()` domain (0..=255). Values outside that
+    /// domain cannot name an Erlang function and are surfaced as a
+    /// typed error rather than silently truncated.
+    #[error("cprof MFA arity {arity} outside the 0..=255 arity domain")]
     ArityOutOfRange {
         /// The offending arity.
         arity: u32,
@@ -127,6 +128,14 @@ pub fn encode_start_call(scope: &CprofScope) -> Result<RpcEnvelope, WireEncodeEr
 /// on the RPC wire. Pausing freezes counters at their current value
 /// without removing breakpoints, and returns the count of matching
 /// functions -- the same integer shape `start` returns.
+///
+/// One semantic difference from `start`: the `cprof:pause/0` envelope
+/// used for [`CprofScope::All`] pauses all currently-loaded functions
+/// *and* turns off call-count tracing for modules loaded afterwards
+/// (OTP runs `tr(on_load, false)`), whereas `cprof:start/0` enables
+/// both. The `Module`, `Function`, and `Mfa` scoped `pause` calls leave
+/// the on-load selector alone; `OnLoad` pauses it (OTP's
+/// `pause({on_load})` runs `tr(on_load, pause)`).
 ///
 /// Maps `CprofScope` to the appropriate arity:
 /// - `All`              -> `cprof:pause/0`  (no args)

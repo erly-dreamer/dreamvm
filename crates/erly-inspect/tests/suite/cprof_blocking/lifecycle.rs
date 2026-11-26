@@ -80,6 +80,11 @@ fn valid_analyse_reply() -> Term {
 }
 
 /// Extract the `(module, function)` pair from a RegSend RPC envelope.
+///
+/// Asserts the shared builder's request extent (`{call, M, F, Args,
+/// Gleader}`, 5 fields) so a truncated request cannot pass, but does
+/// not check the arguments themselves; exact-argument wire fidelity is
+/// covered by the `wire_encoding` tests.
 fn extract_call_target(msg: &DistMessage) -> (String, String) {
     let DistMessage::RegSend {
         to_name, message, ..
@@ -95,7 +100,11 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
     let Term::Tuple(request) = &envelope[2] else {
         panic!("request is a tuple");
     };
-    assert!(request.len() >= 3);
+    assert_eq!(
+        request.len(),
+        5,
+        "rpc request is {{call, M, F, Args, Gleader}}"
+    );
     let Term::Atom(m) = &request[1] else {
         panic!("M is atom");
     };
@@ -209,14 +218,21 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.analyse();
     assert!(
-        matches!(first, Err(CprofClientError::UnexpectedReply { .. })),
-        "expected UnexpectedReply, got {first:?}"
+        matches!(
+            first,
+            Err(CprofClientError::UnexpectedReply {
+                call: "cprof:analyse/0",
+                ..
+            })
+        ),
+        "expected UnexpectedReply for cprof:analyse/0, got {first:?}"
     );
 
     let second = live.start(&CprofScope::All);
-    assert!(
-        second.is_ok(),
-        "start after error should succeed; got {second:?}"
+    assert_eq!(
+        second.expect("start after error should succeed"),
+        0,
+        "recovered start must return the scripted count"
     );
 
     assert_eq!(
@@ -407,8 +423,13 @@ fn sample_rpc_timeout_on_start_still_attempts_cprof_stop() {
 
     // The timeout from the start step must propagate to the caller.
     assert!(
-        matches!(result, Err(CprofClientError::RpcTimeout { .. })),
-        "expected RpcTimeout from zero-timeout start, got {result:?}"
+        matches!(
+            result,
+            Err(CprofClientError::RpcTimeout {
+                call: "cprof:start/0"
+            })
+        ),
+        "expected RpcTimeout for cprof:start/0, got {result:?}"
     );
 
     // Two send attempts: cprof:start (which the remote received) +

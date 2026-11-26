@@ -68,9 +68,11 @@ pub enum CprofClientError {
         source: CprofError,
     },
 
-    /// Caller passed a `duration` of zero to `sample`; the BIF would
-    /// accept it but the profiling window would capture nothing useful.
-    /// Validated client-side to save a round-trip.
+    /// Caller passed a `duration` of zero to `sample`; `timer:sleep/1`
+    /// would accept it but a zero-length window is an empty, unusable
+    /// sampling duration (call counts accrue between the separate
+    /// `start` and `stop` RPCs, not only during the sleep). Validated
+    /// client-side to save a round-trip.
     #[error("invalid window for sample: {0}")]
     InvalidWindow(&'static str),
 
@@ -80,8 +82,8 @@ pub enum CprofClientError {
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
     /// Wire-layer encoding failure. Surfaced when an argument cannot
-    /// be expressed in the BIF's typed wire shape (e.g. `cprof:start/3`
-    /// arity > 255).
+    /// be expressed in the control's typed wire shape (e.g. an MFA
+    /// arity above 255).
     #[error("wire encode failed: {0}")]
     WireEncode(#[from] WireEncodeError),
 
@@ -175,6 +177,11 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(msg.contains("cprof:analyse/0"), "{msg}");
+        let chained = StdError::source(&err).expect("Decode must expose its source");
+        assert!(
+            matches!(chained.downcast_ref::<CprofError>(), Some(CprofError::InvalidShape { detail }) if detail == "test"),
+            "unexpected source: {chained}"
+        );
     }
 
     #[test]
