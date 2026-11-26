@@ -1205,6 +1205,16 @@ pub(crate) fn clone_code_vec<T: Clone>(src: &[T]) -> Vec<T, OriginAlloc<Code>> {
     vec
 }
 
+/// Moves an already-owned std vector into `OriginAlloc<Code>` final storage.
+/// Elements transfer without cloning, so nested leaf buffers are decoded once.
+pub(crate) fn into_code_box<T>(src: Vec<T>) -> Box<[T], OriginAlloc<Code>> {
+    let mut vec: Vec<T, OriginAlloc<Code>> = Vec::with_capacity_in(src.len(), OriginAlloc::new());
+    for item in src {
+        vec.push(item);
+    }
+    vec.into_boxed_slice()
+}
+
 /// Immutable bytecode instruction stream shared zero-copy (`Static` `.rodata` or `Arc`-backed
 /// `OriginAlloc<Code>`) across host and sandboxed `CoreVm` isolates.
 pub enum CodeSlice<T: 'static> {

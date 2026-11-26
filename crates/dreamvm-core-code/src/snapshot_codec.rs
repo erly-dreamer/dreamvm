@@ -23,6 +23,7 @@ use crate::{
     InlineBifKind, Insn, InsnTypeHints, JumpTableDesc, LambdaDesc, LineSpanEntry, MakeFunDesc,
     MapKeyIC, MapOpDesc, NativeRecordOp, Op16, RecordDefDesc, RecvMarkerTable, Reg16, RegTypeHint,
     TaggedTupleDesc, TupleBuildDesc, UpdateRecordDesc, alloc_code_slice, alloc_code_vec_with,
+    into_code_box,
 };
 
 const SNAP_MOD_MAGIC: &[u8; 8] = b"DRMCMOD1";
@@ -965,7 +966,7 @@ fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::ModuleType
     }
     let module_name = alloc_code_slice(r.bytes()?);
 
-    let fn_len = r.len_elems(36)?;
+    let fn_len = r.len_elems(56)?;
     let mut functions = Vec::with_capacity(fn_len);
     for _ in 0..fn_len {
         functions.push(crate::type_table::FuncTypeSummary {
@@ -993,7 +994,7 @@ fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::ModuleType
         let full_spec = alloc_code_slice(r.bytes()?);
         let compact_sig = alloc_code_slice(r.bytes()?);
         let na = r.len()?;
-        let mut args = Vec::with_capacity(na);
+        let mut args = Vec::with_capacity_in(na, dreamvm_core_heap::OriginAlloc::new());
         for _ in 0..na {
             args.push(alloc_code_slice(r.bytes()?));
         }
@@ -1001,7 +1002,7 @@ fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::ModuleType
         spec_texts.push(crate::type_table::SpecTextEntry {
             full_spec,
             compact_sig,
-            arg_types: alloc_code_vec_with(args.len(), |i| alloc_code_slice(&args[i])),
+            arg_types: args.into_boxed_slice(),
             ret_type,
         });
     }
@@ -1093,20 +1094,15 @@ fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::ModuleType
         module_name,
         functions: alloc_code_slice(&functions),
         param_types: alloc_code_slice(&param_types),
-        spec_texts: alloc_code_vec_with(spec_texts.len(), |i| spec_texts[i].clone()),
-        struct_shapes: alloc_code_vec_with(struct_shapes.len(), |i| struct_shapes[i].clone()),
+        spec_texts: into_code_box(spec_texts),
+        struct_shapes: into_code_box(struct_shapes),
         adt_variants: alloc_code_slice(&adt_variants),
         adt_field_types: alloc_code_slice(&adt_field_types),
-        typed_imports: alloc_code_vec_with(typed_imports.len(), |i| typed_imports[i].clone()),
-        declared_behaviours: alloc_code_vec_with(declared_behaviours.len(), |i| {
-            (
-                declared_behaviours[i].0,
-                alloc_code_slice(&declared_behaviours[i].1),
-            )
-        }),
+        typed_imports: into_code_box(typed_imports),
+        declared_behaviours: into_code_box(declared_behaviours),
         behaviour_exports: alloc_code_slice(&behaviour_exports),
         callbacks: alloc_code_slice(&callbacks),
-        strings: alloc_code_vec_with(strings.len(), |i| alloc_code_slice(&strings[i])),
+        strings: into_code_box(strings),
     })
 }
 
@@ -1265,7 +1261,7 @@ pub fn decode_module_meta(
         }
     }
 
-    let ec_len = r.len()?;
+    let ec_len = r.len_elems(17)?;
     let mut ext_calls = Vec::with_capacity(ec_len);
     for _ in 0..ec_len {
         ext_calls.push(ExtCallDesc {
@@ -1283,7 +1279,7 @@ pub fn decode_module_meta(
         ext_call_inline_kinds.push(u8_to_ext_inline(r.u8()?)?);
     }
 
-    let ith_len = r.len()?;
+    let ith_len = r.len_elems(2)?;
     let mut insn_type_hints = Vec::with_capacity(ith_len);
     for _ in 0..ith_len {
         insn_type_hints.push(InsnTypeHints {
@@ -1292,7 +1288,7 @@ pub fn decode_module_meta(
         });
     }
 
-    let bs_len = r.len()?;
+    let bs_len = r.len_elems(26)?;
     let mut bif_sites = Vec::with_capacity(bs_len);
     for _ in 0..bs_len {
         bif_sites.push(BifSiteDesc {
@@ -1856,6 +1852,50 @@ mod tests {
         assert_eq!(
             decode_module_meta(module.insns.clone(), &meta, module.literal_pool.clone()).err(),
             Some("duplicate export key (42, 0) in module snapshot".to_owned())
+        );
+    }
+
+    #[test]
+    fn snapshot_admits_fixed_records_only_when_their_minimum_fits() {
+        let mut module = CodeModule::new(1, &[Insn::ret(0)], Arc::from([RawWord::nil()]), &[], 0);
+        module.ext_calls = alloc_code_slice(&[ExtCallDesc {
+            mod_atom: 0x0BAD_C0DE,
+            fun_atom: 0x0DEF_ACED,
+            arity: 7,
+            export_ic_idx: 0,
+            bif_ic_idx: 0,
+        }]);
+        let mut meta = encode_module_meta(&module);
+        // Locate the fixed 17-byte external-call record; the 4 bytes before it
+        // are the table count.
+        let record: Vec<u8> = [
+            0x0BAD_C0DE_u32.to_le_bytes().as_slice(),
+            0x0DEF_ACED_u32.to_le_bytes().as_slice(),
+            &[7],
+            &0_u32.to_le_bytes(),
+            &0_u32.to_le_bytes(),
+        ]
+        .concat();
+        let record_pos = meta
+            .windows(record.len())
+            .position(|w| w == record)
+            .expect("encoded external-call record present");
+        let count_pos = record_pos - 4;
+        let remaining_after_count = meta.len() - record_pos;
+        assert!(remaining_after_count >= 17, "test buffer too small");
+
+        // A count that passes the one-byte-per-entry minimum but cannot fit
+        // the record's own 17-byte minimum must be refused by the admission
+        // check before reserving capacity, not discovered as a mid-table
+        // truncation.
+        meta[count_pos..count_pos + 4]
+            .copy_from_slice(&(remaining_after_count as u32).to_le_bytes());
+        let error = decode_module_meta(module.insns.clone(), &meta, module.literal_pool.clone())
+            .err()
+            .expect("count above the record minimum must refuse");
+        assert!(
+            error.contains("exceeds remaining"),
+            "expected the table-length admission error, got: {error}"
         );
     }
 
