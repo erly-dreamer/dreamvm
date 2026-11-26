@@ -288,7 +288,7 @@ executable parity-complete. wx is a separate host-capability gate.
 |---|---|---|
 | `re` PCRE2-only constructs (`\X` graphemes, `(?R)`/subroutines, `(?(DEFINE))`, CR/`\R` newline modes) | `c-pcre2` (`re` module) | The safe default is differential-locked for the subset it accepts. Explicit `c-pcre2` builds cover the PCRE2 tail; the optional harness has one environment-dependent compile-test defect, while its runtime assertions pass. Stock CLI builds do not enable it. |
 | Importing a valid serialized regex recompiles its edited fallback fields | `re:import/1` | Given the same OTP-exported version-1 pattern bytes, OTP runs the serialized program even if its original-source or original-options tuple fields are edited. DREAM recompiles those fallback fields, so changing a caseless `abc` export to source `xyz` or options `[]` changes a match for `AbC` into `nomatch`; OTP still matches. The unedited export matches on both engines. Header and CRC validation does not establish serialized-program equivalence. OTP `erl_bif_re.c::re_import_1` uses the decoded program when decoding succeeds and consults source/options only after an unsupported-format result. The optional PCRE2 backend owns a safe `pcre2::bytes::Regex`, whose current API exposes neither deserialization nor adoption of decoded code, so serialized regex execution requires a safe owned-code API before it can match OTP byte-for-byte. Portable unknown-version exports use OTP's fallback contract and do not close this obligation. |
-| c-openssl exotic crypto (Ed448, brainpool/binary curves, DSS, SRP, RSA-X9.31) | `c-openssl` (`crypto` module) | The optional suite passes under `c-openssl`; stock CLI builds do not enable it. X448 has moved to the safe default. Ed448 remains optional until a stable mature Rust backend exists. |
+| c-openssl exotic crypto (Ed448, brainpool/binary curves, DSS, RSA-X9.31) | `c-openssl` (`crypto` module) | The optional suite passes under `c-openssl`; stock CLI builds do not enable it. X448 has moved to the safe default. Ed448 remains optional until a stable mature Rust backend exists. |
 | **wx** (+ `observer`/`debugger`/`et`/`reltool` GUI frontends riding it) | Optional GUI | See below. The GUI frontends ride the wx flag; the backends (`observer_backend`, `et_collector`, `reltool_server`) already auto-load and work. |
 | Native code coverage (`code:set_coverage_mode/1`, `get_coverage/2`, `reset_coverage/1`, `get_coverage_mode/0,1`) | `code` module | OTP's capability predicate is `code:coverage_support/0`, true only in a `BEAMASM` build (`erts/emulator/beam/erl_bif_coverage.c`). DREAM answers `false` and raises `badarg` from every other coverage function, which is what OTP's `code.erl` documents for a runtime without coverage; the `cover` module then uses its own instrumentation and matches pinned OTP live. Native `function`, `function_counters`, `line`, and `line_counters` modes remain unimplemented. |
 
@@ -330,6 +330,7 @@ a blocker (many teams use `observer_cli`, a pure-Erlang TUI that auto-loads).
 | Item | Area | Reason (verified) |
 |---|---|---|
 | SLH-DSA | `crypto` | A crate exists, but no mature, audited stable safe-Rust backend currently meets DREAM's security-primitive bar. Re-evaluate on backend maturity, not merely publication. |
+| SRP (`srp_value_B_nif/5`, `srp_user_secret_nif/7`, `srp_host_secret_nif/5`) | `crypto` | Private SRP NIF leaves remain unimplemented in both default and `c-openssl` builds; `crypto:supports/0,1` omits SRP until end-to-end leaves land. |
 | Argon2 direct-MFA raw versions other than 16/19 | `password` feature | The reference C NIF accepts any `u32` version; RustCrypto Argon2 models versions 16 and 19. DREAM is exact for those and the package wrapper normalizes to 19. |
 | Exact numeric value of large-map `erts_internal:map_next/3` paths | `maps` / `erts_internal` | Large-map paths decode packed child indices against DREAM's canonical routing-hash trie. Negative Small paths use their unsigned immediate payload; negative boxed paths raise `badarg`. OTP's private hash bits and raw numeric path sequence are not portable between VM implementations. Public `maps` iterators round-trip their own paths; hand-authored paths can select different associations or fail against different trie geometry. See [OTP implementation differences](otp-implementation-differences.md) for map iteration guarantees. |
 | Backward (N-1) OTP stdlib selection | Release policy | Post-1.0, and about running against older OTP, not a current-pinned-parity gap. |
@@ -603,6 +604,16 @@ result OTP actually returns.
   `dream_native_call_trace_and_profile_diff`.
 
 - Match-variable rewriting preserves canonical map invariants and rejects duplicate normalized keys. Ordinary conditional whole-source rewriting is supported for table and trace match specifications. Pinned OTP can additionally preserve duplicate keys when distinct source atoms normalize to the same numbered label: under head `'$25'`, a constant map with keys `'$0'` and `'$4294967296'` retains size 2 and both `'$0'` entries in its list and ETF representation. DREAM's canonical builder detects the collision and refuses compilation rather than silently collapsing entries or producing a malformed map with duplicate keys, intentionally preserving canonical map invariants.
+
+- `zstd:get_frame_header/1` rejects incomplete frame headers instead of reading
+  uninitialized C stack memory. In pinned OTP 29.1.2
+  (`erts/emulator/nifs/common/zstd_nif.c`), `get_frame_header_nif` checks only
+  `ZSTD_isError(res)` and ignores positive `res > 0` return codes from
+  `ZSTD_getFrameHeader` (which indicate more input bytes are needed), so inputs
+  such as `<<>>` or `<<40,181,47,253>>` return `{ok, Map}` populated from
+  uninitialized stack `ZSTD_frameHeader` storage. DREAM intentionally rejects
+  incomplete headers (`code > 0`) with `{error, <<"Src size is incorrect">>}`
+  and leaves valid complete headers matching OTP.
 
 ### Open work and follow-ons
 

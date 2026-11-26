@@ -131,7 +131,7 @@ accept queue.
 
 | Module | Status | Notes |
 | ------ | ------ | ----- |
-| `crypto` | partial/faithful | The broad safe-Rust surface covers hashes, MACs, PBKDF2, ciphers/AEAD, common key agreement/signatures, ML-KEM/ML-DSA, X448, random values, OTP wrapper error taxonomy, signed key integers, and advertised metadata. Ed448, brainpool/binary curves, DSS, SRP, and RSA-X9.31 work only under the default-off `c-openssl` feature; stock CLI builds do not enable it. SLH-DSA remains backend-deferred. |
+| `crypto` | partial/faithful | The broad safe-Rust surface covers hashes, MACs, PBKDF2, ciphers/AEAD, common key agreement/signatures, ML-KEM/ML-DSA, X448, random values, OTP wrapper error taxonomy, signed key integers, and advertised metadata. Ed448, brainpool/binary curves, DSS, and RSA-X9.31 work only under the default-off `c-openssl` feature; stock CLI builds do not enable it. SLH-DSA and SRP private NIF leaves remain unimplemented. |
 | `ssl` | auto-loaded (verify) | The selected runtime executes OTP's `ssl.beam` over native inet, socket, and crypto primitives. Existing TLS evidence does not establish selected-runtime parity. Re-run the listener, handshake, callback, close, and Phoenix HTTPS differentials against pinned OTP before assigning a faithful status. |
 
 | `public_key` | auto-loaded | Real OTP `public_key` bytecode runs over selected private crypto NIF leaves. Supported algorithms and certificate operations are bounded by the crypto matrix; there is no native `public_key` shadow. |

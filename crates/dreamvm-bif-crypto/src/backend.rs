@@ -21,8 +21,7 @@
 //! Shared algorithm entry points are present in every build. The `imp`
 //! submodule (and all `openssl` references) exist only under
 //! `#[cfg(feature = "c-openssl")]`; shared shims collapse to `notsup` /
-//! `Ok(None)` stubs without it. SRP's whole public surface is feature-gated so
-//! its backend leaves only exist in the OpenSSL build.
+//! `Ok(None)` stubs without it.
 //!
 //! ## What it backs (feature on)
 //!
@@ -31,7 +30,6 @@
 //! - RSA X9.31 signatures.
 //! - Ed448 sign / verify.
 //! - DSS/DSA sign / verify.
-//! - SRP-3, SRP-6, and SRP-6a key generation and agreement.
 //!
 //! ## What it does not back
 //!
