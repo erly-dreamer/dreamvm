@@ -142,6 +142,7 @@ fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> V
         dcl_recovery: None,
     }
     .current_state()
+    .expect("dcl_recovery is None")
 }
 
 fn small_atom(name: &str) -> Term {
@@ -424,6 +425,7 @@ fn oracle_matches_every_fixture() {
                 // sorting the hex strings on both sides.
                 let our_hex: Vec<String> = view
                     .current_state()
+                    .unwrap_or_else(|e| panic!("{fixture}/{table}: current_state failed: {e}"))
                     .iter()
                     .map(|t| hex(&erly_etf::encode_with_prefix(t)))
                     .collect();

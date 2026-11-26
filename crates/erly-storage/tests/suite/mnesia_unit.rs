@@ -511,3 +511,86 @@ fn directory_state_latest_log_not_in_table_logs() {
         "LATEST.LOG must not appear in table_logs"
     );
 }
+
+#[test]
+fn decision_tab_log_is_not_reported_in_table_logs() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mnesia/disc-copies-typical");
+    let dir = erly_storage::mnesia::open(&path).expect("opens");
+    let state = dir.state();
+    assert!(
+        !state.legacy_decision_log_present,
+        "DECISION_TAB.LOG is not a legacy DECISION.LOG"
+    );
+    assert!(
+        !state
+            .table_logs
+            .iter()
+            .any(|p| p.ends_with("DECISION_TAB.LOG")),
+        "DECISION_TAB.LOG must not appear in table_logs: {:?}",
+        state.table_logs
+    );
+}
+
+#[test]
+fn open_resolves_relative_root_to_absolute_path() {
+    let abs_fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mnesia/disc-copies-typical");
+    let cwd = std::env::current_dir().expect("cwd");
+    // Construct a relative path if cwd is an ancestor of abs_fixture, else skip.
+    if let Ok(rel) = abs_fixture.strip_prefix(&cwd) {
+        let dir = erly_storage::mnesia::open(rel).expect("opens relative path");
+        assert!(
+            dir.root().is_absolute(),
+            "root must be resolved to absolute at open time: {:?}",
+            dir.root()
+        );
+    } else {
+        let dir = erly_storage::mnesia::open(&abs_fixture).expect("opens");
+        assert!(dir.root().is_absolute());
+    }
+}
+
+#[test]
+fn non_not_found_io_errors_are_not_classified_as_missing_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // 1. Passing a regular file as the directory root causes ENOTDIR when reading schema.DAT.
+    let file_as_dir = tmp.path().join("not_a_dir");
+    std::fs::write(&file_as_dir, b"hello").expect("write file");
+    let err = erly_storage::mnesia::open(&file_as_dir).unwrap_err();
+    assert!(
+        matches!(err, MnesiaError::Io { .. }),
+        "expected Io error (not SchemaMissing) when root is a file, got: {err:?}"
+    );
+
+    // 2. A directory named `accounts.DCL` causes Io in dcl_recovery, not None.
+    let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mnesia/disc-copies-typical");
+    let copy_root = tmp.path().join("mnesia_copy");
+    std::fs::create_dir(&copy_root).expect("mkdir");
+    std::fs::copy(src.join("schema.DAT"), copy_root.join("schema.DAT")).expect("copy schema");
+    std::fs::copy(src.join("accounts.DCD"), copy_root.join("accounts.DCD")).expect("copy dcd");
+    std::fs::create_dir(copy_root.join("accounts.DCL")).expect("mkdir accounts.DCL");
+
+    let dir = erly_storage::mnesia::open(&copy_root).expect("opens");
+    let accounts: Atom = "accounts".parse().unwrap();
+    let view = dir
+        .read_table(&accounts)
+        .expect("reads DCD despite bad DCL");
+    match &view {
+        TableView::DiscCopies { dcl_recovery, .. } => {
+            let rec = dcl_recovery
+                .as_ref()
+                .expect("dcl_recovery must be Some(Io)");
+            assert!(
+                matches!(rec.as_ref(), MnesiaError::Io { .. }),
+                "expected Io in dcl_recovery, got: {rec:?}"
+            );
+        }
+        other => panic!("expected DiscCopies, got {other:?}"),
+    }
+    assert!(
+        view.current_state().is_err(),
+        "current_state must surface dcl_recovery error instead of returning incomplete snapshot"
+    );
+}

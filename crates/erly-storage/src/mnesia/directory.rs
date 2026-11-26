@@ -2,13 +2,14 @@
 //! [`std::fs`], parses the schema, classifies tables, and surfaces
 //! a per-table reader.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::dets::DetsObject;
-use erly_etf::{BigInt, Sign, Term};
+use erly_etf::{BigInt, Sign, Term, term_to_i64};
 use erly_symbols::Atom;
 
 use crate::mnesia::cstruct::{Cstruct, Schema, Storage, TableType};
@@ -71,11 +72,9 @@ impl MnesiaDirectory {
 
     fn read_disc_copies(&self, cstruct: &Cstruct) -> Result<TableView, MnesiaError> {
         let dcd_path = self.root.join(format!("{}.DCD", cstruct.name));
-        let records = if dcd_path.exists() {
-            let bytes = read_file(&dcd_path)?;
-            parse_dcd_for(&bytes, &cstruct.name)?
-        } else {
-            Vec::new()
+        let records = match read_optional_file(&dcd_path)? {
+            Some(bytes) => parse_dcd_for(&bytes, &cstruct.name)?,
+            None => Vec::new(),
         };
 
         // OTP's dcd2ets/2 (mnesia_log.erl:942-994) loads the DCD into
@@ -86,13 +85,13 @@ impl MnesiaDirectory {
         // DCL read/parse failure surfaces as a typed value in
         // `dcl_recovery` rather than discarding the DCD `records`.
         let dcl_path = self.root.join(format!("{}.DCL", cstruct.name));
-        let (ops, dcl_recovery) = if dcl_path.exists() {
-            match read_file(&dcl_path).and_then(|bytes| parse_dcl_for(&bytes, &cstruct.name)) {
+        let (ops, dcl_recovery) = match read_optional_file(&dcl_path) {
+            Ok(Some(bytes)) => match parse_dcl_for(&bytes, &cstruct.name) {
                 Ok(ops) => (ops, None),
                 Err(err) => (Vec::new(), Some(Box::new(err))),
-            }
-        } else {
-            (Vec::new(), None)
+            },
+            Ok(None) => (Vec::new(), None),
+            Err(err) => (Vec::new(), Some(Box::new(err))),
         };
 
         Ok(TableView::DiscCopies {
@@ -105,11 +104,9 @@ impl MnesiaDirectory {
 
     fn read_disc_only(&self, cstruct: &Cstruct) -> Result<TableView, MnesiaError> {
         let dat_path = self.root.join(format!("{}.DAT", cstruct.name));
-        let objects = if dat_path.exists() {
-            let bytes = read_file(&dat_path)?;
-            parse_disc_only_for(&bytes, &cstruct.name)?
-        } else {
-            Vec::new()
+        let objects = match read_optional_file(&dat_path)? {
+            Some(bytes) => parse_disc_only_for(&bytes, &cstruct.name)?,
+            None => Vec::new(),
         };
         Ok(TableView::DiscOnlyCopies { objects })
     }
@@ -125,8 +122,8 @@ pub struct DirectoryState {
     pub staging_files: Vec<PathBuf>,
     pub legacy_decision_log_present: bool,
     /// Table-specific `.LOG` files (i.e. `<tab>.LOG` produced by
-    /// `mnesia_lib:tab2log/1`). Does not include `LATEST.LOG` or
-    /// `PREVIOUS.LOG`, which are surfaced in their own flags.
+    /// `mnesia_lib:tab2log/1`). Excludes global logs (`LATEST.LOG`,
+    /// `PREVIOUS.LOG`, `DECISION_TAB.LOG`).
     /// OTP lists `.LOG` as a standard real suffix alongside `.DAT`,
     /// `.BUP`, `.DCL`, `.DCD` in `mnesia_schema:real_suffixes/1`
     /// (mnesia_schema.erl:3097).
@@ -198,8 +195,11 @@ impl TableView {
     /// integer `1` and the float `1.0` are one key -- a write of `1.0`
     /// replaces the record stored under `1`, and a delete of `1` removes
     /// a record stored under `1.0` -- while in a `set` or `bag` they are
-    /// two independent keys. Whole *objects* (`delete_object`, and the
-    /// `bag` write dedup) are compared with `=:=` in every table type.
+    /// two independent keys. For whole objects, `bag` write deduplication
+    /// compares records with `=:=`, whereas `delete_object` applies OTP's
+    /// `ets:match_delete/2` pattern matching (supporting map subset
+    /// patterns, wildcards `'_` / `'$0'` / `'$1'`..., and improper list
+    /// tails alongside `=:=` for concrete subterms).
     ///
     /// `disc_only_copies` returns the stored objects directly (a DETS
     /// table has no DCL, so the objects are already the committed
@@ -212,19 +212,31 @@ impl TableView {
     /// Erlang standard term order, via the canonical
     /// `erly_etf::compare_terms` comparator (oracle-backed against OTP
     /// 29), matching mnesia's ordered-set traversal order.
-    pub fn current_state(&self) -> Vec<Term> {
+    ///
+    /// # Errors
+    ///
+    /// For [`TableView::DiscCopies`], returns `Err(err)` when `dcl_recovery`
+    /// recorded a `.DCL` read or parse failure, rather than silently returning
+    /// an incomplete DCD-only snapshot. Best-effort callers can still inspect
+    /// the raw `records` field directly on the variant.
+    pub fn current_state(&self) -> Result<Vec<Term>, &MnesiaError> {
         match self {
             TableView::DiscCopies {
                 table_type,
                 records,
                 ops,
-                ..
-            } => fold_disc_copies(*table_type, records, ops),
-            TableView::DiscOnlyCopies { objects } => objects
+                dcl_recovery,
+            } => {
+                if let Some(err) = dcl_recovery {
+                    return Err(err);
+                }
+                Ok(fold_disc_copies(*table_type, records, ops))
+            }
+            TableView::DiscOnlyCopies { objects } => Ok(objects
                 .iter()
                 .map(|object| object.object().clone())
-                .collect(),
-            TableView::RamCopies | TableView::External { .. } => Vec::new(),
+                .collect()),
+            TableView::RamCopies | TableView::External { .. } => Ok(Vec::new()),
         }
     }
 }
@@ -237,6 +249,12 @@ fn record_key(record: &Term) -> &Term {
         Term::Tuple(fields) if fields.len() >= 2 => &fields[1],
         _ => record,
     }
+}
+
+/// Erlang exact term equality (`=:=`), independent of map wire pair order
+/// or non-canonical integer tags.
+fn exact_eq(left: &Term, right: &Term) -> bool {
+    erly_etf::compare_terms_exact(left, right) == Ordering::Equal
 }
 
 /// Two keys are the same key, under the equality OTP selects for
@@ -257,17 +275,39 @@ fn record_key(record: &Term) -> &Term {
 /// (`==`). So in an `ordered_set` the integer `1` and the float `1.0` are
 /// one key -- writing `1.0` over `1` replaces the row, and deleting `1`
 /// removes a row stored under `1.0` -- while in a `set` or `bag` they are
-/// two distinct keys. `==` is exactly the relation
-/// [`erly_etf::compare_terms`] reports as [`Ordering::Equal`], which is
-/// also the comparator the `ordered_set` traversal sort uses, so key
-/// identity and key order stay consistent.
-///
-/// Whole *objects* are compared with `=:=` in every table type (see
-/// [`ReplayTable::remove_object`]); this split governs keys only.
+/// two distinct keys. `==` is [`erly_etf::compare_terms`] and `=:=` is
+/// [`erly_etf::compare_terms_exact`], so key identity stays representation-
+/// independent (for example, map keys with different wire pair order).
 fn same_key(table_type: TableType, left: &Term, right: &Term) -> bool {
     match table_type {
         TableType::OrderedSet => erly_etf::compare_terms(left, right) == Ordering::Equal,
-        TableType::Set | TableType::Bag => left == right,
+        TableType::Set | TableType::Bag => exact_eq(left, right),
+    }
+}
+
+/// A `set` / `bag` key, ordered (and identified) by Erlang exact equality
+/// (`=:=` via [`erly_etf::compare_terms_exact`]) rather than structural
+/// `Term` equality.
+#[derive(Debug, Clone)]
+struct ExactKey(Term);
+
+impl PartialEq for ExactKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ExactKey {}
+
+impl PartialOrd for ExactKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ExactKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        erly_etf::compare_terms_exact(&self.0, &other.0)
     }
 }
 
@@ -305,34 +345,23 @@ impl Ord for OrderedKey {
 /// Slot index keyed by mnesia's fixed key position, under the key equality
 /// its table type selects (see [`same_key`]).
 ///
-/// `set` / `bag` keep the O(1) hash index -- their `=:=` key equality is
-/// exactly `Term`'s structural `Eq` / `Hash`. `ordered_set` needs `==`,
-/// which no `Hash` impl can express (`1` and `1.0` are one key but hash
-/// differently, and the same holds inside compound keys -- `{1}` and
-/// `{1.0}` compare equal too), so it indexes into a [`BTreeMap`] ordered
-/// by [`OrderedKey`]. Each entry owns one representative key term for its
-/// equivalence class.
-///
-/// The `Comparing` lookups clone the probe key. Borrowed [`BTreeMap`]
-/// lookup needs `OrderedKey: Borrow<Q>` with `Q: Ord`, and the only `Q`
-/// on offer is `Term`, whose own `Ord` is the structural one this index
-/// exists to override -- the borrowed search would take the wrong
-/// branches. A `#[repr(transparent)]` view type would need `unsafe`,
-/// which the workspace forbids. One key clone per op is the price, and it
-/// falls only on `ordered_set`; the `set` / `bag` hash path is unchanged.
+/// Both `Matching` (`set`/`bag`, ordered by `=:=`) and `Comparing`
+/// (`ordered_set`, ordered by `==`) index into a [`BTreeMap`] backed by the
+/// corresponding [`erly_etf`] comparator so key identity and lookup never depend
+/// on map pair wire order or non-canonical integer tags.
 #[derive(Debug)]
 enum KeyIndex {
     /// `set` / `bag`: keys identified with `=:=`.
-    Matching(HashMap<Term, BTreeSet<usize>>),
+    Matching(BTreeMap<ExactKey, BTreeSet<usize>>),
     /// `ordered_set`: keys identified with `==`.
     Comparing(BTreeMap<OrderedKey, BTreeSet<usize>>),
 }
 
 impl KeyIndex {
-    fn with_capacity(table_type: TableType, capacity: usize) -> Self {
+    fn new(table_type: TableType) -> Self {
         match table_type {
             TableType::OrderedSet => Self::Comparing(BTreeMap::new()),
-            TableType::Set | TableType::Bag => Self::Matching(HashMap::with_capacity(capacity)),
+            TableType::Set | TableType::Bag => Self::Matching(BTreeMap::new()),
         }
     }
 
@@ -353,10 +382,10 @@ impl KeyIndex {
     fn insert(&mut self, key: &Term, slot: usize) {
         match self {
             Self::Matching(map) => {
-                if let Some(indices) = map.get_mut(key) {
+                if let Some(indices) = map.get_mut(&ExactKey(key.clone())) {
                     indices.insert(slot);
                 } else {
-                    map.insert(key.clone(), BTreeSet::from([slot]));
+                    map.insert(ExactKey(key.clone()), BTreeSet::from([slot]));
                 }
             }
             Self::Comparing(map) => {
@@ -374,21 +403,21 @@ impl KeyIndex {
 
     fn get(&self, key: &Term) -> Option<&BTreeSet<usize>> {
         match self {
-            Self::Matching(map) => map.get(key),
+            Self::Matching(map) => map.get(&ExactKey(key.clone())),
             Self::Comparing(map) => map.get(&OrderedKey(key.clone())),
         }
     }
 
     fn get_mut(&mut self, key: &Term) -> Option<&mut BTreeSet<usize>> {
         match self {
-            Self::Matching(map) => map.get_mut(key),
+            Self::Matching(map) => map.get_mut(&ExactKey(key.clone())),
             Self::Comparing(map) => map.get_mut(&OrderedKey(key.clone())),
         }
     }
 
     fn remove(&mut self, key: &Term) -> Option<BTreeSet<usize>> {
         match self {
-            Self::Matching(map) => map.remove(key),
+            Self::Matching(map) => map.remove(&ExactKey(key.clone())),
             Self::Comparing(map) => map.remove(&OrderedKey(key.clone())),
         }
     }
@@ -397,7 +426,9 @@ impl KeyIndex {
     /// slots so a caller that puts survivors back does not re-clone a key.
     fn remove_entry(&mut self, key: &Term) -> Option<(Term, BTreeSet<usize>)> {
         match self {
-            Self::Matching(map) => map.remove_entry(key),
+            Self::Matching(map) => map
+                .remove_entry(&ExactKey(key.clone()))
+                .map(|(owned, indices)| (owned.0, indices)),
             Self::Comparing(map) => map
                 .remove_entry(&OrderedKey(key.clone()))
                 .map(|(owned, indices)| (owned.0, indices)),
@@ -408,7 +439,7 @@ impl KeyIndex {
     fn reinsert(&mut self, key: Term, slots: BTreeSet<usize>) {
         match self {
             Self::Matching(map) => {
-                map.insert(key, slots);
+                map.insert(ExactKey(key), slots);
             }
             Self::Comparing(map) => {
                 map.insert(OrderedKey(key), slots);
@@ -426,7 +457,7 @@ impl KeyIndex {
     #[cfg(test)]
     fn entries(&self) -> Box<dyn Iterator<Item = (&Term, &BTreeSet<usize>)> + '_> {
         match self {
-            Self::Matching(map) => Box::new(map.iter()),
+            Self::Matching(map) => Box::new(map.iter().map(|(key, slots)| (&key.0, slots))),
             Self::Comparing(map) => Box::new(map.iter().map(|(key, slots)| (&key.0, slots))),
         }
     }
@@ -449,7 +480,7 @@ impl ReplayTable {
     fn from_records(table_type: TableType, records: &[Term]) -> Self {
         let mut table = Self {
             slots: Vec::with_capacity(records.len()),
-            by_key: KeyIndex::with_capacity(table_type, records.len()),
+            by_key: KeyIndex::new(table_type),
         };
         for record in records {
             table.append(record.clone());
@@ -511,32 +542,67 @@ impl ReplayTable {
         }
     }
 
-    /// Remove every record `=:=` to `object`.
-    ///
-    /// Objects are compared structurally in *every* table type: OTP's
-    /// `delete_object/2` matches a whole object with `=:=` regardless of
-    /// the table's key equality, so an `ordered_set` holding `{t, 3.0, x}`
-    /// is untouched by `delete_object({t, 3, x})` even though the keys
-    /// compare equal (probed against OTP 29; pinned by the
-    /// `ordered-set-numeric-keys` oracle fixture). Only the *candidate
-    /// lookup* honours the table's key equality -- an `=:=` object
-    /// necessarily has an `=:=` key, but the index entry it lives under may
-    /// be named by a numerically-equal representative.
-    fn remove_object(&mut self, object: &Term) {
-        let key = record_key(object);
-        let Some((owned_key, indices)) = self.by_key.remove_entry(key) else {
-            return;
+    /// Returns `true` if a live slot holds an object `=:=` to `object`.
+    fn contains_exact_object(&self, object: &Term) -> bool {
+        let Some(indices) = self.by_key.get(record_key(object)) else {
+            return false;
         };
-        let mut survivors = BTreeSet::new();
-        for slot in indices {
-            if self.slots[slot].as_ref() == Some(object) {
-                self.slots[slot] = None;
-            } else {
-                survivors.insert(slot);
+        indices.iter().any(|&slot| {
+            self.slots[slot]
+                .as_ref()
+                .is_some_and(|rec| exact_eq(rec, object))
+        })
+    }
+
+    /// Remove every record matched by `pattern` under OTP's `ets:match_delete`
+    /// semantics (`mnesia_log.erl:1008-1010`).
+    ///
+    /// When the key slot is concrete (contains no map and no match variable),
+    /// candidate lookup restricts to the matching key bucket in `by_key`;
+    /// when the key slot itself contains a map or match variable, scans live
+    /// slots and removes matching entries from `by_key`.
+    fn delete_object_matching(&mut self, pattern: &Term) {
+        let key = record_key(pattern);
+        if matches!(pattern, Term::Tuple(fields) if fields.len() >= 2) && !key_needs_scan(key) {
+            let Some((owned_key, indices)) = self.by_key.remove_entry(key) else {
+                return;
+            };
+            let mut survivors = BTreeSet::new();
+            for slot in indices {
+                if self.slots[slot]
+                    .as_ref()
+                    .is_some_and(|rec| match_delete_matches(pattern, rec))
+                {
+                    self.slots[slot] = None;
+                } else {
+                    survivors.insert(slot);
+                }
             }
+            if !survivors.is_empty() {
+                self.by_key.reinsert(owned_key, survivors);
+            }
+            return;
         }
-        if !survivors.is_empty() {
-            self.by_key.reinsert(owned_key, survivors);
+
+        for slot in 0..self.slots.len() {
+            let matched = self.slots[slot]
+                .as_ref()
+                .is_some_and(|rec| match_delete_matches(pattern, rec));
+            if matched {
+                let removed = self.slots[slot].take().expect("slot was live");
+                let removed_key = record_key(&removed);
+                let empty = {
+                    let indices = self
+                        .by_key
+                        .get_mut(removed_key)
+                        .expect("live slot has a key index");
+                    indices.remove(&slot);
+                    indices.is_empty()
+                };
+                if empty {
+                    self.by_key.remove(removed_key);
+                }
+            }
         }
     }
 
@@ -602,18 +668,19 @@ fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> V
                     }
                 }
                 TableType::Bag => {
-                    // Dedup an identical object, then append. Distinct
-                    // objects sharing the key coexist.
-                    working.remove_object(value);
-                    working.append(value.clone());
+                    // OTP's ets:insert on a bag ignores an identical (=:=)
+                    // existing object, preserving first-seen slot order.
+                    if !working.contains_exact_object(value) {
+                        working.append(value.clone());
+                    }
                 }
             },
             DclOp::Delete { key, .. } => {
                 working.remove_key(key);
             }
             DclOp::DeleteObject { value, .. } => {
-                // mnesia `delete_object` removes the matching object.
-                working.remove_object(value);
+                // mnesia `delete_object` replays via `ets:match_delete/2`.
+                working.delete_object_matching(value);
             }
             DclOp::ClearTable { .. } => {
                 working.clear();
@@ -641,17 +708,12 @@ fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> V
 }
 
 /// Apply an `update_counter` op, mirroring OTP's
-/// `mnesia_tm:do_update_op/3` (`mnesia_tm.erl:1910-1928`): a mnesia
+/// `mnesia_log.erl:1011-1024` / `mnesia_tm:do_update_op/3`: a mnesia
 /// counter record is `{RecName, Key, Integer}` with the counter at
-/// element 3. When the record exists the counter is incremented (the
-/// result asserted non-negative, so a would-be-negative result clamps
-/// to 0); when it is absent -- or is not a counter-shaped record, so
-/// OTP's `ets:update_counter` would throw -- mnesia inserts
-/// `{RecName, Key, max(Incr, 0)}`.
-///
-/// Counter arithmetic is done in `i64`; mnesia counters are ETS
-/// counters bounded to the native integer range, and the DCL decoder
-/// already rejects bignum increments (`dcl.rs`).
+/// element 3. When the existing record updates to a non-negative `i64`,
+/// field 3 is updated in place; when the key is absent, the existing record
+/// is not counter-shaped, or the updated value would be negative, mnesia
+/// replaces the record with `{RecName, Key, max(Incr, 0)}`.
 fn apply_update_counter(working: &mut ReplayTable, key: &Term, record_name: &Atom, increment: i64) {
     let existing =
         working
@@ -664,17 +726,25 @@ fn apply_update_counter(working: &mut ReplayTable, key: &Term, record_name: &Ato
             });
     match existing {
         Some((slot, cur)) => {
-            let next = cur.saturating_add(increment).max(0);
-            if let Some(Term::Tuple(fields)) = &mut working.slots[slot] {
-                fields[2] = i64_to_term(next);
+            let next = cur.saturating_add(increment);
+            if next >= 0 {
+                if let Some(Term::Tuple(fields)) = &mut working.slots[slot] {
+                    fields[2] = i64_to_term(next);
+                }
+            } else {
+                let fallback = Term::Tuple(vec![
+                    Term::Atom(record_name.clone()),
+                    key.clone(),
+                    i64_to_term(increment.max(0)),
+                ]);
+                working.replace(slot, fallback);
             }
         }
         None => {
             // Absent key (or non-counter record at the key): OTP's
-            // ets:update_counter throws and mnesia db_puts the initial
-            // record, which for a set replaces any prior record there.
+            // ets:update_counter throws and mnesia inserts `{RecName, Key, max(Incr, 0)}`.
             working.remove_key(key);
-            let initial = if increment < 0 { 0 } else { increment };
+            let initial = increment.max(0);
             working.append(Term::Tuple(vec![
                 Term::Atom(record_name.clone()),
                 key.clone(),
@@ -684,32 +754,125 @@ fn apply_update_counter(working: &mut ReplayTable, key: &Term, record_name: &Ato
     }
 }
 
-/// Read an integer term as `i64`. `None` for non-integer terms and for
-/// bignums outside the `i64` range (neither occurs for a real mnesia
-/// counter element).
-fn term_to_i64(term: &Term) -> Option<i64> {
-    match term {
-        Term::SmallInteger(n) => Some(i64::from(*n)),
-        Term::Integer(n) => Some(i64::from(*n)),
-        Term::BigInt(b) => bigint_to_i64(b),
-        _ => None,
+fn is_dollar_var(name: &str) -> bool {
+    let Some(digits) = name.strip_prefix('$') else {
+        return false;
+    };
+    match digits.as_bytes() {
+        [] => false,
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(|b| b.is_ascii_digit()),
+        _ => false,
     }
 }
 
-fn bigint_to_i64(b: &BigInt) -> Option<i64> {
-    // 7 base-256 digits = 56 bits, always fits i64 without touching the
-    // sign bit; wider magnitudes are rejected rather than truncated.
-    if b.digits.len() > 7 {
-        return None;
+fn key_needs_scan(term: &Term) -> bool {
+    let mut stack = vec![term];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Term::Map(_) => return true,
+            Term::Atom(a) if a.as_str() == "_" || is_dollar_var(a.as_str()) => return true,
+            Term::Tuple(fields) => stack.extend(fields.iter()),
+            Term::List { elements, tail } => {
+                stack.extend(elements.iter());
+                stack.push(tail);
+            }
+            _ => {}
+        }
     }
-    let mut mag: i64 = 0;
-    for (i, &d) in b.digits.iter().enumerate() {
-        mag += i64::from(d) << (8 * i);
+    false
+}
+
+fn match_delete_matches<'a>(pattern: &'a Term, target: &'a Term) -> bool {
+    let mut stack: Vec<(&'a Term, Cow<'a, Term>)> = vec![(pattern, Cow::Borrowed(target))];
+    let mut bindings: Vec<(&'a str, Cow<'a, Term>)> = Vec::new();
+    while let Some((pat, tgt)) = stack.pop() {
+        match pat {
+            Term::Atom(a) if a.as_str() == "_" => {}
+            Term::Atom(a) if is_dollar_var(a.as_str()) => {
+                let name = a.as_str();
+                if let Some((_, bound)) = bindings.iter().find(|(n, _)| *n == name) {
+                    if !exact_eq(bound.as_ref(), tgt.as_ref()) {
+                        return false;
+                    }
+                } else {
+                    bindings.push((name, tgt));
+                }
+            }
+            Term::Tuple(p_fields) => {
+                let Cow::Borrowed(Term::Tuple(t_fields)) = tgt else {
+                    return false;
+                };
+                if p_fields.len() != t_fields.len() {
+                    return false;
+                }
+                for (p, t) in p_fields.iter().zip(t_fields.iter()).rev() {
+                    stack.push((p, Cow::Borrowed(t)));
+                }
+            }
+            Term::List { .. } => {
+                let Cow::Borrowed(mut t_cur) = tgt else {
+                    return false;
+                };
+                if !matches!(t_cur, Term::List { .. }) {
+                    return false;
+                }
+                let mut p_elems: Vec<&Term> = Vec::new();
+                let mut p_cur = pat;
+                while let Term::List { elements, tail } = p_cur {
+                    p_elems.extend(elements.iter());
+                    p_cur = tail;
+                }
+                let mut t_elems: Vec<&Term> = Vec::new();
+                while let Term::List { elements, tail } = t_cur {
+                    t_elems.extend(elements.iter());
+                    t_cur = tail;
+                }
+                if t_elems.len() < p_elems.len() {
+                    return false;
+                }
+                if t_elems.len() == p_elems.len() {
+                    stack.push((p_cur, Cow::Borrowed(t_cur)));
+                } else {
+                    match p_cur {
+                        Term::Atom(a) if a.as_str() == "_" => {}
+                        Term::Atom(a) if is_dollar_var(a.as_str()) => {
+                            let rest_tail = Term::List {
+                                elements: t_elems[p_elems.len()..]
+                                    .iter()
+                                    .copied()
+                                    .cloned()
+                                    .collect(),
+                                tail: Box::new(t_cur.clone()),
+                            };
+                            stack.push((p_cur, Cow::Owned(rest_tail)));
+                        }
+                        _ => return false,
+                    }
+                }
+                for (p, &t) in p_elems.into_iter().zip(&t_elems).rev() {
+                    stack.push((p, Cow::Borrowed(t)));
+                }
+            }
+            Term::Map(p_pairs) => {
+                let Cow::Borrowed(Term::Map(t_pairs)) = tgt else {
+                    return false;
+                };
+                for (pk, pv) in p_pairs.iter().rev() {
+                    let Some((_, tv)) = t_pairs.iter().find(|(tk, _)| exact_eq(pk, tk)) else {
+                        return false;
+                    };
+                    stack.push((pv, Cow::Borrowed(tv)));
+                }
+            }
+            _ => {
+                if !exact_eq(pat, tgt.as_ref()) {
+                    return false;
+                }
+            }
+        }
     }
-    Some(match b.sign {
-        Sign::Positive => mag,
-        Sign::Negative => -mag,
-    })
+    true
 }
 
 /// Encode an `i64` counter value as the narrowest integer term OTP's
@@ -747,13 +910,15 @@ fn i64_to_term(n: i64) -> Term {
 /// [`MnesiaError::Schema`] / [`MnesiaError::SchemaRowShape`] (and
 /// related cstruct errors) when the schema bytes fail to parse.
 pub fn open(path: impl AsRef<Path>) -> Result<MnesiaDirectory, MnesiaError> {
-    let root = path.as_ref().to_path_buf();
+    let raw_path = path.as_ref();
+    let root = std::path::absolute(raw_path).map_err(|source| MnesiaError::Io {
+        path: raw_path.to_path_buf(),
+        source,
+    })?;
     let schema_path = root.join("schema.DAT");
-    if !schema_path.exists() {
+    let Some(schema_bytes) = read_optional_file(&schema_path)? else {
         return Err(MnesiaError::SchemaMissing { root });
-    }
-
-    let schema_bytes = read_file(&schema_path)?;
+    };
     let schema = parse_schema(&schema_bytes)?;
     let state = scan_state(&root)?;
 
@@ -788,6 +953,9 @@ fn scan_state(root: &Path) -> Result<DirectoryState, MnesiaError> {
             "DECISION.LOG" | "PDECISION.LOG" => {
                 state.legacy_decision_log_present = true;
             }
+            // Global decision table log (`mnesia_log:decision_tab_name/0`),
+            // not a table-local `<tab>.LOG`.
+            "DECISION_TAB.LOG" => {}
             _ => {
                 if has_staging_suffix(name) {
                     state.staging_files.push(path);
@@ -818,11 +986,15 @@ fn has_staging_suffix(name: &str) -> bool {
     suffixes.iter().any(|suffix| name.ends_with(suffix))
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>, MnesiaError> {
-    fs::read(path).map_err(|source| MnesiaError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, MnesiaError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(MnesiaError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -957,16 +1129,17 @@ mod tests {
                         }
                     }
                     TableType::Bag => {
-                        // Whole-object `=:=`, in every table type.
-                        working.retain(|record| record != value);
-                        working.push(value.clone());
+                        // Whole-object `=:=`, preserving first-seen order.
+                        if !working.iter().any(|record| exact_eq(record, value)) {
+                            working.push(value.clone());
+                        }
                     }
                 },
                 DclOp::Delete { key, .. } => {
                     working.retain(|record| !same_key(table_type, record_key(record), key));
                 }
                 DclOp::DeleteObject { value, .. } => {
-                    working.retain(|record| record != value);
+                    working.retain(|record| !match_delete_matches(value, record));
                 }
                 DclOp::ClearTable { .. } => working.clear(),
                 DclOp::UpdateCounter {
@@ -1011,9 +1184,17 @@ mod tests {
             });
         match existing {
             Some((index, current)) => {
-                let next = current.saturating_add(increment).max(0);
-                if let Term::Tuple(fields) = &mut working[index] {
-                    fields[2] = i64_to_term(next);
+                let next = current.saturating_add(increment);
+                if next >= 0 {
+                    if let Term::Tuple(fields) = &mut working[index] {
+                        fields[2] = i64_to_term(next);
+                    }
+                } else {
+                    working[index] = Term::Tuple(vec![
+                        Term::Atom(record_name.clone()),
+                        key.clone(),
+                        i64_to_term(increment.max(0)),
+                    ]);
                 }
             }
             None => {
@@ -1025,5 +1206,310 @@ mod tests {
                 ]));
             }
         }
+    }
+
+    #[test]
+    fn replay_uses_order_independent_map_equality_for_set_keys_and_bag_dedup() {
+        let map_ab = Term::Map(vec![
+            (Term::Atom(atom("a")), int(1)),
+            (Term::Atom(atom("b")), int(2)),
+        ]);
+        let map_ba = Term::Map(vec![
+            (Term::Atom(atom("b")), int(2)),
+            (Term::Atom(atom("a")), int(1)),
+        ]);
+        let rec_ab = Term::Tuple(vec![Term::Atom(atom("t")), map_ab.clone(), int(10)]);
+        let rec_ba = Term::Tuple(vec![Term::Atom(atom("t")), map_ba.clone(), int(20)]);
+
+        let set_res = fold_disc_copies(
+            TableType::Set,
+            std::slice::from_ref(&rec_ab),
+            &[DclOp::Write {
+                tab: atom("t"),
+                key: map_ba.clone(),
+                value: rec_ba.clone(),
+            }],
+        );
+        assert_eq!(set_res, vec![rec_ba]);
+
+        let bag_obj_ab = Term::Tuple(vec![Term::Atom(atom("t")), int(1), map_ab]);
+        let bag_obj_ba = Term::Tuple(vec![Term::Atom(atom("t")), int(1), map_ba]);
+        let bag_res = fold_disc_copies(
+            TableType::Bag,
+            std::slice::from_ref(&bag_obj_ab),
+            &[DclOp::Write {
+                tab: atom("t"),
+                key: int(1),
+                value: bag_obj_ba,
+            }],
+        );
+        assert_eq!(bag_res, vec![bag_obj_ab]);
+    }
+
+    #[test]
+    fn replay_delete_object_matches_map_patterns_like_otp() {
+        let rec1 = Term::Tuple(vec![
+            Term::Atom(atom("t")),
+            int(1),
+            Term::Map(vec![
+                (Term::Atom(atom("a")), int(1)),
+                (Term::Atom(atom("b")), int(2)),
+            ]),
+        ]);
+        let rec2 = Term::Tuple(vec![
+            Term::Atom(atom("t")),
+            int(2),
+            Term::Map(vec![(Term::Atom(atom("a")), int(9))]),
+        ]);
+        let pat = Term::Tuple(vec![
+            Term::Atom(atom("t")),
+            int(1),
+            Term::Map(vec![(Term::Atom(atom("a")), int(1))]),
+        ]);
+        let res = fold_disc_copies(
+            TableType::Bag,
+            &[rec1, rec2.clone()],
+            &[DclOp::DeleteObject {
+                tab: atom("t"),
+                key: int(1),
+                value: pat,
+            }],
+        );
+        assert_eq!(res, vec![rec2]);
+
+        // Also when the key position itself contains a map pattern.
+        let map_key_rec = Term::Tuple(vec![
+            Term::Atom(atom("t")),
+            Term::Map(vec![
+                (Term::Atom(atom("a")), int(1)),
+                (Term::Atom(atom("b")), int(2)),
+            ]),
+            int(10),
+        ]);
+        let map_key_pat = Term::Tuple(vec![
+            Term::Atom(atom("t")),
+            Term::Map(vec![(Term::Atom(atom("a")), int(1))]),
+            int(10),
+        ]);
+        let res_map_key = fold_disc_copies(
+            TableType::Set,
+            &[map_key_rec],
+            &[DclOp::DeleteObject {
+                tab: atom("t"),
+                key: Term::Map(vec![(Term::Atom(atom("a")), int(1))]),
+                value: map_key_pat,
+            }],
+        );
+        assert!(res_map_key.is_empty());
+    }
+
+    #[test]
+    fn replay_delete_object_supports_improper_list_tails_and_literal_leading_zero_dollar_atoms() {
+        let list_123 = Term::List {
+            elements: vec![int(1), int(2), int(3)],
+            tail: Box::new(Term::Nil),
+        };
+        let list_23 = Term::List {
+            elements: vec![int(2), int(3)],
+            tail: Box::new(Term::Nil),
+        };
+
+        // `[1 | '_']` matches `[1, 2, 3]` directly and inside a map value.
+        let rec_in_map = Term::Tuple(vec![
+            Term::Atom(atom("t")),
+            int(1),
+            Term::Map(vec![
+                (Term::Atom(atom("items")), list_123.clone()),
+                (Term::Atom(atom("extra")), int(7)),
+            ]),
+        ]);
+        let pat_wildcard_tail_in_map = Term::Tuple(vec![
+            Term::Atom(atom("t")),
+            int(1),
+            Term::Map(vec![(
+                Term::Atom(atom("items")),
+                Term::List {
+                    elements: vec![int(1)],
+                    tail: Box::new(Term::Atom(atom("_"))),
+                },
+            )]),
+        ]);
+        let res = fold_disc_copies(
+            TableType::Bag,
+            std::slice::from_ref(&rec_in_map),
+            &[DclOp::DeleteObject {
+                tab: atom("t"),
+                key: int(1),
+                value: pat_wildcard_tail_in_map,
+            }],
+        );
+        assert!(res.is_empty(), "[1 | '_'] inside map value must match");
+
+        // `[1 | '$1']` binds `$1` to `[2, 3]`, rejecting `{1, [1, 2, 3]}` and matching `{[2, 3], [1, 2, 3]}`.
+        let rec_mismatch = Term::Tuple(vec![
+            Term::Atom(atom("t")),
+            int(1),
+            Term::Tuple(vec![int(1), list_123.clone()]),
+        ]);
+        let rec_match = Term::Tuple(vec![
+            Term::Atom(atom("t")),
+            int(2),
+            Term::Tuple(vec![list_23, list_123]),
+        ]);
+        let pat_var_tail = |k| {
+            Term::Tuple(vec![
+                Term::Atom(atom("t")),
+                int(k),
+                Term::Tuple(vec![
+                    Term::Atom(atom("$1")),
+                    Term::List {
+                        elements: vec![int(1)],
+                        tail: Box::new(Term::Atom(atom("$1"))),
+                    },
+                ]),
+            ])
+        };
+        let res_var_tail = fold_disc_copies(
+            TableType::Bag,
+            &[rec_mismatch.clone(), rec_match],
+            &[
+                DclOp::DeleteObject {
+                    tab: atom("t"),
+                    key: int(1),
+                    value: pat_var_tail(1),
+                },
+                DclOp::DeleteObject {
+                    tab: atom("t"),
+                    key: int(2),
+                    value: pat_var_tail(2),
+                },
+            ],
+        );
+        assert_eq!(res_var_tail, vec![rec_mismatch]);
+
+        // Leading-zero dollar atoms (`'$00'`, `'$01'`) match literally, unlike `'$0'`.
+        let lit_target = Term::Tuple(vec![Term::Atom(atom("t")), int(1), Term::Atom(atom("x"))]);
+        let lit_00 = Term::Tuple(vec![Term::Atom(atom("t")), int(1), Term::Atom(atom("$00"))]);
+        let lit_01 = Term::Tuple(vec![Term::Atom(atom("t")), int(1), Term::Atom(atom("$01"))]);
+        let res_leading_zero = fold_disc_copies(
+            TableType::Bag,
+            std::slice::from_ref(&lit_target),
+            &[
+                DclOp::DeleteObject {
+                    tab: atom("t"),
+                    key: int(1),
+                    value: lit_00.clone(),
+                },
+                DclOp::DeleteObject {
+                    tab: atom("t"),
+                    key: int(1),
+                    value: lit_01.clone(),
+                },
+            ],
+        );
+        assert_eq!(
+            res_leading_zero,
+            vec![lit_target],
+            "'$00' and '$01' must not act as match variables"
+        );
+        // Literal `'$00'` matches a stored literal `'$00'`.
+        let res_exact_00 = fold_disc_copies(
+            TableType::Bag,
+            std::slice::from_ref(&lit_00),
+            &[DclOp::DeleteObject {
+                tab: atom("t"),
+                key: int(1),
+                value: lit_00.clone(),
+            }],
+        );
+        assert!(res_exact_00.is_empty());
+    }
+
+    #[test]
+    fn replay_duplicate_bag_write_preserves_first_seen_order() {
+        let rec_a = record(1, 10);
+        let rec_b = record(2, 20);
+        let res = fold_disc_copies(
+            TableType::Bag,
+            &[rec_a.clone(), rec_b.clone()],
+            &[DclOp::Write {
+                tab: atom("t"),
+                key: key(1),
+                value: rec_a.clone(),
+            }],
+        );
+        assert_eq!(res, vec![rec_a, rec_b]);
+    }
+
+    #[test]
+    fn replay_counter_reads_eight_byte_bigint_values() {
+        let start = (1_i64 << 56) + 5;
+        let rec = Term::Tuple(vec![Term::Atom(atom("c")), int(1), i64_to_term(start)]);
+        let res = fold_disc_copies(
+            TableType::Set,
+            &[rec],
+            &[DclOp::UpdateCounter {
+                tab: atom("c"),
+                key: int(1),
+                record_name: atom("c"),
+                increment: 10,
+            }],
+        );
+        assert_eq!(
+            res,
+            vec![Term::Tuple(vec![
+                Term::Atom(atom("c")),
+                int(1),
+                i64_to_term(start + 10),
+            ])]
+        );
+    }
+
+    #[test]
+    fn replay_counter_replaces_record_when_result_is_negative() {
+        // Existing record has non-matching record name, extra field, and negative counter -10.
+        // Incrementing by +3 yields -7 < 0, so OTP replaces with {c, 1, 3}.
+        let existing = Term::Tuple(vec![
+            Term::Atom(atom("other")),
+            int(1),
+            Term::Integer(-10),
+            Term::Atom(atom("extra")),
+        ]);
+        let res_pos = fold_disc_copies(
+            TableType::Set,
+            std::slice::from_ref(&existing),
+            &[DclOp::UpdateCounter {
+                tab: atom("c"),
+                key: int(1),
+                record_name: atom("c"),
+                increment: 3,
+            }],
+        );
+        assert_eq!(
+            res_pos,
+            vec![Term::Tuple(vec![Term::Atom(atom("c")), int(1), int(3)])]
+        );
+
+        // Incrementing +3 by -10 yields -7 < 0 -> replaced with {c, 1, 0}.
+        let existing2 = Term::Tuple(vec![
+            Term::Atom(atom("other")),
+            int(1),
+            int(3),
+            Term::Atom(atom("extra")),
+        ]);
+        let res_neg = fold_disc_copies(
+            TableType::Set,
+            &[existing2],
+            &[DclOp::UpdateCounter {
+                tab: atom("c"),
+                key: int(1),
+                record_name: atom("c"),
+                increment: -10,
+            }],
+        );
+        assert_eq!(
+            res_neg,
+            vec![Term::Tuple(vec![Term::Atom(atom("c")), int(1), int(0)])]
+        );
     }
 }
