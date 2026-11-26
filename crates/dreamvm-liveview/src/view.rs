@@ -38,6 +38,10 @@ impl ViewEffects {
     ///
     /// # Errors
     /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before collecting excess payload data.
+    ///
+    /// Admission charges already applied to this value's staging budget remain
+    /// applied when an error is returned and no message is queued, so later
+    /// operations on the same `ViewEffects` share the reduced remaining budget.
     pub fn push_event(
         &mut self,
         name: impl AsRef<str>,
