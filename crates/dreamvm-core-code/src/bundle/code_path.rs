@@ -1338,17 +1338,30 @@ impl CodePath {
     /// Resolve an application's private directory from the current path.
     ///
     /// The first named path entry wins, matching code_server's name lookup.
-    /// A private directory inside an application archive keeps its virtual path.
+    /// A private directory inside an application archive keeps its virtual
+    /// path. Ordinary entries match OTP's first-hyphen heuristic; an entry
+    /// under DREAM's synthetic generated-application root namespace
+    /// additionally matches the validated identity spelled with `+` in place
+    /// of each hyphen (how [`crate::EmbeddedApplication`] names its roots).
     pub fn priv_dir(&self, application: &str) -> Option<PathBuf> {
+        let synthetic = application.replace('-', "+");
         let entry = self.dirs.iter().find(|entry| {
             let name = entry_app_name(entry);
-            if matches!(name.as_ref(), "ebin" | ".") {
+            let is_synthetic_root =
+                entry.starts_with(super::application_bundle::EMBEDDED_APP_ROOT_PREFIX);
+            let matches_identity = |candidate: &str| {
+                candidate == application || (is_synthetic_root && candidate == synthetic.as_str())
+            };
+            if name.as_ref() == "ebin" {
+                // `entry_app_name` cannot yield `.`: `Path::file_name` never
+                // returns a current-dir component, so only a bare `ebin`
+                // reaches this arm and is judged against its absolute form.
                 return std::env::current_dir()
                     .ok()
                     .map(|current| current.join(entry))
-                    .is_some_and(|absolute| entry_app_name(&absolute) == application);
+                    .is_some_and(|absolute| matches_identity(entry_app_name(&absolute).as_ref()));
             }
-            name == application
+            matches_identity(name.as_ref())
         })?;
         let mut directory = if entry.file_name() == Some(OsStr::new("ebin")) {
             entry.parent()?.to_path_buf()
@@ -1660,7 +1673,14 @@ fn bundle_supersedes(candidate: &LibraryBundle, chosen: &LibraryBundle) -> bool 
 /// `get_user_lib_dirs_1/1` filters the result to entries whose basename is
 /// `ebin`, that third fallback survives only when the bundle entry itself is a
 /// directory named `ebin`.
-fn bundle_ebin_dir(lib_dir: &Path, bundle: &LibraryBundle) -> Option<PathBuf> {
+///
+/// `cache` is shared across the expansion so an archive admitted for one
+/// bundle probe stays parsed for the next.
+fn bundle_ebin_dir(
+    lib_dir: &Path,
+    bundle: &LibraryBundle,
+    cache: &ez_archive::ArchiveCache,
+) -> Option<PathBuf> {
     let entry_path = lib_dir.join(&bundle.entry);
     let ebin = entry_path.join("ebin");
     if ebin.is_dir() {
@@ -1676,14 +1696,12 @@ fn bundle_ebin_dir(lib_dir: &Path, bundle: &LibraryBundle) -> Option<PathBuf> {
         candidates.push(archive.join(name).join("ebin"));
     }
     candidates.push(archive.join(base).join("ebin"));
-    let cache = ez_archive::ArchiveCache::default();
-    if let Some(found) = candidates
+    candidates
         .into_iter()
-        .find(|candidate| ez_archive::archive_dir_exists(&cache, candidate))
-    {
-        return Some(found);
-    }
-    (bundle.entry == OsStr::new("ebin") && entry_path.is_dir()).then_some(entry_path)
+        .find(|candidate| ez_archive::archive_dir_exists(cache, candidate))
+        .or_else(|| {
+            (bundle.entry == OsStr::new("ebin") && entry_path.is_dir()).then_some(entry_path)
+        })
 }
 
 /// Expand programmatic library directories into their `<app>/ebin` children.
@@ -1699,6 +1717,7 @@ where
     P: AsRef<Path>,
 {
     let mut out = Vec::new();
+    let archive_cache = ez_archive::ArchiveCache::default();
     for lib_dir in library_dirs {
         let lib_dir = lib_dir.as_ref();
         let Ok(read) = std::fs::read_dir(lib_dir) else {
@@ -1716,7 +1735,7 @@ where
         }
         let mut app_ebins: Vec<PathBuf> = chosen
             .values()
-            .filter_map(|bundle| bundle_ebin_dir(lib_dir, bundle))
+            .filter_map(|bundle| bundle_ebin_dir(lib_dir, bundle, &archive_cache))
             .collect();
         // Sort for deterministic ordering: read_dir order is unspecified, and
         // a stable path ordering keeps `get_path` reproducible across runs.
@@ -3130,6 +3149,25 @@ mod tests {
         assert_eq!(
             relative.priv_dir("foo"),
             Some(PathBuf::from("relative/foo-1.0/priv"))
+        );
+    }
+
+    #[test]
+    fn priv_dir_finds_generated_applications_by_their_validated_identity() {
+        // `EmbeddedApplication` roots spell identity hyphens as `+` inside the
+        // synthetic namespace, so a hyphenated identity is found by its full
+        // validated name there, while ordinary entries keep OTP's
+        // first-hyphen heuristic.
+        let generated =
+            CodePath::from_dirs([PathBuf::from("/__dream_embedded_app__/my+app-1.0.0/ebin")]);
+        assert_eq!(
+            generated.priv_dir("my-app"),
+            Some(PathBuf::from("/__dream_embedded_app__/my+app-1.0.0/priv"))
+        );
+        let ordinary = CodePath::from_dirs([PathBuf::from("/lib/kernel-10.2/ebin")]);
+        assert_eq!(
+            ordinary.priv_dir("kernel"),
+            Some(PathBuf::from("/lib/kernel-10.2/priv"))
         );
     }
 

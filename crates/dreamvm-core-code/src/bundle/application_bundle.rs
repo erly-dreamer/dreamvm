@@ -26,6 +26,12 @@ pub const MAX_APPLICATION_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum uncompressed bytes in the application's `.app` resource.
 pub const MAX_APP_RESOURCE_BYTES: usize = 1024 * 1024;
 
+/// The synthetic virtual-root namespace for generated application archives.
+/// Identity hyphens are spelled `+` inside it (see
+/// [`EmbeddedApplication::from_zip_bytes`]), so a root never collides with an
+/// ordinary OTP `<app>-<vsn>` directory entry.
+pub(crate) const EMBEDDED_APP_ROOT_PREFIX: &str = "/__dream_embedded_app__/";
+
 /// One immutable OTP application carried by an executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbeddedApplication {
@@ -136,7 +142,7 @@ impl EmbeddedApplication {
         // server reads it. The identity validator excludes '+', so replacing
         // name hyphens keeps distinct identities on distinct roots.
         let path_name = name.replace('-', "+");
-        let root: Arc<str> = format!("/__dream_embedded_app__/{path_name}-{version}").into();
+        let root: Arc<str> = format!("{EMBEDDED_APP_ROOT_PREFIX}{path_name}-{version}").into();
         Ok(Self {
             name: name.into(),
             version: version.into(),
