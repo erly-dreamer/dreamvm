@@ -1796,8 +1796,12 @@ mod clean_shutdown_tests {
         let id = Atom::known("dup");
         let p1 = live_pid(&mut substrate);
         let p2 = live_pid(&mut substrate);
-        sup.register_started_child(&mut substrate, child_spec(id.clone(), RestartType::Permanent), p1)
-            .expect("first register");
+        sup.register_started_child(
+            &mut substrate,
+            child_spec(id.clone(), RestartType::Permanent),
+            p1,
+        )
+        .expect("first register");
         // Duplicate id must be rejected at publication without installing a monitor.
         assert!(matches!(
             sup.register_started_child(
@@ -1866,7 +1870,8 @@ mod clean_shutdown_tests {
     }
 
     #[test]
-    fn set_auto_shutdown_rejects_never_with_registered_significant_child_and_in_flight_termination() {
+    fn set_auto_shutdown_rejects_never_with_registered_significant_child_and_in_flight_termination()
+    {
         let mut substrate = StubSubstrate::new("sup@stub");
         let mut sup =
             SupervisorHost::with_substrate(&mut substrate, RestartStrategy::OneForOne, 10, 60)

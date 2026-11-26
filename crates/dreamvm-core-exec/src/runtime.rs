@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dreamvm_core_actor::{
-    Actor, ActorStatus, ActorTable, AsyncActorBody, AsyncPoll, AsyncTurnCtx, ExecutionHome,
-    LocalTimerWheel, OutboundMsg, TimerToken, TurnOutcome, TurnOutcomeView, XRegFile,
-    enqueue_down_tuple, enqueue_exit_tuple,
+    Actor, ActorStatus, ActorTable, AsyncActorBody, AsyncPoll, AsyncTurnCtx, DetachedTerm,
+    ExecutionHome, LocalTimerWheel, OutboundMsg, TimerToken, TurnOutcome, TurnOutcomeView,
+    XRegFile, enqueue_down_tuple, enqueue_exit_tuple,
 };
 use dreamvm_core_code::{CodeModule, CodeServer, NUM_F_REGS};
 use dreamvm_core_heap::OriginAlloc;
@@ -337,9 +337,10 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
     }
 
     pub fn monitor(&mut self, observer_pid: RawWord, target_pid: RawWord) -> Option<u64> {
+        let noproc = self.atoms.intern("noproc");
         let (mon_ref, woke) =
             self.actors
-                .monitor_direct(observer_pid, target_pid, &mut self.timer_wheel)?;
+                .monitor_direct(observer_pid, target_pid, noproc, &mut self.timer_wheel)?;
         if woke {
             self.run_queue.push_back(observer_pid);
         }
@@ -532,9 +533,17 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
     }
 
     fn settle_exit(&mut self, pid: RawWord, fault: Option<u32>) {
-        let reason = fault.map_or(RawWord::atom(ATOM_NORMAL), |code| {
-            RawWord::small(i64::from(code))
-        });
+        let initial_reason = match fault {
+            None => DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)),
+            Some(code) => {
+                let actor = self.actors.get_mut(pid).expect("exiting actor is resident");
+                crate::cluster::extract_actor_fault_reason(actor, &self.atoms, code)
+            }
+        };
+        let is_normal = matches!(
+            initial_reason,
+            DetachedTerm::Immediate(w) if w == RawWord::atom(ATOM_NORMAL)
+        );
         let mut pending = Vec::new();
         let mut next = Some(pid);
         while let Some(pid) = next {
@@ -558,10 +567,11 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
                     continue;
                 }
                 if peer.hot.trap_exit {
-                    if enqueue_exit_tuple(peer, pid, reason, &mut self.timer_wheel) {
+                    let reason_word = initial_reason.materialize_into(&mut peer.exec.heap);
+                    if enqueue_exit_tuple(peer, pid, reason_word, &mut self.timer_wheel) {
                         self.run_queue.push_back(linked);
                     }
-                } else if let Some(code) = fault {
+                } else if !is_normal && let Some(code) = fault {
                     peer.hot.status = ActorStatus::Faulted;
                     peer.exec
                         .cold_suspended
@@ -576,9 +586,17 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
                         obs.hot.status,
                         ActorStatus::Completed | ActorStatus::Faulted
                     )
-                    && enqueue_down_tuple(obs, mon.monitor_ref, pid, reason, &mut self.timer_wheel)
                 {
-                    self.run_queue.push_back(mon.observer_pid);
+                    let reason_word = initial_reason.materialize_into(&mut obs.exec.heap);
+                    if enqueue_down_tuple(
+                        obs,
+                        mon.monitor_ref,
+                        pid,
+                        reason_word,
+                        &mut self.timer_wheel,
+                    ) {
+                        self.run_queue.push_back(mon.observer_pid);
+                    }
                 }
             }
             next = pending.pop();
@@ -698,5 +716,98 @@ mod tests {
             assert_eq!(actor.exec.cold_suspended.as_ref().unwrap().fault_code, 77);
             assert!(actor.exec.links.is_empty());
         }
+    }
+
+    #[test]
+    fn cooperative_monitor_delivers_decoded_beam_exit_reason() {
+        struct ScratchGuard(std::path::PathBuf);
+        impl Drop for ScratchGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = std::env::temp_dir().join(format!(
+            "dreamvm_coop_mon_exit_{}_{}",
+            std::process::id(),
+            dreamvm_core_actor::alloc_kernel_ref_id()
+        ));
+        std::fs::create_dir(&scratch).unwrap();
+        let _guard = ScratchGuard(scratch.clone());
+        let src_path = scratch.join("coop_exit_probe.erl");
+        std::fs::write(
+            &src_path,
+            "-module(coop_exit_probe).\n\
+             -export([die/1]).\n\
+             -compile({no_inline, [id/1]}).\n\
+             id(X) -> X.\n\
+             die(Tag) -> erlang:exit(id(Tag)).\n",
+        )
+        .unwrap();
+        let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+            .expect("pinned OTP installation required");
+        let erlc = otp.executable("erlc").expect("erlc executable");
+        let status = std::process::Command::new(erlc)
+            .args(["-o", scratch.to_str().unwrap(), src_path.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "erlc must compile coop_exit_probe.erl");
+        let beam = std::fs::read(scratch.join("coop_exit_probe.beam")).unwrap();
+        drop(_guard);
+
+        let mut runtime = SchedulerRuntime::new(SimDriver::new(0, false));
+        let boom_atom = runtime.atoms.intern("boom");
+        let loaded =
+            dreamvm_core_code::beam_loader::load_beam_module(&beam, &runtime.atoms).unwrap();
+        let entry_pc = loaded
+            .find_export(runtime.atoms.intern("die"), 1)
+            .expect("die/1 export");
+        let module = runtime.code_server.register_module(loaded);
+
+        let observer = runtime.spawn_rust_async(Box::new(Return(AsyncPoll::WaitRecv)), 64, 64);
+        let target = runtime.spawn_beam(module, RawWord::atom(boom_atom), 64, 64);
+        runtime.actors.get_mut(target).unwrap().hot.pc = entry_pc;
+
+        let regular_before = dreamvm_core_actor::alloc_kernel_ref_id();
+        let mon_ref = runtime
+            .monitor(observer, target)
+            .expect("monitor installed");
+        let regular_after = dreamvm_core_actor::alloc_kernel_ref_id();
+        assert!(regular_before < mon_ref && mon_ref < regular_after);
+
+        runtime.run_until_quiescent(1_000, 16);
+
+        let obs_actor = runtime.actors.get(observer).unwrap();
+        let down = obs_actor
+            .exec
+            .mailbox
+            .entries
+            .first()
+            .copied()
+            .expect("observer received DOWN tuple");
+        obs_actor
+            .exec
+            .heap
+            .with_turn_read(down, |read, word| {
+                assert_eq!(
+                    read.tuple_element_1based(word, 1).unwrap().as_atom(),
+                    Some(dreamvm_core_word::ATOM_DOWN)
+                );
+                let ref_w = read.tuple_element_1based(word, 2).unwrap().raw();
+                assert_eq!(
+                    dreamvm_core_actor::read_local_ref_id(&obs_actor.exec.heap, ref_w),
+                    Some(mon_ref)
+                );
+                assert_eq!(
+                    read.tuple_element_1based(word, 3).unwrap().as_atom(),
+                    Some(dreamvm_core_word::ATOM_PROCESS)
+                );
+                assert_eq!(read.tuple_element_1based(word, 4).unwrap().raw(), target);
+                assert_eq!(
+                    read.tuple_element_1based(word, 5).unwrap().as_atom(),
+                    Some(boom_atom),
+                    "DOWN reason must carry decoded BEAM exit reason `boom`, not a fault code"
+                );
+            })
+            .unwrap();
     }
 }

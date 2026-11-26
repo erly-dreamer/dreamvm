@@ -12916,7 +12916,11 @@ impl SchedulerShard {
     }
 }
 
-fn extract_actor_fault_reason(actor: &mut Actor, atoms: &AtomTable, code: u32) -> DetachedTerm {
+pub(crate) fn extract_actor_fault_reason(
+    actor: &mut Actor,
+    atoms: &AtomTable,
+    code: u32,
+) -> DetachedTerm {
     if code == FAULT_UNCAUGHT_EXCEPTION {
         let class = actor.reg(0);
         let reason = actor.reg(1);

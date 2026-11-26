@@ -881,7 +881,10 @@ impl AsyncHandle {
     pub fn call_gen_server(&self, target: RawWord, req_payload: DetachedTerm) -> PendingRequest {
         let (self_pid, external_poke) = {
             let g = self.inner.lock().unwrap();
-            (g.self_pid, g.external.as_ref().map(|side| side.poke.clone()))
+            (
+                g.self_pid,
+                g.external.as_ref().map(|side| side.poke.clone()),
+            )
         };
         let (sched_id, _, slot_idx) = self_pid.as_pid().unwrap_or((0, 1, 0));
         let cell = Arc::new(RequestCancelCell {
@@ -2541,7 +2544,10 @@ mod gen_call_from_tests {
     fn result_decoder_rejects_tuples_with_extra_fields() {
         let mut heap = RegionOwner::with_capacity(32, 0);
         let ok2 = Ok::<i64, i64>(7).encode_to_owner(&mut heap);
-        assert_eq!(decode_from_owner::<Result<i64, i64>>(&heap, ok2), Some(Ok(7)));
+        assert_eq!(
+            decode_from_owner::<Result<i64, i64>>(&heap, ok2),
+            Some(Ok(7))
+        );
 
         let bad3 = (RawWord::atom(ATOM_OK), 7_i64, 99_i64).encode_to_owner(&mut heap);
         assert_eq!(decode_from_owner::<Result<i64, i64>>(&heap, bad3), None);
@@ -2564,7 +2570,14 @@ mod gen_call_from_tests {
         let mat = det.materialize_into(&mut dst);
         let decoded = decode_from_owner::<(Vec<i64>, Vec<u8>, Vec<u8>)>(&dst, mat)
             .expect("decode compound with inline and shared binaries");
-        assert_eq!(decoded, (vec![1_i64; 10], payload_small.clone(), payload_large.clone()));
+        assert_eq!(
+            decoded,
+            (
+                vec![1_i64; 10],
+                payload_small.clone(),
+                payload_large.clone()
+            )
+        );
 
         // Direct encode into an undersized RegionOwner must grow Young rather than
         // returning a dangling overflow root.
@@ -2636,8 +2649,8 @@ mod gen_call_from_tests {
         assert_eq!((home.state.calls, home.state.infos), (0, 1));
 
         // Non-PID client in 2-element `From` must fall through to `handle_info`.
-        let bad_client = (RawWord::atom(tag_gen_call), (99_i64, 1_i64), 10_i64)
-            .encode_to_owner(&mut heap);
+        let bad_client =
+            (RawWord::atom(tag_gen_call), (99_i64, 1_i64), 10_i64).encode_to_owner(&mut heap);
         home.step_message(
             self_pid,
             bad_client,
@@ -2650,8 +2663,8 @@ mod gen_call_from_tests {
         assert_eq!((home.state.calls, home.state.infos), (0, 2));
 
         // Valid `{Pid, Tag}` enters `handle_call`.
-        let good = (RawWord::atom(tag_gen_call), (client_pid, 1_i64), 10_i64)
-            .encode_to_owner(&mut heap);
+        let good =
+            (RawWord::atom(tag_gen_call), (client_pid, 1_i64), 10_i64).encode_to_owner(&mut heap);
         home.step_message(
             self_pid,
             good,

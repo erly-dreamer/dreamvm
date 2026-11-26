@@ -32,7 +32,7 @@ use std::sync::Arc;
 use dreamvm_core_code::{CallFrame, CatchFrame, CodeModule, Opcode};
 use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
 use dreamvm_core_heap::{MinorGcStats, OriginAlloc, OverflowScratch, Processes, RegionOwner};
-use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
+use dreamvm_core_word::{ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
 
 #[cfg(feature = "native-processes")]
 pub mod genserver;
@@ -2130,22 +2130,41 @@ impl TraceStamp {
 
     /// The timestamp term on `owner`'s young heap.
     pub fn alloc(self, owner: &mut RegionOwner) -> RawWord {
-        use dreamvm_core_word::{SPACE_YOUNG, TAG_TUPLE};
-        let elems = match self {
-            Self::Monotonic(ns) => return RawWord::small(ns),
-            Self::Now(us) => vec![
-                RawWord::small(us / 1_000_000_000_000),
-                RawWord::small(us / 1_000_000 % 1_000_000),
-                RawWord::small(us % 1_000_000),
-            ],
-            Self::StrictMonotonic(ns, unique) => vec![RawWord::small(ns), RawWord::small(unique)],
-        };
-        owner.reserve_young(1 + elems.len());
-        let idx = owner.young_top;
-        owner.young[idx] = RawWord::tuple_header(elems.len());
-        owner.young[idx + 1..=idx + elems.len()].copy_from_slice(&elems);
-        owner.young_top = idx + 1 + elems.len();
-        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+        use dreamvm_core_word::{SPACE_YOUNG, TAG_BOXED, TAG_TUPLE};
+        fn alloc_i64(owner: &mut RegionOwner, val: i64) -> RawWord {
+            if let Some(w) = RawWord::try_from_i64(val) {
+                return w;
+            }
+            owner.reserve_young(2);
+            let idx = owner.young_top;
+            owner.young[idx] = RawWord::big_int_header(val < 0, 1);
+            owner.young[idx + 1] = RawWord(val.unsigned_abs());
+            owner.young_top = idx + 2;
+            RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
+        }
+        fn alloc_tuple(owner: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
+            owner.reserve_young(1 + elems.len());
+            let idx = owner.young_top;
+            owner.young[idx] = RawWord::tuple_header(elems.len());
+            owner.young[idx + 1..=idx + elems.len()].copy_from_slice(elems);
+            owner.young_top = idx + 1 + elems.len();
+            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+        }
+        match self {
+            Self::Monotonic(ns) => alloc_i64(owner, ns),
+            Self::Now(us) => {
+                let elems = [
+                    alloc_i64(owner, us / 1_000_000_000_000),
+                    alloc_i64(owner, us / 1_000_000 % 1_000_000),
+                    alloc_i64(owner, us % 1_000_000),
+                ];
+                alloc_tuple(owner, &elems)
+            }
+            Self::StrictMonotonic(ns, unique) => {
+                let elems = [alloc_i64(owner, ns), alloc_i64(owner, unique)];
+                alloc_tuple(owner, &elems)
+            }
+        }
     }
 }
 
@@ -2306,9 +2325,10 @@ impl FlushedLargeTable {
 }
 
 /// Bounded `O(1)` set of recently demonitored monitor/alias IDs whose DOWN may still be
-/// in flight, so its fold drops it. Backed
-/// exclusively by `OriginAlloc<Processes>`. Uses an inline `<= 16`-entry `Vec` for ordinary
-/// actors and promotes to a `2048`-entry FIFO + open-addressed `u64` table under sustained churn.
+/// in flight, so its fold drops it. Backed exclusively by `OriginAlloc<Processes>`.
+/// Uses a small `<= 16`-entry `Vec` for ordinary actors and promotes to a `2048`-entry
+/// FIFO + open-addressed `u64` table under sustained churn (keeping reserved table
+/// sentinel keys in `small` across promotion).
 pub struct FlushedMonitorSet {
     small: Vec<u64, OriginAlloc<Processes>>,
     large: Option<Box<FlushedLargeTable, OriginAlloc<Processes>>>,
@@ -2352,8 +2372,17 @@ impl FlushedMonitorSet {
         if self.small.len() < FLUSHED_SMALL_CAP {
             self.small.push(mon_ref);
         } else {
-            let mut tbl = FlushedLargeTable::new_from_small(&self.small);
-            self.small = Vec::new_in(OriginAlloc::new());
+            let mut reserved = Vec::new_in(OriginAlloc::<Processes>::new());
+            let mut normal = Vec::new_in(OriginAlloc::<Processes>::new());
+            for &k in &self.small {
+                if k == FLUSHED_EMPTY || k == FLUSHED_TOMB {
+                    reserved.push(k);
+                } else {
+                    normal.push(k);
+                }
+            }
+            let mut tbl = FlushedLargeTable::new_from_small(&normal);
+            self.small = reserved;
             tbl.insert(mon_ref);
             self.large = Some(tbl);
         }
@@ -2418,7 +2447,16 @@ impl ParkedBif {
     }
 
     /// Stores collected words back in [`Self::gc_roots`] order.
+    ///
+    /// Panics without modifying `self.args` or `self.roots` if `words` is
+    /// shorter than `self.args.len() + self.roots.len()`.
     pub fn write_back_roots(&mut self, words: &[RawWord]) {
+        let expected = self.args.len() + self.roots.len();
+        assert!(
+            words.len() >= expected,
+            "ParkedBif::write_back_roots expected at least {expected} words, got {}",
+            words.len()
+        );
         let (args, rest) = words.split_at(self.args.len());
         let roots = self.roots.len();
         self.args.copy_from_slice(args);
@@ -4513,7 +4551,6 @@ pub struct ActorTable {
     /// Index of each resident PID in [`Self::slots`].
     pub pid_to_slot: HashMap<u64, usize>,
     next_local_id: u32,
-    next_monitor_ref: u64,
 }
 
 impl Default for ActorTable {
@@ -4528,7 +4565,6 @@ impl ActorTable {
             slots: PagedActorSlots::new(),
             pid_to_slot: HashMap::new(),
             next_local_id: 1,
-            next_monitor_ref: 1,
         }
     }
 
@@ -4581,7 +4617,14 @@ impl ActorTable {
             return false;
         };
         let Some(&s_slot) = self.pid_to_slot.get(&from_pid.0) else {
-            // System / external sender: payload must already be immediate!
+            // System / external sender: enforce immediate-only payload when no sender heap exists
+            // so foreign heap pointers can never enter the receiver's mailbox.
+            if !matches!(
+                payload.primary_tag(),
+                dreamvm_core_word::PrimaryTag::Small | dreamvm_core_word::PrimaryTag::Imm
+            ) {
+                return false;
+            }
             if let Some(Some(receiver)) = self.slots.get_mut(r_slot)
                 && !matches!(
                     receiver.hot.status,
@@ -4629,9 +4672,12 @@ impl ActorTable {
     }
 
     /// Bidirectional link establishment via `self.slots.get_disjoint_mut([a_slot, b_slot])`.
+    /// Rejects absent or already-terminated actors (`Completed | Faulted`).
     pub fn link_direct(&mut self, pid_a: RawWord, pid_b: RawWord) -> bool {
         if pid_a == pid_b {
-            return true;
+            return self.get(pid_a).is_some_and(|a| {
+                !matches!(a.hot.status, ActorStatus::Completed | ActorStatus::Faulted)
+            });
         }
         let (Some(&a_slot), Some(&b_slot)) = (
             self.pid_to_slot.get(&pid_a.0),
@@ -4642,6 +4688,11 @@ impl ActorTable {
         let Ok([Some(a), Some(b)]) = self.slots.get_disjoint_mut([a_slot, b_slot]) else {
             return false;
         };
+        if matches!(a.hot.status, ActorStatus::Completed | ActorStatus::Faulted)
+            || matches!(b.hot.status, ActorStatus::Completed | ActorStatus::Faulted)
+        {
+            return false;
+        }
         if !a.exec.links.contains(&pid_b) {
             a.exec.links.push(pid_b);
         }
@@ -4652,21 +4703,23 @@ impl ActorTable {
     }
 
     /// Registers an OTP process monitor (`erlang:monitor(process, Target)`) using
-    /// `self.slots.get_disjoint_mut([obs_slot, tgt_slot])`. If `target` has already exited,
-    /// immediately delivers `{'DOWN', ref, :process, target_pid, reason_atom}` into `observer`!
+    /// `self.slots.get_disjoint_mut([obs_slot, tgt_slot])`. If `target` is absent or has
+    /// already exited, immediately delivers `{'DOWN', Ref, :process, target_pid, noproc}`
+    /// into `observer` matching OTP (`erts/emulator/beam/bif.c`).
     pub fn monitor_direct(
         &mut self,
         observer_pid: RawWord,
         target_pid: RawWord,
+        atom_noproc: u32,
         wheel: &mut LocalTimerWheel,
     ) -> Option<(u64, bool)> {
-        let mon_ref = self.next_monitor_ref;
-        self.next_monitor_ref = self.next_monitor_ref.wrapping_add(1);
+        let mon_ref = crate::kernel::alloc_kernel_ref_id();
 
         let &obs_slot = self.pid_to_slot.get(&observer_pid.0)?;
         let Some(&tgt_slot) = self.pid_to_slot.get(&target_pid.0) else {
             let obs = self.slots.get_mut(obs_slot)?.as_mut()?;
-            let woke = enqueue_down_tuple(obs, mon_ref, target_pid, RawWord::atom(8), wheel);
+            let woke =
+                enqueue_down_tuple(obs, mon_ref, target_pid, RawWord::atom(atom_noproc), wheel);
             return Some((mon_ref, woke));
         };
 
@@ -4681,9 +4734,8 @@ impl ActorTable {
             tgt.hot.status,
             ActorStatus::Completed | ActorStatus::Faulted
         ) {
-            let fault_code = tgt.exec.cold_suspended.as_ref().map_or(0, |c| c.fault_code);
-            let reason = RawWord::atom(fault_code.max(1));
-            let woke = enqueue_down_tuple(obs, mon_ref, target_pid, reason, wheel);
+            let woke =
+                enqueue_down_tuple(obs, mon_ref, target_pid, RawWord::atom(atom_noproc), wheel);
             return Some((mon_ref, woke));
         }
         tgt.exec
@@ -4700,38 +4752,22 @@ pub fn enqueue_down_tuple(
     reason: RawWord,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
-    let elems = [
-        RawWord::atom(ATOM_DOWN),
-        RawWord::small(mon_ref as i64),
-        RawWord::atom(ATOM_PROCESS),
-        dead_pid,
-        reason,
-    ];
-    let down_tuple = observer
-        .exec
-        .heap
-        .try_alloc_tuple(&elems)
-        .unwrap_or_else(|| {
-            observer.collect_minor_all(None);
-            observer
-                .exec
-                .heap
-                .try_alloc_tuple(&elems)
-                .expect("post-GC Young has space for 5-tuple DOWN message")
-        });
-    observer.hot.young_top = observer.exec.heap.young_used() as u32;
     let preserve_seq = observer
         .exec
         .cold_suspended
         .as_ref()
         .is_some_and(|c| c.seq_token.is_some())
         || observer.exec.mailbox.has_seq_tokens();
-    let preserve_causal = observer.should_preserve_causal();
-    observer
-        .exec
-        .mailbox
-        .push_back_preserving_ext(down_tuple, preserve_seq, preserve_causal);
-    observer.wake_on_message(wheel)
+    crate::kernel::enqueue_down_typed_tuple(
+        observer,
+        mon_ref,
+        ATOM_PROCESS,
+        dead_pid,
+        reason,
+        false,
+        preserve_seq,
+        wheel,
+    )
 }
 
 #[cfg(all(test, feature = "beam"))]
@@ -4867,7 +4903,7 @@ mod tests {
             SignalEnvelope::RemoteExit {
                 link,
                 sender: DetachedTerm::immediate(RawWord::small(99)),
-                reason: DetachedTerm::immediate(RawWord::atom(ATOM_DOWN)),
+                reason: DetachedTerm::immediate(RawWord::atom(dreamvm_core_word::ATOM_DOWN)),
                 linked: true,
             },
             &dir,
@@ -4875,8 +4911,24 @@ mod tests {
         );
         assert!(matches!(fold, SignalFoldResult::KeepRunning { .. }));
         assert!(!actor.priority_messages());
-        assert!(actor.exec.cold_suspended.as_ref().unwrap().remote_links.is_empty());
-        assert!(actor.exec.cold_suspended.as_ref().unwrap().prio_remote_links.is_empty());
+        assert!(
+            actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .unwrap()
+                .remote_links
+                .is_empty()
+        );
+        assert!(
+            actor
+                .exec
+                .cold_suspended
+                .as_ref()
+                .unwrap()
+                .prio_remote_links
+                .is_empty()
+        );
 
         // Priority EXIT must pop BEFORE the earlier normal message `11`.
         let first = actor
@@ -4934,6 +4986,158 @@ mod tests {
         assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 1);
     }
 
+    #[test]
+    fn monitor_direct_uses_canonical_ref_allocator() {
+        let mut table = ActorTable::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let code = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let obs = table.alloc_pid();
+        let tgt = table.alloc_pid();
+        table.insert(Actor::new_beam(obs, Arc::clone(&code), 64, 0));
+        table.insert(Actor::new_beam(tgt, code, 64, 0));
+
+        let regular_before = alloc_kernel_ref_id();
+        let (mon_ref, woke) = table.monitor_direct(obs, tgt, 99, &mut wheel).unwrap();
+        let regular_after = alloc_kernel_ref_id();
+
+        assert!(!woke);
+        assert!(regular_before < mon_ref);
+        assert!(mon_ref < regular_after);
+    }
+
+    #[test]
+    fn trace_stamp_preserves_full_i64_range_without_narrowing() {
+        let mut owner = RegionOwner::with_capacity(8, 0);
+        let big_pos = i64::MAX;
+        let big_neg = i64::MIN;
+
+        let mono = TraceStamp::Monotonic(big_pos).alloc(&mut owner);
+        assert_eq!(
+            crate::homes::decode_from_owner::<i64>(&owner, mono),
+            Some(big_pos)
+        );
+
+        let strict = TraceStamp::StrictMonotonic(big_neg, big_pos).alloc(&mut owner);
+        assert_eq!(
+            crate::homes::decode_from_owner::<(i64, i64)>(&owner, strict),
+            Some((big_neg, big_pos))
+        );
+    }
+
+    #[test]
+    fn flushed_monitor_set_preserves_reserved_keys_across_promotion() {
+        let mut set = FlushedMonitorSet::new_in_proc();
+        set.insert(0);
+        set.insert(u64::MAX);
+        for k in 1..=(FLUSHED_SMALL_CAP as u64 + 4) {
+            set.insert(k);
+        }
+        assert!(set.large.is_some(), "must have promoted to large table");
+        assert!(set.take(0), "reserved key 0 must survive promotion");
+        assert!(
+            set.take(u64::MAX),
+            "reserved key u64::MAX must survive promotion"
+        );
+        assert!(set.take(1));
+        assert!(set.take(FLUSHED_SMALL_CAP as u64 + 4));
+    }
+
+    #[test]
+    fn parked_bif_write_back_roots_rejects_short_slice_without_mutating_args() {
+        let mut args = Vec::new_in(OriginAlloc::new());
+        args.push(RawWord::small(10));
+        args.push(RawWord::small(20));
+        let mut roots = Vec::new_in(OriginAlloc::new());
+        roots.push(RawWord::small(30));
+        roots.push(RawWord::small(40));
+        let mut parked = ParkedBif {
+            work: Box::new(()),
+            args,
+            roots,
+            mfa: (1, 2, 2),
+            trap_mfa: (1, 2, 2),
+            call_pc: 0,
+            is_tail: false,
+            charges_return: false,
+            collect_first: false,
+        };
+        let short = [RawWord::small(99), RawWord::small(98), RawWord::small(97)];
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parked.write_back_roots(&short);
+        }));
+        assert!(res.is_err());
+        assert_eq!(
+            parked.args.as_slice(),
+            &[RawWord::small(10), RawWord::small(20)]
+        );
+        assert_eq!(
+            parked.roots.as_slice(),
+            &[RawWord::small(30), RawWord::small(40)]
+        );
+    }
+
+    #[test]
+    fn actor_table_direct_send_link_and_monitor_enforce_boundaries_and_otp_down() {
+        const ATOM_NOPROC: u32 = 99;
+        let code = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let mut table = ActorTable::new();
+        let mut wheel = LocalTimerWheel::new(0);
+
+        // Tiny young heap (2 words) to verify enqueue_down_tuple reserves space without panicking.
+        let pid_a = table.alloc_pid();
+        let pid_b = table.alloc_pid();
+        let missing = table.alloc_pid();
+        table.insert(Actor::new_beam(pid_a, Arc::clone(&code), 2, 0));
+        let mut actor_b = Actor::new_beam(pid_b, code, 2, 0);
+        actor_b.hot.status = ActorStatus::Completed;
+        table.insert(actor_b);
+
+        // Absent sender with a non-immediate heap pointer must be rejected.
+        let fake_ptr = RawWord::direct(
+            dreamvm_core_word::TAG_TUPLE,
+            dreamvm_core_word::SPACE_YOUNG,
+            0,
+        );
+        assert!(!table.send_direct(missing, pid_a, fake_ptr, &mut wheel));
+        assert_eq!(table.get(pid_a).unwrap().exec.mailbox.entries.len(), 0);
+
+        // link_direct must reject absent self-link and links to terminated actors.
+        assert!(!table.link_direct(missing, missing));
+        assert!(!table.link_direct(pid_b, pid_b));
+        assert!(!table.link_direct(pid_a, pid_b));
+        assert!(table.link_direct(pid_a, pid_a));
+
+        // monitor_direct on absent and terminated targets delivers real HDR_LOCAL_REF + noproc,
+        // reserving Young space cleanly even on a 2-word heap.
+        for target in [missing, pid_b] {
+            let (mon_ref, _) = table
+                .monitor_direct(pid_a, target, ATOM_NOPROC, &mut wheel)
+                .unwrap();
+            let a = table.get_mut(pid_a).unwrap();
+            let msg = a
+                .exec
+                .mailbox
+                .pop_front(&mut a.hot.msg_head, &mut a.hot.save_cursor)
+                .expect("DOWN message");
+            let elems = a
+                .exec
+                .heap
+                .with_turn_read(msg, |read, bw| {
+                    (1..=5)
+                        .map(|i| read.tuple_element_1based(bw, i).unwrap().raw())
+                        .collect::<Vec<_>>()
+                })
+                .expect("5-tuple");
+            assert_eq!(elems[0], RawWord::atom(dreamvm_core_word::ATOM_DOWN));
+            assert_eq!(
+                crate::kernel::read_local_ref_id(&a.exec.heap, elems[1]),
+                Some(mon_ref)
+            );
+            assert_eq!(elems[2], RawWord::atom(ATOM_PROCESS));
+            assert_eq!(elems[3], target);
+            assert_eq!(elems[4], RawWord::atom(ATOM_NOPROC));
+        }
+    }
 
     #[test]
     fn removing_a_stale_mailbox_cursor_preserves_positions() {
@@ -5098,8 +5302,19 @@ mod tests {
         table.insert(actor_b);
 
         assert!(table.link_direct(pid_a, pid_b));
-        let (mon_ref, woke_early) = table.monitor_direct(pid_b, pid_a, &mut wheel).unwrap();
-        assert_eq!(mon_ref, 1);
+        let (mon_ref, woke_early) = table.monitor_direct(pid_b, pid_a, 99, &mut wheel).unwrap();
+        assert!(mon_ref > 0);
+        assert_eq!(
+            table
+                .get(pid_a)
+                .unwrap()
+                .exec
+                .monitors
+                .last()
+                .unwrap()
+                .monitor_ref,
+            mon_ref
+        );
         assert!(!woke_early);
 
         let msg_on_a = table
