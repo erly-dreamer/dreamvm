@@ -1,6 +1,6 @@
 //! `dreamvm escript` differential sweep: `ssh_file` SSH key parse/encode +
 //! `CertificationRequest` DER round-trip + remaining `pkix_*` surface edges
-//! -- DREAM vs OTP 29.0.5.
+//! -- DREAM vs the mise-pinned OTP.
 //!
 //! ## What this proves
 //!
@@ -8,11 +8,11 @@
 //! (scheduler-level) probe or the `dream_ssh_pubkey_auth_diff.rs` gate (which
 //! tests the full SSH handshake, not parse/encode parity):
 //!
-//! - `ssh_file:decode/2` + `ssh_file:encode/2` -- auth_keys and known_hosts
-//!   types for all three key families (ed25519, ecdsa-nistp256, rsa-2048).
-//!   These are the parse/encode primitives used by `authorized_keys`,
-//!   `known_hosts`, deploy tooling, and `git` SSH credential flows.
-//!   Real `ssh-keygen`-generated fixtures committed at
+//! - `ssh_file:decode/2` + `ssh_file:encode/2` -- auth_keys for all three key
+//!   families (ed25519, ecdsa-nistp256, rsa-2048) and known_hosts for the
+//!   ed25519 family. These are the parse/encode primitives used by
+//!   `authorized_keys`, `known_hosts`, deploy tooling, and `git` SSH
+//!   credential flows. Real `ssh-keygen`-generated fixtures committed at
 //!   `crates/dreamvm-bif-crypto/tests/fixtures/ssh_keys/`.
 //!
 //! - `CertificationRequest` (PKCS#10 CSR) der encode/decode round-trip.
@@ -35,9 +35,13 @@
 //!   `"AES-128-CBC"`; this extends coverage to the 256-bit key variant.
 //!
 //! - `pkix_test_data/1` structural sanity: chain structure, `cacerts` count,
-//!   and `pkix_path_validation/3` of the generated three-cert chain.
+//!   and `pkix_path_validation/3` of the generated three-cert chain. That
+//!   chain is generated fresh per run; the frozen DERs in
+//!   `crates/dreamvm-bif-crypto/tests/fixtures/pkix_constraints/` are not
+//!   consumed here (their recorded coverage lives in that directory's
+//!   PROVENANCE).
 //!
-//! ## API fact-check (OTP 29.0.5)
+//! ## API fact-check (pinned OTP 29)
 //!
 //! In OTP 29, the SSH key parse/encode API is `ssh_file:decode/2` and
 //! `ssh_file:encode/2` (NOT the deprecated `public_key:ssh_decode/2` names
@@ -289,12 +293,17 @@ fn run_probe(mut cmd: Command, script: &Path, ssh_dir: &Path, tag: &str) -> Vec<
 /// - `pkix_subject_id/1` + `pkix_issuer_id/2` on a self-signed cert
 /// - `pkix_hash_type/1` for sha256, sha384, sha512, sha1 OIDs
 /// - `pem_entry_encode/3` with AES-256-CBC + 16-byte salt
+///
+/// The four `*_roundtrip` tags are agreement targets, not free observations:
+/// the OTP oracle must report `true` on each, and the tag-equality check
+/// carries that expectation to DREAM.
 #[test]
 fn dream_pubkey_ssh_csr_matches_otp() {
-    let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.5 not installed (run `mise install`)");
+    let Some(otp) = support::canonical_otp() else {
+        // `canonical_otp` already printed the version-accurate SKIP line.
         return;
     };
+    let otp_root = otp.root().to_path_buf();
 
     let ssh_dir = ssh_keys_fixture_dir();
     if !ssh_dir.is_dir() {
@@ -338,6 +347,21 @@ fn dream_pubkey_ssh_csr_matches_otp() {
         .filter_map(|l| l.split_once('='))
         .collect();
 
+    // A vacuous oracle (reporting failed round-trips) would make every tag
+    // comparison meaningless, so require the OTP leg to actually round-trip.
+    for tag in [
+        "ed25519_auth_roundtrip",
+        "ecdsa_auth_roundtrip",
+        "rsa_auth_roundtrip",
+        "kh_roundtrip",
+    ] {
+        assert_eq!(
+            otp_set.get(tag),
+            Some(&"true"),
+            "OTP oracle reported a failed round-trip for {tag}"
+        );
+    }
+
     for (tag, otp_val) in &otp_set {
         match dream_set.get(tag) {
             Some(dream_val) if dream_val == otp_val => {}
@@ -356,9 +380,10 @@ fn dream_pubkey_ssh_csr_matches_otp() {
         }
     }
 
+    let otp_version = otp.version().unwrap_or_else(|_| "pinned".to_owned());
     assert!(
         diffs.is_empty(),
-        "DREAM pubkey/ssh_file/CSR probe diverged from OTP 29.0.5:\n{}",
+        "DREAM pubkey/ssh_file/CSR probe diverged from OTP {otp_version}:\n{}",
         diffs.join("\n")
     );
 }
