@@ -100,13 +100,15 @@ pub fn parse_which_applications_reply(
 /// Parse the reply from `application:loaded_applications/0`.
 ///
 /// Wire shape is identical to `which_applications()`: a list of
-/// `{Name, Description, Vsn}` 3-tuples. This wrapper exists so callers
-/// get the correct call label in error messages without having to pass the
-/// right string by hand.
+/// `{Name, Description, Vsn}` 3-tuples. The two queries select different
+/// controller state -- `loaded_applications` reads the loaded application
+/// descriptors, `which_applications` the running ones -- but both produce
+/// the same triple shape, so the shared tuple decoder serves both. This
+/// wrapper exists so callers get the correct call label in error messages
+/// without having to pass the right string by hand.
 ///
 /// Reference: `lib/kernel/src/application.erl::loaded_applications/0`,
-/// which delegates to `application_controller:which_applications/1`
-/// (the same underlying data path as `which_applications/0`).
+/// delegating to `application_controller:loaded_applications/0`.
 pub fn parse_loaded_applications_reply(
     term: Term,
 ) -> Result<Vec<ApplicationEntry>, AppRuntimeError> {
@@ -480,10 +482,12 @@ pub fn parse_ok_reply(term: Term, call: &'static str) -> Result<(), AppRuntimeEr
 /// `{error, {AppName, Reason}}` -> `Err(AppRuntimeError::EnsureAllStartedFailed)`.
 ///
 /// Returns `Err(AppRuntimeError::BadRpc)` for a `{badrpc, Reason}` envelope.
-/// Returns `Err(AppRuntimeError::DecodeKey)` with `ErrorKey::EnsureAllStarted`
-/// when the `Started` list contains a non-atom element or the `{error, _}`
-/// payload is not the documented `{AppName, Reason}` shape.
-/// Returns `Err(AppRuntimeError::UnexpectedReply)` for any other shape.
+/// Returns `Err(AppRuntimeError::UnexpectedReply)` when the outer envelope
+/// is not `{ok, _}` or `{error, {_, _}}`, including an `{error, _}` payload
+/// that is not a 2-tuple. Within an accepted `{error, {AppName, Reason}}`
+/// payload, a non-atom `AppName` surfaces as `Err(AppRuntimeError::DecodeKey)`
+/// with `ErrorKey::EnsureAllStarted`, as does an `{ok, Started}` payload whose
+/// `Started` field is not a proper list of atoms.
 ///
 /// All three arities funnel through the same `ensure_all_started/3`
 /// implementation at runtime (`application.erl:304-305,315-316`), so one

@@ -53,9 +53,12 @@ pub enum ApplicationKey {
     Applications,
     /// `env`: `[{atom(), term()}]`. The application environment.
     Env,
-    /// `mod`: `[] | {atom(), [term()]}`. The application callback module.
+    /// `mod`: `[] | {atom(), term()}`. The application callback module;
+    /// the start arguments are an opaque term per the OTP spec
+    /// (`application.erl` `application_opt()`).
     Mod,
-    /// `start_phases`: `undefined | [{atom(), [term()]}]`.
+    /// `start_phases`: `undefined | [{atom(), term()}]`. The phase
+    /// arguments are an opaque term per the OTP spec.
     StartPhases,
 }
 
