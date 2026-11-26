@@ -4,8 +4,7 @@
 //! pre-order and produces:
 //!
 //! - A [`rowan::GreenNode`] whose structure mirrors the tree-sitter tree
-//!   exactly: every tree-sitter node becomes a rowan node, every leaf becomes
-//!   a rowan token.
+//!   with the file as a rowan node and each non-root leaf as a rowan token.
 //! - A `Vec<&'static str>` of raw tree-sitter `kind` strings in pre-order traversal
 //!   order, parallel to the green tree's nodes. Callers that need
 //!   grammar-level classification beyond the coarse [`SyntaxKind`] hash can
@@ -102,33 +101,29 @@ pub(crate) fn build_green_tree(
     let mut builder = rowan::GreenNodeBuilder::new();
     let mut kind_strings: Vec<&'static str> = Vec::new();
 
-    if root.child_count() == 0 && source.is_empty() {
-        // Empty source: tree-sitter produces a zero-child root. Without an
-        // explicit wrap, walk_node would emit only a token via builder.token,
-        // leaving rowan's GreenNodeBuilder::finish to panic for lack of a root.
-        let kind = SyntaxKind(hash_kind(root.kind()));
-        kind_strings.push(root.kind());
-        builder.start_node(kind.into());
-        builder.finish_node();
-    } else {
-        // Track the current byte position so we can fill gaps between nodes.
-        let mut cursor_byte: usize = 0;
+    // Tree-sitter can exclude file-boundary trivia from the root span.
+    // Keep all gaps inside the single Rowan root, even in a trivia-only file.
+    kind_strings.push(root.kind());
+    builder.start_node(SyntaxKind(hash_kind(root.kind())).into());
+    let mut cursor_byte = 0;
+    let mut ts_cursor = root.walk();
+    for child in root.children(&mut ts_cursor) {
         walk_node(
-            root,
+            child,
             source,
             &mut builder,
             &mut kind_strings,
             &mut cursor_byte,
         );
-        // Emit any trailing gap after the last tree-sitter node.
-        emit_gap(
-            cursor_byte,
-            source.len(),
-            source,
-            &mut builder,
-            &mut kind_strings,
-        );
     }
+    emit_gap(
+        cursor_byte,
+        source.len(),
+        source,
+        &mut builder,
+        &mut kind_strings,
+    );
+    builder.finish_node();
 
     (builder.finish(), kind_strings)
 }

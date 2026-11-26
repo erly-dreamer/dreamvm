@@ -303,6 +303,18 @@ fn empty_source_parses_for_each_language() {
     }
 }
 
+#[cfg(feature = "erlang")]
+#[test]
+fn erlang_file_preserves_boundary_whitespace() {
+    for source in [" \t\r\n-module(hello).\n \t", " \t\r\n"] {
+        let parsed = parse(Language::Erlang, source);
+        assert!(parsed.errors.is_empty());
+        let root = SyntaxNode::new_root(parsed.green);
+        assert_eq!(root.text().to_string(), source);
+        assert_eq!(parsed.kind_strings.first(), Some(&"source_file"));
+    }
+}
+
 #[test]
 fn static_kind_sequence_matches_owned_representation_for_every_grammar() {
     let cases = [
