@@ -30,12 +30,76 @@ struct Entry {
 }
 
 // ---------------------------------------------------------------------------
+// Frozen-capture roster
+// ---------------------------------------------------------------------------
+
+/// The frozen capture's scenario roster: one row per label, in capture
+/// order. The reader asserts every label is present exactly once so a
+/// truncated fixture (including all rows of an operation) fails the
+/// oracle instead of silently shrinking coverage to the remaining rows.
+const EXPECTED_SCENARIOS: &[&str] = &[
+    "get/0 empty",
+    "get/0 one entry",
+    "get/0 multiple entries",
+    "get/0 tuple value",
+    "get/1 present atom value",
+    "get/1 present integer value",
+    "get/1 absent key",
+    "get/2 present returns stored value",
+    "get/2 absent returns default",
+    "info/0 with entries",
+    "put/2 new key returns ok",
+    "put/2 overwrite existing key returns ok",
+    "put_new/2 new key returns ok",
+    "put_new/2 same existing value returns ok",
+    "put_new/2 different existing value raises badarg",
+    "erase/1 present key returns true",
+    "erase/1 absent key returns false",
+];
+
+/// Every decoder entry point the oracle exercises; each must appear in the
+/// roster at least once.
+const EXPECTED_OPERATIONS: &[&str] = &[
+    "get_all",
+    "get",
+    "get_default",
+    "info",
+    "put",
+    "put_new",
+    "erase",
+];
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
     assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
+
+    // The capture must cover the complete frozen roster exactly once, and
+    // every decoder entry point must be exercised.
+    let mut seen = std::collections::HashSet::new();
+    for entry in &parsed.entry {
+        let inserted = seen.insert(entry.description.as_str());
+        assert!(
+            inserted,
+            "duplicate oracle scenario description: {:?}",
+            entry.description
+        );
+    }
+    for expected in EXPECTED_SCENARIOS {
+        assert!(
+            seen.contains(*expected),
+            "oracle roster is missing scenario {expected:?}"
+        );
+    }
+    for op in EXPECTED_OPERATIONS {
+        assert!(
+            parsed.entry.iter().any(|entry| entry.bif == *op),
+            "oracle roster has no row for operation {op:?}"
+        );
+    }
     parsed.entry
 }
 
@@ -68,6 +132,14 @@ fn parse_setup_ops(setup_ops: &str) -> Vec<(Term, Term)> {
             let parts: Vec<&str> = op.splitn(3, ':').collect();
             assert_eq!(parts.len(), 3, "malformed setup_op: {op:?}");
             assert_eq!(parts[0], "put", "only 'put' ops expected: {op:?}");
+            // The archived producer splits every ':' and applies a put only
+            // for an exact three-field operation, so a value containing the
+            // field separator is skipped by the capture but retained here.
+            // Reject it: capture and verification must share one grammar.
+            assert!(
+                !parts[2].contains(':'),
+                "setup_op must have exactly three fields: {op:?}"
+            );
             let key =
                 Term::Atom(erly_symbols::Atom::from_utf8(parts[1].as_bytes()).expect("key atom"));
             let val = parse_value_str(parts[2]);
@@ -146,7 +218,7 @@ fn persistent_term_decoders_match_otp() {
                 key_str,
                 default_str.expect("get_default must have KEY|DEFAULT call_args"),
             ),
-            "info" => assert_info(entry, reply, &ops),
+            "info" => assert_info(entry, reply, &map),
             "put" => assert_put(entry, reply),
             "put_new" => assert_put_new(
                 entry,
@@ -165,8 +237,10 @@ fn assert_get_all(entry: &Entry, reply: Term, ops: &[(Term, Term)], map: &HashMa
     let result = parse_get_all_reply(reply, "persistent_term:get/0")
         .unwrap_or_else(|e| panic!("{}: parse_get_all_reply failed: {e:?}", entry.description));
 
-    // Total result length = OTP-internal terms + our PUT ops.
-    let expected_len = entry.baseline_count as usize + ops.len();
+    // Total result length = OTP-internal terms + our distinct final keys.
+    // OTP increments its entry count only for a newly inserted key, so a
+    // setup stream that replaces a key must not count twice.
+    let expected_len = entry.baseline_count as usize + map.len();
     assert_eq!(
         result.len(),
         expected_len,
@@ -248,8 +322,14 @@ fn assert_get_default(entry: &Entry, reply: Term, key_str: &str, default_str: &s
             entry.description
         );
     } else {
-        // Key was not put: decoder returns the default term.
-        let expected_default = parse_value_str(default_str);
+        // Key was not put: decoder returns the default term. The archived
+        // get_default producer always converts the default text to an
+        // atom, so the expected term is the atom with this spelling -- not
+        // an integer that a numeric spelling would denote in the setup
+        // grammar.
+        let expected_default = Term::Atom(
+            erly_symbols::Atom::from_utf8(default_str.as_bytes()).expect("default atom"),
+        );
         assert_eq!(
             result, expected_default,
             "{}: get/2 for absent key {key_str:?} must return the default",
@@ -258,7 +338,7 @@ fn assert_get_default(entry: &Entry, reply: Term, key_str: &str, default_str: &s
     }
 }
 
-fn assert_info(entry: &Entry, reply: Term, ops: &[(Term, Term)]) {
+fn assert_info(entry: &Entry, reply: Term, map: &HashMap<String, Term>) {
     let result = parse_info_reply(reply, "persistent_term:info/0")
         .unwrap_or_else(|e| panic!("{}: parse_info_reply failed: {e:?}", entry.description));
 
@@ -274,19 +354,20 @@ fn assert_info(entry: &Entry, reply: Term, ops: &[(Term, Term)]) {
         entry.description
     );
 
-    // After our put ops, count == baseline + number of ops.
-    let expected_count = entry.baseline_info_count + ops.len() as u64;
+    // After our put ops, count == baseline + distinct final keys (OTP
+    // counts entries, not writes).
+    let expected_count = entry.baseline_info_count + map.len() as u64;
     assert_eq!(
         result.count,
         expected_count,
-        "{}: info/0 count must be baseline_info_count({}) + ops.len({})",
+        "{}: info/0 count must be baseline_info_count({}) + distinct keys({})",
         entry.description,
         entry.baseline_info_count,
-        ops.len()
+        map.len()
     );
 
     // After our put ops, memory must be > baseline memory (we added entries).
-    if !ops.is_empty() {
+    if !map.is_empty() {
         assert!(
             result.memory > entry.baseline_info_memory,
             "{}: info/0 memory must grow after put ops: baseline={}, got={}",

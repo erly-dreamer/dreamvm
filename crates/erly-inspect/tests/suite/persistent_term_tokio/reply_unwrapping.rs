@@ -261,17 +261,26 @@ async fn get_badrpc_nodedown_surfaces_bad_rpc() {
 
 /// Adapter send error surfaces as `NodeDown` in the async tier.
 ///
-/// When `send` fails, the driver drains wakers with `Status::Unknown`, which
-/// the client receives as `NodeDown`. Unlike the blocking path (where the typed
-/// adapter error is returned directly), the async path funnels adapter send
-/// failures through the node-down waker drain.
+/// A fatal enqueue error in the mock makes the driver run the typed close
+/// drain, which delivers `CallOutcome::Closed` for every unresolved call
+/// (the generic drain records `ClosedReason::ConnectionClosed` when no
+/// close reason was captured). The client maps that closed outcome to
+/// `NodeDown` preserving the originating call label and the close reason;
+/// unlike the blocking path, the typed adapter error itself is not
+/// returned directly.
 #[tokio::test]
 async fn adapter_send_error_surfaces_as_node_down() {
     let live = build_failing_live();
     let err = live.get_all().await.unwrap_err();
     assert!(
-        matches!(err, PersistentTermTokioClientError::NodeDown { .. }),
-        "expected NodeDown (async: adapter send error drains wakers), got {err:?}"
+        matches!(
+            err,
+            PersistentTermTokioClientError::NodeDown {
+                call: "persistent_term:get/0",
+                reason: ClosedReason::ConnectionClosed,
+            }
+        ),
+        "expected NodeDown for get/0 with ConnectionClosed, got {err:?}"
     );
 }
 

@@ -5,11 +5,14 @@ use erly_inspect::persistent_term::{
     encode_info_call, encode_put_call, encode_put_new_call,
 };
 
+/// Expose the argument elements of a proper list. An improper tail must
+/// fail the helper (and therefore the test) rather than present the head
+/// elements as a well-formed argument list.
 fn extract_list_elements(t: &Term) -> &[Term] {
     match t {
-        Term::List { elements, .. } => elements.as_slice(),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.as_slice(),
         Term::Nil => &[],
-        _ => panic!("expected list, got {t:?}"),
+        _ => panic!("expected proper list, got {t:?}"),
     }
 }
 

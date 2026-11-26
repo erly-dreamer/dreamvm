@@ -255,14 +255,29 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
 /// `RpcTimeout` surfaces when no reply arrives. A short per-call timeout
 /// (via `set_rpc_timeout`) keeps this fast so it runs by default rather
 /// than waiting the 5s production default.
+///
+/// The elapsed bound is the deterministic witness that the configured 50ms
+/// deadline was honoured: expiry at the 5s default would satisfy the
+/// variant assertion alone.
 #[test]
 fn rpc_timeout_surfaces_on_no_reply() {
     let mut live = build_live(vec![]); // No replies queued.
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
+    let started = std::time::Instant::now();
     let err = live.get_all().unwrap_err();
+    let elapsed = started.elapsed();
     assert!(
-        matches!(err, PersistentTermClientError::RpcTimeout { .. }),
-        "expected RpcTimeout, got {err:?}"
+        matches!(
+            err,
+            PersistentTermClientError::RpcTimeout {
+                call: "persistent_term:get/0",
+            }
+        ),
+        "expected RpcTimeout for get/0, got {err:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "timeout must fire on the configured 50ms budget, took {elapsed:?}"
     );
 }
 

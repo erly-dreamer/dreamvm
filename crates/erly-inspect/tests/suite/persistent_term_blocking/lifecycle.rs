@@ -80,6 +80,34 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
     (m.as_str().to_string(), f.as_str().to_string())
 }
 
+/// Extract the argument-list arity from a `RegSend` envelope. The three
+/// `persistent_term:get` positions in the sequence below carry zero, one,
+/// and two arguments respectively, so an arity regression at the facade
+/// must fail here even though the target pair is identical.
+fn extract_call_arity(msg: &DistMessage) -> usize {
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    // A zero-arity call encodes its args as the empty `Nil` term.
+    if matches!(&request[3], Term::Nil) {
+        return 0;
+    }
+    let Term::List { elements, tail } = &request[3] else {
+        panic!("args are a list, got {:?}", request[3]);
+    };
+    assert!(
+        matches!(tail.as_ref(), Term::Nil),
+        "args list must be proper, got tail {tail:?}"
+    );
+    elements.len()
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -127,6 +155,12 @@ fn sequential_calls_send_four_envelopes_in_order() {
     let (m3, f3) = extract_call_target(&messages[3]);
     assert_eq!(m3, "persistent_term");
     assert_eq!(f3, "get");
+
+    // The three get positions carry zero, one, and two arguments: the
+    // target pair alone cannot distinguish them.
+    assert_eq!(extract_call_arity(&messages[0]), 0, "get_all arity");
+    assert_eq!(extract_call_arity(&messages[2]), 1, "get/1 arity");
+    assert_eq!(extract_call_arity(&messages[3]), 2, "get/2 arity");
 }
 
 /// Drop does not send any cleanup RPC.
