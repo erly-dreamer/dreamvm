@@ -763,6 +763,18 @@ repeatable `--arg TERM` options and currently accept integers, quoted strings,
 and atoms. The `MODULE` and `FUNCTION` names must each fit OTP's 255-character
 atom limit; invalid names fail as argument errors before DREAM connects.
 
+Reserve a dedicated `--global-name` exclusively for `cluster global-converge`.
+Before cleanup calls `global:unregister_name/1`, DREAM rechecks
+`global:whereis_name/1` on the registering peer to avoid removing a replacement
+already visible at lookup (OTP `global` does not offer atomic
+compare-and-unregister across concurrent `global:re_register_name/2` calls). On
+convergence, it prints `converged` on stdout and exits `0`. When completed
+cross-node observations disagree, it prints `divergent` on stdout and exits `1`.
+When the probe cannot complete a valid comparison (for example,
+`global:register_name/2` returns `no`, an RPC or transport call fails, or
+cleanup fails), it prints nothing on stdout, writes the diagnostic to stderr,
+and exits `1`.
+
 ```console
 $ dreamvm cluster ping api@127.0.0.1 --cookie local-dev
 pong
@@ -786,6 +798,7 @@ DREAM commands use these additional conventions:
 | `run` | 3 | DREAM could not load the module or export. |
 | `run` | 4 | DREAM encountered an internal fault. |
 | `cluster ping` | 0 / 1 | The peer answered / could not be reached. |
+| `cluster global-converge` | 0 / 1 | Printed `converged` / printed `divergent` or failed as unavailable on stderr. |
 | `crashdump` | 0 | The dump was decoded and printed. |
 | `crashdump` | 2 | The file could not be read. |
 | `crashdump` | 3 | The dump format or schema was invalid. |

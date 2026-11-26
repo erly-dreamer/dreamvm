@@ -33,6 +33,7 @@ use clap::{Args, Subcommand};
 use dreamvm_cluster::core_node::{CoreDreamNode, CoreNodesKind};
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+use erly_dist::AsyncAdapter;
 use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope};
 use erly_dist::tokio::rpc::{AsyncClient, DriveError};
 use erly_dist::tokio::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
@@ -63,8 +64,10 @@ pub enum ClusterWhat {
     /// Dial a peer and report whether an OTP application is running, loaded,
     /// or absent.
     AppStatus(AppStatusArgs),
-    /// Register a global name on one node, synchronize two nodes, and report
-    /// whether both resolve the same pid. Prints `converged` on success.
+    /// Register a reserved global probe name on one node, synchronize two nodes,
+    /// and report whether both resolve the same pid. Prints `converged` on
+    /// success, `divergent` on completed observation mismatch, or prints nothing
+    /// to stdout and exits `1` when the probe is unavailable.
     GlobalConverge(GlobalConvergeArgs),
     /// Dial a peer and issue a generic OTP `rpc:call(Mod, Fun, Args)` over the
     /// distribution, printing the reply term. Arguments supplied through
@@ -122,7 +125,8 @@ pub struct GlobalConvergeArgs {
     pub n1: String,
     /// The second (resolving) node name to dial (`name@host`).
     pub n2: String,
-    /// The global name to register / resolve. Default `myglobal`.
+    /// The global probe name reserved for the duration of `global-converge`.
+    /// Default `myglobal`.
     #[arg(long = "global-name", value_name = "NAME", default_value = "myglobal")]
     pub global_name: String,
     /// This prober's own (transient, hidden) node name.
@@ -326,6 +330,11 @@ enum StatusRpcError {
     NodeDown { call: &'static str },
     #[error("async driver task ended unexpectedly during {call}")]
     DriverGone { call: &'static str },
+    #[error("remote RPC failed for {call}: {reason:?}")]
+    BadRpc {
+        call: &'static str,
+        reason: Box<Term>,
+    },
     #[error("adapter error: {0}")]
     Adapter(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -352,26 +361,63 @@ fn rpc_atom(value: &str, role: &'static str) -> Result<Atom, StatusRpcError> {
     })
 }
 
-/// Issue one `rpc:call` and return the raw ETF reply term.
-async fn rpc_call(
-    client: &AsyncClient<erly_dist::tokio::DistConnection, StatusRpcError>,
+fn reject_badrpc(mut reply: Term, label: &'static str) -> Result<Term, StatusRpcError> {
+    if let Some(reason) = erly_dist::rpc::take_badrpc_reason(&mut reply) {
+        return Err(StatusRpcError::BadRpc {
+            call: label,
+            reason: Box::new(reason),
+        });
+    }
+    Ok(reply)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CommandOutput {
+    stdout: Vec<String>,
+    stderr: Vec<String>,
+    exit_code: u8,
+}
+
+impl CommandOutput {
+    fn emit(self) -> u8 {
+        for line in self.stdout {
+            println!("{line}");
+        }
+        for line in self.stderr {
+            eprintln!("{line}");
+        }
+        self.exit_code
+    }
+}
+
+/// Issue one `rpc:call` and return the ETF reply term, surfacing an OTP
+/// `{badrpc, Reason}` remote-failure envelope as [`StatusRpcError::BadRpc`].
+async fn rpc_call<A>(
+    client: &AsyncClient<A, StatusRpcError>,
     module: &str,
     function: &str,
     args: Term,
     label: &'static str,
-) -> Result<Term, StatusRpcError> {
+) -> Result<Term, StatusRpcError>
+where
+    A: AsyncAdapter + Send + 'static,
+{
     let module = rpc_atom(module, "module")?;
     let function = rpc_atom(function, "function")?;
-    rpc_call_atoms(client, module, function, args, label).await
+    let reply = rpc_call_atoms(client, module, function, args, label).await?;
+    reject_badrpc(reply, label)
 }
 
-async fn rpc_call_atoms(
-    client: &AsyncClient<erly_dist::tokio::DistConnection, StatusRpcError>,
+async fn rpc_call_atoms<A>(
+    client: &AsyncClient<A, StatusRpcError>,
     module: Atom,
     function: Atom,
     args: Term,
     label: &'static str,
-) -> Result<Term, StatusRpcError> {
+) -> Result<Term, StatusRpcError>
+where
+    A: AsyncAdapter + Send + 'static,
+{
     let env = RpcEnvelope {
         module,
         function,
@@ -569,50 +615,76 @@ async fn connect_rpc_client(
     Ok(AsyncClient::spawn(conn, rpc))
 }
 
-/// Decode an ETF term as a list of atom node names.
-fn decode_node_list(term: &Term) -> Vec<String> {
-    match term {
-        Term::Nil => Vec::new(),
-        Term::List { elements, .. } => elements
-            .iter()
-            .filter_map(|e| {
-                if let Term::Atom(a) = e {
-                    Some(a.as_str().to_owned())
-                } else {
-                    None
+/// `erlang:statistics/1` key queried by `cluster status` for VM uptime.
+///
+/// OTP's `erlang:statistics(wall_clock)` returns `{TotalWallClockTime,
+/// TimeSinceLastCall}` in milliseconds, where `TotalWallClockTime` is the
+/// elapsed wall-clock time since VM boot.
+const STATUS_UPTIME_STAT_KEY: &str = "wall_clock";
+
+/// Decode an ETF term as a proper list of atom node names.
+///
+/// Returns `None` for any non-list term, improper list tail, or non-atom entry.
+fn decode_node_list(term: &Term) -> Option<Vec<String>> {
+    let mut nodes = Vec::new();
+    let mut remaining = term;
+    loop {
+        match remaining {
+            Term::Nil => return Some(nodes),
+            Term::List { elements, tail } => {
+                for elem in elements {
+                    let Term::Atom(atom) = elem else {
+                        return None;
+                    };
+                    nodes.push(atom.as_str().to_owned());
                 }
-            })
-            .collect(),
-        _ => Vec::new(),
+                remaining = tail;
+            }
+            _ => return None,
+        }
     }
 }
 
-/// Decode an `erlang:statistics` reply into node-uptime milliseconds: the
-/// total-elapsed first element of `{TotalWallClockTime, TimeSinceLastCall}`,
-/// the pair `erlang:statistics(wall_clock)` reports, counted from VM boot.
-/// Returns `None` if the reply shape is unexpected.
-fn decode_uptime_ms(term: &Term) -> Option<u64> {
-    if let Term::Tuple(elems) = term
-        && let Some(first) = elems.first()
-    {
-        return match first {
-            Term::SmallInteger(v) => Some(*v as u64),
-            Term::Integer(v) if *v >= 0 => Some(*v as u64),
-            Term::BigInt(b) => {
-                use erly_etf::Sign;
-                // Negative uptime doesn't happen; return None.
-                if b.sign == Sign::Negative {
-                    return None;
-                }
-                // digits is little-endian base-256; fold into u64.
-                b.digits.iter().rev().try_fold(0u64, |acc, &limb| {
-                    acc.checked_mul(256)?.checked_add(limb as u64)
-                })
-            }
-            _ => None,
-        };
+fn decode_nonneg_u64(term: &Term) -> Option<u64> {
+    match term {
+        Term::SmallInteger(v) => Some(u64::from(*v)),
+        Term::Integer(v) if *v >= 0 => Some(*v as u64),
+        Term::BigInt(b) if b.sign != erly_etf::Sign::Negative => {
+            // digits is little-endian base-256; fold into u64.
+            b.digits.iter().rev().try_fold(0u64, |acc, &limb| {
+                acc.checked_mul(256)?.checked_add(u64::from(limb))
+            })
+        }
+        _ => None,
     }
-    None
+}
+
+fn is_etf_integer(term: &Term) -> bool {
+    matches!(
+        term,
+        Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_)
+    )
+}
+
+/// Decode an `erlang:statistics(wall_clock)` reply into node-uptime
+/// milliseconds: the total-elapsed first element of
+/// `{TotalWallClockTime, TimeSinceLastCall}`, counted from VM boot.
+/// Returns `None` unless the reply is a 2-tuple where `TotalWallClockTime` is
+/// a non-negative integer and `TimeSinceLastCall` is any ETF integer
+/// (concurrent samplers on OTP can observe a negative delta such as
+/// `{193, -1}`).
+fn decode_uptime_ms(term: &Term) -> Option<u64> {
+    let Term::Tuple(elems) = term else {
+        return None;
+    };
+    let [total, since_last] = elems.as_slice() else {
+        return None;
+    };
+    let total_ms = decode_nonneg_u64(total)?;
+    if !is_etf_integer(since_last) {
+        return None;
+    }
+    Some(total_ms)
 }
 
 /// Format milliseconds as `Xd Yh Zm Ws` for human display.
@@ -632,6 +704,168 @@ fn format_uptime(ms: u64) -> String {
     }
 }
 
+fn format_node_list(nodes: &[&str]) -> String {
+    if nodes.is_empty() {
+        "(none)".to_owned()
+    } else {
+        nodes.join(", ")
+    }
+}
+
+/// Format the `cluster status` lines and choose its exit code without
+/// substituting empty sets for failed or malformed queries.
+fn render_status_report(
+    peer: &str,
+    connected_nodes: Option<&[String]>,
+    hidden_nodes: Option<&[String]>,
+    uptime_ms: Option<u64>,
+) -> (Vec<String>, u8) {
+    let (visible_line, mesh_line) = match (connected_nodes, hidden_nodes) {
+        (Some(connected), Some(hidden)) => {
+            let hidden_set: std::collections::HashSet<&str> =
+                hidden.iter().map(String::as_str).collect();
+            let visible: Vec<&str> = connected
+                .iter()
+                .map(String::as_str)
+                .filter(|n| !hidden_set.contains(*n))
+                .collect();
+            (
+                format!("visible: {}", format_node_list(&visible)),
+                format!(
+                    "mesh:    {} visible, {} hidden, {} total",
+                    visible.len(),
+                    hidden.len(),
+                    connected.len()
+                ),
+            )
+        }
+        _ => (
+            "visible: (unavailable)".to_owned(),
+            "mesh:    (unavailable)".to_owned(),
+        ),
+    };
+    let hidden_line = match hidden_nodes {
+        Some(hidden) => {
+            let names: Vec<&str> = hidden.iter().map(String::as_str).collect();
+            format!("hidden:  {}", format_node_list(&names))
+        }
+        None => "hidden:  (unavailable)".to_owned(),
+    };
+    let uptime_line = match uptime_ms {
+        Some(ms) => format!("uptime:  {}", format_uptime(ms)),
+        None => "uptime:  (unavailable)".to_owned(),
+    };
+    let lines = vec![
+        format!("node:    {peer}"),
+        visible_line,
+        hidden_line,
+        mesh_line,
+        uptime_line,
+    ];
+    let exit_code = if connected_nodes.is_some() && hidden_nodes.is_some() && uptime_ms.is_some() {
+        EXIT_SUCCESS
+    } else {
+        EXIT_EXCEPTION
+    };
+    (lines, exit_code)
+}
+
+async fn run_status_probe<A>(peer: &str, client: &AsyncClient<A, StatusRpcError>) -> CommandOutput
+where
+    A: AsyncAdapter + Send + 'static,
+{
+    let mut stderr = Vec::new();
+
+    // erlang:nodes(connected) -- visible + hidden peers
+    let connected_nodes = match rpc_call(
+        client,
+        "erlang",
+        "nodes",
+        atom_arg_list("connected"),
+        "erlang:nodes(connected)",
+    )
+    .await
+    {
+        Ok(term) => match decode_node_list(&term) {
+            Some(nodes) => Some(nodes),
+            None => {
+                stderr.push(format!(
+                    "warning: unexpected erlang:nodes(connected) reply: {term:?}"
+                ));
+                None
+            }
+        },
+        Err(e) => {
+            stderr.push(format!("warning: erlang:nodes(connected) failed: {e}"));
+            None
+        }
+    };
+
+    // erlang:nodes(hidden)
+    let hidden_nodes = match rpc_call(
+        client,
+        "erlang",
+        "nodes",
+        atom_arg_list("hidden"),
+        "erlang:nodes(hidden)",
+    )
+    .await
+    {
+        Ok(term) => match decode_node_list(&term) {
+            Some(nodes) => Some(nodes),
+            None => {
+                stderr.push(format!(
+                    "warning: unexpected erlang:nodes(hidden) reply: {term:?}"
+                ));
+                None
+            }
+        },
+        Err(e) => {
+            stderr.push(format!("warning: erlang:nodes(hidden) failed: {e}"));
+            None
+        }
+    };
+
+    // erlang:statistics(wall_clock)
+    let uptime_ms = match rpc_call(
+        client,
+        "erlang",
+        "statistics",
+        atom_arg_list(STATUS_UPTIME_STAT_KEY),
+        "erlang:statistics(wall_clock)",
+    )
+    .await
+    {
+        Ok(term) => match decode_uptime_ms(&term) {
+            Some(ms) => Some(ms),
+            None => {
+                stderr.push(format!(
+                    "warning: unexpected erlang:statistics(wall_clock) reply: {term:?}"
+                ));
+                None
+            }
+        },
+        Err(e) => {
+            stderr.push(format!(
+                "warning: erlang:statistics(wall_clock) failed: {e}"
+            ));
+            None
+        }
+    };
+
+    let (stdout, exit_code) = render_status_report(
+        peer,
+        connected_nodes.as_deref(),
+        hidden_nodes.as_deref(),
+        uptime_ms,
+    );
+    CommandOutput {
+        stdout,
+        stderr,
+        exit_code,
+    }
+}
+
 /// `cluster status`: connect to a peer and query it via OTP `rpc:call` for
 /// connected nodes, hidden nodes, and VM uptime.
 ///
@@ -645,8 +879,7 @@ fn format_uptime(ms: u64) -> String {
 /// - `erlang:nodes/1` with `hidden` arg: returns only hidden peers.
 /// - `erlang:statistics(wall_clock)`: returns `{TotalWallClockTime,
 ///   TimeSinceLastCall}` in milliseconds (pinned OTP 29.1.2 `statistics/1`),
-///   whose total is the elapsed time since VM boot. The current RPC query
-///   below still sends `uptime` rather than `wall_clock`.
+///   whose total is the elapsed time since VM boot.
 async fn probe_status(args: ProbeArgs) -> u8 {
     // Connect as a hidden transient node (no Published flag, so the prober
     // does not pollute the peer's `nodes/0`) and drive the connection with the
@@ -663,153 +896,121 @@ async fn probe_status(args: ProbeArgs) -> u8 {
         Err(code) => return code,
     };
 
-    // --- Phase 3: issue the RPC queries. ---
-
-    // erlang:nodes(connected) -- visible + hidden peers
-    let connected_nodes = match rpc_call(
-        &client,
-        "erlang",
-        "nodes",
-        atom_arg_list("connected"),
-        "erlang:nodes(connected)",
-    )
-    .await
-    {
-        Ok(term) => decode_node_list(&term),
-        Err(e) => {
-            eprintln!("warning: erlang:nodes(connected) failed: {e}");
-            vec![]
-        }
-    };
-
-    // erlang:nodes(hidden)
-    let hidden_nodes = match rpc_call(
-        &client,
-        "erlang",
-        "nodes",
-        atom_arg_list("hidden"),
-        "erlang:nodes(hidden)",
-    )
-    .await
-    {
-        Ok(term) => decode_node_list(&term),
-        Err(e) => {
-            eprintln!("warning: erlang:nodes(hidden) failed: {e}");
-            vec![]
-        }
-    };
-
-    // erlang:statistics(uptime)
-    let uptime_ms = match rpc_call(
-        &client,
-        "erlang",
-        "statistics",
-        atom_arg_list("uptime"),
-        "erlang:statistics(uptime)",
-    )
-    .await
-    {
-        Ok(term) => decode_uptime_ms(&term),
-        Err(e) => {
-            eprintln!("warning: erlang:statistics(uptime) failed: {e}");
-            None
-        }
-    };
-
-    // Visible nodes = connected minus hidden.
-    let hidden_set: std::collections::HashSet<_> = hidden_nodes.iter().collect();
-    let visible_nodes: Vec<_> = connected_nodes
-        .iter()
-        .filter(|n| !hidden_set.contains(*n))
-        .collect();
-
-    // --- Phase 4: display the results. ---
-    println!("node:    {}", args.peer);
-    println!(
-        "visible: {}",
-        if visible_nodes.is_empty() {
-            "(none)".to_owned()
-        } else {
-            visible_nodes
-                .iter()
-                .map(|n| n.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        }
-    );
-    println!(
-        "hidden:  {}",
-        if hidden_nodes.is_empty() {
-            "(none)".to_owned()
-        } else {
-            hidden_nodes
-                .iter()
-                .map(|n| n.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        }
-    );
-    println!(
-        "mesh:    {} visible, {} hidden, {} total",
-        visible_nodes.len(),
-        hidden_nodes.len(),
-        connected_nodes.len()
-    );
-    match uptime_ms {
-        Some(ms) => println!("uptime:  {}", format_uptime(ms)),
-        None => println!("uptime:  (unavailable)"),
-    }
+    let output = run_status_probe(&args.peer, &client).await;
 
     // Shut down the driver task cleanly.
     client.shutdown().await;
 
-    EXIT_SUCCESS
+    output.emit()
 }
 
 // ---------------------------------------------------------------------------
-// cluster app-status: distributed-application placement probe (R5b)
+// cluster app-status: distributed-application placement probe
 // ---------------------------------------------------------------------------
 
-/// Whether `app_name` appears as the first element of any `{App, _, _}` tuple in
-/// an `application:which_applications/0` / `loaded_applications/0` result list.
+/// Whether `app_name` appears as the first element of any `{App, Description,
+/// Vsn}` tuple in a valid `application:which_applications/0` or
+/// `application:loaded_applications/0` reply.
 ///
-/// OTP returns `[{Application :: atom(), Description :: string(), Vsn ::
-/// string()}]`; we only inspect the first element (the app atom).
-fn app_in_list(term: &Term, app_name: &str) -> bool {
+/// Validates the entire proper list and every `{Atom, _, _}` 3-tuple shape
+/// while leaving the description and version metadata fields opaque (OTP
+/// accepts arbitrary terms in `.app` `description` and `vsn` metadata).
+fn app_in_list(term: &Term, app_name: &str) -> Result<bool, String> {
     let mut remaining = term;
     let mut found = false;
     loop {
         match remaining {
-            Term::Nil => return found,
+            Term::Nil => return Ok(found),
             Term::List { elements, tail } => {
-                found |= elements.iter().any(|entry| {
-                    matches!(entry, Term::Tuple(t)
-                        if matches!(t.first(), Some(Term::Atom(a)) if a.as_str() == app_name))
-                });
+                for entry in elements {
+                    let Term::Tuple(fields) = entry else {
+                        return Err(format!(
+                            "expected {{App, Description, Vsn}} tuple, got {entry:?}"
+                        ));
+                    };
+                    let [Term::Atom(app), _, _] = fields.as_slice() else {
+                        return Err(format!(
+                            "expected {{App, Description, Vsn}} tuple, got {entry:?}"
+                        ));
+                    };
+                    if app.as_str() == app_name {
+                        found = true;
+                    }
+                }
                 remaining = tail;
             }
-            _ => return false,
+            other => {
+                return Err(format!("expected proper application list, got {other:?}"));
+            }
         }
     }
 }
 
-/// `cluster app-status <app> <peer>`: report whether `<app>` is `running` vs
-/// `loaded`/absent on `<peer>`.
+async fn run_app_status_probe<A>(
+    app: &str,
+    peer: &str,
+    client: &AsyncClient<A, StatusRpcError>,
+) -> CommandOutput
+where
+    A: AsyncAdapter + Send + 'static,
+{
+    let outcome: Result<&'static str, String> = async {
+        let which_term = rpc_call(
+            client,
+            "application",
+            "which_applications",
+            Term::Nil,
+            "application:which_applications/0",
+        )
+        .await
+        .map_err(|e| format!("application:which_applications/0 failed: {e}"))?;
+        let running = app_in_list(&which_term, app)
+            .map_err(|e| format!("invalid application:which_applications/0 reply: {e}"))?;
+        if running {
+            return Ok("running");
+        }
+
+        let loaded_term = rpc_call(
+            client,
+            "application",
+            "loaded_applications",
+            Term::Nil,
+            "application:loaded_applications/0",
+        )
+        .await
+        .map_err(|e| format!("application:loaded_applications/0 failed: {e}"))?;
+        let loaded = app_in_list(&loaded_term, app)
+            .map_err(|e| format!("invalid application:loaded_applications/0 reply: {e}"))?;
+        Ok(if loaded { "loaded" } else { "absent" })
+    }
+    .await;
+
+    match outcome {
+        Ok(status) => CommandOutput {
+            stdout: vec![status.to_owned()],
+            stderr: vec![format!("cluster app-status: {app} on {peer} is {status}")],
+            exit_code: EXIT_SUCCESS,
+        },
+        Err(err) => CommandOutput {
+            stdout: Vec::new(),
+            stderr: vec![format!("error: {err}")],
+            exit_code: EXIT_EXCEPTION,
+        },
+    }
+}
+
+/// `cluster app-status <app> <peer>`: report whether `<app>` is `running`,
+/// `loaded`, or `absent` on `<peer>`.
 ///
 /// Dials the peer as a transient hidden node and issues
-/// `application:which_applications/0` (running apps) +
-/// `application:loaded_applications/0` (loaded-but-maybe-not-running apps) over
-/// `rpc:call`, then classifies:
-///
-///   * `running` -- the app is in `which_applications/0`.
-///   * `loaded`  -- not running, but present in `loaded_applications/0`.
-///   * `absent`  -- in neither list.
+/// `application:which_applications/0` (running apps). When `<app>` is already
+/// running, that observation is decisive and `loaded_applications/0` is not
+/// queried; otherwise `application:loaded_applications/0` distinguishes
+/// `loaded` from `absent`.
 ///
 /// Prints exactly one of `running` / `loaded` / `absent` on stdout (so a test
-/// harness can match it), plus a human note on stderr. This is the external
-/// probe for the R5b distributed-application differential: a `{distributed,
-/// App, [n1, n2]}` app must be `running` on n1 (primary) and `loaded` on n2
-/// (standby) -- exactly C BEAM's behaviour.
+/// harness can match it), plus a human note on stderr. Remote RPC errors and
+/// malformed replies exit non-zero without printing a status line.
 ///
 /// OTP refs: `application.erl::which_applications/0` +
 /// `application.erl::loaded_applications/0`.
@@ -826,84 +1027,73 @@ async fn probe_app_status(args: AppStatusArgs) -> u8 {
         Err(code) => return code,
     };
 
-    // application:which_applications/0 -- the running apps.
-    let running = match rpc_call(
-        &client,
-        "application",
-        "which_applications",
-        Term::Nil,
-        "application:which_applications/0",
-    )
-    .await
-    {
-        Ok(term) => app_in_list(&term, &args.app),
-        Err(e) => {
-            eprintln!("error: application:which_applications/0 failed: {e}");
-            client.shutdown().await;
-            return EXIT_EXCEPTION;
-        }
-    };
-
-    // application:loaded_applications/0 -- the loaded apps (running or not).
-    let loaded = match rpc_call(
-        &client,
-        "application",
-        "loaded_applications",
-        Term::Nil,
-        "application:loaded_applications/0",
-    )
-    .await
-    {
-        Ok(term) => app_in_list(&term, &args.app),
-        Err(e) => {
-            eprintln!("error: application:loaded_applications/0 failed: {e}");
-            client.shutdown().await;
-            return EXIT_EXCEPTION;
-        }
-    };
-
-    let status = if running {
-        "running"
-    } else if loaded {
-        "loaded"
-    } else {
-        "absent"
-    };
-    println!("{status}");
-    eprintln!(
-        "cluster app-status: {} on {} is {}",
-        args.app, args.peer, status
-    );
+    let output = run_app_status_probe(&args.app, &args.peer, &client).await;
 
     client.shutdown().await;
-    EXIT_SUCCESS
+
+    output.emit()
 }
 
 // ---------------------------------------------------------------------------
 // cluster global-converge: OTP `global` cross-node registry convergence probe
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, PartialEq, Eq)]
+enum GlobalConvergeError {
+    /// Completed registry observations established divergence.
+    Divergent(String),
+    /// An RPC/transport/remote error, name collision (`register_name -> no`),
+    /// unexpected reply shape, or cleanup failure prevented a complete valid
+    /// observation.
+    Unavailable(String),
+}
+
+fn proper_list_contains(term: &Term, target: &Term) -> Option<bool> {
+    let mut remaining = term;
+    let mut found = false;
+    loop {
+        match remaining {
+            Term::Nil => return Some(found),
+            Term::List { elements, tail } => {
+                if elements.iter().any(|elem| elem == target) {
+                    found = true;
+                }
+                remaining = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// `cluster global-converge <n1> <n2>`: drive OTP `global` registered-name
 /// convergence across a 2-node cluster and report whether the registry
 /// converges -- the cross-node `global` proof.
+///
+/// The `--global-name` probe name is reserved for the duration of this command.
 ///
 /// Sequence (all over real `rpc:call` from a transient hidden prober):
 ///
 ///   1. `Pid1 = rpc(n1, erlang, whereis, [global_name_server])` -- a real,
 ///      always-present daemon-resident pid to register (no fixture needed).
-///   2. `rpc(n1, global, register_name, [Name, Pid1])` -> must be `yes`.
+///   2. `rpc(n1, global, register_name, [Name, Pid1])` -> must be `yes` (`no`
+///      reports the probe as unavailable without unregistering).
 ///   3. `rpc(n1, global, sync, [])` and `rpc(n2, global, sync, [])` -- force
 ///      the registries to exchange and settle.
 ///   4. `rpc(n2, global, whereis_name, [Name])` -> must equal `Pid1` (the n1
 ///      pid, resolved cross-node).
 ///   5. `rpc(n1|n2, global, registered_names, [])` -> must contain `Name` on
 ///      both nodes.
-///   6. `rpc(n1, global, unregister_name, [Name])` + sync both nodes so
-///      repeated probes do not leave `Pid1` registered under several names.
+///   6. Whenever step 2 acknowledged registration, recheck
+///      `rpc(n1, global, whereis_name, [Name]) =:= Pid1` before calling
+///      `rpc(n1, global, unregister_name, [Name])` + syncing both nodes so
+///      failed checks do not leak `Pid1` and a concurrent replacement via
+///      `global:re_register_name/2` is not deleted.
 ///
-/// Prints `converged` on success. On a reachable-but-divergent result prints a
-/// `divergent: ...` diagnostic and exits non-zero. This is the live differential
-/// against an OTP 29 2-node cluster (which converges).
+/// Prints `converged` on stdout and exits `0` on success. Prints `divergent` on
+/// stdout and exits `1` only when completed registry observations establish
+/// divergence. When the probe is unavailable (name already held, RPC/transport
+/// failure, unexpected reply shape, or cleanup failure), prints nothing on
+/// stdout, reports the diagnostic on stderr, and exits `1`.
 ///
 /// OTP refs: `global:register_name/2`, `global:sync/0`, `global:whereis_name/1`,
 /// `global:registered_names/0` (`lib/kernel/src/global.erl`).
@@ -934,36 +1124,63 @@ async fn probe_global_converge(args: GlobalConvergeArgs) -> u8 {
     };
     c2.set_rpc_timeout(call_timeout);
 
-    // Run the convergence sequence; on any RPC error bail with a diagnostic.
-    let outcome = global_converge_seq(&c1, &c2, &args, name_atom).await;
+    let output =
+        run_global_converge_probe(&args.n1, &args.n2, &args.global_name, name_atom, &c1, &c2).await;
     c1.shutdown().await;
     c2.shutdown().await;
 
-    match outcome {
-        Ok(pid_repr) => {
-            println!("converged");
-            eprintln!(
-                "global converged: {} on {} resolved on {} to {pid_repr}",
-                args.global_name, args.n1, args.n2
-            );
-            EXIT_SUCCESS
-        }
-        Err(diag) => {
-            println!("divergent");
-            eprintln!("global divergent: {diag}");
-            EXIT_EXCEPTION
-        }
+    output.emit()
+}
+
+async fn run_global_converge_probe<A>(
+    n1: &str,
+    n2: &str,
+    global_name: &str,
+    name_atom: Atom,
+    c1: &AsyncClient<A, StatusRpcError>,
+    c2: &AsyncClient<A, StatusRpcError>,
+) -> CommandOutput
+where
+    A: AsyncAdapter + Send + 'static,
+{
+    match global_converge_seq(n1, n2, global_name, name_atom, c1, c2).await {
+        Ok(pid_repr) => CommandOutput {
+            stdout: vec!["converged".to_owned()],
+            stderr: vec![format!(
+                "global converged: {global_name} on {n1} resolved on {n2} to {pid_repr}"
+            )],
+            exit_code: EXIT_SUCCESS,
+        },
+        Err(GlobalConvergeError::Divergent(diag)) => CommandOutput {
+            stdout: vec!["divergent".to_owned()],
+            stderr: vec![format!("global divergent: {diag}")],
+            exit_code: EXIT_EXCEPTION,
+        },
+        Err(GlobalConvergeError::Unavailable(diag)) => CommandOutput {
+            stdout: Vec::new(),
+            stderr: vec![format!(
+                "error: global convergence probe unavailable: {diag}"
+            )],
+            exit_code: EXIT_EXCEPTION,
+        },
     }
 }
 
 /// The convergence sequence. Returns `Ok(pid_repr)` (a printable form of the
-/// resolved pid) when the registry converges, or `Err(diagnostic)` otherwise.
-async fn global_converge_seq(
-    c1: &AsyncClient<erly_dist::tokio::DistConnection, StatusRpcError>,
-    c2: &AsyncClient<erly_dist::tokio::DistConnection, StatusRpcError>,
-    args: &GlobalConvergeArgs,
+/// resolved pid) when the registry converges, [`GlobalConvergeError::Divergent`]
+/// when completed observations disagree, or [`GlobalConvergeError::Unavailable`]
+/// when registration was refused, RPC failed, or cleanup failed.
+async fn global_converge_seq<A>(
+    n1: &str,
+    n2: &str,
+    global_name: &str,
     name_atom: Atom,
-) -> Result<String, String> {
+    c1: &AsyncClient<A, StatusRpcError>,
+    c2: &AsyncClient<A, StatusRpcError>,
+) -> Result<String, GlobalConvergeError>
+where
+    A: AsyncAdapter + Send + 'static,
+{
     // 1. Resolve a real daemon-resident pid on n1 to register.
     let pid1 = rpc_call(
         c1,
@@ -973,12 +1190,11 @@ async fn global_converge_seq(
         "erlang:whereis(global_name_server)",
     )
     .await
-    .map_err(|e| format!("erlang:whereis on {} failed: {e}", args.n1))?;
+    .map_err(|e| GlobalConvergeError::Unavailable(format!("erlang:whereis on {n1} failed: {e}")))?;
     let Term::Pid(_) = &pid1 else {
-        return Err(format!(
-            "global_name_server is not a live pid on {} (got {pid1:?}); is the kernel app booted?",
-            args.n1
-        ));
+        return Err(GlobalConvergeError::Unavailable(format!(
+            "global_name_server is not a live pid on {n1} (got {pid1:?}); is the kernel app booted?"
+        )));
     };
 
     // 2. global:register_name(Name, Pid1) on n1 -> yes.
@@ -990,24 +1206,70 @@ async fn global_converge_seq(
         "global:register_name/2",
     )
     .await
-    .map_err(|e| format!("global:register_name on {} failed: {e}", args.n1))?;
-    if !matches!(&reg, Term::Atom(a) if a.as_str() == "yes") {
-        return Err(format!(
-            "global:register_name({}, _) on {} returned {reg:?}, expected `yes`",
-            args.global_name, args.n1
-        ));
+    .map_err(|e| {
+        GlobalConvergeError::Unavailable(format!("global:register_name on {n1} failed: {e}"))
+    })?;
+    match &reg {
+        Term::Atom(a) if a.as_str() == "yes" => {}
+        Term::Atom(a) if a.as_str() == "no" => {
+            return Err(GlobalConvergeError::Unavailable(format!(
+                "global:register_name({global_name}, _) on {n1} returned `no`"
+            )));
+        }
+        _ => {
+            return Err(GlobalConvergeError::Unavailable(format!(
+                "global:register_name({global_name}, _) on {n1} returned unexpected reply {reg:?}"
+            )));
+        }
     }
 
+    // Registration is now acknowledged on n1. Run verification steps and always
+    // run cleanup afterward so failed checks do not leak the probe registration
+    // onto `global_name_server`, rechecking `global:whereis_name/1` first to
+    // avoid removing a replacement already visible at lookup.
+    let verify_outcome =
+        verify_global_registration(n1, n2, global_name, &name_atom, &pid1, c1, c2).await;
+
+    let cleanup_outcome =
+        cleanup_global_registration(n1, n2, global_name, &name_atom, &pid1, c1, c2).await;
+
+    match (verify_outcome, cleanup_outcome) {
+        (Ok(pid_repr), Ok(())) => Ok(pid_repr),
+        (Ok(_), Err(cleanup_err)) => Err(GlobalConvergeError::Unavailable(cleanup_err)),
+        (Err(err), Ok(())) => Err(err),
+        (Err(GlobalConvergeError::Divergent(diag)), Err(cleanup_err)) => Err(
+            GlobalConvergeError::Divergent(format!("{diag}; cleanup failed: {cleanup_err}")),
+        ),
+        (Err(GlobalConvergeError::Unavailable(diag)), Err(cleanup_err)) => Err(
+            GlobalConvergeError::Unavailable(format!("{diag}; cleanup failed: {cleanup_err}")),
+        ),
+    }
+}
+
+async fn verify_global_registration<A>(
+    n1: &str,
+    n2: &str,
+    global_name: &str,
+    name_atom: &Atom,
+    pid1: &Term,
+    c1: &AsyncClient<A, StatusRpcError>,
+    c2: &AsyncClient<A, StatusRpcError>,
+) -> Result<String, GlobalConvergeError>
+where
+    A: AsyncAdapter + Send + 'static,
+{
     // 3. global:sync() on both nodes to force the registries to settle.
-    for (c, node) in [(c1, &args.n1), (c2, &args.n2)] {
-        let sync = rpc_call(c, "global", "sync", Term::Nil, "global:sync/0")
+    for (client, node) in [(c1, n1), (c2, n2)] {
+        let sync = rpc_call(client, "global", "sync", Term::Nil, "global:sync/0")
             .await
-            .map_err(|e| format!("global:sync on {node} failed: {e}"))?;
+            .map_err(|e| {
+                GlobalConvergeError::Unavailable(format!("global:sync on {node} failed: {e}"))
+            })?;
         // sync returns `ok` (or `{error, _}` on a timeout).
         if !matches!(&sync, Term::Atom(a) if a.as_str() == "ok") {
-            return Err(format!(
+            return Err(GlobalConvergeError::Unavailable(format!(
                 "global:sync on {node} returned {sync:?}, expected `ok`"
-            ));
+            )));
         }
     }
 
@@ -1020,53 +1282,98 @@ async fn global_converge_seq(
         "global:whereis_name/1",
     )
     .await
-    .map_err(|e| format!("global:whereis_name on {} failed: {e}", args.n2))?;
+    .map_err(|e| {
+        GlobalConvergeError::Unavailable(format!("global:whereis_name on {n2} failed: {e}"))
+    })?;
     if resolved == Term::Atom(Atom::from_utf8(b"undefined").expect("undefined is ASCII")) {
-        return Err(format!(
-            "global:whereis_name({}) on {} returned `undefined` -- name did not \
-             replicate cross-node",
-            args.global_name, args.n2
-        ));
+        return Err(GlobalConvergeError::Divergent(format!(
+            "global:whereis_name({global_name}) on {n2} returned `undefined` -- name did not \
+             replicate cross-node"
+        )));
     }
-    if resolved != pid1 {
-        return Err(format!(
-            "global:whereis_name({}) on {} resolved to {resolved:?}, expected the n1 \
-             pid {pid1:?} -- registry resolved to the WRONG pid",
-            args.global_name, args.n2
-        ));
+    let Term::Pid(_) = &resolved else {
+        return Err(GlobalConvergeError::Unavailable(format!(
+            "global:whereis_name({global_name}) on {n2} returned unexpected reply {resolved:?}"
+        )));
+    };
+    if &resolved != pid1 {
+        return Err(GlobalConvergeError::Divergent(format!(
+            "global:whereis_name({global_name}) on {n2} resolved to {resolved:?}, expected the n1 \
+             pid {pid1:?} -- registry resolved to the WRONG pid"
+        )));
     }
 
     // 5. global:registered_names() must contain Name on both nodes.
-    for (c, node) in [(c1, &args.n1), (c2, &args.n2)] {
+    let target = Term::Atom(name_atom.clone());
+    for (client, node) in [(c1, n1), (c2, n2)] {
         let names = rpc_call(
-            c,
+            client,
             "global",
             "registered_names",
             Term::Nil,
             "global:registered_names/0",
         )
         .await
-        .map_err(|e| format!("global:registered_names on {node} failed: {e}"))?;
-        let has = match &names {
-            Term::List { elements, .. } => elements
-                .iter()
-                .any(|t| matches!(t, Term::Atom(a) if *a == name_atom)),
-            _ => false,
+        .map_err(|e| {
+            GlobalConvergeError::Unavailable(format!(
+                "global:registered_names on {node} failed: {e}"
+            ))
+        })?;
+        let Some(has) = proper_list_contains(&names, &target) else {
+            return Err(GlobalConvergeError::Unavailable(format!(
+                "global:registered_names() on {node} returned non-list {names:?}"
+            )));
         };
         if !has {
-            let diag1 = global_names_diagnostic(c1, &name_atom).await;
-            let diag2 = global_names_diagnostic(c2, &name_atom).await;
+            let diag1 = global_names_diagnostic(c1, name_atom).await;
+            let diag2 = global_names_diagnostic(c2, name_atom).await;
+            return Err(GlobalConvergeError::Divergent(format!(
+                "global:registered_names() on {node} = {names:?} does not contain {global_name}; \
+                 {n1}: {diag1}; {n2}: {diag2}"
+            )));
+        }
+    }
+
+    Ok(format!("{resolved:?}"))
+}
+
+async fn cleanup_global_registration<A>(
+    n1: &str,
+    n2: &str,
+    global_name: &str,
+    name_atom: &Atom,
+    pid1: &Term,
+    c1: &AsyncClient<A, StatusRpcError>,
+    c2: &AsyncClient<A, StatusRpcError>,
+) -> Result<(), String>
+where
+    A: AsyncAdapter + Send + 'static,
+{
+    // Recheck ownership on the registering peer before calling `unregister_name/1`
+    // so a replacement already visible at lookup is left intact (callers should
+    // reserve `--global-name` exclusively; OTP `global` has no compare-and-delete).
+    let current = rpc_call(
+        c1,
+        "global",
+        "whereis_name",
+        arg_list(vec![Term::Atom(name_atom.clone())]),
+        "global:whereis_name/1",
+    )
+    .await
+    .map_err(|e| format!("global:whereis_name before unregister on {n1} failed: {e}"))?;
+    match &current {
+        term if term == pid1 => {}
+        Term::Atom(a) if a.as_str() == "undefined" => return Ok(()),
+        Term::Pid(_) => return Ok(()),
+        other => {
             return Err(format!(
-                "global:registered_names() on {node} = {names:?} does not contain {}; \
-                 {}: {diag1}; {}: {diag2}",
-                args.global_name, args.n1, args.n2
+                "global:whereis_name({global_name}) before unregister on {n1} returned unexpected \
+                 reply {other:?}"
             ));
         }
     }
 
-    let pid_repr = format!("{resolved:?}");
-
-    // 6. Leave the daemon cluster reusable for repeated churn rounds. OTP
+    // Leave the daemon cluster reusable for repeated churn rounds. OTP
     // `global` rejects registering the same pid under several global names.
     let unregister = rpc_call(
         c1,
@@ -1076,15 +1383,14 @@ async fn global_converge_seq(
         "global:unregister_name/1",
     )
     .await
-    .map_err(|e| format!("global:unregister_name on {} failed: {e}", args.n1))?;
+    .map_err(|e| format!("global:unregister_name on {n1} failed: {e}"))?;
     if !matches!(&unregister, Term::Atom(a) if a.as_str() == "ok") {
         return Err(format!(
-            "global:unregister_name({}) on {} returned {unregister:?}, expected `ok`",
-            args.global_name, args.n1
+            "global:unregister_name({global_name}) on {n1} returned {unregister:?}, expected `ok`"
         ));
     }
-    for (c, node) in [(c1, &args.n1), (c2, &args.n2)] {
-        let sync = rpc_call(c, "global", "sync", Term::Nil, "global:sync/0")
+    for (client, node) in [(c1, n1), (c2, n2)] {
+        let sync = rpc_call(client, "global", "sync", Term::Nil, "global:sync/0")
             .await
             .map_err(|e| format!("global:sync after unregister on {node} failed: {e}"))?;
         if !matches!(&sync, Term::Atom(a) if a.as_str() == "ok") {
@@ -1093,18 +1399,20 @@ async fn global_converge_seq(
             ));
         }
     }
-
-    Ok(pid_repr)
+    Ok(())
 }
 
-async fn global_names_diagnostic(
-    c: &AsyncClient<erly_dist::tokio::DistConnection, StatusRpcError>,
+async fn global_names_diagnostic<A>(
+    client: &AsyncClient<A, StatusRpcError>,
     name_atom: &Atom,
-) -> String {
+) -> String
+where
+    A: AsyncAdapter + Send + 'static,
+{
     let table = Term::Atom(Atom::from_utf8(b"global_names").expect("global_names is ASCII"));
     let name = Term::Atom(name_atom.clone());
     let lookup = rpc_call(
-        c,
+        client,
         "ets",
         "lookup",
         arg_list(vec![table.clone(), name]),
@@ -1112,7 +1420,7 @@ async fn global_names_diagnostic(
     )
     .await;
     let tab2list = rpc_call(
-        c,
+        client,
         "ets",
         "tab2list",
         arg_list(vec![table.clone()]),
@@ -1120,7 +1428,7 @@ async fn global_names_diagnostic(
     )
     .await;
     let select = rpc_call(
-        c,
+        client,
         "ets",
         "select",
         arg_list(vec![table.clone(), global_registered_names_match_spec()]),
@@ -1128,7 +1436,7 @@ async fn global_names_diagnostic(
     )
     .await;
     let size = rpc_call(
-        c,
+        client,
         "ets",
         "info",
         arg_list(vec![
@@ -1139,7 +1447,7 @@ async fn global_names_diagnostic(
     )
     .await;
     let global_locks = rpc_call(
-        c,
+        client,
         "ets",
         "tab2list",
         arg_list(vec![Term::Atom(
@@ -1149,7 +1457,7 @@ async fn global_names_diagnostic(
     )
     .await;
     let global_pid_names = rpc_call(
-        c,
+        client,
         "ets",
         "tab2list",
         arg_list(vec![Term::Atom(
@@ -1159,7 +1467,7 @@ async fn global_names_diagnostic(
     )
     .await;
     let global_pid_ids = rpc_call(
-        c,
+        client,
         "ets",
         "tab2list",
         arg_list(vec![Term::Atom(
@@ -1178,33 +1486,805 @@ async fn global_names_diagnostic(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use erly_dist::{DistEvent, DistMessage, EnqueueError, NodeDownReason};
+    use tokio::sync::mpsc;
+
     use super::*;
 
+    type RecordedRpcCalls = Arc<Mutex<Vec<(String, String, Term)>>>;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("fake adapter error")]
+    struct FakeAdapterError;
+
+    enum FakeRpcReply {
+        Term(Term),
+        Close,
+        Hang,
+    }
+
+    type FakeRpcHandler = Box<dyn FnMut(&str, &str, &Term) -> FakeRpcReply + Send>;
+
+    struct FakeRpcAdapter {
+        handler: FakeRpcHandler,
+        calls: RecordedRpcCalls,
+        tx: mpsc::UnboundedSender<DistEvent>,
+        rx: mpsc::UnboundedReceiver<DistEvent>,
+        closed: bool,
+    }
+
+    impl FakeRpcAdapter {
+        fn spawn_client(
+            handler: impl FnMut(&str, &str, &Term) -> FakeRpcReply + Send + 'static,
+        ) -> (AsyncClient<Self, StatusRpcError>, RecordedRpcCalls) {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let adapter = Self {
+                handler: Box::new(handler),
+                calls: Arc::clone(&calls),
+                tx,
+                rx,
+                closed: false,
+            };
+            let local_name = NodeName::parse("probe@127.0.0.1").expect("valid node name");
+            let caller = LocalCaller::try_from_raw(local_name, 1).expect("non-zero creation");
+            let client = AsyncClient::spawn(adapter, Rpc::new(caller, false));
+            (client, calls)
+        }
+
+        fn handle_outbound(&mut self, msg: DistMessage) {
+            let DistMessage::RegSend {
+                to_name, message, ..
+            } = msg
+            else {
+                panic!("expected RegSend rpc request, got {msg:?}");
+            };
+            assert_eq!(to_name.as_str(), "rex");
+            let Term::Tuple(ref outer) = message else {
+                panic!("expected $gen_call tuple, got {message:?}");
+            };
+            let [
+                Term::Atom(gen_call),
+                Term::Tuple(from),
+                Term::Tuple(call_req),
+            ] = outer.as_slice()
+            else {
+                panic!("unexpected rpc payload: {outer:?}");
+            };
+            assert_eq!(gen_call.as_str(), "$gen_call");
+            let [Term::Pid(caller_pid), tag] = from.as_slice() else {
+                panic!("unexpected rpc caller tuple: {from:?}");
+            };
+            let [
+                Term::Atom(call_tag),
+                Term::Atom(module),
+                Term::Atom(function),
+                args,
+                _gleader,
+            ] = call_req.as_slice()
+            else {
+                panic!("unexpected rpc call tuple: {call_req:?}");
+            };
+            assert_eq!(call_tag.as_str(), "call");
+
+            self.calls.lock().unwrap().push((
+                module.as_str().to_owned(),
+                function.as_str().to_owned(),
+                args.clone(),
+            ));
+
+            match (self.handler)(module.as_str(), function.as_str(), args) {
+                FakeRpcReply::Term(reply) => {
+                    let _ = self.tx.send(DistEvent::Message(Box::new(DistMessage::Send {
+                        to: caller_pid.clone(),
+                        message: Term::Tuple(vec![tag.clone(), reply]),
+                        trace_token: None,
+                    })));
+                }
+                FakeRpcReply::Close => {
+                    if !self.closed {
+                        self.closed = true;
+                        let _ = self.tx.send(DistEvent::Closed {
+                            reason: NodeDownReason::ConnectionClosed,
+                        });
+                    }
+                }
+                FakeRpcReply::Hang => {}
+            }
+        }
+    }
+
+    impl AsyncAdapter for FakeRpcAdapter {
+        type Error = FakeAdapterError;
+
+        async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+            self.handle_outbound(msg);
+            Ok(())
+        }
+
+        fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+            self.handle_outbound(msg);
+            Ok(())
+        }
+
+        fn try_flush(&mut self) -> Result<usize, Self::Error> {
+            Ok(0)
+        }
+
+        fn pending_write_bytes(&self) -> usize {
+            0
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+            match self.rx.recv().await {
+                Some(ev) => Ok(vec![ev]),
+                None => std::future::pending().await,
+            }
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
+    fn test_pid(id: u32) -> Term {
+        let node = Atom::from_utf8(b"n1@127.0.0.1").unwrap();
+        Term::Pid(erly_symbols::Pid::new(node, id, 0, 1))
+    }
+
+    fn atom(s: &str) -> Term {
+        Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    fn proper_list(elements: Vec<Term>) -> Term {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_call_maps_badrpc_envelope_to_error_at_rpc_boundary() {
+        let (client, _) = FakeRpcAdapter::spawn_client(|_m, f, _args| match f {
+            "fail" => FakeRpcReply::Term(Term::Tuple(vec![atom("badrpc"), atom("nodedown")])),
+            "ok" => FakeRpcReply::Term(Term::Tuple(vec![atom("ok"), Term::Nil])),
+            other => panic!("unexpected rpc function {other}"),
+        });
+
+        let err = rpc_call(&client, "test", "fail", Term::Nil, "test:fail/0")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StatusRpcError::BadRpc {
+                call: "test:fail/0",
+                ..
+            }
+        ));
+
+        let ok = rpc_call(&client, "test", "ok", Term::Nil, "test:ok/0")
+            .await
+            .unwrap();
+        assert_eq!(ok, Term::Tuple(vec![atom("ok"), Term::Nil]));
+
+        client.shutdown().await;
+    }
+
     #[test]
-    fn app_in_list_follows_segments_and_requires_a_proper_tail() {
-        let application = |name: &[u8]| {
-            Term::Tuple(vec![
-                Term::Atom(Atom::from_utf8(name).unwrap()),
-                Term::Nil,
-                Term::Nil,
-            ])
-        };
+    fn decode_node_list_requires_proper_atom_list() {
+        assert_eq!(decode_node_list(&Term::Nil), Some(Vec::new()));
+
         let segmented = Term::List {
-            elements: vec![application(b"kernel")],
+            elements: vec![atom("a@127.0.0.1")],
+            tail: Box::new(proper_list(vec![atom("b@127.0.0.1")])),
+        };
+        assert_eq!(
+            decode_node_list(&segmented),
+            Some(vec!["a@127.0.0.1".to_owned(), "b@127.0.0.1".to_owned()])
+        );
+
+        let mixed = proper_list(vec![atom("a@127.0.0.1"), Term::SmallInteger(7)]);
+        assert_eq!(decode_node_list(&mixed), None);
+
+        let improper = Term::List {
+            elements: vec![atom("a@127.0.0.1")],
+            tail: Box::new(atom("tail@127.0.0.1")),
+        };
+        assert_eq!(decode_node_list(&improper), None);
+
+        let badrpc = Term::Tuple(vec![atom("badrpc"), atom("nodedown")]);
+        assert_eq!(decode_node_list(&badrpc), None);
+    }
+
+    #[test]
+    fn status_uptime_uses_wall_clock_accepts_negative_delta_and_rejects_bad_shapes() {
+        assert_eq!(STATUS_UPTIME_STAT_KEY, "wall_clock");
+
+        assert_eq!(
+            decode_uptime_ms(&Term::Tuple(vec![
+                Term::SmallInteger(200),
+                Term::SmallInteger(15),
+            ])),
+            Some(200)
+        );
+        // Concurrent OTP statistics(wall_clock) samplers can emit `{TotalMs, -1}`.
+        assert_eq!(
+            decode_uptime_ms(&Term::Tuple(vec![
+                Term::SmallInteger(193),
+                Term::Integer(-1),
+            ])),
+            Some(193)
+        );
+        assert_eq!(
+            decode_uptime_ms(&Term::Tuple(vec![
+                Term::Integer(90_000),
+                Term::BigInt(erly_etf::BigInt {
+                    sign: erly_etf::Sign::Negative,
+                    digits: vec![1],
+                }),
+            ])),
+            Some(90_000)
+        );
+        assert_eq!(
+            decode_uptime_ms(&Term::Tuple(vec![
+                Term::BigInt(erly_etf::BigInt {
+                    sign: erly_etf::Sign::Positive,
+                    digits: vec![0x00, 0x10],
+                }),
+                Term::SmallInteger(0),
+            ])),
+            Some(0x1000)
+        );
+
+        // Wrong arity, negative total, or non-integer delta must be rejected.
+        assert_eq!(
+            decode_uptime_ms(&Term::Tuple(vec![Term::SmallInteger(200)])),
+            None
+        );
+        assert_eq!(
+            decode_uptime_ms(&Term::Tuple(vec![
+                Term::SmallInteger(200),
+                Term::SmallInteger(1),
+                Term::SmallInteger(2),
+            ])),
+            None
+        );
+        assert_eq!(
+            decode_uptime_ms(&Term::Tuple(vec![
+                Term::SmallInteger(200),
+                atom("not_an_int"),
+            ])),
+            None
+        );
+        assert_eq!(
+            decode_uptime_ms(&Term::Tuple(vec![Term::Integer(-1), Term::SmallInteger(0)])),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn status_probe_queries_wall_clock_and_keeps_failed_queries_unavailable() {
+        // 1. Happy path: peer only supports `wall_clock` (rejecting `uptime` with
+        //    OTP's badarg badrpc envelope) and emits a `{193, -1}` negative delta.
+        let (client, calls) = FakeRpcAdapter::spawn_client(|m, f, args| match (m, f) {
+            ("erlang", "nodes") if *args == atom_arg_list("connected") => {
+                FakeRpcReply::Term(proper_list(vec![
+                    atom("vis@127.0.0.1"),
+                    atom("hid@127.0.0.1"),
+                ]))
+            }
+            ("erlang", "nodes") if *args == atom_arg_list("hidden") => {
+                FakeRpcReply::Term(proper_list(vec![atom("hid@127.0.0.1")]))
+            }
+            ("erlang", "statistics") if *args == atom_arg_list("wall_clock") => {
+                FakeRpcReply::Term(Term::Tuple(vec![Term::Integer(5_193), Term::Integer(-1)]))
+            }
+            ("erlang", "statistics") => FakeRpcReply::Term(Term::Tuple(vec![
+                atom("badrpc"),
+                Term::Tuple(vec![
+                    atom("EXIT"),
+                    Term::Tuple(vec![atom("badarg"), Term::Nil]),
+                ]),
+            ])),
+            other => panic!("unexpected rpc {other:?} args={args:?}"),
+        });
+        let output = run_status_probe("peer@127.0.0.1", &client).await;
+        client.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_SUCCESS);
+        assert!(
+            output.stderr.is_empty(),
+            "unexpected warnings: {:?}",
+            output.stderr
+        );
+        assert_eq!(
+            output.stdout,
+            vec![
+                "node:    peer@127.0.0.1",
+                "visible: vis@127.0.0.1",
+                "hidden:  hid@127.0.0.1",
+                "mesh:    1 visible, 1 hidden, 2 total",
+                "uptime:  5s",
+            ]
+        );
+        assert!(
+            calls.lock().unwrap().contains(&(
+                "erlang".to_owned(),
+                "statistics".to_owned(),
+                atom_arg_list("wall_clock"),
+            )),
+            "status probe must query erlang:statistics(wall_clock)"
+        );
+
+        // 2. When erlang:nodes(hidden) returns `{badrpc, nodedown}`, hidden nodes
+        //    must NOT fall back to empty (which would leak `hid@127.0.0.1` into
+        //    visible), exit code must be 1, and stderr must surface the RPC badrpc
+        //    conversion from the typed RPC boundary.
+        let (client, _) = FakeRpcAdapter::spawn_client(|m, f, args| match (m, f) {
+            ("erlang", "nodes") if *args == atom_arg_list("connected") => {
+                FakeRpcReply::Term(proper_list(vec![
+                    atom("vis@127.0.0.1"),
+                    atom("hid@127.0.0.1"),
+                ]))
+            }
+            ("erlang", "nodes") if *args == atom_arg_list("hidden") => {
+                FakeRpcReply::Term(Term::Tuple(vec![atom("badrpc"), atom("nodedown")]))
+            }
+            ("erlang", "statistics") if *args == atom_arg_list("wall_clock") => {
+                FakeRpcReply::Term(Term::Tuple(vec![
+                    Term::Integer(5_000),
+                    Term::SmallInteger(0),
+                ]))
+            }
+            other => panic!("unexpected rpc {other:?}"),
+        });
+        let output = run_status_probe("peer@127.0.0.1", &client).await;
+        client.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_EXCEPTION);
+        assert_eq!(output.stdout[1], "visible: (unavailable)");
+        assert_eq!(output.stdout[2], "hidden:  (unavailable)");
+        assert_eq!(output.stdout[3], "mesh:    (unavailable)");
+        assert_eq!(output.stdout[4], "uptime:  5s");
+        assert!(
+            output
+                .stderr
+                .iter()
+                .any(|line| line.contains("remote RPC failed for erlang:nodes(hidden)")),
+            "badrpc must be converted at the RPC boundary: {:?}",
+            output.stderr
+        );
+
+        // 3. When erlang:nodes(connected) fails, preserve known hidden nodes but
+        //    keep visible/mesh unavailable and exit 1.
+        let (client, _) = FakeRpcAdapter::spawn_client(|m, f, args| match (m, f) {
+            ("erlang", "nodes") if *args == atom_arg_list("connected") => {
+                FakeRpcReply::Term(atom("malformed"))
+            }
+            ("erlang", "nodes") if *args == atom_arg_list("hidden") => {
+                FakeRpcReply::Term(proper_list(vec![atom("hid@127.0.0.1")]))
+            }
+            ("erlang", "statistics") if *args == atom_arg_list("wall_clock") => {
+                FakeRpcReply::Term(Term::Tuple(vec![
+                    Term::Integer(5_000),
+                    Term::SmallInteger(0),
+                ]))
+            }
+            other => panic!("unexpected rpc {other:?}"),
+        });
+        let output = run_status_probe("peer@127.0.0.1", &client).await;
+        client.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_EXCEPTION);
+        assert_eq!(output.stdout[1], "visible: (unavailable)");
+        assert_eq!(output.stdout[2], "hidden:  hid@127.0.0.1");
+        assert_eq!(output.stdout[3], "mesh:    (unavailable)");
+
+        // 4. Malformed uptime exits 1 and prints uptime: (unavailable).
+        let (client, _) = FakeRpcAdapter::spawn_client(|m, f, args| match (m, f) {
+            ("erlang", "nodes") => FakeRpcReply::Term(Term::Nil),
+            ("erlang", "statistics") if *args == atom_arg_list("wall_clock") => {
+                FakeRpcReply::Term(Term::Tuple(vec![Term::SmallInteger(10)]))
+            }
+            other => panic!("unexpected rpc {other:?}"),
+        });
+        let output = run_status_probe("peer@127.0.0.1", &client).await;
+        client.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_EXCEPTION);
+        assert_eq!(output.stdout[4], "uptime:  (unavailable)");
+    }
+
+    #[test]
+    fn app_in_list_accepts_opaque_metadata_and_validates_tuple_shape() {
+        let application =
+            |name: &str, desc: Term, vsn: Term| Term::Tuple(vec![atom(name), desc, vsn]);
+        let charlist = |s: &str| proper_list(s.bytes().map(Term::SmallInteger).collect());
+
+        // OTP accepts arbitrary terms for description and vsn (e.g. `{probe, metadata, 17}`).
+        let opaque_record = application("probe", atom("metadata"), Term::SmallInteger(17));
+        let segmented = Term::List {
+            elements: vec![
+                application("kernel", charlist("ERTS"), charlist("11.0")),
+                opaque_record,
+            ],
             tail: Box::new(Term::List {
-                elements: vec![application(b"placement_app")],
+                elements: vec![application("placement_app", Term::Nil, Term::Nil)],
                 tail: Box::new(Term::Nil),
             }),
         };
-        assert!(app_in_list(&segmented, "placement_app"));
-        assert!(app_in_list(&segmented, "kernel"));
-        assert!(!app_in_list(&segmented, "absent_app"));
+        assert_eq!(app_in_list(&segmented, "probe"), Ok(true));
+        assert_eq!(app_in_list(&segmented, "placement_app"), Ok(true));
+        assert_eq!(app_in_list(&segmented, "kernel"), Ok(true));
+        assert_eq!(app_in_list(&segmented, "absent_app"), Ok(false));
 
         let improper = Term::List {
-            elements: vec![application(b"placement_app")],
+            elements: vec![application("placement_app", Term::Nil, Term::Nil)],
             tail: Box::new(Term::SmallInteger(1)),
         };
-        assert!(!app_in_list(&improper, "placement_app"));
+        assert!(app_in_list(&improper, "placement_app").is_err());
+
+        // Malformed unrelated record after match must still fail validation.
+        let malformed_tail_entry = proper_list(vec![
+            application("placement_app", Term::Nil, Term::Nil),
+            Term::Tuple(vec![atom("broken"), Term::Nil]),
+        ]);
+        assert!(app_in_list(&malformed_tail_entry, "placement_app").is_err());
+
+        // Non-atom application name must fail validation.
+        let non_atom_app = proper_list(vec![Term::Tuple(vec![
+            Term::SmallInteger(9),
+            Term::Nil,
+            Term::Nil,
+        ])]);
+        assert!(app_in_list(&non_atom_app, "placement_app").is_err());
+    }
+
+    #[tokio::test]
+    async fn app_status_probe_short_circuits_running_accepts_opaque_metadata_and_surfaces_badrpc() {
+        let app_entry =
+            |name: &str, desc: Term, vsn: Term| Term::Tuple(vec![atom(name), desc, vsn]);
+
+        // 1. Running app short-circuits without querying loaded_applications/0.
+        let (client, calls) = FakeRpcAdapter::spawn_client(move |m, f, _args| match (m, f) {
+            ("application", "which_applications") => {
+                FakeRpcReply::Term(proper_list(vec![app_entry("my_app", Term::Nil, Term::Nil)]))
+            }
+            ("application", "loaded_applications") => {
+                panic!("loaded_applications/0 must not run when already running")
+            }
+            other => panic!("unexpected rpc {other:?}"),
+        });
+        let output = run_app_status_probe("my_app", "peer@127.0.0.1", &client).await;
+        client.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_SUCCESS);
+        assert_eq!(output.stdout, vec!["running"]);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        // 2. Loaded app with opaque `{probe, metadata, 17}` record -> "loaded".
+        let (client, _) = FakeRpcAdapter::spawn_client(move |m, f, _args| match (m, f) {
+            ("application", "which_applications") => FakeRpcReply::Term(Term::Nil),
+            ("application", "loaded_applications") => {
+                FakeRpcReply::Term(proper_list(vec![app_entry(
+                    "probe",
+                    atom("metadata"),
+                    Term::SmallInteger(17),
+                )]))
+            }
+            other => panic!("unexpected rpc {other:?}"),
+        });
+        let output = run_app_status_probe("probe", "peer@127.0.0.1", &client).await;
+        client.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_SUCCESS);
+        assert_eq!(output.stdout, vec!["loaded"]);
+
+        // 3. Absent app -> "absent".
+        let (client, _) = FakeRpcAdapter::spawn_client(|m, f, _args| match (m, f) {
+            ("application", "which_applications") | ("application", "loaded_applications") => {
+                FakeRpcReply::Term(Term::Nil)
+            }
+            other => panic!("unexpected rpc {other:?}"),
+        });
+        let output = run_app_status_probe("missing_app", "peer@127.0.0.1", &client).await;
+        client.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_SUCCESS);
+        assert_eq!(output.stdout, vec!["absent"]);
+
+        // 4. Remote `{badrpc, terminating}` fails at the typed RPC boundary with
+        //    no stdout line and exit 1.
+        let (client, _) = FakeRpcAdapter::spawn_client(|m, f, _args| match (m, f) {
+            ("application", "which_applications") => {
+                FakeRpcReply::Term(Term::Tuple(vec![atom("badrpc"), atom("terminating")]))
+            }
+            other => panic!("unexpected rpc {other:?}"),
+        });
+        let output = run_app_status_probe("my_app", "peer@127.0.0.1", &client).await;
+        client.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_EXCEPTION);
+        assert!(
+            output.stdout.is_empty(),
+            "badrpc must not print a status line: {:?}",
+            output.stdout
+        );
+        assert!(
+            output.stderr.iter().any(|line| line.contains(
+                "application:which_applications/0 failed: remote RPC failed for application:which_applications/0"
+            )),
+            "badrpc must be converted at the RPC boundary: {:?}",
+            output.stderr
+        );
+    }
+
+    #[tokio::test]
+    async fn global_converge_probe_handles_collision_unavailable_divergence_and_replacement_guard()
+    {
+        let pid1 = test_pid(42);
+        let replacement_pid = test_pid(99);
+        let name = Atom::from_utf8(b"probe_name").unwrap();
+
+        // 1. Name collision (`register_name -> no`) -> Unavailable (no stdout
+        //    `divergent`, exit 1, and NO unregister_name).
+        let pid1_c = pid1.clone();
+        let (c1, calls1) = FakeRpcAdapter::spawn_client(move |_m, f, _args| match f {
+            "whereis" => FakeRpcReply::Term(pid1_c.clone()),
+            "register_name" => FakeRpcReply::Term(atom("no")),
+            other => panic!("unexpected n1 call {other}"),
+        });
+        let (c2, calls2) =
+            FakeRpcAdapter::spawn_client(|_m, f, _args| panic!("unexpected n2 call {f}"));
+        let output = run_global_converge_probe(
+            "n1@127.0.0.1",
+            "n2@127.0.0.1",
+            "probe_name",
+            name.clone(),
+            &c1,
+            &c2,
+        )
+        .await;
+        c1.shutdown().await;
+        c2.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_EXCEPTION);
+        assert!(
+            output.stdout.is_empty(),
+            "register_name=no must not print `divergent` on stdout: {:?}",
+            output.stdout
+        );
+        assert!(
+            output
+                .stderr
+                .iter()
+                .any(|l| l.contains("probe unavailable") && l.contains("returned `no`")),
+            "expected unavailable diagnostic on stderr: {:?}",
+            output.stderr
+        );
+        assert!(
+            !calls1
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, f, _)| f == "unregister_name")
+        );
+        assert!(calls2.lock().unwrap().is_empty());
+
+        // 2. RPC `{badrpc, nodedown}` after acknowledged registration ->
+        //    Unavailable (empty stdout, exit 1) AND ownership-checked cleanup runs.
+        let pid1_c = pid1.clone();
+        let mut sync_count = 0usize;
+        let (c1, calls1) = FakeRpcAdapter::spawn_client(move |_m, f, _args| match f {
+            "whereis" => FakeRpcReply::Term(pid1_c.clone()),
+            "register_name" => FakeRpcReply::Term(atom("yes")),
+            "sync" if sync_count == 0 => {
+                sync_count += 1;
+                FakeRpcReply::Term(Term::Tuple(vec![atom("badrpc"), atom("nodedown")]))
+            }
+            "whereis_name" => FakeRpcReply::Term(pid1_c.clone()),
+            "unregister_name" | "sync" => FakeRpcReply::Term(atom("ok")),
+            other => panic!("unexpected n1 call {other}"),
+        });
+        let (c2, calls2) = FakeRpcAdapter::spawn_client(|_m, f, _args| match f {
+            "sync" => FakeRpcReply::Term(atom("ok")),
+            other => panic!("unexpected n2 call {other}"),
+        });
+        let output = run_global_converge_probe(
+            "n1@127.0.0.1",
+            "n2@127.0.0.1",
+            "probe_name",
+            name.clone(),
+            &c1,
+            &c2,
+        )
+        .await;
+        c1.shutdown().await;
+        c2.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_EXCEPTION);
+        assert!(
+            output.stdout.is_empty(),
+            "unavailable probe must not print `divergent`: {:?}",
+            output.stdout
+        );
+        assert!(
+            output
+                .stderr
+                .iter()
+                .any(|l| l.contains("probe unavailable") && l.contains("remote RPC failed")),
+            "expected unavailable + badrpc diagnostic: {:?}",
+            output.stderr
+        );
+        let n1_funs: Vec<String> = calls1
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, f, _)| f.clone())
+            .collect();
+        assert!(
+            n1_funs.contains(&"whereis_name".to_owned())
+                && n1_funs.contains(&"unregister_name".to_owned()),
+            "cleanup must recheck ownership and unregister after RPC failure: {n1_funs:?}"
+        );
+        assert!(
+            calls2.lock().unwrap().iter().any(|(_, f, _)| f == "sync"),
+            "cleanup must sync n2 after unregister"
+        );
+
+        // 3. Concurrent `global:re_register_name/2` replaced the probe pid with
+        //    `replacement_pid` before verification -> Divergent on stdout, AND
+        //    cleanup rechecks ownership on n1 and MUST NOT call unregister_name!
+        let pid1_c = pid1.clone();
+        let rep_n1 = replacement_pid.clone();
+        let (c1, calls1) = FakeRpcAdapter::spawn_client(move |_m, f, _args| match f {
+            "whereis" => FakeRpcReply::Term(pid1_c.clone()),
+            "register_name" => FakeRpcReply::Term(atom("yes")),
+            "sync" => FakeRpcReply::Term(atom("ok")),
+            "whereis_name" => FakeRpcReply::Term(rep_n1.clone()),
+            "unregister_name" => {
+                panic!("cleanup must not unregister a name replaced by another pid")
+            }
+            other => panic!("unexpected n1 call {other}"),
+        });
+        let rep_n2 = replacement_pid.clone();
+        let (c2, _) = FakeRpcAdapter::spawn_client(move |_m, f, _args| match f {
+            "sync" => FakeRpcReply::Term(atom("ok")),
+            "whereis_name" => FakeRpcReply::Term(rep_n2.clone()),
+            other => panic!("unexpected n2 call {other}"),
+        });
+        let output = run_global_converge_probe(
+            "n1@127.0.0.1",
+            "n2@127.0.0.1",
+            "probe_name",
+            name.clone(),
+            &c1,
+            &c2,
+        )
+        .await;
+        c1.shutdown().await;
+        c2.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_EXCEPTION);
+        assert_eq!(output.stdout, vec!["divergent"]);
+        assert!(
+            calls1
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, f, _)| f == "whereis_name"),
+            "cleanup must recheck whereis_name on n1 before unregistering"
+        );
+        assert!(
+            !calls1
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, f, _)| f == "unregister_name"),
+            "cleanup must not unregister replacement registration"
+        );
+
+        // 4. Observed divergence (`whereis_name -> undefined`) + cleanup failure ->
+        //    prints `divergent` and preserves both diagnostics.
+        let pid1_c = pid1.clone();
+        let (c1, _) = FakeRpcAdapter::spawn_client(move |_m, f, _args| match f {
+            "whereis" => FakeRpcReply::Term(pid1_c.clone()),
+            "register_name" => FakeRpcReply::Term(atom("yes")),
+            "sync" => FakeRpcReply::Term(atom("ok")),
+            "whereis_name" => FakeRpcReply::Term(pid1_c.clone()),
+            "unregister_name" => FakeRpcReply::Close,
+            other => panic!("unexpected n1 call {other}"),
+        });
+        let (c2, _) = FakeRpcAdapter::spawn_client(|_m, f, _args| match f {
+            "sync" => FakeRpcReply::Term(atom("ok")),
+            "whereis_name" => FakeRpcReply::Term(atom("undefined")),
+            other => panic!("unexpected n2 call {other}"),
+        });
+        let output = run_global_converge_probe(
+            "n1@127.0.0.1",
+            "n2@127.0.0.1",
+            "probe_name",
+            name.clone(),
+            &c1,
+            &c2,
+        )
+        .await;
+        c1.shutdown().await;
+        c2.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_EXCEPTION);
+        assert_eq!(output.stdout, vec!["divergent"]);
+        assert!(
+            output
+                .stderr
+                .iter()
+                .any(|l| l.contains("undefined") && l.contains("cleanup failed:")),
+            "expected divergence + cleanup diagnostic: {:?}",
+            output.stderr
+        );
+
+        // 5. Happy convergence -> prints `converged`, exits 0, unregisters own pid.
+        let pid1_c = pid1.clone();
+        let name_c = name.clone();
+        let (mut c1, calls1) = FakeRpcAdapter::spawn_client(move |_m, f, _args| match f {
+            "whereis" => FakeRpcReply::Term(pid1_c.clone()),
+            "register_name" => FakeRpcReply::Term(atom("yes")),
+            "sync" | "unregister_name" => FakeRpcReply::Term(atom("ok")),
+            "whereis_name" => FakeRpcReply::Term(pid1_c.clone()),
+            "registered_names" => FakeRpcReply::Term(proper_list(vec![Term::Atom(name_c.clone())])),
+            other => panic!("unexpected n1 call {other}"),
+        });
+        let pid1_c2 = pid1.clone();
+        let name_c2 = name.clone();
+        let (mut c2, _) = FakeRpcAdapter::spawn_client(move |_m, f, _args| match f {
+            "sync" => FakeRpcReply::Term(atom("ok")),
+            "whereis_name" => FakeRpcReply::Term(pid1_c2.clone()),
+            "registered_names" => {
+                FakeRpcReply::Term(proper_list(vec![Term::Atom(name_c2.clone())]))
+            }
+            other => panic!("unexpected n2 call {other}"),
+        });
+        c1.set_rpc_timeout(Duration::from_secs(2));
+        c2.set_rpc_timeout(Duration::from_secs(2));
+        let output =
+            run_global_converge_probe("n1@127.0.0.1", "n2@127.0.0.1", "probe_name", name, &c1, &c2)
+                .await;
+        c1.shutdown().await;
+        c2.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_SUCCESS);
+        assert_eq!(output.stdout, vec!["converged"]);
+        assert!(
+            calls1
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, f, _)| f == "unregister_name")
+        );
+
+        // 6. Timeout on RPC after registration -> Unavailable (empty stdout, exit 1).
+        let pid1_c = pid1;
+        let (mut c1, _) = FakeRpcAdapter::spawn_client(move |_m, f, _args| match f {
+            "whereis" => FakeRpcReply::Term(pid1_c.clone()),
+            "register_name" => FakeRpcReply::Term(atom("yes")),
+            "sync" => FakeRpcReply::Hang,
+            "whereis_name" => FakeRpcReply::Term(atom("undefined")),
+            other => panic!("unexpected n1 call {other}"),
+        });
+        let (mut c2, _) = FakeRpcAdapter::spawn_client(|_m, f, _args| panic!("unexpected n2 {f}"));
+        c1.set_rpc_timeout(Duration::from_millis(40));
+        c2.set_rpc_timeout(Duration::from_millis(40));
+        let output = run_global_converge_probe(
+            "n1@127.0.0.1",
+            "n2@127.0.0.1",
+            "probe_name",
+            Atom::from_utf8(b"probe_name").unwrap(),
+            &c1,
+            &c2,
+        )
+        .await;
+        c1.shutdown().await;
+        c2.shutdown().await;
+        assert_eq!(output.exit_code, EXIT_EXCEPTION);
+        assert!(output.stdout.is_empty());
+        assert!(
+            output
+                .stderr
+                .iter()
+                .any(|l| l.contains("probe unavailable") && l.contains("timed out")),
+            "expected timeout unavailable diagnostic: {:?}",
+            output.stderr
+        );
     }
 
     #[test]
