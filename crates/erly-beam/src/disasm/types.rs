@@ -5,6 +5,13 @@
 //! smaller than OTP's internal `beam_types` lattice: a primary-type bitset
 //! plus optional numeric bounds and bitstring unit metadata. This module
 //! mirrors that external format without importing the full compiler lattice.
+//!
+//! Two consumers read the same wire format with different projections:
+//! tooling disassembly mirrors `beam_types:decode_ext/2` (permissive
+//! metadata, exhaustion-checked, `beam_disasm` unit shape), while
+//! executable admission mirrors the loader in `beam_file.c` (strict
+//! metadata roles, declared-count processing, loader unit arithmetic,
+//! and the v3 native-record widening).
 
 use super::error::DisasmError;
 
@@ -14,9 +21,10 @@ const VERSION_26: u32 = 2;
 
 /// Number of primary-type kinds in the "any type" sentinel, by Type-chunk
 /// version. OTP 29 (v4) adds the native-record bit for thirteen kinds; OTP
-/// 27/28 (v3) has the twelve older kinds. erly decodes each version into its
-/// own primary-type universe rather than force-normalising older chunks up to
-/// the v4 bit layout, so the any-type entry has exactly this many kinds.
+/// 27/28 (v3) has the twelve older kinds. The tooling projection decodes
+/// each version into its own primary-type universe rather than
+/// force-normalising older chunks up to the v4 bit layout, so the any-type
+/// entry has exactly this many kinds there.
 const ANY_KIND_COUNT_V29: usize = 13;
 const ANY_KIND_COUNT_V27: usize = 12;
 
@@ -37,6 +45,12 @@ const BIT_NATIVE_RECORD: u16 = 1 << 12;
 const BIT_LOWER_BOUND: u16 = 1 << 13;
 const BIT_UPPER_BOUND: u16 = 1 << 14;
 const BIT_UNIT: u16 = 1 << 15;
+
+/// ERTS's sentinel endpoints when the corresponding bound is absent
+/// (`beam_types_decode_extra` initializes `min` to `MAX_SMALL + 1` and
+/// `max` to `MIN_SMALL - 1`, the 64-bit small-integer edges).
+const OTP_UNSET_LOWER: i64 = 1 << 59;
+const OTP_UNSET_UPPER: i64 = -(1 << 59) - 1;
 
 /// One primary type bit in the BEAM `Type` chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,42 +110,64 @@ pub struct BeamType {
     pub kinds: Vec<BeamTypeKind>,
     /// Numeric range metadata, when either bound is finite.
     pub numeric_range: Option<BeamTypeRange>,
-    /// Bitstring unit in bits. Present whenever `Bitstring` is in
-    /// [`Self::kinds`]. Mirrors `beam_types:decode_ext/1`: a single
+    /// Bitstring unit in bits, present whenever `Bitstring` is in
+    /// [`Self::kinds`]. The projection depends on the consumer:
+    /// tooling disassembly mirrors `beam_types:decode_ext/1` (a single
     /// bitstring entry is rendered as `#t_bs_matchable{tail_unit = 1}`,
-    /// while a union entry preserves unit metadata on its bitstring part.
+    /// while a union entry preserves the raw unit metadata on its
+    /// bitstring part), and executable admission uses the loader's
+    /// stored interpretation (`beam_types_decode_extra`: the encoded
+    /// offset plus one, singleton included).
     pub bitstring_unit: Option<u16>,
 }
 
-impl BeamType {
-    fn from_bits(bits: u16, numeric_range: Option<BeamTypeRange>, raw_unit: Option<u8>) -> Self {
-        let mut kinds = Vec::new();
-        for (mask, kind) in [
-            (BIT_ATOM, BeamTypeKind::Atom),
-            (BIT_BITSTRING, BeamTypeKind::Bitstring),
-            (BIT_CONS, BeamTypeKind::Cons),
-            (BIT_FLOAT, BeamTypeKind::Float),
-            (BIT_FUN, BeamTypeKind::Fun),
-            (BIT_INTEGER, BeamTypeKind::Integer),
-            (BIT_MAP, BeamTypeKind::Map),
-            (BIT_NIL, BeamTypeKind::Nil),
-            (BIT_PID, BeamTypeKind::Pid),
-            (BIT_PORT, BeamTypeKind::Port),
-            (BIT_REFERENCE, BeamTypeKind::Reference),
-            (BIT_TUPLE, BeamTypeKind::Tuple),
-            (BIT_NATIVE_RECORD, BeamTypeKind::NativeRecord),
-        ] {
-            if bits & mask != 0 {
-                kinds.push(kind);
-            }
+fn kinds_from_bits(bits: u16) -> Vec<BeamTypeKind> {
+    let mut kinds = Vec::new();
+    for (mask, kind) in [
+        (BIT_ATOM, BeamTypeKind::Atom),
+        (BIT_BITSTRING, BeamTypeKind::Bitstring),
+        (BIT_CONS, BeamTypeKind::Cons),
+        (BIT_FLOAT, BeamTypeKind::Float),
+        (BIT_FUN, BeamTypeKind::Fun),
+        (BIT_INTEGER, BeamTypeKind::Integer),
+        (BIT_MAP, BeamTypeKind::Map),
+        (BIT_NIL, BeamTypeKind::Nil),
+        (BIT_PID, BeamTypeKind::Pid),
+        (BIT_PORT, BeamTypeKind::Port),
+        (BIT_REFERENCE, BeamTypeKind::Reference),
+        (BIT_TUPLE, BeamTypeKind::Tuple),
+        (BIT_NATIVE_RECORD, BeamTypeKind::NativeRecord),
+    ] {
+        if bits & mask != 0 {
+            kinds.push(kind);
         }
-        let bitstring_unit = kinds.contains(&BeamTypeKind::Bitstring).then(|| {
-            if kinds.len() > 1 {
-                raw_unit.map(u16::from).unwrap_or(1)
-            } else {
-                1
-            }
-        });
+    }
+    kinds
+}
+
+impl BeamType {
+    /// Project a decoded row. `loader_units` selects the executable
+    /// interpretation OTP's loader stores for the bitstring unit; the
+    /// tooling projection keeps `beam_disasm`'s shape.
+    fn from_row(row: TypeRow, loader_units: bool) -> Self {
+        let kinds = kinds_from_bits(row.bits);
+        let numeric_range = match (row.low, row.high) {
+            (None, None) => None,
+            (low, high) => Some(BeamTypeRange {
+                low: low.map_or(BeamTypeBound::NegInf, BeamTypeBound::Value),
+                high: high.map_or(BeamTypeBound::PosInf, BeamTypeBound::Value),
+            }),
+        };
+        let bitstring_unit = if !kinds.contains(&BeamTypeKind::Bitstring) {
+            None
+        } else if loader_units {
+            Some(row.raw_unit.map_or(1, |unit| u16::from(unit) + 1))
+        } else {
+            Some(match kinds.len() {
+                1 => 1,
+                _ => row.raw_unit.map_or(1, u16::from),
+            })
+        };
         BeamType {
             kinds,
             numeric_range,
@@ -151,20 +187,36 @@ impl TypeTable<'_> {
     pub(crate) fn get(&self, index: u32) -> Option<BeamType> {
         match self {
             Self::Checked(entries) => entries.get(index as usize).cloned(),
-            Self::Any => Some(BeamType::from_bits(
-                (1 << ANY_KIND_COUNT_V29) - 1,
-                None,
-                None,
+            Self::Any => Some(BeamType::from_row(
+                TypeRow {
+                    bits: (1 << ANY_KIND_COUNT_V29) - 1,
+                    low: None,
+                    high: None,
+                    raw_unit: None,
+                },
+                false,
             )),
         }
     }
 }
 
-/// Decode the optional BEAM `Type` chunk into table entries.
-pub(crate) fn decode_type_table(raw: Option<&[u8]>) -> Result<Vec<BeamType>, DisasmError> {
-    let Some(raw) = raw else {
-        return Ok(Vec::new());
-    };
+/// One decoded Type-chunk row: the normalized bits word plus whichever
+/// optional payloads followed it on the wire. Validation reads rows
+/// without owning a [`BeamType`]; materialization projects them.
+struct TypeRow {
+    bits: u16,
+    low: Option<i64>,
+    high: Option<i64>,
+    raw_unit: Option<u8>,
+}
+
+struct TypeChunkHeader<'a> {
+    version: u32,
+    count: u32,
+    body: &'a [u8],
+}
+
+fn parse_header(raw: &[u8]) -> Result<TypeChunkHeader<'_>, DisasmError> {
     if raw.len() < 8 {
         return Err(DisasmError::MalformedTypeChunk {
             what: "header shorter than 8 bytes",
@@ -180,32 +232,89 @@ pub(crate) fn decode_type_table(raw: Option<&[u8]>) -> Result<Vec<BeamType>, Dis
             what: "declared type count exceeds remaining chunk bytes",
         });
     }
-
-    let mut cursor = TypeCursor {
-        bytes: &raw[8..],
-        pos: 0,
+    Ok(TypeChunkHeader {
         version,
+        count,
+        body: &raw[8..],
+    })
+}
+
+/// Decode the optional BEAM `Type` chunk into tooling table entries
+/// (mirroring `beam_disasm`'s projection). Strict about trailing bytes
+/// after the declared entries.
+pub(crate) fn decode_type_table(raw: Option<&[u8]>) -> Result<Vec<BeamType>, DisasmError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
     };
-    let mut out = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        out.push(cursor.decode_entry()?);
+    let header = parse_header(raw)?;
+    let mut cursor = TypeCursor {
+        bytes: header.body,
+        pos: 0,
+        version: header.version,
+    };
+    let mut table = Vec::with_capacity(header.count as usize);
+    for idx in 0..header.count {
+        let row = cursor.read_row(false)?;
+        if idx == 0 && !row_is_any_sentinel(header.version, &row) {
+            return Err(DisasmError::MalformedTypeChunk {
+                what: "first type table entry is not the any-type sentinel",
+            });
+        }
+        table.push(BeamType::from_row(row, false));
     }
     if !cursor.is_empty() {
         return Err(DisasmError::MalformedTypeChunk {
             what: "trailing bytes after declared type table entries",
         });
     }
-    if !first_entry_is_any_sentinel(version, &out) {
+    if table.is_empty() {
         return Err(DisasmError::MalformedTypeChunk {
             what: "first type table entry is not the any-type sentinel",
         });
     }
-    Ok(out)
+    Ok(table)
+}
+
+/// Decode the Type table for executable materialization of a supported
+/// version (3 | 4). Unlike the tooling projection, OTP's loader ends
+/// processing after the declared count (`parse_type_chunk_data`), so
+/// trailing bytes are ignored, and bitstring unit metadata carries the
+/// loader's stored interpretation.
+pub(crate) fn decode_executable_type_table(raw: &[u8]) -> Result<Vec<BeamType>, DisasmError> {
+    let header = parse_header(raw)?;
+    if !matches!(header.version, VERSION_27 | VERSION_29) {
+        return Err(DisasmError::UnsupportedTypeChunkVersion {
+            version: header.version,
+        });
+    }
+    if header.count == 0 || header.count > i32::MAX as u32 {
+        return Err(DisasmError::MalformedTypeChunk {
+            what: "declared type count exceeds remaining chunk bytes",
+        });
+    }
+    let mut cursor = TypeCursor {
+        bytes: header.body,
+        pos: 0,
+        version: header.version,
+    };
+    let mut table = Vec::with_capacity(header.count as usize);
+    for idx in 0..header.count {
+        let row = cursor.read_row(true)?;
+        if idx == 0 && !row_is_any_sentinel(header.version, &row) {
+            return Err(DisasmError::MalformedTypeChunk {
+                what: "first type table entry is not the any-type sentinel",
+            });
+        }
+        table.push(BeamType::from_row(row, true));
+    }
+    Ok(table)
 }
 
 /// Validate the executable table in place, keeping only its lookup bound.
 /// ERTS ignores trailing bytes after the declared entries and incompatible
-/// versions. The tooling decoder above retains its exhaustion contract.
+/// versions, and requires each row's metadata to match its primary kinds
+/// (`beam_types_decode_type`). The tooling decoder above retains its
+/// exhaustion contract.
 pub(crate) fn validate_executable_type_table(
     raw: Option<&[u8]>,
 ) -> Result<Option<u32>, DisasmError> {
@@ -217,7 +326,7 @@ pub(crate) fn validate_executable_type_table(
         return Err(bad("version shorter than 4 bytes"));
     }
     let version = u32::from_be_bytes(raw[..4].try_into().expect("version word"));
-    if !matches!(version, 3 | 4) {
+    if !matches!(version, VERSION_27 | VERSION_29) {
         return Ok(None);
     }
     if raw.len() < 8 {
@@ -232,12 +341,12 @@ pub(crate) fn validate_executable_type_table(
         pos: 0,
         version,
     };
-    let first = cursor.decode_entry()?;
-    if !first_entry_is_any_sentinel(version, std::slice::from_ref(&first)) {
+    let first = cursor.read_row(true)?;
+    if !row_is_any_sentinel(version, &first) {
         return Err(bad("first type table entry is not the any-type sentinel"));
     }
     for _ in 1..count {
-        cursor.decode_entry()?;
+        let _ = cursor.read_row(true)?;
     }
     Ok(Some(count))
 }
@@ -261,28 +370,55 @@ pub(crate) fn type_chunk_version(raw: Option<&[u8]>) -> Option<u32> {
     (raw.len() >= 4).then(|| u32::from_be_bytes(raw[0..4].try_into().expect("slice is 4 bytes")))
 }
 
-/// Whether `table`'s first entry is the "any type" sentinel OTP's loader
-/// requires at index 0 for the versions it structurally validates: OTP 27/28
-/// (v3) and OTP 29 (v4). See `beam_file.c` `parse_type_chunk_data`:
-/// `LoadAssert(entries[0].type_union == BEAM_TYPE_ANY)` alongside the
-/// empty-range `LoadAssert(entries[0].min > entries[0].max)`. Older chunks are
-/// discarded by OTP (`init_fallback_type_table`) and never validated, so this
-/// returns `true` for them: erly must not reject what OTP accepts.
+/// Whether `row` is the "any type" sentinel OTP's loader requires at index 0
+/// for the versions it structurally validates: OTP 27/28 (v3) and OTP 29
+/// (v4). See `beam_file.c` `parse_type_chunk_data`: `LoadAssert(entries[0]
+/// .type_union == BEAM_TYPE_ANY)` alongside `LoadAssert(entries[0].min >
+/// entries[0].max)`. Older chunks are discarded by OTP
+/// (`init_fallback_type_table`) and never validated, so this returns `true`
+/// for them: erly must not reject what OTP accepts.
 ///
 /// The sentinel is the full primary-kind set for the version (see
-/// [`ANY_KIND_COUNT_V29`] / [`ANY_KIND_COUNT_V27`]) and carries no numeric
-/// range, matching OTP's empty-range assertion and the compiler's bounds-free
-/// `encode_ext(any)` (`beam_asm` seeds `beam_dict:type(any, _)` at index 0).
-fn first_entry_is_any_sentinel(version: u32, table: &[BeamType]) -> bool {
-    let full_kind_count = match version {
+/// [`ANY_KIND_COUNT_V29`] / [`ANY_KIND_COUNT_V27`]). The loader derives
+/// `min` / `max` from whichever bounds are present and defaults them to
+/// `MAX_SMALL + 1` / `MIN_SMALL - 1`, so the interval is empty both when no
+/// bounds are present (the compiler's `encode_ext(any)`, which
+/// `beam_asm` seeds at index 0) and when present bounds encode an empty
+/// interval.
+fn row_is_any_sentinel(version: u32, row: &TypeRow) -> bool {
+    let kind_count = match version {
         VERSION_29 => ANY_KIND_COUNT_V29,
         VERSION_27 => ANY_KIND_COUNT_V27,
         _ => return true,
     };
-    matches!(
-        table.first(),
-        Some(entry) if entry.kinds.len() == full_kind_count && entry.numeric_range.is_none()
-    )
+    let kind_mask = (1u16 << kind_count) - 1;
+    (row.bits & kind_mask) == kind_mask && otp_empty_interval(row)
+}
+
+/// OTP's loader-side empty-interval rule: `min > max` over the bounds the
+/// row carries, with the loader's unset endpoints standing in for absent
+/// bounds.
+fn otp_empty_interval(row: &TypeRow) -> bool {
+    let lower = row.low.unwrap_or(OTP_UNSET_LOWER);
+    let upper = row.high.unwrap_or(OTP_UNSET_UPPER);
+    lower > upper
+}
+
+/// OTP's loader requires each row's metadata to match its primary kinds
+/// (`beam_types_decode_type`): numeric bounds are valid only on
+/// integer/float rows, unit metadata only on bitstring rows.
+fn validate_row_kinds(row: &TypeRow) -> Result<(), DisasmError> {
+    if (row.low.is_some() || row.high.is_some()) && row.bits & (BIT_INTEGER | BIT_FLOAT) == 0 {
+        return Err(DisasmError::MalformedTypeChunk {
+            what: "bound metadata on a type entry with no numeric kind",
+        });
+    }
+    if row.raw_unit.is_some() && row.bits & BIT_BITSTRING == 0 {
+        return Err(DisasmError::MalformedTypeChunk {
+            what: "unit metadata on a type entry with no bitstring kind",
+        });
+    }
+    Ok(())
 }
 
 struct TypeCursor<'a> {
@@ -296,36 +432,47 @@ impl TypeCursor<'_> {
         self.pos == self.bytes.len()
     }
 
-    fn decode_entry(&mut self) -> Result<BeamType, DisasmError> {
+    /// Read one row and normalize its bits. `executable` selects the
+    /// loader's version widening over the tooling projection; payload
+    /// presence follows the normalized metadata bits, which normalization
+    /// only ever moves.
+    fn read_row(&mut self, executable: bool) -> Result<TypeRow, DisasmError> {
         let raw_bits = self.read_u16()?;
         if raw_bits == 0 {
             return Err(DisasmError::MalformedTypeChunk {
                 what: "type entry has no primary type bits",
             });
         }
-        let bits = normalise_bits(self.version, raw_bits);
-        let low = if bits & BIT_LOWER_BOUND != 0 {
-            BeamTypeBound::Value(self.read_i64()?)
+        let bits = if executable {
+            normalise_executable_bits(self.version, raw_bits)
         } else {
-            BeamTypeBound::NegInf
+            normalise_bits(self.version, raw_bits)
+        };
+        let low = if bits & BIT_LOWER_BOUND != 0 {
+            Some(self.read_i64()?)
+        } else {
+            None
         };
         let high = if bits & BIT_UPPER_BOUND != 0 {
-            BeamTypeBound::Value(self.read_i64()?)
+            Some(self.read_i64()?)
         } else {
-            BeamTypeBound::PosInf
+            None
         };
         let raw_unit = if bits & BIT_UNIT != 0 {
             Some(self.read_u8()?)
         } else {
             None
         };
-        let numeric_range = if matches!((low, high), (BeamTypeBound::NegInf, BeamTypeBound::PosInf))
-        {
-            None
-        } else {
-            Some(BeamTypeRange { low, high })
+        let row = TypeRow {
+            bits,
+            low,
+            high,
+            raw_unit,
         };
-        Ok(BeamType::from_bits(bits, numeric_range, raw_unit))
+        if executable {
+            validate_row_kinds(&row)?;
+        }
+        Ok(row)
     }
 
     fn read_u8(&mut self) -> Result<u8, DisasmError> {
@@ -378,6 +525,20 @@ fn normalise_bits(version: u32, bits: u16) -> u16 {
     }
 }
 
+/// The loader's executable widening (`beam_file.c` `parse_type_chunk_data`):
+/// the v3 metadata bits shift up one position as in the tooling projection,
+/// and a row carrying all four upper primary kinds additionally gains the
+/// native-record bit. The compiler's all-twelve `any` sentinel row is the
+/// common case; the forcing applies whenever the upper kind nibble is full.
+fn normalise_executable_bits(version: u32, bits: u16) -> u16 {
+    let bits = normalise_bits(version, bits);
+    if version == VERSION_27 && bits & 0x0f00 == 0x0f00 {
+        bits | BIT_NATIVE_RECORD
+    } else {
+        bits
+    }
+}
+
 fn normalise_v27_bits(bits: u16) -> u16 {
     (bits & 0x0fff) | ((bits << 1) & 0xe000)
 }
@@ -408,6 +569,13 @@ mod tests {
         bytes.extend_from_slice(&(extra_count + 1).to_be_bytes());
         bytes.extend_from_slice(&ANY_SENTINEL_V29_BITS.to_be_bytes());
         bytes.extend_from_slice(extra);
+        bytes
+    }
+
+    /// A v29 row's wire bytes: bits word plus optional payloads.
+    fn row_bytes(bits: u16, payloads: &[u8]) -> Vec<u8> {
+        let mut bytes = bits.to_be_bytes().to_vec();
+        bytes.extend_from_slice(payloads);
         bytes
     }
 
@@ -502,6 +670,168 @@ mod tests {
 
         let table = decode_type_table(Some(&bytes)).expect("Type chunk decodes");
         assert_eq!(table[1].bitstring_unit, Some(7));
+    }
+
+    #[test]
+    fn executable_materialization_uses_the_loader_unit_interpretation() {
+        // The compiler encodes `unit - 1` and the loader stores `raw + 1`
+        // (`beam_types_decode_extra`). Union rows: tooling keeps the raw
+        // byte, executable materialization adds one. Singleton rows:
+        // tooling defaults to 1, executable still stores raw + 1.
+        let union_bits = BIT_INTEGER | BIT_BITSTRING | BIT_UNIT;
+        let union_row = row_bytes(union_bits, &[7]);
+        let bytes = chunk_with_any(1, &union_row);
+        let tooling = decode_type_table(Some(&bytes)).expect("tooling decodes");
+        assert_eq!(tooling[1].bitstring_unit, Some(7));
+        let executable = decode_executable_type_table(&bytes).expect("executable decodes");
+        assert_eq!(executable[1].bitstring_unit, Some(8));
+
+        let single_bits = BIT_BITSTRING | BIT_UNIT;
+        let single_row = row_bytes(single_bits, &[7]);
+        let bytes = chunk_with_any(1, &single_row);
+        let tooling = decode_type_table(Some(&bytes)).expect("tooling decodes");
+        assert_eq!(tooling[1].bitstring_unit, Some(1));
+        let executable = decode_executable_type_table(&bytes).expect("executable decodes");
+        assert_eq!(executable[1].bitstring_unit, Some(8));
+    }
+
+    #[test]
+    fn executable_materialization_ignores_trailing_bytes_like_the_loader() {
+        // OTP's loader ends after the declared count; the tooling
+        // projection keeps its own exhaustion contract.
+        let mut extra = BIT_INTEGER.to_be_bytes().to_vec();
+        extra.push(0xAA);
+        extra.push(0xBB);
+        let bytes = chunk_with_any(1, &extra);
+        assert!(decode_executable_type_table(&bytes).is_ok());
+        assert!(matches!(
+            decode_type_table(Some(&bytes)),
+            Err(DisasmError::MalformedTypeChunk { .. })
+        ));
+    }
+
+    #[test]
+    fn executable_validation_rejects_bound_metadata_on_a_non_numeric_kind() {
+        // OTP's `beam_types_decode_type` requires a numeric kind under the
+        // bound flags; the tooling projection stays permissive.
+        let bits = BIT_ATOM | BIT_LOWER_BOUND;
+        let mut extra = bits.to_be_bytes().to_vec();
+        extra.extend_from_slice(&1i64.to_be_bytes());
+        let bytes = chunk_with_any(1, &extra);
+        assert!(matches!(
+            validate_executable_type_table(Some(&bytes)),
+            Err(DisasmError::MalformedTypeChunk { .. })
+        ));
+        assert!(matches!(
+            decode_executable_type_table(&bytes),
+            Err(DisasmError::MalformedTypeChunk { .. })
+        ));
+        assert!(decode_type_table(Some(&bytes)).is_ok());
+    }
+
+    #[test]
+    fn executable_validation_rejects_unit_metadata_on_a_non_bitstring_kind() {
+        let bits = BIT_INTEGER | BIT_UNIT;
+        let extra = row_bytes(bits, &[1]);
+        let bytes = chunk_with_any(1, &extra);
+        assert!(matches!(
+            validate_executable_type_table(Some(&bytes)),
+            Err(DisasmError::MalformedTypeChunk { .. })
+        ));
+        assert!(matches!(
+            decode_executable_type_table(&bytes),
+            Err(DisasmError::MalformedTypeChunk { .. })
+        ));
+        assert!(decode_type_table(Some(&bytes)).is_ok());
+    }
+
+    #[test]
+    fn sentinel_accepts_min_small_lower_bound_with_unset_upper() {
+        // ERTS initializes unset `max` to `MIN_SMALL - 1 = -(1 << 59) - 1`,
+        // so row 0 with `low = Some(-(1 << 59))` and unset `high` still has
+        // `min > max` (empty interval) and is a valid any-type sentinel.
+        let bits = ANY_SENTINEL_V29_BITS | BIT_LOWER_BOUND;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&VERSION_29.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&bits.to_be_bytes());
+        bytes.extend_from_slice(&(-(1i64 << 59)).to_be_bytes());
+        assert!(decode_type_table(Some(&bytes)).is_ok());
+        assert!(decode_executable_type_table(&bytes).is_ok());
+        assert!(validate_executable_type_table(Some(&bytes)).is_ok());
+    }
+
+    #[test]
+    fn executable_validation_accepts_metadata_on_matching_kinds() {
+        let bits = BIT_INTEGER | BIT_FLOAT | BIT_BITSTRING | BIT_LOWER_BOUND | BIT_UNIT;
+        let mut extra = bits.to_be_bytes().to_vec();
+        extra.extend_from_slice(&1i64.to_be_bytes());
+        extra.push(8);
+        let bytes = chunk_with_any(1, &extra);
+        assert!(validate_executable_type_table(Some(&bytes)).is_ok());
+    }
+
+    #[test]
+    fn sentinel_accepts_present_bounds_that_encode_an_empty_interval() {
+        // OTP asserts `min > max` over the loader's defaulted endpoints, so
+        // a full kind mask with present bounds is still the sentinel while
+        // the interval stays empty (`beam_types_decode_extra`).
+        let bits = ANY_SENTINEL_V29_BITS | BIT_LOWER_BOUND | BIT_UPPER_BOUND;
+        let single_row_chunk = |payload: &[u8]| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&VERSION_29.to_be_bytes());
+            bytes.extend_from_slice(&1u32.to_be_bytes());
+            bytes.extend_from_slice(&bits.to_be_bytes());
+            bytes.extend_from_slice(payload);
+            bytes
+        };
+        let mut empty = Vec::new();
+        empty.extend_from_slice(&5i64.to_be_bytes());
+        empty.extend_from_slice(&3i64.to_be_bytes());
+        let bytes = single_row_chunk(&empty);
+        assert!(decode_type_table(Some(&bytes)).is_ok());
+        assert!(decode_executable_type_table(&bytes).is_ok());
+        assert!(validate_executable_type_table(Some(&bytes)).is_ok());
+
+        // A non-empty interval (min == max) is not the sentinel.
+        let mut nonempty = Vec::new();
+        nonempty.extend_from_slice(&5i64.to_be_bytes());
+        nonempty.extend_from_slice(&5i64.to_be_bytes());
+        let bytes = single_row_chunk(&nonempty);
+        assert!(matches!(
+            decode_type_table(Some(&bytes)),
+            Err(DisasmError::MalformedTypeChunk { .. })
+        ));
+        assert!(matches!(
+            validate_executable_type_table(Some(&bytes)),
+            Err(DisasmError::MalformedTypeChunk { .. })
+        ));
+    }
+
+    #[test]
+    fn executable_v3_widening_gains_the_native_record_bit() {
+        // A v3 row with the full upper kind nibble widens to include the
+        // native-record bit on the loader route (`parse_type_chunk_data`);
+        // the tooling projection keeps the twelve-old-kind universe.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&VERSION_27.to_be_bytes());
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        bytes.extend_from_slice(&0x0fffu16.to_be_bytes()); // v3 any sentinel
+        bytes.extend_from_slice(&0x0f00u16.to_be_bytes());
+        let tooling = decode_type_table(Some(&bytes)).expect("tooling decodes");
+        assert!(!tooling[1].kinds.contains(&BeamTypeKind::NativeRecord));
+        let executable = decode_executable_type_table(&bytes).expect("executable decodes");
+        assert!(executable[1].kinds.contains(&BeamTypeKind::NativeRecord));
+    }
+
+    #[test]
+    fn executable_v3_any_sentinel_widens_to_the_full_v4_kind_set() {
+        // The compiler's all-twelve v3 sentinel widens to thirteen kinds,
+        // which is what the loader's sentinel assertion requires.
+        let bytes = chunk(VERSION_27, &0x0fffu16.to_be_bytes());
+        let executable = decode_executable_type_table(&bytes).expect("executable decodes");
+        assert_eq!(executable[0].kinds.len(), ANY_KIND_COUNT_V29);
+        assert!(validate_executable_type_table(Some(&bytes)).is_ok());
     }
 
     #[test]

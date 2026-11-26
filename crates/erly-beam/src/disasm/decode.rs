@@ -189,13 +189,20 @@ fn disassemble_inner(
     let type_chunk = beam.chunk(b"Type").map(|c| c.data);
     let type_chunk_version = types::type_chunk_version(type_chunk);
     let owned_types;
-    let type_table = if tables.is_some() && !matches!(type_chunk_version, Some(3 | 4)) {
-        if type_chunk.is_some_and(|raw| raw.len() < 4) {
-            return Err(DisasmError::MalformedTypeChunk {
-                what: "version shorter than 4 bytes",
-            });
+    let type_table = if tables.is_some() {
+        if !matches!(type_chunk_version, Some(3 | 4)) {
+            if type_chunk.is_some_and(|raw| raw.len() < 4) {
+                return Err(DisasmError::MalformedTypeChunk {
+                    what: "version shorter than 4 bytes",
+                });
+            }
+            types::TypeTable::Any
+        } else {
+            owned_types = types::decode_executable_type_table(
+                type_chunk.expect("version implies a Type chunk"),
+            )?;
+            types::TypeTable::Checked(&owned_types)
         }
-        types::TypeTable::Any
     } else {
         owned_types = types::decode_type_table(type_chunk)?;
         types::TypeTable::Checked(&owned_types)
