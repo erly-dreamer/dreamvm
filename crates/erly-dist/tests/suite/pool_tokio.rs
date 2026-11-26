@@ -14,6 +14,7 @@ use erly_dist::pool::tokio::{
     ConnectError, FanOutError, LocalCaller, PeerDownReason, PeerFailure, PeerState, Pool,
     PoolConfig, PoolError, PoolEvent, PoolLayout, SkipReason,
 };
+use erly_dist::{AsyncAdapter, DFlags, DistEvent, DistMessage};
 use erly_symbols::NodeName;
 
 // ---------------------------------------------------------------------------
@@ -271,20 +272,68 @@ both_layouts!(
     }
 );
 
+/// `MockAsyncAdapter` that counts its own drops, so a test can observe the
+/// pool disposing a late connect result instead of inferring disposal from
+/// the absence of events.
+struct DisposeSignallingAdapter {
+    inner: MockAsyncAdapter,
+    disposed: Arc<AtomicUsize>,
+}
+
+impl Drop for DisposeSignallingAdapter {
+    fn drop(&mut self) {
+        self.disposed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl AsyncAdapter for DisposeSignallingAdapter {
+    type Error = <MockAsyncAdapter as AsyncAdapter>::Error;
+
+    async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+        self.inner.send(msg).await
+    }
+
+    fn enqueue(&mut self, msg: DistMessage) -> Result<(), erly_dist::EnqueueError<Self::Error>> {
+        self.inner.enqueue(msg)
+    }
+
+    fn try_flush(&mut self) -> Result<usize, Self::Error> {
+        self.inner.try_flush()
+    }
+
+    fn pending_write_bytes(&self) -> usize {
+        self.inner.pending_write_bytes()
+    }
+
+    async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+        self.inner.poll().await
+    }
+
+    fn negotiated_flags(&self) -> DFlags {
+        self.inner.negotiated_flags()
+    }
+}
+
 async fn assert_remove_while_connecting_emits_no_peer_transition(layout: PoolLayout) {
     let started = std::sync::Arc::new(tokio::sync::Notify::new());
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let disposals = Arc::new(AtomicUsize::new(0));
+    let disposals_for_connector = Arc::clone(&disposals);
     let pool = Pool::with_connector(no_reconnect_config(), test_local_caller(), layout, {
         let started = std::sync::Arc::clone(&started);
         let release = std::sync::Arc::clone(&release);
         move |_node| {
             let started = std::sync::Arc::clone(&started);
             let release = std::sync::Arc::clone(&release);
+            let disposals = Arc::clone(&disposals_for_connector);
             async move {
                 started.notify_one();
                 release.notified().await;
                 let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
-                Ok::<MockAsyncAdapter, ConnectError>(adapter)
+                Ok::<DisposeSignallingAdapter, ConnectError>(DisposeSignallingAdapter {
+                    inner: adapter,
+                    disposed: disposals,
+                })
             }
         }
     });
@@ -297,14 +346,26 @@ async fn assert_remove_while_connecting_emits_no_peer_transition(layout: PoolLay
     pool.remove_peer(&node).await;
     release.notify_one();
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Observe the released connector's late adapter being disposed: the
+    // entry is gone, so the pool cannot publish it and must drop it. Once
+    // that drop is acknowledged, no up/down transition can exist for this
+    // name and a single drain settles the event assertion.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while disposals.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("released connector's late adapter was never disposed");
+
     let events = pool.poll_events(Duration::from_millis(20)).await;
     assert!(
         !events.iter().any(|event| matches!(
             event,
             PoolEvent::PeerUp { node: event_node, .. }
                 | PoolEvent::PeerDown {
-                    node: event_node, ..
+                    node: event_node,
+                    ..
                 } if event_node == &node
         )),
         "a peer removed before publication has no up/down transition: {events:?}"
@@ -312,7 +373,6 @@ async fn assert_remove_while_connecting_emits_no_peer_transition(layout: PoolLay
     assert_eq!(pool.peer_count(), 0);
     let _ = pool.shutdown().await;
 }
-
 #[tokio::test]
 async fn remove_while_connecting_emits_no_peer_transition_task_per_peer() {
     assert_remove_while_connecting_emits_no_peer_transition(PoolLayout::TaskPerPeer).await;
@@ -345,14 +405,10 @@ async fn remove_peer_tears_down_promptly_under_command_backlog() {
     // Drain the PeerUp so the post-remove poll is unambiguous.
     let _ = pool.poll_events(Duration::from_millis(20)).await;
 
-    // Pile a backlog of with_peer requests onto the actor's bounded command
-    // channel. Each closure yields a few times (keeping the actor busy and
-    // the channel under pressure) but returns, so the only way to drain the
-    // whole backlog is to process all of them. The dedicated notify path
-    // lets remove_peer jump the queue: the actor's biased select observes
-    // the notify before the next queued WithPeer, so teardown does not wait
-    // for the backlog to clear (and the signal cannot be lost on a full
-    // channel the way a queued `Shutdown` command could).
+    // Spawn the requests first, then give them a moment to enqueue and
+    // contend with the actor. Saturation of the command channel is attempted
+    // but not observed; the regression under test is only that removal beats
+    // whatever backlog exists.
     let mut handles = Vec::new();
     for _ in 0..200 {
         let pool = pool.clone();
@@ -370,35 +426,39 @@ async fn remove_peer_tears_down_promptly_under_command_backlog() {
         }));
     }
 
-    // Give the spawns a moment to enqueue and back the channel up.
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     // remove_peer must complete promptly via the dedicated notify path even
-    // though the actor is busy and its command channel is backed up.
+    // though the actor is busy and its command channel is contended.
     tokio::time::timeout(Duration::from_secs(2), pool.remove_peer(&node))
         .await
         .expect("remove_peer hung under command backlog");
 
     assert_eq!(pool.peer_count(), 0);
 
-    // The clean teardown event must survive the backlog.
+    // The clean teardown event must survive the backlog, and it must be
+    // this peer's teardown.
     let events = pool.poll_events(Duration::from_millis(200)).await;
     let saw_disconnect = events.iter().any(|e| {
         matches!(
             e,
             PoolEvent::PeerDown {
+                node: down_node,
                 reason: PeerDownReason::Disconnect,
                 ..
-            }
+            } if down_node == &node
         )
     });
     assert!(
         saw_disconnect,
-        "expected PeerDown(Disconnect) after remove under backlog; got: {events:?}"
+        "expected PeerDown(Disconnect) for {node:?} after remove under backlog; got: {events:?}"
     );
 
     for h in handles {
-        let _ = h.await;
+        tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .expect("backlog request did not drain after removal")
+            .expect("backlog request task panicked");
     }
 }
 
@@ -720,10 +780,22 @@ both_layouts!(
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(pool.healthy_count(), 4);
 
-        // shutdown should complete without hanging.
-        tokio::time::timeout(Duration::from_secs(2), pool.shutdown())
+        // shutdown should complete without hanging, and every cleanly Up
+        // peer must be reported joined -- none abandoned.
+        let result = tokio::time::timeout(Duration::from_secs(2), pool.shutdown())
             .await
             .expect("shutdown timed out");
+        let mut joined = result.joined;
+        joined.sort();
+        let expected: Vec<NodeName> = (0..4)
+            .map(|i| test_node(&format!("s{i}@localhost")))
+            .collect();
+        assert_eq!(joined, expected, "every worker must report joined");
+        assert!(
+            result.abandoned.is_empty(),
+            "no worker may be abandoned; got: {:?}",
+            result.abandoned
+        );
     }
 );
 
@@ -826,7 +898,7 @@ async fn adapter_connection_closed_emits_closed_reason() {
 /// tearing the peer down. The peer stays `Up` and remains usable.
 #[tokio::test]
 async fn inbound_message_handled_without_teardown() {
-    use erly_dist::rpc::GenServerTarget;
+    use erly_dist::rpc::{GenServerTarget, Status};
     use erly_etf::Term;
     use erly_symbols::Atom;
 
@@ -848,23 +920,48 @@ async fn inbound_message_handled_without_teardown() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(pool.healthy_count(), 1);
 
-    // Issue a gen_server call so the mock captures an alias and the next poll
-    // delivers the queued reply as an inbound DistEvent::Message. We do not
-    // depend on the reply's value here -- the assertion is that processing the
-    // inbound message does not tear the peer down.
-    let _ = pool
-        .with_peer(&node, |_adapter, rpc| {
+    // Issue a gen_server call and dispatch it. `gen_server_call` only
+    // registers the pending alias and returns the request; dispatching it
+    // through the adapter is what lets the mock capture the alias and
+    // deliver the queued reply as an inbound DistEvent::Message on the next
+    // poll. The pending id travels out of the closure so a later call can
+    // observe the reply inside the same `Rpc`.
+    let pending_id = pool
+        .with_peer(&node, |adapter, rpc| {
             Box::pin(async move {
-                let _ = rpc.gen_server_call(
+                let (pending_id, request) = rpc.gen_server_call(
                     GenServerTarget::Named(Atom::from_utf8(b"srv").unwrap()),
                     Term::Atom(Atom::from_utf8(b"ping").unwrap()),
                 );
+                adapter
+                    .send(request)
+                    .await
+                    .expect("gen_server_call request must reach the adapter");
+                pending_id
             })
         })
-        .await;
+        .await
+        .expect("with_peer for the gen_server call");
 
     // Let the actor poll, ingest the inbound message, and feed it to Rpc.
     tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Delivery observed, not assumed: the reply must have reached this
+    // peer's `Rpc` and resolved the pending alias with the queued term.
+    let status = pool
+        .with_peer(&node, move |_adapter, rpc| {
+            Box::pin(async move { rpc.poll(pending_id) })
+        })
+        .await
+        .expect("with_peer for the reply observation");
+    let Status::Ready(reply) = status else {
+        panic!("expected the inbound reply to resolve the pending call; got {status:?}");
+    };
+    assert_eq!(
+        reply,
+        Term::Atom(Atom::from_utf8(b"pong").unwrap()),
+        "the mock's queued reply must arrive as the inbound AliasSend"
+    );
 
     // No spurious teardown: peer is still Up and still reachable.
     assert_eq!(
@@ -894,14 +991,16 @@ async fn inbound_message_handled_without_teardown() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn with_peer_cancellation_does_not_corrupt_pool() {
+async fn dropping_unpolled_with_peer_does_not_corrupt_pool() {
     let pool = mock_pool();
     let node = test_node("cancel@localhost");
     pool.add_peer(node.clone()).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Issue a with_peer call and drop the future immediately. The pool should
-    // remain healthy: subsequent with_peer calls should succeed.
+    // Build a with_peer future and drop it before its first poll. Nothing was
+    // admitted: the pool never saw the request (lookup, reply channel, and
+    // command admission all happen when the future first runs). The pool
+    // must remain healthy and fully usable afterwards.
     let fut = pool.with_peer(&node, |_a, _r| {
         Box::pin(async move {
             // Small yield to make the drop race more likely to observe.
@@ -1134,10 +1233,15 @@ async fn panicked_peer_reconnects_when_policy_allows() {
 
 // ---------------------------------------------------------------------------
 // Regression: stale ExitNotice from a previous `Up` generation must not
-// tear down a freshly-added peer of the same name. Without per-`Up` epoch
-// stamping, a `remove + add` cycle that races a queued exit notice would
-// see the supervisor walk into the new `Up`, emit a spurious `PeerDown`,
-// and transition the fresh entry to `Reconnecting` / `Failed`.
+// tear down a freshly-added peer of the same name. Each iteration provokes
+// an error exit (a panicking closure surfaces as an ExitNotice and runs the
+// supervisor's `on_peer_exit_inner` path), then removes and re-adds the
+// name, and asserts the fresh entry stays `Up` after a settling window.
+// This is a repeated race smoke check: it does not synchronise the
+// supervisor's stale-notice processing against the fresh publication, so it
+// cannot place the two orderings. (The `emit_clean_disconnect` unit tests
+// in `src/pool/tokio/pool.rs` cover the clean-disconnect path, not this
+// error-exit path.)
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1147,9 +1251,8 @@ async fn stale_exit_notice_does_not_tear_down_re_added_peer() {
 
     // Run the race many times: each iteration adds, panics, removes, re-adds,
     // and asserts the new entry stays `Up` after a brief settling window.
-    // Without the epoch fix, this test is flaky under multi-thread tokio
-    // because the supervisor's processing of the stale notice can race past
-    // the re-add and tear the new entry down.
+    // The removal and re-add may land before or after the supervisor
+    // processes the stale notice; either way the fresh entry must survive.
     for i in 0..32 {
         pool.add_peer(node.clone()).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1193,9 +1296,9 @@ async fn stale_exit_notice_does_not_tear_down_re_added_peer() {
 // Regression: a clean-shutdown ExitNotice from a removed peer must
 // not emit a spurious PeerDown { Disconnect } for a freshly re-added peer of
 // the same name. The deterministic proof lives in the `emit_clean_disconnect`
-// unit test in `src/pool.rs` (the race window is too narrow for a reliable
-// black-box test); this integration test is a wiring smoke check that the
-// remove + immediate re-add cycle leaves the peer healthy.
+// unit test in `src/pool/tokio/pool.rs` (the race window is too narrow for a
+// reliable black-box test); this integration test is a wiring smoke check
+// that the remove + immediate re-add cycle leaves the peer healthy.
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1313,7 +1416,7 @@ async fn connect_failure_emits_reconnect_events() {
 }
 
 #[tokio::test]
-async fn liveness_probe_runs_before_peer_up() {
+async fn liveness_probe_success_publishes_peer_up() {
     let probe_calls = Arc::new(AtomicUsize::new(0));
     let probe_calls_for_closure = Arc::clone(&probe_calls);
     let pool = mock_pool().with_liveness_probe(move |_adapter| {
@@ -1328,6 +1431,10 @@ async fn liveness_probe_runs_before_peer_up() {
     pool.add_peer(node).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
+    // Committed predicates: the probe ran exactly once, the peer published
+    // as Up, and a PeerUp event was emitted. (Relative ordering between the
+    // probe's completion and publication is covered by the deterministic
+    // connect path, not by this black-box check.)
     assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
     assert_eq!(pool.healthy_count(), 1);
     let events = pool.poll_events(Duration::from_millis(10)).await;
@@ -1447,6 +1554,8 @@ async fn liveness_probe_runs_again_on_reconnect() {
 /// emit `ReconnectGaveUp` after the third failure, not retry indefinitely.
 #[tokio::test]
 async fn gave_up_fires_when_max_attempts_greater_than_one() {
+    let connector_calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_connector = Arc::clone(&connector_calls);
     let pool = Pool::with_connector(
         PoolConfig {
             reconnect: ReconnectPolicy::FixedDelay {
@@ -1457,7 +1566,8 @@ async fn gave_up_fires_when_max_attempts_greater_than_one() {
         },
         test_local_caller(),
         PoolLayout::TaskPerPeer,
-        |_node| {
+        move |_node| {
+            calls_for_connector.fetch_add(1, Ordering::SeqCst);
             futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
                 ConnectError::message("permanent failure"),
             ))
@@ -1470,13 +1580,25 @@ async fn gave_up_fires_when_max_attempts_greater_than_one() {
     // Allow enough time for 3 attempts at 10ms each with room to spare.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
+    // The connector ran exactly once per attempt and no more after give-up.
+    assert_eq!(
+        connector_calls.load(Ordering::SeqCst),
+        3,
+        "exactly three connect attempts must fire before give-up"
+    );
+
     let events = pool.poll_events(Duration::from_millis(10)).await;
-    let gave_up = events
-        .iter()
-        .any(|e| matches!(e, PoolEvent::ReconnectGaveUp { .. }));
+    let gave_up = events.iter().any(|e| {
+        matches!(
+            e,
+            PoolEvent::ReconnectGaveUp { node: gave_up_node, attempts, .. }
+                if gave_up_node == &node && *attempts == 3
+        )
+    });
     assert!(
         gave_up,
-        "expected ReconnectGaveUp after max_attempts=3; got: {events:?}"
+        "expected ReconnectGaveUp(node = exhaust@localhost, attempts = 3) \
+         after max_attempts=3; got: {events:?}"
     );
 }
 
@@ -2192,7 +2314,7 @@ async fn adapter_close_emits_peerdown_with_mapped_reason_multiplexed() {
 /// Multiplexed variant of `inbound_message_handled_without_teardown`.
 #[tokio::test]
 async fn inbound_message_handled_without_teardown_multiplexed() {
-    use erly_dist::rpc::GenServerTarget;
+    use erly_dist::rpc::{GenServerTarget, Status};
     use erly_etf::Term;
     use erly_symbols::Atom;
 
@@ -2214,18 +2336,44 @@ async fn inbound_message_handled_without_teardown_multiplexed() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(pool.healthy_count(), 1);
 
-    let _ = pool
-        .with_peer(&node, |_adapter, rpc| {
+    // Dispatch the gen_server_call request and keep its pending id (see the
+    // task-per-peer variant): `gen_server_call` returns the request without
+    // sending it.
+    let pending_id = pool
+        .with_peer(&node, |adapter, rpc| {
             Box::pin(async move {
-                let _ = rpc.gen_server_call(
+                let (pending_id, request) = rpc.gen_server_call(
                     GenServerTarget::Named(Atom::from_utf8(b"srv").unwrap()),
                     Term::Atom(Atom::from_utf8(b"ping").unwrap()),
                 );
+                adapter
+                    .send(request)
+                    .await
+                    .expect("gen_server_call request must reach the adapter");
+                pending_id
             })
         })
-        .await;
+        .await
+        .expect("with_peer for the gen_server call");
 
     tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Delivery observed, not assumed: the reply must have reached this
+    // peer's `Rpc` and resolved the pending alias with the queued term.
+    let status = pool
+        .with_peer(&node, move |_adapter, rpc| {
+            Box::pin(async move { rpc.poll(pending_id) })
+        })
+        .await
+        .expect("with_peer for the reply observation");
+    let Status::Ready(reply) = status else {
+        panic!("expected the inbound reply to resolve the pending call; got {status:?}");
+    };
+    assert_eq!(
+        reply,
+        Term::Atom(Atom::from_utf8(b"pong").unwrap()),
+        "the mock's queued reply must arrive as the inbound AliasSend"
+    );
 
     assert_eq!(
         pool.healthy_count(),
@@ -2280,18 +2428,22 @@ async fn remove_peer_tears_down_promptly_under_command_backlog_multiplexed() {
         matches!(
             e,
             PoolEvent::PeerDown {
+                node: down_node,
                 reason: PeerDownReason::Disconnect,
                 ..
-            }
+            } if down_node == &node
         )
     });
     assert!(
         saw_disconnect,
-        "expected PeerDown(Disconnect) after remove under backlog (Multiplexed); got: {events:?}"
+        "expected PeerDown(Disconnect) for {node:?} after remove under backlog (Multiplexed); got: {events:?}"
     );
 
     for h in handles {
-        let _ = h.await;
+        tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .expect("backlog request did not drain after removal (Multiplexed)")
+            .expect("backlog request task panicked (Multiplexed)");
     }
 }
 
