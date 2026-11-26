@@ -299,9 +299,13 @@ fn cbif_init_compress<'call>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
+    let ctx = match CompressCtx::new() {
+        Ok(c) => c,
+        Err(e) => return raise_zstd_err(env, &e.0),
+    };
     let cold = env.resources.alloc_resource(CoreCompressRes {
         owner_pid: env.self_pid,
-        inner: Mutex::new(Some(CompressCtx::new())),
+        inner: Mutex::new(Some(ctx)),
     });
     let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
     BifRet::ok(BifVal::from_raw_unchecked_call(w))
@@ -314,9 +318,13 @@ fn cbif_init_decompress<'call>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
+    let ctx = match DecompressCtx::new() {
+        Ok(d) => d,
+        Err(e) => return raise_zstd_err(env, &e.0),
+    };
     let cold = env.resources.alloc_resource(CoreDecompressRes {
         owner_pid: env.self_pid,
-        inner: Mutex::new(Some(DecompressCtx::new())),
+        inner: Mutex::new(Some(ctx)),
     });
     let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
     BifRet::ok(BifVal::from_raw_unchecked_call(w))

@@ -249,7 +249,7 @@ fn cparameter(key: &str, value: i32) -> Option<CParameter> {
         "minMatch" => CParameter::MinMatch(value as u32),
         "targetLength" => CParameter::TargetLength(value as u32),
         "targetCBlockSize" => CParameter::TargetCBlockSize(value as u32),
-        "strategy" => CParameter::Strategy(strategy_int(value)),
+        "strategy" => CParameter::Strategy(strategy_int(value)?),
         "enableLongDistanceMatching" => CParameter::EnableLongDistanceMatching(value != 0),
         "ldmHashLog" => CParameter::LdmHashLog(value as u32),
         "ldmMinMatch" => CParameter::LdmMinMatch(value as u32),
@@ -262,8 +262,8 @@ fn cparameter(key: &str, value: i32) -> Option<CParameter> {
     })
 }
 
-fn strategy_int(value: i32) -> Strategy {
-    match value {
+fn strategy_int(value: i32) -> Option<Strategy> {
+    Some(match value {
         1 => Strategy::ZSTD_fast,
         2 => Strategy::ZSTD_dfast,
         3 => Strategy::ZSTD_greedy,
@@ -273,10 +273,8 @@ fn strategy_int(value: i32) -> Strategy {
         7 => Strategy::ZSTD_btopt,
         8 => Strategy::ZSTD_btultra,
         9 => Strategy::ZSTD_btultra2,
-        // 0 = "use the strategy implied by the level"; libzstd treats strategy 0
-        // as default. Only reached for the `default` atom, whose set is a no-op.
-        _ => Strategy::ZSTD_fast,
-    }
+        _ => return None,
+    })
 }
 
 /// Decode a `set_parameter` value against a parameter's kind, returning the
@@ -308,17 +306,30 @@ pub(crate) struct CompressCtx {
     /// A referenced `CDict` (`ZSTD_CCtx_refCDict`) pinned alive for as long as
     /// the context may use it.
     pinned_dict: Option<Resource<CompressDict>>,
+    /// Raw dictionary bytes loaded via `load_dictionary`, retained so resetting
+    /// `strategy` to `default` can restore the dictionary cleanly.
+    loaded_dict: Option<Vec<u8>>,
+    /// True once streaming begins until `EndDirective::End` completes or `reset()`.
+    in_stream: bool,
+    /// Deferred reset to default strategy requested mid-stream, applied once
+    /// `streamStage` returns to `zcss_init`.
+    pending_strategy_reset: bool,
 }
 
 selected_nif_resource!(CompressCtx, "zstd_compress_context");
 
 impl CompressCtx {
-    pub(crate) fn new() -> Self {
-        Self {
-            cctx: CCtx::create(),
+    pub(crate) fn new() -> Result<Self, ZstdError> {
+        let cctx = CCtx::try_create()
+            .ok_or_else(|| ZstdError("Allocation error : not enough memory".to_owned()))?;
+        Ok(Self {
+            cctx,
             params: HashMap::new(),
             pinned_dict: None,
-        }
+            loaded_dict: None,
+            in_stream: false,
+            pending_strategy_reset: false,
+        })
     }
 
     pub(crate) fn set_pledged_src_size(&mut self, size: u64) -> Result<(), ZstdError> {
@@ -332,11 +343,57 @@ impl CompressCtx {
     ) -> Result<(), ParamError> {
         let (canon, kind, _default) = cparam_entry(key).ok_or(ParamError::InvalidKey)?;
         let stored = decode_value(kind, value)?;
+        if *canon == "strategy" && stored == 0 {
+            if self.params.get("strategy").copied().unwrap_or(0) != 0 {
+                if self.in_stream {
+                    self.pending_strategy_reset = true;
+                } else {
+                    self.reset_to_default_strategy()?;
+                    self.pending_strategy_reset = false;
+                }
+            }
+            self.params.remove("strategy");
+            return Ok(());
+        }
+        let stored = if *canon == "compressionLevel" {
+            let clamped = stored.clamp(zstd_safe::min_c_level(), zstd_safe::max_c_level());
+            if clamped == 0 { DEFAULT_LEVEL } else { clamped }
+        } else {
+            stored
+        };
         let param = cparameter(canon, stored).ok_or(ParamError::InvalidKey)?;
         self.cctx
             .set_parameter(param)
             .map_err(|e| ParamError::Zstd(zstd_safe::get_error_name(e).to_owned()))?;
+        if *canon == "strategy" {
+            self.pending_strategy_reset = false;
+        }
         self.params.insert(canon, stored);
+        Ok(())
+    }
+
+    /// Reset `ZSTD_c_strategy` back to `0` (`default`), which `zstd_safe` cannot
+    /// express directly because `zstd_sys::ZSTD_strategy` omits discriminant `0`.
+    fn reset_to_default_strategy(&mut self) -> Result<(), ParamError> {
+        check(self.cctx.reset(zstd_safe::ResetDirective::Parameters))
+            .map_err(|e| ParamError::Zstd(e.0))?;
+        for (&k, &v) in &self.params {
+            if k == "strategy" {
+                continue;
+            }
+            if let Some(param) = cparameter(k, v) {
+                self.cctx
+                    .set_parameter(param)
+                    .map_err(|e| ParamError::Zstd(zstd_safe::get_error_name(e).to_owned()))?;
+            }
+        }
+        if let Some(ref dict) = self.pinned_dict {
+            dict.with_value(|d| check(self.cctx.ref_cdict(&d.cdict)).map(|_| ()))
+                .map_err(|_| ParamError::Zstd("dictionary resource is closed".to_owned()))?
+                .map_err(|e| ParamError::Zstd(e.0))?;
+        } else if let Some(ref raw) = self.loaded_dict {
+            check(self.cctx.load_dictionary(raw)).map_err(|e| ParamError::Zstd(e.0))?;
+        }
         Ok(())
     }
 
@@ -364,6 +421,7 @@ impl CompressCtx {
     pub(crate) fn load_dictionary(&mut self, dict: &[u8]) -> Result<(), ZstdError> {
         check(self.cctx.load_dictionary(dict))?;
         self.pinned_dict = None;
+        self.loaded_dict = (!dict.is_empty()).then(|| dict.to_vec());
         Ok(())
     }
 
@@ -372,6 +430,7 @@ impl CompressCtx {
         dict.with_value(|d| check(self.cctx.ref_cdict(&d.cdict)).map(|_| ()))
             .map_err(|_| ZstdError("dictionary resource is closed".to_owned()))??;
         self.pinned_dict = Some(dict.clone());
+        self.loaded_dict = None;
         Ok(())
     }
 
@@ -379,6 +438,11 @@ impl CompressCtx {
         // `ZSTD_reset_session_only` -- drop any in-flight stream but keep the
         // parameters (OTP's `reset_compress_context`).
         let _ = self.cctx.reset(zstd_safe::ResetDirective::SessionOnly);
+        self.in_stream = false;
+        if self.pending_strategy_reset {
+            let _ = self.reset_to_default_strategy();
+            self.pending_strategy_reset = false;
+        }
     }
 
     /// One streaming compression step: the `compress_stream_nif` body.
@@ -391,10 +455,21 @@ impl CompressCtx {
         let outcome = run_codec(chunk, input, dir, |out, inb| {
             check(self.cctx.compress_stream2(out, inb, dir.to_zstd()))
         });
-        if outcome.is_err() {
-            // Match zstd_nif.c: a failed stream resets the session so the context
-            // is reusable.
-            self.reset();
+        match &outcome {
+            Err(_) => {
+                // Match zstd_nif.c: a failed stream resets the session so the context
+                // is reusable.
+                self.reset();
+            }
+            Ok(CodecOutcome::Done { .. }) if dir == EndDirective::End => {
+                self.in_stream = false;
+                if self.pending_strategy_reset {
+                    self.reset();
+                }
+            }
+            Ok(_) => {
+                self.in_stream = true;
+            }
         }
         outcome
     }
@@ -416,12 +491,14 @@ pub(crate) struct DecompressCtx {
 selected_nif_resource!(DecompressCtx, "zstd_decompress_context");
 
 impl DecompressCtx {
-    pub(crate) fn new() -> Self {
-        Self {
-            dctx: DCtx::create(),
+    pub(crate) fn new() -> Result<Self, ZstdError> {
+        let dctx = DCtx::try_create()
+            .ok_or_else(|| ZstdError("Allocation error : not enough memory".to_owned()))?;
+        Ok(Self {
+            dctx,
             window_log_max: None,
             pinned_dict: None,
-        }
+        })
     }
 
     pub(crate) fn set_parameter(
@@ -441,7 +518,12 @@ impl DecompressCtx {
         self.dctx
             .set_parameter(DParameter::WindowLogMax(v as u32))
             .map_err(|e| ParamError::Zstd(zstd_safe::get_error_name(e).to_owned()))?;
-        self.window_log_max = Some(v);
+        let effective = if v == 0 {
+            zstd_sys::ZSTD_WINDOWLOG_LIMIT_DEFAULT as i32
+        } else {
+            v
+        };
+        self.window_log_max = Some(effective);
         Ok(())
     }
 
@@ -503,7 +585,9 @@ fn run_codec(
         &mut zstd_safe::InBuffer<'_>,
     ) -> Result<usize, ZstdError>,
 ) -> Result<CodecOutcome, ZstdError> {
-    let mut out = Vec::with_capacity(chunk);
+    let mut out = Vec::new();
+    out.try_reserve_exact(chunk)
+        .map_err(|_| ZstdError("Allocation error : not enough memory".to_owned()))?;
     let mut in_buf = zstd_safe::InBuffer::around(input);
     let mut out_buf = zstd_safe::OutBuffer::around(&mut out);
 
@@ -616,9 +700,11 @@ pub(crate) struct FrameHeader {
 }
 
 /// Read a zstd frame header (`get_frame_header_nif`). Returns the libzstd error
-/// name on a non-frame or malformed input, which the caller raises as
-/// `{zstd_error, Msg}`. That is the shape `zstd:get_frame_header/1` catches to
-/// yield `{error, Reason}`, and `zstd:get_dict_id/1` uses to route frame-vs-dict.
+/// name on a non-frame or malformed input, or `"Src size is incorrect"` when
+/// the input ends before the full header (`ZSTD_getFrameHeader` returns `> 0`),
+/// which the caller raises as `{zstd_error, Msg}`. That is the shape
+/// `zstd:get_frame_header/1` catches to yield `{error, Reason}`, and
+/// `zstd:get_dict_id/1` uses to route frame-vs-dict.
 ///
 /// The one direct `zstd_sys` call in this crate: `zstd_safe` does not wrap
 /// `ZSTD_getFrameHeader`. It reads a header struct out of a byte slice with no
@@ -632,14 +718,18 @@ pub(crate) fn get_frame_header(src: &[u8]) -> Result<FrameHeader, String> {
 
     let mut hdr = std::mem::MaybeUninit::<zstd_sys::ZSTD_FrameHeader>::zeroed();
     // Safety: `ZSTD_getFrameHeader` writes `*hdr` and reads `src[..len]`; both
-    // pointers are valid, and the return code is checked before `hdr` is read.
+    // pointers are valid, and the return code is checked for both error and
+    // incomplete-header (`> 0`) status before `hdr` is read.
     let code =
         unsafe { zstd_sys::ZSTD_getFrameHeader(hdr.as_mut_ptr(), src.as_ptr().cast(), src.len()) };
     // Safety: `ZSTD_isError` is a pure predicate over the size_t return.
     if unsafe { zstd_sys::ZSTD_isError(code) } != 0 {
         return Err(zstd_safe::get_error_name(code).to_owned());
     }
-    // Safety: a non-error return means libzstd populated the header.
+    if code > 0 {
+        return Err("Src size is incorrect".to_owned());
+    }
+    // Safety: `code == 0` means libzstd populated the header completely.
     let hdr = unsafe { hdr.assume_init() };
 
     // The libzstd header fields are `c_ulonglong` / `c_uint`, which are `u64` /
@@ -664,7 +754,7 @@ mod tests {
     /// Drive a streaming compress of `data` end-to-end (the `codec_loop` an OTP
     /// `zstd:compress/2` runs), returning the concatenated frame.
     fn stream_compress(data: &[u8], level: i32) -> Vec<u8> {
-        let mut ctx = CompressCtx::new();
+        let mut ctx = CompressCtx::new().unwrap();
         if level != DEFAULT_LEVEL {
             ctx.set_parameter("compressionLevel", &ParamValue::Int(i64::from(level)))
                 .expect("set level");
@@ -675,7 +765,7 @@ mod tests {
 
     /// Drive a streaming decompress of a complete `frame`.
     fn stream_decompress(frame: &[u8]) -> Vec<u8> {
-        let mut ctx = DecompressCtx::new();
+        let mut ctx = DecompressCtx::new().unwrap();
         drive_stream(|d, dir| ctx.stream(d, dir), frame)
     }
 
@@ -740,7 +830,7 @@ mod tests {
                 (x >> 24) as u8
             })
             .collect();
-        let mut cctx = CompressCtx::new();
+        let mut cctx = CompressCtx::new().unwrap();
         let mut compressed = Vec::new();
         let mut pending = &data[..];
         let mut saw_continue_rem = false;
@@ -795,7 +885,7 @@ mod tests {
 
     #[test]
     fn get_parameter_reads_back_defaults_and_sets() {
-        let mut ctx = CompressCtx::new();
+        let mut ctx = CompressCtx::new().unwrap();
         assert!(matches!(
             ctx.get_parameter("compressionLevel"),
             Ok(ParamGet::Int(3))
@@ -840,7 +930,7 @@ mod tests {
         // windowLog + strategy + checksum + LDM: an aggressively-parameterised
         // frame still round-trips (params affect ratio, not correctness).
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 97) as u8).collect();
-        let mut ctx = CompressCtx::new();
+        let mut ctx = CompressCtx::new().unwrap();
         ctx.set_parameter("windowLog", &ParamValue::Int(20))
             .unwrap();
         ctx.set_parameter("strategy", &ParamValue::Atom("btultra2".into()))
@@ -868,7 +958,7 @@ mod tests {
         assert_eq!(cdict_id(&cdict), dict_id_from_dict(&dict_bytes));
 
         let cdict_res = Resource::new(cdict);
-        let mut cctx = CompressCtx::new();
+        let mut cctx = CompressCtx::new().unwrap();
         cctx.ref_cdict(&cdict_res).expect("ref cdict");
         cctx.set_pledged_src_size(data.len() as u64).unwrap();
         let frame = drive_stream(|d, dir| cctx.stream(d, dir), &data);
@@ -877,7 +967,7 @@ mod tests {
         assert_eq!(dict_id_from_frame(&frame), cdict_id_res(&cdict_res));
 
         let ddict_res = Resource::new(ddict);
-        let mut dctx = DecompressCtx::new();
+        let mut dctx = DecompressCtx::new().unwrap();
         dctx.ref_ddict(&ddict_res).expect("ref ddict");
         assert_eq!(drive_stream(|d, dir| dctx.stream(d, dir), &frame), data);
     }
@@ -888,7 +978,7 @@ mod tests {
         let data = b"common-prefix-shared-across-records-payload-42".to_vec();
 
         let cdict = Resource::new(create_cdict(&dict_bytes, DEFAULT_LEVEL).expect("cdict"));
-        let mut cctx = CompressCtx::new();
+        let mut cctx = CompressCtx::new().unwrap();
         cctx.ref_cdict(&cdict).expect("ref cdict");
         cctx.stream(b"hello", EndDirective::Continue)
             .expect("start a frame");
@@ -905,12 +995,12 @@ mod tests {
     fn failed_mid_stream_decompress_dictionary_load_keeps_the_ddict_pinned() {
         let dict_bytes = b"common-prefix-shared-across-records-".repeat(32);
         let data = b"common-prefix-shared-across-records-payload-42".to_vec();
-        let mut plain = CompressCtx::new();
+        let mut plain = CompressCtx::new().unwrap();
         plain.set_pledged_src_size(data.len() as u64).unwrap();
         let frame = drive_stream(|d, dir| plain.stream(d, dir), &data);
 
         let ddict = Resource::new(create_ddict(&dict_bytes).expect("ddict"));
-        let mut dctx = DecompressCtx::new();
+        let mut dctx = DecompressCtx::new().unwrap();
         dctx.ref_ddict(&ddict).expect("ref ddict");
         dctx.stream(&frame[..frame.len() / 2], EndDirective::Continue)
             .expect("start a frame");
@@ -937,5 +1027,177 @@ mod tests {
         // A raw (non-frame) binary is an error -- the branch `get_dict_id/1`
         // uses to route to the dict path.
         assert!(get_frame_header(b"not a zstd frame").is_err());
+    }
+
+    #[test]
+    fn get_frame_header_rejects_empty_and_truncated_headers() {
+        let frame = stream_compress(b"truncated header payload", DEFAULT_LEVEL);
+        assert!(get_frame_header(&[]).is_err());
+        assert!(get_frame_header(&frame[..4]).is_err());
+    }
+
+    #[test]
+    fn set_parameter_normalizes_compression_level_and_window_log_max() {
+        let mut cctx = CompressCtx::new().unwrap();
+        cctx.set_parameter("compressionLevel", &ParamValue::Int(999))
+            .unwrap();
+        assert!(matches!(
+            cctx.get_parameter("compressionLevel"),
+            Ok(ParamGet::Int(n)) if n == i64::from(zstd_safe::max_c_level())
+        ));
+        cctx.set_parameter("compressionLevel", &ParamValue::Int(-999_999))
+            .unwrap();
+        assert!(matches!(
+            cctx.get_parameter("compressionLevel"),
+            Ok(ParamGet::Int(n)) if n == i64::from(zstd_safe::min_c_level())
+        ));
+        cctx.set_parameter("compressionLevel", &ParamValue::Int(0))
+            .unwrap();
+        assert!(matches!(
+            cctx.get_parameter("compressionLevel"),
+            Ok(ParamGet::Int(3))
+        ));
+
+        let mut dctx = DecompressCtx::new().unwrap();
+        dctx.set_parameter("windowLogMax", &ParamValue::Int(20))
+            .unwrap();
+        assert!(matches!(
+            dctx.get_parameter("windowLogMax"),
+            Ok(ParamGet::Int(20))
+        ));
+        dctx.set_parameter("windowLogMax", &ParamValue::Int(0))
+            .unwrap();
+        assert!(matches!(
+            dctx.get_parameter("windowLogMax"),
+            Ok(ParamGet::Int(27))
+        ));
+    }
+
+    #[test]
+    fn strategy_default_restores_level_implied_strategy() {
+        let data: Vec<u8> = (0..8192u32)
+            .map(|i| {
+                let x = i.wrapping_mul(2_654_435_761) >> 24;
+                b"abcdef0123456789\n "[((x as usize) + ((i as usize) % 7)) % 18]
+            })
+            .collect();
+
+        let mut expected_ctx = CompressCtx::new().unwrap();
+        expected_ctx
+            .set_parameter("compressionLevel", &ParamValue::Int(9))
+            .unwrap();
+        expected_ctx
+            .set_pledged_src_size(data.len() as u64)
+            .unwrap();
+        let expected_frame = drive_stream(|d, dir| expected_ctx.stream(d, dir), &data);
+
+        let mut fast_ctx = CompressCtx::new().unwrap();
+        fast_ctx
+            .set_parameter("compressionLevel", &ParamValue::Int(9))
+            .unwrap();
+        fast_ctx
+            .set_parameter("strategy", &ParamValue::Atom("fast".into()))
+            .unwrap();
+        fast_ctx.set_pledged_src_size(data.len() as u64).unwrap();
+        let fast_frame = drive_stream(|d, dir| fast_ctx.stream(d, dir), &data);
+        assert_ne!(
+            fast_frame, expected_frame,
+            "level 9 default strategy must differ from explicit fast"
+        );
+
+        let mut reset_ctx = CompressCtx::new().unwrap();
+        reset_ctx
+            .set_parameter("compressionLevel", &ParamValue::Int(9))
+            .unwrap();
+        reset_ctx
+            .set_parameter("strategy", &ParamValue::Atom("fast".into()))
+            .unwrap();
+        reset_ctx
+            .set_parameter("strategy", &ParamValue::Atom("default".into()))
+            .unwrap();
+        assert!(matches!(
+            reset_ctx.get_parameter("strategy"),
+            Ok(ParamGet::Strategy("default"))
+        ));
+        reset_ctx.set_pledged_src_size(data.len() as u64).unwrap();
+        let reset_frame = drive_stream(|d, dir| reset_ctx.stream(d, dir), &data);
+        assert_eq!(reset_frame, expected_frame);
+
+        // Resetting strategy to `default` also preserves a pinned CDict.
+        let dict_bytes = b"common-prefix-shared-across-records-".repeat(32);
+        let cdict = Resource::new(create_cdict(&dict_bytes, DEFAULT_LEVEL).expect("cdict"));
+        let mut dict_ctx = CompressCtx::new().unwrap();
+        dict_ctx.ref_cdict(&cdict).unwrap();
+        dict_ctx
+            .set_parameter("strategy", &ParamValue::Atom("btopt".into()))
+            .unwrap();
+        dict_ctx
+            .set_parameter("strategy", &ParamValue::Atom("default".into()))
+            .unwrap();
+        assert!(dict_ctx.pinned_dict.is_some());
+        dict_ctx
+            .set_pledged_src_size(dict_bytes.len() as u64)
+            .unwrap();
+        let dict_frame = drive_stream(|d, dir| dict_ctx.stream(d, dir), &dict_bytes);
+        assert_eq!(dict_id_from_frame(&dict_frame), cdict_id_res(&cdict));
+    }
+
+    #[test]
+    fn strategy_default_mid_stream_stages_reset_for_next_frame() {
+        let data: Vec<u8> = (0..8192u32)
+            .map(|i| {
+                let x = i.wrapping_mul(2_654_435_761) >> 24;
+                b"abcdef0123456789\n "[((x as usize) + ((i as usize) % 7)) % 18]
+            })
+            .collect();
+
+        let mut expected_ctx = CompressCtx::new().unwrap();
+        expected_ctx
+            .set_parameter("compressionLevel", &ParamValue::Int(9))
+            .unwrap();
+        expected_ctx
+            .set_pledged_src_size(data.len() as u64)
+            .unwrap();
+        let expected_frame = drive_stream(|d, dir| expected_ctx.stream(d, dir), &data);
+
+        let mut ctx = CompressCtx::new().unwrap();
+        ctx.set_parameter("compressionLevel", &ParamValue::Int(9))
+            .unwrap();
+        ctx.set_parameter("strategy", &ParamValue::Atom("fast".into()))
+            .unwrap();
+
+        let step = ctx.stream(b"hello", EndDirective::Continue).unwrap();
+        assert!(matches!(
+            step,
+            CodecOutcome::Continue { .. }
+                | CodecOutcome::ContinueRem { .. }
+                | CodecOutcome::Flush { .. }
+        ));
+
+        ctx.set_parameter("strategy", &ParamValue::Atom("default".into()))
+            .unwrap();
+        assert!(matches!(
+            ctx.get_parameter("strategy"),
+            Ok(ParamGet::Strategy("default"))
+        ));
+
+        loop {
+            match ctx.stream(b"", EndDirective::End).unwrap() {
+                CodecOutcome::Done { .. } => break,
+                CodecOutcome::Continue { .. }
+                | CodecOutcome::ContinueRem { .. }
+                | CodecOutcome::Flush { .. } => {}
+            }
+        }
+
+        ctx.set_pledged_src_size(data.len() as u64).unwrap();
+        let next_frame = drive_stream(|d, dir| ctx.stream(d, dir), &data);
+        assert_eq!(next_frame, expected_frame);
+    }
+
+    #[test]
+    fn run_codec_returns_typed_error_on_unreservable_chunk() {
+        let err = run_codec(usize::MAX, b"", EndDirective::End, |_, _| Ok(0));
+        assert!(err.is_err());
     }
 }
