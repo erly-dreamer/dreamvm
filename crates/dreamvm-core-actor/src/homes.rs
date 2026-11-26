@@ -82,16 +82,41 @@ impl<'a, 'turn> BeamDecode<'a, 'turn> for RawWord {
 }
 
 impl BeamEncode for i64 {
-    #[inline(always)]
-    fn encode_to_owner(&self, _owner: &mut RegionOwner) -> RawWord {
-        RawWord::small(*self)
+    #[inline]
+    fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
+        if let Some(w) = RawWord::try_from_i64(*self) {
+            return w;
+        }
+        owner.reserve_young(2);
+        let idx = owner.young_top;
+        owner.young[idx] = RawWord::big_int_header(*self < 0, 1);
+        owner.young[idx + 1] = RawWord(self.unsigned_abs());
+        owner.young_top = idx + 2;
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
     }
 }
 
 impl<'a, 'turn> BeamDecode<'a, 'turn> for i64 {
-    #[inline(always)]
-    fn decode_from_turn(_read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
-        word.as_small()
+    #[inline]
+    fn decode_from_turn(read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        if let Some(s) = word.as_small() {
+            return Some(s);
+        }
+        let view = dreamvm_core_heap::bigint::read_bigint_view(read, word)?;
+        let mut limbs = view.limbs();
+        if limbs.len() != 1 {
+            return None;
+        }
+        let mag = limbs.next()?;
+        if view.is_negative {
+            if mag == (i64::MIN as u64) {
+                Some(i64::MIN)
+            } else {
+                i64::try_from(mag).ok().map(|v| -v)
+            }
+        } else {
+            i64::try_from(mag).ok()
+        }
     }
 }
 
@@ -148,9 +173,19 @@ impl<'a, 'turn> BeamDecode<'a, 'turn> for f64 {
 
 impl BeamEncode for [u8] {
     fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
-        let (bin_w, _) = owner
+        let need = if self.len() <= dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT {
+            1 + self.len().div_ceil(8)
+        } else {
+            2
+        };
+        owner.reserve_young(need);
+        let (bin_w, overflow) = owner
             .with_heap_mut(|h| alloc_binary_raw(h, self))
             .expect("valid RegionOwner slice in encode_to_owner");
+        debug_assert!(
+            overflow.is_none(),
+            "reserved young space must satisfy binary allocation without overflow"
+        );
         bin_w
     }
 }
@@ -284,6 +319,15 @@ impl<'a, 'turn, T: BeamDecode<'a, 'turn>, E: BeamDecode<'a, 'turn>> BeamDecode<'
     for Result<T, E>
 {
     fn decode_from_turn(read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        if word.raw().tag() != TAG_TUPLE {
+            return None;
+        }
+        let s = read.space_slice(word.raw().0);
+        let idx = word.raw().ptr_index();
+        let hdr = s.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 2 {
+            return None;
+        }
         let tag_atom = read.tuple_element_1based(word, 1)?.as_atom()?;
         let payload = read.tuple_element_1based(word, 2)?;
         match tag_atom {
@@ -448,9 +492,10 @@ pub enum AsyncFunResume {
 // 3. Home 1 — `AsyncFutureHome` + Drop-Safe `PendingRequest` (`RequestCancelCell`)
 // ============================================================================
 
-const REQ_STATE_ACTIVE: u8 = 0;
-const REQ_STATE_COMPLETED: u8 = 1;
-const REQ_STATE_CANCELLED: u8 = 2;
+const REQ_STATE_QUEUED: u8 = 0;
+const REQ_STATE_ACTIVE: u8 = 1;
+const REQ_STATE_COMPLETED: u8 = 2;
+const REQ_STATE_CANCELLED: u8 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RetiredRequest {
@@ -466,9 +511,23 @@ pub struct RequestCancelCell {
     pub target_pid: RawWord,
     reply_slot: Mutex<Option<Result<DetachedTerm, DetachedTerm>>>,
     retired_sink: Arc<Mutex<Vec<RetiredRequest>>>,
+    external_poke: Option<Waker>,
 }
 
 impl RequestCancelCell {
+    /// Transitions a queued `StartCall` to `ACTIVE`. Returns `false` if the
+    /// `PendingRequest` was already dropped before the driver admitted it.
+    pub(crate) fn try_activate(&self) -> bool {
+        self.state
+            .compare_exchange(
+                REQ_STATE_QUEUED,
+                REQ_STATE_ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
     pub fn complete_ok(&self, val: DetachedTerm) -> bool {
         if self
             .state
@@ -507,7 +566,9 @@ impl RequestCancelCell {
 }
 
 /// Drop-safe `$gen_call` future (`03` & `09`): dropping `PendingRequest` before completion
-/// atomically marks `RequestCancelCell` `CANCELLED` and queues `RetiredRequest` so the owning
+/// atomically marks `RequestCancelCell` `CANCELLED`. If the driver has not yet admitted the
+/// queued `StartCall`, it is dropped without installing an alias or monitor; if already
+/// admitted, a `RetiredRequest` is queued (and an external driver woken) so the owning
 /// `Actor` immediately deactivates its alias, demonitors `target_pid`, and flushes any racing
 /// `'DOWN'` / reply BEFORE reusing its `MailboxQueue`!
 pub struct PendingRequest {
@@ -528,22 +589,48 @@ impl Future for PendingRequest {
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        if self
-            .cell
-            .state
-            .compare_exchange(
-                REQ_STATE_ACTIVE,
-                REQ_STATE_CANCELLED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            self.cell.retired_sink.lock().unwrap().push(RetiredRequest {
-                alias_ref: self.cell.alias_ref,
-                mon_ref: self.cell.mon_ref,
-                target_pid: self.cell.target_pid,
-            });
+        loop {
+            match self.cell.state.load(Ordering::Acquire) {
+                REQ_STATE_QUEUED => {
+                    if self
+                        .cell
+                        .state
+                        .compare_exchange(
+                            REQ_STATE_QUEUED,
+                            REQ_STATE_CANCELLED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                REQ_STATE_ACTIVE => {
+                    if self
+                        .cell
+                        .state
+                        .compare_exchange(
+                            REQ_STATE_ACTIVE,
+                            REQ_STATE_CANCELLED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        self.cell.retired_sink.lock().unwrap().push(RetiredRequest {
+                            alias_ref: self.cell.alias_ref,
+                            mon_ref: self.cell.mon_ref,
+                            target_pid: self.cell.target_pid,
+                        });
+                        if let Some(poke) = &self.cell.external_poke {
+                            poke.wake_by_ref();
+                        }
+                        return;
+                    }
+                }
+                _ => return,
+            }
         }
     }
 }
@@ -792,14 +879,19 @@ impl AsyncHandle {
     /// Starts an OTP `$gen_call` (`{'$gen_call', {self(), AliasRef}, req}`) backed by a
     /// Drop-safe `PendingRequest` (`monitor` + one-shot `alias`).
     pub fn call_gen_server(&self, target: RawWord, req_payload: DetachedTerm) -> PendingRequest {
-        let (sched_id, _, slot_idx) = self.self_pid().as_pid().unwrap_or((0, 1, 0));
+        let (self_pid, external_poke) = {
+            let g = self.inner.lock().unwrap();
+            (g.self_pid, g.external.as_ref().map(|side| side.poke.clone()))
+        };
+        let (sched_id, _, slot_idx) = self_pid.as_pid().unwrap_or((0, 1, 0));
         let cell = Arc::new(RequestCancelCell {
-            state: AtomicU8::new(REQ_STATE_ACTIVE),
+            state: AtomicU8::new(REQ_STATE_QUEUED),
             alias_ref: pack_alias_ref_id(sched_id, slot_idx, true),
             mon_ref: alloc_kernel_ref_id(),
             target_pid: target,
             reply_slot: Mutex::new(None),
             retired_sink: Arc::clone(&self.retired_sink),
+            external_poke,
         });
         self.push_command(AsyncDriverCommand::StartCall {
             target,
@@ -1234,7 +1326,14 @@ impl AsyncFutureHome {
 
     pub fn drain_commands(&mut self) -> Vec<AsyncDriverCommand> {
         let mut g = self.shared.lock().unwrap();
-        let commands: Vec<_> = g.commands.drain(..).collect();
+        let commands: Vec<_> = g
+            .commands
+            .drain(..)
+            .filter(|c| match c {
+                AsyncDriverCommand::StartCall { cell, .. } => cell.try_activate(),
+                _ => true,
+            })
+            .collect();
         if commands
             .iter()
             .any(|c| matches!(c, AsyncDriverCommand::ApplyBeam { .. }))
@@ -1613,6 +1712,35 @@ pub trait ServiceHomeObj: Send {
     }
 }
 
+fn is_tuple_of_arity(read: &TurnRead<'_, '_>, word: RawWord, expected: usize) -> bool {
+    if word.tag() != TAG_TUPLE {
+        return false;
+    }
+    let s = read.space_slice(word.0);
+    let Some(hdr) = s.get(word.ptr_index()).map(|w| w.0) else {
+        return false;
+    };
+    (hdr & HDR_SUBTAG_MASK) == HDR_TUPLE && RawWord::header_payload(hdr) == expected
+}
+
+fn is_pid_word(read: &TurnRead<'_, '_>, word: RawWord) -> bool {
+    if word.as_pid().is_some() {
+        return true;
+    }
+    if word.tag() != TAG_BOXED {
+        return false;
+    }
+    let s = read.space_slice(word.0);
+    let Some(hdr) = s
+        .get(word.ptr_index())
+        .map(|w| dreamvm_core_word::HeaderWord(w.0))
+    else {
+        return false;
+    };
+    hdr.subtag_raw() == dreamvm_core_word::HDR_EXTERNAL_ID
+        && hdr.flags() == dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID
+}
+
 pub struct ServiceHome<S: TypedGenServer> {
     pub state: S,
 }
@@ -1658,7 +1786,9 @@ impl<S: TypedGenServer> ServiceHomeObj for ServiceHome<S> {
                 if arity == 3
                     && tag_atom == Some(atom_gen_call)
                     && let Some(from_bw) = read.tuple_element_1based(bw, 2)
+                    && is_tuple_of_arity(read, from_bw.raw(), 2)
                     && let Some(client_bw) = read.tuple_element_1based(from_bw, 1)
+                    && is_pid_word(read, client_bw.raw())
                     && let Some(tag_bw) = read.tuple_element_1based(from_bw, 2)
                     && let Some(req_bw) = read.tuple_element_1based(bw, 3)
                     && let Some(decoded_req) = S::CallReq::decode_from_turn(read, req_bw)
@@ -1860,8 +1990,11 @@ pub trait FiberCoroutine: Send + 'static {
 // 6. Home 4 — `ThreadHome` (`ThreadTierPool` Ceiling + `SPACE_DETACHED` Bridge)
 // ============================================================================
 
-/// Bounded OS-thread ceiling pool for `ThreadHome` actors (`09` §3.4).
-/// Releases permits strictly after `DrainThreadIdle` completes!
+/// Bounded OS-thread ceiling pool for `ThreadHome` actors.
+///
+/// Floors `max_threads == 0` to `1`. Permits are released idempotently via
+/// [`ThreadPermit::release_on_drain_idle`] or RAII `Drop` (host wrappers keep
+/// the permit live until terminal cleanup completes).
 pub struct ThreadTierPool {
     max_threads: usize,
     active: AtomicUsize,
@@ -1870,6 +2003,7 @@ pub struct ThreadTierPool {
 }
 
 impl ThreadTierPool {
+    /// Creates a bounded pool with at least `1` permit (`max_threads.max(1)`).
     pub fn new(max_threads: usize) -> Arc<Self> {
         Arc::new(Self {
             max_threads: max_threads.max(1),
@@ -1896,16 +2030,23 @@ impl ThreadTierPool {
         })
     }
 
+    /// Acquires a permit, waiting up to `timeout`. A `timeout` that cannot be
+    /// added to `Instant::now()` (unrepresentable far-future deadline) waits
+    /// without panicking until a permit becomes available.
     pub fn acquire_timeout(self: &Arc<Self>, timeout: Duration) -> Option<ThreadPermit> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut g = self.mtx.lock().unwrap();
         while *g >= self.max_threads {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return None;
-            }
-            let (ng, _) = self.cvar.wait_timeout(g, rem).unwrap();
-            g = ng;
+            g = match deadline {
+                Some(deadline) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return None;
+                    }
+                    self.cvar.wait_timeout(g, rem).unwrap().0
+                }
+                None => self.cvar.wait(g).unwrap(),
+            };
         }
         *g += 1;
         self.active.store(*g, Ordering::Release);
@@ -2090,8 +2231,10 @@ impl ThreadCtx {
     }
 
     pub fn send_encoded<T: BeamEncode>(&mut self, target: RawWord, val: &T) {
-        let raw = val.encode_to_owner(&mut self.local_heap);
-        let det = DetachedTerm::from_owner(&mut self.local_heap, raw);
+        let mark = self.local_heap.young_mark();
+        let word = val.encode_to_owner(&mut self.local_heap);
+        let det = DetachedTerm::from_owner(&mut self.local_heap, word);
+        self.local_heap.rewind_young(mark);
         self.send(SentTo::Process(target), det);
     }
 
@@ -2117,8 +2260,12 @@ impl ThreadCtx {
         monitor_ref
     }
 
+    /// Waits up to `timeout` for the next inbound message, returning `None` if
+    /// the deadline expires or the actor terminates. An unrepresentable
+    /// far-future `timeout` (`Instant::now().checked_add(timeout).is_none()`)
+    /// waits until a message arrives or the actor terminates without panicking.
     pub fn recv_timeout(&self, timeout: Duration) -> Option<DetachedTerm> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut g = self.bridge.to_thread.lock().unwrap();
         loop {
             if let Some(msg) = g.messages.pop_front() {
@@ -2127,12 +2274,16 @@ impl ThreadCtx {
             if self.bridge.actor_killed.load(Ordering::Acquire) {
                 return None;
             }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return None;
-            }
-            let (ng, _) = self.bridge.to_thread_cvar.wait_timeout(g, rem).unwrap();
-            g = ng;
+            g = match deadline {
+                Some(deadline) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return None;
+                    }
+                    self.bridge.to_thread_cvar.wait_timeout(g, rem).unwrap().0
+                }
+                None => self.bridge.to_thread_cvar.wait(g).unwrap(),
+            };
         }
     }
 }
@@ -2357,5 +2508,220 @@ mod gen_call_from_tests {
         })
         .flatten()
         .expect("tuple element")
+    }
+
+    #[test]
+    fn i64_codec_round_trips_full_signed_range_without_narrowing() {
+        let mut heap = RegionOwner::with_capacity(8, 0);
+        for &v in &[
+            i64::MIN,
+            dreamvm_core_word::SMALL_MIN - 1,
+            dreamvm_core_word::SMALL_MIN,
+            -1,
+            0,
+            42,
+            dreamvm_core_word::SMALL_MAX,
+            dreamvm_core_word::SMALL_MAX + 1,
+            i64::MAX,
+        ] {
+            let w = v.encode_to_owner(&mut heap);
+            assert_eq!(decode_from_owner::<i64>(&heap, w), Some(v), "value {v}");
+            let det = v.encode_detached();
+            let mut dst = RegionOwner::with_capacity(8, 0);
+            let mat = det.materialize_into(&mut dst);
+            assert_eq!(
+                decode_from_owner::<i64>(&dst, mat),
+                Some(v),
+                "detached value {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn result_decoder_rejects_tuples_with_extra_fields() {
+        let mut heap = RegionOwner::with_capacity(32, 0);
+        let ok2 = Ok::<i64, i64>(7).encode_to_owner(&mut heap);
+        assert_eq!(decode_from_owner::<Result<i64, i64>>(&heap, ok2), Some(Ok(7)));
+
+        let bad3 = (RawWord::atom(ATOM_OK), 7_i64, 99_i64).encode_to_owner(&mut heap);
+        assert_eq!(decode_from_owner::<Result<i64, i64>>(&heap, bad3), None);
+    }
+
+    #[test]
+    fn byte_codec_reserves_young_space_without_losing_overflow_roots() {
+        // Fill past the initial 16-word young heap in `encode_detached` BEFORE encoding
+        // inline and shared binaries so both would spill to discarded overflow without
+        // explicit `reserve_young`.
+        let payload_small = vec![0xAB_u8; 56];
+        let payload_large = vec![0xCD_u8; 128];
+        let compound = (
+            vec![1_i64; 10],
+            payload_small.clone(),
+            payload_large.clone(),
+        );
+        let det = compound.encode_detached();
+        let mut dst = RegionOwner::with_capacity(64, 0);
+        let mat = det.materialize_into(&mut dst);
+        let decoded = decode_from_owner::<(Vec<i64>, Vec<u8>, Vec<u8>)>(&dst, mat)
+            .expect("decode compound with inline and shared binaries");
+        assert_eq!(decoded, (vec![1_i64; 10], payload_small, payload_large));
+    }
+
+    #[test]
+    fn service_home_rejects_malformed_from_tuple_and_non_pid_client() {
+        struct Probe {
+            calls: usize,
+            infos: usize,
+        }
+        impl TypedGenServer for Probe {
+            type CallReq = i64;
+            type CallReply = i64;
+            type CastMsg = i64;
+            fn handle_call(
+                &mut self,
+                _from: &GenCallFrom,
+                req: i64,
+                _ctx: &mut ServiceCtx<'_>,
+            ) -> CallAction<i64> {
+                self.calls += 1;
+                CallAction::Reply(req)
+            }
+            fn handle_info(&mut self, _msg: RawWord, _ctx: &mut ServiceCtx<'_>) -> CastAction {
+                self.infos += 1;
+                CastAction::Continue
+            }
+        }
+        let mut home = ServiceHome {
+            state: Probe { calls: 0, infos: 0 },
+        };
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        let (mut out, mut alias_out) = (Vec::new(), Vec::new());
+        let self_pid = RawWord::pid(1, 1);
+        let client_pid = RawWord::pid(2, 1);
+        let tag_gen_call = 50_u32;
+        let tag_gen_cast = 51_u32;
+
+        // 3-element `From` tuple must fall through to `handle_info`.
+        let bad_arity = (
+            RawWord::atom(tag_gen_call),
+            (client_pid, 1_i64, 2_i64),
+            10_i64,
+        )
+            .encode_to_owner(&mut heap);
+        home.step_message(
+            self_pid,
+            bad_arity,
+            tag_gen_call,
+            tag_gen_cast,
+            &mut heap,
+            &mut out,
+            &mut alias_out,
+        );
+        assert_eq!((home.state.calls, home.state.infos), (0, 1));
+
+        // Non-PID client in 2-element `From` must fall through to `handle_info`.
+        let bad_client = (RawWord::atom(tag_gen_call), (99_i64, 1_i64), 10_i64)
+            .encode_to_owner(&mut heap);
+        home.step_message(
+            self_pid,
+            bad_client,
+            tag_gen_call,
+            tag_gen_cast,
+            &mut heap,
+            &mut out,
+            &mut alias_out,
+        );
+        assert_eq!((home.state.calls, home.state.infos), (0, 2));
+
+        // Valid `{Pid, Tag}` enters `handle_call`.
+        let good = (RawWord::atom(tag_gen_call), (client_pid, 1_i64), 10_i64)
+            .encode_to_owner(&mut heap);
+        home.step_message(
+            self_pid,
+            good,
+            tag_gen_call,
+            tag_gen_cast,
+            &mut heap,
+            &mut out,
+            &mut alias_out,
+        );
+        assert_eq!((home.state.calls, home.state.infos), (1, 2));
+    }
+
+    #[test]
+    fn thread_timeouts_handle_unrepresentable_duration_without_panicking() {
+        let pool = ThreadTierPool::new(1);
+        let permit = pool
+            .acquire_timeout(Duration::MAX)
+            .expect("acquire permit with Duration::MAX");
+        assert_eq!(pool.active_permits(), 1);
+        drop(permit);
+        assert_eq!(pool.active_permits(), 0);
+
+        let bridge = Arc::new(ThreadBridge::new());
+        let ctx = ThreadCtx::new(RawWord::pid(1, 1), Arc::clone(&bridge), Arc::new(|| {}));
+        bridge.push_to_thread(DetachedTerm::immediate(RawWord::small(7)));
+        let msg = ctx
+            .recv_timeout(Duration::MAX)
+            .expect("recv with Duration::MAX");
+        assert!(matches!(msg, DetachedTerm::Immediate(w) if w == RawWord::small(7)));
+    }
+
+    #[test]
+    fn thread_send_encoded_does_not_leak_local_heap_young_words() {
+        let bridge = Arc::new(ThreadBridge::new());
+        let mut ctx = ThreadCtx::new(RawWord::pid(1, 1), Arc::clone(&bridge), Arc::new(|| {}));
+        let before = ctx.local_heap.young_used();
+        for i in 0..32_i64 {
+            ctx.send_encoded(RawWord::pid(2, 1), &(i, vec![0x55_u8; 80]));
+        }
+        assert_eq!(ctx.local_heap.young_used(), before);
+        assert_eq!(bridge.drain_from_thread().len(), 32);
+    }
+
+    #[test]
+    fn thread_send_encoded_preserves_local_heap_raw_word_custody() {
+        let bridge = Arc::new(ThreadBridge::new());
+        let mut ctx = ThreadCtx::new(RawWord::pid(1, 1), Arc::clone(&bridge), Arc::new(|| {}));
+        let tuple_word = (7_i64, 42_i64).encode_to_owner(&mut ctx.local_heap);
+        let mark = ctx.local_heap.young_used();
+
+        ctx.send_encoded(RawWord::pid(2, 1), &tuple_word);
+
+        assert_eq!(ctx.local_heap.young_used(), mark);
+        assert_eq!(
+            decode_from_owner::<(i64, i64)>(&ctx.local_heap, tuple_word),
+            Some((7, 42))
+        );
+        let mut effects = bridge.drain_from_thread();
+        assert_eq!(effects.len(), 1);
+        let ThreadOutboundEffect::Send { payload, .. } = effects.pop().unwrap() else {
+            panic!("expected outbound Send");
+        };
+        let mut dst = RegionOwner::with_capacity(16, 0);
+        let mat = payload.materialize_into(&mut dst);
+        assert_eq!(decode_from_owner::<(i64, i64)>(&dst, mat), Some((7, 42)));
+    }
+
+    #[test]
+    fn pending_request_dropped_before_start_call_is_not_admitted() {
+        let dir = crate::kernel::PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let (_, target, _) = dir.reserve_pid_on(0);
+        let (mut home, handle) = AsyncFutureHome::external(pid, dir);
+
+        // Drop the future BEFORE the driver drains commands: neither StartCall nor
+        // a RetiredRequest should be emitted.
+        let req = handle.call_gen_server(target, DetachedTerm::immediate(RawWord::small(1)));
+        drop(req);
+        assert!(home.retired_sink.lock().unwrap().is_empty());
+        assert!(home.drain_commands().is_empty());
+
+        // When admitted first, dropping afterwards queues a RetiredRequest.
+        let req2 = handle.call_gen_server(target, DetachedTerm::immediate(RawWord::small(2)));
+        let drained = home.drain_commands();
+        assert_eq!(drained.len(), 1);
+        drop(req2);
+        assert_eq!(home.retired_sink.lock().unwrap().len(), 1);
     }
 }
