@@ -88,15 +88,18 @@ run() ->
 
     %% dbg:tpl-style: install a call-trace pattern with a match spec carrying
     %% the {message, _} + {return_trace} actions for dbg_trace_smoke:step/1.
+    %% Both installers answer a matched count on the pinned OTP and here (one
+    %% pattern, one process); pinning them fails the phase that set tracing up
+    %% wrong instead of only a later, unexplained event transcript.
     MatchSpec = [{'_', [], [{return_trace}, {message, traced}]}],
-    erlang:trace_pattern({?MODULE, step, 1}, MatchSpec, [local]),
+    1 = erlang:trace_pattern({?MODULE, step, 1}, MatchSpec, [local]),
 
     %% Spawn the traced worker (it parks waiting for `{go, Owner}`), then
     %% dbg:p-style: enable `call` tracing on it with the dedicated tracer
     %% process as the trace destination. Enabling the flag BEFORE releasing the
     %% worker makes the traced sequence deterministic.
     Worker = spawn(?MODULE, work, [Owner]),
-    erlang:trace(Worker, true, [call, {tracer, Tracer}]),
+    1 = erlang:trace(Worker, true, [call, {tracer, Tracer}]),
 
     %% Release the worker; wait for it to finish its traced calls via a monitor.
     Ref = erlang:monitor(process, Worker),

@@ -3,8 +3,9 @@
 %% `echo/1` round-trips any term (encode -> VM -> decode). `make_point/2`
 %% builds a map the Erlang way, so the Rust `#[derive(FromTerm)]` map decode is
 %% tested against a genuine VM-constructed map (not one Rust built), and
-%% `sum_point/1` consumes a Rust-encoded map to prove the map SHAPE matches
-%% what Erlang expects. `pairs/0` returns a VM-built LIST of `{Int, Binary}`
+%% `sum_point/1` consumes a Rust-encoded map whose `x` and `y` keys the Erlang
+%% map pattern requires (extra keys are tolerated), proving the Rust encode
+%% emits both required fields. `pairs/0` returns a VM-built LIST of `{Int, Binary}`
 %% tuples so the Rust side decodes it as `Vec<(i64, String)>` -- the container
 %% codec (v0.8 B2) against a genuine VM-constructed proper list, not one Rust
 %% built.

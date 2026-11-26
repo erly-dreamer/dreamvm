@@ -7,16 +7,18 @@
 %% every run: a raw pid is not comparable across a DREAM/OTP differential, but
 %% `Applied =:= Self` is.
 %%
-%% It is deliberately NOT a native-process test. It is the contract a native
-%% process's apply must satisfy once convergence lands; the Rust side records
-%% today's transient-helper behaviour separately (see the crate tests named in
-%% the plan's R1 checklist).
+%% It is deliberately NOT itself a native-process test: it is the pure-BEAM
+%% statement of the same-pid contract. That contract's native consumer exists
+%% today -- a Rust process applying `target_self/0` through the SDK gets its
+%% own pid back (`ctx.apply`), as the `native_population` example asserts
+%% when it loads this artifact -- and the pure-BEAM relations below remain
+%% the pinned-OTP reference both sides must satisfy.
 %%
-%% OTP 29.0.5 authority:
+%% Pinned OTP 29.1.2 authority:
 %%   erts/emulator/beam/erl_bif_op.c        -- apply/2, apply/3 entry
 %%   erts/emulator/beam/beam_common.c       apply/fixed_apply: an apply is a
 %%     CALL in the current process; it never mints a process.
-%%   erts/preloaded/src/erlang.erl:11740    -- fun_info/1 local vs external
+%%   erts/preloaded/src/erlang.erl          -- fun_info/1 local vs external
 -module(convergence_apply_identity).
 -export([run/0, same_pid_through_apply/0, target_self/0, target_self/1, target_make_ref/0, target_gl/0,
     echo_self/1, captured_fun/1, external_fun/0, bif_fun/0, error_fun/0, unloaded_external_fun/0,

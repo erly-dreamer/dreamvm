@@ -12,8 +12,10 @@
 # provenance records the SHA-256 of the recipe's generating inputs so an edit to
 # the `.escript` or any base `.erl` is detected by `check-fixture-provenance`
 # without re-running the OTP toolchain -- exactly the drift guard the `.S`
-# fixtures get. The runtime byte-match tests (e.g. dreamvm-interp
-# tests/cover_compiled.rs) remain the behavioural guard against a stale `.beam`.
+# fixtures get. The committed blobs are byte-preserved, so the behavioural
+# guard against a stale `.beam` is the set of tests that execute them (the
+# dreamvm-core-jit cover/debug-line bucket suite and the CLI coverage and
+# live-run diff tests).
 #
 # Regenerate an escript-backed fixture manually (needs the mise-pinned OTP):
 #   cd fixtures/<recipe_dir> && mise exec -- escript <the .escript>

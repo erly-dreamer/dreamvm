@@ -374,7 +374,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // exercised end to end (ADR 0025).
     "nif_resource_fixture",
     // Processes that allocate atomics and counters arrays and exit, for the
-    // cold-handle leak bound. Source: sources/cold_handle_churn.erl. OTP 29.0.5.
+    // cold-handle leak bound. Source: sources/cold_handle_churn.erl; the
+    // artifact's CInf chunk carries its compiler version, while
+    // fixtures/.provenance.toml records the pinned OTP declaration and source hash.
     "cold_handle_churn",
     // on_load execution fixtures.
     "on_load_ok",
