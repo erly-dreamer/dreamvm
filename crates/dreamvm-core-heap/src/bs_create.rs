@@ -2,7 +2,9 @@
 //! with exact `EEP-54` 1-based failing segment reporting (`Result<RawWord, BsCreateErr>`),
 //! IEEE-754 binary16 round-to-nearest-even float encoding, arbitrary-width `HDR_BIG_INT`
 //! two's-complement packing, UTF-8/16/32 scalar validation, unaligned bit-stream copying,
-//! and amortized `O(1)` in-place `WritableBin` (`Append` / `PrivateAppend`) growth.
+//! and amortized `O(1)` in-place `WritableBin` (`Append` / `PrivateAppend`) growth. The
+//! in-place frontier is a byte-aligned, directly referenced `WritableBin`; a result with
+//! partial tail bits wraps in a `SubBin`, so a nonempty append onto it forks a fresh `WritableBin`.
 
 use core::hint::cold_path;
 use std::sync::Arc;
@@ -921,6 +923,9 @@ fn finish_bits(
     .map_err(|_| BsCreateErr::system_limit(1, BsFailValue::Source))
 }
 
+/// Writes the result's `RefcBin` header for `bin_id` and wraps a partial tail
+/// byte in a `SubBin`. The sub-binary allocator is infallible (it spills to
+/// `OverflowScratch`), so the wrap cannot fail by construction.
 #[inline(always)]
 fn finish_refc_result(
     heap: &mut HeapMut<'_>,
@@ -951,7 +956,7 @@ fn finish_refc_result(
             0,
             total_bits >> 3,
         )
-        .unwrap_or(refc_word)
+        .expect("SubBin wrap spills to OverflowScratch and cannot fail")
     }
 }
 
@@ -1551,6 +1556,77 @@ mod tests {
             .unwrap();
         assert!(fail_res.is_err());
         assert_eq!(fail_reds, 0);
+    }
+
+    #[test]
+    fn aliased_fork_result_becomes_the_in_place_frontier_for_later_appends() {
+        let mut owner = RegionOwner::with_capacity(256, 512);
+        let ((acc, orig_id), _) = owner
+            .with_heap_mut(|heap| {
+                let acc = alloc_writable_bin_raw(heap, &[0xAB; 64], 10_000);
+                let id = refc_bin_id(heap, acc).map(|(_, id)| id);
+                (acc, id)
+            })
+            .unwrap();
+        assert!(orig_id.is_some());
+
+        // A self-aliased append must fork: the result carries a fresh bin id.
+        let ((forked, forked_id), _) = owner
+            .with_heap_mut(|heap| {
+                let segs = [
+                    BsCreateSeg::Append {
+                        seg: 1,
+                        unit: 8,
+                        private: true,
+                        value: acc,
+                    },
+                    BsCreateSeg::Binary {
+                        seg: 2,
+                        unit: 8,
+                        size: None,
+                        value: acc,
+                    },
+                ];
+                let forked = bs_create_bin_raw(heap, &segs, &mut 0).unwrap();
+                let id = refc_bin_id(heap, forked).map(|(_, id)| id);
+                (forked, id)
+            })
+            .unwrap();
+        assert_ne!(forked_id, orig_id);
+
+        // A later append onto that byte-aligned fork grows it in place: the
+        // result reuses the fork's bin id instead of forking again.
+        let ((grown, grown_id), _) = owner
+            .with_heap_mut(|heap| {
+                let segs = [
+                    BsCreateSeg::Append {
+                        seg: 1,
+                        unit: 8,
+                        private: true,
+                        value: forked,
+                    },
+                    BsCreateSeg::Integer {
+                        seg: 2,
+                        flags: 0,
+                        unit: 1,
+                        size: RawWord::small(8),
+                        value: RawWord::small(0x5A),
+                    },
+                ];
+                let grown = bs_create_bin_raw(heap, &segs, &mut 0).unwrap();
+                let id = refc_bin_id(heap, grown).map(|(_, id)| id);
+                (grown, id)
+            })
+            .unwrap();
+        assert_eq!(grown_id, forked_id);
+        owner
+            .with_turn_read(grown, |read, bw| {
+                let bytes = read_binary(read, bw).unwrap();
+                assert_eq!(bytes.as_slice().len(), 129);
+                assert!(bytes.as_slice().starts_with(&[0xAB; 64]));
+                assert_eq!(bytes.as_slice()[128], 0x5A);
+            })
+            .unwrap();
     }
 
     #[test]
