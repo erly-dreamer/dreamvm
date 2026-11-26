@@ -3,6 +3,16 @@
 const MD5_CTX_LEN: usize = 16 + 2 * std::mem::size_of::<usize>() + 64;
 
 /// A safe representation of OTP's native `erts_md5_state` binary.
+///
+/// The serialized form (`to_bytes` / `from_bytes`) uses four native-endian
+/// `u32` state words, the processed byte count and buffered byte length as
+/// native-endian `usize`, then the 64 pending buffer bytes. On 64-bit hosts
+/// (`size_of::<usize>() == 8`) those field widths match OTP's `uint64_t` count
+/// and `size_t` buffered length (whose BIFs copy the host struct wholesale);
+/// on 32-bit hosts DREAM's `usize` count is narrower than OTP's `uint64_t`.
+/// Contexts are opaque, host-shaped bytes and are only meaningful when field
+/// widths, byte order, and layout match the producer's. The 16-byte digest
+/// returned by [`Self::finalize`] is separate and portable (little-endian words).
 #[derive(Clone)]
 pub(crate) struct Md5Context {
     count: u64,
@@ -21,17 +31,25 @@ impl Md5Context {
         }
     }
 
-    pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(MD5_CTX_LEN);
+    /// Serialize to OTP's native host-layout context bytes (see the type docs).
+    pub(crate) fn to_bytes(&self) -> [u8; MD5_CTX_LEN] {
+        let mut out = [0u8; MD5_CTX_LEN];
+        let mut off = 0;
         for &s in &self.state {
-            out.extend_from_slice(&s.to_ne_bytes());
+            out[off..off + 4].copy_from_slice(&s.to_ne_bytes());
+            off += 4;
         }
-        out.extend_from_slice(&(self.count as usize).to_ne_bytes());
-        out.extend_from_slice(&(self.buf_len as usize).to_ne_bytes());
-        out.extend_from_slice(&self.buf);
+        let word = std::mem::size_of::<usize>();
+        out[off..off + word].copy_from_slice(&(self.count as usize).to_ne_bytes());
+        off += word;
+        out[off..off + word].copy_from_slice(&(self.buf_len as usize).to_ne_bytes());
+        off += word;
+        out[off..].copy_from_slice(&self.buf);
         out
     }
 
+    /// Parse OTP's native host-layout context bytes; `None` on a wrong extent
+    /// or a buffered length over 64.
     pub(crate) fn from_bytes(b: &[u8]) -> Option<Self> {
         if b.len() != MD5_CTX_LEN {
             return None;
@@ -257,7 +275,13 @@ pub(crate) fn crc32_bytes(initial: u32, bytes: &[u8]) -> u32 {
 
 const CRC32_POLY: u32 = 0xedb8_8320;
 
+/// Carryless multiply modulo the reflected CRC32 polynomial (zlib's
+/// `crc32_multmodp`). `a` must be nonzero: the loop scans down from its top
+/// set coefficient and only exits after consuming it, and every caller passes
+/// either the identity or a power of the polynomial variable grown from a
+/// nonzero seed.
 fn crc32_multmodp(a: u32, b: u32) -> u32 {
+    debug_assert!(a != 0, "crc32_multmodp requires a nonzero first operand");
     let mut m: u32 = 1 << 31;
     let mut p: u32 = 0;
     let mut b = b;
@@ -390,6 +414,68 @@ mod tests {
                 0x61, 0xd0
             ]
         );
+    }
+
+    #[test]
+    fn md5_state_roundtrip_survives_processed_blocks() {
+        // 130 bytes leave two processed 64-byte blocks in `count` plus two
+        // pending bytes in `buf`, so the restored context continues from a
+        // nonzero processed count. Expected digest captured from pinned OTP:
+        // `erlang:md5(<<(binary:copy(<<"a">>, 130))/binary, "de">>)`.
+        let mut ctx = Md5Context::new();
+        ctx.feed(&[b'a'; 130]);
+        let restored = Md5Context::from_bytes(&ctx.to_bytes()).expect("valid MD5 state");
+        let mut ctx2 = restored;
+        ctx2.feed(b"de");
+
+        let mut one_shot = Md5Context::new();
+        one_shot.feed(&[b'a'; 130]);
+        one_shot.feed(b"de");
+        assert_eq!(ctx2.finalize(), one_shot.finalize());
+        assert_eq!(
+            ctx2.finalize(),
+            [
+                160, 126, 176, 141, 133, 121, 225, 25, 39, 7, 164, 111, 156, 250, 198, 75
+            ]
+        );
+    }
+
+    #[test]
+    fn md5_context_bytes_follow_the_documented_layout() {
+        // Hand-built context bytes at the documented offsets, independent of
+        // both codecs: four native u32 state words, native usize processed
+        // count, native usize buffered length, then the 64-byte pending buffer.
+        let word = std::mem::size_of::<usize>();
+        let mut bytes = [0u8; MD5_CTX_LEN];
+        let state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+        for (i, s) in state.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&s.to_ne_bytes());
+        }
+        bytes[16..16 + word].copy_from_slice(&128usize.to_ne_bytes());
+        bytes[16 + word..16 + 2 * word].copy_from_slice(&2usize.to_ne_bytes());
+        bytes[16 + 2 * word..18 + 2 * word].copy_from_slice(b"ab");
+
+        let ctx = Md5Context::from_bytes(&bytes).expect("hand-built MD5 state");
+        assert_eq!(ctx.state, state);
+        assert_eq!(ctx.count, 128);
+        assert_eq!(ctx.buf_len, 2);
+        assert_eq!(&ctx.buf[..2], b"ab");
+        assert!(ctx.buf[2..].iter().all(|&b| b == 0));
+
+        let mut expected_buf = [0u8; 64];
+        expected_buf[..2].copy_from_slice(b"ab");
+        let manual = Md5Context {
+            count: 128,
+            state,
+            buf: expected_buf,
+            buf_len: 2,
+        };
+        assert_eq!(manual.to_bytes(), bytes);
+
+        // A buffered length over 64 is rejected at the documented offset.
+        let mut bad = bytes;
+        bad[16 + word..16 + 2 * word].copy_from_slice(&65usize.to_ne_bytes());
+        assert!(Md5Context::from_bytes(&bad).is_none());
     }
 
     #[test]
