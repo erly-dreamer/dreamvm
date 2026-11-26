@@ -11,8 +11,10 @@
 # fix DREAM, not the value. On an OTP bump, re-run the command above
 # and bump [provenance].generated_at deliberately. See ADR 0008.
 #
-# Hash digests / MACs are hex-encoded. The oracle test decodes them and
-# compares against DREAM's Binary output byte-for-byte. The curated
+# Hash digests / MACs are hex-encoded. This table is the committed
+# OTP-side reference re-driven and byte-compared by `cargo xtask
+# gen-all-oracles`; runtime hash comparisons run separately in
+# `crates/dreamvm-bif-crypto/src/streaming.rs`. The curated
 # hash_badarg_unknown_atom entry pins error:badarg for unknown atoms --
 # now matching OTP's badarg atom (OTP raises error:{badarg,...} tuples).
 

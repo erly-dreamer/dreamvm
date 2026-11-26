@@ -658,8 +658,10 @@ fn render_toml(
          # fix DREAM, not the value. On an OTP bump, re-run the command above\n\
          # and bump [provenance].generated_at deliberately. See ADR 0008.\n\
          #\n\
-         # Hash digests / MACs are hex-encoded. The oracle test decodes them and\n\
-         # compares against DREAM's Binary output byte-for-byte. The curated\n\
+         # Hash digests / MACs are hex-encoded. This table is the committed\n\
+         # OTP-side reference re-driven and byte-compared by `cargo xtask\n\
+         # gen-all-oracles`; runtime hash comparisons run separately in\n\
+         # `crates/dreamvm-bif-crypto/src/streaming.rs`. The curated\n\
          # hash_badarg_unknown_atom entry pins error:badarg for unknown atoms --\n\
          # now matching OTP's badarg atom (OTP raises error:{{badarg,...}} tuples).\n\
          \n\
