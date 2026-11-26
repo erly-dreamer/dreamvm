@@ -13,6 +13,7 @@ use dreamvm_cluster::{
 };
 #[cfg(feature = "distribution")]
 use dreamvm_core_actor::CoreSubsystemHooks;
+#[cfg(feature = "distribution")]
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_code::{CodePath, CodeServer, RuntimeBundle};
 #[cfg(feature = "distribution")]
