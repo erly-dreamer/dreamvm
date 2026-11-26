@@ -7,8 +7,9 @@
 # coordinates below all agree with it. Bumping a canonical version here is the
 # one edit a toolchain bump needs; `cargo xtask regen-canonical` does the rest.
 #
-# erly owns the canonical pin. DREAM mirrors it and checks its own tree
-# against that mirror.
+# This workspace owns the canonical pin. The erly crates are members of the
+# same workspace and share it; `cargo xtask check-version-stamps` keeps the
+# tree aligned with it.
 
 [canonical]
 # Must match `mise.toml` exactly.
@@ -50,7 +51,7 @@ version = "29.1.2"
 [canonical.corpus.otp]
 repo = "https://github.com/erlang/otp"
 # OTP publishes annotated tags, so the recorded commit is the dereferenced
-# object (`OTP-29.0.5^{}`), not the tag object itself.
+# object (`OTP-29.1.2^{}`), not the tag object itself.
 tag_rule = "OTP-{erlang}"
 # `tag` and `commit` are both written by `upstream-corpus refresh`, never by
 # hand. `tag` is what makes staleness detectable offline: the gate re-derives
