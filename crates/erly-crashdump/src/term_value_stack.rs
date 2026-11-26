@@ -503,6 +503,10 @@ fn term_values_equal(left: &TermValue, right: &TermValue) -> bool {
             (TermValue::Tuple(left), TermValue::Tuple(right)) => {
                 if left.len() != right.len() {
                     false
+                } else if left.is_empty() {
+                    // Empty containers have no descendants to compare, so
+                    // they need no continuation.
+                    true
                 } else {
                     frames.push(EqFrame::Terms {
                         left,
@@ -515,6 +519,8 @@ fn term_values_equal(left: &TermValue, right: &TermValue) -> bool {
             (TermValue::Map(left), TermValue::Map(right)) => {
                 if left.len() != right.len() {
                     false
+                } else if left.is_empty() {
+                    true
                 } else {
                     frames.push(EqFrame::Map {
                         left,
