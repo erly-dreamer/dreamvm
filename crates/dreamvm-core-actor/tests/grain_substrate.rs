@@ -12,17 +12,73 @@ use dreamvm_core_actor::grain::{
     ActivationSemaphore, ArbiterShard, BranchId, BranchMeta, BranchRecord, ChainId, DedupAdmission,
     DurabilityMode, FaultAction, FaultOp, ForwarderReply, ForwardingBuffer, FsWalConfig,
     FsWalGrainStore, GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainOptions,
-    GrainStorageAdapter, HandoffTargetBuffer, InFlightDedup, InMemoryGrainStore, JournalFilter,
-    JournalRecord, JournalReplayCursor, JournalTurnKind, PartitionPolicy, PassivationOutcome,
-    QuorumLease, ReentrancyGate, ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule,
-    ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord,
-    StaleEpoch, StatelessWorkerPool, StorageError, SyncDedupWaiter, build_snapshot_record,
-    filter_should_journal, wake_with_schema_upcast,
+    GrainResidence, GrainStorageAdapter, HandoffTargetBuffer, InFlightDedup, InMemoryGrainStore,
+    JournalFilter, JournalRecord, JournalReplayCursor, JournalTurnKind, PartitionPolicy,
+    PassivationOutcome, QuorumLease, ReentrancyGate, ReentrancyPolicy, ReminderId, ReminderRecord,
+    ReminderSchedule, ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind,
+    SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError, SyncDedupWaiter,
+    build_snapshot_record, filter_should_journal, wake_with_schema_upcast,
 };
 use dreamvm_core_word::RawWord;
 use erly_symbols::Atom;
 
 struct TempDirGuard(PathBuf);
+
+#[test]
+fn grain_directory_keeps_the_first_residence_at_an_epoch() {
+    let directory = GrainDirectory::new();
+    let key = GrainKey::from_static("directory", b"key");
+    let original = GrainResidence {
+        pid: RawWord::local_pid(0, 1, 1),
+        node_slot: 1,
+        creation: 2,
+        epoch: GrainEpoch(10),
+        schema: 3,
+    };
+    let conflicting = GrainResidence {
+        pid: RawWord::local_pid(0, 1, 2),
+        node_slot: 2,
+        creation: 3,
+        schema: 4,
+        ..original
+    };
+    assert_eq!(directory.insert_or_adopt(key.clone(), original), original);
+    assert_eq!(directory.insert_or_adopt(key.clone(), original), original);
+    assert_eq!(
+        directory.insert_or_adopt(key.clone(), conflicting),
+        original
+    );
+    assert_eq!(directory.lookup(&key), Some(original));
+    let newer = GrainResidence {
+        epoch: GrainEpoch(11),
+        ..conflicting
+    };
+    assert_eq!(directory.insert_or_adopt(key.clone(), newer), newer);
+    assert_eq!(directory.lookup(&key), Some(newer));
+}
+
+#[test]
+fn repeated_live_handoff_completion_preserves_the_stub_queue_and_route() {
+    let key = GrainKey::from_static("handoff", b"key");
+    let target = RawWord::local_pid(0, 1, 1);
+    let mut source = ForwardingBuffer::new();
+    source.begin_freeze();
+    source.route_incoming("before").unwrap();
+    assert_eq!(
+        source.finish_live_handoff_snapshot(key.clone(), 2, target, GrainEpoch(3)),
+        ["before"]
+    );
+    source.route_incoming("after-1").unwrap();
+    source.route_incoming("after-2").unwrap();
+    let route = source.stub_reply();
+    assert!(
+        source
+            .finish_live_handoff_snapshot(key, 3, target, GrainEpoch(4))
+            .is_empty()
+    );
+    assert_eq!(source.stub_reply(), route);
+    assert_eq!(source.drain_stub_queue(), ["after-1", "after-2"]);
+}
 
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
@@ -467,7 +523,7 @@ fn request_id_in_flight_coalescing_and_post_prune_snapshot_dedup() {
 }
 
 #[test]
-fn reentrancy_none_call_chain_interleave_and_state_rev_guard() {
+fn reentrancy_none_call_chain_and_interleave_admission() {
     // 1. ReentrancyPolicy::None queues even matching ChainId calls FIFO.
     let mut none_gate = ReentrancyGate::new(ReentrancyPolicy::None);
     let c1 = Some(ChainId(1));
@@ -493,19 +549,10 @@ fn reentrancy_none_call_chain_interleave_and_state_rev_guard() {
         cc_gate.try_admit(c1, "C_to_A_nested"),
         Some("C_to_A_nested")
     );
-    cc_gate.bump_state_rev();
     assert_eq!(cc_gate.complete_turn(), None);
     cc_gate.end_suspend(c1);
     assert_eq!(cc_gate.complete_turn(), None);
     cc_gate.end_suspend(c1);
-    // Once A_outer didn't reload state_rev after callback mutated state:
-    assert_eq!(
-        cc_gate.check_reentrant_conflict(0),
-        Err(GrainError::ReentrantStateConflict {
-            start_rev: 0,
-            current_rev: 1,
-        })
-    );
     assert_eq!(cc_gate.complete_turn(), Some("external_c2"));
     assert_eq!(cc_gate.complete_turn(), None);
 

@@ -114,6 +114,8 @@ impl<E> ForwardingBuffer<E> {
 
     /// Complete idle passivation after `put_snapshot(epoch)` succeeds.
     ///
+    /// The caller must have started a freeze and must complete it once.
+    ///
     /// If any envelopes arrived during `Freezing`, switches back to `Active` and returns
     /// [`PassivationOutcome::ReactivateLocal`] so the caller bumps to `Epoch N+1` and drains them.
     pub fn finish_passivation_snapshot(
@@ -156,6 +158,7 @@ impl<E> ForwardingBuffer<E> {
 
     /// Complete planned live handoff snapshot write, transitioning to `LiveHandoffStub`
     /// and returning pre-handoff FIFO envelopes to stream prior to `HandoffFlushed`.
+    /// Outside `Freezing`, leaves the buffer unchanged and returns an empty batch.
     pub fn finish_live_handoff_snapshot(
         &mut self,
         key: GrainKey,
@@ -163,12 +166,10 @@ impl<E> ForwardingBuffer<E> {
         new_pid: RawWord,
         new_epoch: GrainEpoch,
     ) -> Vec<E> {
-        let mut drained = Vec::new();
-        if let ForwarderState::Freezing { mut buffered } =
-            core::mem::replace(&mut self.state, ForwarderState::Active)
-        {
-            drained.extend(buffered.drain(..));
-        }
+        let ForwarderState::Freezing { buffered } = &mut self.state else {
+            return Vec::new();
+        };
+        let drained = core::mem::take(buffered).into();
         self.state = ForwarderState::LiveHandoffStub {
             key,
             to_node_slot,
@@ -268,6 +269,7 @@ impl<E> HandoffTargetBuffer<E> {
     }
 
     /// Accept a streamed pre-handoff envelope from the source stub (`Epoch N`).
+    /// The session owner must finish this stream before calling [`Self::mark_handoff_flushed`].
     pub fn receive_pre_handoff(&mut self, envelope: E) {
         self.pre_handoff.push_back(envelope);
     }
@@ -285,6 +287,7 @@ impl<E> HandoffTargetBuffer<E> {
 
     /// Process `HandoffFlushed`: opens the barrier and returns all queued envelopes in exact
     /// causal FIFO order (`pre_handoff` first, followed by `post_handoff_held`).
+    /// The session owner must validate stream completion and call this once.
     pub fn mark_handoff_flushed(&mut self) -> Vec<E> {
         self.flushed = true;
         let mut ordered = Vec::with_capacity(self.pre_handoff.len() + self.post_handoff_held.len());

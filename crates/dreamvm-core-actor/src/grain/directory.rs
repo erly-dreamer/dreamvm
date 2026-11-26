@@ -72,15 +72,15 @@ impl GrainDirectory {
         Ok((residence, Some(loaded)))
     }
 
-    /// Insert `residence` if empty or strictly newer in [`GrainEpoch`]; otherwise keeps and
-    /// returns the newer existing residence.
+    /// Insert `residence` if empty or strictly newer in [`GrainEpoch`].
+    /// An equal or older epoch leaves the existing residence in place and returns it.
     pub fn insert_or_adopt(&self, key: GrainKey, residence: GrainResidence) -> GrainResidence {
         let mut guard = self
             .shard_for(&key)
             .lock()
             .expect("directory lock poisoned");
         if let Some(existing) = guard.get(&key).copied()
-            && existing.epoch > residence.epoch
+            && existing.epoch >= residence.epoch
         {
             return existing;
         }
