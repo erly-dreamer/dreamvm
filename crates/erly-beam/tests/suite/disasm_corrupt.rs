@@ -719,3 +719,35 @@ fn cinf_without_a_source_key_leaves_the_module_source_unnamed() {
         .expect("fixture has line locations");
     assert_eq!(location.file.as_ref(), "");
 }
+
+#[test]
+fn func_info_non_atom_module_operand_is_typed_error() {
+    // func_info/3 whose module slot carries a `u` value instead of an
+    // atom operand: all three slots are {atom, atom, arity} in the
+    // declared shape (the module identity itself comes from the atom
+    // table), so the stream is malformed rather than silently accepted.
+    let mut stream = vec![2, tagged(0, 1), tagged(2, 1), tagged(0, 0)];
+    stream.extend(label1());
+    let payload = code_with_stream(&stream);
+    assert!(matches!(
+        disasm_patched(&payload),
+        Err(DisasmError::MalformedFunctionStructure { .. })
+    ));
+}
+
+#[test]
+fn string_range_error_display_renders_wide_offset_and_length() {
+    // The diagnostic must render the original offset and length without
+    // forming their sum: a checked profile would panic on overflow while
+    // formatting, and an unchecked one would print a wrapped endpoint.
+    let error = DisasmError::StringRangeOutOfRange {
+        offset: u64::MAX - 4,
+        len: 100,
+        available: 8,
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("out of range (StrT has 8 bytes)"),
+        "unexpected diagnostic text: {text}"
+    );
+}

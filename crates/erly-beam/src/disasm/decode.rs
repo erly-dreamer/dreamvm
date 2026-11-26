@@ -145,7 +145,7 @@ fn disassemble_inner(
     let code = beam
         .chunk(b"Code")
         .ok_or_else(|| {
-            // `Code` is a mandatory chunk in erly-beam-format's parse
+            // `Code` is a mandatory chunk in `erly-beam`'s parse
             // gate, so a real ParsedBeam always has it; surface a typed
             // error rather than panicking if a future caller hands us a
             // hand-built value without one.
@@ -502,10 +502,16 @@ fn is_leading(instr: &RawInstruction) -> bool {
 }
 
 /// Extract `(name, arity)` from a `func_info/3` instruction. Operands
-/// are `[ModuleAtom, FunctionAtom, ArityU]` in wire order.
+/// are `[ModuleAtom, FunctionAtom, ArityU]` in wire order; the module
+/// operand must be a resolved atom like the function name (its value is
+/// not used here -- module identity comes from the atom table).
 fn func_info_mfa(instr: &RawInstruction) -> Result<(Atom, u32), DisasmError> {
     match instr.args.as_slice() {
-        [_, Operand::Atom(Some(name)), Operand::U(arity)] => Ok((
+        [
+            Operand::Atom(Some(_)),
+            Operand::Atom(Some(name)),
+            Operand::U(arity),
+        ] => Ok((
             name.clone(),
             u32::try_from(*arity).map_err(|_| DisasmError::MalformedFunctionStructure {
                 what: "func_info arity out of range",

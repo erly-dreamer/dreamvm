@@ -179,7 +179,7 @@ pub enum DisasmError {
         /// Human-readable description of the layout fault.
         what: &'static str,
     },
-    /// A sibling-chunk decoder in `erly-beam-format` failed (atom,
+    /// A sibling-chunk decoder in `erly-beam` failed (atom,
     /// import, literal, or line table). The underlying typed
     /// [`BeamError`] is preserved as the error source so callers can
     /// inspect or downcast it; the resolution step here cannot proceed
@@ -187,7 +187,7 @@ pub enum DisasmError {
     ChunkDecode {
         /// Which sibling table failed to decode.
         table: &'static str,
-        /// The underlying typed `erly-beam-format` decode error.
+        /// The underlying typed `erly-beam` decode error.
         source: BeamError,
     },
     /// The `CInf` chunk decoded as ETF but did not have the shape the
@@ -277,8 +277,7 @@ impl fmt::Display for DisasmError {
                 available,
             } => write!(
                 f,
-                "string slice {offset}..{} out of range (StrT has {available} bytes)",
-                offset + len
+                "string slice {offset}+{len} out of range (StrT has {available} bytes)"
             ),
             DisasmError::LambdaIndexOutOfRange { index } => {
                 write!(f, "lambda index {index} out of range")

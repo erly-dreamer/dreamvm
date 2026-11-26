@@ -330,12 +330,88 @@ fn unsigned_word(bytes: &[u8]) -> Option<u64> {
     (value <= i64::MAX as u64).then_some(value)
 }
 
-fn signed_word(negative: bool, magnitude: u64) -> Option<i64> {
-    if negative {
-        (magnitude <= i64::MIN.unsigned_abs()).then(|| (magnitude as i64).wrapping_neg())
-    } else {
-        (magnitude <= i64::MAX as u64).then_some(magnitude as i64)
+/// A byte-payload compact integer as a term: sign-extended smalls keep the
+/// integer shape, everything else converts to a bignum literal after the
+/// normalization OTP's `marshal_integer` enforces (cut at most one leading
+/// zero byte; more means the file is most likely corrupt).
+fn integer_term(bytes: &[u8], offset: usize) -> Result<Term, DebugInfoChunkError> {
+    let negative = bytes[0] & 0x80 != 0;
+    if bytes.len() <= std::mem::size_of::<i64>() {
+        let value = signed_payload(bytes, offset)?;
+        // The 64-bit small-integer range, the same bound the structural
+        // debug pass applies to a compact debug operand.
+        if (-(1i64 << 59)..(1i64 << 59)).contains(&value) {
+            return Ok(int_term(value));
+        }
     }
+    let mut magnitude = twos_complement_magnitude(bytes, negative);
+    if magnitude.first() == Some(&0) {
+        magnitude.remove(0);
+        if magnitude.first() == Some(&0) {
+            return Err(DebugInfoChunkError::Malformed(offset));
+        }
+    }
+    let mut digits: Vec<u8> = magnitude.into_iter().rev().collect();
+    while digits.len() > 1 && digits.last() == Some(&0) {
+        digits.pop();
+    }
+    Ok(Term::BigInt(BigInt {
+        sign: if negative {
+            Sign::Negative
+        } else {
+            Sign::Positive
+        },
+        digits,
+    }))
+}
+
+/// The magnitude of a two's-complement big-endian byte sequence.
+fn twos_complement_magnitude(bytes: &[u8], negative: bool) -> Vec<u8> {
+    if !negative {
+        return bytes.to_vec();
+    }
+    let mut magnitude: Vec<u8> = bytes.iter().map(|byte| !byte).collect();
+    for byte in magnitude.iter_mut().rev() {
+        let (sum, carry) = byte.overflowing_add(1);
+        *byte = sum;
+        if !carry {
+            break;
+        }
+    }
+    magnitude
+}
+
+/// The literal term of a debug binary role. OTP admits a bitstring whose
+/// final byte is whole (`is_not_bitstring(var_name) ||
+/// TAIL_BITS(bitstring_size(var_name))` rejection, `beam_file.c`
+/// `parse_debug_chunk_var_mappings`); ETF decodes such a literal as
+/// `Term::Binary` or a byte-aligned `Term::BitBinary`. Canonicalize the
+/// latter to `Term::Binary`, the heap shape ERTS gives a whole-byte
+/// bitstring. `None` leaves the role unfilled.
+fn debug_binary_term(term: Term) -> Option<Term> {
+    match &term {
+        Term::Binary(_) => Some(term),
+        Term::BitBinary(bits) if bits.bits_in_last_byte() == 8 || bits.bytes().is_empty() => {
+            Some(Term::Binary(bits.bytes().to_vec()))
+        }
+        _ => None,
+    }
+}
+
+/// Two's-complement value of a compact signed integer's byte payload,
+/// sign-extended from its top byte the way OTP's loader reads the same
+/// encoding (`beamreader_read_tagged`, `beam_file.c`). Payloads longer
+/// than a word cannot name a small integer and stay rejected here; the
+/// variable-value role decodes those separately.
+fn signed_payload(bytes: &[u8], offset: usize) -> Result<i64, DebugInfoChunkError> {
+    if bytes.len() > std::mem::size_of::<i64>() {
+        return Err(DebugInfoChunkError::IntegerOutOfRange(offset));
+    }
+    let mut value = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
+    for &byte in bytes {
+        value = (value << 8) | i64::from(byte);
+    }
+    Ok(value)
 }
 
 struct Cursor<'a> {
@@ -421,17 +497,23 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Compact integer as a debug variable *value*. Small values become
+    /// integer terms; wider normalized two's-complement payloads become
+    /// bignum literals -- the same roles OTP's loader assigns when it
+    /// marshals a tagged integer (`marshal_integer`, `beam_file.c`).
+    fn decode_integer_term(&mut self, b: u8) -> Result<Term, DebugInfoChunkError> {
+        let operand_offset = self.pos.saturating_sub(1) + 12;
+        match self.read_magnitude(b)? {
+            Magnitude::Word(val) => Ok(int_term(val as i64)),
+            Magnitude::Bytes(bytes) => integer_term(bytes, operand_offset),
+        }
+    }
+
     fn decode_signed_int(&mut self, b: u8) -> Result<i64, DebugInfoChunkError> {
-        let operand_offset = self.pos.saturating_sub(1);
+        let operand_offset = self.pos.saturating_sub(1) + 12;
         match self.read_magnitude(b)? {
             Magnitude::Word(val) => Ok(val as i64),
-            Magnitude::Bytes(bytes) => {
-                let negative = (bytes[0] & 0x80) != 0;
-                let val = unsigned_word(bytes)
-                    .ok_or(DebugInfoChunkError::IntegerOutOfRange(operand_offset + 12))?;
-                signed_word(negative, val)
-                    .ok_or(DebugInfoChunkError::IntegerOutOfRange(operand_offset + 12))
-            }
+            Magnitude::Bytes(bytes) => signed_payload(bytes, operand_offset),
         }
     }
 
@@ -503,9 +585,9 @@ impl<'a> Cursor<'a> {
                     )
                     .cloned()
                     .ok_or(DebugInfoChunkError::LiteralOutOfRange(lit_idx))?;
-                if !matches!(term, Term::Binary(_)) {
+                let Some(term) = debug_binary_term(term) else {
                     return Err(DebugInfoChunkError::Malformed(start + 12));
-                }
+                };
                 Ok(BeamVarName::Binary(term))
             }
             _ => Err(DebugInfoChunkError::UnexpectedTag {
@@ -520,10 +602,7 @@ impl<'a> Cursor<'a> {
         let b = self.next_byte()?;
         let tag = b & 0b111;
         match tag {
-            1 => {
-                let val = self.decode_signed_int(b)?;
-                Ok(BeamVarValue::Value(int_term(val)))
-            }
+            1 => Ok(BeamVarValue::Value(self.decode_integer_term(b)?)),
             2 => {
                 let index = self.decode_u_magnitude(b)?;
                 if index == 0 {
@@ -627,9 +706,9 @@ impl<'a> Cursor<'a> {
                     )
                     .cloned()
                     .ok_or(DebugInfoChunkError::LiteralOutOfRange(lit_idx))?;
-                if !matches!(term, Term::Binary(_)) {
+                let Some(term) = debug_binary_term(term) else {
                     return Err(DebugInfoChunkError::Malformed(start + 12));
-                }
+                };
                 Ok(AtomOrBinary::Binary(term))
             }
             _ => Err(DebugInfoChunkError::UnexpectedTag {
@@ -680,9 +759,9 @@ impl<'a> Cursor<'a> {
                     )
                     .cloned()
                     .ok_or(DebugInfoChunkError::LiteralOutOfRange(lit_idx))?;
-                if !matches!(term, Term::Binary(_)) {
+                let Some(term) = debug_binary_term(term) else {
                     return Err(DebugInfoChunkError::Malformed(start + 12));
-                }
+                };
                 Ok((BeamDebugCall::Variable(term), 1))
             }
             _ => Err(DebugInfoChunkError::UnexpectedTag {

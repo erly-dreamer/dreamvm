@@ -788,3 +788,157 @@ fn deeply_nested_dbgb_skip_operand_is_stack_safe() {
         .join()
         .unwrap();
 }
+
+/// DbgB fixtures for variable-mapping probes: one frame record, then one
+/// var record carrying a single `{name, value}` pair built from `operands`.
+fn dbgb_var_mapping_payload(operands: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u32.to_be_bytes()); // DEBUG_CHUNK_VERSION = 1
+    payload.extend_from_slice(&1u32.to_be_bytes()); // count = 1 item
+    payload.extend_from_slice(&2u32.to_be_bytes()); // total_num_terms = 2
+    // Frame record: kind 0 (TAG_u 0), frame size = none (atom 0).
+    payload.extend_from_slice(&[4, 0x00, 0x02]);
+    // Var record: kind 1 (TAG_u 1), z=1 list tag + two operands follow.
+    payload.extend_from_slice(&[4, 0x10, 0x17, 0x20]);
+    payload.extend_from_slice(operands);
+    payload
+}
+
+#[test]
+fn dbgb_negative_compact_integer_is_twos_complement() {
+    use erly_beam::{BeamVarName, BeamVarValue, decode_dbgb_chunk};
+
+    // Name: i-tag with a two-byte payload [0xFF, 0xFF]. Two's-complement
+    // bytes decode as -1, the value OTP's loader reads out of the same
+    // encoding (`beamreader_read_tagged` sign extension); a
+    // sign-magnitude reading would produce -65535.
+    let payload = dbgb_var_mapping_payload(&[0x19, 0xFF, 0xFF, 0x03]);
+
+    let decoded = decode_dbgb_chunk(&payload, &[], &[])
+        .expect("chunk decodes")
+        .expect("items");
+    let mapping = &decoded.items[0].vars[0];
+    assert_eq!(mapping.name, BeamVarName::Integer(-1));
+    assert!(matches!(mapping.value, BeamVarValue::X(0)));
+}
+
+#[test]
+fn dbgb_wide_variable_value_becomes_bignum_literal() {
+    use erly_beam::{BeamVarName, BeamVarValue, Term, decode_dbgb_chunk};
+
+    // Name: i-tag small 1. Value: i-tag with an 8-byte payload
+    // [0x80, 0, 0, 0, 0, 0, 0, 0] = two's-complement -2^63, outside the
+    // small range. The structural pass accepts it as a literal role; the
+    // materialization must accept the same operand as a bignum literal
+    // preserving the trailing zero bytes in big-endian magnitude as
+    // leading little-endian digits.
+    let payload = dbgb_var_mapping_payload(&[0x11, 0xD9, 0x80, 0, 0, 0, 0, 0, 0, 0]);
+
+    let decoded = decode_dbgb_chunk(&payload, &[], &[])
+        .expect("chunk decodes")
+        .expect("items");
+    let mapping = &decoded.items[0].vars[0];
+    assert_eq!(mapping.name, BeamVarName::Integer(1));
+    assert_eq!(
+        mapping.value,
+        BeamVarValue::Value(Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Negative,
+            digits: vec![0, 0, 0, 0, 0, 0, 0, 0x80],
+        }))
+    );
+
+    // Positive 2^64 (9-byte big-endian payload [0x01, 0..0]): trailing
+    // zero bytes in big-endian magnitude must survive reversal into
+    // little-endian BigInt digits.
+    let pow64_payload = dbgb_var_mapping_payload(&[0x11, 0xF9, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let pow64_decoded = decode_dbgb_chunk(&pow64_payload, &[], &[])
+        .expect("2^64 chunk decodes")
+        .expect("items");
+    assert_eq!(
+        pow64_decoded.items[0].vars[0].value,
+        BeamVarValue::Value(Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
+        }))
+    );
+}
+
+#[test]
+fn dbgb_nine_byte_literal_value_follows_marshal_normalization() {
+    use erly_beam::{BeamVarValue, Term, decode_dbgb_chunk};
+
+    // Value: i-tag with a nested 9-byte payload [0x00, 0xFF x8]. Beyond a
+    // word, so OTP's marshal path applies: cut the single leading zero
+    // byte and convert the magnitude to a bignum literal (2^64 - 1).
+    let payload = dbgb_var_mapping_payload(&[
+        0x11, 0xF9, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ]);
+
+    let decoded = decode_dbgb_chunk(&payload, &[], &[])
+        .expect("chunk decodes")
+        .expect("items");
+    assert_eq!(
+        decoded.items[0].vars[0].value,
+        BeamVarValue::Value(Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: vec![0xFF; 8],
+        }))
+    );
+}
+
+#[test]
+fn dbgb_nonnormalized_wide_value_is_rejected() {
+    use erly_beam::decode_dbgb_chunk;
+
+    // 9-byte payload with two leading zero bytes: OTP's `marshal_integer`
+    // rejects the file as most likely corrupt, so the chunk is Malformed.
+    let payload = dbgb_var_mapping_payload(&[
+        0x11, 0xF9, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+
+    assert!(matches!(
+        decode_dbgb_chunk(&payload, &[], &[]),
+        Err(erly_beam::DebugInfoChunkError::Malformed(_))
+    ));
+}
+
+#[test]
+fn dbgb_byte_aligned_bitbinary_literal_is_a_valid_binary_name() {
+    use erly_beam::{BeamVarName, BeamVarValue, Term, decode_dbgb_chunk};
+    use erly_etf::BitBinary;
+
+    // Name: z=4 literal index 0 whose literal is a bitbinary with a whole
+    // final byte. OTP's loader admits it (bitstring category, tail bits
+    // zero) and the materialization must too, canonicalized to the
+    // binary heap shape.
+    let literals = vec![Term::BitBinary(
+        BitBinary::new(vec![1, 2], 8).expect("whole-byte bitbinary"),
+    )];
+    let payload = dbgb_var_mapping_payload(&[0x47, 0x00, 0x03]);
+
+    let decoded = decode_dbgb_chunk(&payload, &[], &literals)
+        .expect("chunk decodes")
+        .expect("items");
+    let mapping = &decoded.items[0].vars[0];
+    assert_eq!(mapping.name, BeamVarName::Binary(Term::Binary(vec![1, 2])));
+    assert!(matches!(mapping.value, BeamVarValue::X(0)));
+}
+
+#[test]
+fn dbgb_unaligned_bitbinary_literal_name_is_malformed() {
+    use erly_beam::{Term, decode_dbgb_chunk};
+    use erly_etf::BitBinary;
+
+    // A bitbinary with tail bits is neither a valid binary role nor
+    // byte-aligned: the materialization rejects it, matching the
+    // structural pass.
+    let literals = vec![Term::BitBinary(
+        BitBinary::new(vec![0b1010_0000], 4).expect("unaligned bitbinary"),
+    )];
+    let payload = dbgb_var_mapping_payload(&[0x47, 0x00, 0x03]);
+
+    assert!(matches!(
+        decode_dbgb_chunk(&payload, &[], &literals),
+        Err(erly_beam::DebugInfoChunkError::Malformed(_))
+    ));
+}
