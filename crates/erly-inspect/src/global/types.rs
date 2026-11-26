@@ -25,6 +25,15 @@ use erly_etf::Term;
 /// `id()` type (`-type id() :: {ResourceId :: term(), LockRequesterId ::
 /// term()}`, line 575). Both fields are arbitrary `term()`.
 ///
+/// # Equality scope
+///
+/// Rust's `PartialEq`/`Eq` compare the stored ETF `Term` fields, so two
+/// ids are equal only when their ETF representations match exactly (a
+/// `SmallInteger(1)` differs from an `Integer(1)`). OTP decodes both
+/// integer encodings to the same BEAM term before lock lookup, so the
+/// peer matches locks on decoded term equality -- a wider equality than
+/// this struct's.
+///
 /// OTP's note (`global.erl` lines 620-625) warns against using `dist_ac`,
 /// `global`, `mnesia_adjust_log_writes`, or `mnesia_table_lock` as
 /// `resource_id` -- those names are reserved for OTP's own internal

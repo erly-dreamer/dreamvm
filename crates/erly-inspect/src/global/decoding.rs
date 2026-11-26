@@ -187,10 +187,14 @@ pub fn parse_whereis_name_reply(
 
 /// Parse the reply from `global:register_name(Name, Pid)`.
 ///
-/// OTP returns the atom `yes` on success or `no` on failure (the name is
-/// already registered, or `Pid` is already registered under a different
-/// name) -- `global.erl::register_name/3` lines 452-466, the registrar
-/// `Fun`'s two branches. Decoded to `true` / `false` respectively.
+/// OTP returns the atom `yes` on success or `no` on failure: the name is
+/// already registered, or -- under OTP's default duplicate-PID policy --
+/// `Pid` is already registered under a different name
+/// (`global.erl::register_name/3` lines 452-466, the registrar `Fun`'s
+/// `where(Name)` and `check_dupname` conjuncts). Kernel's
+/// `global_multi_name_action = allow` opts out of the duplicate-PID
+/// rejection; the unused-name rule always holds. Decoded to `true` /
+/// `false` respectively.
 ///
 /// Reference: `lib/kernel/src/global.erl::register_name/2` spec,
 /// lines 399-402.
@@ -276,6 +280,18 @@ pub fn parse_re_register_name_reply(mut term: Term, call: &'static str) -> Resul
 /// and 588-591), but both arities default `Retries` to `infinity`, so in
 /// practice the call blocks until the lock is acquired. The `false` branch is
 /// reachable through `set_lock/3` with a finite retry policy.
+///
+/// Two caveats on the boolean's meaning:
+///
+/// - An explicit empty node list (arity 2/3 with `Nodes == []`) returns
+///   `true` immediately without contacting any peer lock server
+///   (`global.erl`: `set_lock({_ResourceId, _LockRequesterId}, [], _, _) ->
+///   true`) -- a successful no-op, independent of the executing process's
+///   lifetime.
+/// - A `true` from a nonempty node set reflects the replies OTP collected:
+///   `set_lock_on_nodes` inspects `Replies` and discards `BadNodes`
+///   (`global.erl` lines 1765-1796), so the boolean is not proof that every
+///   targeted member participated.
 ///
 /// Reference: `lib/kernel/src/global.erl::set_lock/1` spec, lines 580-582;
 /// `set_lock/2` spec, lines 588-591; `set_lock/3` spec and implementation,

@@ -135,9 +135,13 @@ impl<A: Adapter> GlobalClient<A> {
     /// Call `global:register_name(Name, Pid)`.
     ///
     /// Returns `Ok(true)` (`yes`) when the name was registered, or
-    /// `Ok(false)` (`no`) when the name or pid was already registered.
-    /// Uses OTP's default conflict-resolution fun internally; no fun
-    /// crosses the RPC wire (see [`crate::global::encode_register_name_call`]).
+    /// `Ok(false)` (`no`) when the name is already in use or -- under
+    /// OTP's default duplicate-PID policy -- `Pid` is already registered
+    /// under a different name. Kernel's `global_multi_name_action = allow`
+    /// opts out of that duplicate-PID rejection; the unused-name rule
+    /// always holds. Uses OTP's default conflict-resolution fun
+    /// internally; no fun crosses the RPC wire (see
+    /// [`crate::global::encode_register_name_call`]).
     ///
     /// Reference: `lib/kernel/src/global.erl::register_name/2` spec,
     /// lines 399-402.
