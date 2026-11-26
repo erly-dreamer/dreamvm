@@ -1,14 +1,11 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! # `dreamvm-core-code` (Layer 6)
+//! # `dreamvm-core-code`
 //!
-//! 64-bit `Insn(u64)` `BytecodeStream`, compact `Op16` / `Reg16` operand descriptors,
-//! inline-cache side-tables (`24 B` `ExportIC`, `24 B` `MapKeyIC`, `16 B` `BifIC`),
-//! `SelectVal` / `SelectTupleArity` `JumpTableDesc` (`DenseInt` `O(1)` + `SortedWord`
-//! binary search), real OTP 29 `.beam` loader (`beam_loader`) materializing `LitT`
-//! directly into `SPACE_LITERAL`, `OriginAlloc<Code>`-accounted `CodeModule`, and
-//! transactional `CodeServer` `on_load` staging powered by Rust `1.100.0` `std::mem::DropGuard`.
+//! Loads BEAM modules into the instruction and metadata tables used by the interpreter
+//! and native compiler. The code server coordinates module generations, export
+//! invalidation, and transactional `on_load` staging.
 
 /// The OTP release version pinned in the workspace `mise.toml`.
 pub const SUPPORTED_OTP_RELEASE: &str = env!("DREAM_SUPPORTED_OTP_RELEASE");
@@ -2022,9 +2019,8 @@ pub struct CatchFrame {
     pub y_stack_depth: u32,
 }
 
-/// Per-module atomic invalidation counter.
-/// Returning `0` indicates no current generation is active (`delete_module`), causing any
-/// `ExportIC` targeting this module to miss in `1` instruction without touching other modules!
+/// Atomic invalidation counter owned by a module slot.
+/// The code server uses zero in its generation index to invalidate inactive exports.
 pub struct ModuleEpoch {
     counter: AtomicU64,
 }
@@ -2049,12 +2045,11 @@ impl ModuleEpoch {
 
     #[inline(always)]
     pub fn bump(&self) -> u64 {
-        let mut next = self.counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        if next == 0 {
-            next = 1;
-            self.counter.store(1, Ordering::Release);
-        }
-        next
+        let next = |epoch: u64| epoch.wrapping_add(1).max(1);
+        let previous = self
+            .counter
+            .update(Ordering::AcqRel, Ordering::Acquire, next);
+        next(previous)
     }
 }
 
@@ -2111,6 +2106,7 @@ pub const fn unpack_autoload_trap_payload(payload: u64) -> Option<u32> {
 /// `nif_error` stubs. Their entries call the export, as OTP's loader makes a BIF
 /// stub's code the BIF, so a local call from the same module reaches the BIF:
 /// `erts_internal:breakpoint/4` calls `notify_breakpoint_hit/3` that way.
+/// This also covers DREAM's `dreamvm_debug` extensions.
 #[must_use]
 pub fn is_kernel_bif_stub(module: &str, function: &str, arity: u8) -> bool {
     matches!(
@@ -2145,9 +2141,11 @@ pub fn is_kernel_bif_stub(module: &str, function: &str, arity: u8) -> bool {
     )
 }
 
-/// OTP's preloaded modules, in `erlang:pre_loaded/0` order: the contents of
-/// `erts/preloaded/ebin` that the emulator loads before `init` starts, which
-/// `code:is_loaded/1` reports as `{file, preloaded}`.
+/// OTP modules from `erts/preloaded/ebin` that the emulator loads before `init`
+/// starts and `code:is_loaded/1` reports as `{file, preloaded}`.
+/// DREAM uses this list at bootstrap and returns it in this order from
+/// DREAM's `erlang:pre_loaded/0`. OTP derives its order from the platform's
+/// preloaded module list.
 pub const OTP_PRELOADED_MODULES: &[&str] = &[
     "persistent_term",
     "counters",
@@ -2218,13 +2216,15 @@ pub const fn unpack_cow_debug_break_trap_payload(payload: u64) -> Option<u32> {
 /// Callback invoked between scheduler turns to resolve raw `.beam` bytes for `mod_name`,
 /// consulting any runtime-added `dynamic_paths` first, then the VM's configured `CodePath`
 /// (including Stored/Deflated embedded OTP & Elixir ZIP archives). It returns the bytes and
-/// the file name they came from, which `init:fetch_loaded/0` reports.
+/// their lookup path. A `None` result means the source supplied no usable image,
+/// including when a host read fails.
 pub type BeamAutoloadFn = Arc<dyn Fn(&str, &[String]) -> Option<(Vec<u8>, String)> + Send + Sync>;
 
 /// Callback invoked by `dreamvm_user_io:host_write/2` (`is_stderr: bool`, `bytes: &[u8]`).
 pub type HostWriteFn = Arc<dyn Fn(bool, &[u8]) + Send + Sync>;
 
 /// Optional virtual-filesystem reader for embedded OTP/Elixir archives (`/__dream_embedded_*__`).
+/// A `None` result means the reader supplied no bytes, including after a lookup or read failure.
 pub type VirtualReadFn = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 
 /// Optional virtual-filesystem metadata lookup returning `(size_bytes, is_dir, unix_mode)`.
@@ -2280,7 +2280,8 @@ pub enum StagedImage {
 }
 
 impl StagedImage {
-    /// The module, decoding the bytes with `options` when the image is not yet decoded.
+    /// Decodes a byte image with the options supplied at consumption.
+    /// A prepared module keeps the instrumentation options sampled during preparation.
     #[cfg(feature = "loader")]
     pub fn into_module(
         self,
@@ -2421,7 +2422,9 @@ pub struct ModuleCoverage {
 }
 
 impl ModuleCoverage {
-    /// Zeroes all function and line coverage counters (`code:reset_coverage/1`).
+    /// Zeroes each function and line coverage counter independently
+    /// (`code:reset_coverage/1`). Concurrent execution can increment individual
+    /// counters during the reset.
     pub fn reset(&self) {
         for slot in &*self.func_counters {
             slot.store(0, Ordering::Relaxed);
@@ -2469,7 +2472,6 @@ pub type CodeBytes = Box<[u8], OriginAlloc<Code>>;
 /// and side-tables + shared `SPACE_LITERAL` pool.
 pub struct CodeModule {
     pub name_atom: u32,
-    pub module_epoch: Arc<ModuleEpoch>,
     pub flags: AtomicU8,
     pub on_load_entry_pc: Option<u32>,
     pub insns: CodeSlice<Insn>,
@@ -2487,6 +2489,7 @@ pub struct CodeModule {
     pub map_key_ics: Box<[MapKeyIC], OriginAlloc<Code>>,
     pub bif_ics: Box<[BifIC], OriginAlloc<Code>>,
     pub functions: Box<[FunctionDesc], OriginAlloc<Code>>,
+    /// Export entry PCs by function atom and arity. This map uses the global allocator.
     pub exports: HashMap<(u32, u8), u32>,
     pub ext_calls: Box<[ExtCallDesc], OriginAlloc<Code>>,
     pub ext_call_inline_kinds: Box<[ExtCallInlineKind], OriginAlloc<Code>>,
@@ -2528,7 +2531,8 @@ pub struct CodeModule {
     /// `code:get_debug_info/1`'s literal list for a module with a debug table:
     /// its located items when loaded instrumented, else `[]`.
     pub debug_info_lit: RawWord,
-    /// Optional native runtime coverage tables (`None` when loaded under [`CoverageMode::None`]).
+    /// Optional runtime coverage tables. Loading under [`CoverageMode::None`]
+    /// can still produce line counters when the compiler requests them.
     pub coverage: Option<Arc<ModuleCoverage>>,
     pub lit_table_roots: Box<[RawWord], OriginAlloc<Code>>,
     pub imports_table: Box<[ImportDesc], OriginAlloc<Code>>,
@@ -2536,6 +2540,7 @@ pub struct CodeModule {
     pub locals_table: Box<[FunLabelDesc], OriginAlloc<Code>>,
     pub disasm_functions: Box<[DisasmFunDesc], OriginAlloc<Code>>,
     pub line_files: Box<[CodeBytes], OriginAlloc<Code>>,
+    /// Module-wide source spans in nondecreasing PC order.
     pub line_spans: Box<[LineSpanEntry], OriginAlloc<Code>>,
     pub type_table: type_table::LazyTypeTable,
     func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
@@ -2586,7 +2591,6 @@ impl CodeModule {
         jt.extend(jump_tables_in);
         Self {
             name_atom,
-            module_epoch: Arc::new(ModuleEpoch::new(1)),
             flags: AtomicU8::new(0),
             on_load_entry_pc: None,
             insns: CodeSlice::from_slice(insns),
@@ -2677,14 +2681,17 @@ impl CodeModule {
         m
     }
 
-    /// Creates a per-isolate instance of `self` sharing `insns` (`BytecodeStream`),
-    /// `literal_pool` (`SPACE_LITERAL`), and any pre-linked AOT `.text` entry pointers
-    /// zero-copy while allocating private zero-initialized `export_ics`, `map_key_ics`,
-    /// `bif_ics`, and `module_epoch` side-tables so Tenant A cannot pollute or side-channel
-    /// Tenant B's inline caches!
+    /// Creates a module instance with private inline caches and hotness.
+    /// Shares the instruction stream and literal snapshot. Modules without coverage
+    /// can also inherit published native entries and their shared mapping owners.
+    /// Coverage, when present, starts with zeroed counters in the clone.
     #[must_use]
     pub fn clone_with_fresh_ics(&self) -> Self {
-        let strip_jit = self.coverage.is_some();
+        self.clone_with_ics(true)
+    }
+
+    fn clone_with_ics(&self, inherit_jit: bool) -> Self {
+        let strip_jit = !inherit_jit || self.coverage.is_some();
         let mrx = if strip_jit {
             0
         } else {
@@ -2727,7 +2734,6 @@ impl CodeModule {
         });
         Self {
             name_atom: self.name_atom,
-            module_epoch: Arc::new(ModuleEpoch::new(1)),
             flags: AtomicU8::new(self.flags.load(Ordering::Acquire)),
             on_load_entry_pc: self.on_load_entry_pc,
             insns: self.insns.clone(),
@@ -2793,14 +2799,21 @@ impl CodeModule {
         }
     }
 
-    /// Clears mutable inline caches (`export_ics`, `bif_ics`) and published JIT RX pointers
-    /// so a module re-resolves BIFs/exports under an updated [`dreamvm_core_bif::SandboxPolicy`].
+    /// Clears export and BIF caches and retires the published native entries.
+    /// Retired mappings stay alive for existing users. Their occupied slots stay
+    /// interpreted in this instance. Cloning without JIT artifacts frees the new
+    /// instance to compile its own entries.
+    /// Call between turns with native publication quiesced.
     pub fn clear_jit_entries_and_ics(&self) {
         self.module_rx_entry_ptr.store(0, Ordering::Release);
-        for slot in &self.func_jit_slots {
+        let whole_module = self.jit_keepalive.get().is_some();
+        for (slot, owner) in self.func_jit_slots.iter().zip(&self.func_jit_keepalives) {
             slot.rx_entry_ptr.store(0, Ordering::Release);
-            slot.state.store(0, Ordering::Release);
+            if whole_module || owner.get().is_some() {
+                slot.state.store(JIT_STATE_REFUSED, Ordering::Release);
+            }
         }
+        self.pending_func_tierup.store(u32::MAX, Ordering::Release);
         for ptr in &self.func_fast_rx_ptrs {
             ptr.store(0, Ordering::Release);
         }
@@ -2817,17 +2830,7 @@ impl CodeModule {
     /// (used when isolating modules onto a lower [`dreamvm_core_bif::SandboxSurface`]).
     #[must_use]
     pub fn clone_with_fresh_ics_without_jit(&self) -> Self {
-        let mut cloned = self.clone_with_fresh_ics();
-        cloned.module_rx_entry_ptr = AtomicU64::new(0);
-        cloned.jit_keepalive = std::sync::OnceLock::new();
-        cloned.func_jit_slots =
-            alloc_code_vec_with(self.func_jit_slots.len(), |_| FuncJitSlot::new());
-        cloned.func_fast_rx_ptrs =
-            alloc_code_vec_with(self.func_fast_rx_ptrs.len(), |_| AtomicU64::new(0));
-        cloned.func_jit_keepalives = alloc_code_vec_with(self.func_jit_keepalives.len(), |_| {
-            std::sync::OnceLock::new()
-        });
-        cloned
+        self.clone_with_ics(false)
     }
 
     /// Whether this module lowers as a single multi-entry Cranelift unit (`<= 512` insns or
@@ -2851,7 +2854,8 @@ impl CodeModule {
         self.functions.iter().position(|f| f.entry_pc == entry_pc)
     }
 
-    /// Returns the `functions` / `func_jit_slots` index containing `pc`.
+    /// Returns the slot whose function info begins at or before a trusted in-stream `pc`.
+    /// Synthetic modules with no function metadata use slot zero.
     #[inline]
     pub fn func_slot_index_containing_pc(&self, pc: u32) -> Option<usize> {
         if self.functions.is_empty() {
@@ -2990,7 +2994,9 @@ impl CodeModule {
         self.func_jit_keepalives.get(func_idx)?.get()
     }
 
-    /// Resolves `pc` to `(file_bytes, line)` using the module's decoded `.beam` `"Line"` table.
+    /// Returns the latest module-wide source span at or before `pc`, which can
+    /// belong to a preceding function. Line zero means unknown and returns `None`.
+    /// An absent filename is returned as an empty byte slice.
     #[must_use]
     pub fn source_location(&self, pc: u32) -> Option<(&[u8], u32)> {
         let idx = self.line_spans.partition_point(|s| s.pc <= pc);
@@ -3055,7 +3061,8 @@ impl CodeModule {
     }
 
     /// Slot-indexed fast path for [`Self::note_backedge`], avoiding binary search when the caller
-    /// already knows or caches the enclosing function slot index.
+    /// already knows or caches the enclosing function slot index. Pass a slot index for this
+    /// module, or zero for whole-module tier-up.
     #[inline]
     pub fn note_backedge_for_slot(&self, idx: usize) -> bool {
         if self.module_rx_entry_ptr.load(Ordering::Relaxed) != 0 {
@@ -3204,7 +3211,9 @@ impl CodeModule {
     /// Claims the next ready compilation unit for `pc`:
     /// - Small modules (`<= 512` insns): claims whole-module compilation once any slot warms up.
     /// - Larger modules (`> 512` insns, no upper module size cap): claims the hot function at `pc`
-    ///   (or the most recently warmed function hint) for single-function compilation (`<= 8,192` insns).
+    ///   or tries one pending hint for single-function compilation (`<= 8,192` insns).
+    ///   A newly warmed function can overwrite the hint. Later calls to a warm function
+    ///   can offer it again.
     #[inline]
     pub fn try_claim_tierup(&self, pc: u32) -> Option<JitTierClaim> {
         if self.insns.is_empty()
@@ -3233,16 +3242,9 @@ impl CodeModule {
         None
     }
 
-    /// Whole-module cluster tier-up helper (for small modules `<= 512` insns).
-    #[inline]
-    pub fn try_claim_cluster_tierup(&self) -> bool {
-        if !self.uses_whole_module_jit() {
-            return false;
-        }
-        self.try_claim_warmup_compile()
-    }
-
     /// Publishes the whole-module dispatcher and its per-function fast entries.
+    /// The first publication claims the owner cell. Later publications are ignored.
+    /// The module retains that owner for at least as long as the module lives.
     ///
     /// # Safety
     /// The owner must keep the host-executable code and its backing data alive.
@@ -3278,6 +3280,9 @@ impl CodeModule {
     }
 
     /// Publishes a function dispatcher and its optional fast entry.
+    /// An out-of-range index, an occupied function owner cell, or an existing
+    /// whole-module owner causes the publication to be ignored.
+    /// An installed owner is retained for at least as long as the module lives.
     ///
     /// # Safety
     /// The owner must keep the host-executable code and its backing data alive.
@@ -3363,6 +3368,7 @@ impl CodeModule {
             .find(|f| f.fun_atom == fun_atom && f.arity == arity)
     }
 
+    /// Finds the function with exactly this entry PC.
     #[inline]
     pub fn find_function_by_entry_pc(&self, entry_pc: u32) -> Option<&FunctionDesc> {
         if self.functions_are_sorted() {
@@ -3414,6 +3420,8 @@ impl CodeModule {
         }
     }
 
+    /// Looks up a trusted in-stream PC by its nearest preceding function-info PC.
+    /// Use [`Self::function_pc_range`] for bounds clipped to the instruction stream.
     pub fn function_containing_pc(&self, pc: u32) -> Option<&FunctionDesc> {
         if self.functions_are_sorted() {
             let idx = self.functions.partition_point(|f| f.func_info_pc <= pc);
@@ -3432,8 +3440,7 @@ impl CodeModule {
         best
     }
 
-    /// Resolves the `{file, line}` active at `pc` bounded to the enclosing function's `min_pc`.
-    /// The source line of the instrumented `debug_line` at `pc`.
+    /// The source line of an instrumented `debug_line` at exactly `pc`.
     pub fn debug_line_at(&self, pc: u32) -> Option<u32> {
         let i = self
             .debug_line_sites
@@ -3486,6 +3493,7 @@ impl CodeModule {
     /// with 1-to-1 identical PC offsets and precomputed `cow_line_sites` derived from `line_spans`
     /// (working on standard optimized `.beam` bytecode without `+beam_debug_info`), while refusing
     /// JIT tier-up on the instrumented variant so uninstrumented actors keep running `curr` in JIT.
+    /// Function descriptors and line spans must be in bytecode order.
     #[must_use]
     pub fn weave_cow_instrumented(&self) -> Arc<Self> {
         let mut sites: Vec<DebugLineSite> = Vec::new();
@@ -3508,10 +3516,8 @@ impl CodeModule {
                     .get(idx + 1)
                     .map_or(self.insns.len() as u32, |next| next.func_info_pc);
                 let mut prev_line = 0u32;
-                for span in &*self.line_spans {
-                    if span.pc < f.entry_pc {
-                        continue;
-                    }
+                let start = self.line_spans.partition_point(|span| span.pc < f.entry_pc);
+                for span in &self.line_spans[start..] {
                     if span.pc >= end_pc {
                         break;
                     }
@@ -3525,12 +3531,13 @@ impl CodeModule {
                 }
             }
         }
-        for ds in &*self.debug_line_sites {
-            if ds.line > 0 && sites.binary_search_by_key(&ds.pc, |s| s.pc).is_err() {
-                sites.push(*ds);
-                sites.sort_by_key(|s| s.pc);
-            }
-        }
+        // The stable sort keeps source spans ahead of debug markers at the same PC.
+        sites.extend(
+            self.debug_line_sites
+                .iter()
+                .copied()
+                .filter(|site| site.line > 0),
+        );
         sites.sort_by_key(|s| s.pc);
         sites.dedup_by_key(|s| s.pc);
 
@@ -3545,7 +3552,6 @@ impl CodeModule {
 
         Arc::new(Self {
             name_atom: self.name_atom,
-            module_epoch: Arc::clone(&self.module_epoch),
             flags: AtomicU8::new(self.flags.load(Ordering::Relaxed)),
             on_load_entry_pc: self.on_load_entry_pc,
             insns: self.insns.clone(),
@@ -3555,8 +3561,12 @@ impl CodeModule {
             jump_tables: self.jump_tables.clone(),
             recv_markers: self.recv_markers.clone(),
             export_ics: alloc_code_vec_with(self.export_ics.len(), |i| ExportIC::new(i as u64)),
-            map_key_ics: alloc_code_vec_with(self.map_key_ics.len(), |i| MapKeyIC::new(i as u32)),
-            bif_ics: alloc_code_vec_with(self.bif_ics.len(), |i| BifIC::new(i as u64)),
+            map_key_ics: alloc_code_vec_with(self.map_key_ics.len(), |i| {
+                MapKeyIC::new(self.map_key_ics[i].atom_idx as u32)
+            }),
+            bif_ics: alloc_code_vec_with(self.bif_ics.len(), |i| {
+                BifIC::new(self.bif_ics[i].arity_and_name)
+            }),
             functions: self.functions.clone(),
             exports: self.exports.clone(),
             ext_calls: self.ext_calls.clone(),
@@ -3607,6 +3617,8 @@ impl CodeModule {
         })
     }
 
+    /// Returns the latest span within `min_pc..=pc`, including a recorded line zero.
+    /// The span must name a file present in the line table with a valid UTF-8 path.
     pub fn location_at_pc(&self, pc: u32, min_pc: u32) -> Option<(&str, u32)> {
         if self.line_spans.is_empty() {
             return None;
@@ -3624,7 +3636,8 @@ impl CodeModule {
         Some((file_str, span.line))
     }
 
-    /// Attaches a Gleam `1.19.2+` `.cache` `ModuleInterface` sidecar onto `self.type_table`.
+    /// Attaches a host-supplied Gleam `.cache` module interface to the type table.
+    /// The caller must supply the sidecar produced by the build of this module.
     #[cfg(feature = "loader")]
     pub fn attach_gleam_cache(
         &mut self,
@@ -3634,8 +3647,8 @@ impl CodeModule {
         self.attach_gleam_cache_with_deps(cache_bytes, &[], atoms)
     }
 
-    /// Attaches a Gleam `1.19.2+` `.cache` sidecar together with dependency `.cache` payloads so
-    /// cross-module `references.value_references` populate static `TypedImportContract`s.
+    /// Attaches a Gleam `.cache` sidecar with dependency sidecars for static import contracts.
+    /// The caller must supply sidecars from the module's build and its matching dependencies.
     #[cfg(feature = "loader")]
     pub fn attach_gleam_cache_with_deps(
         &mut self,
@@ -3660,15 +3673,14 @@ impl CodeModule {
     /// with [`type_table::TypeSourceFlags::SPEC_VERIFIED`] in `type_table`.
     #[must_use]
     pub fn is_spec_verified(&self, atoms: Option<&dreamvm_core_word::AtomTable>) -> bool {
-        if let Some(at) = atoms
-            && let Some(verified_atom) = at.lookup("dreamvm_spec_verified")
-            && attr_proplist_has_true(
-                self.literal_pool.as_ref(),
-                self.attributes_lit,
-                verified_atom,
-                at,
-            )
-        {
+        let attr_verified = self.type_table.module_spec_verified.unwrap_or_else(|| {
+            atoms.is_some_and(|atoms| {
+                atoms.lookup("dreamvm_spec_verified").is_some_and(|key| {
+                    attr_proplist_has_true(&self.literal_pool, self.attributes_lit, key, atoms)
+                })
+            })
+        });
+        if attr_verified {
             return true;
         }
         // Check only `eager_table()` (`"Attr"`, `"DrmT"`, Elixir `defstruct`, or already-distilled
@@ -3864,7 +3876,7 @@ pub struct CodeServerShared {
     /// `erl_debugger` support flags and the registered debugger.
     pub debugger: debugger::DebuggerSupport,
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
-    /// The file each autoloaded module came from, for `init:fetch_loaded/0`.
+    /// The last successful byte lookup path for each module, for `init:fetch_loaded/0`.
     autoload_paths: std::sync::RwLock<HashMap<u32, String>>,
     /// Set once OTP's `code_server` has fetched init's loaded modules: from then on it,
     /// reached through `error_handler`, loads code, as in ERTS.
@@ -3997,7 +4009,8 @@ pub fn otp_heap_sizes() -> &'static [usize] {
     &OTP_HEAP_SIZES
 }
 
-/// OTP `erts_next_heap_size(size, 0)` ceiling lookup in `heap_sizes[]`.
+/// Rounds up to a size in OTP's heap-growth table. Requests above the table's
+/// maximum saturate at its final entry.
 #[inline]
 pub fn otp_next_heap_size(requested: usize) -> usize {
     let idx = OTP_HEAP_SIZES.partition_point(|&s| s < requested);
@@ -4007,15 +4020,15 @@ pub fn otp_next_heap_size(requested: usize) -> usize {
         .unwrap_or(OTP_HEAP_SIZES[NUM_OTP_HEAP_SIZES - 1])
 }
 
-/// OTP 2-generation `(curr, old, pending)` `CodeServer` with:
-/// - `O(1)` `mod_id` indexing (`0` `Arc` clones per `ExportIC` call!),
-/// - Per-module `ModuleEpoch` (`AtomicU64`) invalidation + global `vm_epoch`,
-/// - Pre-public `on_load` isolation (`ON_LOAD_PENDING`: intra-module calls on `on_load_owner_pid`
-///   resolve `pending` while external callers continue seeing prior `curr` or park on first load),
-/// - `check_process_code` scanning `IP`, `call_frames`, and `catch_frames`,
-/// - `delete_module`, `soft_purge`, and `purge` (dropping `old` so `OriginAlloc<Code>` frees!).
 static NEXT_CS_VIEW_STAMP: AtomicU64 = AtomicU64::new(1);
 
+/// A view of the VM's current and old module generations. Pending `on_load`
+/// code is visible to its owner until it commits. External callers see the
+/// current generation or wait for an initial load.
+///
+/// Cloning copies the view's generation indexes and retains the module owners
+/// and [`CodeServerShared`]. The shared owner holds the VM's registries, hooks,
+/// and generation epoch mirrors. Boot restore creates a new shared owner.
 #[derive(Clone)]
 pub struct CodeServer {
     epoch: u64,
@@ -4264,15 +4277,20 @@ impl CodeServer {
     }
 
     /// Configures unconditional denial of dynamic `erlang:load_nif/2` calls (`SandboxedIsolate`).
+    /// Configure the flag and its observer during setup if calls must see them as a pair.
     pub fn set_deny_dynamic_nifs(&self, deny: bool, audit: Option<NifRejectAuditHook>) {
         self.shared
             .deny_dynamic_nifs
             .store(deny, core::sync::atomic::Ordering::Release);
-        *self
-            .shared
-            .nif_reject_audit
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = audit;
+        let previous = {
+            let mut hook = self
+                .shared
+                .nif_reject_audit
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            core::mem::replace(&mut *hook, audit)
+        };
+        drop(previous);
     }
 
     /// Returns `true` when dynamic `erlang:load_nif/2` is denied by isolate capability policy.
@@ -4285,18 +4303,21 @@ impl CodeServer {
 
     /// Emits a `CodeLoadRejected` audit record when a sandboxed isolate rejects `load_nif/2`.
     pub fn note_nif_load_rejected(&self, mod_name: &str, path: &str) {
-        if let Some(cb) = self
+        let audit = self
             .shared
             .nif_reject_audit
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+            .clone();
+        if let Some(cb) = audit {
             cb(mod_name, path);
         }
     }
 
-    /// Exports a complete snapshot of loaded modules, literals, persistent terms, and flags (`SNAP-1`).
+    /// Captures the code tables used by a boot image. Take the snapshot between
+    /// turns with no pending loads, retained purged fun owners, or in-flight
+    /// code operations. Portable images omit debugger state, coverage tables,
+    /// and native entries.
     #[must_use]
     pub fn export_boot_snapshot(&self) -> snapshot_codec::CodeServerBootSnapshot {
         let (lit_snap, literal_blocks) = self.shared.literals.export_boot_snapshot();
@@ -4382,7 +4403,8 @@ impl CodeServer {
         }
     }
 
-    /// Rehydrates a [`CodeServer`] directly from a [`snapshot_codec::CodeServerRestoreInput`].
+    /// Restores the boot code tables with private slot epochs. Isolates also
+    /// receive private inline caches.
     #[must_use]
     pub fn from_boot_snapshot(
         mut input: snapshot_codec::CodeServerRestoreInput<'_>,
@@ -4419,54 +4441,36 @@ impl CodeServer {
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
-        let mut modules_by_id: Vec<Option<Arc<CodeModule>>> =
-            Vec::with_capacity(input.modules_by_id.len());
-        for opt in input.modules_by_id {
-            modules_by_id.push(opt.as_ref().map(|m| {
+        let modules_by_id: Vec<_> = input
+            .modules_by_id
+            .iter()
+            .map(|module| {
+                let module = module.as_ref()?;
                 if input.isolate_fresh_ics {
-                    let mut cloned = m.clone_with_fresh_ics();
+                    let mut cloned = module.clone_with_fresh_ics();
                     cloned.literal_pool = lit_snap.clone();
-                    Arc::new(cloned)
+                    Some(Arc::new(cloned))
                 } else {
-                    Arc::clone(m)
+                    Some(Arc::clone(module))
                 }
-            }));
-        }
-
+            })
+            .collect();
         let mut slots = HashMap::with_capacity(input.slots.len());
         for s in input.slots {
-            let slot_epoch = Arc::new(ModuleEpoch::new(s.epoch.max(1)));
-            let curr = s.curr_mod_id.and_then(|id| {
-                let m = modules_by_id.get(id as usize)?.as_ref()?;
-                if input.isolate_fresh_ics {
-                    // Ensure `m.module_epoch` matches `slot_epoch` when freshly cloned.
-                    let _ = slot_epoch.get();
-                    Some((id, Arc::clone(m)))
-                } else {
-                    Some((id, Arc::clone(m)))
-                }
-            });
-            let old = s.old_mod_id.and_then(|id| {
+            let find_module = |id| {
                 let m = modules_by_id.get(id as usize)?.as_ref()?;
                 Some((id, Arc::clone(m)))
-            });
-            // Keep `slot.epoch` synchronized with `curr.module_epoch`!
-            let effective_epoch = curr
-                .as_ref()
-                .map_or(slot_epoch, |(_, cm)| Arc::clone(&cm.module_epoch));
-            while effective_epoch.get() < s.epoch {
-                effective_epoch.bump();
-            }
-            let gen_slot = ModuleGenerationSlot {
-                epoch: effective_epoch,
-                curr,
-                old,
+            };
+            let slot = ModuleGenerationSlot {
+                epoch: Arc::new(ModuleEpoch::new(s.epoch.max(1))),
+                curr: s.curr_mod_id.and_then(find_module),
+                old: s.old_mod_id.and_then(find_module),
                 pending: None,
                 on_load_owner_pid: None,
                 instrumented: None,
             };
-            Self::sync_slot_gen_epochs(&gen_slot, &mod_gen_epochs);
-            slots.insert(s.mod_atom, gen_slot);
+            Self::sync_slot_gen_epochs(&slot, &mod_gen_epochs);
+            slots.insert(s.mod_atom, slot);
         }
 
         let export_redirect = std::sync::OnceLock::new();
@@ -4589,12 +4593,19 @@ impl CodeServer {
         }
     }
 
+    /// Replaces the autoload source and retries prior misses against the new source.
     pub fn set_autoloader(&self, loader: BeamAutoloadFn) {
-        *self
+        let previous = self
             .shared
             .autoloader
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(loader);
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(loader);
+        self.failed_autoloads
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        drop(previous);
     }
 
     /// Whether this VM loads `mod_atom` itself on a call: before OTP's `code_server` takes
@@ -4628,21 +4639,13 @@ impl CodeServer {
 
     pub fn fetch_autoload_bytes(&self, mod_atom: u32, mod_name: &str) -> Option<Vec<u8>> {
         let loader = self
-            .shared
             .autoloader
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()?;
-        let dyn_paths: Vec<String> = self
-            .dynamic_code_paths
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let dyn_paths = self.dynamic_code_paths();
         let Some((bytes, path)) = loader(mod_name, &dyn_paths) else {
-            self.failed_autoloads
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(mod_atom);
+            self.mark_autoload_failed(mod_atom);
             return None;
         };
         self.shared
@@ -4653,7 +4656,7 @@ impl CodeServer {
         Some(bytes)
     }
 
-    /// The file an autoloaded module came from.
+    /// The last successful byte lookup path for this module.
     pub fn autoload_path(&self, mod_atom: u32) -> Option<String> {
         self.shared
             .autoload_paths
@@ -5006,6 +5009,7 @@ impl CodeServer {
     /// Installs a host-enforced [`dreamvm_core_bif::SandboxPolicy`] on this `CodeServer`,
     /// updating the `128 B` `BifVisibilityMask` and invalidating cached inline caches and JIT
     /// entries on loaded modules.
+    /// Call between turns with native publication quiesced.
     pub fn set_sandbox_policy(&self, policy: dreamvm_core_bif::SandboxPolicy) {
         let trusted = policy.is_unrestricted_trusted();
         let has_allowed = !matches!(
@@ -5043,6 +5047,7 @@ impl CodeServer {
     /// `OnceLock` JIT artifacts from loaded [`CodeModule`]s when `surface < SupervisedActors`.
     pub fn set_sandbox_policy_mut(&mut self, policy: dreamvm_core_bif::SandboxPolicy) {
         let strip_jit = !policy.surface.allows_self();
+        let mut replaced = false;
         if strip_jit {
             for idx in 0..self.modules_by_id.len() {
                 if let Some(m) = self.modules_by_id[idx].as_ref()
@@ -5050,21 +5055,24 @@ impl CodeServer {
                         || m.func_jit_keepalives.iter().any(|k| k.get().is_some()))
                 {
                     let fresh = Arc::new(m.clone_with_fresh_ics_without_jit());
-                    self.modules_by_id[idx] = Some(Arc::clone(&fresh));
-                    for slot in self.slots.values_mut() {
-                        if let Some((cid, _)) = &slot.curr
-                            && *cid as usize == idx
+                    m.clear_jit_entries_and_ics();
+                    if let Some(slot) = self.slots.get_mut(&m.name_atom) {
+                        for (id, module) in [&mut slot.curr, &mut slot.old, &mut slot.pending]
+                            .into_iter()
+                            .flatten()
                         {
-                            slot.curr = Some((*cid, Arc::clone(&fresh)));
-                        }
-                        if let Some((oid, _)) = &slot.old
-                            && *oid as usize == idx
-                        {
-                            slot.old = Some((*oid, Arc::clone(&fresh)));
+                            if *id as usize == idx {
+                                *module = Arc::clone(&fresh);
+                            }
                         }
                     }
+                    self.modules_by_id[idx] = Some(fresh);
+                    replaced = true;
                 }
             }
+        }
+        if replaced {
+            self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         }
         self.set_sandbox_policy(policy);
     }
@@ -6447,7 +6455,6 @@ impl CodeServer {
             .slots
             .entry(name_atom)
             .or_insert_with(ModuleGenerationSlot::new);
-        module.module_epoch = Arc::clone(&slot.epoch);
         module
             .flags
             .store(MODULE_FLAG_ON_LOAD_PENDING, Ordering::Release);
@@ -7481,6 +7488,10 @@ mod export_ic_publication;
 #[cfg(all(test, feature = "loader"))]
 #[path = "tests/type_table_reload_and_behaviours.rs"]
 mod type_table_reload_and_behaviours;
+
+#[cfg(test)]
+#[path = "tests/code_server.rs"]
+mod code_server_tests;
 
 #[cfg(test)]
 mod tests {

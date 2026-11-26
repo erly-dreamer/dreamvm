@@ -65,8 +65,8 @@ fn module_epoch_scoping_ignores_unrelated_publishes_and_invalidates_target_or_tr
         let b1_id = server.active_id_of(mod_b_atom).unwrap();
         let a1_id = server.active_id_of(mod_a_atom).unwrap();
 
-        let caller_epoch_1 = a1.module_epoch.get();
-        let callee_epoch_1 = b1.module_epoch.get();
+        let caller_epoch_1 = server.slots[&mod_a_atom].epoch.get();
+        let callee_epoch_1 = server.slots[&mod_b_atom].epoch.get();
         let vm_epoch_1 = server.epoch();
         assert_eq!(server.module_epoch_of(mod_a_atom), caller_epoch_1);
         assert_eq!(server.module_epoch_of(mod_b_atom), callee_epoch_1);
@@ -87,12 +87,12 @@ fn module_epoch_scoping_ignores_unrelated_publishes_and_invalidates_target_or_tr
 
         // 1. Publish unrelated `other_mod`: VM-global `server.epoch()` increments,
         //    but neither `mod_a` nor `mod_b` `ModuleEpoch` changes, and `mod_a -> mod_b` ExportIC stays warm!
-        let other_m = server.register_module(make_synthetic_callee(other_atom, callee_atom, 99));
-        let other_epoch_1 = other_m.module_epoch.get();
+        server.register_module(make_synthetic_callee(other_atom, callee_atom, 99));
+        let other_epoch_1 = server.slots[&other_atom].epoch.get();
         let vm_epoch_2 = server.epoch();
         assert_ne!(vm_epoch_2, vm_epoch_1);
-        assert_eq!(a1.module_epoch.get(), caller_epoch_1);
-        assert_eq!(b1.module_epoch.get(), callee_epoch_1);
+        assert_eq!(server.slots[&mod_a_atom].epoch.get(), caller_epoch_1);
+        assert_eq!(server.slots[&mod_b_atom].epoch.get(), callee_epoch_1);
         assert_eq!(server.module_epoch_of(mod_a_atom), caller_epoch_1);
         assert_eq!(server.module_epoch_of(mod_b_atom), callee_epoch_1);
         assert_eq!(
@@ -111,13 +111,13 @@ fn module_epoch_scoping_ignores_unrelated_publishes_and_invalidates_target_or_tr
         // 2. Reload `mod_b` -> `callee_epoch_2` increments, `mod_gen_epochs[b1_id]` zeroes (`b1` -> `old`),
         //    and `mod_a`'s ExportIC immediately misses on both Interp and JIT probes while `mod_a`'s own
         //    `caller_epoch_1` stays intact. Re-warming `ExportIC` for `b2` restores fast-path hits.
-        let b2 = server.register_module(make_synthetic_callee(mod_b_atom, callee_atom, 20));
+        server.register_module(make_synthetic_callee(mod_b_atom, callee_atom, 20));
         let b2_id = server.active_id_of(mod_b_atom).unwrap();
         assert_ne!(b2_id, b1_id);
         assert!(b1.is_old_generation());
-        let callee_epoch_2 = b2.module_epoch.get();
+        let callee_epoch_2 = server.slots[&mod_b_atom].epoch.get();
         assert_ne!(callee_epoch_2, callee_epoch_1);
-        assert_eq!(a1.module_epoch.get(), caller_epoch_1);
+        assert_eq!(server.slots[&mod_a_atom].epoch.get(), caller_epoch_1);
         assert_eq!(
             server.mod_gen_epochs_slice()[b1_id as usize].load(Ordering::Acquire),
             0,
@@ -147,7 +147,7 @@ fn module_epoch_scoping_ignores_unrelated_publishes_and_invalidates_target_or_tr
 
         // 3. Reload `mod_a` -> `caller_epoch_2` increments and `a1` transitions to `old` (`mod_gen_epochs[a1_id] == 0`).
         let a2 = server.register_module(make_synthetic_caller(mod_a_atom, mod_b_atom, callee_atom));
-        let caller_epoch_2 = a2.module_epoch.get();
+        let caller_epoch_2 = server.slots[&mod_a_atom].epoch.get();
         assert_ne!(caller_epoch_2, caller_epoch_1);
         assert!(a1.is_old_generation());
         assert_eq!(
@@ -166,9 +166,9 @@ fn module_epoch_scoping_ignores_unrelated_publishes_and_invalidates_target_or_tr
         let vm_epoch_before_trace = server.epoch();
         server.bump_trace_code_barrier();
         assert_ne!(server.epoch(), vm_epoch_before_trace);
-        assert_ne!(a2.module_epoch.get(), caller_epoch_2);
-        assert_ne!(b2.module_epoch.get(), callee_epoch_2);
-        assert_ne!(other_m.module_epoch.get(), other_epoch_1);
+        assert_ne!(server.slots[&mod_a_atom].epoch.get(), caller_epoch_2);
+        assert_ne!(server.slots[&mod_b_atom].epoch.get(), callee_epoch_2);
+        assert_ne!(server.slots[&other_atom].epoch.get(), other_epoch_1);
         assert!(
             a2.export_ics[0]
                 .probe_with_rx(server.module_epoch_of(mod_b_atom))

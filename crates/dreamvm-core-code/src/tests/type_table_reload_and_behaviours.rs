@@ -35,6 +35,27 @@ use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 
 static SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn verified_attribute_survives_unpublished_literal_relocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let beam = compile_erl(
+        dir.path(),
+        "verified_attr_fixture",
+        "-module(verified_attr_fixture).\n-export([f/0]).\n\
+         -dreamvm_spec_verified(true).\nf() -> ok.\n",
+        &["+no_debug_info"],
+    );
+    let atoms = AtomTable::with_bootstrap();
+    let module = load_beam_module(&beam, &atoms).unwrap();
+    assert!(module.is_spec_verified(Some(&atoms)));
+
+    let mut server = CodeServer::new();
+    let loaded = server.register_module(module);
+    assert!(loaded.attributes_lit.ptr_index() >= loaded.literal_pool.len());
+    assert!(loaded.is_spec_verified(Some(&atoms)));
+    assert!(loaded.clone_with_fresh_ics().is_spec_verified(Some(&atoms)));
+}
+
 fn compile_erl(dir: &Path, mod_name: &str, src: &str, extra_args: &[&str]) -> Vec<u8> {
     std::fs::create_dir_all(dir).unwrap();
     let erl_path = dir.join(format!("{mod_name}.erl"));

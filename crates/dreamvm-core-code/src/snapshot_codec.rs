@@ -18,9 +18,8 @@ use crate::{
     BsTailDesc, CodeModule, CodeSlice, DebugLineSite, DisasmFunDesc, ExportIC, ExportRedirect,
     ExtCallDesc, ExtCallInlineKind, FunLabelDesc, FuncJitSlot, FunctionDesc, ImportDesc,
     InlineBifKind, Insn, InsnTypeHints, JumpTableDesc, LambdaDesc, LineSpanEntry, MakeFunDesc,
-    MapKeyIC, MapOpDesc, ModuleEpoch, NativeRecordOp, Op16, RecordDefDesc, RecvMarkerTable, Reg16,
-    RegTypeHint, TaggedTupleDesc, TupleBuildDesc, UpdateRecordDesc, alloc_code_slice,
-    alloc_code_vec_with,
+    MapKeyIC, MapOpDesc, NativeRecordOp, Op16, RecordDefDesc, RecvMarkerTable, Reg16, RegTypeHint,
+    TaggedTupleDesc, TupleBuildDesc, UpdateRecordDesc, alloc_code_slice, alloc_code_vec_with,
 };
 
 const SNAP_MOD_MAGIC: &[u8; 8] = b"DRMCMOD1";
@@ -1757,7 +1756,6 @@ pub fn decode_module_meta(
 
     Ok(CodeModule {
         name_atom,
-        module_epoch: Arc::new(ModuleEpoch::new(1)),
         flags: AtomicU8::new(flags_val),
         on_load_entry_pc,
         insns,
@@ -1828,7 +1826,10 @@ pub struct BootSlotEntry {
     pub old_mod_id: Option<u32>,
 }
 
-/// Complete portable snapshot of [`crate::CodeServer`] state at `before_listen`.
+/// Portable boot tables for [`crate::CodeServer`] at `before_listen`.
+/// The boot image records current and old generations. On-load transactions,
+/// retained purged lambda owners, debugger state, coverage, and native entries
+/// are outside the boot image format.
 #[derive(Clone)]
 pub struct CodeServerBootSnapshot {
     pub epoch: u64,
@@ -1855,7 +1856,7 @@ pub struct CodeServerBootSnapshot {
     pub plain_args: Vec<String>,
 }
 
-/// Rehydrates a `LiteralPool` and `CodeServer` from prevalidated components (`< 50 µs`!).
+/// Prevalidated components for restoring a literal pool and code server.
 pub struct CodeServerRestoreInput<'a> {
     pub epoch: u64,
     pub modules_by_id: &'a [Option<Arc<CodeModule>>],
@@ -1879,9 +1880,9 @@ pub struct CodeServerRestoreInput<'a> {
     pub literal_area_collector: Option<RawWord>,
     pub init_args: Vec<(String, Vec<Vec<String>>)>,
     pub plain_args: Vec<String>,
-    /// When `true` (`VmProfile::SandboxedIsolate`), clones every `CodeModule` via
-    /// [`CodeModule::clone_with_fresh_ics`] so Tenant A and Tenant B never share mutable
-    /// `ExportIC`, `MapKeyIC`, or `BifIC` side-tables!
+    /// When `true`, clones every module with [`CodeModule::clone_with_fresh_ics`]
+    /// and binds it to the isolate's literal snapshot. When `false`, reuses the
+    /// module instances from the boot template.
     pub isolate_fresh_ics: bool,
 }
 

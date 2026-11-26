@@ -982,7 +982,6 @@ impl ModuleTypeTable {
 #[cfg(feature = "loader")]
 struct LazyDbgiSeed {
     pub(super) mod_atom: u32,
-    pub(super) module_spec_verified: bool,
     pub(super) raw_dbgi: CodeBytes,
     pub(super) sorted_mod_atoms: Box<[(CodeBytes, u32)], OriginAlloc<Code>>,
     pub(super) exports_meta: Box<[(CodeBytes, u32)], OriginAlloc<Code>>,
@@ -993,7 +992,6 @@ impl Clone for LazyDbgiSeed {
     fn clone(&self) -> Self {
         Self {
             mod_atom: self.mod_atom,
-            module_spec_verified: self.module_spec_verified,
             raw_dbgi: alloc_code_slice(&self.raw_dbgi),
             sorted_mod_atoms: alloc_code_vec_with(self.sorted_mod_atoms.len(), |i| {
                 (
@@ -1021,6 +1019,8 @@ pub struct LazyTypeTable {
     module_name: CodeBytes,
     has_declared_behaviours: bool,
     has_explicit_import_specs: bool,
+    /// The loader's Attr result. Decoded snapshots can read the restored literals.
+    pub(super) module_spec_verified: Option<bool>,
     eager_base: ModuleTypeTable,
     cell: std::sync::OnceLock<ModuleTypeTable>,
     #[cfg(feature = "loader")]
@@ -1045,7 +1045,10 @@ impl Default for LazyTypeTable {
 impl Clone for LazyTypeTable {
     fn clone(&self) -> Self {
         if let Some(tbl) = self.cell.get() {
-            return Self::ready(tbl.clone());
+            return Self {
+                module_spec_verified: self.module_spec_verified,
+                ..Self::ready(tbl.clone())
+            };
         }
         #[cfg(feature = "loader")]
         let cloned_seed = self
@@ -1058,6 +1061,7 @@ impl Clone for LazyTypeTable {
             module_name: alloc_code_slice(&self.module_name),
             has_declared_behaviours: self.has_declared_behaviours,
             has_explicit_import_specs: self.has_explicit_import_specs,
+            module_spec_verified: self.module_spec_verified,
             eager_base: self.eager_base.clone(),
             cell: std::sync::OnceLock::new(),
             #[cfg(feature = "loader")]
@@ -1083,6 +1087,7 @@ impl LazyTypeTable {
             module_name: alloc_code_slice(&[]),
             has_declared_behaviours: false,
             has_explicit_import_specs: false,
+            module_spec_verified: None,
             eager_base: ModuleTypeTable::empty(),
             cell: {
                 let c = std::sync::OnceLock::new();
@@ -1105,6 +1110,7 @@ impl LazyTypeTable {
             module_name,
             has_declared_behaviours,
             has_explicit_import_specs,
+            module_spec_verified: None,
             eager_base: ModuleTypeTable::empty(),
             cell,
             #[cfg(feature = "loader")]
@@ -1191,7 +1197,12 @@ impl LazyTypeTable {
             self.cell.get_or_init(|| {
                 let taken = self.seed.lock().unwrap_or_else(|e| e.into_inner()).take();
                 match taken {
-                    Some(seed) => distill_from_lazy_seed(*seed, &self.eager_base, live_atoms),
+                    Some(seed) => distill_from_lazy_seed(
+                        *seed,
+                        &self.eager_base,
+                        self.module_spec_verified == Some(true),
+                        live_atoms,
+                    ),
                     None => self.eager_base.clone(),
                 }
             })
@@ -2094,7 +2105,10 @@ mod loader_distill {
         let base_table = builder.finish();
 
         let Some(dbgi_bytes) = raw_dbgi.filter(|b| !b.is_empty()) else {
-            return LazyTypeTable::ready(base_table);
+            return LazyTypeTable {
+                module_spec_verified: Some(module_spec_verified),
+                ..LazyTypeTable::ready(base_table)
+            };
         };
 
         let mut atom_pairs: Vec<(&[u8], u32)> = beam_atoms
@@ -2120,7 +2134,6 @@ mod loader_distill {
         let module_name = alloc_code_slice(mod_name.as_bytes());
         let seed = LazyDbgiSeed {
             mod_atom,
-            module_spec_verified,
             raw_dbgi: alloc_code_slice(dbgi_bytes),
             sorted_mod_atoms,
             exports_meta,
@@ -2129,6 +2142,7 @@ mod loader_distill {
             module_name,
             has_declared_behaviours,
             has_explicit_import_specs,
+            module_spec_verified: Some(module_spec_verified),
             eager_base: base_table,
             cell: std::sync::OnceLock::new(),
             seed: std::sync::Mutex::new(Some(Box::new_in(seed, OriginAlloc::new()))),
@@ -2138,6 +2152,7 @@ mod loader_distill {
     pub(super) fn distill_from_lazy_seed(
         seed: LazyDbgiSeed,
         base_table: &ModuleTypeTable,
+        module_spec_verified: bool,
         live_atoms: Option<&AtomTable>,
     ) -> ModuleTypeTable {
         let Some(dbgi) = decode_slim_dbgi(&seed.raw_dbgi, false) else {
@@ -2189,7 +2204,7 @@ mod loader_distill {
                     &exports_raw_rebuilt,
                     &export_set,
                     &resolve_atom,
-                    seed.module_spec_verified,
+                    module_spec_verified,
                     &mut no_lit_intern,
                 );
             }
@@ -2207,7 +2222,7 @@ mod loader_distill {
                     specs,
                     &export_set,
                     &resolve_atom,
-                    seed.module_spec_verified,
+                    module_spec_verified,
                     &mut no_lit_intern,
                 );
             }
