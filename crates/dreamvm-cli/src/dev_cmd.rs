@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -2944,6 +2944,825 @@ fn run_rust_outer(
 }
 
 #[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GenerationTracker {
+    active: u64,
+    last_attempt: u64,
+}
+
+#[cfg(unix)]
+impl GenerationTracker {
+    const fn new() -> Self {
+        Self {
+            active: 1,
+            last_attempt: 1,
+        }
+    }
+
+    fn begin_attempt(&mut self) -> u64 {
+        self.last_attempt += 1;
+        self.last_attempt
+    }
+
+    fn commit(&mut self, candidate: u64) {
+        self.active = candidate;
+    }
+
+    const fn active(&self) -> u64 {
+        self.active
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum HandoffOutcome {
+    /// No listeners were held after draining active registrations and the replacement stayed alive.
+    NoListenersReady,
+    /// All held listeners were transferred and explicitly claimed by the replacement.
+    Transferred,
+    /// Serving generation registered additional fixed-port listener(s) during handoff.
+    NewListenersRegistered(Vec<String>),
+    /// Replacement exited before confirming listener adoption.
+    ReplacementExited(Option<i32>),
+    /// Querying replacement child status failed during handoff.
+    ChildWaitError(String),
+    /// Replacement closed the handoff stream without claiming every transferred listener.
+    UnclaimedListeners(Vec<String>),
+    /// Replacement did not connect and acknowledge all listeners before the handoff deadline.
+    TimedOut,
+    /// Sending a listener descriptor or reading claim acknowledgments failed.
+    TransferFailed(String),
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum PriorChildRetirement {
+    AlreadyExited(Option<i32>),
+    ExitedAfterTerm(Option<i32>),
+    ForcedKill(Option<i32>),
+    KillFailed(String),
+    TimedOutAfterKill,
+    WaitError(String),
+}
+
+#[cfg(unix)]
+impl PriorChildRetirement {
+    const fn is_reaped(&self) -> bool {
+        matches!(
+            self,
+            Self::AlreadyExited(_) | Self::ExitedAfterTerm(_) | Self::ForcedKill(_)
+        )
+    }
+}
+
+#[cfg(unix)]
+struct UnreapedChild {
+    generation: u64,
+    child: Child,
+    needs_kill: bool,
+}
+
+#[cfg(unix)]
+struct OuterSupervisorState {
+    generations: GenerationTracker,
+    held_listeners: HashMap<String, TcpListener>,
+    active_register_sock_path: PathBuf,
+    active_register_listener: std::os::unix::net::UnixListener,
+    current_child: Child,
+    unreaped_children: Vec<UnreapedChild>,
+}
+
+#[cfg(unix)]
+fn bind_nonblocking_unix_listener(
+    path: &Path,
+) -> std::io::Result<std::os::unix::net::UnixListener> {
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+fn drain_registered_listeners(
+    register_listener: &std::os::unix::net::UnixListener,
+    held_listeners: &mut HashMap<String, TcpListener>,
+) -> usize {
+    let mut added = 0;
+    while let Ok((stream, _)) = register_listener.accept() {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        if let Ok((label, tcp)) =
+            dreamvm_host_runtime::dev_reload::recv_listener_scm_rights(&stream)
+        {
+            eprintln!("[dreamvm dev] holding listener `{label}` for zero-drop handoff");
+            held_listeners.insert(label, tcp);
+            added += 1;
+        }
+    }
+    added
+}
+
+#[cfg(unix)]
+fn evaluate_active_child_status(
+    poll: std::io::Result<Option<std::process::ExitStatus>>,
+    bin_name: &str,
+    active_gen: u64,
+) -> Option<ExitCode> {
+    match poll {
+        Ok(None) => None,
+        Ok(Some(status)) => Some(if status.success() {
+            ExitCode::from(EXIT_SUCCESS)
+        } else {
+            ExitCode::FAILURE
+        }),
+        Err(err) => {
+            eprintln!("dreamvm dev: failed to query `{bin_name}` gen {active_gen} status: {err}");
+            Some(ExitCode::FAILURE)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn publish_outer_supervisor_error(
+    overlay: Option<&DevOverlayServer>,
+    file: String,
+    message: String,
+) {
+    if let Some(ov) = overlay {
+        ov.publish_errors(
+            "Rust",
+            vec![DevCompileDiagnostic {
+                file,
+                line: 1,
+                column: 1,
+                message: message.clone(),
+                rendered: message,
+            }],
+        );
+    }
+}
+
+#[cfg(unix)]
+fn collect_shallow_mtimes(
+    dir: &Path,
+    extensions: &[&str],
+    out: &mut BTreeMap<PathBuf, (u64, SystemTime)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| extensions.contains(&ext))
+            && let Ok(meta) = entry.metadata()
+            && let Ok(mtime) = meta.modified()
+        {
+            out.insert(path, (meta.len(), mtime));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn register_custom_rs_target_watch(
+    root: &Path,
+    src_dir: &Path,
+    rel_path: &str,
+    watched_files: &mut Vec<PathBuf>,
+    extra_dirs: &mut BTreeSet<PathBuf>,
+    watch_root_rs: &mut bool,
+) {
+    let normalized = rel_path.strip_prefix("./").unwrap_or(rel_path);
+    let full = root.join(normalized);
+    if let Some(parent) = full.parent() {
+        if parent == root {
+            *watch_root_rs = true;
+        } else if !parent.starts_with(src_dir) {
+            extra_dirs.insert(parent.to_path_buf());
+        }
+    }
+    watched_files.push(full);
+}
+
+/// Captures mtimes for the Rust-outer automatic watch scope:
+/// - `src/**/*.rs` recursively,
+/// - `Cargo.toml`, `Cargo.lock`, `build.rs`, and any custom `[package].build` script,
+/// - custom `[lib].path` and selected `[[bin]].path` targets, recursively for target directories
+///   outside `src/` and shallowly for root-level `*.rs` siblings when a target lives at crate root.
+///
+/// Custom nested module directories outside `src/` at the crate root (for example, root
+/// `helper/mod.rs` loaded from a root `server.rs`) are not watched recursively; press `[R]` in
+/// the Rust-outer supervisor to trigger a rebuild.
+#[cfg(unix)]
+fn snapshot_rust_outer_inputs(root: &Path, bin_name: &str) -> BTreeMap<PathBuf, (u64, SystemTime)> {
+    let mut stamps = snapshot_tree_mtimes(&root.join("src"), &["rs"]);
+    let mut watched_files = vec![
+        root.join("Cargo.toml"),
+        root.join("Cargo.lock"),
+        root.join("build.rs"),
+    ];
+    let mut extra_dirs = BTreeSet::new();
+    let mut watch_root_rs = false;
+    let src_dir = root.join("src");
+
+    if let Ok(manifest) = std::fs::read_to_string(root.join("Cargo.toml"))
+        && let Ok(doc) = toml::from_str::<toml::Value>(&manifest)
+    {
+        if let Some(build_path) = doc
+            .get("package")
+            .and_then(|p| p.get("build"))
+            .and_then(toml::Value::as_str)
+        {
+            watched_files.push(root.join(build_path));
+        }
+        if let Some(lib_path) = doc
+            .get("lib")
+            .and_then(|l| l.get("path"))
+            .and_then(toml::Value::as_str)
+        {
+            register_custom_rs_target_watch(
+                root,
+                &src_dir,
+                lib_path,
+                &mut watched_files,
+                &mut extra_dirs,
+                &mut watch_root_rs,
+            );
+        }
+        if let Some(bins) = doc.get("bin").and_then(toml::Value::as_array) {
+            for bin in bins {
+                let matches_selected = bin
+                    .get("name")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|n| n == bin_name);
+                if matches_selected
+                    && let Some(bin_path) = bin.get("path").and_then(toml::Value::as_str)
+                {
+                    register_custom_rs_target_watch(
+                        root,
+                        &src_dir,
+                        bin_path,
+                        &mut watched_files,
+                        &mut extra_dirs,
+                        &mut watch_root_rs,
+                    );
+                }
+            }
+        }
+    }
+
+    if watch_root_rs {
+        collect_shallow_mtimes(root, &["rs"], &mut stamps);
+    }
+    for dir in extra_dirs {
+        collect_mtimes(&dir, &["rs"], &mut stamps);
+    }
+    stamps.extend(snapshot_files_mtimes(&watched_files));
+    stamps
+}
+
+#[cfg(unix)]
+fn collect_late_registrations(
+    register_listener: &std::os::unix::net::UnixListener,
+    held_listeners: &mut HashMap<String, TcpListener>,
+    snapshot_keys: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut late = HashMap::new();
+    drain_registered_listeners(register_listener, &mut late);
+    let mut newly_registered = BTreeSet::new();
+    for (label, tcp) in late {
+        if !snapshot_keys.contains(&label) {
+            newly_registered.insert(label.clone());
+        }
+        held_listeners.insert(label, tcp);
+    }
+    newly_registered.into_iter().collect()
+}
+
+#[cfg(unix)]
+fn handoff_listeners_to_replacement(
+    register_listener: &std::os::unix::net::UnixListener,
+    handoff_listener: &std::os::unix::net::UnixListener,
+    held_listeners: &mut HashMap<String, TcpListener>,
+    next_child: &mut Child,
+    deadline_budget: Duration,
+) -> HandoffOutcome {
+    // Drain any pending listener registrations from the serving generation before checking
+    // whether the held listener set is empty.
+    drain_registered_listeners(register_listener, held_listeners);
+    let snapshot_keys: BTreeSet<String> = held_listeners.keys().cloned().collect();
+
+    if held_listeners.is_empty() {
+        return match next_child.try_wait() {
+            Ok(None) => {
+                let late =
+                    collect_late_registrations(register_listener, held_listeners, &snapshot_keys);
+                if late.is_empty() {
+                    HandoffOutcome::NoListenersReady
+                } else {
+                    HandoffOutcome::NewListenersRegistered(late)
+                }
+            }
+            Ok(Some(status)) => HandoffOutcome::ReplacementExited(status.code()),
+            Err(err) => HandoffOutcome::ChildWaitError(err.to_string()),
+        };
+    }
+
+    let deadline = Instant::now() + deadline_budget;
+    let mut stream = loop {
+        match next_child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => return HandoffOutcome::ReplacementExited(status.code()),
+            Err(err) => return HandoffOutcome::ChildWaitError(err.to_string()),
+        }
+        match handoff_listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return HandoffOutcome::TimedOut;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                return HandoffOutcome::TransferFailed(format!("handoff accept failed: {err}"));
+            }
+        }
+    };
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let write_timeout = remaining.max(Duration::from_millis(50));
+    if let Err(err) = stream.set_write_timeout(Some(write_timeout)) {
+        return HandoffOutcome::TransferFailed(format!(
+            "failed to configure handoff write timeout: {err}"
+        ));
+    }
+
+    for (label, tcp) in held_listeners.iter() {
+        if let Err(err) =
+            dreamvm_host_runtime::dev_reload::send_listener_scm_rights(&stream, tcp, label)
+        {
+            return HandoffOutcome::TransferFailed(format!(
+                "failed to transfer listener `{label}`: {err}"
+            ));
+        }
+    }
+
+    // Signal end of descriptor stream while keeping the reverse channel open for claim ACKs.
+    if let Err(err) = stream.shutdown(std::net::Shutdown::Write) {
+        return HandoffOutcome::TransferFailed(format!("failed to finalize handoff stream: {err}"));
+    }
+    if let Err(err) = stream.set_nonblocking(true) {
+        return HandoffOutcome::TransferFailed(format!(
+            "failed to set handoff stream nonblocking: {err}"
+        ));
+    }
+
+    let mut pending_acks: BTreeSet<String> = held_listeners.keys().cloned().collect();
+    let mut ack_buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        match next_child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => return HandoffOutcome::ReplacementExited(status.code()),
+            Err(err) => return HandoffOutcome::ChildWaitError(err.to_string()),
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if pending_acks.is_empty() {
+                    break;
+                }
+                return HandoffOutcome::UnclaimedListeners(pending_acks.into_iter().collect());
+            }
+            Ok(n) => {
+                ack_buf.extend_from_slice(&chunk[..n]);
+                while let Some(nl) = ack_buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = ack_buf.drain(..=nl).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    if let Some(label) = line.trim_end_matches(['\r', '\n']).strip_prefix("ACK ") {
+                        pending_acks.remove(label);
+                    }
+                }
+                if pending_acks.is_empty() {
+                    break;
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                if Instant::now() >= deadline {
+                    return HandoffOutcome::TimedOut;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                return HandoffOutcome::TransferFailed(format!(
+                    "handoff claim ack read failed: {err}"
+                ));
+            }
+        }
+    }
+
+    match next_child.try_wait() {
+        Ok(None) => {
+            let late =
+                collect_late_registrations(register_listener, held_listeners, &snapshot_keys);
+            if late.is_empty() {
+                HandoffOutcome::Transferred
+            } else {
+                HandoffOutcome::NewListenersRegistered(late)
+            }
+        }
+        Ok(Some(status)) => HandoffOutcome::ReplacementExited(status.code()),
+        Err(err) => HandoffOutcome::ChildWaitError(err.to_string()),
+    }
+}
+
+#[cfg(unix)]
+fn retire_prior_child(
+    child: &mut Child,
+    grace: Duration,
+    kill_reap_timeout: Duration,
+) -> PriorChildRetirement {
+    match child.try_wait() {
+        Ok(Some(status)) => return PriorChildRetirement::AlreadyExited(status.code()),
+        Ok(None) => {}
+        Err(err) => return PriorChildRetirement::WaitError(err.to_string()),
+    }
+
+    let old_pid = nix::unistd::Pid::from_raw(child.id() as i32);
+    match nix::sys::signal::kill(old_pid, nix::sys::signal::Signal::SIGTERM) {
+        Ok(()) => {
+            let grace_deadline = Instant::now() + grace;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return PriorChildRetirement::ExitedAfterTerm(status.code()),
+                    Ok(None) => {
+                        if Instant::now() >= grace_deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(err) => return PriorChildRetirement::WaitError(err.to_string()),
+                }
+            }
+        }
+        Err(nix::errno::Errno::ESRCH) => {
+            return match child.try_wait() {
+                Ok(Some(status)) => PriorChildRetirement::AlreadyExited(status.code()),
+                Ok(None) => PriorChildRetirement::TimedOutAfterKill,
+                Err(err) => PriorChildRetirement::WaitError(err.to_string()),
+            };
+        }
+        Err(err) => {
+            eprintln!(
+                "[dreamvm dev] warning: SIGTERM to prior generation pid {} failed ({err}); escalating to SIGKILL",
+                child.id()
+            );
+        }
+    }
+
+    if let Err(err) = child.kill() {
+        return match child.try_wait() {
+            Ok(Some(status)) => PriorChildRetirement::ExitedAfterTerm(status.code()),
+            Ok(None) => {
+                eprintln!(
+                    "[dreamvm dev] warning: SIGKILL to prior generation pid {} failed: {err}",
+                    child.id()
+                );
+                PriorChildRetirement::KillFailed(err.to_string())
+            }
+            Err(wait_err) => PriorChildRetirement::WaitError(format!(
+                "SIGKILL failed ({err}); try_wait failed ({wait_err})"
+            )),
+        };
+    }
+
+    let kill_deadline = Instant::now() + kill_reap_timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return PriorChildRetirement::ForcedKill(status.code()),
+            Ok(None) => {
+                if Instant::now() >= kill_deadline {
+                    return PriorChildRetirement::TimedOutAfterKill;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => return PriorChildRetirement::WaitError(err.to_string()),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn reap_pending_children(unreaped: &mut Vec<UnreapedChild>, bin_name: &str) {
+    unreaped.retain_mut(|entry| {
+        if entry.needs_kill {
+            match entry.child.kill() {
+                Ok(()) => entry.needs_kill = false,
+                Err(err) => {
+                    eprintln!(
+                        "[dreamvm dev] warning: retrying SIGKILL for `{bin_name}` gen {} (pid {}) failed: {err}",
+                        entry.generation,
+                        entry.child.id()
+                    );
+                }
+            }
+        }
+        match entry.child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(err) => {
+                if err.raw_os_error() == Some(nix::errno::Errno::ECHILD as i32) {
+                    false
+                } else {
+                    eprintln!(
+                        "[dreamvm dev] warning: reaping `{bin_name}` gen {} (pid {}) failed: {err}",
+                        entry.generation,
+                        entry.child.id()
+                    );
+                    true
+                }
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
+fn shutdown_unreaped_children(unreaped: &mut Vec<UnreapedChild>, bin_name: &str, budget: Duration) {
+    if unreaped.is_empty() {
+        return;
+    }
+    for entry in unreaped.iter_mut() {
+        entry.needs_kill = true;
+    }
+    let deadline = Instant::now() + budget;
+    loop {
+        reap_pending_children(unreaped, bin_name);
+        if unreaped.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    for entry in unreaped.iter() {
+        eprintln!(
+            "[dreamvm dev] warning: `{bin_name}` gen {} (pid {}) failed to reap within {} ms on supervisor exit",
+            entry.generation,
+            entry.child.id(),
+            budget.as_millis()
+        );
+    }
+}
+
+#[cfg(unix)]
+fn format_switch_status_message(
+    bin_name: &str,
+    candidate_gen: u64,
+    prior_retire: &PriorChildRetirement,
+) -> String {
+    match prior_retire {
+        PriorChildRetirement::ForcedKill(_) => format!(
+            "[dreamvm dev] switched traffic to `{bin_name}` gen {candidate_gen} (prior generation required forced termination)"
+        ),
+        PriorChildRetirement::KillFailed(_)
+        | PriorChildRetirement::TimedOutAfterKill
+        | PriorChildRetirement::WaitError(_) => format!(
+            "[dreamvm dev] switched traffic to `{bin_name}` gen {candidate_gen} (prior generation retained for reaping)"
+        ),
+        PriorChildRetirement::AlreadyExited(_) | PriorChildRetirement::ExitedAfterTerm(_) => {
+            format!("[dreamvm dev] switched traffic to `{bin_name}` gen {candidate_gen}")
+        }
+    }
+}
+
+#[cfg(unix)]
+struct SwapContext<'a> {
+    bin_name: &'a str,
+    rebuilt_bin: &'a Path,
+    root: &'a Path,
+    args: &'a DevArgs,
+    sock_dir: &'a Path,
+    overlay: Option<&'a DevOverlayServer>,
+    handoff_budget: Duration,
+    retire_grace: Duration,
+    kill_reap_timeout: Duration,
+}
+
+#[cfg(unix)]
+fn attempt_outer_generation_swap(
+    state: &mut OuterSupervisorState,
+    candidate_gen: u64,
+    ctx: &SwapContext<'_>,
+) -> bool {
+    let active_gen = state.generations.active();
+    let bin_name = ctx.bin_name;
+
+    // Capture any listener registered by the active generation while the build ran.
+    drain_registered_listeners(&state.active_register_listener, &mut state.held_listeners);
+
+    // Give each candidate its own registration socket so newly bound listeners from a rejected
+    // generation never enter `state.held_listeners` or poison a later generation's ACK set.
+    let candidate_register_sock_path = ctx
+        .sock_dir
+        .join(format!("register-gen-{candidate_gen}.sock"));
+    let candidate_register_listener = match bind_nonblocking_unix_listener(
+        &candidate_register_sock_path,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = format!(
+                "failed to configure register socket for `{bin_name}` gen {candidate_gen}: {e}"
+            );
+            eprintln!(
+                "[dreamvm dev] {msg} — gen {active_gen} continues serving (press [R] or save again to retry)"
+            );
+            publish_outer_supervisor_error(
+                ctx.overlay,
+                candidate_register_sock_path.display().to_string(),
+                msg,
+            );
+            return false;
+        }
+    };
+
+    let gen_handoff_sock_path = ctx
+        .sock_dir
+        .join(format!("handoff-gen-{candidate_gen}.sock"));
+    let handoff_listener = match bind_nonblocking_unix_listener(&gen_handoff_sock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            drop(candidate_register_listener);
+            let _ = std::fs::remove_file(&candidate_register_sock_path);
+            let msg = format!(
+                "failed to configure handoff socket for `{bin_name}` gen {candidate_gen}: {e}"
+            );
+            eprintln!(
+                "[dreamvm dev] {msg} — gen {active_gen} continues serving (press [R] or save again to retry)"
+            );
+            publish_outer_supervisor_error(
+                ctx.overlay,
+                gen_handoff_sock_path.display().to_string(),
+                msg,
+            );
+            return false;
+        }
+    };
+
+    let mut next_child = match spawn_outer_generation(
+        ctx.rebuilt_bin,
+        ctx.root,
+        ctx.args,
+        &candidate_register_sock_path,
+        Some(&gen_handoff_sock_path),
+        candidate_gen,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            drop(handoff_listener);
+            drop(candidate_register_listener);
+            let _ = std::fs::remove_file(&gen_handoff_sock_path);
+            let _ = std::fs::remove_file(&candidate_register_sock_path);
+            let msg = format!(
+                "failed to spawn `{bin_name}` gen {candidate_gen} ({}): {e}",
+                ctx.rebuilt_bin.display()
+            );
+            eprintln!(
+                "[dreamvm dev] {msg} — gen {active_gen} continues serving (press [R] or save again to retry)"
+            );
+            publish_outer_supervisor_error(ctx.overlay, ctx.rebuilt_bin.display().to_string(), msg);
+            return false;
+        }
+    };
+
+    // Serve per-generation `SCM_RIGHTS` listener handoff to `next_child` and require explicit
+    // listener claim acknowledgments while staying alive before retiring `current_child`.
+    let handoff = handoff_listeners_to_replacement(
+        &state.active_register_listener,
+        &handoff_listener,
+        &mut state.held_listeners,
+        &mut next_child,
+        ctx.handoff_budget,
+    );
+    drop(handoff_listener);
+    let _ = std::fs::remove_file(&gen_handoff_sock_path);
+
+    match &handoff {
+        HandoffOutcome::Transferred | HandoffOutcome::NoListenersReady => {}
+        failure => {
+            let detail = match failure {
+                HandoffOutcome::NewListenersRegistered(added) => {
+                    format!(
+                        "serving generation registered new listener(s) during handoff: {}",
+                        added.join(", ")
+                    )
+                }
+                HandoffOutcome::ReplacementExited(code) => {
+                    format!("replacement exited early (code: {code:?})")
+                }
+                HandoffOutcome::ChildWaitError(e) => {
+                    format!("failed to check replacement liveness ({e})")
+                }
+                HandoffOutcome::UnclaimedListeners(missing) => {
+                    format!(
+                        "replacement closed handoff stream without claiming listener(s): {}",
+                        missing.join(", ")
+                    )
+                }
+                HandoffOutcome::TimedOut => {
+                    "replacement did not claim held listener(s) before handoff timeout".to_owned()
+                }
+                HandoffOutcome::TransferFailed(e) => e.clone(),
+                HandoffOutcome::Transferred | HandoffOutcome::NoListenersReady => {
+                    unreachable!()
+                }
+            };
+            let next_retire = retire_prior_child(
+                &mut next_child,
+                Duration::from_millis(500),
+                ctx.kill_reap_timeout,
+            );
+            // Discard any listeners registered by the rejected candidate so they cannot poison
+            // subsequent generations.
+            drop(candidate_register_listener);
+            let _ = std::fs::remove_file(&candidate_register_sock_path);
+            if !next_retire.is_reaped() {
+                eprintln!(
+                    "[dreamvm dev] warning: aborted `{bin_name}` gen {candidate_gen} not yet reaped ({next_retire:?}); retaining handle"
+                );
+                state.unreaped_children.push(UnreapedChild {
+                    generation: candidate_gen,
+                    child: next_child,
+                    needs_kill: matches!(next_retire, PriorChildRetirement::KillFailed(_)),
+                });
+            }
+            let msg = format!("handoff to `{bin_name}` gen {candidate_gen} aborted: {detail}");
+            eprintln!(
+                "[dreamvm dev] {msg} — gen {active_gen} continues serving uninterrupted (press [R] or save again to retry)"
+            );
+            publish_outer_supervisor_error(ctx.overlay, ctx.rebuilt_bin.display().to_string(), msg);
+            return false;
+        }
+    }
+
+    // Terminate previous generation with a bounded SIGTERM grace period before promoting Gen N+1.
+    let mut previous_child = std::mem::replace(&mut state.current_child, next_child);
+    let prior_retire =
+        retire_prior_child(&mut previous_child, ctx.retire_grace, ctx.kill_reap_timeout);
+    match &prior_retire {
+        PriorChildRetirement::AlreadyExited(_) | PriorChildRetirement::ExitedAfterTerm(_) => {}
+        PriorChildRetirement::ForcedKill(code) => {
+            eprintln!(
+                "[dreamvm dev] prior `{bin_name}` gen {active_gen} did not exit within grace period; forced termination (code: {code:?})"
+            );
+        }
+        PriorChildRetirement::KillFailed(e) => {
+            eprintln!(
+                "[dreamvm dev] warning: prior `{bin_name}` gen {active_gen} SIGKILL failed ({e}); retaining handle for reaping"
+            );
+        }
+        PriorChildRetirement::TimedOutAfterKill => {
+            eprintln!(
+                "[dreamvm dev] warning: prior `{bin_name}` gen {active_gen} did not finish reaping after SIGKILL; retaining handle"
+            );
+        }
+        PriorChildRetirement::WaitError(e) => {
+            eprintln!(
+                "[dreamvm dev] warning: waiting for prior `{bin_name}` gen {active_gen} failed ({e}); retaining handle"
+            );
+        }
+    }
+
+    if !prior_retire.is_reaped() {
+        state.unreaped_children.push(UnreapedChild {
+            generation: active_gen,
+            child: previous_child,
+            needs_kill: matches!(prior_retire, PriorChildRetirement::KillFailed(_)),
+        });
+    }
+
+    // Rollover committed: switch active registration socket to the promoted generation and adopt
+    // any listeners it already registered.
+    let old_register_sock_path = std::mem::replace(
+        &mut state.active_register_sock_path,
+        candidate_register_sock_path,
+    );
+    let old_register_listener = std::mem::replace(
+        &mut state.active_register_listener,
+        candidate_register_listener,
+    );
+    drop(old_register_listener);
+    let _ = std::fs::remove_file(&old_register_sock_path);
+    drain_registered_listeners(&state.active_register_listener, &mut state.held_listeners);
+
+    state.generations.commit(candidate_gen);
+    eprintln!(
+        "{}",
+        format_switch_status_message(bin_name, candidate_gen, &prior_retire)
+    );
+    true
+}
+
+#[cfg(unix)]
 fn run_rust_outer_unix_supervisor(
     root: &Path,
     package_name: &str,
@@ -2953,8 +3772,6 @@ fn run_rust_outer_unix_supervisor(
     args: &DevArgs,
     overlay: Option<DevOverlayServer>,
 ) -> ExitCode {
-    use std::os::unix::net::UnixListener;
-
     let sock_dir = match tempfile::Builder::new()
         .prefix("dreamvm-dev-handoff-")
         .tempdir()
@@ -2965,30 +3782,25 @@ fn run_rust_outer_unix_supervisor(
             return ExitCode::FAILURE;
         }
     };
-    let register_sock_path = sock_dir.path().join("register.sock");
-    let handoff_sock_path = sock_dir.path().join("handoff.sock");
-    let Ok(register_listener) = UnixListener::bind(&register_sock_path) else {
-        eprintln!("dreamvm dev: failed to bind register socket");
-        return ExitCode::FAILURE;
+    let generations = GenerationTracker::new();
+    let register_sock_path = sock_dir
+        .path()
+        .join(format!("register-gen-{}.sock", generations.active()));
+    let register_listener = match bind_nonblocking_unix_listener(&register_sock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("dreamvm dev: failed to configure register socket: {e}");
+            return ExitCode::FAILURE;
+        }
     };
-    let _ = register_listener.set_nonblocking(true);
-    let Ok(handoff_listener) = UnixListener::bind(&handoff_sock_path) else {
-        eprintln!("dreamvm dev: failed to bind handoff socket");
-        return ExitCode::FAILURE;
-    };
-    let _ = handoff_listener.set_nonblocking(true);
 
-    let held_listeners: Arc<Mutex<HashMap<String, TcpListener>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let generation = AtomicU64::new(1);
-
-    let mut current_child = match spawn_outer_generation(
+    let current_child = match spawn_outer_generation(
         &initial_bin,
         root,
         args,
         &register_sock_path,
         None,
-        generation.load(Ordering::Relaxed),
+        generations.active(),
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -2996,46 +3808,48 @@ fn run_rust_outer_unix_supervisor(
             return ExitCode::FAILURE;
         }
     };
+    let mut state = OuterSupervisorState {
+        generations,
+        held_listeners: HashMap::new(),
+        active_register_sock_path: register_sock_path,
+        active_register_listener: register_listener,
+        current_child,
+        unreaped_children: Vec::new(),
+    };
 
     let stop_keys = Arc::new(AtomicBool::new(false));
     spawn_nonblocking_shortcut_reader(Arc::clone(&stop_keys));
-    let mut src_stamps = snapshot_tree_mtimes(&root.join("src"), &["rs"]);
+    let mut src_stamps = snapshot_rust_outer_inputs(root, bin_name);
     loop {
-        // Drain newly registered listeners from active child (`ENV_REGISTER_SOCK`).
-        while let Ok((stream, _)) = register_listener.accept() {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-            if let Ok((label, tcp)) =
-                dreamvm_host_runtime::dev_reload::recv_listener_scm_rights(&stream)
-            {
-                eprintln!("[dreamvm dev] holding listener `{label}` for zero-drop handoff");
-                held_listeners
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(label, tcp);
-            }
-        }
+        reap_pending_children(&mut state.unreaped_children, bin_name);
+        drain_registered_listeners(&state.active_register_listener, &mut state.held_listeners);
 
-        if let Ok(Some(status)) = current_child.try_wait() {
+        if let Some(exit_code) = evaluate_active_child_status(
+            state.current_child.try_wait(),
+            bin_name,
+            state.generations.active(),
+        ) {
+            shutdown_unreaped_children(
+                &mut state.unreaped_children,
+                bin_name,
+                Duration::from_secs(1),
+            );
             stop_keys.store(true, Ordering::Release);
-            return if status.success() {
-                ExitCode::from(EXIT_SUCCESS)
-            } else {
-                ExitCode::FAILURE
-            };
+            return exit_code;
         }
 
         std::thread::sleep(Duration::from_millis(200));
         let forced = FORCE_OUTER_REBUILD_REQUESTED.swap(false, Ordering::AcqRel);
-        let next_stamps = snapshot_tree_mtimes(&root.join("src"), &["rs"]);
+        let next_stamps = snapshot_rust_outer_inputs(root, bin_name);
         if !forced && next_stamps == src_stamps {
             continue;
         }
         src_stamps = next_stamps;
 
-        let next_gen = generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let candidate_gen = state.generations.begin_attempt();
+        let active_gen = state.generations.active();
         eprintln!(
-            "[dreamvm dev] outer source changed; building generation {next_gen} in background while gen {} keeps serving...",
-            next_gen - 1
+            "[dreamvm dev] outer source changed; building generation {candidate_gen} in background while gen {active_gen} keeps serving..."
         );
         let rebuilt_bin = match cargo_build_outer_bin(root, package_name, bin_name, target_dir) {
             Ok(p) => {
@@ -3050,53 +3864,28 @@ fn run_rust_outer_unix_supervisor(
                 }
                 if let Some(first) = diags.first() {
                     eprintln!(
-                        "[dreamvm dev] build failed ({}:{}:{}): {} — gen {} continues serving uninterrupted",
-                        first.file,
-                        first.line,
-                        first.column,
-                        first.message,
-                        next_gen - 1
+                        "[dreamvm dev] build failed ({}:{}:{}): {} — gen {active_gen} continues serving uninterrupted",
+                        first.file, first.line, first.column, first.message
                     );
                 }
                 continue;
             }
         };
 
-        let Ok(next_child) = spawn_outer_generation(
-            &rebuilt_bin,
-            root,
-            args,
-            &register_sock_path,
-            Some(&handoff_sock_path),
-            next_gen,
-        ) else {
-            continue;
-        };
-
-        // Serve `SCM_RIGHTS` listener handoff to `next_child` before draining `current_child`!
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if let Ok((stream, _)) = handoff_listener.accept() {
-                let guard = held_listeners
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for (label, tcp) in guard.iter() {
-                    let _ = dreamvm_host_runtime::dev_reload::send_listener_scm_rights(
-                        &stream, tcp, label,
-                    );
-                }
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-
-        // Politely terminate previous generation now that Gen N+1 holds the listening socket!
-        let old_pid = nix::unistd::Pid::from_raw(current_child.id() as i32);
-        let _ = nix::sys::signal::kill(old_pid, nix::sys::signal::Signal::SIGTERM);
-        let _ = current_child.wait();
-        current_child = next_child;
-        eprintln!(
-            "[dreamvm dev] switched traffic to `{bin_name}` gen {next_gen} (0 dropped connections)"
+        let _ = attempt_outer_generation_swap(
+            &mut state,
+            candidate_gen,
+            &SwapContext {
+                bin_name,
+                rebuilt_bin: &rebuilt_bin,
+                root,
+                args,
+                sock_dir: sock_dir.path(),
+                overlay: overlay.as_ref(),
+                handoff_budget: Duration::from_secs(2),
+                retire_grace: Duration::from_secs(5),
+                kill_reap_timeout: Duration::from_secs(1),
+            },
         );
     }
 }
@@ -3360,4 +4149,853 @@ fn run_external_producer_tool(
     cmd.status()
         .map(|s| s.success())
         .map_err(|e| format!("failed to launch `{tool_name}`: {e}"))
+}
+
+#[cfg(all(test, unix))]
+mod rust_outer_supervisor_tests {
+    use super::*;
+    use std::net::TcpStream;
+
+    fn test_dev_args() -> DevArgs {
+        DevArgs {
+            path: None,
+            port: None,
+            no_overlay: true,
+            overlay_port: 0,
+            open: false,
+            force_build: false,
+            once: false,
+            runner_args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bind_nonblocking_unix_listener_enables_nonblocking_and_reports_bind_errors() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock_path = tmp.path().join("reg.sock");
+        let listener =
+            bind_nonblocking_unix_listener(&sock_path).expect("bind nonblocking listener");
+        let err = listener
+            .accept()
+            .expect_err("nonblocking accept on idle listener must return WouldBlock");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        let missing_dir = tmp.path().join("nonexistent_dir/reg.sock");
+        assert!(bind_nonblocking_unix_listener(&missing_dir).is_err());
+    }
+
+    #[test]
+    fn evaluate_active_child_status_returns_failure_on_wait_error() {
+        assert_eq!(evaluate_active_child_status(Ok(None), "demo", 1), None);
+        assert_eq!(
+            evaluate_active_child_status(
+                Err(std::io::Error::other("simulated wait error")),
+                "demo",
+                2
+            ),
+            Some(ExitCode::FAILURE)
+        );
+    }
+
+    #[test]
+    fn generation_tracker_preserves_active_generation_across_failed_attempts() {
+        let mut tracker = GenerationTracker::new();
+        assert_eq!(tracker.active(), 1);
+        assert_eq!(tracker.begin_attempt(), 2);
+        assert_eq!(tracker.active(), 1);
+        assert_eq!(tracker.begin_attempt(), 3);
+        assert_eq!(tracker.active(), 1);
+        tracker.commit(3);
+        assert_eq!(tracker.active(), 3);
+    }
+
+    #[test]
+    fn snapshot_rust_outer_inputs_tracks_manifest_build_script_custom_bin_and_root_siblings() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("cmd")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nbuild = \"custom_build.rs\"\n\n[[bin]]\nname = \"srv\"\npath = \"cmd/server.rs\"\n\n[[bin]]\nname = \"root_srv\"\npath = \"server.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Cargo.lock"), "# lock v1\n").unwrap();
+        std::fs::write(root.join("custom_build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("cmd/server.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("cmd/helper.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(root.join("server.rs"), "mod helper; fn main() {}\n").unwrap();
+        std::fs::write(root.join("helper.rs"), "pub fn h() {}\n").unwrap();
+        std::fs::write(root.join("README.md"), "ignore me\n").unwrap();
+
+        let base = snapshot_rust_outer_inputs(root, "srv");
+        assert!(base.contains_key(&root.join("Cargo.toml")));
+        assert!(base.contains_key(&root.join("Cargo.lock")));
+        assert!(base.contains_key(&root.join("custom_build.rs")));
+        assert!(base.contains_key(&root.join("cmd/server.rs")));
+        assert!(base.contains_key(&root.join("cmd/helper.rs")));
+        assert!(!base.contains_key(&root.join("README.md")));
+
+        // Custom root-level bin path (`server.rs`) also watches root-level `*.rs` sibling `helper.rs`.
+        let root_bin = snapshot_rust_outer_inputs(root, "root_srv");
+        assert!(root_bin.contains_key(&root.join("server.rs")));
+        assert!(root_bin.contains_key(&root.join("helper.rs")));
+        assert!(!root_bin.contains_key(&root.join("README.md")));
+
+        // Modifying custom bin source changes the snapshot.
+        std::fs::write(root.join("cmd/server.rs"), "fn main() { let _ = 1; }\n").unwrap();
+        let after_bin_edit = snapshot_rust_outer_inputs(root, "srv");
+        assert_ne!(base, after_bin_edit);
+
+        // Modifying root-level sibling changes the root bin snapshot.
+        std::fs::write(root.join("helper.rs"), "pub fn h() -> u32 { 2 }\n").unwrap();
+        let after_sibling_edit = snapshot_rust_outer_inputs(root, "root_srv");
+        assert_ne!(root_bin, after_sibling_edit);
+
+        // Modifying Cargo.toml changes the snapshot.
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.1\"\nbuild = \"custom_build.rs\"\n\n[[bin]]\nname = \"srv\"\npath = \"cmd/server.rs\"\n",
+        )
+        .unwrap();
+        let after_manifest_edit = snapshot_rust_outer_inputs(root, "srv");
+        assert_ne!(after_bin_edit, after_manifest_edit);
+    }
+
+    #[test]
+    fn attempt_outer_generation_swap_keeps_active_child_and_reports_overlay_on_spawn_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg_sock = tmp.path().join("register.sock");
+        let reg_listener = bind_nonblocking_unix_listener(&reg_sock).expect("bind register");
+        let server = DevOverlayServer::start(0).expect("start overlay");
+        let addr = server.local_addr();
+
+        let current_child = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn active child");
+        let mut state = OuterSupervisorState {
+            generations: GenerationTracker::new(),
+            held_listeners: HashMap::new(),
+            active_register_sock_path: reg_sock,
+            active_register_listener: reg_listener,
+            current_child,
+            unreaped_children: Vec::new(),
+        };
+
+        let missing_bin = tmp.path().join("definitely-missing-outer-bin");
+        let candidate = state.generations.begin_attempt();
+        let swapped = attempt_outer_generation_swap(
+            &mut state,
+            candidate,
+            &SwapContext {
+                bin_name: "srv",
+                rebuilt_bin: &missing_bin,
+                root: tmp.path(),
+                args: &test_dev_args(),
+                sock_dir: tmp.path(),
+                overlay: Some(&server),
+                handoff_budget: Duration::from_millis(200),
+                retire_grace: Duration::from_millis(200),
+                kill_reap_timeout: Duration::from_secs(1),
+            },
+        );
+        assert!(!swapped, "failed replacement spawn must abort swap");
+        assert_eq!(state.generations.active(), 1);
+        assert!(
+            state
+                .current_child
+                .try_wait()
+                .expect("try_wait active child")
+                .is_none(),
+            "serving child must remain alive when replacement fails to spawn"
+        );
+
+        let mut s = TcpStream::connect(addr).expect("connect overlay");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(
+            s,
+            "GET /status.json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("\"status\":\"error\""));
+        assert!(resp.contains("failed to spawn `srv` gen 2"));
+
+        let _ = retire_prior_child(
+            &mut state.current_child,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        );
+    }
+
+    #[test]
+    fn handoff_requires_explicit_claim_ack_drains_registrations_and_keeps_serving_child_on_drop() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg_sock = tmp.path().join("register.sock");
+        let reg_listener = bind_nonblocking_unix_listener(&reg_sock).expect("bind register");
+
+        let tcp = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
+        let label = tcp.local_addr().unwrap().to_string();
+
+        // 0. Pending registration on `register.sock` must be drained before taking empty-listener path.
+        {
+            let reg_stream =
+                std::os::unix::net::UnixStream::connect(&reg_sock).expect("connect register");
+            dreamvm_host_runtime::dev_reload::send_listener_scm_rights(&reg_stream, &tcp, &label)
+                .expect("register listener");
+        }
+        let mut held = HashMap::new();
+        let sock0 = tmp.path().join("handoff-0.sock");
+        let listener0 = bind_nonblocking_unix_listener(&sock0).expect("bind handoff-0");
+        let mut silent_child = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn silent child");
+        let outcome0 = handoff_listeners_to_replacement(
+            &reg_listener,
+            &listener0,
+            &mut held,
+            &mut silent_child,
+            Duration::from_millis(120),
+        );
+        assert_eq!(outcome0, HandoffOutcome::TimedOut);
+        assert!(
+            held.contains_key(&label),
+            "pending registration must be drained before empty-listener check"
+        );
+        let _ = retire_prior_child(
+            &mut silent_child,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        );
+
+        // 1. Replacement child exits immediately -> ReplacementExited before deadline.
+        let sock1 = tmp.path().join("handoff-1.sock");
+        let listener1 = bind_nonblocking_unix_listener(&sock1).expect("bind handoff-1");
+        let mut crashing_child = Command::new("sh")
+            .args(["-c", "exit 7"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn crashing child");
+        let started = Instant::now();
+        let outcome1 = handoff_listeners_to_replacement(
+            &reg_listener,
+            &listener1,
+            &mut held,
+            &mut crashing_child,
+            Duration::from_secs(2),
+        );
+        assert_eq!(outcome1, HandoffOutcome::ReplacementExited(Some(7)));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "early exit should abort handoff immediately"
+        );
+
+        // 2. Peer receives SCM_RIGHTS descriptors and drops them without sending claim ACK ->
+        // must reject retirement and NOT report Transferred!
+        let sock2 = tmp.path().join("handoff-2.sock");
+        let listener2 = bind_nonblocking_unix_listener(&sock2).expect("bind handoff-2");
+        let mut non_claiming_child = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn non-claiming child");
+        let sock2_client = sock2.clone();
+        let drop_peer = std::thread::spawn(move || {
+            let stream =
+                std::os::unix::net::UnixStream::connect(&sock2_client).expect("connect handoff-2");
+            let mut received = Vec::new();
+            while let Ok((lbl, _dropped_tcp)) =
+                dreamvm_host_runtime::dev_reload::recv_listener_scm_rights(&stream)
+            {
+                received.push(lbl);
+            }
+            received
+        });
+        let outcome2 = handoff_listeners_to_replacement(
+            &reg_listener,
+            &listener2,
+            &mut held,
+            &mut non_claiming_child,
+            Duration::from_secs(2),
+        );
+        let dropped_labels = drop_peer.join().expect("join drop peer");
+        assert_eq!(dropped_labels, vec![label.clone()]);
+        assert_eq!(
+            outcome2,
+            HandoffOutcome::UnclaimedListeners(vec![label.clone()]),
+            "dropping received listeners without claim ACK must reject retirement"
+        );
+        let _ = retire_prior_child(
+            &mut non_claiming_child,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        );
+
+        // 3. Supervisor swap with a replacement that never claims keeps the serving child alive.
+        let active_child = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn active child");
+        let mut state = OuterSupervisorState {
+            generations: GenerationTracker::new(),
+            held_listeners: held,
+            active_register_sock_path: reg_sock.clone(),
+            active_register_listener: reg_listener,
+            current_child: active_child,
+            unreaped_children: Vec::new(),
+        };
+        let non_claiming_script = tmp.path().join("non_claiming.sh");
+        std::fs::write(&non_claiming_script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&non_claiming_script)
+                .unwrap()
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&non_claiming_script, perms).unwrap();
+        }
+        let cand = state.generations.begin_attempt();
+        let swapped = attempt_outer_generation_swap(
+            &mut state,
+            cand,
+            &SwapContext {
+                bin_name: "srv",
+                rebuilt_bin: &non_claiming_script,
+                root: tmp.path(),
+                args: &test_dev_args(),
+                sock_dir: tmp.path(),
+                overlay: None,
+                handoff_budget: Duration::from_millis(150),
+                retire_grace: Duration::from_millis(200),
+                kill_reap_timeout: Duration::from_secs(1),
+            },
+        );
+        assert!(!swapped, "unclaimed listener must reject swap");
+        assert_eq!(state.generations.active(), 1);
+        assert!(
+            state
+                .current_child
+                .try_wait()
+                .expect("try_wait serving child")
+                .is_none(),
+            "serving child must remain alive when replacement never claims listener"
+        );
+
+        // 4. Peer receives SCM_RIGHTS and sends explicit `ACK <label>\n` while replacement stays alive -> Transferred.
+        let sock3 = tmp.path().join("handoff-3.sock");
+        let listener3 = bind_nonblocking_unix_listener(&sock3).expect("bind handoff-3");
+        let mut healthy_child = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn healthy child");
+        let sock3_client = sock3.clone();
+        let claiming_peer = std::thread::spawn(move || {
+            let mut stream =
+                std::os::unix::net::UnixStream::connect(&sock3_client).expect("connect handoff-3");
+            let mut claimed = Vec::new();
+            while let Ok((lbl, listener)) =
+                dreamvm_host_runtime::dev_reload::recv_listener_scm_rights(&stream)
+            {
+                claimed.push((lbl, listener));
+            }
+            for (lbl, _listener) in &claimed {
+                writeln!(stream, "ACK {lbl}").expect("write claim ack");
+            }
+            stream.flush().expect("flush claim ack");
+            claimed.into_iter().map(|(l, _)| l).collect::<Vec<_>>()
+        });
+        let outcome3 = handoff_listeners_to_replacement(
+            &state.active_register_listener,
+            &listener3,
+            &mut state.held_listeners,
+            &mut healthy_child,
+            Duration::from_secs(2),
+        );
+        let received = claiming_peer.join().expect("join claiming peer");
+        assert_eq!(outcome3, HandoffOutcome::Transferred);
+        assert_eq!(received, vec![label]);
+        let _ = retire_prior_child(
+            &mut healthy_child,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        );
+        let _ = retire_prior_child(
+            &mut state.current_child,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        );
+    }
+
+    #[test]
+    fn retire_prior_child_bounds_term_grace_reaps_pending_handles_and_formats_switch_truthfully() {
+        // 1. Child that exits on SIGTERM.
+        let mut polite = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn polite child");
+        let res_polite =
+            retire_prior_child(&mut polite, Duration::from_secs(2), Duration::from_secs(1));
+        assert!(
+            matches!(res_polite, PriorChildRetirement::ExitedAfterTerm(_)),
+            "expected ExitedAfterTerm, got {res_polite:?}"
+        );
+        assert!(res_polite.is_reaped());
+
+        // 2. Child that ignores SIGTERM -> escalated to SIGKILL within grace bound, using `exec sleep`
+        // so no orphan sleep child lingers after SIGKILL.
+        let mut stubborn = Command::new("sh")
+            .args(["-c", "trap '' TERM; exec sleep 30"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn stubborn child");
+        std::thread::sleep(Duration::from_millis(80));
+        let started = Instant::now();
+        let res_stubborn = retire_prior_child(
+            &mut stubborn,
+            Duration::from_millis(150),
+            Duration::from_secs(1),
+        );
+        assert!(
+            matches!(res_stubborn, PriorChildRetirement::ForcedKill(_)),
+            "expected ForcedKill, got {res_stubborn:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded retirement must not hang indefinitely"
+        );
+
+        // Neither SIGTERM exit nor forced termination claims `(0 dropped connections)`.
+        let forced_msg = format_switch_status_message("srv", 2, &res_stubborn);
+        assert!(
+            !forced_msg.contains("0 dropped connections")
+                && forced_msg.contains("forced termination"),
+            "forced termination must report forced termination without zero-drop claim: {forced_msg}"
+        );
+        let term_msg = format_switch_status_message("srv", 2, &res_polite);
+        assert!(
+            !term_msg.contains("0 dropped connections")
+                && term_msg.contains("switched traffic to `srv` gen 2"),
+            "SIGTERM exit switch must not claim zero dropped connections: {term_msg}"
+        );
+
+        // 3. Unresolved child handles remain tracked in reap list until `try_wait` reaps them,
+        // and bounded shutdown cleanup terminates and reaps any still-running pending children.
+        let lingering = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn lingering child");
+        let mut unreaped = vec![UnreapedChild {
+            generation: 1,
+            child: lingering,
+            needs_kill: false,
+        }];
+        reap_pending_children(&mut unreaped, "srv");
+        assert_eq!(
+            unreaped.len(),
+            1,
+            "running child handle must remain retained until reaped"
+        );
+        shutdown_unreaped_children(&mut unreaped, "srv", Duration::from_secs(2));
+        assert!(
+            unreaped.is_empty(),
+            "bounded shutdown cleanup must terminate and reap retained children"
+        );
+
+        // 4. Child that already exited -> AlreadyExited(Some(0)).
+        let mut done = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn done child");
+        std::thread::sleep(Duration::from_millis(50));
+        let res_done = retire_prior_child(
+            &mut done,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        );
+        assert_eq!(res_done, PriorChildRetirement::AlreadyExited(Some(0)));
+    }
+
+    #[test]
+    #[ignore = "child helper invoked by rejected_candidate_registration_does_not_poison_later_sdk_swap"]
+    fn sdk_handoff_child_helper() {
+        let cfg = std::fs::read_to_string("handoff_test.cfg").expect("read handoff_test.cfg");
+        let mut ports = HashMap::new();
+        for line in cfg.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                ports.insert(k.trim().to_owned(), v.trim().to_owned());
+            }
+        }
+        let generation = std::env::var("DREAMVM_DEV_GENERATION").unwrap_or_default();
+        match generation.as_str() {
+            "1" => {
+                let _p1 = dreamvm_host_runtime::dev_reload::take_or_bind_listener(&ports["p1"])
+                    .expect("gen1 bind p1");
+                let _ephemeral =
+                    dreamvm_host_runtime::dev_reload::take_or_bind_listener("127.0.0.1:0")
+                        .expect("gen1 bind ephemeral");
+                std::fs::write("gen1.ready", "ok").expect("write gen1.ready");
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            "2" => {
+                // Rejected gen 2 binds a brand-new fixed listener without claiming p1, then exits.
+                let _p2 = dreamvm_host_runtime::dev_reload::take_or_bind_listener(&ports["p2"])
+                    .expect("gen2 bind p2");
+                std::fs::write("gen2.registered", "ok").expect("write gen2.registered");
+            }
+            "3" => {
+                // Corrected gen 3 binds a new fixed listener p3, binds an ephemeral :0 listener,
+                // and claims p1 through the real SDK `take_or_bind_listener` (sending claim ACK).
+                let _p3 = dreamvm_host_runtime::dev_reload::take_or_bind_listener(&ports["p3"])
+                    .expect("gen3 bind p3");
+                let _ephemeral =
+                    dreamvm_host_runtime::dev_reload::take_or_bind_listener("127.0.0.1:0")
+                        .expect("gen3 bind ephemeral");
+                let p1 = dreamvm_host_runtime::dev_reload::take_or_bind_listener(&ports["p1"])
+                    .expect("gen3 claim p1");
+                p1.set_nonblocking(false).expect("blocking p1");
+                let (mut conn, _) = p1.accept().expect("gen3 accept queued client");
+                let mut buf = [0u8; 10];
+                conn.read_exact(&mut buf).expect("gen3 read client payload");
+                std::fs::write("gen3.payload", buf).expect("write gen3.payload");
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            other => panic!("unexpected DREAMVM_DEV_GENERATION={other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejected_candidate_registration_does_not_poison_later_sdk_swap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+
+        // Reserve three free localhost ports for p1 (gen 1), p2 (rejected gen 2), p3 (gen 3).
+        let reserve_addr = || {
+            let l = TcpListener::bind("127.0.0.1:0").expect("reserve port");
+            l.local_addr().expect("local_addr").to_string()
+        };
+        let p1_addr = reserve_addr();
+        let p2_addr = reserve_addr();
+        let p3_addr = reserve_addr();
+        std::fs::write(
+            root.join("handoff_test.cfg"),
+            format!("p1={p1_addr}\np2={p2_addr}\np3={p3_addr}\n"),
+        )
+        .expect("write handoff_test.cfg");
+
+        let self_bin = std::env::current_exe().expect("current_exe");
+        let mut args = test_dev_args();
+        args.runner_args = vec![
+            "--exact".to_owned(),
+            "dev_cmd::rust_outer_supervisor_tests::sdk_handoff_child_helper".to_owned(),
+            "--ignored".to_owned(),
+            "--nocapture".to_owned(),
+        ];
+
+        let generations = GenerationTracker::new();
+        let gen1_reg_sock = root.join("register-gen-1.sock");
+        let gen1_reg_listener =
+            bind_nonblocking_unix_listener(&gen1_reg_sock).expect("bind gen1 register");
+        let gen1_child = spawn_outer_generation(
+            &self_bin,
+            root,
+            &args,
+            &gen1_reg_sock,
+            None,
+            generations.active(),
+        )
+        .expect("spawn gen1");
+
+        struct CleanupGuard(OuterSupervisorState);
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                let _ = retire_prior_child(
+                    &mut self.0.current_child,
+                    Duration::from_millis(200),
+                    Duration::from_secs(1),
+                );
+                shutdown_unreaped_children(
+                    &mut self.0.unreaped_children,
+                    "srv",
+                    Duration::from_secs(1),
+                );
+            }
+        }
+
+        let mut guard = CleanupGuard(OuterSupervisorState {
+            generations,
+            held_listeners: HashMap::new(),
+            active_register_sock_path: gen1_reg_sock,
+            active_register_listener: gen1_reg_listener,
+            current_child: gen1_child,
+            unreaped_children: Vec::new(),
+        });
+        let state = &mut guard.0;
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("gen1.ready").exists() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(root.join("gen1.ready").exists(), "gen1 did not reach ready");
+
+        drain_registered_listeners(&state.active_register_listener, &mut state.held_listeners);
+        assert_eq!(
+            state.held_listeners.len(),
+            1,
+            "gen1 must register only fixed port p1 and skip ephemeral :0"
+        );
+        assert!(state.held_listeners.contains_key(&p1_addr));
+
+        // Attempt gen 2: registers p2 on its candidate socket, fails to claim p1 -> rejected.
+        let gen2 = state.generations.begin_attempt();
+        let swapped_gen2 = attempt_outer_generation_swap(
+            state,
+            gen2,
+            &SwapContext {
+                bin_name: "srv",
+                rebuilt_bin: &self_bin,
+                root,
+                args: &args,
+                sock_dir: root,
+                overlay: None,
+                handoff_budget: Duration::from_secs(3),
+                retire_grace: Duration::from_millis(200),
+                kill_reap_timeout: Duration::from_secs(1),
+            },
+        );
+        assert!(
+            !swapped_gen2,
+            "gen2 that fails to claim p1 must be rejected"
+        );
+        assert!(
+            root.join("gen2.registered").exists(),
+            "gen2 should have registered p2 before failing claim"
+        );
+        assert_eq!(state.generations.active(), 1);
+        assert!(
+            state
+                .current_child
+                .try_wait()
+                .expect("try_wait gen1")
+                .is_none(),
+            "gen1 must keep serving after rejected gen2"
+        );
+        drain_registered_listeners(&state.active_register_listener, &mut state.held_listeners);
+        assert_eq!(
+            state.held_listeners.keys().cloned().collect::<Vec<_>>(),
+            vec![p1_addr.clone()],
+            "rejected gen2 listener p2 must NOT poison held_listeners"
+        );
+
+        // Queue a client on p1 before gen 3 starts so gen 3 proves real zero-drop SDK adoption.
+        let mut client = TcpStream::connect(&p1_addr).expect("connect queued client to p1");
+        client.write_all(b"zero-drop!").expect("write payload");
+
+        // Attempt gen 3: corrected SDK-backed process claims p1 and registers p3 -> succeeds!
+        let gen3 = state.generations.begin_attempt();
+        let swapped_gen3 = attempt_outer_generation_swap(
+            state,
+            gen3,
+            &SwapContext {
+                bin_name: "srv",
+                rebuilt_bin: &self_bin,
+                root,
+                args: &args,
+                sock_dir: root,
+                overlay: None,
+                handoff_budget: Duration::from_secs(5),
+                retire_grace: Duration::from_secs(1),
+                kill_reap_timeout: Duration::from_secs(1),
+            },
+        );
+        assert!(
+            swapped_gen3,
+            "corrected SDK-backed gen3 must succeed cleanly after rejected gen2"
+        );
+        assert_eq!(state.generations.active(), 3);
+        assert!(
+            state.held_listeners.contains_key(&p1_addr)
+                && state.held_listeners.contains_key(&p3_addr)
+                && !state.held_listeners.contains_key(&p2_addr)
+                && state.held_listeners.len() == 2,
+            "committed gen3 must hold p1 + adopted p3 only, got {:?}",
+            state.held_listeners.keys().collect::<Vec<_>>()
+        );
+
+        let payload_deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("gen3.payload").exists() && Instant::now() < payload_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::fs::read(root.join("gen3.payload")).expect("read gen3.payload"),
+            b"zero-drop!"
+        );
+
+        let _ = retire_prior_child(
+            &mut state.current_child,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        );
+        shutdown_unreaped_children(&mut state.unreaped_children, "srv", Duration::from_secs(1));
+    }
+
+    #[test]
+    #[ignore = "child helper invoked by attempt_outer_generation_swap_aborts_when_serving_child_registers_new_listener_during_handoff"]
+    fn sdk_late_registration_candidate_helper() {
+        let handoff_sock = std::env::var(dreamvm_host_runtime::dev_reload::ENV_HANDOFF_SOCK)
+            .expect("handoff sock env");
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(&handoff_sock).expect("connect handoff sock");
+        let mut claimed = Vec::new();
+        while let Ok((lbl, listener)) =
+            dreamvm_host_runtime::dev_reload::recv_listener_scm_rights(&stream)
+        {
+            claimed.push((lbl, listener));
+        }
+        // Signal that the supervisor has already snapshotted and transferred the initial set.
+        std::fs::write("candidate.received", "ok").expect("write candidate.received");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !Path::new("late_reg.sent").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            Path::new("late_reg.sent").exists(),
+            "late registration did not arrive before deadline"
+        );
+        for (lbl, _listener) in &claimed {
+            writeln!(stream, "ACK {lbl}").expect("write claim ack");
+        }
+        stream.flush().expect("flush claim ack");
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn attempt_outer_generation_swap_aborts_when_serving_child_registers_new_listener_during_handoff()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+
+        let p1 = TcpListener::bind("127.0.0.1:0").expect("bind p1");
+        let p1_label = p1.local_addr().expect("p1 addr").to_string();
+        let p_late = TcpListener::bind("127.0.0.1:0").expect("bind p_late");
+        let p_late_label = p_late.local_addr().expect("p_late addr").to_string();
+
+        let reg_sock = root.join("register-gen-1.sock");
+        let reg_listener = bind_nonblocking_unix_listener(&reg_sock).expect("bind register");
+        let active_child = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn active child");
+
+        struct Guard(OuterSupervisorState);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = retire_prior_child(
+                    &mut self.0.current_child,
+                    Duration::from_millis(200),
+                    Duration::from_secs(1),
+                );
+                shutdown_unreaped_children(
+                    &mut self.0.unreaped_children,
+                    "srv",
+                    Duration::from_secs(1),
+                );
+            }
+        }
+
+        let mut held = HashMap::new();
+        held.insert(p1_label.clone(), p1);
+        let mut guard = Guard(OuterSupervisorState {
+            generations: GenerationTracker::new(),
+            held_listeners: held,
+            active_register_sock_path: reg_sock.clone(),
+            active_register_listener: reg_listener,
+            current_child: active_child,
+            unreaped_children: Vec::new(),
+        });
+        let state = &mut guard.0;
+
+        let reg_sock_thread = reg_sock.clone();
+        let root_thread = root.to_path_buf();
+        let p_late_label_thread = p_late_label.clone();
+        let late_sender = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !root_thread.join("candidate.received").exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                root_thread.join("candidate.received").exists(),
+                "candidate did not receive initial listeners in time"
+            );
+            let stream = std::os::unix::net::UnixStream::connect(&reg_sock_thread)
+                .expect("connect active register sock");
+            dreamvm_host_runtime::dev_reload::send_listener_scm_rights(
+                &stream,
+                &p_late,
+                &p_late_label_thread,
+            )
+            .expect("send late registration");
+            drop(stream);
+            std::fs::write(root_thread.join("late_reg.sent"), "ok").expect("write late_reg.sent");
+        });
+
+        let self_bin = std::env::current_exe().expect("current_exe");
+        let mut args = test_dev_args();
+        args.runner_args = vec![
+            "--exact".to_owned(),
+            "dev_cmd::rust_outer_supervisor_tests::sdk_late_registration_candidate_helper"
+                .to_owned(),
+            "--ignored".to_owned(),
+            "--nocapture".to_owned(),
+        ];
+
+        let candidate = state.generations.begin_attempt();
+        let swapped = attempt_outer_generation_swap(
+            state,
+            candidate,
+            &SwapContext {
+                bin_name: "srv",
+                rebuilt_bin: &self_bin,
+                root,
+                args: &args,
+                sock_dir: root,
+                overlay: None,
+                handoff_budget: Duration::from_secs(5),
+                retire_grace: Duration::from_millis(200),
+                kill_reap_timeout: Duration::from_secs(1),
+            },
+        );
+        late_sender.join().expect("join late sender");
+
+        assert!(
+            !swapped,
+            "swap must abort when serving child registers a new listener during handoff"
+        );
+        assert_eq!(state.generations.active(), 1);
+        assert!(
+            state
+                .current_child
+                .try_wait()
+                .expect("try_wait serving child")
+                .is_none(),
+            "serving child must remain alive after late-registration abort"
+        );
+        assert!(
+            state.held_listeners.contains_key(&p1_label)
+                && state.held_listeners.contains_key(&p_late_label),
+            "held_listeners must retain both initial and late-registered listeners, got {:?}",
+            state.held_listeners.keys().collect::<Vec<_>>()
+        );
+    }
 }

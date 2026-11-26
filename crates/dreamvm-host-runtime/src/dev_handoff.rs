@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 use std::io;
+#[cfg(unix)]
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::fd::AsFd;
@@ -96,33 +98,80 @@ pub fn recv_listener_scm_rights(
 }
 
 #[cfg(unix)]
-static HANDOFF_CACHE: LazyLock<Mutex<HashMap<String, TcpListener>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct HandoffState {
+    sock_path: Option<String>,
+    stream: Option<std::os::unix::net::UnixStream>,
+    listeners: HashMap<String, TcpListener>,
+}
 
 #[cfg(unix)]
-fn poll_handoff_socket_into_cache() {
-    let Ok(sock_path) = std::env::var(ENV_HANDOFF_SOCK) else {
-        return;
-    };
-    if sock_path.trim().is_empty() {
+static HANDOFF_STATE: LazyLock<Mutex<HandoffState>> =
+    LazyLock::new(|| Mutex::new(HandoffState::default()));
+
+#[cfg(unix)]
+fn ensure_handoff_cache_loaded(state: &mut HandoffState, sock_path: &str) {
+    if state.sock_path.as_deref() == Some(sock_path) {
         return;
     }
-    let Ok(stream) = std::os::unix::net::UnixStream::connect(sock_path.trim()) else {
+    state.listeners.clear();
+    state.stream = None;
+    state.sock_path = Some(sock_path.to_owned());
+
+    let Ok(stream) = std::os::unix::net::UnixStream::connect(sock_path) else {
         return;
     };
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
-    let mut cache = HANDOFF_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
     while let Ok((label, listener)) = recv_listener_scm_rights(&stream) {
-        cache.insert(label, listener);
+        state.listeners.insert(label, listener);
     }
+    if !state.listeners.is_empty() {
+        state.stream = Some(stream);
+    }
+}
+
+#[cfg(unix)]
+fn acknowledge_claimed_listener(state: &mut HandoffState, label: &str) {
+    if let Some(stream) = state.stream.as_mut() {
+        let ack = format!("ACK {label}\n");
+        let _ = stream.write_all(ack.as_bytes());
+        let _ = stream.flush();
+        if state.listeners.is_empty() {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            state.stream = None;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn take_from_handoff_state(
+    state: &mut HandoffState,
+    target: SocketAddr,
+    handoff_sock: Option<&str>,
+) -> Option<TcpListener> {
+    let sock_path = handoff_sock.map(str::trim).filter(|s| !s.is_empty())?;
+    ensure_handoff_cache_loaded(state, sock_path);
+
+    let key = target.to_string();
+    if let Some(listener) = state.listeners.remove(&key) {
+        acknowledge_claimed_listener(state, &key);
+        return Some(listener);
+    }
+    None
 }
 
 /// Claim an inherited `TcpListener` matching `addr` from `dreamvm dev`, or bind a fresh socket.
 ///
 /// Outside `dreamvm dev`, this behaves identically to [`TcpListener::bind`]. Under `dreamvm dev`,
-/// the supervisor keeps listening sockets open across outer-binary rebuilds and hands them to the
-/// replacement process over `SCM_RIGHTS` so connected and newly arriving clients never observe
-/// `ECONNREFUSED`.
+/// the supervisor keeps fixed-port listening sockets open across outer-binary rebuilds and hands
+/// them to the replacement process over `SCM_RIGHTS` so connected and newly arriving clients never
+/// observe `ECONNREFUSED`. Claiming a handed-off listener sends an explicit claim acknowledgment
+/// on the control stream so the supervisor only retires the previous generation after adoption
+/// succeeds.
+///
+/// Ephemeral binds requesting port `0` (such as `"127.0.0.1:0"`) are not registered for mandatory
+/// handoff and rebind fresh on reload; their OS-assigned port may change across generations.
 ///
 /// # Errors
 ///
@@ -135,30 +184,42 @@ pub fn take_or_bind_listener<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListene
 
     #[cfg(unix)]
     {
-        poll_handoff_socket_into_cache();
-        let key = target.to_string();
-        let mut cache = HANDOFF_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(listener) = cache.remove(&key) {
-            return Ok(listener);
-        }
-        if target.port() != 0 {
-            let suffix = format!(":{}", target.port());
-            if let Some(found_key) = cache.keys().find(|k| k.ends_with(&suffix)).cloned()
-                && let Some(listener) = cache.remove(&found_key)
-            {
-                return Ok(listener);
-            }
-        }
-        drop(cache);
+        let handoff_sock = std::env::var(ENV_HANDOFF_SOCK).ok();
+        let register_sock = std::env::var(ENV_REGISTER_SOCK).ok();
+        let mut state = HANDOFF_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        take_or_bind_listener_unix(
+            &mut state,
+            target,
+            handoff_sock.as_deref(),
+            register_sock.as_deref(),
+        )
+    }
+
+    #[cfg(not(unix))]
+    {
+        TcpListener::bind(target)
+    }
+}
+
+#[cfg(unix)]
+fn take_or_bind_listener_unix(
+    state: &mut HandoffState,
+    target: SocketAddr,
+    handoff_sock: Option<&str>,
+    register_sock: Option<&str>,
+) -> io::Result<TcpListener> {
+    if target.port() != 0
+        && let Some(listener) = take_from_handoff_state(state, target, handoff_sock)
+    {
+        return Ok(listener);
     }
 
     let listener = TcpListener::bind(target)?;
 
-    #[cfg(unix)]
-    if let Ok(register_sock) = std::env::var(ENV_REGISTER_SOCK)
-        && !register_sock.trim().is_empty()
+    if target.port() != 0
+        && let Some(sock_path) = register_sock.map(str::trim).filter(|s| !s.is_empty())
         && let Ok(local_addr) = listener.local_addr()
-        && let Ok(stream) = std::os::unix::net::UnixStream::connect(register_sock.trim())
+        && let Ok(stream) = std::os::unix::net::UnixStream::connect(sock_path)
     {
         let _ = send_listener_scm_rights(&stream, &listener, &local_addr.to_string());
     }
@@ -173,4 +234,177 @@ pub fn take_or_bind_listener<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListene
 /// Returns an [`io::Error`] if `addr` cannot be resolved or bound.
 pub fn take_or_bind_tcp_listener<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
     take_or_bind_listener(addr)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    #[test]
+    fn handoff_state_sends_claim_ack_only_when_listeners_are_claimed() {
+        let dir = std::env::temp_dir().join(format!(
+            "dreamvm-dev-handoff-ack-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("handoff.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let handoff_listener = UnixListener::bind(&sock_path).expect("bind handoff socket");
+
+        let tcp1 = TcpListener::bind("127.0.0.1:0").expect("bind tcp1");
+        let addr1 = tcp1.local_addr().expect("addr1");
+        let label1 = addr1.to_string();
+        let tcp2 = TcpListener::bind("127.0.0.1:0").expect("bind tcp2");
+        let addr2 = tcp2.local_addr().expect("addr2");
+        let label2 = addr2.to_string();
+
+        let sup_label1 = label1.clone();
+        let sup_label2 = label2.clone();
+        let sup = std::thread::spawn(move || {
+            let (mut stream, _) = handoff_listener.accept().expect("accept");
+            send_listener_scm_rights(&stream, &tcp1, &sup_label1).expect("send tcp1");
+            send_listener_scm_rights(&stream, &tcp2, &sup_label2).expect("send tcp2");
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("shutdown write");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            let mut acks = String::new();
+            stream.read_to_string(&mut acks).expect("read acks");
+            acks
+        });
+
+        let sock_str = sock_path.to_str().expect("utf8 sock path");
+        let mut state = HandoffState::default();
+
+        // Requesting an unrelated address loads the cache but sends no claim ACK.
+        let unrelated: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(take_from_handoff_state(&mut state, unrelated, Some(sock_str)).is_none());
+        assert_eq!(state.listeners.len(), 2);
+        assert!(state.stream.is_some());
+
+        // Claim first listener -> stream stays open for the second listener.
+        let claimed1 =
+            take_from_handoff_state(&mut state, addr1, Some(sock_str)).expect("claim tcp1");
+        assert_eq!(claimed1.local_addr().unwrap(), addr1);
+        assert_eq!(state.listeners.len(), 1);
+        assert!(state.stream.is_some());
+
+        // Claim second listener -> sends second ACK and closes write half.
+        let claimed2 =
+            take_from_handoff_state(&mut state, addr2, Some(sock_str)).expect("claim tcp2");
+        assert_eq!(claimed2.local_addr().unwrap(), addr2);
+        assert!(state.listeners.is_empty());
+        assert!(state.stream.is_none());
+
+        let acks = sup.join().expect("join supervisor");
+        assert_eq!(acks, format!("ACK {label1}\nACK {label2}\n"));
+
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn ephemeral_port_zero_bind_skips_handoff_registration_while_fixed_port_registers() {
+        let dir = std::env::temp_dir().join(format!(
+            "dreamvm-dev-handoff-ephemeral-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let reg_path = dir.join("register.sock");
+        let _ = std::fs::remove_file(&reg_path);
+        let reg_listener = UnixListener::bind(&reg_path).expect("bind register socket");
+        reg_listener
+            .set_nonblocking(true)
+            .expect("set register nonblocking");
+
+        let reg_str = reg_path.to_str().expect("utf8 reg path");
+        let mut state = HandoffState::default();
+
+        // Ephemeral `:0` bind succeeds and must NOT send a registration on `register.sock`.
+        let ephemeral_target: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let ephemeral =
+            take_or_bind_listener_unix(&mut state, ephemeral_target, None, Some(reg_str))
+                .expect("bind ephemeral listener");
+        assert_ne!(ephemeral.local_addr().unwrap().port(), 0);
+        let err = reg_listener
+            .accept()
+            .expect_err("ephemeral :0 bind must not register for mandatory handoff");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        // Fixed-port bind MUST register on `register.sock`.
+        let probe = TcpListener::bind("127.0.0.1:0").expect("reserve free port");
+        let fixed_addr = probe.local_addr().expect("fixed addr");
+        drop(probe);
+        let fixed = take_or_bind_listener_unix(&mut state, fixed_addr, None, Some(reg_str))
+            .expect("bind fixed listener");
+        assert_eq!(fixed.local_addr().unwrap(), fixed_addr);
+        let (stream, _) = reg_listener
+            .accept()
+            .expect("fixed-port bind must register on register.sock");
+        let (label, _held) = recv_listener_scm_rights(&stream).expect("recv registered listener");
+        assert_eq!(label, fixed_addr.to_string());
+
+        let _ = std::fs::remove_file(&reg_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn wildcard_bind_does_not_claim_loopback_listener_on_same_port() {
+        let dir = std::env::temp_dir().join(format!(
+            "dreamvm-dev-handoff-exact-addr-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("handoff.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let handoff_listener = UnixListener::bind(&sock_path).expect("bind handoff socket");
+
+        let loopback_tcp = TcpListener::bind("127.0.0.1:0").expect("bind loopback tcp");
+        let loopback_addr = loopback_tcp.local_addr().expect("loopback addr");
+        let loopback_label = loopback_addr.to_string();
+
+        let sup_label = loopback_label.clone();
+        let sup = std::thread::spawn(move || {
+            let (mut stream, _) = handoff_listener.accept().expect("accept");
+            send_listener_scm_rights(&stream, &loopback_tcp, &sup_label).expect("send loopback");
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("shutdown write");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            let mut acks = String::new();
+            stream.read_to_string(&mut acks).expect("read acks");
+            acks
+        });
+
+        let sock_str = sock_path.to_str().expect("utf8 sock path");
+        let mut state = HandoffState::default();
+
+        // Requesting 0.0.0.0:<port> must NOT claim or ACK 127.0.0.1:<port>.
+        let wildcard_addr = SocketAddr::from(([0, 0, 0, 0], loopback_addr.port()));
+        assert!(
+            take_from_handoff_state(&mut state, wildcard_addr, Some(sock_str)).is_none(),
+            "wildcard 0.0.0.0:<port> must not claim loopback 127.0.0.1:<port>"
+        );
+        assert_eq!(state.listeners.len(), 1);
+        assert!(state.listeners.contains_key(&loopback_label));
+        assert!(state.stream.is_some());
+
+        // Dropping state without claiming exact loopback address sends zero ACKs.
+        drop(state);
+        let acks = sup.join().expect("join supervisor");
+        assert!(
+            acks.is_empty(),
+            "unmatched wildcard claim must send zero ACKs, got {acks:?}"
+        );
+
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
