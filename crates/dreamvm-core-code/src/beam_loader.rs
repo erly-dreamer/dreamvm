@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_core_heap::OriginAlloc;
-use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm_core_heap::bs_create::{BSF_ALIGNED, BSF_EXACT, BSF_LITTLE, BSF_NATIVE, BSF_SIGNED};
 use dreamvm_core_heap::hamt::alloc_hamt_from_pairs;
 use dreamvm_core_heap::literal_pool::LiteralSnapshot;
@@ -2353,8 +2352,9 @@ impl<'a> LowerCtx<'a> {
             }
 
             "update_record" => {
-                // args: [hint_atom, size_u, src, dst, {list, [offset_1based, val, ...]}]
-                let size = extract_u32(args.get(1), op, "size")?;
+                // args: [hint_atom, size_u, src, dst, {list, [offset_1based, val, ...]}].
+                // The compiler-emitted size is validator-established metadata the
+                // engines never read: both read the source tuple's actual shape.
                 let src = self.lower_src_op(args.get(2), op)?;
                 let dst = self.lower_dst_reg(args.get(3), op)?;
                 let Some(Operand::List(items)) = args.get(4) else {
@@ -2371,7 +2371,6 @@ impl<'a> LowerCtx<'a> {
                 }
                 let desc_idx = self.update_records.len() as u32;
                 self.update_records.push(UpdateRecordDesc {
-                    size,
                     src,
                     updates: alloc_code_slice(&updates),
                 });
@@ -2652,7 +2651,10 @@ impl<'a> LowerCtx<'a> {
                 let fail_pc = self.resolve_label(fail_lbl)?;
                 let src = self.lower_src_op(args.get(1), op)?;
                 let dst = self.lower_dst_reg(args.get(2), op)?;
-                let live = live_count_u8(args.get(3), op)?;
+                // The compiler's live count stays a checked operand of the
+                // command grammar, but no descriptor stores it: neither
+                // execution engine reads it.
+                extract_u32(args.get(3), op, "live")?;
                 let Some(Operand::List(items)) = args.get(4) else {
                     return Err(BeamLoadError::MalformedOperand {
                         op,
@@ -2692,7 +2694,6 @@ impl<'a> LowerCtx<'a> {
                 self.map_ops.push(MapOpDesc {
                     fail_pc,
                     src,
-                    live,
                     literal_key_tuple,
                     entries: alloc_code_slice(&entries),
                 });
@@ -2725,7 +2726,6 @@ impl<'a> LowerCtx<'a> {
                 self.map_ops.push(MapOpDesc {
                     fail_pc,
                     src,
-                    live: 0,
                     literal_key_tuple: None,
                     entries: alloc_code_slice(&entries),
                 });
@@ -2753,7 +2753,6 @@ impl<'a> LowerCtx<'a> {
                 self.map_ops.push(MapOpDesc {
                     fail_pc,
                     src,
-                    live: 0,
                     literal_key_tuple: None,
                     entries: alloc_code_slice(&entries),
                 });
@@ -4256,9 +4255,6 @@ fn try_extract_u64(arg: Option<&Operand>) -> Option<u64> {
         _ => None,
     }
 }
-
-// Keep unused-import lint clean when `ON_HEAP_BIN_LIMIT` is only referenced in doc/invariants.
-const _: usize = ON_HEAP_BIN_LIMIT;
 
 // ============================================================================
 // OTP `beam_disasm:file/1` + `beam_lib:chunks/3` Structural Oracle Projection

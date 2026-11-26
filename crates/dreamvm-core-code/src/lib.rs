@@ -1443,7 +1443,6 @@ impl Clone for TupleBuildDesc {
 }
 
 pub struct UpdateRecordDesc {
-    pub size: u32,
     pub src: Op16,
     pub updates: Box<[(u32, Op16)], OriginAlloc<Code>>,
 }
@@ -1451,7 +1450,6 @@ pub struct UpdateRecordDesc {
 impl Clone for UpdateRecordDesc {
     fn clone(&self) -> Self {
         Self {
-            size: self.size,
             src: self.src,
             updates: alloc_code_slice(&self.updates),
         }
@@ -1525,8 +1523,7 @@ impl Clone for MakeFunDesc {
 pub struct MapOpDesc {
     pub fail_pc: u32,
     pub src: Op16,
-    pub live: u8,
-    /// Optional pre-interned `SPACE_LITERAL` keys tuple when all keys in `put_map_*` are static literals.
+    /// Optional pre-interned `SPACE_LITERAL` keys tuple when all keys in `put_map_assoc` are static literals.
     pub literal_key_tuple: Option<RawWord>,
     /// Pairs of `(key: Op16, val_or_dst: u16, map_key_ic_idx: u32)`.
     /// For `put_map_*`, `val_or_dst` is `Op16(u16)`; for `get_map_elements`, `Reg16(u16)`;
@@ -1539,7 +1536,6 @@ impl Clone for MapOpDesc {
         Self {
             fail_pc: self.fail_pc,
             src: self.src,
-            live: self.live,
             literal_key_tuple: self.literal_key_tuple,
             entries: alloc_code_slice(&self.entries),
         }

@@ -444,7 +444,6 @@ pub fn encode_module_meta(m: &CodeModule) -> Vec<u8> {
 
     w.len(m.update_records.len());
     for ur in &m.update_records {
-        w.u32(ur.size);
         w.u16(ur.src.0);
         w.len(ur.updates.len());
         for &(pos, op) in &ur.updates {
@@ -477,7 +476,6 @@ pub fn encode_module_meta(m: &CodeModule) -> Vec<u8> {
     for mo in &m.map_ops {
         w.u32(mo.fail_pc);
         w.u16(mo.src.0);
-        w.u8(mo.live);
         match mo.literal_key_tuple {
             Some(kt) => {
                 w.u8(1);
@@ -1347,7 +1345,6 @@ pub fn decode_module_meta(
         dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
     );
     for _ in 0..ur_len {
-        let size = r.u32()?;
         let src = Op16(r.u16()?);
         let n = r.len()?;
         let mut updates = Vec::with_capacity(n);
@@ -1355,7 +1352,6 @@ pub fn decode_module_meta(
             updates.push((r.u32()?, Op16(r.u16()?)));
         }
         update_records.push(UpdateRecordDesc {
-            size,
             src,
             updates: alloc_code_slice(&updates),
         });
@@ -1401,7 +1397,6 @@ pub fn decode_module_meta(
     for _ in 0..mo_len {
         let fail_pc = r.u32()?;
         let src = Op16(r.u16()?);
-        let live = r.u8()?;
         let literal_key_tuple = if r.bool()? {
             Some(RawWord(r.u64()?))
         } else {
@@ -1415,7 +1410,6 @@ pub fn decode_module_meta(
         map_ops.push(MapOpDesc {
             fail_pc,
             src,
-            live,
             literal_key_tuple,
             entries: alloc_code_slice(&entries),
         });
