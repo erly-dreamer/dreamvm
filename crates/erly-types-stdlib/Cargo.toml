@@ -8,7 +8,7 @@ repository.workspace = true
 publish = true
 description = "OTP stdlib type-signature corpus over the erly-types lattice."
 
-# Layer 3: analysis-tier data crate.
+# Layer 2: analysis-tier data crate.
 
 [features]
 default = []

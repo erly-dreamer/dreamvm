@@ -54,6 +54,11 @@ pub fn fresh_ctx() -> TypeCtx {
 }
 
 /// [`fresh_ctx`] with explicit widening parameters.
+///
+/// The shared template registers the stdlib type bodies under the default
+/// widening policy, so prepopulated bodies keep their
+/// default-materialized shapes; `widening` governs the operations the
+/// caller runs afterwards on the fork.
 pub fn fresh_ctx_with_widening(widening: WideningParams) -> TypeCtx {
     with_template(|t| t.fork_with_widening(widening))
 }

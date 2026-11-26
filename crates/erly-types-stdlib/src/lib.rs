@@ -60,9 +60,12 @@
 //! `gen_event`, `gen_server`, `gen_statem`, `inet`, `io`, `io_lib`,
 //! `lists`, `logger`, `maps`, `math`, `orddict`, `ordsets`, `os`,
 //! `proc_lib`, `proplists`, `queue`, `rand`, `re`, `sets`, `string`,
-//! `supervisor`, `sys`, `timer`, `unicode`. Functions whose `.beam`
-//! carries no `-spec` resolve to `None` rather than an invented
-//! signature.
+//! `supervisor`, `sys`, `timer`, `unicode`. The corpus is keyed on
+//! every `-spec` the covered modules declare, including specs of
+//! non-exported helper functions; lookup is by
+//! `(module, name, arity)` and answers for private helpers too.
+//! Functions whose `.beam` carries no `-spec` resolve to `None`
+//! rather than an invented signature.
 //!
 //! ## Parametric polymorphism
 //!
