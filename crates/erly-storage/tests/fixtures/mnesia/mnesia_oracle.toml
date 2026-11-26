@@ -1,4 +1,4 @@
-# mnesia_oracle.toml -- committed differential oracle for erly-mnesia
+# mnesia_oracle.toml -- committed differential oracle for erly-storage
 #
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-mnesia-fixtures
@@ -6,7 +6,7 @@
 #
 # OTP release: 29
 # Probe:       crates/xtask/oracles/mnesia/probe.erl
-# Fixtures:    crates/erly-mnesia/tests/fixtures/
+# Fixtures:    crates/erly-storage/tests/fixtures/
 #
 # Schema is per-entry-tagged via `kind`:
 #   kind = "table"   -- one per (fixture, table); fields:

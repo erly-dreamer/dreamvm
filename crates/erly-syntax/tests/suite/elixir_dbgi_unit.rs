@@ -1,4 +1,4 @@
-//! Unit tests for `erly-elixir-dbgi`.
+//! Unit tests for `erly_syntax::elixir_dbgi`.
 //!
 //! Covers the documented behavioural guarantees, per-shape decode,
 //! per-error-variant negative tests, and forward-compatibility behaviour.
@@ -1154,7 +1154,10 @@ fn consumed_in_pass_one_kinds_skip_line_validation_in_pass_two() {
     .expect("export_type with non-integer anno must be skipped in pass two");
     assert_eq!(dbgi.types.len(), 1);
     assert!(
-        matches!(dbgi.types[0].visibility, erly_syntax::elixir_dbgi::TypeVisibility::Type),
+        matches!(
+            dbgi.types[0].visibility,
+            erly_syntax::elixir_dbgi::TypeVisibility::Type
+        ),
         "the export_type payload must still classify pub_t as public, got {:?}",
         dbgi.types[0].visibility
     );

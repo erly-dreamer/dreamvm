@@ -18,11 +18,11 @@ use erly_syntax::elixir_dbgi::{DefinitionKind, ElixirDbgi, TypeVisibility, parse
 
 const ORACLE_TOML: &str = include_str!("../fixtures/elixir_dbgi_oracle.toml");
 
-/// Workspace root is two levels above the crate root (crates/erly-elixir-dbgi).
+/// Workspace root is two levels above the crate root (crates/erly-syntax).
 /// We use CARGO_MANIFEST_DIR set at test-build time.
 fn workspace_root() -> std::path::PathBuf {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    // crates/erly-elixir-dbgi -> crates -> workspace root
+    // crates/erly-syntax -> crates -> workspace root
     manifest
         .ancestors()
         .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())

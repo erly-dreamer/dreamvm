@@ -49,7 +49,6 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-exdoc` - scans the OTP 27+ `-doc` module attribute form.
 //! - `erly-source` - tree-sitter source parsing for Erlang, Elixir, and
 //!   Gleam, for raw comment text and code structure.
 //!
@@ -64,7 +63,9 @@
 //! - Expand `{@module}` / `{@link}` / `{@version}` macros.
 //! - Re-parse `@spec` or `@type` bodies into typed shapes.
 //! - Correlate tags with their adjacent function or module forms.
-//! - Read OTP 27+ `-doc` attributes (use `erly-exdoc`).
+//! - Read OTP 27+ `-doc` module attributes (this crate scans `%`
+//!   comment blocks only; a `-doc` attribute parses as a wildcard
+//!   attribute in `erly-erl-ast`).
 
 mod scanner;
 mod types;

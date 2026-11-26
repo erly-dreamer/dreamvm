@@ -1,4 +1,4 @@
-//! Differential oracle (ADR 0008 / 0010) for erly-mnesia.
+//! Differential oracle (ADR 0008 / 0010) for the erly-storage mnesia reader.
 //!
 //! The probe drives `mnesia:start/0` against each fixture
 //! directory, calls `mnesia:dirty_match_object/1` per user table,

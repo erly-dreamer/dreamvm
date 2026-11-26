@@ -1,4 +1,4 @@
-# elixir_dbgi_oracle.toml -- committed differential oracle for erly-elixir-dbgi
+# elixir_dbgi_oracle.toml -- committed differential oracle for erly-syntax elixir_dbgi
 #
 # DO NOT HAND-EDIT. Regenerate with:
 #   mise exec -- cargo xtask gen-elixir-dbgi-oracle
