@@ -17,6 +17,13 @@ pub enum PortableHashAlgorithm {
     /// The `make_hash2` core used by `erlang:phash2/1,2`.
     Hash2,
     /// The frozen `make_hash` core used by `erlang:phash/2`.
+    ///
+    /// Native records are refused only while the legacy core itself walks
+    /// the tree. Once a map is entered, the whole map subtree is hashed by
+    /// the nested Hash2 authority, which accepts records carrying the
+    /// caller's value-order metadata; a record reached outside a map is
+    /// refused with [`HashError::LegacyNativeRecord`]. OTP delegates the
+    /// same way, hashing records under a map with stored field values.
     Legacy,
 }
 
@@ -2109,9 +2116,14 @@ mod tests {
     }
 
     #[test]
-    fn repeated_native_record_occurrences_match_pinned_hash() {
-        // Actual OTP RECORD_EXT decoding and phash2 full-range oracle:
-        // definition [g,f,g,f], values [11,22,33,44], f interned before g.
+    fn repeated_native_record_occurrences_match_historical_digest() {
+        // Historical digest pinned when this fixture was introduced
+        // against an earlier OTP 29 build: definition [g,f,g,f], values
+        // [11,22,33,44], f interned before g. The currently pinned OTP
+        // decoder rejects repeated field names in RECORD_EXT outright
+        // (binary_to_term fails with badarg), so this pins DREAM's own
+        // source-representation behavior for repeated occurrences, not a
+        // current OTP decode path.
         let expected = 3_214_062_798;
         let source = RepeatedNativeRecordSource;
         assert_eq!(make_hash2(&source).unwrap().hash, expected);

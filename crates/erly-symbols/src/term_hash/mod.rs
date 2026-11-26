@@ -167,7 +167,9 @@ pub enum HashError {
         /// Number of fields whose value order cannot be reconstructed.
         field_count: usize,
     },
-    /// The legacy streaming hasher does not accept native record events.
+    /// The legacy streaming hasher does not accept native record events it
+    /// walks itself; records reached under a map are hashed by the nested
+    /// Hash2 authority instead.
     LegacyNativeRecord,
     /// A `TermSource` returned a compound shape without the promised child.
     InvalidSource {
@@ -240,6 +242,11 @@ pub trait TermSource<'a> {
     /// Representations without efficient indexed access, such as a HAMT, may
     /// override this method and stream their borrowed iterator instead. Pair
     /// order does not affect OTP's xor-folded map hash.
+    ///
+    /// The projection must supply canonical, unique keys: this fold counts
+    /// visits, not identities, so duplicated keys silently hash the
+    /// duplicated pairs. Decoders and wire adapters validate key uniqueness
+    /// where the map is built; this core trusts the validated projection.
     fn for_each_map_pair<F>(
         &'a self,
         node: Self::Node,
@@ -740,15 +747,10 @@ where
             if is_otp_small(value) {
                 hash_small_integer(hash, value);
             } else {
+                let magnitude = value.unsigned_abs().to_le_bytes();
                 let integer = BigInteger {
                     negative: value < 0,
-                    magnitude_le: Cow::Owned(
-                        value
-                            .unsigned_abs()
-                            .to_le_bytes()
-                            .into_iter()
-                            .collect::<Vec<_>>(),
-                    ),
+                    magnitude_le: Cow::Borrowed(magnitude.as_slice()),
                 };
                 hash_big_integer(hash, &integer);
             }
@@ -936,15 +938,10 @@ where
             } else {
                 count += 1;
             }
-            if matches!(source.view(tail)?, TermView::Cons { .. }) {
-                current = tail;
-                continue;
-            }
-            if count > 0 {
-                hash.uint32_hash(packed, HCONST_4);
-            }
-            stack.push(Hash2Work::Term(tail));
-            return Ok(());
+            // The loop head re-projects the tail once, on the next
+            // iteration: one view per cell and one for the terminal.
+            current = tail;
+            continue;
         }
 
         if count > 0 {
@@ -1450,13 +1447,10 @@ where
                 .hash
                 .wrapping_mul(FUNNY_NUMBER2)
                 .wrapping_add(u32::from(byte));
-            if matches!(source.view(tail)?, TermView::Cons { .. }) {
-                current = tail;
-                continue;
-            }
-            stack.push(LegacyWork::ListPost);
-            stack.push(LegacyWork::Term(tail));
-            return Ok(());
+            // The loop head re-projects the tail once, on the next
+            // iteration: one view per cell and one for the terminal.
+            current = tail;
+            continue;
         }
         stack.push(LegacyWork::CdrPre(tail));
         stack.push(LegacyWork::Term(head));
@@ -1612,6 +1606,60 @@ mod tests {
         assert_eq!(unreachable.finish(), None);
     }
 
+    /// One view per list cell, one per byte head, one to classify the
+    /// terminal, and one to hash it: no cell is projected twice.
+    struct CountingByteListSource {
+        views: std::cell::Cell<usize>,
+    }
+
+    impl<'a> TermSource<'a> for CountingByteListSource {
+        type Node = usize;
+
+        fn root(&'a self) -> Self::Node {
+            0
+        }
+
+        fn view(&'a self, node: Self::Node) -> Result<TermView<'a, Self::Node>, HashError> {
+            self.views.set(self.views.get() + 1);
+            Ok(match node {
+                0 => TermView::Cons { head: 1, tail: 2 },
+                1 => TermView::Integer(10),
+                2 => TermView::Cons { head: 3, tail: 4 },
+                3 => TermView::Integer(20),
+                4 => TermView::Cons { head: 5, tail: 6 },
+                5 => TermView::Integer(30),
+                6 => TermView::Cons { head: 7, tail: 8 },
+                7 => TermView::Integer(40),
+                8 => TermView::Nil,
+                _ => return Err(invalid("unknown counting node")),
+            })
+        }
+    }
+
+    #[test]
+    fn byte_list_traversal_projects_each_node_once() {
+        // The traversal views: the root, each of the four cons cells after
+        // the first, each of the four byte heads, the terminal once to
+        // classify it, and the terminal once to hash it.
+        let expected_views = 11;
+
+        let hash2_source = CountingByteListSource {
+            views: std::cell::Cell::new(0),
+        };
+        let hash2 = make_hash2(&hash2_source).unwrap().hash;
+        assert_eq!(hash2_source.views.get(), expected_views);
+
+        let legacy_source = CountingByteListSource {
+            views: std::cell::Cell::new(0),
+        };
+        let legacy = make_hash(&legacy_source).unwrap();
+        assert_eq!(legacy_source.views.get(), expected_views);
+
+        // The digests are stable across the projection-count change.
+        assert_eq!(make_hash2(&hash2_source).unwrap().hash, hash2);
+        assert_eq!(make_hash(&legacy_source).unwrap(), legacy);
+    }
+
     #[test]
     fn selected_block_hash_matches_one_shot_across_chunk_boundaries() {
         let payload: Vec<u8> = (0..73u8).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
@@ -1747,5 +1795,61 @@ mod tests {
             make_hash2(&UnavailableOrderSource).map(|outcome| outcome.hash),
             Err(HashError::NonPortableNativeRecordOrder { field_count: 2 })
         );
+    }
+
+    /// A machine integer outside the OTP small range hashes exactly like
+    /// the equivalent bignum, without materialising an owned magnitude.
+    struct MachineInteger(i64);
+
+    impl<'a> TermSource<'a> for MachineInteger {
+        type Node = ();
+
+        fn root(&'a self) {}
+
+        fn view(&'a self, (): ()) -> Result<TermView<'a, ()>, HashError> {
+            Ok(TermView::Integer(self.0))
+        }
+    }
+
+    struct MagnitudeBytes {
+        negative: bool,
+        bytes: Vec<u8>,
+    }
+
+    impl<'a> TermSource<'a> for MagnitudeBytes {
+        type Node = ();
+
+        fn root(&'a self) {}
+
+        fn view(&'a self, (): ()) -> Result<TermView<'a, ()>, HashError> {
+            Ok(TermView::BigInteger(BigInteger {
+                negative: self.negative,
+                magnitude_le: Cow::Borrowed(&self.bytes),
+            }))
+        }
+    }
+
+    #[test]
+    fn machine_integers_outside_the_small_range_hash_like_bignums() {
+        for value in [
+            MAX_SMALL + 1,
+            MIN_SMALL - 1,
+            1 << 62,
+            -(1 << 62),
+            i64::MAX,
+            i64::MIN + 1,
+        ] {
+            let via_integer = make_hash2(&MachineInteger(value)).unwrap().hash;
+            let via_bignum = make_hash2(&MagnitudeBytes {
+                negative: value < 0,
+                bytes: value.unsigned_abs().to_le_bytes().to_vec(),
+            })
+            .unwrap()
+            .hash;
+            assert_eq!(
+                via_integer, via_bignum,
+                "machine integer {value} must hash like its bignum"
+            );
+        }
     }
 }
