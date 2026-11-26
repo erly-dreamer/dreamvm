@@ -5,7 +5,8 @@
 //! `:elixir_v1`) `.beam` artifacts, seeds [`crate::fresh_ctx`] with OTP
 //! stdlib types plus user `-type` / `-opaque` declarations across all modules,
 //! checks spec well-formedness and remote type resolution, verifies behaviour
-//! callback exports and spec compatibility, and can stamp clean modules with
+//! callback exports and spec compatibility, and can stamp modules whose debug
+//! metadata was decoded and that produced zero diagnostics with
 //! `{dreamvm_spec_verified, [true]}`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,10 +100,12 @@ impl SpecCheckSummary {
 pub struct VerifiedBeamModule {
     /// Module name.
     pub module: Atom,
-    /// Resulting `.beam` bytes (stamped with `{dreamvm_spec_verified, [true]}`
-    /// when this module had no diagnostics).
+    /// Resulting `.beam` bytes. Carries `{dreamvm_spec_verified, [true]}`
+    /// exactly when [`Self::spec_verified`] is `true`; a failed module has
+    /// any previously stamped marker removed.
     pub beam_bytes: Vec<u8>,
-    /// Whether this module passed cleanly and carries `dreamvm_spec_verified`.
+    /// Whether this module passed cleanly with inspected debug metadata and
+    /// carries `dreamvm_spec_verified`.
     pub spec_verified: bool,
 }
 
@@ -283,17 +286,29 @@ struct AnalyzedModule {
     behaviours: BTreeSet<Atom>,
     spec_db: SpecDb,
     lowered: Option<LoweredSpecs>,
+    /// `true` when the artifact's `Dbgi` metadata was decoded and parsed into
+    /// `spec_db`. Stripped or encrypted artifacts carry no spec evidence and
+    /// must not be stamped as verified.
+    debug_evidence: bool,
+    /// `true` when the artifact's `Attr` proplist already carries
+    /// `{dreamvm_spec_verified, [true]}`. Stamping to the state it already
+    /// has would re-encode identical bytes for nothing.
+    already_stamped: bool,
 }
 
-/// Run static cross-module spec, remote-type, and behaviour verification across `modules`.
-///
-/// The batch must carry each module identity at most once; diagnostics and
-/// verification results are attributed per module atom, so a repeated identity
-/// has no coherent admission rule and is rejected with
-/// [`SpecCheckError::DuplicateModule`].
-pub fn check_beam_modules(
+/// Per-module facts stamping needs on top of the summary.
+#[derive(Debug, Clone, Copy)]
+struct ModuleEvidence {
+    debug_evidence: bool,
+    already_stamped: bool,
+}
+
+/// Analyze and check every module, returning the summary plus per-module
+/// debug-evidence flags so stamping can classify clean-but-uninspected
+/// modules correctly.
+fn analyze_and_check(
     modules: &[BeamModuleInput<'_>],
-) -> Result<SpecCheckSummary, SpecCheckError> {
+) -> Result<(SpecCheckSummary, BTreeMap<Atom, ModuleEvidence>), SpecCheckError> {
     let ctx = crate::fresh_ctx();
     let mut analyzed = Vec::with_capacity(modules.len());
 
@@ -405,11 +420,17 @@ pub fn check_beam_modules(
         }
 
         // Check declared `-behaviour(B)` / `@behaviour B` against `B` when `B` is in the set.
+        // A provider whose debug metadata was unavailable carries no typed
+        // callback evidence; it is skipped rather than counted as a checked
+        // pair.
         for behaviour_atom in &m.behaviours {
             let Some(&b_idx) = by_atom.get(behaviour_atom) else {
                 continue;
             };
             let b_mod = &analyzed[b_idx];
+            if !b_mod.debug_evidence {
+                continue;
+            }
             let Some(b_lowered) = b_mod.lowered.as_ref() else {
                 continue;
             };
@@ -463,20 +484,62 @@ pub fn check_beam_modules(
         }
     }
 
-    Ok(SpecCheckSummary {
-        checked_modules: analyzed.len(),
-        checked_specs,
-        checked_behaviours,
-        diagnostics,
-    })
+    let evidence: BTreeMap<Atom, ModuleEvidence> = analyzed
+        .iter()
+        .map(|m| {
+            (
+                m.module.clone(),
+                ModuleEvidence {
+                    debug_evidence: m.debug_evidence,
+                    already_stamped: m.already_stamped,
+                },
+            )
+        })
+        .collect();
+    Ok((
+        SpecCheckSummary {
+            checked_modules: analyzed.len(),
+            checked_specs,
+            checked_behaviours,
+            diagnostics,
+        },
+        evidence,
+    ))
+}
+
+/// Run static cross-module spec, remote-type, and behaviour verification across `modules`.
+///
+/// The batch must carry each module identity at most once; diagnostics and
+/// verification results are attributed per module atom, so a repeated identity
+/// has no coherent admission rule and is rejected with
+/// [`SpecCheckError::DuplicateModule`].
+///
+/// Each input label must match its artifact's module identity
+/// ([`SpecCheckError::ModuleMismatch`]).
+pub fn check_beam_modules(
+    modules: &[BeamModuleInput<'_>],
+) -> Result<SpecCheckSummary, SpecCheckError> {
+    analyze_and_check(modules).map(|(summary, _)| summary)
 }
 
 /// Run [`check_beam_modules`] and stamp `{dreamvm_spec_verified, [true]}` onto
 /// every module that produced zero diagnostics (returning updated `.beam` bytes).
+///
+/// Stamping requires spec evidence: a module whose `Dbgi` metadata was absent
+/// (stripped, encrypted, or an unsupported backend) is returned with
+/// `spec_verified == false` even when it produced no diagnostics.
+///
+/// The container is re-encoded only when the stamp state actually changes:
+/// a clean re-run over already stamped bytes and a failure of a never
+/// stamped module return the input bytes unchanged.
+///
+/// When a module fails, any previously stamped marker is removed from the
+/// returned bytes so a `spec_verified == false` result never carries a stale
+/// `dreamvm_spec_verified` attribute.
 pub fn verify_and_stamp_modules(
     modules: &[BeamModuleInput<'_>],
 ) -> Result<VerifiedModulesResult, SpecCheckError> {
-    let summary = check_beam_modules(modules)?;
+    let (summary, evidence) = analyze_and_check(modules)?;
     let failed_modules: BTreeSet<Atom> = summary
         .diagnostics
         .iter()
@@ -485,16 +548,26 @@ pub fn verify_and_stamp_modules(
 
     let mut out = Vec::with_capacity(modules.len());
     for input in modules {
-        let ok = !failed_modules.contains(&input.module);
-        let bytes = if ok {
-            stamp_spec_verified(input.beam_bytes, true).map_err(|source| {
+        let flags = evidence
+            .get(&input.module)
+            .copied()
+            .unwrap_or(ModuleEvidence {
+                debug_evidence: false,
+                already_stamped: false,
+            });
+        let ok = !failed_modules.contains(&input.module) && flags.debug_evidence;
+        // Re-encode only when the stamp state actually changes: a clean
+        // re-run over already stamped bytes and a first failure of a never
+        // stamped module are both byte-identical round trips otherwise.
+        let bytes = if ok == flags.already_stamped {
+            input.beam_bytes.to_vec()
+        } else {
+            stamp_spec_verified(input.beam_bytes, ok).map_err(|source| {
                 SpecCheckError::CompanionSynth {
                     module: input.module.clone(),
                     source,
                 }
             })?
-        } else {
-            input.beam_bytes.to_vec()
         };
         out.push(VerifiedBeamModule {
             module: input.module.clone(),
@@ -562,8 +635,11 @@ fn extract_module_info(input: &BeamModuleInput<'_>) -> Result<AnalyzedModule, Sp
         .into_iter()
         .collect();
 
+    let already_stamped = attrs_are_spec_verified(&parsed);
+
     let mod_ref = ModuleRef::from_atom(&input.module);
     let mut spec_db = empty_spec_db(mod_ref.clone());
+    let mut debug_evidence = false;
 
     if let Some(dbgi_res) = parsed.dbgi() {
         let dbgi = dbgi_res.map_err(|source| SpecCheckError::BeamParse {
@@ -572,45 +648,55 @@ fn extract_module_info(input: &BeamModuleInput<'_>) -> Result<AnalyzedModule, Sp
         })?;
         match dbgi {
             DebugInfo::Erlang { abstract_code, .. } => {
-                let erl_mod =
-                    parse_forms(abstract_code).map_err(|source| SpecCheckError::ErlangAst {
-                        module: input.module.clone(),
-                        source,
+                // A default OTP compile (no `+debug_info`) writes the
+                // `Dbgi` payload `{none, CompileOpts}`: the chunk is
+                // present but carries no abstract code (`beam_lib`
+                // `no_abstract_code`). That is absent evidence, not a
+                // parse failure.
+                let has_abstract_code =
+                    !matches!(&abstract_code, erly_beam::Term::Atom(a) if a.as_str() == "none");
+                if has_abstract_code {
+                    let erl_mod =
+                        parse_forms(abstract_code).map_err(|source| SpecCheckError::ErlangAst {
+                            module: input.module.clone(),
+                            source,
+                        })?;
+                    // The abstract form's `-module` name must agree with the
+                    // artifact identity: a rebranded container whose debug
+                    // metadata still names the original module would
+                    // otherwise silently attribute contracts to the wrong
+                    // identity.
+                    if erl_mod.name != input.module {
+                        return Err(SpecCheckError::ModuleMismatch {
+                            module: input.module.clone(),
+                            artifact: erl_mod.name.clone(),
+                        });
+                    }
+                    for form in &erl_mod.forms {
+                        if let Form::Behaviour { name, .. } = form {
+                            behaviours.insert(name.clone());
+                        }
+                    }
+                    spec_db = from_forms(mod_ref.clone(), erl_mod.forms).map_err(|source| {
+                        SpecCheckError::SpecBuild {
+                            module: input.module.clone(),
+                            source,
+                        }
                     })?;
-                // The abstract form's `-module` name must agree with the
-                // artifact identity: a rebranded container whose debug
-                // metadata still names the original module would
-                // otherwise silently attribute contracts to the wrong
-                // identity.
-                if erl_mod.name != input.module {
-                    return Err(SpecCheckError::ModuleMismatch {
-                        module: input.module.clone(),
-                        artifact: erl_mod.name.clone(),
-                    });
-                }
-                for form in &erl_mod.forms {
-                    if let Form::Behaviour { name, .. } = form {
-                        behaviours.insert(name.clone());
+                    let opt_cbs = extract_optional_callbacks_attr(&parsed).map_err(|source| {
+                        SpecCheckError::BeamParse {
+                            module: input.module.clone(),
+                            source,
+                        }
+                    })?;
+                    for (name, arity) in opt_cbs {
+                        spec_db.optional_callbacks.insert(FunctionRef::new(
+                            mod_ref.clone(),
+                            name,
+                            arity,
+                        ));
                     }
-                }
-                spec_db = from_forms(mod_ref.clone(), erl_mod.forms).map_err(|source| {
-                    SpecCheckError::SpecBuild {
-                        module: input.module.clone(),
-                        source,
-                    }
-                })?;
-                let opt_cbs = extract_optional_callbacks_attr(&parsed).map_err(|source| {
-                    SpecCheckError::BeamParse {
-                        module: input.module.clone(),
-                        source,
-                    }
-                })?;
-                for (name, arity) in opt_cbs {
-                    spec_db.optional_callbacks.insert(FunctionRef::new(
-                        mod_ref.clone(),
-                        name,
-                        arity,
-                    ));
+                    debug_evidence = true;
                 }
             }
             DebugInfo::Elixir {
@@ -637,6 +723,7 @@ fn extract_module_info(input: &BeamModuleInput<'_>) -> Result<AnalyzedModule, Sp
                         source,
                     }
                 })?;
+                debug_evidence = true;
             }
             DebugInfo::Empty | DebugInfo::Other { .. } | DebugInfo::Encrypted { .. } => {}
         }
@@ -649,6 +736,46 @@ fn extract_module_info(input: &BeamModuleInput<'_>) -> Result<AnalyzedModule, Sp
         behaviours,
         spec_db,
         lowered: None,
+        debug_evidence,
+        already_stamped,
+    })
+}
+
+/// Whether the parsed `Attr` proplist already carries
+/// `{dreamvm_spec_verified, [true]}`.
+fn attrs_are_spec_verified(parsed: &ParsedBeam<'_>) -> bool {
+    let Some(Ok(attrs)) = parsed.attributes() else {
+        return false;
+    };
+    let erly_beam::Term::List { elements, tail } = &attrs else {
+        return false;
+    };
+    if !matches!(**tail, erly_beam::Term::Nil) {
+        return false;
+    }
+    elements.iter().any(|entry| {
+        let erly_beam::Term::Tuple(fields) = entry else {
+            return false;
+        };
+        let [erly_beam::Term::Atom(key), value] = fields.as_slice() else {
+            return false;
+        };
+        if key.as_str() != "dreamvm_spec_verified" {
+            return false;
+        }
+        match value {
+            erly_beam::Term::Atom(a) => a.as_str() == "true",
+            erly_beam::Term::List {
+                elements: vals,
+                tail,
+            } => {
+                matches!(**tail, erly_beam::Term::Nil)
+                    && vals
+                        .iter()
+                        .any(|v| matches!(v, erly_beam::Term::Atom(a) if a.as_str() == "true"))
+            }
+            _ => false,
+        }
     })
 }
 

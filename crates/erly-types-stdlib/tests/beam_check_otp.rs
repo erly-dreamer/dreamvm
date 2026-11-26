@@ -530,7 +530,6 @@ g() -> ok.
     );
 }
 
-
 /// Same-length rename of the atom table's first entry (the module atom),
 /// leaving every other chunk byte, including the `Dbgi` payload's inline
 /// module name, untouched.
@@ -613,4 +612,317 @@ end
     };
     assert_eq!(module.as_str(), "Elixir.IdBem");
     assert_eq!(artifact.as_str(), "Elixir.IdBeh");
+}
+
+fn compile_erlang_stripped(dir: &std::path::Path, file_name: &str, src: &str) -> Vec<u8> {
+    let erl_path = dir.join(file_name);
+    fs::write(&erl_path, src).expect("write erl");
+    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    let erlc = otp.executable("erlc").expect("resolve erlc executable");
+    let mut cmd = Command::new(erlc);
+    // No `+debug_info`: the artifact carries no spec evidence.
+    cmd.arg("-o").arg(dir).arg(&erl_path);
+    let out = output_bounded(&mut cmd, Duration::from_secs(15));
+    assert!(
+        out.status.success(),
+        "erlc failed on {file_name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stem = file_name.strip_suffix(".erl").expect(".erl suffix");
+    fs::read(dir.join(format!("{stem}.beam"))).expect("read beam")
+}
+
+#[test]
+fn stripped_modules_without_debug_evidence_are_never_stamped_or_counted() {
+    let dir = TempDirGuard::new("stripped");
+    let provider = compile_erlang_stripped(
+        &dir.0,
+        "bare_beh.erl",
+        r#"
+-module(bare_beh).
+-callback run(term()) -> ok.
+"#,
+    );
+    let impl_beam = compile_erlang_stripped(
+        &dir.0,
+        "bare_impl.erl",
+        r#"
+-module(bare_impl).
+-behaviour(bare_beh).
+-export([run/1]).
+-spec run(term()) -> ok.
+run(_) -> ok.
+"#,
+    );
+
+    // The provider carries no typed callback evidence: the pair is skipped,
+    // not counted, and nothing is diagnosable.
+    let summary = check_beam_modules(&[
+        BeamModuleInput::new(Atom::known("bare_beh"), &provider),
+        BeamModuleInput::new(Atom::known("bare_impl"), &impl_beam),
+    ])
+    .expect("check stripped batch");
+    assert!(
+        summary.is_clean(),
+        "stripped batch must not invent diagnostics: {:?}",
+        summary.diagnostics
+    );
+    assert_eq!(
+        summary.checked_behaviours, 0,
+        "a provider without callback metadata is not a checked pair"
+    );
+
+    let verified = verify_and_stamp_modules(&[
+        BeamModuleInput::new(Atom::known("bare_beh"), &provider),
+        BeamModuleInput::new(Atom::known("bare_impl"), &impl_beam),
+    ])
+    .expect("verify stripped batch");
+    let inputs: std::collections::BTreeMap<&str, &[u8]> = [
+        ("bare_beh", provider.as_slice()),
+        ("bare_impl", impl_beam.as_slice()),
+    ]
+    .into_iter()
+    .collect();
+    for m in &verified.modules {
+        assert!(
+            !m.spec_verified,
+            "{} has no debug metadata and must not be stamped",
+            m.module.as_str()
+        );
+        assert!(
+            !is_spec_verified(&m.beam_bytes).expect("inspect stripped bytes"),
+            "{} must not carry the stamp",
+            m.module.as_str()
+        );
+        assert_eq!(
+            m.beam_bytes,
+            inputs[m.module.as_str()],
+            "an unstamped module with no state change must come back byte-identical"
+        );
+    }
+}
+
+#[test]
+fn mixed_evidence_batch_stamps_only_inspected_modules() {
+    let dir = TempDirGuard::new("mixed");
+    let provider = compile_erlang(
+        &dir.0,
+        "mixed_beh.erl",
+        r#"
+-module(mixed_beh).
+-callback run(term()) -> ok.
+"#,
+    );
+    let impl_beam = compile_erlang_stripped(
+        &dir.0,
+        "mixed_impl.erl",
+        r#"
+-module(mixed_impl).
+-behaviour(mixed_beh).
+-export([run/1]).
+-spec run(term()) -> ok.
+run(_) -> ok.
+"#,
+    );
+
+    let verified = verify_and_stamp_modules(&[
+        BeamModuleInput::new(Atom::known("mixed_beh"), &provider),
+        BeamModuleInput::new(Atom::known("mixed_impl"), &impl_beam),
+    ])
+    .expect("verify mixed batch");
+    assert!(verified.summary.is_clean());
+    let by_module: std::collections::BTreeMap<&str, bool> = verified
+        .modules
+        .iter()
+        .map(|m| (m.module.as_str(), m.spec_verified))
+        .collect();
+    assert_eq!(by_module["mixed_beh"], true, "provider has evidence");
+    assert_eq!(by_module["mixed_impl"], false, "impl was stripped");
+}
+
+#[test]
+fn failed_recheck_removes_a_stale_verification_stamp() {
+    let v1_dir = TempDirGuard::new("stale_v1");
+    let v2_dir = TempDirGuard::new("stale_v2");
+    let beh_v1 = compile_erlang(
+        &v1_dir.0,
+        "store_beh.erl",
+        r#"
+-module(store_beh).
+-type key() :: binary().
+-export_type([key/0]).
+-callback fetch(key()) -> {ok, integer()} | error.
+"#,
+    );
+    let impl_beam = compile_erlang(
+        &v1_dir.0,
+        "mem_store.erl",
+        r#"
+-module(mem_store).
+-behaviour(store_beh).
+-export([fetch/1]).
+-spec fetch(store_beh:key()) -> {ok, non_neg_integer()} | error.
+fetch(_Key) -> {ok, 1}.
+"#,
+    );
+
+    // First run: impl is clean and stamped.
+    let first = verify_and_stamp_modules(&[
+        BeamModuleInput::new(Atom::known("store_beh"), &beh_v1),
+        BeamModuleInput::new(Atom::known("mem_store"), &impl_beam),
+    ])
+    .expect("initial clean run");
+    let stamped_impl = first
+        .modules
+        .iter()
+        .find(|m| m.module.as_str() == "mem_store")
+        .expect("impl output");
+    assert!(stamped_impl.spec_verified);
+    assert!(is_spec_verified(&stamped_impl.beam_bytes).expect("stamp present"));
+
+    // Second run against a stricter behaviour revision of the same provider:
+    // the impl now fails, and its previously stamped bytes must lose the
+    // stale marker instead of shipping `spec_verified == false` alongside a
+    // true stamp.
+    let beh_v2 = compile_erlang(
+        &v2_dir.0,
+        "store_beh.erl",
+        r#"
+-module(store_beh).
+-type key() :: binary().
+-export_type([key/0]).
+-callback fetch(key()) -> {ok, pos_integer()}.
+"#,
+    );
+    let second = verify_and_stamp_modules(&[
+        BeamModuleInput::new(Atom::known("store_beh"), &beh_v2),
+        BeamModuleInput::new(Atom::known("mem_store"), &stamped_impl.beam_bytes.clone()),
+    ])
+    .expect("recheck against stricter callback");
+    assert!(!second.summary.is_clean(), "mismatch must be reported");
+    let rechecked = second
+        .modules
+        .iter()
+        .find(|m| m.module.as_str() == "mem_store")
+        .expect("impl output");
+    assert!(!rechecked.spec_verified);
+    assert!(
+        !is_spec_verified(&rechecked.beam_bytes).expect("inspect rechecked bytes"),
+        "a failed recheck must not retain the earlier true stamp"
+    );
+}
+
+#[test]
+fn stamping_is_idempotent_and_never_rewrites_unchanged_state() {
+    let dir = TempDirGuard::new("idempotent_stamp");
+    let beh_beam = compile_erlang(
+        &dir.0,
+        "idem_beh.erl",
+        r#"
+-module(idem_beh).
+-callback run(term()) -> ok.
+"#,
+    );
+    let impl_beam = compile_erlang(
+        &dir.0,
+        "idem_impl.erl",
+        r#"
+-module(idem_impl).
+-behaviour(idem_beh).
+-export([run/1]).
+-spec run(term()) -> ok.
+run(_) -> ok.
+"#,
+    );
+
+    // First run stamps both modules.
+    let first = verify_and_stamp_modules(&[
+        BeamModuleInput::new(Atom::known("idem_beh"), &beh_beam),
+        BeamModuleInput::new(Atom::known("idem_impl"), &impl_beam),
+    ])
+    .expect("first stamping run");
+    assert!(first.modules.iter().all(|m| m.spec_verified));
+    let beh_stamped = &first
+        .modules
+        .iter()
+        .find(|m| m.module.as_str() == "idem_beh")
+        .expect("beh output")
+        .beam_bytes;
+    assert_ne!(
+        beh_stamped.as_slice(),
+        beh_beam.as_slice(),
+        "first run stamps"
+    );
+
+    // Second run over the already stamped bytes: byte-identical outputs,
+    // no re-encode.
+    let second = verify_and_stamp_modules(&[
+        BeamModuleInput::new(Atom::known("idem_beh"), beh_stamped),
+        BeamModuleInput::new(
+            Atom::known("idem_impl"),
+            &first
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "idem_impl")
+                .expect("impl output")
+                .beam_bytes,
+        ),
+    ])
+    .expect("idempotent re-run");
+    assert!(second.summary.is_clean());
+    assert!(second.modules.iter().all(|m| m.spec_verified));
+    for m in &second.modules {
+        let input = first
+            .modules
+            .iter()
+            .find(|o| o.module == m.module)
+            .expect("first-run output")
+            .beam_bytes
+            .clone();
+        assert_eq!(
+            m.beam_bytes, input,
+            "an already stamped clean module must come back byte-identical"
+        );
+    }
+}
+
+#[test]
+fn a_failing_never_stamped_module_returns_its_input_bytes() {
+    let dir = TempDirGuard::new("unstamped_fail");
+    let beh_beam = compile_erlang(
+        &dir.0,
+        "strict_beh.erl",
+        r#"
+-module(strict_beh).
+-callback run(term()) -> ok.
+"#,
+    );
+    let bad_impl = compile_erlang(
+        &dir.0,
+        "strict_impl.erl",
+        r#"
+-module(strict_impl).
+-behaviour(strict_beh).
+-export([run/1]).
+-spec run(term()) -> error.
+run(_) -> error.
+"#,
+    );
+
+    let verified = verify_and_stamp_modules(&[
+        BeamModuleInput::new(Atom::known("strict_beh"), &beh_beam),
+        BeamModuleInput::new(Atom::known("strict_impl"), &bad_impl),
+    ])
+    .expect("verify failing unstamped batch");
+    let impl_out = verified
+        .modules
+        .iter()
+        .find(|m| m.module.as_str() == "strict_impl")
+        .expect("impl output");
+    assert!(!impl_out.spec_verified);
+    assert_eq!(
+        impl_out.beam_bytes,
+        bad_impl.as_slice(),
+        "a failing module that never carried a stamp must come back byte-identical"
+    );
 }
