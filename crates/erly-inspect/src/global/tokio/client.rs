@@ -194,6 +194,17 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     /// timeout elapses. Size [`set_rpc_timeout`](Self::set_rpc_timeout)
     /// accordingly before calling this.
     ///
+    /// # Lock custody is worker-scoped
+    ///
+    /// The call travels through the peer's `rex` worker, and `global` records
+    /// the lock against that worker's pid and monitors it
+    /// (`global.erl::handle_call({set_lock, _}, {Pid, _}, ..)`). The worker
+    /// exits right after returning the reply, and its `'DOWN'` removes the
+    /// lock participation. `Ok(true)` is therefore a worker-scoped
+    /// acknowledgement: the lock does not survive the RPC, and no Rust-side
+    /// critical section is protected. To hold a lock across an operation, run
+    /// the protected section on the peer (for example `global:trans/2`) or
+    /// through a dedicated peer-side lock-owner process.
     /// Reference: `lib/kernel/src/global.erl::set_lock/1` spec,
     /// lines 580-582.
     pub async fn set_lock(&self, id: LockId) -> Result<bool, GlobalClientError> {
@@ -202,8 +213,9 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
 
     /// Call `global:set_lock(Id, Nodes)` (arity 2: explicit node set).
     ///
-    /// Same blocking caveat as [`set_lock`](Self::set_lock): `Retries`
-    /// still defaults to `infinity` at this arity.
+    /// Same blocking caveat and worker-scoped custody as
+    /// [`set_lock`](Self::set_lock): `Retries` still defaults to
+    /// `infinity` at this arity.
     ///
     /// Reference: `lib/kernel/src/global.erl::set_lock/2` spec,
     /// lines 588-591.
@@ -220,7 +232,8 @@ impl<A: AsyncAdapter + Send + 'static> GlobalClient<A> {
     /// `LockRetries::Finite(0)` makes one immediate attempt and can return
     /// `Ok(false)` when the resource is contested. Positive finite values
     /// permit bounded retries; [`LockRetries::Infinity`] can await until the
-    /// configured RPC timeout when the lock remains contested.
+    /// configured RPC timeout when the lock remains contested. Same
+    /// worker-scoped custody as [`set_lock`](Self::set_lock).
     ///
     /// Reference: `lib/kernel/src/global.erl::set_lock/3` spec and
     /// implementation, lines 626-648.
