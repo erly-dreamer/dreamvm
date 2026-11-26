@@ -1,6 +1,7 @@
-# Differential oracle for dreamvm-bif-maps.
+# Differential oracle for the maps:* BIFs in dreamvm-bif-stdlib.
 #
-# FULLY REGENERATED from the pinned OTP 29.0.5 by `cargo xtask gen-maps-oracle`.
+# FULLY REGENERATED from the mise.toml-pinned OTP by `cargo xtask gen-maps-oracle`
+# ([provenance] below records the captured version).
 # Each entry's `expected_value` / `expected_reason` is authored by OTP, not by
 # hand: the generator drives the entry's `otp_expr` (a complete Erlang
 # expression that constructs the canonical map input, calls `maps:F(...)`, and

@@ -1391,7 +1391,7 @@ fn remediation_h2_d5_d6_malformed_subbin_empty_args_and_deep_10k_traversal() {
     let ets = EtsRegistry::new();
     let mut owner = RegionOwner::with_capacity(65_536, 256);
 
-    // 1. All 22 `EXT_STDLIB_BIF_TABLE` entries return `BadArity` (`0` panics!) on empty `&[]` args.
+    // 1. Every `EXT_STDLIB_BIF_TABLE` entry returns `BadArity` (`0` panics!) on empty `&[]` args.
     owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);

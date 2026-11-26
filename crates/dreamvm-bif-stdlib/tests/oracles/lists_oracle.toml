@@ -1,9 +1,9 @@
-# Differential oracle for dreamvm-bif-lists.
+# Differential oracle for the lists:* BIFs in dreamvm-bif-stdlib.
 #
 # GENERATED FILE -- do not hand-edit the expected_value lines. Produced by
 #   cargo xtask gen-lists-oracle
-# which drives the mise.toml-pinned OTP (currently 29.0.5, see [provenance]
-# below): each non-HO entry's value is captured from apply(lists, 'F', [Args])
+# which drives the mise.toml-pinned OTP ([provenance] below is the version
+# authority): each non-HO entry's value is captured from apply(lists, 'F', [Args])
 # via dream_oracle_fmt:fmt/1, so the committed value is OTP's actual output,
 # not a transcription (ADR 0008 amendment). The comment blocks below are
 # read-through provenance prose, safe to edit.
@@ -14,7 +14,10 @@
 #
 # The 10 ho_only = true entries are the curated carve-out: their fun argument
 # is not stored here, so the generic apply path cannot drive them -- their
-# values are read through verbatim until the interp-driven HO harness lands.
+# values are read through verbatim here, while the runtime replay in
+# crates/dreamvm-test/tests/suite/lists_ho_oracle.rs executes each ho_only
+# export through the committed lists_ho_oracle fixture against the values
+# below.
 #
 # Each entry carries a `function` field (arity is inferred from args.len()).
 # Args are serialised in term notation (integers, floats, atoms, lists,
@@ -1131,9 +1134,10 @@ expected_value = "[]"
 # Higher-order BIFs -- lists:map/2, foreach/2, foldl/3, filter/2, sort/2
 #
 # These BIFs take a Fun argument and are dispatched via HO_BIF_REGISTRY /
-# HoBifTable, not BifTable. The oracle test (tests/oracle.rs) skips entries
-# where `ho_only = true`; `dreamvm-test-harness/tests/lists_ho_oracle.rs`
-# executes every one through its exact real closure and the scheduled VM.
+# HoBifTable, not BifTable. The generator drives the non-HO entries against the
+# pinned OTP and reads the `ho_only = true` entries through verbatim;
+# crates/dreamvm-test/tests/suite/lists_ho_oracle.rs executes every ho_only
+# entry through its exact real closure and the scheduled VM.
 #
 # The `args` field is left empty for HO entries: the fun literal cannot be
 # serialised in the current term-notation format. The corresponding export in
