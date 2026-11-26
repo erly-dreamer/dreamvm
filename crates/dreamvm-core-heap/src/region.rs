@@ -269,7 +269,9 @@ impl OffHeapBinTable {
         if let Some(slot) = self.slots.get_mut(free_idx as usize) {
             self.free_head = slot.next_free;
             slot.backing = Some(backing);
-            slot.next_free = NO_FREE_BIN;
+            // Leave `slot.next_free` intact so `rewind_to` can walk the exact
+            // popped chain from `mark_free_head` to `self.free_head` in O(reused)
+            // without an intervening GC or extra per-slot metadata.
             slot.in_old = false;
             slot.marked_young = false;
             free_idx
@@ -283,6 +285,32 @@ impl OffHeapBinTable {
             });
             idx
         }
+    }
+
+    pub(crate) fn rewind_mark(&self) -> (u32, usize) {
+        (self.free_head, self.slots.len())
+    }
+
+    /// Drops every slot allocated since `rewind_mark` in `O(reused)` time.
+    ///
+    /// Invariant: caller (`RegionOwner::rewind_young`) must ensure no collection or
+    /// sweep has run since `rewind_mark` was captured, so `mark_free_head` leads through
+    /// the exact chain of reused slots up to `self.free_head` and all slots at
+    /// `mark_len..` were newly pushed.
+    pub(crate) fn rewind_to(&mut self, (mark_free_head, mark_len): (u32, usize)) {
+        let mut cur = mark_free_head;
+        while cur != self.free_head {
+            let Some(slot) = self.slots.get_mut(cur as usize) else {
+                debug_assert!(false, "rewind_to encountered out-of-bounds free-list index");
+                break;
+            };
+            slot.backing = None;
+            slot.in_old = false;
+            slot.marked_young = false;
+            cur = slot.next_free;
+        }
+        self.free_head = mark_free_head;
+        self.slots.truncate(mark_len);
     }
 
     pub fn alloc_shared_bytes(&mut self, bytes: &[u8]) -> u32 {
@@ -552,6 +580,9 @@ impl OverflowScratch {
     #[inline(never)]
     #[cold]
     pub fn alloc_tuple(&mut self, elems: &[RawWord]) -> RawWord {
+        if elems.is_empty() {
+            return RawWord::EMPTY_TUPLE;
+        }
         cold_path();
         let idx = self.words.len();
         self.words.push(RawWord::tuple_header(elems.len()));
@@ -1199,13 +1230,35 @@ impl<'a> HeapMut<'a> {
     /// Runs `f` over this heap with `lit` as its literal space. `lit` must be newer
     /// than the heap's own snapshot, so every literal pointer the heap holds still
     /// resolves.
+    ///
+    /// Restores cursor, pressure, overflow, deferred old writes, and pending literal
+    /// upgrades via an RAII guard on both normal return and unwind.
     pub fn with_literal_view<R>(
         &mut self,
         lit: &LiteralSnapshot,
         f: impl FnOnce(&mut HeapMut<'_>) -> R,
     ) -> R {
+        struct LiteralViewGuard<'s> {
+            view: HeapMut<'s>,
+            young_top: &'s mut usize,
+            bin_vheap_young: &'s mut usize,
+            needs_gc: &'s mut bool,
+            overflow: &'s mut Option<OverflowScratch>,
+            old_writes: &'s mut Option<Vec<(usize, RawWord), OriginAlloc<Processes>>>,
+            lit_upgrade: &'s mut Option<LiteralSnapshot>,
+        }
+        impl Drop for LiteralViewGuard<'_> {
+            fn drop(&mut self) {
+                *self.young_top = self.view.young_top;
+                *self.bin_vheap_young = self.view.bin_vheap_young;
+                *self.needs_gc = self.view.needs_gc;
+                *self.overflow = self.view.overflow.take();
+                *self.old_writes = self.view.old_writes.take();
+                *self.lit_upgrade = self.view.lit_upgrade.take();
+            }
+        }
         debug_assert!(lit.version() >= self.lit_version);
-        let mut view = HeapMut {
+        let view = HeapMut {
             young: &mut *self.young,
             young_top: self.young_top,
             old: self.old,
@@ -1220,14 +1273,16 @@ impl<'a> HeapMut<'a> {
             old_writes: self.old_writes.take(),
             lit_upgrade: self.lit_upgrade.take(),
         };
-        let out = f(&mut view);
-        self.young_top = view.young_top;
-        self.bin_vheap_young = view.bin_vheap_young;
-        self.needs_gc = view.needs_gc;
-        self.overflow = view.overflow;
-        self.old_writes = view.old_writes;
-        self.lit_upgrade = view.lit_upgrade;
-        out
+        let mut guard = LiteralViewGuard {
+            view,
+            young_top: &mut self.young_top,
+            bin_vheap_young: &mut self.bin_vheap_young,
+            needs_gc: &mut self.needs_gc,
+            overflow: &mut self.overflow,
+            old_writes: &mut self.old_writes,
+            lit_upgrade: &mut self.lit_upgrade,
+        };
+        f(&mut guard.view)
     }
 
     /// Reads word `idx` from `SPACE_OLD`, observing any pending intra-scope `old_writes`.
@@ -1424,6 +1479,9 @@ impl<'a> HeapMut<'a> {
     }
 
     pub fn alloc_tuple(&mut self, elems: &[RawWord]) -> RawWord {
+        if elems.is_empty() {
+            return RawWord::EMPTY_TUPLE;
+        }
         let any_overflow = elems
             .iter()
             .any(|w| (w.0 & TAG_MASK) == dreamvm_core_word::TAG_OVERFLOW);
@@ -1563,7 +1621,8 @@ pub fn next_vheap_size(used: usize, limit: usize, min: usize) -> usize {
     next.max(min)
 }
 
-/// A young-generation allocation point that [`RegionOwner::rewind_young`] returns to.
+/// A young-generation allocation point that [`RegionOwner::rewind_young`] returns to,
+/// including side-table checkpoints for newly acquired off-heap binaries and cold custody.
 #[derive(Clone, Copy, Debug)]
 pub struct YoungMark {
     top: usize,
@@ -1572,6 +1631,8 @@ pub struct YoungMark {
     bin_vheap_young: usize,
     needs_gc: bool,
     gc_count: u32,
+    bins_mark: (u32, usize),
+    cold_len: usize,
 }
 
 /// Generational per-actor memory owner backed by `Vec<RawWord, OriginAlloc<Processes>>`
@@ -1907,7 +1968,10 @@ impl RegionOwner {
         }
     }
 
-    /// Marks the current young allocation point.
+    /// Marks the current young allocation point (including off-heap binary and cold-custody tables).
+    ///
+    /// Intended for synchronous single-turn rollback scopes with no intervening collection;
+    /// if a collection runs before [`Self::rewind_young`], the rewind is ignored (`false`).
     #[must_use]
     pub fn young_mark(&self) -> YoungMark {
         YoungMark {
@@ -1917,10 +1981,13 @@ impl RegionOwner {
             bin_vheap_young: self.bin_vheap_young,
             needs_gc: self.needs_gc,
             gc_count: self.gc_count,
+            bins_mark: self.bins.rewind_mark(),
+            cold_len: self.cold.len(),
         }
     }
 
-    /// Discards everything allocated on `young` since `mark`, unless a collection has run since.
+    /// Discards everything allocated on `young` (and any off-heap binary slots or cold-custody
+    /// entries newly acquired since `mark`), unless a collection has run since.
     pub fn rewind_young(&mut self, mark: YoungMark) -> bool {
         if self.gc_count != mark.gc_count {
             return false;
@@ -1930,6 +1997,8 @@ impl RegionOwner {
         self.young.shrink_to(mark.capacity);
         self.bin_vheap_young = mark.bin_vheap_young;
         self.needs_gc = mark.needs_gc;
+        self.bins.rewind_to(mark.bins_mark);
+        self.cold.rewind_to(mark.cold_len);
         true
     }
 
@@ -4703,5 +4772,204 @@ mod tests {
                 "GC corrupted random DAG on round {round}"
             );
         }
+    }
+
+    #[test]
+    fn alloc_tuple_empty_returns_canonical_empty_tuple_on_young_and_overflow() {
+        let mut owner = RegionOwner::with_capacity(4, 0);
+        let ((young_empty, overflow_empty), _) = owner
+            .with_heap_mut(|heap| {
+                let young_empty = heap.alloc_tuple(&[]);
+                let overflow_empty = heap.overflow_mut().alloc_tuple(&[]);
+                (young_empty, overflow_empty)
+            })
+            .unwrap();
+        assert_eq!(young_empty, RawWord::EMPTY_TUPLE);
+        assert_eq!(overflow_empty, RawWord::EMPTY_TUPLE);
+        assert_eq!(owner.young_used(), 0);
+        owner
+            .with_turn_read(young_empty, |read, _| {
+                assert!(crate::compare::beam_eq_exact(
+                    *read,
+                    young_empty,
+                    RawWord::EMPTY_TUPLE
+                ));
+                assert!(crate::compare::beam_eq_exact(
+                    *read,
+                    overflow_empty,
+                    RawWord::EMPTY_TUPLE
+                ));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn with_literal_view_restores_overflow_old_writes_and_lit_upgrade_on_unwind() {
+        let mut owner = RegionOwner::with_capacity(2, 4);
+        owner.old_top = 2;
+        let pool = LiteralPool::new();
+        let older_snap = pool.snapshot();
+        let _ = pool.insert(1, Arc::from([]), |_base, dst| {
+            dst[0] = RawWord::small(42);
+        });
+        let newer_snap = pool.publish();
+        let _ = pool.insert(1, Arc::from([]), |_base, dst| {
+            dst[0] = RawWord::small(43);
+        });
+        let newest_snap = pool.publish();
+
+        let mut panic_seen = false;
+        let _ = owner.with_heap_mut(|heap| {
+            // Seed overflow, deferred old_writes, and lit_upgrade before entering with_literal_view.
+            let spilled = heap
+                .overflow_mut()
+                .alloc_cons(RawWord::small(1), RawWord::NIL);
+            heap.write_old_word(0, RawWord::small(99));
+            heap.request_literals(&older_snap);
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                heap.with_literal_view(&newer_snap, |view| {
+                    view.request_literals(&newest_snap);
+                    view.note_refc_bin_young(100);
+                    let _ = view.alloc_cons(RawWord::small(2), RawWord::NIL);
+                    panic!("simulated unwind");
+                });
+            }));
+            panic_seen = res.is_err();
+            assert!(
+                heap.has_overflow(),
+                "pre-existing overflow must survive unwind"
+            );
+            assert_eq!(
+                heap.object_tail(spilled, TAG_CONS).map(|c| c[0]),
+                Some(RawWord::small(1))
+            );
+            assert_eq!(heap.read_old_word(0), Some(RawWord::small(99)));
+            assert_eq!(
+                heap.lit_upgrade.as_ref().map(LiteralSnapshot::version),
+                Some(newest_snap.version())
+            );
+            assert_eq!(heap.bin_vheap_young, 100);
+            assert_eq!(heap.young_top, 2);
+        });
+        assert!(panic_seen);
+        assert_eq!(owner.lit.version(), newest_snap.version());
+    }
+
+    #[test]
+    fn rewind_young_releases_temporary_binary_and_cold_custody_including_reused_slots() {
+        const { assert!(core::mem::size_of::<BinSlot>() <= 40) };
+
+        let mut owner = RegionOwner::with_capacity(256, 64);
+        let cold_table = crate::cold_resources::SharedColdResourceTable::new();
+        let pre_handle = cold_table.alloc_resource(1u32);
+        let outer_handle = cold_table.alloc_resource(2u32);
+        let inner_handle = cold_table.alloc_resource(3u32);
+
+        // Pre-populate three binary slots and one rooted cold handle, then GC two binaries away
+        // to populate a multi-entry `free_head` chain.
+        let ((keep_bin, keep_cold), _) = owner
+            .with_heap_mut(|heap| {
+                let keep = crate::binary::alloc_binary_raw(heap, &[1u8; 100]);
+                let _dead1 = crate::binary::alloc_binary_raw(heap, &[2u8; 100]);
+                let _dead2 = crate::binary::alloc_binary_raw(heap, &[3u8; 100]);
+                let keep_cold = crate::cold_resources::alloc_cold_handle_in_heap(heap, &pre_handle);
+                (keep, keep_cold)
+            })
+            .unwrap();
+        let mut roots = [keep_bin, keep_cold];
+        let _ = owner.collect_minor(&mut roots, None);
+        assert_eq!(owner.offheap_bin_count(), 1);
+        assert_eq!(owner.cold.len(), 1);
+        assert_eq!(cold_table.live_count(), 3);
+
+        // Outer rollback scope reuses one free-list slot and acquires one cold handle.
+        let outer_mark = owner.young_mark();
+        let (outer_reused, _) = owner
+            .with_heap_mut(|heap| {
+                let b = crate::binary::alloc_binary_raw(heap, &[4u8; 120]);
+                heap.cold.insert_clone(&outer_handle);
+                b
+            })
+            .unwrap();
+        assert_eq!(owner.offheap_bin_count(), 2);
+        assert_eq!(owner.cold.len(), 2);
+
+        // Inner nested rollback scope reuses the remaining free-list slot, pushes a fresh tail
+        // slot past `mark_len`, and acquires a second temporary cold handle.
+        let inner_mark = owner.young_mark();
+        let _ = owner
+            .with_heap_mut(|heap| {
+                let _reused2 = crate::binary::alloc_binary_raw(heap, &[5u8; 120]);
+                let _pushed = crate::binary::alloc_binary_raw(heap, &[6u8; 120]);
+                heap.cold.insert_clone(&inner_handle);
+            })
+            .unwrap();
+        assert_eq!(owner.offheap_bin_count(), 4);
+        assert_eq!(owner.cold.len(), 3);
+
+        // Rewinding the inner scope drops only the inner reused + pushed slots and inner cold
+        // handle, leaving the outer reused slot and outer cold handle live and readable.
+        assert!(owner.rewind_young(inner_mark));
+        assert_eq!(owner.offheap_bin_count(), 2);
+        assert_eq!(owner.cold.len(), 2);
+        assert!(
+            owner
+                .cold
+                .contains(outer_handle.id().slot_idx, outer_handle.id().generation)
+        );
+        assert!(
+            !owner
+                .cold
+                .contains(inner_handle.id().slot_idx, inner_handle.id().generation)
+        );
+        drop(inner_handle);
+        assert_eq!(cold_table.live_count(), 2);
+        owner
+            .with_turn_read(outer_reused, |read, bw| {
+                assert_eq!(
+                    crate::binary::read_binary(read, bw).unwrap().as_slice(),
+                    &[4u8; 120]
+                );
+            })
+            .unwrap();
+
+        // Rewinding the outer scope drops the outer reused slot and outer cold handle, restoring
+        // the original free list while keeping pre-existing binary and cold custody intact.
+        assert!(owner.rewind_young(outer_mark));
+        assert_eq!(owner.offheap_bin_count(), 1);
+        assert_eq!(owner.cold.len(), 1);
+        assert!(
+            owner
+                .cold
+                .contains(pre_handle.id().slot_idx, pre_handle.id().generation)
+        );
+        assert!(
+            !owner
+                .cold
+                .contains(outer_handle.id().slot_idx, outer_handle.id().generation)
+        );
+        drop(outer_handle);
+        assert_eq!(cold_table.live_count(), 1);
+
+        // Pre-existing binary payload remains readable, and subsequent allocations reuse the
+        // restored free-list slots cleanly without growing `slots`.
+        owner
+            .with_turn_read(roots[0], |read, bw| {
+                assert_eq!(
+                    crate::binary::read_binary(read, bw).unwrap().as_slice(),
+                    &[1u8; 100]
+                );
+            })
+            .unwrap();
+        let slots_len_before = owner.bins.slots.len();
+        let _ = owner
+            .with_heap_mut(|heap| {
+                let _a = crate::binary::alloc_binary_raw(heap, &[7u8; 120]);
+                let _b = crate::binary::alloc_binary_raw(heap, &[8u8; 120]);
+            })
+            .unwrap();
+        assert_eq!(owner.bins.slots.len(), slots_len_before);
+        assert_eq!(owner.offheap_bin_count(), 3);
     }
 }

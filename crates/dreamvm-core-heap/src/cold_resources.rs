@@ -523,6 +523,29 @@ impl ColdCustodyTable {
         }
     }
 
+    /// Drops every entry appended after `prev_len` (used when rewinding a temporary
+    /// young-generation mark with no intervening collection).
+    pub(crate) fn rewind_to(&mut self, prev_len: usize) {
+        if self.entries.len() <= prev_len {
+            return;
+        }
+        while self.entries.len() > prev_len {
+            if let Some(entry) = self.entries.pop() {
+                self.backing_bytes = self
+                    .backing_bytes
+                    .saturating_sub(entry.carrier.backing_bytes());
+            }
+        }
+        if self.entries.len() > CUSTODY_INDEX_THRESHOLD {
+            self.index = Some(Box::new_in(
+                FlatU64Index::build(&self.entries),
+                OriginAlloc::new(),
+            ));
+        } else {
+            self.index = None;
+        }
+    }
+
     /// Drops every young entry the collection did not mark, returning how many it dropped.
     pub(crate) fn sweep_unmarked_young(&mut self) -> usize {
         let before = self.entries.len();
