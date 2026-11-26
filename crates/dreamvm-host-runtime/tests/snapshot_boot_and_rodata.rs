@@ -921,13 +921,13 @@ park_loop(State) ->
                 );
             }
             {
-                // Locate the first `SNAP_MOD_MAGIC` (`b"DRMCMOD1"`) inside `good_bytes` and corrupt
+                // Locate the first `SNAP_MOD_MAGIC` (`b"DRMCMOD2"`) inside `good_bytes` and corrupt
                 // `root_lits_len` (`u32::MAX`) AND `fjs_len` (`u32::MAX` near module meta end)!
-                let magic = b"DRMCMOD1";
+                let magic = b"DRMCMOD2";
                 let mod_pos = good_bytes
                     .windows(magic.len())
                     .position(|w| w == magic)
-                    .expect("locate DRMSMOD1 module meta header");
+                    .expect("locate DRMCMOD2 module meta header");
                 // `[magic: 8][name_atom: 4][flags: 1][on_load: 1 or 5][lit_block: 1 or 5][root_lits_len: 4]`
                 let mut p = mod_pos + 8 + 4 + 1;
                 p += if good_bytes[p] != 0 { 5 } else { 1 };

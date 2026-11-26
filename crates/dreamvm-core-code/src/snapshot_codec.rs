@@ -26,7 +26,7 @@ use crate::{
     into_code_box,
 };
 
-const SNAP_MOD_MAGIC: &[u8; 8] = b"DRMCMOD1";
+const SNAP_MOD_MAGIC: &[u8; 8] = b"DRMCMOD2";
 
 struct Writer {
     buf: Vec<u8>,

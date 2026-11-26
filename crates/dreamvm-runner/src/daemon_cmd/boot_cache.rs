@@ -222,7 +222,7 @@ pub(super) fn boot_cache_key(
         BootCacheProfile::Elixir => Some(bundle.elixir_archive()?.sha256()),
     };
     let mut hasher = Sha256::new();
-    hasher.update(b"boot-cache-v4\0");
+    hasher.update(b"boot-cache-v5\0");
     hasher.update(dreamvm_host_runtime::core_vm::SNAPSHOT_FORMAT_VERSION.to_le_bytes());
     hasher.update([match profile {
         BootCacheProfile::Otp => b'O',
