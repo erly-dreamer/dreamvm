@@ -7,10 +7,12 @@
 //! - `out_arr`: atoms we have taught the peer (used for encoding).
 //!
 //! The cache mirrors `ERTS_ATOM_CACHE_SIZE` from
-//! `erts/emulator/beam/external.h:102`.  Hash-slot assignment on the encoder
-//! side uses `atom_name_bytes % 2039` (mirroring OTP's `atom2cix` at
-//! `external.c:211-229`, which hashes `atom_val(atom) % ERTS_USE_ATOM_CACHE_SIZE`).
-//! On the decoder side, slot assignment is fully determined by the wire bytes.
+//! `erts/emulator/beam/external.h:102`.  On the encoder side the starting
+//! slot is `fnv1a_64(atom_name_bytes) as usize % 2039`.  OTP's `atom2cix`
+//! (`external.c:211-229`) instead reduces the atom's runtime table index,
+//! `atom_val(atom) % ERTS_USE_ATOM_CACHE_SIZE`, so the two formulas differ by
+//! design; the slot is only a placement hint (see [`prime_2039_hash`]).  On
+//! the decoder side, slot assignment is fully determined by the wire bytes.
 //!
 //! Wire-format references:
 //!   `erts/doc/guides/erl_ext_dist.md:108-189` -- distribution header layout.
@@ -58,9 +60,11 @@ impl SeenBitset {
     /// Returns `true` if the slot had been observed earlier in this message
     /// (the duplicate-new-entry case).
     ///
-    /// `idx` is bounded to `CACHE_SIZE` by the decoder's `cix < CACHE_SIZE`
-    /// guard before this is called; the `idx / 64` and `idx % 64` arithmetic
-    /// is therefore safely in range.
+    /// # Panics
+    ///
+    /// Panics when `idx >= CACHE_SIZE` (2048): the bitset holds exactly one
+    /// bit per cache slot.  The header decoder's `cix < CACHE_SIZE` guard
+    /// satisfies this bound before every internal call.
     #[inline]
     pub fn test_and_set(&mut self, idx: usize) -> bool {
         let word = idx / 64;
@@ -97,17 +101,13 @@ fn fnv1a_u64(bytes: &[u8]) -> u64 {
 
 /// Compute the initial cache slot for an atom given its UTF-8 name bytes.
 ///
-/// This mirrors OTP's `atom2cix`:
-///
-/// ```text
-/// atom_val % ERTS_USE_ATOM_CACHE_SIZE
-/// ```
-///
-/// On OTP's side, `atom_val` is the atom's index into the runtime atom table.
-/// We cannot replicate that value from the outside.  Instead, we use a stable
-/// hash of the atom's UTF-8 name bytes modulo 2039, which produces the same
-/// distribution quality.  The encoder only uses this to pick a *starting slot*;
-/// the decoder always reads the slot from the wire.
+/// This is `fnv1a_64(name_bytes) as usize % 2039`: a 64-bit FNV-1a over the
+/// name bytes, reduced after a cast to `usize` (on a 32-bit target only the
+/// low 32 hash bits participate).  It is *not* OTP's `atom2cix`, which
+/// reduces the atom's index into the runtime atom table -- a value we cannot
+/// replicate from the outside (`external.c:211-229`).  No equal-distribution
+/// claim is made for the substitute; it is only a deterministic way to pick a
+/// *starting slot*, and the decoder always reads the slot from the wire.
 ///
 /// Wire-format compatibility is unaffected by the divergence: each direction
 /// of a connection has its own cache state, and the receiver learns slots
@@ -342,14 +342,23 @@ pub struct AtomCacheStats {
     pub inbound_entries: u16,
     /// Number of outbound cache slots currently populated (0..=2048).
     pub outbound_entries: u16,
-    /// Total inbound cache hits (body refs resolved to a known slot).
+    /// Total inbound cache hits: cache refs resolved to a taught slot by
+    /// [`AtomCache::resolve_inbound`], counted for both header decoding and
+    /// direct public calls.  Body references resolve through the header's
+    /// translation table and are not counted.
     pub inbound_hits: u64,
-    /// Total inbound cache misses (body refs to an unknown slot; each
-    /// surfaces as [`AtomCacheError::UnknownCacheSlot`]).
+    /// Total inbound cache misses: cache refs to an untaught slot (each
+    /// surfaces as [`AtomCacheError::UnknownCacheSlot`]), counted for both
+    /// header decoding and direct public [`AtomCache::resolve_inbound`]
+    /// calls.
     pub inbound_misses: u64,
     /// Total outbound cache hits (atoms reused from the outbound table).
     pub outbound_hits: u64,
-    /// Total outbound cache misses (atoms taught to the peer this message).
+    /// Total outbound cache misses: cumulative lookups that did not reuse an
+    /// existing entry -- either a vacant slot or a collision with a different
+    /// atom.  A miss does not imply the atom was taught: a second claimant of
+    /// an already-claimed vacant slot and a colliding atom (encoded in full)
+    /// are both skipped.  Installed entries are tracked by `outbound_entries`.
     pub outbound_misses: u64,
 }
 

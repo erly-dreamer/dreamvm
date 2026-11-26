@@ -74,9 +74,11 @@ impl DistConnection {
     /// Atom-cache statistics for this connection, or `None` when
     /// `DFLAG_DIST_HDR_ATOM_CACHE` was not negotiated (no `'D'` header path).
     ///
-    /// `outbound_entries` / `outbound_misses` reflect atoms taught to the
-    /// peer via the distribution header on outbound `'D'` frames; the inbound
-    /// counters reflect atoms the peer taught us.
+    /// The fields carry [`AtomCacheStats`]'s documented meaning: outbound
+    /// hits/misses count per-message encoder lookups (not every miss becomes
+    /// a taught entry), inbound hits/misses count distribution-header
+    /// cache-ref resolutions, and the `*_entries` fields report currently
+    /// populated slots on each side.
     pub fn atom_cache_stats(&self) -> Option<AtomCacheStats> {
         self.state.atom_cache_stats()
     }

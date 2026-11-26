@@ -555,7 +555,7 @@ pub enum PreparedDistSpawnReplyFailureKind {
     ConnectionClosed,
     /// Distributed spawning was not negotiated on this connection.
     FeatureNotNegotiated(DFlag),
-    /// The complete control frame exceeds the ETF or adapter width.
+    /// The complete distribution frame body exceeds the `u32` wire width.
     FrameTooLarge,
     /// The bounded control-frame allocation could not be admitted.
     Allocation,
