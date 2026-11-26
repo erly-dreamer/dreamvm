@@ -147,55 +147,44 @@ pub(crate) fn drive_pending<A: crate::deps::erly_erldist::Adapter>(
 // Instrumentation pipeline (pure, no I/O)
 // ---------------------------------------------------------------------------
 
-/// Extract abstract forms from a parsed BEAM file's `Dbgi` chunk.
+/// Extract abstract forms from a decoded `Dbgi` payload.
 ///
 /// Returns the form-list `Term` ready to pass to `erly_syntax::erl_ast::parse_forms`.
 /// Handles the `{raw_abstract_v1, Forms}` wrapper that `beam_lib` historically
 /// exposed: if `abstract_code` is a two-tuple `{raw_abstract_v1, Forms}`, unwrap
 /// to `Forms`. This shape is not expected from `erly-beam-format` (it strips the
 /// wrapper), but is handled for robustness.
-pub(crate) fn extract_abstract_forms(beam_bytes: &[u8]) -> Result<Term, CoverClientError> {
-    let parsed =
-        ParsedBeam::parse(beam_bytes).map_err(|e| CoverClientError::InstrumentationFailed {
-            module: a("<beam>"),
-            reason: format!("beam parse error: {e}"),
-        })?;
-
-    let dbgi = parsed
-        .dbgi()
-        .ok_or_else(|| CoverClientError::InstrumentationFailed {
-            module: a("<beam>"),
-            reason: "Dbgi chunk absent (compiled with +strip or no_debug_info)".to_owned(),
-        })?
-        .map_err(|e| CoverClientError::InstrumentationFailed {
-            module: a("<beam>"),
-            reason: format!("Dbgi decode error: {e}"),
-        })?;
-
+///
+/// Takes the already-decoded payload so the language router and the branch
+/// share one `ParsedBeam::parse` + `Dbgi` decode per module.
+fn abstract_forms_from_dbgi(
+    module_atom: &Atom,
+    dbgi: crate::deps::erly_beam_format::DebugInfo,
+) -> Result<Term, CoverClientError> {
     let mut abstract_code = match dbgi {
         crate::deps::erly_beam_format::DebugInfo::Erlang { abstract_code, .. } => abstract_code,
         crate::deps::erly_beam_format::DebugInfo::Empty => {
             return Err(CoverClientError::InstrumentationFailed {
-                module: a("<beam>"),
+                module: module_atom.clone(),
                 reason: "Dbgi chunk is empty (module compiled without debug_info)".to_owned(),
             });
         }
         crate::deps::erly_beam_format::DebugInfo::Elixir { .. } => {
             return Err(CoverClientError::InstrumentationFailed {
-                module: a("<beam>"),
+                module: module_atom.clone(),
                 reason: "Elixir debug info format; Erlang abstract code required for form-patch"
                     .to_owned(),
             });
         }
         crate::deps::erly_beam_format::DebugInfo::Encrypted { .. } => {
             return Err(CoverClientError::InstrumentationFailed {
-                module: a("<beam>"),
+                module: module_atom.clone(),
                 reason: "Dbgi chunk is encrypted; cannot extract abstract code".to_owned(),
             });
         }
         crate::deps::erly_beam_format::DebugInfo::Other { backend, .. } => {
             return Err(CoverClientError::InstrumentationFailed {
-                module: a("<beam>"),
+                module: module_atom.clone(),
                 reason: format!(
                     "unknown debug info backend `{}`; Erlang abstract code required",
                     backend.as_str()
@@ -324,18 +313,21 @@ pub(crate) fn build_instrument_pass(
     Ok((pass, site_table))
 }
 
-/// Run the instrumentation pipeline for one module and return the
-/// `FormPatchModuleState`.
+/// Run the instrumentation pipeline for one Erlang-origin module and
+/// return the `FormPatchModuleState`.
 ///
-/// Pure (no I/O): takes the original `.beam` bytes, does the rewrite,
-/// returns the state including the printed source.
+/// Pure (no I/O): takes the original `.beam` bytes and their decoded
+/// `Dbgi` payload (shared with the language router so the container is
+/// parsed once per module), does the rewrite, returns the state
+/// including the printed source.
 pub(crate) fn instrument_module(
     module_atom: Atom,
     original_beam: Vec<u8>,
+    dbgi: crate::deps::erly_beam_format::DebugInfo,
     mode: CoverageMode,
 ) -> Result<FormPatchModuleState, CoverClientError> {
-    // Step 2: extract abstract forms from the .beam.
-    let forms_term = extract_abstract_forms(&original_beam)?;
+    // Step 2: extract abstract forms from the decoded Dbgi payload.
+    let forms_term = abstract_forms_from_dbgi(&module_atom, dbgi)?;
 
     // Step 3: parse forms into AST.
     let erl_module: ErlModule =
@@ -991,31 +983,36 @@ pub(crate) fn rpc_elixir_debug_info<A: crate::deps::erly_erldist::Adapter>(
         };
     }
 
-    if let Term::Tuple(elems) = &reply
-        && elems.len() == 2
-    {
-        match (&elems[0], &elems[1]) {
-            (Term::Atom(ok), forms) if ok.as_str() == "ok" => return Ok(forms.clone()),
-            (Term::Atom(err), reason) if err.as_str() == "error" => {
-                return Err(CoverClientError::InstrumentationFailed {
-                    module: module.clone(),
-                    reason: format!(
-                        "elixir_erl:debug_info/4 error: {:?}",
-                        erly_etf::describe_term(reason)
-                    ),
-                });
-            }
-            _ => {}
-        }
-    }
-    Err(CoverClientError::UnexpectedReply {
+    let mut elems = into_tuple(reply, 2).map_err(|term| CoverClientError::UnexpectedReply {
         context: "elixir_erl:debug_info/4",
-        term: erly_etf::describe_term(&reply),
-    })
+        term,
+    })?;
+    // {ok, Forms} | {error, Reason}: pop the value field first so the ok
+    // arm can move the forms tree out instead of cloning it.
+    let value = elems.pop().expect("checked as arity 2");
+    let tag = elems.pop().expect("checked as arity 2");
+    match (&tag, &value) {
+        (Term::Atom(ok), _) if ok.as_str() == "ok" => Ok(value),
+        (Term::Atom(err), _) if err.as_str() == "error" => {
+            Err(CoverClientError::InstrumentationFailed {
+                module: module.clone(),
+                reason: format!(
+                    "elixir_erl:debug_info/4 error: {:?}",
+                    erly_etf::describe_term(&value)
+                ),
+            })
+        }
+        _ => Err(CoverClientError::UnexpectedReply {
+            context: "elixir_erl:debug_info/4",
+            term: erly_etf::describe_term(&Term::Tuple(vec![tag, value])),
+        }),
+    }
 }
 
 /// Instrument an Elixir-origin module:
-/// 1. Parse `original_beam` to extract `DebugInfo::Elixir { version, metadata, specs }`.
+/// 1. Read `DebugInfo::Elixir { version, metadata, specs }` from the
+///    already-decoded `Dbgi` payload (shared with the language router so
+///    the container is parsed once per module).
 /// 2. Reconstruct `Data = {version, metadata, specs}` tuple.
 /// 3. RPC `elixir_erl:debug_info(erlang_v1, Module, Data, [])` -> Erlang forms.
 /// 4. Follow the same `parse_forms` -> `Instrument` -> `print_module` pipeline
@@ -1025,28 +1022,10 @@ pub(crate) fn instrument_module_elixir<A: crate::deps::erly_erldist::Adapter>(
     adapter: &mut A,
     module_atom: Atom,
     original_beam: Vec<u8>,
+    dbgi: crate::deps::erly_beam_format::DebugInfo,
     mode: CoverageMode,
     timeout: Duration,
 ) -> Result<FormPatchModuleState, CoverClientError> {
-    // Parse the BEAM and extract the Elixir Dbgi fields.
-    let parsed = crate::deps::erly_beam_format::ParsedBeam::parse(&original_beam).map_err(|e| {
-        CoverClientError::InstrumentationFailed {
-            module: module_atom.clone(),
-            reason: format!("beam parse error: {e}"),
-        }
-    })?;
-
-    let dbgi = parsed
-        .dbgi()
-        .ok_or_else(|| CoverClientError::InstrumentationFailed {
-            module: module_atom.clone(),
-            reason: "Dbgi chunk absent".to_owned(),
-        })?
-        .map_err(|e| CoverClientError::InstrumentationFailed {
-            module: module_atom.clone(),
-            reason: format!("Dbgi decode error: {e}"),
-        })?;
-
     let (version, metadata, specs) = match dbgi {
         crate::deps::erly_beam_format::DebugInfo::Elixir {
             version,
@@ -1130,22 +1109,6 @@ pub(crate) fn instrument_module_elixir<A: crate::deps::erly_erldist::Adapter>(
     })
 }
 
-/// Peek at the Dbgi chunk of a `.beam` to determine whether it is Erlang-
-/// or Elixir-origin without fully parsing the forms. Used by
-/// `fp_instrument_modules` to route to the correct instrumentation path.
-fn dbgi_is_elixir(beam_bytes: &[u8]) -> bool {
-    let Ok(parsed) = crate::deps::erly_beam_format::ParsedBeam::parse(beam_bytes) else {
-        return false;
-    };
-    let Some(Ok(dbgi)) = parsed.dbgi() else {
-        return false;
-    };
-    matches!(
-        dbgi,
-        crate::deps::erly_beam_format::DebugInfo::Elixir { .. }
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Session-level entry points (called from session.rs)
 // ---------------------------------------------------------------------------
@@ -1201,13 +1164,58 @@ pub(crate) fn fp_instrument_modules<A: crate::deps::erly_erldist::Adapter>(
         let original_beam = rpc_get_object_code(rpc, adapter, module, timeout)
             .map_err(|e| (cleanup_so_far(&states), e))?;
 
-        // Steps 2-5: parse, rewrite, print.
-        // Route to the Elixir path when the Dbgi chunk uses the elixir_erl backend.
-        let state = if dbgi_is_elixir(&original_beam) {
-            instrument_module_elixir(rpc, adapter, module.clone(), original_beam, mode, timeout)
-                .map_err(|e| (cleanup_so_far(&states), e))?
+        // Step 2: parse the container and decode the Dbgi chunk once; the
+        // decoded payload both routes language selection and feeds the
+        // selected branch, so neither is repeated per path.
+        let parsed = ParsedBeam::parse(&original_beam).map_err(|e| {
+            (
+                cleanup_so_far(&states),
+                CoverClientError::InstrumentationFailed {
+                    module: module.clone(),
+                    reason: format!("beam parse error: {e}"),
+                },
+            )
+        })?;
+        let dbgi = parsed
+            .dbgi()
+            .ok_or_else(|| {
+                (
+                    cleanup_so_far(&states),
+                    CoverClientError::InstrumentationFailed {
+                        module: module.clone(),
+                        reason: "Dbgi chunk absent (compiled with +strip or no_debug_info)"
+                            .to_owned(),
+                    },
+                )
+            })?
+            .map_err(|e| {
+                (
+                    cleanup_so_far(&states),
+                    CoverClientError::InstrumentationFailed {
+                        module: module.clone(),
+                        reason: format!("Dbgi decode error: {e}"),
+                    },
+                )
+            })?;
+
+        // Steps 2-5: rewrite and print. Route to the Elixir path when the
+        // Dbgi chunk uses the elixir_erl backend.
+        let state = if matches!(
+            dbgi,
+            crate::deps::erly_beam_format::DebugInfo::Elixir { .. }
+        ) {
+            instrument_module_elixir(
+                rpc,
+                adapter,
+                module.clone(),
+                original_beam,
+                dbgi,
+                mode,
+                timeout,
+            )
+            .map_err(|e| (cleanup_so_far(&states), e))?
         } else {
-            instrument_module(module.clone(), original_beam, mode)
+            instrument_module(module.clone(), original_beam, dbgi, mode)
                 .map_err(|e| (cleanup_so_far(&states), e))?
         };
 
