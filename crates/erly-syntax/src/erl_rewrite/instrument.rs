@@ -8,7 +8,10 @@
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
-use crate::erl_ast::{Anno, Clause, Expr, Form, MapEntry, Module, Qualifier, ReceiveAfter};
+use crate::erl_ast::{
+    Anno, BinElement, Clause, Expr, Form, MapEntry, Module, Qualifier, ReceiveAfter,
+    RecordFieldInit,
+};
 use erly_symbols::{Atom, FunctionRef, ModuleRef};
 
 use crate::erl_rewrite::branch::BranchKind;
@@ -33,13 +36,17 @@ pub struct BumpCall {
 /// How to compute the argument list for a bump call.
 pub enum BumpArgsTemplate {
     /// Modern OTP cover-distributed shape:
-    /// `counters:add(persistent_term:get({cover, Mod}), Index, 1)`.
+    /// `counters:add(persistent_term:get({cover, Mod}), Index, 1)` where
+    /// `Index` is the site's one-based `counters` slot.
     ///
     /// Emits the counter reference inline via `persistent_term:get({cover, Mod})`
     /// (where `Mod` is the module being instrumented), matching OTP's
     /// `cover.erl::patch_code1/2` distributed mode. This avoids requiring
     /// an ambient `Cref` variable in scope at every bump site and prevents
-    /// silent reference to a user-defined `Cref` binding.
+    /// silent reference to a user-defined `Cref` binding. The zero-based
+    /// site ordinal translates to `Index + 1` because `counters` positions
+    /// are one-based; `Custom` closures instead see the raw zero-based
+    /// [`InstrumentContext::index`] and translate at their own boundary.
     CounterAdd,
     /// Caller-supplied arg-list builder. Use this when the counter
     /// mechanism is anything other than `counters` (e.g. `ets:update_counter`,
@@ -119,9 +126,16 @@ pub enum InstrumentSite {
     /// - `receive after` timeout bodies,
     /// - `fun` / named-fun clause bodies,
     ///
-    /// Recursion is complete: nested body-bearing constructs (e.g. a `case`
-    /// inside a function clause) each get their own independent line-dedup
-    /// set so no line is counted twice within one sequence.
+    /// Recursion is complete: nested body-bearing constructs each get
+    /// their own independent line-dedup set so no line is counted twice
+    /// within one sequence. This includes body-bearing constructs nested
+    /// inside ordinary expression carriers: `sys_coverage.erl::munge_expr`
+    /// descends into the evaluated children of `match`, `tuple`, `cons`,
+    /// map and record construction, operators, calls (callee and
+    /// arguments), and bitstring elements, and this pass does the same.
+    /// Positions OTP does not munge are likewise left alone: record
+    /// field-access bases (`Expr#r.f`), `#r.f` record indexes, `fun M:F/A`
+    /// reference slots, and patterns outside `match` / `maybe_match`.
     ///
     /// Comprehension result-expressions (`Lc` / `Bc` / `Mc`) are single
     /// expressions or map entries, not statement sequences; they are not
@@ -355,7 +369,11 @@ fn make_bump_call_expr(bump: &BumpCall, ctx: &InstrumentContext, index: u32, ann
             // counters:add(persistent_term:get({cover, Mod}), Index, 1).
             // The counter reference is embedded inline to avoid requiring an
             // ambient `Cref` binding and to prevent silent capture of any
-            // user-defined variable of the same name.
+            // user-defined variable of the same name. `counters` slots are
+            // one-based (`counters.erl`), so the zero-based site ordinal
+            // translates to `index + 1` at this API boundary; the
+            // `InstrumentContext::index` handed to `Custom` closures stays
+            // zero-based and callers add the one themselves.
             let cover_key = Expr::Tuple {
                 elements: vec![
                     Expr::Atom {
@@ -387,7 +405,7 @@ fn make_bump_call_expr(bump: &BumpCall, ctx: &InstrumentContext, index: u32, ann
             vec![
                 get_cref,
                 Expr::Integer {
-                    value: index as i64,
+                    value: i64::from(index) + 1,
                     anno: anno.clone(),
                 },
                 Expr::Integer {
@@ -463,9 +481,12 @@ fn instrument_branch_arms_in_body(
         .collect()
 }
 
-/// If `expr` is one of the six branch-node kinds, prepend a counter bump to
-/// each of its arms; otherwise return it unchanged. The walker has already
-/// recursed into children, so this only handles the node-local arm wrapping.
+/// If `expr` is a branch node, prepend a counter bump to each arm of each
+/// of its arm families; otherwise return it unchanged. The walker has
+/// already recursed into children, so this only handles the node-local arm
+/// wrapping. A `try` node contributes two families (`of` arms as
+/// [`BranchKind::Try`], `catch` arms as [`BranchKind::TryCatch`]); the
+/// other branch kinds each cover one node kind.
 fn instrument_branch_node(
     expr: Expr,
     bump: &BumpCall,
@@ -539,6 +560,9 @@ fn instrument_branch_node(
             after_body,
             anno,
         } => {
+            // A `try` node carries two independent arm families; each is
+            // its own branch site with its own kind so downstream readers
+            // can tell an `of` arm from a `catch` arm of the same node.
             let of_clauses = instrument_branch_arms(
                 of_clauses,
                 BranchKind::Try,
@@ -551,7 +575,7 @@ fn instrument_branch_node(
             );
             let catch_clauses = instrument_branch_arms(
                 catch_clauses,
-                BranchKind::Try,
+                BranchKind::TryCatch,
                 anno.line,
                 bump,
                 module,
@@ -764,6 +788,18 @@ fn instrument_expr_every_line(
             clauses,
             anno,
         } => {
+            // OTP's munge_expr for `{'case',A,Expr,Cs}` munges the subject
+            // expression before the clauses (sys_coverage.erl:528-537), so
+            // body-bearing constructs inside the subject get line sites.
+            let subject = Box::new(instrument_expr_every_line(
+                *subject,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
             let clauses = instrument_clauses_every_line(
                 clauses,
                 bump,
@@ -1104,9 +1140,384 @@ fn instrument_expr_every_line(
             )?);
             Ok(Expr::Catch { expr: inner, anno })
         }
-        // All other expressions: pass through.
+        // Ordinary expression carriers: OTP's `munge_expr` descends into
+        // their evaluated children (sys_coverage.erl:457-515), so body-
+        // bearing constructs nested inside them still get line sites.
+        // Each child goes through [`instrument_expr_every_line`], keeping
+        // body-sequence handling and the guard-position distinction intact.
+        Expr::Match {
+            pattern,
+            expr,
+            anno,
+        } => {
+            // OTP munges both sides of `=`; the LHS is only ever walked
+            // (legal bodies like `(begin .. end) = X` need descent), never
+            // bumped as a pattern.
+            let pattern = Box::new(instrument_expr_every_line(
+                *pattern,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            let expr = Box::new(instrument_expr_every_line(
+                *expr,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            Ok(Expr::Match {
+                pattern,
+                expr,
+                anno,
+            })
+        }
+        Expr::MaybeMatch {
+            pattern,
+            expr,
+            anno,
+        } => {
+            let pattern = Box::new(instrument_expr_every_line(
+                *pattern,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            let expr = Box::new(instrument_expr_every_line(
+                *expr,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            Ok(Expr::MaybeMatch {
+                pattern,
+                expr,
+                anno,
+            })
+        }
+        Expr::Tuple { elements, anno } => {
+            let elements = elements
+                .into_iter()
+                .map(|e| {
+                    instrument_expr_every_line(
+                        e,
+                        bump,
+                        module,
+                        function,
+                        arity,
+                        clause_index,
+                        site_counter,
+                    )
+                })
+                .collect::<Result<Vec<_>, RewriteError>>()?;
+            Ok(Expr::Tuple { elements, anno })
+        }
+        Expr::Cons { head, tail, anno } => {
+            let head = Box::new(instrument_expr_every_line(
+                *head,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            let tail = Box::new(instrument_expr_every_line(
+                *tail,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            Ok(Expr::Cons { head, tail, anno })
+        }
+        Expr::Map { entries, anno } => {
+            let entries = instrument_map_entries_every_line(
+                entries,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?;
+            Ok(Expr::Map { entries, anno })
+        }
+        Expr::MapUpdate {
+            base,
+            entries,
+            anno,
+        } => {
+            let base = Box::new(instrument_expr_every_line(
+                *base,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            let entries = instrument_map_entries_every_line(
+                entries,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?;
+            Ok(Expr::MapUpdate {
+                base,
+                entries,
+                anno,
+            })
+        }
+        Expr::Bin { elements, anno } => {
+            let elements = elements
+                .into_iter()
+                .map(|el| {
+                    Ok(BinElement {
+                        // OTP's bin_element arm munges both the value and
+                        // the size expression (sys_coverage.erl:507-515).
+                        value: Box::new(instrument_expr_every_line(
+                            *el.value,
+                            bump,
+                            module,
+                            function,
+                            arity,
+                            clause_index,
+                            site_counter,
+                        )?),
+                        size: el
+                            .size
+                            .map(|sz| {
+                                instrument_expr_every_line(
+                                    *sz,
+                                    bump,
+                                    module,
+                                    function,
+                                    arity,
+                                    clause_index,
+                                    site_counter,
+                                )
+                            })
+                            .transpose()?
+                            .map(Box::new),
+                        type_specs: el.type_specs,
+                        anno: el.anno,
+                    })
+                })
+                .collect::<Result<Vec<_>, RewriteError>>()?;
+            Ok(Expr::Bin { elements, anno })
+        }
+        Expr::Record {
+            base,
+            name,
+            fields,
+            anno,
+        } => {
+            // OTP's record arm munges the update base and each field's
+            // value; field names are atoms, not expressions.
+            let base = base
+                .map(|b| {
+                    instrument_expr_every_line(
+                        *b,
+                        bump,
+                        module,
+                        function,
+                        arity,
+                        clause_index,
+                        site_counter,
+                    )
+                })
+                .transpose()?
+                .map(Box::new);
+            let fields = fields
+                .into_iter()
+                .map(|f| {
+                    Ok(RecordFieldInit {
+                        name: f.name,
+                        value: instrument_expr_every_line(
+                            f.value,
+                            bump,
+                            module,
+                            function,
+                            arity,
+                            clause_index,
+                            site_counter,
+                        )?,
+                        anno: f.anno,
+                    })
+                })
+                .collect::<Result<Vec<_>, RewriteError>>()?;
+            Ok(Expr::Record {
+                base,
+                name,
+                fields,
+                anno,
+            })
+        }
+        Expr::BinOp {
+            op,
+            left,
+            right,
+            anno,
+        } => {
+            let left = Box::new(instrument_expr_every_line(
+                *left,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            let right = Box::new(instrument_expr_every_line(
+                *right,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            Ok(Expr::BinOp {
+                op,
+                left,
+                right,
+                anno,
+            })
+        }
+        Expr::UnaryOp { op, operand, anno } => {
+            let operand = Box::new(instrument_expr_every_line(
+                *operand,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            Ok(Expr::UnaryOp { op, operand, anno })
+        }
+        Expr::Call { callee, args, anno } => {
+            let callee = Box::new(instrument_expr_every_line(
+                *callee,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            let args = args
+                .into_iter()
+                .map(|a| {
+                    instrument_expr_every_line(
+                        a,
+                        bump,
+                        module,
+                        function,
+                        arity,
+                        clause_index,
+                        site_counter,
+                    )
+                })
+                .collect::<Result<Vec<_>, RewriteError>>()?;
+            Ok(Expr::Call { callee, args, anno })
+        }
+        Expr::Remote {
+            module: m,
+            function: fun,
+            anno,
+        } => {
+            // Reached through a Call callee: OTP munges the remote's
+            // module and function expressions (sys_coverage.erl:479-486).
+            let m = Box::new(instrument_expr_every_line(
+                *m,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            let fun = Box::new(instrument_expr_every_line(
+                *fun,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            Ok(Expr::Remote {
+                module: m,
+                function: fun,
+                anno,
+            })
+        }
+        // Literals, variables, record field accesses (`Expr#r.f`: OTP's
+        // `munge_expr` does not descend the access base), `#r.f` record
+        // indexes, and `fun M:F/A` reference slots have no munged children
+        // in `sys_coverage.erl` (they fall out of its final catch-all):
+        // pass through.
         other => Ok(other),
     }
+}
+
+/// Instrument the key and value of every map entry for `EveryLine`
+/// (`sys_coverage.erl`'s `map_field_assoc` / `map_field_exact` arms).
+#[allow(clippy::too_many_arguments)]
+fn instrument_map_entries_every_line(
+    entries: Vec<MapEntry>,
+    bump: &BumpCall,
+    module: &Atom,
+    function: &Atom,
+    arity: u32,
+    clause_index: u32,
+    site_counter: &mut u32,
+) -> Result<Vec<MapEntry>, RewriteError> {
+    entries
+        .into_iter()
+        .map(|e| {
+            Ok(MapEntry {
+                key: instrument_expr_every_line(
+                    e.key,
+                    bump,
+                    module,
+                    function,
+                    arity,
+                    clause_index,
+                    site_counter,
+                )?,
+                value: instrument_expr_every_line(
+                    e.value,
+                    bump,
+                    module,
+                    function,
+                    arity,
+                    clause_index,
+                    site_counter,
+                )?,
+                kind: e.kind,
+                anno: e.anno,
+            })
+        })
+        .collect()
 }
 
 /// Instrument each clause body in `clauses` as an independent `EveryLine`

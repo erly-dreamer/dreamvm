@@ -12,10 +12,12 @@
 
 /// What kind of branch node an instrumented arm belongs to.
 ///
-/// The expression variants (`Case`/`If`/`Receive`/`Try`/`Fun`/`NamedFun`/
-/// `Maybe`) enumerate exactly the `Expr` node kinds the `EveryBranch`
-/// instrumentation walk treats as branch sites (no more, no less). Adding
-/// a branch-bearing `Expr` variant means adding a kind here and teaching the
+/// The expression variants (`Case`/`If`/`Receive`/`Try`/`TryCatch`/`Fun`/
+/// `NamedFun`/`Maybe`) enumerate the arm families the `EveryBranch`
+/// instrumentation walk instruments. Most map 1:1 to an `Expr` node kind;
+/// `Expr::Try` carries two arm families and so has two kinds: `Try` for
+/// the `of` clauses and `TryCatch` for the `catch` clauses. Adding a
+/// branch-bearing arm family means adding a kind here and teaching the
 /// walk to classify it. `Function` is the form-level companion: a
 /// function-clause-head bump (emitted by `EveryClauseBody` / `Functions` /
 /// `SpecificClauses`) reports the function's clause selection as its branch
@@ -31,8 +33,15 @@ pub enum BranchKind {
     /// A `receive` expression (the message-matching arms, not the
     /// `after` timeout body).
     Receive,
-    /// The `of` / `catch` arms of a `try` expression.
+    /// The `of` clauses of a `try` expression (the success family).
     Try,
+    /// The `catch` clauses of a `try` expression.
+    ///
+    /// Kept distinct from [`BranchKind::Try`] because a `try` node
+    /// contributes two independent arm families that would otherwise
+    /// produce identical `(kind, node_line, index, total)` labels for
+    /// readers of coverage output.
+    TryCatch,
     /// An anonymous `fun` with clauses.
     Fun,
     /// A named `fun Name(...) -> ... end`.

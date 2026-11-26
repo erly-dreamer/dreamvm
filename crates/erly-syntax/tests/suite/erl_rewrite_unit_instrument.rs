@@ -5,7 +5,7 @@ use std::sync::Arc;
 use erly_symbols::{Atom, FunctionRef, ModuleRef};
 use erly_syntax::erl_ast::{Anno, Clause, Expr, Form, MapEntry, MapEntryKind, Module, Qualifier};
 use erly_syntax::erl_rewrite::{
-    BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
+    BranchKind, BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
 };
 
 // ---------------------------------------------------------------------------
@@ -1504,4 +1504,285 @@ fn every_line_comprehension_head_gets_line_bump() {
         },
         _ => unreachable!("matched Lc above"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// CounterAdd emits one-based `counters` slots
+// ---------------------------------------------------------------------------
+
+/// `counters` positions are one-based (`counters.erl`), so the built-in
+/// CounterAdd template must translate the zero-based site ordinal to
+/// `Index + 1` in the emitted call. The first emitted site names slot 1,
+/// never the out-of-contract slot 0.
+#[test]
+fn counter_add_emits_one_based_slots() {
+    let module = two_clause_module();
+    let pass = Instrument {
+        bump_call: counter_bump_call(),
+        sites: vec![InstrumentSite::EveryClauseBody],
+    };
+    let result = pass.run(module).unwrap();
+
+    let mut slots = Vec::new();
+    for form in &result.forms {
+        let Form::Function { clauses, .. } = form else {
+            continue;
+        };
+        for clause in clauses {
+            let bump = &clause.body[0];
+            let Expr::Call { args, .. } = bump else {
+                panic!("expected counters:add call, got {bump:?}");
+            };
+            assert!(is_remote_call(bump, "counters", "add"));
+            let Expr::Integer { value, .. } = &args[1] else {
+                panic!("second arg must be the slot index, got {:?}", args[1]);
+            };
+            slots.push(*value);
+        }
+    }
+    assert_eq!(
+        slots,
+        vec![1, 2],
+        "slots must be one-based in emission order"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// EveryLine descends into the case subject
+// ---------------------------------------------------------------------------
+
+/// OTP's munge_expr munges the case subject before the clauses
+/// (sys_coverage.erl:528-537). A body-bearing construct inside the
+/// subject must get line sites through the EveryLine walk.
+#[test]
+fn every_line_descends_into_case_subject() {
+    // f() -> case (case Y of y1 -> y2 end) of a -> b end.
+    // inner case@2, its arm body@2 (same line, different sequence).
+    // Give the inner arm body a distinct line so its bump can only come
+    // from descending into the subject.
+    let inner_case = Expr::Case {
+        subject: Box::new(Expr::Var {
+            name: "Y".parse::<Atom>().unwrap(),
+            anno: Anno::new(2),
+        }),
+        clauses: vec![Clause {
+            patterns: vec![Expr::Atom {
+                value: "y1".parse::<Atom>().unwrap(),
+                anno: Anno::new(4),
+            }],
+            guards: vec![],
+            body: vec![Expr::Atom {
+                value: "y2".parse::<Atom>().unwrap(),
+                anno: Anno::new(5),
+            }],
+            anno: Anno::new(4),
+        }],
+        anno: Anno::new(2),
+    };
+    let outer_case = Expr::Case {
+        subject: Box::new(inner_case),
+        clauses: vec![Clause {
+            patterns: vec![Expr::Atom {
+                value: "a".parse::<Atom>().unwrap(),
+                anno: Anno::new(3),
+            }],
+            guards: vec![],
+            body: vec![Expr::Atom {
+                value: "b".parse::<Atom>().unwrap(),
+                anno: Anno::new(3),
+            }],
+            anno: Anno::new(3),
+        }],
+        anno: Anno::new(2),
+    };
+    let module = single_body_module(1, vec![outer_case]);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    let lines: Vec<u32> = seen.iter().map(|(_, l)| *l).collect();
+    assert!(
+        lines.contains(&5),
+        "the inner case arm body inside the case subject must get a line-5 bump: {seen:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// EveryLine descends into ordinary expression carriers
+// ---------------------------------------------------------------------------
+
+/// OTP's munge_expr descends into the evaluated children of `match`,
+/// `tuple`, `cons`, maps, records, operators, calls, and bitstring
+/// elements (sys_coverage.erl:457-515). Body-bearing constructs nested
+/// inside those carriers must get line sites.
+#[test]
+fn every_line_descends_into_expression_carriers() {
+    // f() ->
+    //   { case Y of y1 -> y2 end,            % inner arm body line 5
+    //     (begin Z end) = case W of w -> x end },  % match RHS arm body line 8
+    let inner_case_y = Expr::Case {
+        subject: Box::new(Expr::Var {
+            name: "Y".parse::<Atom>().unwrap(),
+            anno: Anno::new(2),
+        }),
+        clauses: vec![Clause {
+            patterns: vec![Expr::Atom {
+                value: "y1".parse::<Atom>().unwrap(),
+                anno: Anno::new(4),
+            }],
+            guards: vec![],
+            body: vec![Expr::Atom {
+                value: "y2".parse::<Atom>().unwrap(),
+                anno: Anno::new(5),
+            }],
+            anno: Anno::new(4),
+        }],
+        anno: Anno::new(2),
+    };
+    let inner_case_w = Expr::Case {
+        subject: Box::new(Expr::Var {
+            name: "W".parse::<Atom>().unwrap(),
+            anno: Anno::new(6),
+        }),
+        clauses: vec![Clause {
+            patterns: vec![Expr::Atom {
+                value: "w".parse::<Atom>().unwrap(),
+                anno: Anno::new(7),
+            }],
+            guards: vec![],
+            body: vec![Expr::Atom {
+                value: "x".parse::<Atom>().unwrap(),
+                anno: Anno::new(8),
+            }],
+            anno: Anno::new(7),
+        }],
+        anno: Anno::new(6),
+    };
+    let tuple = Expr::Tuple {
+        elements: vec![
+            inner_case_y,
+            Expr::Match {
+                pattern: Box::new(Expr::Block {
+                    body: vec![Expr::Var {
+                        name: "Z".parse::<Atom>().unwrap(),
+                        anno: Anno::new(3),
+                    }],
+                    anno: Anno::new(3),
+                }),
+                expr: Box::new(inner_case_w),
+                anno: Anno::new(6),
+            },
+        ],
+        anno: Anno::new(2),
+    };
+    let module = single_body_module(1, vec![tuple]);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    let lines: Vec<u32> = seen.iter().map(|(_, l)| *l).collect();
+    assert!(
+        lines.contains(&5),
+        "the case arm body inside the tuple element must get a line-5 bump: {seen:?}"
+    );
+    assert!(
+        lines.contains(&8),
+        "the case arm body inside the match RHS must get a line-8 bump: {seen:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// EveryBranch keeps try `of` and `catch` arm families distinct
+// ---------------------------------------------------------------------------
+
+/// A `try` node carries two independent arm families. The `catch` arms
+/// must report their own [`BranchKind`] so readers can distinguish a
+/// catch arm from an `of` arm of the same node when `(node_line, index,
+/// total)` would otherwise repeat.
+#[test]
+fn every_branch_try_of_and_catch_arm_kinds_differ() {
+    // f() ->
+    //   try ok of        % try@2, of arm body@3
+    //     X -> X
+    //   catch _:_ -> err end.   % catch arm body@5
+    let kinds: Arc<std::sync::Mutex<Vec<Option<BranchKind>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kinds_clone = Arc::clone(&kinds);
+    let bump = BumpCall {
+        module: "t".parse::<Atom>().unwrap(),
+        function: "bump".parse::<Atom>().unwrap(),
+        args_template: BumpArgsTemplate::Custom(Arc::new(move |ctx: &InstrumentContext| {
+            kinds_clone.lock().unwrap().push(ctx.branch_kind);
+            vec![]
+        })),
+    };
+    let try_expr = Expr::Try {
+        body: vec![Expr::Atom {
+            value: "ok".parse::<Atom>().unwrap(),
+            anno: Anno::new(2),
+        }],
+        of_clauses: vec![Clause {
+            patterns: vec![Expr::Var {
+                name: "X".parse::<Atom>().unwrap(),
+                anno: Anno::new(3),
+            }],
+            guards: vec![],
+            body: vec![Expr::Var {
+                name: "X".parse::<Atom>().unwrap(),
+                anno: Anno::new(3),
+            }],
+            anno: Anno::new(3),
+        }],
+        catch_clauses: vec![Clause {
+            patterns: vec![
+                Expr::Var {
+                    name: "_".parse::<Atom>().unwrap(),
+                    anno: Anno::new(5),
+                },
+                Expr::Var {
+                    name: "_".parse::<Atom>().unwrap(),
+                    anno: Anno::new(5),
+                },
+            ],
+            guards: vec![],
+            body: vec![Expr::Atom {
+                value: "err".parse::<Atom>().unwrap(),
+                anno: Anno::new(5),
+            }],
+            anno: Anno::new(5),
+        }],
+        after_body: vec![],
+        anno: Anno::new(2),
+    };
+    let module = single_body_module(1, vec![try_expr]);
+
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryBranch],
+    };
+    pass.run(module).unwrap();
+
+    let seen = kinds.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().filter(|k| **k == Some(BranchKind::Try)).count(),
+        1,
+        "exactly one `of` arm site, got {seen:?}"
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|k| **k == Some(BranchKind::TryCatch))
+            .count(),
+        1,
+        "exactly one catch arm site with its own kind, got {seen:?}"
+    );
 }
