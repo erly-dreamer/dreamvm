@@ -196,9 +196,15 @@ fn parse_heap_pointer_term(input: &str) -> Option<(TermValue, &str)> {
     Some((TermValue::HeapPointer(addr), &rest[end..]))
 }
 
+/// Parse an information string (`S...`): the rest of the line.
+///
+/// Only the terminal blanks of the info-string grammar are stripped
+/// -- space, carriage return, linefeed, and tab, matching Observer's
+/// `skip_blanks` (`lib/observer/src/crashdump_viewer.erl`). Other
+/// Unicode whitespace is content and is preserved.
 fn parse_info_string_term(input: &str) -> Option<(TermValue, &str)> {
     let rest = &input[1..];
-    let trimmed = rest.trim_end();
+    let trimmed = rest.trim_end_matches([' ', '\r', '\n', '\t']);
     Some((TermValue::InfoString(trimmed.to_string()), ""))
 }
 
@@ -417,6 +423,21 @@ mod tests {
             TermValue::InfoString("the rest of this line".to_string())
         );
         assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn inline_info_string_strips_only_the_grammar_blanks() {
+        // Observer's `skip_blanks` strips terminal space, CR, LF, and
+        // tab only. Other Unicode whitespace is content.
+        let (t, _) = parse_inline_term("Sreturn addr (mod:fn/1) \r\n\t").unwrap();
+        assert_eq!(
+            t,
+            TermValue::InfoString("return addr (mod:fn/1)".to_string())
+        );
+        let (t, _) = parse_inline_term("Strailing\u{00a0}").unwrap();
+        assert_eq!(t, TermValue::InfoString("trailing\u{00a0}".to_string()));
+        let (t, _) = parse_inline_term("Strailing \u{000b}").unwrap();
+        assert_eq!(t, TermValue::InfoString("trailing \u{000b}".to_string()));
     }
 
     #[test]
