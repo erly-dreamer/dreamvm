@@ -405,7 +405,7 @@ fn prepared_budget_is_exact_for_negotiated_frame_shape() {
     };
     let sender = Connection::establish(DFlags::default(), 1, 1);
     let budget = sender
-        .prepared_send_term_budget(&from, &target, true)
+        .prepared_send_term_budget(&from, &target)
         .expect("negotiated traced send has a budget");
     let token_len = 17;
     let message_len = 50;
@@ -434,7 +434,7 @@ fn prepared_registered_budget_is_exact_for_negotiated_frame_shape() {
     };
     let sender = Connection::establish(DFlags::default(), 1, 1);
     let budget = sender
-        .prepared_send_term_budget(&from, &target, true)
+        .prepared_send_term_budget(&from, &target)
         .expect("negotiated registered send has a budget");
     let token_len = 17;
     let message_len = 50;
@@ -1024,4 +1024,13 @@ fn trace_token_removal_refuses_after_any_prefix_byte_is_written() {
     assert!(frame.take_trace_token_before_write().is_none());
     assert_eq!(frame_bytes(&frame), original);
     assert_eq!(frame.remaining_len(), remaining);
+    // The borrowed view above and the mutable write cursor must agree on the
+    // same remaining bytes: drain the frame through the cursor and compare.
+    let mut written = Vec::with_capacity(remaining);
+    while !frame.is_empty() {
+        let front = frame.front_chunk().to_vec();
+        frame.advance_front(front.len());
+        written.extend_from_slice(&front);
+    }
+    assert_eq!(written, original);
 }

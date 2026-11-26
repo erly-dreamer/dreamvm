@@ -344,21 +344,28 @@ pub enum PreparedDistSendTarget {
     Pid {
         /// Remote process identifier.
         pid: Pid,
-        /// EEP-76 priority-send request.
+        /// EEP-76 priority-send request. Honored only when the peer
+        /// negotiated `altact_sig`; without that capability the send follows
+        /// the ordinary route for this target.
         priority: bool,
     },
     /// A registered process name on the selected peer connection.
     RegName {
         /// Registered process name.
         name: Atom,
-        /// EEP-76 priority-send request.
+        /// EEP-76 priority-send request. Honored only when the peer
+        /// negotiated `altact_sig`; without that capability the send follows
+        /// the ordinary route for this target.
         priority: bool,
     },
     /// A remote process alias.
     Alias {
         /// Remote process alias.
         alias: Ref,
-        /// EEP-76 priority-send request.
+        /// EEP-76 priority-send request. Honored only when the peer
+        /// negotiated `altact_sig` (and the alias form is used at all only
+        /// under that capability or `alias`); without it the send follows the
+        /// ordinary route for this target.
         priority: bool,
     },
 }
@@ -369,12 +376,14 @@ fn max_prepared_body_len() -> usize {
 
 /// Compute the exact combined ETF token-plus-payload budget for one prepared
 /// send under a negotiated connection and the distribution protocol body limit.
+///
+/// The scalar control prefix width is independent of the trace token; the
+/// token's own encoded length is budgeted by the caller alongside this value.
 #[doc(hidden)]
 pub fn prepared_dist_send_term_budget(
     flags: DFlags,
     from: &Pid,
     target: &PreparedDistSendTarget,
-    traced: bool,
 ) -> Result<usize, PreparedDistSendFailureKind> {
     if matches!(target, PreparedDistSendTarget::Alias { .. })
         && !flags.contains(DFlag::AltactSig)
@@ -388,7 +397,7 @@ pub fn prepared_dist_send_term_budget(
         flags.contains(DFlag::DistHdrAtomCache) || flags.contains(DFlag::Fragments);
     let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
     let payload_version_len = usize::from(!has_dist_header);
-    let control_len = control_prefix_len_parts(flags, from, target, traced);
+    let control_len = control_prefix_len_parts(flags, from, target);
     let body_budget = max_prepared_body_len()
         .checked_sub(dist_prefix_len + control_len + payload_version_len)
         .ok_or(PreparedDistSendFailureKind::FrameTooLarge)?;
@@ -827,28 +836,71 @@ impl PreparedDistFrame {
         self.remaining == 0
     }
 
-    /// Borrow the current front segment.
-    pub fn front_chunk(&self) -> &[u8] {
+    /// The retained multi-segment term that owns `phase`'s wire segments.
+    ///
+    /// The prefix, payload version, and done phases carry no retained term.
+    fn phase_term(&self, phase: PreparedFramePhase) -> Option<&PreencodedEtfTerm> {
+        match phase {
+            PreparedFramePhase::ControlTail => Some(
+                self.control_tail
+                    .as_ref()
+                    .expect("control-tail phase has term"),
+            ),
+            PreparedFramePhase::TraceToken => Some(
+                self.trace_token
+                    .as_ref()
+                    .expect("trace-token phase has token"),
+            ),
+            PreparedFramePhase::Payload => {
+                Some(self.message.as_ref().expect("payload phase has message"))
+            }
+            PreparedFramePhase::Prefix
+            | PreparedFramePhase::PayloadVersion
+            | PreparedFramePhase::Done => None,
+        }
+    }
+
+    /// The first present phase after `from` in wire order; `Done` when `from`
+    /// is `Done` or no later segment exists. Both the mutable write cursor
+    /// and the borrowed iterator derive their transitions from this owner.
+    fn phase_after(&self, from: PreparedFramePhase) -> PreparedFramePhase {
+        if from == PreparedFramePhase::Done {
+            return PreparedFramePhase::Done;
+        }
+        let present = [
+            (PreparedFramePhase::ControlTail, self.control_tail.is_some()),
+            (PreparedFramePhase::TraceToken, self.trace_token.is_some()),
+            (PreparedFramePhase::PayloadVersion, self.payload_version),
+            (PreparedFramePhase::Payload, self.message.is_some()),
+        ];
+        let start = present
+            .iter()
+            .position(|(phase, _)| *phase == from)
+            .map_or(0, |index| index + 1);
+        present[start..]
+            .iter()
+            .find(|(_, present)| *present)
+            .map_or(PreparedFramePhase::Done, |(phase, _)| *phase)
+    }
+
+    /// Borrow the current phase's full segment, ignoring the write offset.
+    fn current_segment(&self) -> &[u8] {
         match self.phase {
-            PreparedFramePhase::Prefix => &self.prefix[self.chunk_offset..],
-            PreparedFramePhase::ControlTail => &self
-                .control_tail
-                .as_ref()
-                .expect("control-tail phase has term")
-                .segment(self.chunk_index)[self.chunk_offset..],
-            PreparedFramePhase::TraceToken => &self
-                .trace_token
-                .as_ref()
-                .expect("trace-token phase has token")
-                .segment(self.chunk_index)[self.chunk_offset..],
+            PreparedFramePhase::Prefix => &self.prefix,
+            PreparedFramePhase::ControlTail
+            | PreparedFramePhase::TraceToken
+            | PreparedFramePhase::Payload => self
+                .phase_term(self.phase)
+                .expect("segment phase carries its term")
+                .segment(self.chunk_index),
             PreparedFramePhase::PayloadVersion => &[ETF_VERSION],
-            PreparedFramePhase::Payload => &self
-                .message
-                .as_ref()
-                .expect("payload phase has message")
-                .segment(self.chunk_index)[self.chunk_offset..],
             PreparedFramePhase::Done => &[],
         }
+    }
+
+    /// Borrow the current front segment.
+    pub fn front_chunk(&self) -> &[u8] {
+        &self.current_segment()[self.chunk_offset..]
     }
 
     /// Advance within the current front segment after a successful write.
@@ -858,114 +910,27 @@ impl PreparedDistFrame {
     /// Panics when `written` exceeds [`Self::front_chunk`]. Runtime adapters
     /// pass exactly the byte count returned by their write operation.
     pub fn advance_front(&mut self, written: usize) {
-        assert!(written <= self.front_chunk().len());
+        let segment_len = self.current_segment().len();
+        assert!(written <= segment_len - self.chunk_offset);
         self.remaining -= written;
         self.chunk_offset += written;
-        if self.chunk_offset != self.current_segment_len() {
+        if self.chunk_offset != segment_len {
             return;
         }
         self.chunk_offset = 0;
-        match self.phase {
-            PreparedFramePhase::Prefix => {
-                self.phase = if self.control_tail.is_some() {
-                    PreparedFramePhase::ControlTail
-                } else if self.trace_token.is_some() {
-                    PreparedFramePhase::TraceToken
-                } else if self.payload_version {
-                    PreparedFramePhase::PayloadVersion
-                } else if self.message.is_some() {
-                    PreparedFramePhase::Payload
-                } else {
-                    PreparedFramePhase::Done
-                };
+        let finished = self.phase;
+        if let Some(term) = self.phase_term(finished) {
+            // Multi-segment term: step its cursor per segment; the phase
+            // itself advances only when the term's last segment completes.
+            let term_len = term.segment_count();
+            self.chunk_index += 1;
+            if self.chunk_index != term_len {
+                return;
             }
-            PreparedFramePhase::ControlTail => {
-                self.chunk_index += 1;
-                let tail_len = self
-                    .control_tail
-                    .as_ref()
-                    .expect("control-tail phase has term")
-                    .segment_count();
-                if self.chunk_index == tail_len {
-                    self.chunk_index = 0;
-                    self.phase = if self.trace_token.is_some() {
-                        PreparedFramePhase::TraceToken
-                    } else if self.payload_version {
-                        PreparedFramePhase::PayloadVersion
-                    } else if self.message.is_some() {
-                        PreparedFramePhase::Payload
-                    } else {
-                        PreparedFramePhase::Done
-                    };
-                }
-            }
-            PreparedFramePhase::TraceToken => {
-                self.chunk_index += 1;
-                let token_len = self
-                    .trace_token
-                    .as_ref()
-                    .expect("trace-token phase has token")
-                    .segment_count();
-                if self.chunk_index == token_len {
-                    self.chunk_index = 0;
-                    self.phase = if self.payload_version {
-                        PreparedFramePhase::PayloadVersion
-                    } else if self.message.is_some() {
-                        PreparedFramePhase::Payload
-                    } else {
-                        PreparedFramePhase::Done
-                    };
-                }
-            }
-            PreparedFramePhase::PayloadVersion => {
-                self.phase = if self.message.is_some() {
-                    PreparedFramePhase::Payload
-                } else {
-                    PreparedFramePhase::Done
-                };
-            }
-            PreparedFramePhase::Payload => {
-                self.chunk_index += 1;
-                if self.chunk_index
-                    == self
-                        .message
-                        .as_ref()
-                        .expect("payload phase has message")
-                        .segment_count()
-                {
-                    self.chunk_index = 0;
-                    self.phase = PreparedFramePhase::Done;
-                }
-            }
-            PreparedFramePhase::Done => {}
+            self.chunk_index = 0;
         }
+        self.phase = self.phase_after(finished);
         debug_assert_eq!(self.remaining == 0, self.phase == PreparedFramePhase::Done);
-    }
-
-    fn current_segment_len(&self) -> usize {
-        match self.phase {
-            PreparedFramePhase::Prefix => self.prefix.len(),
-            PreparedFramePhase::ControlTail => self
-                .control_tail
-                .as_ref()
-                .expect("control-tail phase has term")
-                .segment(self.chunk_index)
-                .len(),
-            PreparedFramePhase::TraceToken => self
-                .trace_token
-                .as_ref()
-                .expect("trace-token phase has token")
-                .segment(self.chunk_index)
-                .len(),
-            PreparedFramePhase::PayloadVersion => 1,
-            PreparedFramePhase::Payload => self
-                .message
-                .as_ref()
-                .expect("payload phase has message")
-                .segment(self.chunk_index)
-                .len(),
-            PreparedFramePhase::Done => 0,
-        }
     }
 
     /// Iterate over the remaining wire segments without flattening them.
@@ -992,91 +957,36 @@ impl<'a> Iterator for PreparedDistFrameChunks<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.phase {
+        let finished = self.phase;
+        let chunk = match finished {
+            PreparedFramePhase::Done => return None,
             PreparedFramePhase::Prefix => {
                 let offset = std::mem::take(&mut self.chunk_offset);
-                self.phase = if self.frame.control_tail.is_some() {
-                    PreparedFramePhase::ControlTail
-                } else if self.frame.trace_token.is_some() {
-                    PreparedFramePhase::TraceToken
-                } else if self.frame.payload_version {
-                    PreparedFramePhase::PayloadVersion
-                } else if self.frame.message.is_some() {
-                    PreparedFramePhase::Payload
-                } else {
-                    PreparedFramePhase::Done
-                };
-                Some(&self.frame.prefix[offset..])
+                &self.frame.prefix[offset..]
             }
-            PreparedFramePhase::ControlTail => {
-                let tail = self
+            PreparedFramePhase::ControlTail
+            | PreparedFramePhase::TraceToken
+            | PreparedFramePhase::Payload => {
+                let term = self
                     .frame
-                    .control_tail
-                    .as_ref()
-                    .expect("control-tail iterator phase has term");
-                let chunk = &tail.segment(self.chunk_index)[self.chunk_offset..];
+                    .phase_term(finished)
+                    .expect("segment phase carries its term");
+                let chunk = &term.segment(self.chunk_index)[self.chunk_offset..];
                 self.chunk_index += 1;
                 self.chunk_offset = 0;
-                if self.chunk_index == tail.segment_count() {
-                    self.chunk_index = 0;
-                    self.phase = if self.frame.trace_token.is_some() {
-                        PreparedFramePhase::TraceToken
-                    } else if self.frame.payload_version {
-                        PreparedFramePhase::PayloadVersion
-                    } else if self.frame.message.is_some() {
-                        PreparedFramePhase::Payload
-                    } else {
-                        PreparedFramePhase::Done
-                    };
+                if self.chunk_index != term.segment_count() {
+                    return Some(chunk);
                 }
-                Some(chunk)
-            }
-            PreparedFramePhase::TraceToken => {
-                let token = self
-                    .frame
-                    .trace_token
-                    .as_ref()
-                    .expect("trace-token iterator phase has token");
-                let chunk = &token.segment(self.chunk_index)[self.chunk_offset..];
-                self.chunk_index += 1;
-                self.chunk_offset = 0;
-                if self.chunk_index == token.segment_count() {
-                    self.chunk_index = 0;
-                    self.phase = if self.frame.payload_version {
-                        PreparedFramePhase::PayloadVersion
-                    } else if self.frame.message.is_some() {
-                        PreparedFramePhase::Payload
-                    } else {
-                        PreparedFramePhase::Done
-                    };
-                }
-                Some(chunk)
+                self.chunk_index = 0;
+                chunk
             }
             PreparedFramePhase::PayloadVersion => {
                 self.chunk_offset = 0;
-                self.phase = if self.frame.message.is_some() {
-                    PreparedFramePhase::Payload
-                } else {
-                    PreparedFramePhase::Done
-                };
-                Some(&[ETF_VERSION])
+                &[ETF_VERSION]
             }
-            PreparedFramePhase::Payload => {
-                let message = self
-                    .frame
-                    .message
-                    .as_ref()
-                    .expect("payload iterator phase has message");
-                let chunk = &message.segment(self.chunk_index)[self.chunk_offset..];
-                self.chunk_index += 1;
-                self.chunk_offset = 0;
-                if self.chunk_index == message.segment_count() {
-                    self.phase = PreparedFramePhase::Done;
-                }
-                Some(chunk)
-            }
-            PreparedFramePhase::Done => None,
-        }
+        };
+        self.phase = self.frame.phase_after(finished);
+        Some(chunk)
     }
 }
 
@@ -1362,17 +1272,11 @@ fn write_spawn_control_prefix(request: &PreparedDistSpawnRequest, out: &mut Vec<
 }
 
 fn control_prefix_len(flags: DFlags, send: &PreparedDistSend) -> usize {
-    control_prefix_len_parts(flags, &send.from, &send.target, send.trace_token.is_some())
+    control_prefix_len_parts(flags, &send.from, &send.target)
 }
 
-fn control_prefix_len_parts(
-    flags: DFlags,
-    from: &Pid,
-    target: &PreparedDistSendTarget,
-    traced: bool,
-) -> usize {
+fn control_prefix_len_parts(flags: DFlags, from: &Pid, target: &PreparedDistSendTarget) -> usize {
     let tuple_and_op = 2 + 2;
-    let _ = traced;
     match target {
         PreparedDistSendTarget::Pid {
             pid: to,

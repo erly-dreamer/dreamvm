@@ -525,14 +525,16 @@ impl Connection {
 
     /// Compute the exact combined ETF token-plus-payload allowance for one
     /// prepared send under this negotiated connection.
+    ///
+    /// The scalar control prefix width is independent of the trace token; the
+    /// token's own encoded length is budgeted by the caller alongside this value.
     #[doc(hidden)]
     pub fn prepared_send_term_budget(
         &self,
         from: &crate::Pid,
         target: &crate::PreparedDistSendTarget,
-        traced: bool,
     ) -> Result<usize, crate::PreparedDistSendFailureKind> {
-        crate::prepared::prepared_dist_send_term_budget(self.negotiated_flags, from, target, traced)
+        crate::prepared::prepared_dist_send_term_budget(self.negotiated_flags, from, target)
     }
 
     /// Compute the exact combined ETF options, token, and arguments allowance for one

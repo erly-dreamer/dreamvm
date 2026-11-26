@@ -301,13 +301,12 @@ impl TlsDistState {
         &self,
         from: &erly_symbols::Pid,
         target: &crate::PreparedDistSendTarget,
-        traced: bool,
     ) -> Result<usize, crate::PreparedDistSendFailureKind> {
         let connection = self
             .connection
             .as_ref()
             .ok_or(crate::PreparedDistSendFailureKind::ConnectionClosed)?;
-        connection.prepared_send_term_budget(from, target, traced)
+        connection.prepared_send_term_budget(from, target)
     }
 
     #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
@@ -962,9 +961,8 @@ where
         &self,
         from: &erly_symbols::Pid,
         target: &crate::PreparedDistSendTarget,
-        traced: bool,
     ) -> Result<usize, crate::PreparedDistSendFailureKind> {
-        self.state.prepared_send_term_budget(from, target, traced)
+        self.state.prepared_send_term_budget(from, target)
     }
 
     /// Compute the exact options, token, and arguments allowance for one prepared

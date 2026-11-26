@@ -334,9 +334,8 @@ where
         &self,
         from: &erly_symbols::Pid,
         target: &crate::PreparedDistSendTarget,
-        traced: bool,
     ) -> Result<usize, crate::PreparedDistSendFailureKind> {
-        self.state.prepared_send_term_budget(from, target, traced)
+        self.state.prepared_send_term_budget(from, target)
     }
 
     /// Compute the exact options, token, and arguments allowance for one prepared
