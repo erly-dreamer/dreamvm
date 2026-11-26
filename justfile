@@ -47,6 +47,11 @@
 # `just native-boundary-bench` -- release-profile codec and process-home
 #                     measurements through the public Rust facade.
 
+# Export recipe parameters (PKG, SEL, SUITE, JOBS, ONLY, test, filter) as
+# environment variables so recipe lines can quote them (see `"$PKG"` below)
+# instead of interpolating raw caller text into shell source.
+set export
+
 # Tests assemble sizeable runtimes and exercise external BEAM tools. Keep their
 # temporary files beside the current worktree's on-disk Cargo target: /tmp is a
 # RAM-backed tmpfs on development hosts, so leaked or interrupted test scratch
@@ -121,11 +126,11 @@ integrity-core: _guard-cargo-target
 # are minutes long and rebuild native crates, so chasing one failure should not
 # mean re-running everything.
 ecosystem PKG="" SEL="": _guard-cargo-target
-    cargo xtask ecosystem run {{PKG}} {{SEL}}
+    cargo xtask ecosystem run {{ if PKG != "" { "\"$PKG\"" } else { "" } }} {{ if SEL != "" { "\"$SEL\"" } else { "" } }}
 
 # List the ecosystem packages; with PKG, list what a selector can name inside it.
-ecosystem-list PKG="":
-    cargo xtask ecosystem list {{PKG}}
+ecosystem-list PKG="": _guard-cargo-target
+    cargo xtask ecosystem list {{ if PKG != "" { "\"$PKG\"" } else { "" } }}
 
 # Verify EVERY committed baseline, several at a time.
 #
@@ -134,23 +139,23 @@ ecosystem-list PKG="":
 # half the cores, capped -- headroom on purpose, because timetrap-marginal
 # suites are decided by load rather than by cores.
 corpus-all JOBS="" ONLY="": _guard-cargo-target
-    cargo xtask corpus-run-all {{ if JOBS != "" { "--jobs " + JOBS } else { "" } }} {{ if ONLY != "" { "--only " + ONLY } else { "" } }}
+    cargo xtask corpus-run-all {{ if JOBS != "" { "--jobs \"$JOBS\"" } else { "" } }} {{ if ONLY != "" { "--only \"$ONLY\"" } else { "" } }}
 
 # Record a baseline for every corpus suite that has none, several at a time.
 corpus-harvest JOBS="" ONLY="": _guard-cargo-target
-    cargo xtask corpus-regen-all {{ if JOBS != "" { "--jobs " + JOBS } else { "" } }} {{ if ONLY != "" { "--only " + ONLY } else { "" } }}
+    cargo xtask corpus-regen-all {{ if JOBS != "" { "--jobs \"$JOBS\"" } else { "" } }} {{ if ONLY != "" { "--only \"$ONLY\"" } else { "" } }}
 
 # Re-record EVERY baseline, not only the missing ones. For a change that moves
 # the oracle rather than DREAM -- a harness repair, an OTP pin bump -- where
 # `corpus-all` compares only DREAM's column and cannot see C BEAM's move.
 corpus-rerecord JOBS="" ONLY="": _guard-cargo-target
-    cargo xtask corpus-regen-all --rerecord {{ if JOBS != "" { "--jobs " + JOBS } else { "" } }} {{ if ONLY != "" { "--only " + ONLY } else { "" } }}
+    cargo xtask corpus-regen-all --rerecord {{ if JOBS != "" { "--jobs \"$JOBS\"" } else { "" } }} {{ if ONLY != "" { "--only \"$ONLY\"" } else { "" } }}
 
 corpus SUITE="lists_SUITE": _guard-cargo-target
-    cargo xtask corpus run {{SUITE}}
+    cargo xtask corpus run {{ if SUITE != "" { "\"$SUITE\"" } else { "" } }}
 
 corpus-regen SUITE="lists_SUITE": _guard-cargo-target
-    cargo xtask corpus regen {{SUITE}}
+    cargo xtask corpus regen {{ if SUITE != "" { "\"$SUITE\"" } else { "" } }}
 
 # Integrated candidate gate. Keep this list in sync with xtask preflight.
 #
@@ -396,12 +401,12 @@ _acceptance-dev-runtime: _guard-cargo-target
 # Example:
 #   just acceptance-test phoenix_features
 acceptance-test test filter="": _acceptance-runtime
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "{{ test }}" "{{ filter }}" -- --test-threads=1 --nocapture
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "$test" {{ if filter != "" { "\"$filter\"" } else { "" } }} -- --test-threads=1 --nocapture
 
 # Run one Phoenix test against loose Mix output for a shorter Elixir source
 # edit loop. Release acceptance uses `acceptance-test` and the embedded bundle.
 acceptance-test-dev test filter="": _acceptance-dev-runtime
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=filesystem DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "{{ test }}" "{{ filter }}" -- --test-threads=1 --nocapture
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=filesystem DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "$test" {{ if filter != "" { "\"$filter\"" } else { "" } }} -- --test-threads=1 --nocapture
 
 acceptance: _acceptance-runtime _acceptance-dev-runtime
     DREAM_ACCEPTANCE_STRICT=1 bash scripts/strict-test.sh just _acceptance-suite
@@ -481,27 +486,32 @@ _acceptance-suite:
 # pure message-passing). Needs `rustup component add llvm-tools` (the
 # version-matched llvm-profdata; the system one may be a different LLVM).
 # ~10 min (two full release builds + training runs). The final binary is
-# `target/release/dreamvm`.
+# `<cargo target-dir>/release/dreamvm`, resolved through the same lookup as
+# the other recipes so relocated per-worktree targets work.
 release-pgo: _guard-cargo-target
     #!/usr/bin/env bash
     set -euo pipefail
-    PROFDIR=$(mktemp -d /tmp/dream-pgo-XXXXXX)
+    PROFDIR=$(mktemp -d "${TMPDIR:-/tmp}/dream-pgo-XXXXXX")
     trap 'rm -rf "$PROFDIR"' EXIT
     SYSROOT=$(rustc --print sysroot)
-    PROFDATA=$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata
-    [ -x "$PROFDATA" ] || { echo "error: llvm-profdata missing -- run: rustup component add llvm-tools" >&2; exit 1; }
+    HOST=$(rustc -vV | sed -n 's/^host: //p')
+    PROFDATA=$SYSROOT/lib/rustlib/$HOST/bin/llvm-profdata
+    [ -x "$PROFDATA" ] || { echo "error: llvm-profdata missing for host $HOST -- run: rustup component add llvm-tools" >&2; exit 1; }
     FIX=crates/dreamvm-test-support/fixtures
+    TARGET_DIR="$(bash scripts/cargo-target-dir.sh)"
     echo "== PGO 1/3: instrumented build =="
-    RUSTFLAGS="-Cprofile-generate=$PROFDIR" cargo build --release -p dreamvm-cli
+    # Encoded flags survive scratch paths containing spaces (RUSTFLAGS would
+    # split on that whitespace).
+    CARGO_ENCODED_RUSTFLAGS="-Cprofile-generate=$PROFDIR" cargo build --release -p dreamvm-cli
     echo "== PGO 2/3: training (the gate-basket shapes) =="
-    B=target/release/dreamvm
-    $B escript scripts/perf-rigs/pingpong.escript 200000 > /dev/null
-    $B escript scripts/perf-rigs/gs_pingpong.escript call_default 100000 > /dev/null
-    $B escript scripts/perf-rigs/parscale.escript 8 3 200000 > /dev/null
-    $B escript scripts/perf-rigs/mscheduler_stress.escript > /dev/null
-    $B run $FIX/fib.beam fib:fib/1 28 > /dev/null
-    $B run $FIX/gc_stress.beam gc_stress:run/2 5000000 0 > /dev/null 2>&1
+    B="$TARGET_DIR/release/dreamvm"
+    "$B" escript scripts/perf-rigs/pingpong.escript 200000 > /dev/null
+    "$B" escript scripts/perf-rigs/gs_pingpong.escript call_default 100000 > /dev/null
+    "$B" escript scripts/perf-rigs/parscale.escript 8 3 200000 > /dev/null
+    "$B" escript scripts/perf-rigs/mscheduler_stress.escript > /dev/null
+    "$B" run "$FIX/fib.beam" fib:fib/1 28 > /dev/null
+    "$B" run "$FIX/gc_stress.beam" gc_stress:run/2 5000000 0 > /dev/null 2>&1
     "$PROFDATA" merge -o "$PROFDIR/merged.profdata" "$PROFDIR"/*.profraw
     echo "== PGO 3/3: optimized build =="
-    RUSTFLAGS="-Cprofile-use=$PROFDIR/merged.profdata" cargo build --release -p dreamvm-cli
-    echo "PGO release built: target/release/dreamvm"
+    CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$PROFDIR/merged.profdata" cargo build --release -p dreamvm-cli
+    echo "PGO release built: $TARGET_DIR/release/dreamvm"
