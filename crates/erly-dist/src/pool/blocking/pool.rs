@@ -219,6 +219,17 @@ impl<A: Adapter + Send + 'static> PeerHandle<A> {
 // Worker state machine
 // ---------------------------------------------------------------------------
 
+/// Initial state for a freshly spawned worker.
+enum WorkerStart {
+    /// Fresh registration: attempt the first connection immediately.
+    Connect,
+    /// Replacement after the previous worker panicked: carry the failure
+    /// history and take the reconnect policy's delay before the first
+    /// attempt, exactly like a policy-driven retry. The payload rides along
+    /// so the worker's snapshots keep the typed panic reason.
+    RetryAfterPanic { failure_count: u64, payload: String },
+}
+
 enum WorkerState {
     Connecting,
     Up {
@@ -656,7 +667,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                 }
             }
         }
-        self.spawn_peer_worker(node, reconnect);
+        self.spawn_peer_worker(node, reconnect, WorkerStart::Connect);
     }
 
     /// Remove a peer from the pool.
@@ -683,7 +694,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         self.peer_order.retain(|n| n != node);
     }
 
-    fn spawn_peer_worker(&mut self, node: NodeName, reconnect: ReconnectPolicy) {
+    fn spawn_peer_worker(&mut self, node: NodeName, reconnect: ReconnectPolicy, start: WorkerStart) {
         let (cmd_tx, cmd_rx) = bounded::<PeerCmd<A>>(64);
         let waker = WakerSlot::new();
         let worker_waker = waker.clone();
@@ -697,6 +708,11 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         let node_for_thread = node.clone();
         self.next_generation += 1;
         let generation = self.next_generation;
+        let initial_failure_count = match start {
+            WorkerStart::Connect => 0,
+            WorkerStart::RetryAfterPanic { failure_count, .. } => failure_count,
+        };
+        let start_for_thread = start;
 
         let worker =
             thread::Builder::new()
@@ -711,9 +727,35 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                     // state that would be unsound to observe. The mutable state
                     // (`failure_count`, `state`) is local to the closure and is
                     // discarded when the closure exits.
+                    let start = start_for_thread;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut state = WorkerState::Connecting;
-                        let mut failure_count: u64 = 0;
+                        // A panic replacement enters through its reconnect
+                        // policy's delay with the previous worker's failure
+                        // history, exactly like a policy-driven retry; a
+                        // fresh registration connects immediately.
+                        let (mut state, mut failure_count) = match start {
+                            WorkerStart::Connect => (WorkerState::Connecting, 0),
+                            WorkerStart::RetryAfterPanic {
+                                failure_count,
+                                payload,
+                            } => {
+                                let state = make_reconnect_state(
+                                    &config,
+                                    1,
+                                    PeerFailure::Down(PeerDownReason::Panicked(payload)),
+                                    Instant::now(),
+                                );
+                                emit_snapshot(
+                                    &event_tx,
+                                    &node_for_thread,
+                                    generation,
+                                    &state,
+                                    failure_count,
+                                    None,
+                                );
+                                (state, failure_count)
+                            }
+                        };
 
                         loop {
                             match state {
@@ -749,9 +791,9 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                                     next_try_at,
                                     ..
                                 } => {
-                                    let sleep_dur =
+                                    let mut sleep_dur =
                                         next_try_at.saturating_duration_since(Instant::now());
-                                    if !sleep_dur.is_zero() {
+                                    while !sleep_dur.is_zero() {
                                         match cmd_rx.recv_timeout(sleep_dur) {
                                             Ok(PeerCmd::Shutdown)
                                             | Err(
@@ -759,9 +801,16 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                                             ) => {
                                                 return;
                                             }
+                                            // A callback arriving during the wait must
+                                            // not pull the retry ahead of its recorded
+                                            // deadline; discard it and keep waiting.
+                                            // Shutdown and channel disconnection stay
+                                            // interruptible.
                                             Ok(PeerCmd::WithAdapter(f)) => drop(f),
                                             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                                         }
+                                        sleep_dur =
+                                            next_try_at.saturating_duration_since(Instant::now());
                                     }
                                     state = do_connect(
                                         &node_for_thread,
@@ -820,7 +869,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             node: node.clone(),
             state: PeerState::Connecting,
             connected_at: None,
-            failure_count: 0,
+            failure_count: initial_failure_count,
         };
 
         if !self.peer_order.contains(&node) {
@@ -894,9 +943,24 @@ impl<A: Adapter + Send + 'static> Pool<A> {
             .map_err(|_| PoolError::PeerExited { node: node.clone() })?;
         handle.wake();
 
-        reply_rx
-            .recv()
-            .map_err(|_| PoolError::PeerExited { node: node.clone() })
+        // Wait for the reply, draining worker events between waits. A worker
+        // that dies without dequeuing the command keeps the queued closure --
+        // and with it this reply's sender -- alive in the channel buffer for
+        // as long as the coordinator side holds `cmd_tx`. Only the Panicked
+        // teardown (which retires the handle) releases it, so a plain
+        // blocking `recv` here would wait forever; the drain performs that
+        // teardown while we wait.
+        loop {
+            match reply_rx.recv_timeout(WORKER_POLL_TIMEOUT) {
+                Ok(r) => return Ok(r),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    return Err(PoolError::PeerExited { node: node.clone() });
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    self.drain_worker_events(Duration::ZERO);
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1262,24 +1326,34 @@ impl<A: Adapter + Send + 'static> Pool<A> {
                     at,
                 });
                 // The worker thread has exited; remove its dead handle and
-                // spawn a fresh worker so the reconnect policy takes effect
-                // (same path as add_peer on a Failed entry). The old channel
-                // is already disconnected; join is a no-op.
-                let reconnect = if let Some(mut handle) = self.peers.remove(&node) {
+                // spawn a fresh worker that carries the failure history and
+                // takes the reconnect policy's delay before its first
+                // attempt (same shape as a policy-driven retry). The old
+                // channel is already disconnected; join is a no-op.
+                let replacement = if let Some(mut handle) = self.peers.remove(&node) {
+                    // The panic is one connection teardown: advance the
+                    // documented per-peer failure generation instead of
+                    // restarting the replacement's count at zero.
+                    let failure_count = handle.snapshot.failure_count.saturating_add(1);
                     if let Some(worker) = handle.worker.take() {
                         // The thread panicked, so join() returns Err -- discard.
                         let _ = worker.join();
                     }
-                    Some(handle.reconnect)
+                    Some((handle.reconnect, failure_count))
                 } else {
                     None
                 };
-                // Spawn a new worker; it will handle the reconnect policy
-                // internally on its first connect attempt.
                 if self.peer_order.contains(&node)
-                    && let Some(reconnect) = reconnect
+                    && let Some((reconnect, failure_count)) = replacement
                 {
-                    self.spawn_peer_worker(node, reconnect);
+                    self.spawn_peer_worker(
+                        node,
+                        reconnect,
+                        WorkerStart::RetryAfterPanic {
+                            failure_count,
+                            payload,
+                        },
+                    );
                 }
             }
             WorkerEvent::SnapshotUpdate {

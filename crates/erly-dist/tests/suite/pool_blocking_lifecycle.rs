@@ -8,6 +8,7 @@
 //! rather than `tick` (which no longer exists). The workers self-drive;
 //! the consumer observes them via `poll_events`.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use erly_dist::pool::blocking::{
     ConnectError, FanOutError, FanOutResult, PeerDownReason, PeerFailure, PeerState, PoolConfig,
     PoolError, PoolEvent, ReconnectPolicy, SkipReason,
 };
+use erly_dist::{Adapter, AdapterWaker, DFlags, DistEvent, DistMessage};
 use erly_symbols::NodeName;
 
 /// How long to wait for a worker to deliver an event.
@@ -72,7 +74,11 @@ fn pool_from_list(
 }
 
 /// Wait until we see at least one matching event, or deadline expires.
-fn wait_for_event<P>(pool: &mut Pool<MockAdapter>, pred: P, budget: Duration) -> Vec<PoolEvent>
+fn wait_for_event<P, A: Adapter + Send + 'static>(
+    pool: &mut Pool<A>,
+    pred: P,
+    budget: Duration,
+) -> Vec<PoolEvent>
 where
     P: Fn(&PoolEvent) -> bool,
 {
@@ -830,6 +836,205 @@ fn worker_panic_emits_peer_down_panicked() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Panic replacement: reconnect deadline and failure history
+// ---------------------------------------------------------------------------
+
+/// One scripted `poll` step for [`ScriptedAdapter`].
+enum ScriptedPoll {
+    /// Sleep, then report a quiet peer.
+    Idle(Duration),
+    /// Sleep, then panic. A panic unwinding out of `poll` is caught by the
+    /// worker's `catch_unwind`, so this is a deterministic connection
+    /// teardown with a `Panicked` reason.
+    ParkThenPanic(Duration),
+}
+
+/// An adapter whose `poll` timeline is scripted per connection generation.
+///
+/// Like [`MockAdapter`], this is an in-process pool-test fixture: it never
+/// touches a socket, and `send` only records.
+struct ScriptedAdapter {
+    script: Arc<Mutex<VecDeque<ScriptedPoll>>>,
+    /// What an exhausted script does: a short idle, so a recovered worker
+    /// idles instead of spinning.
+    default_idle: Duration,
+}
+
+impl ScriptedAdapter {
+    fn new(script: Vec<ScriptedPoll>) -> Self {
+        Self {
+            script: Arc::new(Mutex::new(script.into_iter().collect())),
+            default_idle: Duration::from_millis(10),
+        }
+    }
+
+    /// A recovered-generation adapter: idle forever at test scale.
+    fn recovered() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+#[derive(Clone)]
+struct ScriptedWaker;
+
+impl AdapterWaker for ScriptedWaker {
+    fn wake(&self) {}
+}
+
+#[derive(Debug)]
+struct ScriptedError;
+
+impl std::fmt::Display for ScriptedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("scripted adapter error")
+    }
+}
+
+impl std::error::Error for ScriptedError {}
+
+impl Adapter for ScriptedAdapter {
+    type Error = ScriptedError;
+    type Waker = ScriptedWaker;
+
+    fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, Self::Error> {
+        match self.script.lock().unwrap().pop_front() {
+            Some(ScriptedPoll::Idle(d)) => {
+                std::thread::sleep(d);
+                Ok(vec![])
+            }
+            Some(ScriptedPoll::ParkThenPanic(d)) => {
+                std::thread::sleep(d);
+                panic!("scripted poll panic");
+            }
+            None => {
+                std::thread::sleep(self.default_idle);
+                Ok(vec![])
+            }
+        }
+    }
+
+    fn waker(&self) -> Self::Waker {
+        ScriptedWaker
+    }
+
+    fn negotiated_flags(&self) -> DFlags {
+        DFlags::default()
+    }
+}
+
+/// A panic replacement honors the reconnect policy's delay and carries the
+/// previous worker's failure history.
+///
+/// The first worker's `poll` parks long enough for a second callback to be
+/// queued behind it, then panics: the queued callback is exactly the input
+/// that used to pull the retry ahead of its deadline. The replacement must
+/// start from the panic teardown's failure count, wait the full recorded
+/// delay despite the pending callback, and recover through one failed
+/// attempt.
+#[test]
+fn panic_replacement_waits_for_reconnect_deadline_and_keeps_history() {
+    use std::collections::VecDeque;
+
+    let connect_times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let times_for_connector = Arc::clone(&connect_times);
+
+    let local = mock_local_caller();
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::FixedDelay {
+            delay: Duration::from_millis(400),
+            max_attempts: None,
+        },
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_seed: None,
+    };
+    // Connect queue: the panicking generation, one failing replacement
+    // attempt, then a recovered idle generation.
+    let adapters: Arc<Mutex<VecDeque<Result<ScriptedAdapter, ConnectError>>>> =
+        Arc::new(Mutex::new(
+            [
+                Ok(ScriptedAdapter::new(vec![ScriptedPoll::ParkThenPanic(
+                    Duration::from_millis(250),
+                )])),
+                Err(ConnectError::message("replacement attempt failed")),
+                Ok(ScriptedAdapter::recovered()),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+    let mut pool: Pool<ScriptedAdapter> = Pool::with_connector(config, local, move |_node| {
+        times_for_connector.lock().unwrap().push(Instant::now());
+        adapters
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Ok(ScriptedAdapter::recovered()))
+    });
+
+    let n = node("panic-delay@127.0.0.1");
+    pool.add_peer(n.clone());
+    wait_for_event(&mut pool, is_peer_up, BUDGET);
+
+    // The worker is parked inside its scripted poll. Give a second callback
+    // a wide dispatch window before the scripted panic fires.
+    std::thread::sleep(Duration::from_millis(50));
+    let reply = pool.with_peer(&n, |_adapter, _rpc| 42u32);
+    assert!(
+        matches!(reply, Err(PoolError::PeerExited { .. })),
+        "a callback queued across the panic must be reported as exited; got {reply:?}"
+    );
+
+    // Recovery: the replacement waits the policy delay past the panic, its
+    // first attempt fails, its second succeeds.
+    let events = wait_for_event(&mut pool, is_peer_up, BUDGET);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            PoolEvent::PeerDown {
+                reason: PeerDownReason::Panicked(_),
+                ..
+            }
+        )),
+        "expected the scripted panic as PeerDown(Panicked); got {events:?}"
+    );
+    assert!(events.iter().any(is_peer_up), "expected recovery; got {events:?}");
+
+    let times = connect_times.lock().unwrap().clone();
+    assert!(
+        times.len() >= 3,
+        "expected initial connect, failed and successful replacement attempts; got {times:?}"
+    );
+    let from_initial_to_first_replacement = times[1].saturating_duration_since(times[0]);
+    assert!(
+        from_initial_to_first_replacement
+            >= Duration::from_millis(400) + Duration::from_millis(150),
+        "the replacement's first attempt must wait the recorded delay after the \
+         panic teardown (scripted panic at +250ms, delay 400ms); got \
+         {from_initial_to_first_replacement:?}"
+    );
+
+    let peers = pool.peers();
+    let snap = peers.iter().find(|p| p.node == n).unwrap();
+    assert!(
+        matches!(snap.state, PeerState::Up),
+        "expected recovery to Up; got {:?}",
+        snap.state
+    );
+    assert_eq!(
+        snap.failure_count, 2,
+        "the panic teardown plus the failed replacement attempt must both count \
+         toward the per-peer failure generation"
+    );
+
+    pool.shutdown();
 }
 
 // ---------------------------------------------------------------------------
