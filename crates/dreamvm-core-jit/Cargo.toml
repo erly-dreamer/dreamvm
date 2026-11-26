@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
+repository.workspace = true
 description = "Register-pinned Cranelift JIT compiler, Tier-1 AOT emitter, and W^X / linked-.text native loader"
 
 [features]
@@ -158,6 +159,10 @@ required-features = ["jit", "aot-emit"]
 
 [[test]]
 name = "sandbox_surface_5seams_jit"
+required-features = ["jit"]
+
+[[test]]
+name = "exec_semantics_otp29"
 required-features = ["jit"]
 
 

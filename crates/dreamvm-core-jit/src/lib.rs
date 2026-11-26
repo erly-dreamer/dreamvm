@@ -1,16 +1,19 @@
 #![deny(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! # `dreamvm-core-jit` (Layer 8)
+//! # `dreamvm-core-jit` (Layer 14)
 //!
 //! Composable Cranelift register-pinned Tier-1/Tier-2 JIT compiler, offline `.text` AOT object
 //! emitter, and W^X / linked-`.text` native artifact loader over `dreamvm-core-code`'s
 //! `BytecodeStream`:
-//! - `aot-runtime`: linked native entry, scheduler turn execution, and artifact publication
-//!   without Cranelift, executable mappings, or runtime compilation.
+//! - Base runtime (`helpers`, `runtime`, `safe_aot_entry`, always built and selected via the
+//!   `aot-runtime` marker feature): linked native entry, scheduler turn execution, and artifact
+//!   publication without Cranelift, executable mappings for the linked-entry seam, or runtime
+//!   compilation.
 //! - `jit`: enables `compiler`, `perf_jit` (`perf-<pid>.map` + `jitdump`), and W^X `safe_loader`.
-//! - `aot-emit`: enables `compiler` IR lowering + `aot` (`cranelift-object` cross-target `.o`
-//!   emission with `0` `memmap2` or `cranelift-native` host JIT required).
+//! - `aot-emit`: enables `compiler` IR lowering + `aot` (`cranelift-object` `.o` emission for
+//!   supported `x86` and `arm64` targets with `0` `memmap2` or `cranelift-native` host JIT
+//!   required).
 //!
 //! Compiled modules expose code size and compiler diagnostics. Native invocation stays
 //! in the runtime drivers, which supply the actor and module context. The host MFA

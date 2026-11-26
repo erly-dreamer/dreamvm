@@ -3,15 +3,19 @@
 //! Tier-1 Open-World `.text` AOT Object Compiler (`#![forbid(unsafe_code)]`).
 //!
 //! Lowers a [`CodeModule`] against a deterministic [`FrozenAtomBase`] into a relocatable
-//! native `.o` ELF/Mach-O/COFF object via `cranelift-object` (`ObjectModule`), emitting:
-//! - One 16-byte-aligned `CallConv::SystemV` module dispatcher (`entry_symbol`),
+//! native `.o` ELF/Mach-O/COFF object via `cranelift-object` (`ObjectModule`) for supported
+//! `x86` and `arm64` targets, emitting:
+//! - One 16-byte-aligned module dispatcher (`entry_symbol`) using the target calling convention
+//!   selected by [`target_call_conv`] (`CallConv::AppleAarch64` on Darwin AArch64,
+//!   `CallConv::SystemV` elsewhere),
 //! - All eligible 16-byte-aligned `CallConv::Tail` fast function entries (`func_fast_symbols`)
 //!   connected via linker-resolved colocated PC-relative call relocations,
 //! - Zero hardware traps (beyond Cranelift's guarded integer div/rem annotations) and zero
 //!   stackmaps (`SafeLoaderError::UnexpectedTraps` / `UnexpectedStackMaps`), and
-//! - Zero baked runtime addresses (`SPACE_LITERAL` compounds load from `ctx.root_lits_ptr`
-//!   and closures load `ctx.fun_entry_id` dynamically), preserving 100% open-world OTP
-//!   hot-code reload (`code:load_binary/3` bumps `ModuleEpoch` and invalidates `ExportIC`).
+//! - Zero baked runtime literal-pool or fun-entry addresses (`SPACE_LITERAL` compounds load
+//!   through `ctx.root_lits_ptr` and closures load `ctx.fun_entry_id` dynamically), allowing
+//!   hot-code replacement to swap modules via `ModuleEpoch` and `ExportIC` invalidation without
+//!   relinking AOT code.
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,7 +41,13 @@ use crate::runtime::{JitCompileError, SafeLoaderError};
 /// Target and preemption configuration for offline AOT `.o` object emission.
 #[derive(Clone, Debug)]
 pub struct AotCompileOptions {
-    /// Explicit cross-target triple (`None` selects the host ISA).
+    /// Explicit cross-target triple for a supported `x86` or `arm64` target.
+    ///
+    /// When `None`, selects the host ISA: with `feature = "jit"` enabled, this uses
+    /// `cranelift-native` (inferring host CPU feature flags and mapping lookup failure to
+    /// [`JitCompileError::HostIsaUnavailable`]); with `aot-emit` alone, it looks up
+    /// `Triple::host()` directly with baseline ISA settings (mapping lookup failure to
+    /// [`JitCompileError::CodegenError`]).
     pub target_triple: Option<Triple>,
     /// Whether generated AOT code emits loop/call reduction preemption checks (`true` by default;
     /// `false` for [`dreamvm_core_actor::SlicePreemptionPolicy::Cooperative`]).
@@ -63,7 +73,9 @@ pub struct AotModuleMeta {
     pub module_name: String,
     /// Exact SHA-256 digest of the `.beam` file lowered into this object.
     pub beam_sha256: [u8; 32],
-    /// Exported `CallConv::SystemV` entry symbol (`JitModuleEntryFn`).
+    /// Exported entry symbol (`JitModuleEntryFn`) using the target convention chosen by
+    /// [`target_call_conv`] (`CallConv::AppleAarch64` on Darwin AArch64, `CallConv::SystemV`
+    /// elsewhere).
     pub entry_symbol: String,
     /// Per-function (`0..module.functions.len()`) optional `CallConv::Tail` fast symbols.
     pub func_fast_symbols: Vec<Option<String>>,
@@ -249,6 +261,45 @@ fn define_aligned_aot_function(
         .map_err(|e| JitCompileError::CodegenError(e.to_string()))
 }
 
+fn is_aot_admitted(code_mod: &CodeModule) -> bool {
+    !code_mod.insns.is_empty()
+        && code_mod.insns.len() <= JIT_FUNC_INSN_LIMIT
+        && code_mod.debug_line_sites.is_empty()
+        && code_mod.coverage.is_none()
+}
+
+struct EligibleAotFastFunc {
+    func_idx: usize,
+    symbol_name: String,
+    is_exported: bool,
+}
+
+fn collect_eligible_aot_fast_funcs(code_mod: &CodeModule, stem: &str) -> Vec<EligibleAotFastFunc> {
+    let mut bcall_targets: HashSet<u32> = HashSet::new();
+    for insn in &code_mod.insns {
+        if insn.op_byte() == Opcode::BCall as u8 {
+            bcall_targets.insert(insn.imm_u32());
+        }
+    }
+    let mut out = Vec::new();
+    for (func_idx, fd) in code_mod.functions.iter().enumerate() {
+        let Some((fs, fe)) = code_mod.function_pc_range(func_idx) else {
+            continue;
+        };
+        if is_whole_mod_module_info_or_dead(code_mod, fd, fs, fe, false, &bcall_targets) {
+            continue;
+        }
+        if is_fast_callable_func(code_mod, func_idx) {
+            out.push(EligibleAotFastFunc {
+                func_idx,
+                symbol_name: format!("dreamvm_aot_fast_{stem}_f{func_idx}"),
+                is_exported: code_mod.find_export(fd.fun_atom, fd.arity) == Some(fd.entry_pc),
+            });
+        }
+    }
+    out
+}
+
 /// Whole-program closed-world symbol and pure-leaf index built across a closed `.beam` set
 /// for `--codegen aot-closed`.
 #[derive(Clone, Debug, Default)]
@@ -272,51 +323,34 @@ impl ClosedWorldAotContext {
             if mod_counts.get(&code_mod.name_atom).copied().unwrap_or(0) != 1 {
                 continue;
             }
-            if code_mod.insns.is_empty()
-                || code_mod.insns.len() > JIT_FUNC_INSN_LIMIT
-                || !code_mod.debug_line_sites.is_empty()
-                || code_mod.coverage.is_some()
-            {
+            if !is_aot_admitted(code_mod) {
                 continue;
             }
             let Ok(module_name) = validate_frozen_atoms_coverage(code_mod, frozen_atoms) else {
                 continue;
             };
             let stem = sanitize_symbol_stem(&module_name, &code_mod.raw_sha256);
-            let mut bcall_targets: HashSet<u32> = HashSet::new();
-            for insn in &code_mod.insns {
-                if insn.op_byte() == Opcode::BCall as u8 {
-                    bcall_targets.insert(insn.imm_u32());
-                }
-            }
-            for (func_idx, fd) in code_mod.functions.iter().enumerate() {
-                let Some((fs, fe)) = code_mod.function_pc_range(func_idx) else {
-                    continue;
-                };
-                if is_whole_mod_module_info_or_dead(code_mod, fd, fs, fe, false, &bcall_targets) {
+            for eligible in collect_eligible_aot_fast_funcs(code_mod, &stem) {
+                if !eligible.is_exported {
                     continue;
                 }
-                if code_mod.find_export(fd.fun_atom, fd.arity) != Some(fd.entry_pc) {
-                    continue;
-                }
-                if is_fast_callable_func(code_mod, func_idx) {
-                    let symbol_name = format!("dreamvm_aot_fast_{stem}_f{func_idx}");
-                    let base_clause = detect_pure_base_clause(code_mod, func_idx, frozen_limit);
-                    let pure_leaf = detect_closed_pure_leaf(
-                        code_mod,
-                        func_idx,
-                        frozen_limit,
-                        Some(frozen_atoms),
-                    );
-                    callees.insert(
-                        (code_mod.name_atom, fd.fun_atom, fd.arity),
-                        ClosedCalleeSpec {
-                            symbol_name,
-                            base_clause,
-                            pure_leaf,
-                        },
-                    );
-                }
+                let fd = code_mod.functions[eligible.func_idx];
+                let base_clause =
+                    detect_pure_base_clause(code_mod, eligible.func_idx, frozen_limit);
+                let pure_leaf = detect_closed_pure_leaf(
+                    code_mod,
+                    eligible.func_idx,
+                    frozen_limit,
+                    Some(frozen_atoms),
+                );
+                callees.insert(
+                    (code_mod.name_atom, fd.fun_atom, fd.arity),
+                    ClosedCalleeSpec {
+                        symbol_name: eligible.symbol_name,
+                        base_clause,
+                        pure_leaf,
+                    },
+                );
             }
         }
         Self { callees }
@@ -338,9 +372,13 @@ impl ClosedWorldAotContext {
     }
 }
 
-/// Compiles every admitted module in `modules` as a closed-world set (`--codegen aot-closed`),
-/// emitting linker-resolved `Linkage::Import` direct `call rel32` / `bl` cross-module calls and
-/// inlining `<= 8`-instruction pure leaf callees across module boundaries.
+/// Compiles `modules` as a closed-world set (`--codegen aot-closed`), emitting linker-resolved
+/// `Linkage::Import` direct `call rel32` / `bl` cross-module calls and inlining
+/// `<= 8`-instruction pure leaf callees across module boundaries.
+///
+/// Callers are responsible for filtering inputs: [`ClosedWorldAotContext::from_modules`] indexes
+/// only uniquely named AOT-admitted modules, and this batch submits every module in `modules` to
+/// [`compile_module_aot_object_with_options`] in order, returning immediately on the first error.
 pub fn compile_closed_world_aot_modules(
     modules: &[&CodeModule],
     frozen_atoms: &FrozenAtomBase,
@@ -356,7 +394,10 @@ pub fn compile_closed_world_aot_modules(
     )
 }
 
-/// Compiles every admitted module in `modules` as a closed-world set using explicit [`AotCompileOptions`].
+/// Compiles `modules` as a closed-world set using explicit [`AotCompileOptions`].
+///
+/// Callers supply the admitted module set; every module in `modules` is compiled in order and the
+/// batch stops at the first [`JitCompileError`].
 pub fn compile_closed_world_aot_modules_with_options(
     modules: &[&CodeModule],
     frozen_atoms: &FrozenAtomBase,
@@ -411,11 +452,7 @@ pub fn compile_module_aot_object_with_options(
     closed_world: Option<&ClosedWorldAotContext>,
     options: &AotCompileOptions,
 ) -> Result<AotCompiledObject, JitCompileError> {
-    if code_mod.insns.is_empty()
-        || code_mod.insns.len() > JIT_FUNC_INSN_LIMIT
-        || !code_mod.debug_line_sites.is_empty()
-        || code_mod.coverage.is_some()
-    {
+    if !is_aot_admitted(code_mod) {
         return Err(JitCompileError::NotAdmitted {
             insns: code_mod.insns.len(),
         });
@@ -438,13 +475,6 @@ pub fn compile_module_aot_object_with_options(
     .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
     let mut obj_mod = ObjectModule::new(obj_builder);
 
-    let mut bcall_targets: HashSet<u32> = HashSet::new();
-    for insn in &code_mod.insns {
-        if insn.op_byte() == Opcode::BCall as u8 {
-            bcall_targets.insert(insn.imm_u32());
-        }
-    }
-
     let sig_entry = make_entry_call_sig(entry_call_conv);
     let sig_fast = make_fast_call_sig();
     let entry_symbol = format!("dreamvm_aot_entry_{stem}");
@@ -459,27 +489,20 @@ pub fn compile_module_aot_object_with_options(
     let mut local_export_fast: HashMap<(u32, u8), FuncId> = HashMap::new();
     let mut func_fast_symbols: Vec<Option<String>> = vec![None; code_mod.functions.len()];
 
-    for (func_idx, fd) in code_mod.functions.iter().enumerate() {
-        let Some((fs, fe)) = code_mod.function_pc_range(func_idx) else {
-            continue;
-        };
-        if is_whole_mod_module_info_or_dead(code_mod, fd, fs, fe, false, &bcall_targets) {
-            continue;
+    for eligible in collect_eligible_aot_fast_funcs(code_mod, &stem) {
+        let func_idx = eligible.func_idx;
+        let fd = code_mod.functions[func_idx];
+        let fid = obj_mod
+            .declare_function(&eligible.symbol_name, Linkage::Export, &sig_fast)
+            .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
+        let base_clause = detect_pure_base_clause(code_mod, func_idx, frozen_limit);
+        fast_funcs.push((func_idx, fid));
+        fast_by_entry_pc.insert(fd.entry_pc, (func_idx, fd.arity, base_clause));
+        fast_id_by_entry_pc.insert(fd.entry_pc, (fid, fd.arity, base_clause));
+        if eligible.is_exported {
+            local_export_fast.insert((fd.fun_atom, fd.arity), fid);
         }
-        if is_fast_callable_func(code_mod, func_idx) {
-            let sym = format!("dreamvm_aot_fast_{stem}_f{func_idx}");
-            let fid = obj_mod
-                .declare_function(&sym, Linkage::Export, &sig_fast)
-                .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
-            let base_clause = detect_pure_base_clause(code_mod, func_idx, frozen_limit);
-            fast_funcs.push((func_idx, fid));
-            fast_by_entry_pc.insert(fd.entry_pc, (func_idx, fd.arity, base_clause));
-            fast_id_by_entry_pc.insert(fd.entry_pc, (fid, fd.arity, base_clause));
-            if code_mod.find_export(fd.fun_atom, fd.arity) == Some(fd.entry_pc) {
-                local_export_fast.insert((fd.fun_atom, fd.arity), fid);
-            }
-            func_fast_symbols[func_idx] = Some(sym);
-        }
+        func_fast_symbols[func_idx] = Some(eligible.symbol_name);
     }
 
     type ClosedExtDecl = (
