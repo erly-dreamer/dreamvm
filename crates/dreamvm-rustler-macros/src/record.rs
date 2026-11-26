@@ -39,15 +39,17 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
     };
 
     Ok(quote! {
-        #[allow(non_snake_case)]
-        mod #atoms_module_name {
-            ::rustler::atoms! {
-                atom_tag = #record_tag,
+        const _: () = {
+            #[allow(non_snake_case)]
+            mod #atoms_module_name {
+                ::rustler::atoms! {
+                    atom_tag = #record_tag,
+                }
             }
-        }
 
-        #decoder
-        #encoder
+            #decoder
+            #encoder
+        };
     })
 }
 
@@ -87,8 +89,6 @@ fn gen_decoder(ctx: &Context<'_>, fields: &[&Field], atoms_module_name: &Ident) 
     crate::encode_decode_templates::decoder(
         ctx,
         quote! {
-            use #atoms_module_name::*;
-
             let terms = match ::rustler::types::tuple::get_tuple(term) {
                 Err(_) => {
                     return Err(::rustler::Error::RaiseTerm(Box::new(format!(
@@ -103,7 +103,7 @@ fn gen_decoder(ctx: &Context<'_>, fields: &[&Field], atoms_module_name: &Ident) 
             }
 
             let tag: ::rustler::types::atom::Atom = terms[0].decode()?;
-            if tag != atom_tag() {
+            if tag != #atoms_module_name::atom_tag() {
                 return Err(::rustler::Error::RaiseAtom("invalid_record"));
             }
 
@@ -143,10 +143,9 @@ fn gen_encoder(ctx: &Context<'_>, fields: &[&Field], atoms_module_name: &Ident) 
     crate::encode_decode_templates::encoder(
         ctx,
         quote! {
-            use #atoms_module_name::*;
             use ::rustler::Encoder;
             let fields = [
-                ::rustler::Encoder::encode(&atom_tag(), env),
+                ::rustler::Encoder::encode(&#atoms_module_name::atom_tag(), env),
                 #(#field_encoders),*
             ];
             ::rustler::types::tuple::make_tuple(env, &fields)

@@ -1,0 +1,5 @@
+error: NifTaggedEnum variant `Detail` field `foo_bar` encodes to the same map key `:foo_bar` as `fooBar`
+ --> tests/ui/derive/invalid_tagged_enum_duplicate_field_key.rs:4:27
+  |
+4 |     Detail { fooBar: i64, foo_bar: i64 },
+  |                           ^^^^^^^^^^^^

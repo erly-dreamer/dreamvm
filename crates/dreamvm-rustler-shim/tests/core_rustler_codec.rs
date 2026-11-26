@@ -960,3 +960,208 @@ fn a_registration_after_reload_does_not_own_the_earlier_types_resources() {
         );
     });
 }
+
+// ============================================================================
+// Derive macro binding hygiene & edge shapes
+// ============================================================================
+
+#[test]
+fn derives_isolate_helper_modules_accessors_lifetimes_and_bindings() {
+    #[allow(non_camel_case_types, non_snake_case)]
+    mod fixtures {
+        use rustler::{NifException, NifMap, NifStruct, NifTaggedEnum, NifUnitEnum};
+
+        // Distinct declarations that normalize to the same snake_case name.
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct FooBar {
+            pub fooBar: i64,
+            pub foo_bar: i64,
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct Foo_Bar {
+            pub value: i64,
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct EmptyUnitMap;
+
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct EmptyBracedMap {}
+
+        // Fields whose spellings match the struct/exception metadata names.
+        #[derive(Debug, PartialEq, Eq, NifStruct)]
+        #[module = "Fixture.MetaFields"]
+        pub struct MetaStruct {
+            pub r#struct: i64,
+            pub module: String,
+            pub fooBar: i64,
+            pub foo_bar: i64,
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifException)]
+        #[module = "Fixture.MetaException"]
+        pub struct MetaException {
+            pub r#struct: i64,
+            pub module: String,
+            pub exception: String,
+        }
+
+        // Source lifetimes matching the template default names.
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct CollidingDecodeLifetime<'__rustler_decode_lifetime> {
+            pub text: &'__rustler_decode_lifetime str,
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct CollidingEncodeLifetime<'__rustler_encode_lifetime> {
+            pub text: &'__rustler_encode_lifetime str,
+        }
+
+        // Enum variants/fields sharing normalized names across shapes or shadowing `env`/`map`.
+        #[derive(Debug, PartialEq, Eq, NifUnitEnum)]
+        pub enum SeparateUnitA {
+            Ready,
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifUnitEnum)]
+        pub enum Separate_Unit_A {
+            Ready,
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifTaggedEnum)]
+        pub enum ShadowingNamedFields {
+            Carry {
+                env: i64,
+                map: String,
+                atom_env: bool,
+                atom_carry: i64,
+            },
+            // Distinct variants may reuse the same normalized field key.
+            Other {
+                env: String,
+            },
+        }
+    }
+
+    with_env(|env| {
+        let fb = fixtures::FooBar {
+            fooBar: 10,
+            foo_bar: 20,
+        };
+        let encoded_fb = fb.encode(env);
+        assert_eq!(ok(encoded_fb.map_size()), 2);
+        assert_eq!(
+            ok(ok(encoded_fb.map_get(ok(Atom::from_str(env, "fooBar")))).decode::<i64>()),
+            10
+        );
+        assert_eq!(
+            ok(ok(encoded_fb.map_get(ok(Atom::from_str(env, "foo_bar")))).decode::<i64>()),
+            20
+        );
+        assert_eq!(ok(encoded_fb.decode::<fixtures::FooBar>()), fb);
+
+        let f_b = fixtures::Foo_Bar { value: 99 };
+        assert_eq!(ok(f_b.encode(env).decode::<fixtures::Foo_Bar>()), f_b);
+
+        // Fieldless NifMap accepts maps (empty or with extra keys) and rejects non-maps.
+        let empty_unit = fixtures::EmptyUnitMap;
+        assert_eq!(ok(empty_unit.encode(env).map_size()), 0);
+        assert_eq!(
+            ok(empty_unit.encode(env).decode::<fixtures::EmptyUnitMap>()),
+            empty_unit
+        );
+        assert_eq!(
+            ok(encoded_fb.decode::<fixtures::EmptyUnitMap>()),
+            fixtures::EmptyUnitMap
+        );
+        assert!(is_badarg(
+            42_i64.encode(env).decode::<fixtures::EmptyUnitMap>()
+        ));
+        assert!(is_badarg(
+            ok(Atom::from_str(env, "not_a_map"))
+                .encode(env)
+                .decode::<fixtures::EmptyUnitMap>()
+        ));
+        assert_eq!(
+            ok(fixtures::EmptyBracedMap {}
+                .encode(env)
+                .decode::<fixtures::EmptyBracedMap>()),
+            fixtures::EmptyBracedMap {}
+        );
+        assert!(is_badarg(
+            "not_a_map".encode(env).decode::<fixtures::EmptyBracedMap>()
+        ));
+
+        let ms = fixtures::MetaStruct {
+            r#struct: 1,
+            module: "mod_val".to_owned(),
+            fooBar: 2,
+            foo_bar: 3,
+        };
+        let ms_term = ms.encode(env);
+        assert_eq!(
+            ok(ok(ms_term.map_get(atom::__struct__())).decode::<Atom>()),
+            ok(Atom::from_str(env, "Elixir.Fixture.MetaFields"))
+        );
+        assert_eq!(ok(ms_term.decode::<fixtures::MetaStruct>()), ms);
+
+        let me = fixtures::MetaException {
+            r#struct: 7,
+            module: "m".to_owned(),
+            exception: "detail".to_owned(),
+        };
+        let me_term = me.encode(env);
+        assert!(ok(ok(
+            me_term.map_get(ok(Atom::from_str(env, "__exception__")))
+        )
+        .decode::<bool>()));
+        assert_eq!(ok(me_term.decode::<fixtures::MetaException>()), me);
+
+        let dl = fixtures::CollidingDecodeLifetime { text: "decode" };
+        assert_eq!(
+            ok(dl
+                .encode(env)
+                .decode::<fixtures::CollidingDecodeLifetime<'_>>()),
+            dl
+        );
+        let el = fixtures::CollidingEncodeLifetime { text: "encode" };
+        assert_eq!(
+            ok(el
+                .encode(env)
+                .decode::<fixtures::CollidingEncodeLifetime<'_>>()),
+            el
+        );
+
+        assert_eq!(
+            ok(fixtures::SeparateUnitA::Ready
+                .encode(env)
+                .decode::<fixtures::SeparateUnitA>()),
+            fixtures::SeparateUnitA::Ready
+        );
+        assert_eq!(
+            ok(fixtures::Separate_Unit_A::Ready
+                .encode(env)
+                .decode::<fixtures::Separate_Unit_A>()),
+            fixtures::Separate_Unit_A::Ready
+        );
+
+        let carry = fixtures::ShadowingNamedFields::Carry {
+            env: 42,
+            map: "payload".to_owned(),
+            atom_env: true,
+            atom_carry: -5,
+        };
+        assert_eq!(
+            ok(carry.encode(env).decode::<fixtures::ShadowingNamedFields>()),
+            carry
+        );
+        let other = fixtures::ShadowingNamedFields::Other {
+            env: "second".to_owned(),
+        };
+        assert_eq!(
+            ok(other.encode(env).decode::<fixtures::ShadowingNamedFields>()),
+            other
+        );
+    });
+}

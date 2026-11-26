@@ -38,15 +38,17 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
     };
 
     Ok(quote! {
-        #[allow(non_snake_case)]
-        mod #atoms_module_name {
-            ::rustler::atoms! {
-                #(#field_atoms)*
+        const _: () = {
+            #[allow(non_snake_case)]
+            mod #atoms_module_name {
+                ::rustler::atoms! {
+                    #(#field_atoms)*
+                }
             }
-        }
 
-        #decoder
-        #encoder
+            #decoder
+            #encoder
+        };
     })
 }
 
@@ -56,6 +58,16 @@ fn gen_decoder(
     atoms_module_name: &Ident,
 ) -> syn::Result<TokenStream> {
     let struct_name = ctx.ident;
+    if fields.is_empty() {
+        return Ok(crate::encode_decode_templates::decoder(
+            ctx,
+            quote! {
+                let _ = term.map_size()?;
+                Ok(#struct_name {})
+            },
+        ));
+    }
+
     let mut assignments = Vec::with_capacity(fields.len());
     let mut field_defs = Vec::with_capacity(fields.len());
     for (index, field) in fields.iter().enumerate() {
@@ -63,10 +75,10 @@ fn gen_decoder(
             .ident
             .as_ref()
             .ok_or_else(|| syn::Error::new_spanned(field, "NifMap requires named struct fields"))?;
-        let atom_fun = Context::field_to_atom_fun(field)?;
+        let atom_fun = Context::field_atom_fun(index);
         let variable = Context::escape_ident_with_index(&ident.to_string(), index, "map");
         assignments.push(quote_spanned! { field.span() =>
-            let #variable = try_decode_field(term, #atom_fun())?;
+            let #variable = try_decode_field(term, #atoms_module_name::#atom_fun())?;
         });
         field_defs.push(quote! { #ident: #variable });
     }
@@ -74,8 +86,6 @@ fn gen_decoder(
     Ok(crate::encode_decode_templates::decoder(
         ctx,
         quote! {
-            use #atoms_module_name::*;
-
             fn try_decode_field<'a, T>(
                 term: ::rustler::Term<'a>,
                 field: ::rustler::Atom,
@@ -106,20 +116,19 @@ fn gen_encoder(
 ) -> syn::Result<TokenStream> {
     let mut keys = Vec::with_capacity(fields.len());
     let mut values = Vec::with_capacity(fields.len());
-    for field in fields {
+    for (index, field) in fields.iter().enumerate() {
         let ident = field
             .ident
             .as_ref()
             .ok_or_else(|| syn::Error::new_spanned(field, "NifMap requires named struct fields"))?;
-        let atom_fun = Context::field_to_atom_fun(field)?;
-        keys.push(quote! { ::rustler::Encoder::encode(&#atom_fun(), env) });
+        let atom_fun = Context::field_atom_fun(index);
+        keys.push(quote! { ::rustler::Encoder::encode(&#atoms_module_name::#atom_fun(), env) });
         values.push(quote! { ::rustler::Encoder::encode(&self.#ident, env) });
     }
 
     Ok(crate::encode_decode_templates::encoder(
         ctx,
         quote! {
-            use #atoms_module_name::*;
             ::rustler::Term::map_from_term_arrays(
                 env,
                 &[#(#keys),*],

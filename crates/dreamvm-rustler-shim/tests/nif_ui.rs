@@ -12,6 +12,7 @@ fn nif_options_match_rustler_precedence_and_scheduling() {
     tests.pass("tests/ui/nif/name_precedence.rs");
     tests.pass("tests/ui/nif/env_first.rs");
     tests.pass("tests/ui/nif/term_normal.rs");
+    tests.pass("tests/ui/nif/nested_item_lifetime.rs");
     tests.pass("tests/ui/nif/semantic_returns.rs");
     tests.pass("tests/ui/nif/ordinary_helpers.rs");
     tests.pass("tests/ui/nif/dirty_semantic.rs");

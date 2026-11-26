@@ -1,0 +1,5 @@
+error: NifUnitEnum variant `Foo_Bar` encodes to the same atom `:foo_bar` as `FooBar`
+ --> tests/ui/derive/invalid_unit_enum_duplicate_atom.rs:5:5
+  |
+5 |     Foo_Bar,
+  |     ^^^^^^^

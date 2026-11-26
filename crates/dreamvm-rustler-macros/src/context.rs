@@ -80,10 +80,11 @@ impl<'a> Context<'a> {
     }
 
     pub fn atoms_module_name(&self, span: Span) -> Ident {
-        Ident::new(
-            &format!("rustler_atoms_{}", self.ident).to_snake_case(),
-            span,
-        )
+        if self.ident == "__rustler_atoms" {
+            Ident::new("__rustler_atoms_", span)
+        } else {
+            Ident::new("__rustler_atoms", span)
+        }
     }
 
     pub fn encode(&self) -> bool {
@@ -103,14 +104,15 @@ impl<'a> Context<'a> {
             .as_ref()
             .expect("caller validates a struct")
             .iter()
-            .map(|field| {
+            .enumerate()
+            .map(|(index, field)| {
                 let ident = field.ident.as_ref().ok_or_else(|| {
                     syn::Error::new_spanned(
                         field,
                         "this Rustler derive requires named struct fields",
                     )
                 })?;
-                let atom_fun = Self::field_to_atom_fun(field)?;
+                let atom_fun = Self::field_atom_fun(index);
                 let ident_string = ident.to_string();
                 let atom_name = Self::remove_raw(&ident_string);
                 Ok(quote! {
@@ -118,6 +120,10 @@ impl<'a> Context<'a> {
                 })
             })
             .collect()
+    }
+
+    pub fn field_atom_fun(index: usize) -> Ident {
+        Ident::new(&format!("atom_field_{index}"), Span::call_site())
     }
 
     pub fn field_to_atom_fun(field: &Field) -> syn::Result<Ident> {

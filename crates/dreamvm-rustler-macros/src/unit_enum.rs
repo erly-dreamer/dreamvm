@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::{Data, Fields, Ident, Variant, spanned::Spanned};
@@ -16,11 +18,22 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
         }
     };
 
+    let mut seen_atoms = BTreeMap::new();
     for variant in variants {
         if !matches!(variant.fields, Fields::Unit) {
             return Err(syn::Error::new_spanned(
                 variant,
                 "NifUnitEnum requires every variant to be a unit variant",
+            ));
+        }
+        let atom_name = Context::ident_to_atom_name(&variant.ident);
+        if let Some(previous) = seen_atoms.insert(atom_name.clone(), &variant.ident) {
+            return Err(syn::Error::new_spanned(
+                variant,
+                format!(
+                    "NifUnitEnum variant `{}` encodes to the same atom `:{atom_name}` as `{previous}`",
+                    variant.ident
+                ),
             ));
         }
     }
@@ -45,15 +58,17 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
     };
 
     Ok(quote! {
-        #[allow(non_snake_case)]
-        mod #atoms_module_name {
-            ::rustler::atoms! {
-                #(#atoms)*
+        const _: () = {
+            #[allow(non_snake_case)]
+            mod #atoms_module_name {
+                ::rustler::atoms! {
+                    #(#atoms)*
+                }
             }
-        }
 
-        #decoder
-        #encoder
+            #decoder
+            #encoder
+        };
     })
 }
 
@@ -63,7 +78,7 @@ fn gen_decoder(ctx: &Context<'_>, variants: &[&Variant], atoms_module_name: &Ide
         let variant_ident = &variant.ident;
         let atom_fun = Context::ident_to_atom_fun(variant_ident);
         quote_spanned! { variant.span() =>
-            if value == #atom_fun() {
+            if value == #atoms_module_name::#atom_fun() {
                 return Ok(#enum_name::#variant_ident);
             }
         }
@@ -72,8 +87,6 @@ fn gen_decoder(ctx: &Context<'_>, variants: &[&Variant], atoms_module_name: &Ide
     crate::encode_decode_templates::decoder(
         ctx,
         quote! {
-            use #atoms_module_name::*;
-
             let value = ::rustler::types::atom::Atom::from_term(term)?;
             #(#variant_decoders)*
             Err(::rustler::Error::RaiseAtom("invalid_variant"))
@@ -87,15 +100,13 @@ fn gen_encoder(ctx: &Context<'_>, variants: &[&Variant], atoms_module_name: &Ide
         let variant_ident = &variant.ident;
         let atom_fun = Context::ident_to_atom_fun(variant_ident);
         quote_spanned! { variant.span() =>
-            #enum_name::#variant_ident => ::rustler::Encoder::encode(&#atom_fun(), env),
+            #enum_name::#variant_ident => ::rustler::Encoder::encode(&#atoms_module_name::#atom_fun(), env),
         }
     });
 
     crate::encode_decode_templates::encoder(
         ctx,
         quote! {
-            use #atoms_module_name::*;
-
             match *self {
                 #(#variant_encoders)*
             }

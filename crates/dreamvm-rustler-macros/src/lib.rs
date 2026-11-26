@@ -735,14 +735,90 @@ fn rebind_call_lifetimes(user_fn: &mut ItemFn) {
         .into_iter()
         .filter(|parameter| !matches!(parameter, syn::GenericParam::Lifetime(_)))
         .collect();
-    CallLifetimeRebinder { declared }.visit_item_fn_mut(user_fn);
+    let mut rebinder = CallLifetimeRebinder { declared };
+    rebinder.visit_signature_mut(&mut user_fn.sig);
+    rebinder.visit_block_mut(&mut user_fn.block);
 }
 
 struct CallLifetimeRebinder {
     declared: HashSet<String>,
 }
 
+impl CallLifetimeRebinder {
+    fn with_shadowed_bound_lifetimes<F: FnOnce(&mut Self)>(
+        &mut self,
+        bound: &Option<syn::BoundLifetimes>,
+        visit: F,
+    ) {
+        let mut shadowed = Vec::new();
+        if let Some(bound) = bound {
+            for param in &bound.lifetimes {
+                if let syn::GenericParam::Lifetime(lt) = param {
+                    let name = lt.lifetime.ident.to_string();
+                    if self.declared.remove(&name) {
+                        shadowed.push(name);
+                    }
+                }
+            }
+        }
+        visit(self);
+        for name in shadowed {
+            self.declared.insert(name);
+        }
+    }
+}
+
 impl VisitMut for CallLifetimeRebinder {
+    // Nested items cannot capture the enclosing function's generic lifetimes,
+    // so any same-spelled lifetime inside a nested fn/struct/impl/etc. belongs
+    // to that inner item's own scope.
+    fn visit_item_mut(&mut self, _item: &mut syn::Item) {}
+
+    // Loop/block labels use `syn::Lifetime` syntax but are not lifetime binders.
+    fn visit_label_mut(&mut self, _label: &mut syn::Label) {}
+
+    fn visit_expr_break_mut(&mut self, expr: &mut syn::ExprBreak) {
+        for attr in &mut expr.attrs {
+            self.visit_attribute_mut(attr);
+        }
+        if let Some(value) = &mut expr.expr {
+            self.visit_expr_mut(value);
+        }
+    }
+
+    fn visit_expr_continue_mut(&mut self, expr: &mut syn::ExprContinue) {
+        for attr in &mut expr.attrs {
+            self.visit_attribute_mut(attr);
+        }
+    }
+
+    fn visit_type_bare_fn_mut(&mut self, ty: &mut syn::TypeBareFn) {
+        self.with_shadowed_bound_lifetimes(&ty.lifetimes, |this| {
+            for input in &mut ty.inputs {
+                this.visit_bare_fn_arg_mut(input);
+            }
+            if let Some(variadic) = &mut ty.variadic {
+                this.visit_bare_variadic_mut(variadic);
+            }
+            this.visit_return_type_mut(&mut ty.output);
+        });
+    }
+
+    fn visit_trait_bound_mut(&mut self, bound: &mut syn::TraitBound) {
+        self.with_shadowed_bound_lifetimes(&bound.lifetimes, |this| {
+            this.visit_path_mut(&mut bound.path);
+        });
+    }
+
+    fn visit_predicate_type_mut(&mut self, pred: &mut syn::PredicateType) {
+        self.with_shadowed_bound_lifetimes(&pred.lifetimes, |this| {
+            this.visit_type_mut(&mut pred.bounded_ty);
+            for bound in &mut pred.bounds {
+                this.visit_type_param_bound_mut(bound);
+            }
+        });
+    }
+
     fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
         if self.declared.contains(&lifetime.ident.to_string()) {
             *lifetime = parse_quote!('_);

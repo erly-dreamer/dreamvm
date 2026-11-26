@@ -4,12 +4,22 @@ use syn::{GenericArgument, PathSegment, TraitBound};
 
 use crate::context::Context;
 
+fn fresh_lifetime(ctx: &Context<'_>, base: &str) -> syn::Lifetime {
+    let mut candidate = base.to_owned();
+    let mut suffix = 0_usize;
+    while ctx.lifetimes.iter().any(|lt| lt.ident == candidate) {
+        candidate = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    syn::Lifetime::new(&format!("'{candidate}"), Span::call_site())
+}
+
 pub(crate) fn decoder(ctx: &Context<'_>, inner: TokenStream) -> TokenStream {
     let ident = ctx.ident;
     let (_, ty_generics, _) = ctx.generics.split_for_impl();
 
     let mut impl_generics = ctx.generics.clone();
-    let decode_lifetime = syn::Lifetime::new("'__rustler_decode_lifetime", Span::call_site());
+    let decode_lifetime = fresh_lifetime(ctx, "__rustler_decode_lifetime");
     impl_generics
         .params
         .push(syn::GenericParam::Lifetime(syn::LifetimeParam::new(
@@ -90,12 +100,12 @@ pub(crate) fn decoder(ctx: &Context<'_>, inner: TokenStream) -> TokenStream {
 
     let (impl_generics, _, where_clause) = impl_generics.split_for_impl();
     quote! {
-        impl #impl_generics ::rustler::Decoder<'__rustler_decode_lifetime>
+        impl #impl_generics ::rustler::Decoder<#decode_lifetime>
             for #ident #ty_generics #where_clause
         {
             #[allow(clippy::needless_borrow)]
             fn decode(
-                term: ::rustler::Term<'__rustler_decode_lifetime>,
+                term: ::rustler::Term<#decode_lifetime>,
             ) -> ::rustler::NifResult<Self> {
                 #inner
             }
@@ -144,14 +154,15 @@ pub(crate) fn encoder(ctx: &Context<'_>, inner: TokenStream) -> TokenStream {
         );
     }
 
+    let encode_lifetime = fresh_lifetime(ctx, "__rustler_encode_lifetime");
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     quote! {
         impl #impl_generics ::rustler::Encoder for #ident #ty_generics #where_clause {
             #[allow(clippy::needless_borrow)]
-            fn encode<'__rustler_encode_lifetime>(
+            fn encode<#encode_lifetime>(
                 &self,
-                env: ::rustler::Env<'__rustler_encode_lifetime>,
-            ) -> ::rustler::Term<'__rustler_encode_lifetime> {
+                env: ::rustler::Env<#encode_lifetime>,
+            ) -> ::rustler::Term<#encode_lifetime> {
                 #inner
             }
         }

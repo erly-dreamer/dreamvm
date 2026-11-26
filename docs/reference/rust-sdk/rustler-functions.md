@@ -396,9 +396,11 @@ contract: it checks `__struct__` and the declared fields but does not require
 the input map to carry `__exception__: true`. Return `NifResult` or another
 Rustler error form when the NIF should raise.
 
-DREAM rejects unknown or malformed `#[rustler(...)]` derive options. Rustler
-0.37 can accidentally swallow such parser errors, but silently ignoring an
-author's requested behavior is not a safe compatibility contract.
+DREAM rejects unknown or malformed `#[rustler(...)]` derive options, checks
+that fieldless `NifMap` inputs are maps, and rejects colliding unit-variant or
+named-field keys in enum derives. Rustler 0.37 can accidentally swallow such
+parser or shape issues, but silently ignoring an author's requested behavior or
+accepting non-map terms is not a safe compatibility contract.
 
 Enums use the same Rust declaration as the shape contract. A unit enum is the
 smallest form:
