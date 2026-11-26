@@ -224,17 +224,33 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     );
 }
 
-/// `RpcTimeout` surfaces when no reply arrives. A short per-call timeout
-/// (via `set_rpc_timeout`) keeps this fast so it runs by default rather
-/// than waiting the 5s production default.
+/// `RpcTimeout` surfaces when no reply arrives, honoring the configured
+/// per-call timeout (50 ms) rather than returning immediately or waiting for
+/// the 5 s production default.
 #[test]
 fn rpc_timeout_surfaces_on_no_reply() {
+    let budget = std::time::Duration::from_millis(50);
     let mut live = build_live(vec![]); // No replies queued.
-    live.set_rpc_timeout(std::time::Duration::from_millis(50));
+    live.set_rpc_timeout(budget);
+    assert_eq!(live.rpc_timeout(), budget);
+
+    let start = std::time::Instant::now();
     let err = live.ports().unwrap_err();
+    let elapsed = start.elapsed();
+
     assert!(
-        matches!(err, PortInfoClientError::RpcTimeout { .. }),
-        "expected RpcTimeout, got {err:?}"
+        matches!(
+            err,
+            PortInfoClientError::RpcTimeout {
+                call: "erlang:ports"
+            }
+        ),
+        "expected RpcTimeout for erlang:ports, got {err:?}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(40)
+            && elapsed < std::time::Duration::from_secs(4),
+        "expected configured 50ms budget to bound wait (got {elapsed:?})"
     );
 }
 

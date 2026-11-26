@@ -1,10 +1,35 @@
+use std::collections::BTreeSet;
+
 use erly_etf::{Term, decode_with_prefix};
 use erly_inspect::port_info::{
     Item, Locking, PortInfoItem, parse_port_info_item_reply, parse_port_info_reply,
     parse_ports_reply,
 };
+use erly_symbols::{Atom, Port};
 
 const ORACLE_TOML: &str = include_str!("../../fixtures/port_info_oracle.toml");
+
+const EXPECTED_ROSTER: [(&str, &str); 19] = [
+    ("ports_all", "-"),
+    ("info1", "-"),
+    ("info2", "id"),
+    ("info2", "connected"),
+    ("info2", "links"),
+    ("info2", "name"),
+    ("info2", "input"),
+    ("info2", "output"),
+    ("info2", "os_pid"),
+    ("info2", "memory"),
+    ("info2", "queue_size"),
+    ("info2", "monitors"),
+    ("info2", "monitored_by"),
+    ("info2", "parallelism"),
+    ("info2", "locking"),
+    ("info2_regname_absent", "-"),
+    ("info2_regname_present", "-"),
+    ("dead_info1", "-"),
+    ("dead_info2", "-"),
+];
 
 // ---------------------------------------------------------------------------
 // Oracle TOML schema
@@ -29,7 +54,17 @@ struct Entry {
 
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
-    assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
+    let mut seen = BTreeSet::new();
+    for entry in &parsed.entry {
+        assert!(
+            seen.insert((entry.scenario.as_str(), entry.extra.as_str())),
+            "duplicate oracle scenario ({}, {})",
+            entry.scenario,
+            entry.extra
+        );
+    }
+    let expected: BTreeSet<(&str, &str)> = EXPECTED_ROSTER.into_iter().collect();
+    assert_eq!(seen, expected, "port_info oracle roster mismatch");
     parsed.entry
 }
 
@@ -96,13 +131,15 @@ fn port_info_decoders_match_otp() {
 // Per-scenario assertion helpers
 // ---------------------------------------------------------------------------
 
-/// `erlang:ports/0` -- decoder returns a non-empty Vec<Port>.
+/// `erlang:ports/0` -- decoder returns the exact captured ordered port list.
 fn assert_ports_all(entry: &Entry, reply: Term) {
     let ports = parse_ports_reply(reply, "erlang:ports/0")
         .unwrap_or_else(|e| panic!("{}: parse_ports_reply failed: {e:?}", entry.description));
-    assert!(
-        !ports.is_empty(),
-        "{}: ports/0 must return at least one port (the probe holds two)",
+    let node = Atom::known("nonode@nohost");
+    assert_eq!(
+        ports,
+        vec![Port::new(node.clone(), 0, 0), Port::new(node, 3, 0)],
+        "{}: ports/0 must decode both captured ports in order",
         entry.description
     );
 }
@@ -124,6 +161,18 @@ fn assert_info1(entry: &Entry, reply: Term) {
     assert!(
         info.connected.is_some(),
         "{}: connected present in /1 proplist",
+        entry.description
+    );
+    assert_eq!(
+        info.links.len(),
+        1,
+        "{}: spawned port links to its connected pid",
+        entry.description
+    );
+    assert_eq!(
+        Some(&info.links[0]),
+        info.connected.as_ref(),
+        "{}: linked pid matches connected pid",
         entry.description
     );
     assert_eq!(

@@ -182,20 +182,37 @@ async fn bad_rpc_and_malformed_replies_are_typed() {
 }
 
 #[tokio::test]
-async fn adapter_failure_and_timeout_are_typed() {
+async fn adapter_failure_surfaces_node_down() {
     let (adapter, _) = MockAsyncAdapter::failing();
     let live = PortInfoTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     assert!(matches!(
         live.ports().await.unwrap_err(),
         PortInfoTokioClientError::NodeDown { .. }
     ));
+}
 
+#[tokio::test]
+async fn set_rpc_timeout_enforces_configured_deadline() {
+    let budget = std::time::Duration::from_millis(25);
     let mut live = client(vec![]);
-    live.set_rpc_timeout(std::time::Duration::from_millis(10));
+    live.set_rpc_timeout(budget);
+    assert_eq!(live.rpc_timeout(), budget);
+
+    let start = std::time::Instant::now();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(4), live.ports())
+        .await
+        .expect("configured 25ms timeout must fire well before 4s guard (default is 5s)")
+        .unwrap_err();
+    let elapsed = start.elapsed();
+
     assert!(matches!(
-        live.ports().await.unwrap_err(),
+        err,
         PortInfoTokioClientError::RpcTimeout {
             call: "erlang:ports"
         }
     ));
+    assert!(
+        elapsed >= std::time::Duration::from_millis(20),
+        "expected configured 25ms deadline to govern expiry (got {elapsed:?})"
+    );
 }

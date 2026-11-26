@@ -1,8 +1,8 @@
 use dreamvm_test_support::otp_harness::mock::{atom, atom_term, proper_list};
 use erly_etf::Term;
 use erly_inspect::port_info::{
-    Item, Locking, PortInfoError, PortInfoItem, parse_port_info_item_reply, parse_port_info_reply,
-    parse_ports_reply,
+    Item, Locking, PortInfo, PortInfoError, PortInfoItem, parse_port_info_item_reply,
+    parse_port_info_reply, parse_ports_reply,
 };
 use erly_symbols::{Atom, Pid, Port};
 
@@ -80,6 +80,27 @@ fn ports_reply_list_with_non_port_element_is_wrong_value_type() {
     assert!(
         matches!(err, PortInfoError::WrongValueType { .. }),
         "expected WrongValueType, got {err:?}"
+    );
+}
+
+#[test]
+fn ports_reply_improper_list_tail_is_unexpected_reply() {
+    let first = make_port();
+    let second = Port::new(atom("peer@example"), 42, 3);
+    let reply = Term::List {
+        elements: vec![Term::Port(first)],
+        tail: Box::new(Term::Port(second)),
+    };
+    let err = parse_ports_reply(reply, "erlang:ports").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PortInfoError::UnexpectedReply {
+                call: "erlang:ports",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for improper ports list tail, got {err:?}"
     );
 }
 
@@ -195,9 +216,28 @@ fn port_info_reply_unknown_keys_are_silently_ignored() {
         atom_term("future_key_not_in_this_crate"),
         Term::SmallInteger(0),
     )]);
-    // Should not error -- unknown keys are forward-compat no-ops.
-    let result = parse_port_info_reply(reply, "erlang:port_info/1");
-    assert!(result.is_ok(), "unexpected error: {result:?}");
+    // Unknown keys are forward-compat no-ops, leaving a live PortInfo intact.
+    let info = parse_port_info_reply(reply, "erlang:port_info/1")
+        .expect("unknown keys should decode cleanly")
+        .expect("unknown-key proplist must still yield Some(PortInfo)");
+    assert_eq!(info, PortInfo::default());
+}
+
+#[test]
+fn port_info_reply_unknown_key_preserves_recognized_fields() {
+    let reply = proper_list(vec![
+        tuple2(
+            atom_term("future_key_not_in_this_crate"),
+            Term::SmallInteger(0),
+        ),
+        tuple2(atom_term("id"), Term::SmallInteger(7)),
+        tuple2(atom_term("input"), Term::SmallInteger(42)),
+    ]);
+    let info = parse_port_info_reply(reply, "erlang:port_info/1")
+        .expect("mixed unknown/known proplist should decode")
+        .expect("mixed proplist must yield Some(PortInfo)");
+    assert_eq!(info.id, Some(7));
+    assert_eq!(info.input, Some(42));
 }
 
 #[test]
@@ -217,6 +257,61 @@ fn port_info_reply_malformed_entry_non_tuple_is_malformed_proplist() {
     assert!(
         matches!(err, PortInfoError::MalformedPropertyList { .. }),
         "expected MalformedPropertyList, got {err:?}"
+    );
+}
+
+#[test]
+fn port_info_reply_improper_list_tail_is_unexpected_reply() {
+    let reply = Term::List {
+        elements: vec![tuple2(atom_term("id"), Term::SmallInteger(1))],
+        tail: Box::new(Term::SmallInteger(99)),
+    };
+    let err = parse_port_info_reply(reply, "erlang:port_info/1").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PortInfoError::UnexpectedReply {
+                call: "erlang:port_info/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for improper port_info/1 proplist tail, got {err:?}"
+    );
+}
+
+#[test]
+fn port_info_reply_malformed_entry_wrong_tuple_size_is_malformed_proplist() {
+    let reply = proper_list(vec![Term::Tuple(vec![
+        atom_term("id"),
+        Term::SmallInteger(1),
+        atom_term("extra"),
+    ])]);
+    let err = parse_port_info_reply(reply, "erlang:port_info/1").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PortInfoError::MalformedPropertyList {
+                call: "erlang:port_info/1",
+                ..
+            }
+        ),
+        "expected MalformedPropertyList for 3-tuple entry, got {err:?}"
+    );
+}
+
+#[test]
+fn port_info_reply_malformed_entry_non_atom_key_is_malformed_proplist() {
+    let reply = proper_list(vec![tuple2(Term::SmallInteger(1), Term::SmallInteger(2))]);
+    let err = parse_port_info_reply(reply, "erlang:port_info/1").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PortInfoError::MalformedPropertyList {
+                call: "erlang:port_info/1",
+                ..
+            }
+        ),
+        "expected MalformedPropertyList for non-atom key, got {err:?}"
     );
 }
 

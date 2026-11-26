@@ -25,20 +25,25 @@ fn client(
     )
 }
 
-fn target(message: &DistMessage) -> (&str, &str) {
-    let DistMessage::RegSend { message, .. } = message else {
+fn target(message: &DistMessage) -> (&str, &str, &Term) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = message
+    else {
         panic!("expected RegSend");
     };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
     let Term::Tuple(envelope) = message else {
         panic!("expected rex envelope");
     };
     let Term::Tuple(call) = &envelope[2] else {
         panic!("expected rpc call tuple");
     };
+    assert!(call.len() >= 4);
     let (Term::Atom(module), Term::Atom(function)) = (&call[1], &call[2]) else {
         panic!("expected module and function atoms");
     };
-    (module.as_str(), function.as_str())
+    (module.as_str(), function.as_str(), &call[3])
 }
 
 #[tokio::test]
@@ -52,16 +57,18 @@ async fn sequential_calls_share_driver_and_preserve_order() {
 
     live.ports().await.unwrap();
     live.info(port.clone()).await.unwrap();
-    live.info_item(port, Item::Id).await.unwrap();
+    live.info_item(port.clone(), Item::Id).await.unwrap();
 
     let messages = sent.lock().unwrap();
     let calls: Vec<_> = messages.iter().map(target).collect();
+    let info1_args = proper_list(vec![Term::Port(port.clone())]);
+    let info2_args = proper_list(vec![Term::Port(port), atom_term("id")]);
     assert_eq!(
         calls,
         [
-            ("erlang", "ports"),
-            ("erlang", "port_info"),
-            ("erlang", "port_info"),
+            ("erlang", "ports", &Term::Nil),
+            ("erlang", "port_info", &info1_args),
+            ("erlang", "port_info", &info2_args),
         ]
     );
 }

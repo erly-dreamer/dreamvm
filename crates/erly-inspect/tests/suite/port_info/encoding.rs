@@ -11,7 +11,13 @@ fn make_port() -> Port {
 
 fn extract_list_elements(t: &Term) -> &[Term] {
     match t {
-        Term::List { elements, .. } => elements.as_slice(),
+        Term::List { elements, tail } => {
+            assert!(
+                matches!(tail.as_ref(), Term::Nil),
+                "expected proper list with Nil tail, got {tail:?}"
+            );
+            elements.as_slice()
+        }
         Term::Nil => &[],
         _ => panic!("expected list, got {t:?}"),
     }

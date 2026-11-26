@@ -45,7 +45,15 @@ pub fn parse_ports_reply(mut term: Term, call: &'static str) -> Result<Vec<Port>
     }
     let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => std::mem::take(elements),
+        Term::List { elements, tail } => {
+            if !matches!(tail.as_ref(), Term::Nil) {
+                return Err(PortInfoError::UnexpectedReply {
+                    call,
+                    got: describe_term(tail),
+                });
+            }
+            std::mem::take(elements)
+        }
         _ => {
             return Err(PortInfoError::UnexpectedReply {
                 call,
@@ -115,7 +123,15 @@ pub fn parse_port_info_reply(
     }
 
     let elements = match &mut term {
-        Term::List { elements, .. } => std::mem::take(elements),
+        Term::List { elements, tail } => {
+            if !matches!(tail.as_ref(), Term::Nil) {
+                return Err(PortInfoError::UnexpectedReply {
+                    call,
+                    got: describe_term(tail),
+                });
+            }
+            std::mem::take(elements)
+        }
         _ => unreachable!("matched above"),
     };
 

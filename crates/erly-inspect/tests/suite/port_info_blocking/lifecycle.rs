@@ -42,8 +42,8 @@ fn build_live_with_replies(
     (live, sent)
 }
 
-/// Extract the call target `(M, F)` from a RegSend envelope.
-fn extract_call_target(msg: &DistMessage) -> (String, String) {
+/// Extract the call target `(M, F, args)` from a RegSend envelope.
+fn extract_call(msg: &DistMessage) -> (&str, &str, &Term) {
     let DistMessage::RegSend {
         to_name, message, ..
     } = msg
@@ -58,14 +58,14 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
     let Term::Tuple(request) = &envelope[2] else {
         panic!("request is a tuple");
     };
-    assert!(request.len() >= 3);
+    assert!(request.len() >= 4);
     let Term::Atom(m) = &request[1] else {
         panic!("M is atom");
     };
     let Term::Atom(f) = &request[2] else {
         panic!("F is atom");
     };
-    (m.as_str().to_string(), f.as_str().to_string())
+    (m.as_str(), f.as_str(), &request[3])
 }
 
 // ---------------------------------------------------------------------------
@@ -73,7 +73,7 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
 // ---------------------------------------------------------------------------
 
 /// Three sequential calls record three envelopes in order with the correct
-/// (module, function) pair (reentrant-in-sequence invariant).
+/// `(module, function, args)` (reentrant-in-sequence invariant).
 ///
 /// Call sequence: ports -> info -> info_item.
 #[test]
@@ -94,17 +94,17 @@ fn sequential_calls_send_three_envelopes_in_order() {
         messages.len()
     );
 
-    let (m0, f0) = extract_call_target(&messages[0]);
-    assert_eq!(m0, "erlang");
-    assert_eq!(f0, "ports");
+    let (m0, f0, a0) = extract_call(&messages[0]);
+    assert_eq!((m0, f0), ("erlang", "ports"));
+    assert_eq!(a0, &Term::Nil);
 
-    let (m1, f1) = extract_call_target(&messages[1]);
-    assert_eq!(m1, "erlang");
-    assert_eq!(f1, "port_info");
+    let (m1, f1, a1) = extract_call(&messages[1]);
+    assert_eq!((m1, f1), ("erlang", "port_info"));
+    assert_eq!(a1, &proper_list(vec![Term::Port(port.clone())]));
 
-    let (m2, f2) = extract_call_target(&messages[2]);
-    assert_eq!(m2, "erlang");
-    assert_eq!(f2, "port_info");
+    let (m2, f2, a2) = extract_call(&messages[2]);
+    assert_eq!((m2, f2), ("erlang", "port_info"));
+    assert_eq!(a2, &proper_list(vec![Term::Port(port), atom_term("id")]));
 }
 
 /// Drop does not send any cleanup RPC.
