@@ -180,6 +180,22 @@ async fn three_member_mesh_kill_restart_partition_and_heal() {
     assert_eq!(cluster.severed_links().len(), 2);
     assert!(cluster.node(&b).unwrap().is_connected(&c));
 
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !cluster.node(&a).unwrap().is_connected(&b)
+            && !cluster.node(&a).unwrap().is_connected(&c)
+            && !cluster.node(&b).unwrap().is_connected(&a)
+            && !cluster.node(&c).unwrap().is_connected(&a)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!cluster.node(&a).unwrap().is_connected(&b));
+    assert!(!cluster.node(&a).unwrap().is_connected(&c));
+    assert!(!cluster.node(&b).unwrap().is_connected(&a));
+    assert!(!cluster.node(&c).unwrap().is_connected(&a));
+
     cluster.heal().await.expect("heal partition");
     assert!(cluster.severed_links().is_empty());
     assert!(cluster.node(&a).unwrap().is_connected(&b));

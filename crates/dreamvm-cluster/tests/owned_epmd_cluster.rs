@@ -1,4 +1,7 @@
-//! A runtime-owned EPMD lease can serve multiple local `CoreDreamNode` coordinators.
+//! A caller-held `EpmdLease` with an embedded EPMD lets multiple local
+//! `CoreDreamNode` coordinators share one discovery service: both nodes listen
+//! and register through the lease's address, find each other through it, and
+//! the test shuts the nodes and the lease down explicitly.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -42,7 +45,7 @@ async fn two_local_nodes_discover_and_connect_through_one_owned_epmd() {
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
     )
     .await
-    .expect("start private EPMD");
+    .expect("start embedded EPMD");
     assert_eq!(epmd.ownership(), EpmdOwnership::Embedded);
 
     let alpha = new_node("alpha@127.0.0.1", epmd.address());
