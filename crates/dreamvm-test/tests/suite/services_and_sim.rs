@@ -325,3 +325,31 @@ fn sim_vm_reports_a_raised_exception() {
         "expected error:badarith, got {err:?}"
     );
 }
+
+#[test]
+fn sim_vm_renders_a_compound_raised_reason() {
+    let mut sim = SimVm::new(2, 7);
+    sim.load_beam(dreamvm_test_support::fixtures::fixture_bytes("exceptions"))
+        .expect("load exceptions");
+
+    // A non-atom reason large enough to leave the immediate forms: the
+    // diagnostic must carry the reason term's structure and values, not the
+    // detached term's storage metadata.
+    let reason = OwnedTerm::encode(&(Atom::known("badmatch"), (1..=8).collect::<Vec<i64>>()))
+        .expect("encode a compound reason");
+    let err = sim
+        .call::<OwnedTerm, i64>("exceptions", "raise_error", &[reason], 500)
+        .expect_err("a raised compound reason fails the call");
+    let TestVmError::Raised { class, reason } = &err else {
+        panic!("expected a raised error, got {err:?}")
+    };
+    assert_eq!(class, "error");
+    assert!(
+        reason.contains("badmatch") && reason.contains('8'),
+        "the diagnostic must render the reason term's structure and values, got {reason:?}"
+    );
+    assert!(
+        !reason.contains("InlineWords") && !reason.contains("ProcessSlab"),
+        "detached-term storage metadata must not leak into the diagnostic, got {reason:?}"
+    );
+}

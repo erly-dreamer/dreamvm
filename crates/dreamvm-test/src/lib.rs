@@ -251,7 +251,7 @@ pub enum TestVmError {
     Raised {
         /// Exception class: `error`, `exit`, or `throw`.
         class: String,
-        /// The reason atom, or a rendering of a compound reason.
+        /// The reason atom's name, or a rendering of the compound reason term.
         reason: String,
     },
 

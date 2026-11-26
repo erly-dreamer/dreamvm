@@ -42,7 +42,11 @@
 //! - `sim`, `schedulers = N`, `seeds = K`: deterministic multi-seed execution
 //!   on `&mut SimVm`. Return `()` for assertion-only bodies, any
 //!   `T: PartialEq + Debug` to assert cross-seed value equality, or
-//!   `Result<T, E>` to propagate errors and assert cross-seed equality on `Ok`.
+//!   `Result<T, E>` to propagate errors and assert cross-seed equality on
+//!   `Ok`. A one-parameter `Result` alias (e.g. `io::Result<T>`) takes the
+//!   same deterministic loop, but its `Err` fails the test by panicking
+//!   instead of propagating, because the outer `#[test]` stays
+//!   unit-returning.
 //!
 //! # Main entry points
 //!
@@ -418,6 +422,20 @@ fn classify_vm_type(ty: &Type) -> Result<TargetKind, syn::Error> {
     let Type::Reference(reference) = ty else {
         return Err(vm_type_error(ty));
     };
+    // The harness owns the VM it passes and keeps it alive for the test body
+    // only, so an explicit lifetime such as `'static` can never be supplied
+    // and would only surface later as a closure type error. `&'_` behaves
+    // like elision; any named lifetime is rejected here instead.
+    if let Some(lifetime) = &reference.lifetime
+        && lifetime.ident != "_"
+    {
+        return Err(syn::Error::new(
+            lifetime.span(),
+            "#[dreamvm_test::test] passes a VM it owns for this test body only, so the \
+             parameter cannot borrow for an explicit lifetime; write it with an \
+             elided lifetime, e.g. `fn t(vm: &mut Vm)`",
+        ));
+    }
     if reference.mutability.is_none() {
         return Err(vm_type_error(ty));
     }
@@ -629,6 +647,21 @@ mod tests {
             }
         };
         assert!(expand(TestArgs::default(), item).is_err());
+    }
+
+    #[test]
+    fn rejects_a_named_vm_reference_lifetime_at_signature_validation() {
+        let item: ItemFn = parse_quote! {
+            fn wrong(vm: &'static mut Vm) {
+                let _ = vm;
+            }
+        };
+        let error = expand(TestArgs::default(), item)
+            .expect_err("the harness cannot supply a VM borrowed for 'static");
+        assert!(
+            error.to_string().contains("elided lifetime"),
+            "the diagnostic must name the lifetime fix, got: {error}"
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_host_runtime::{CoreSimVm, decode_from_detached, encode_to_detached};
 use dreamvm_nif::{Decode, Encode, NifResource};
 use dreamvm_resources::core_resource::load_count;
+use erly_etf::Term as EtfTerm;
 
 use crate::TestVmError;
 
@@ -128,7 +129,15 @@ impl SimVm {
             reason: reason
                 .as_atom()
                 .and_then(|id| cluster.atoms.resolve(id))
-                .unwrap_or_else(|| format!("{reason:?}")),
+                .unwrap_or_else(|| {
+                    // An immediate atom renders by name; a compound reason
+                    // projects through the ETF term so the diagnostic carries
+                    // the reason's structure and values instead of detached
+                    // storage metadata.
+                    decode_from_detached::<EtfTerm>(&reason, &cluster.atoms, Some(&self.resources))
+                        .map(|term| format!("{term:?}"))
+                        .unwrap_or_else(|_| format!("{reason:?}"))
+                }),
         })
     }
 
