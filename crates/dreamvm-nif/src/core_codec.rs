@@ -2895,7 +2895,7 @@ static ATOM_NIL_CACHE: CachedAtomKey = CachedAtomKey::new("nil");
 impl BeamEncode for () {
     #[inline(always)]
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
-        sink.intern_cached_atom(&ATOM_OK_CACHE)
+        sink.write_immediate(RawWord::EMPTY_TUPLE)
     }
 }
 

@@ -532,3 +532,37 @@ fn detached_copies_share_exact_refc_backing() {
         "exact refc backing must be shared across detached copies, not re-copied"
     );
 }
+
+#[test]
+fn unit_encodes_as_empty_tuple_matching_sdk_contract() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut region = RegionOwner::with_capacity(64, 8);
+    let encoded = region
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, &atoms);
+            ().encode_beam(&mut sink)
+        })
+        .unwrap()
+        .0
+        .expect("encode unit");
+    assert_eq!(encoded, RawWord::EMPTY_TUPLE);
+
+    let owned = OwnedTerm::encode(&()).expect("encode unit to OwnedTerm");
+    assert_eq!(owned.as_atom(), None);
+    let (): () = owned.decode().expect("decode unit from empty tuple");
+
+    region
+        .with_turn_read(encoded, |read, bw| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms, &scratch);
+            assert_eq!(dec.decode::<()>(bw).unwrap(), ());
+            assert_eq!(
+                dec.decode::<()>(dreamvm_core_word::BrandWord::from_raw_unchecked_brand(
+                    RawWord::atom(dreamvm_core_word::ATOM_OK)
+                ))
+                .unwrap(),
+                ()
+            );
+        })
+        .unwrap();
+}
