@@ -1559,3 +1559,226 @@ fn maps_from_list_nested_map_key_uses_atom_table_comparator() {
         vec![RawWord::small(22)]
     );
 }
+
+#[test]
+fn lists_flatten_raises_function_clause_on_non_list_and_improper_tail() {
+    use dreamvm_core_bif::CoreBifEnv;
+    use dreamvm_core_bif::yielding::{BifColdOutcome, ExcClass, take_pending_cold_outcome};
+    use dreamvm_core_heap::ets::EtsRegistry;
+    use std::sync::Arc;
+
+    let entry = dreamvm_bif_stdlib::EXT_STDLIB_BIF_TABLE
+        .iter()
+        .copied()
+        .find(|e| e.module == "lists" && e.name == "flatten" && e.arity == 1)
+        .expect("lists:flatten/1 registered");
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    let fc_atom = RawWord::atom(atoms.intern("function_clause"));
+    let bad_atom = RawWord::atom(atoms.intern("atom"));
+
+    owner
+        .with_bif_ctx(|ctx| {
+            let improper = ctx.cons(BifVal::small(1), BifVal::small(2)).raw();
+            let nested_inner = ctx.cons(BifVal::small(1), BifVal::nil());
+            let nested_improper = ctx.cons(nested_inner, BifVal::small(2)).raw();
+
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+            for bad in [bad_atom, improper, nested_improper] {
+                let ret = (entry.func)(&mut env, &[BifVal::from_raw_unchecked_call(bad)]);
+                assert!(ret.into_result().is_err());
+                let outcome = take_pending_cold_outcome().map(|b| *b);
+                assert!(
+                    matches!(
+                        outcome,
+                        Some(BifColdOutcome::Exception {
+                            class: ExcClass::Error,
+                            reason_raw,
+                            ..
+                        }) if reason_raw == fc_atom
+                    ),
+                    "expected error:function_clause, got {outcome:?}"
+                );
+            }
+        })
+        .unwrap();
+}
+
+#[test]
+fn shifted_whole_byte_binary_to_list_uses_work_selection_and_yields() {
+    use dreamvm_core_bif::CoreBifEnv;
+    use dreamvm_core_bif::yielding::{BifColdOutcome, CoreYieldStep, take_pending_cold_outcome};
+    use dreamvm_core_heap::cold_resources::ColdResourceTable;
+    use dreamvm_core_heap::ets::EtsRegistry;
+    use std::sync::Arc;
+
+    let b2l_1 = dreamvm_bif_stdlib::EXT_STDLIB_BIF_TABLE
+        .iter()
+        .copied()
+        .find(|e| e.module == "erlang" && e.name == "binary_to_list" && e.arity == 1)
+        .expect("erlang:binary_to_list/1");
+    let b2l_3 = dreamvm_bif_stdlib::EXT_STDLIB_BIF_TABLE
+        .iter()
+        .copied()
+        .find(|e| e.module == "erlang" && e.name == "binary_to_list" && e.arity == 3)
+        .expect("erlang:binary_to_list/3");
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(256 * 1024, 4096);
+    let mut cold = ColdResourceTable::new();
+
+    // 20_000 bytes (> INLINE_B2L_BYTES = 16_384) shifted by 3 bits inside parent.
+    let len = 20_000usize;
+    let payload: Vec<u8> = (0..len)
+        .map(|i| (i.wrapping_mul(37) & 0xFF) as u8)
+        .collect();
+    let mut parent = vec![0u8; len + 2];
+    for (i, &b) in payload.iter().enumerate() {
+        parent[i] |= b >> 3;
+        parent[i + 1] |= b << 5;
+    }
+
+    let shifted_w = owner
+        .with_bif_ctx(|ctx| {
+            let p = ctx.binary(&parent).raw();
+            sub_bitstring_slice_raw(&mut ctx.heap, p, 3, len * 8).expect("shifted sub-binary")
+        })
+        .unwrap()
+        .0;
+
+    // Arity 1 must enter cooperative yielding rather than completing inline.
+    let result_w = owner
+        .with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+            let ret = (b2l_1.func)(&mut env, &[BifVal::from_raw_unchecked_call(shifted_w)]);
+            assert!(
+                ret.into_result().is_err(),
+                "20_000-byte shifted binary must yield instead of bypassing work selection"
+            );
+            let Some(BifColdOutcome::Yield {
+                mut work,
+                mut roots,
+            }) = take_pending_cold_outcome().map(|b| *b)
+            else {
+                panic!("expected Yield continuation for large shifted binary");
+            };
+            loop {
+                match work.step(env.ctx, env.atoms, &mut cold, &mut roots, 32) {
+                    CoreYieldStep::Complete { result, .. } => return result,
+                    CoreYieldStep::BudgetExhausted { .. } => {}
+                    _ => panic!("unexpected yield step"),
+                }
+            }
+        })
+        .unwrap()
+        .0;
+    let got_bytes: Vec<u8> = read_proper_list(&owner, result_w)
+        .into_iter()
+        .map(|w| w.as_small().unwrap() as u8)
+        .collect();
+    assert_eq!(got_bytes, payload);
+
+    // Arity 3 over a > 16_384-byte subrange also yields and returns exact slice.
+    let range_w = owner
+        .with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+            let ret = (b2l_3.func)(
+                &mut env,
+                &[
+                    BifVal::from_raw_unchecked_call(shifted_w),
+                    BifVal::small(101),
+                    BifVal::small(18_100),
+                ],
+            );
+            assert!(ret.into_result().is_err());
+            let Some(BifColdOutcome::Yield {
+                mut work,
+                mut roots,
+            }) = take_pending_cold_outcome().map(|b| *b)
+            else {
+                panic!("expected Yield continuation for large shifted binary range");
+            };
+            loop {
+                match work.step(env.ctx, env.atoms, &mut cold, &mut roots, 32) {
+                    CoreYieldStep::Complete { result, .. } => return result,
+                    CoreYieldStep::BudgetExhausted { .. } => {}
+                    _ => panic!("unexpected yield step"),
+                }
+            }
+        })
+        .unwrap()
+        .0;
+    let got_range: Vec<u8> = read_proper_list(&owner, range_w)
+        .into_iter()
+        .map(|w| w.as_small().unwrap() as u8)
+        .collect();
+    assert_eq!(got_range, payload[100..18_100]);
+}
+
+#[test]
+fn maps_to_list_accepts_boxed_bigint_iterator_cursor() {
+    use dreamvm_core_bif::CoreBifEnv;
+    use dreamvm_core_heap::ets::EtsRegistry;
+    use dreamvm_core_word::{SPACE_YOUNG, TAG_BOXED};
+    use std::sync::Arc;
+
+    let to_list = dreamvm_bif_stdlib::EXT_STDLIB_BIF_TABLE
+        .iter()
+        .copied()
+        .find(|e| e.module == "maps" && e.name == "to_list" && e.arity == 1)
+        .expect("maps:to_list/1");
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(16 * 1024, 512);
+
+    // Build a HAMT map (> 32 entries) and construct a boxed HDR_BIG_INT path
+    // word (the same representation `from_u128` produces when a deep HAMT
+    // cursor exceeds TAG_SMALL).
+    let (count_boxed, bad_wide_err) = owner
+        .with_bif_ctx(|ctx| {
+            let mut pairs_list = BifVal::nil();
+            for i in 0..48i64 {
+                let p = ctx.tuple2(BifVal::small(i), BifVal::small(i * 10));
+                pairs_list = ctx.cons(p, pairs_list);
+            }
+            let map = bif_maps_from_list(ctx, Some(&atoms), pairs_list)
+                .into_result()
+                .unwrap()
+                .raw();
+
+            // Allocate a boxed positive HDR_BIG_INT holding limb 0 so
+            // `as_small()` is `None` while `otp_map_path` reads `Some(0)`.
+            let top = ctx.heap.young_top;
+            ctx.heap.young[top] = RawWord::big_int_header(false, 1);
+            ctx.heap.young[top + 1] = RawWord(0);
+            ctx.heap.young_top = top + 2;
+            let boxed_zero = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+            assert!(boxed_zero.as_small().is_none());
+            let iter = ctx.heap.alloc_cons(boxed_zero, map);
+
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+            let res = (to_list.func)(&mut env, &[BifVal::from_raw_unchecked_call(iter)])
+                .into_result()
+                .expect("maps:to_list/1 must accept boxed bigint cursor")
+                .raw();
+
+            // A > 128-bit bignum cursor (3 limbs) must be rejected as BadMap.
+            let wide = dreamvm_core_heap::bigint::from_sign_and_limbs(
+                &mut env.ctx.heap,
+                false,
+                &[0, 0, 1],
+            );
+            let bad_iter = env.ctx.heap.alloc_cons(wide, map);
+            let bad_res = (to_list.func)(&mut env, &[BifVal::from_raw_unchecked_call(bad_iter)])
+                .into_result()
+                .err();
+            (res, bad_res)
+        })
+        .unwrap()
+        .0;
+
+    assert_eq!(read_proper_list(&owner, count_boxed).len(), 48);
+    assert_eq!(bad_wide_err, Some(BifErr::BadMap));
+}

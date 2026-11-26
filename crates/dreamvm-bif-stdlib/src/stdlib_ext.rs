@@ -828,6 +828,14 @@ pub fn bif_tuple_to_list<'call>(ctx: &mut BifCtx<'call>, tup_val: BifVal<'call>)
 
 /// `erlang:list_to_tuple/1`
 pub fn bif_list_to_tuple<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>) -> BifRet<'call> {
+    list_to_tuple_with_max(ctx, list_val, crate::term_conversions::MAX_TUPLE_SIZE)
+}
+
+fn list_to_tuple_with_max<'call>(
+    ctx: &mut BifCtx<'call>,
+    list_val: BifVal<'call>,
+    max_arity: usize,
+) -> BifRet<'call> {
     let mut cur = list_val.raw();
     if cur.is_nil() {
         return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::EMPTY_TUPLE));
@@ -843,7 +851,12 @@ pub fn bif_list_to_tuple<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>
         };
         let elem = pair[0];
         if let Some(vec) = spill.as_mut() {
+            if vec.len() >= max_arity {
+                return BifRet::err(BifErr::BadArg);
+            }
             vec.push(elem);
+        } else if stack_len >= max_arity {
+            return BifRet::err(BifErr::BadArg);
         } else if let Some(slot) = stack_elems.get_mut(stack_len) {
             *slot = elem;
             stack_len += 1;
@@ -992,18 +1005,24 @@ fn pop_traversal_stack(
     inline_stack.get(*inline_len).copied()
 }
 
+#[inline]
+fn encode_iolist_total(heap: &mut HeapMut<'_>, total: u128) -> RawWord {
+    match i64::try_from(total).ok().and_then(RawWord::try_from_i64) {
+        Some(w) => w,
+        None => dreamvm_core_heap::bigint::from_u128(heap, total),
+    }
+}
+
 /// `erlang:iolist_size/1` — tail-steps flat lists with an inline `[RawWord; 16]` stack
 /// (`0` `Vec` heap allocations on flat and `<= 16`-deep iolists; spill `Vec` for `10,000`-deep lists).
-pub fn bif_iolist_size<'call>(ctx: &BifCtx<'call>, iolist_val: BifVal<'call>) -> BifRet<'call> {
+pub fn bif_iolist_size<'call>(ctx: &mut BifCtx<'call>, iolist_val: BifVal<'call>) -> BifRet<'call> {
     let root = iolist_val.raw();
     if root.is_nil() {
         return BifRet::ok(BifVal::small(0));
     }
     if let Some(len) = aligned_binary_byte_len(&ctx.heap, root) {
-        return match RawWord::try_from_i64(len as i64) {
-            Some(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
-            None => BifRet::err(BifErr::SystemLimit),
-        };
+        let w = encode_iolist_total(&mut ctx.heap, len as u128);
+        return BifRet::ok(BifVal::from_raw_unchecked_call(w));
     }
     if !is_cons_word(root) {
         return BifRet::err(BifErr::BadArg);
@@ -1035,7 +1054,10 @@ pub fn bif_iolist_size<'call>(ctx: &BifCtx<'call>, iolist_val: BifVal<'call>) ->
                             push_spill_stack(&inline_stack, &mut spill, tail);
                         }
                     } else if let Some(len) = aligned_binary_byte_len(&ctx.heap, tail) {
-                        total += len as u128;
+                        let Some(next_total) = total.checked_add(len as u128) else {
+                            return BifRet::err(BifErr::SystemLimit);
+                        };
+                        total = next_total;
                     } else {
                         return BifRet::err(BifErr::BadArg);
                     }
@@ -1048,10 +1070,16 @@ pub fn bif_iolist_size<'call>(ctx: &BifCtx<'call>, iolist_val: BifVal<'call>) ->
                 if !(0..=255).contains(&b) {
                     return BifRet::err(BifErr::BadArg);
                 }
-                total += 1;
+                let Some(next_total) = total.checked_add(1) else {
+                    return BifRet::err(BifErr::SystemLimit);
+                };
+                total = next_total;
             } else if !head.is_nil() {
                 if let Some(len) = aligned_binary_byte_len(&ctx.heap, head) {
-                    total += len as u128;
+                    let Some(next_total) = total.checked_add(len as u128) else {
+                        return BifRet::err(BifErr::SystemLimit);
+                    };
+                    total = next_total;
                 } else {
                     return BifRet::err(BifErr::BadArg);
                 }
@@ -1062,7 +1090,10 @@ pub fn bif_iolist_size<'call>(ctx: &BifCtx<'call>, iolist_val: BifVal<'call>) ->
             } else if is_cons_word(tail) {
                 cur = tail;
             } else if let Some(len) = aligned_binary_byte_len(&ctx.heap, tail) {
-                total += len as u128;
+                let Some(next_total) = total.checked_add(len as u128) else {
+                    return BifRet::err(BifErr::SystemLimit);
+                };
+                total = next_total;
                 break;
             } else {
                 return BifRet::err(BifErr::BadArg);
@@ -1071,10 +1102,8 @@ pub fn bif_iolist_size<'call>(ctx: &BifCtx<'call>, iolist_val: BifVal<'call>) ->
         next_cur = pop_traversal_stack(&inline_stack, &mut inline_len, &mut spill);
     }
 
-    match i64::try_from(total).ok().and_then(RawWord::try_from_i64) {
-        Some(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
-        None => BifRet::err(BifErr::SystemLimit),
-    }
+    let w = encode_iolist_total(&mut ctx.heap, total);
+    BifRet::ok(BifVal::from_raw_unchecked_call(w))
 }
 
 // ============================================================================
@@ -1652,6 +1681,9 @@ fn otp_map_path(heap: &HeapMut<'_>, pos: RawWord) -> Option<u128> {
         return None;
     }
     let limbs = tail.get(1..1 + RawWord::header_payload(hdr))?;
+    if limbs.len() > 2 {
+        return None;
+    }
     let low = u128::from(limbs.first()?.0);
     let high = limbs.get(1).map_or(0, |w| u128::from(w.0));
     Some(low | (high << 64))
@@ -1778,10 +1810,9 @@ fn cbif_erlang_binary_to_list_1<'call>(
     bif_binary_to_list(env.ctx, a0)
 }
 
-/// The byte size of the binary `w`, if it is a whole-byte binary.
+/// The byte size of the binary `w`, if it is a whole-byte binary (aligned or bit-shifted).
 fn binary_len(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<usize> {
-    let read = env.turn_read();
-    dreamvm_core_heap::binary::read_binary(&read, read.brand(w)).map(|v| v.as_slice().len())
+    aligned_binary_byte_len(&env.ctx.heap, w)
 }
 
 fn cbif_erlang_binary_to_list_3<'call>(
@@ -1833,7 +1864,15 @@ fn cbif_lists_flatten_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    bif_lists_flatten(env.ctx, a0)
+    let ret = bif_lists_flatten(env.ctx, a0);
+    if ret.into_result() == Err(BifErr::BadArg) {
+        let fc = RawWord::atom(env.atoms.intern("function_clause"));
+        return dreamvm_core_bif::yielding::raise_cold_raw(
+            dreamvm_core_bif::yielding::ExcClass::Error,
+            fc,
+        );
+    }
+    ret
 }
 
 fn cbif_maps_keys_1<'call>(
@@ -1924,7 +1963,8 @@ fn maps_iterator_to_list<'call>(
             env.bad_culprit = iter_val.raw();
             return BifRet::err(BifErr::BadMap);
         };
-        let path_ok = path.as_small().is_some() || path.is_nil() || is_cons_word(path);
+        let path_ok =
+            otp_map_path(&env.ctx.heap, path).is_some() || path.is_nil() || is_cons_word(path);
         if !path_ok || !is_map_word(&env.ctx.heap, map) {
             env.bad_culprit = iter_val.raw();
             return BifRet::err(BifErr::BadMap);
@@ -2574,4 +2614,59 @@ fn heap_term_eq_exact(
     b_root: RawWord,
 ) -> bool {
     beam_eq_exact_in_heap_with_atom_table(heap, atoms, a_root, b_root)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use dreamvm_core_bif::RegionOwnerBifExt;
+    use dreamvm_core_heap::RegionOwner;
+
+    #[test]
+    fn list_to_tuple_enforces_max_arity_gate_before_allocation() {
+        assert_eq!(crate::term_conversions::MAX_TUPLE_SIZE, (1 << 24) - 1);
+        let mut owner = RegionOwner::with_capacity(1024, 128);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut list20 = BifVal::nil();
+                for i in (0..20i64).rev() {
+                    list20 = ctx.cons(BifVal::small(i), list20);
+                }
+                assert!(
+                    list_to_tuple_with_max(ctx, list20, 20)
+                        .into_result()
+                        .is_ok()
+                );
+                assert_eq!(
+                    list_to_tuple_with_max(ctx, list20, 19).into_result(),
+                    Err(BifErr::BadArg)
+                );
+                assert_eq!(
+                    list_to_tuple_with_max(ctx, list20, 10).into_result(),
+                    Err(BifErr::BadArg)
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn iolist_size_boxes_totals_outside_immediate_small_domain() {
+        let mut owner = RegionOwner::with_capacity(1024, 128);
+        owner
+            .with_bif_ctx(|ctx| {
+                let small_max = dreamvm_core_word::SMALL_MAX as u128;
+                let w_small = encode_iolist_total(&mut ctx.heap, small_max);
+                assert_eq!(w_small.as_small(), Some(dreamvm_core_word::SMALL_MAX));
+
+                let over_small = small_max + 1;
+                let w_big = encode_iolist_total(&mut ctx.heap, over_small);
+                assert!(w_big.as_small().is_none(), "must box totals > SMALL_MAX");
+                assert_eq!(otp_map_path(&ctx.heap, w_big), Some(over_small));
+
+                let huge = u128::MAX;
+                let w_huge = encode_iolist_total(&mut ctx.heap, huge);
+                assert_eq!(otp_map_path(&ctx.heap, w_huge), Some(huge));
+            })
+            .unwrap();
+    }
 }

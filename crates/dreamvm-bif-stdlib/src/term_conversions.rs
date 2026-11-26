@@ -12,7 +12,7 @@ use dreamvm_core_heap::term_cmp::term_eq_exact_with_atoms;
 use dreamvm_core_word::RawWord;
 
 /// OTP's `ERTS_MAX_TUPLE_SIZE`: a tuple that would exceed it raises `badarg`.
-const MAX_TUPLE_SIZE: usize = 16 * 1024 * 1024 - 1;
+pub(crate) const MAX_TUPLE_SIZE: usize = 16 * 1024 * 1024 - 1;
 
 /// `erlang:append_element(Tuple1, Term) -> Tuple2` (`bif.c` `append_element_2`).
 fn impl_erlang_append_element_2<'call>(

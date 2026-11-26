@@ -6,8 +6,12 @@
 //! yield cooperatively across turns, reporting the real public BIF MFA.
 
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
+use dreamvm_core_heap::region::HeapMut;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
-use dreamvm_core_word::{AtomTable, RawWord, SPACE_YOUNG, TAG_CONS};
+use dreamvm_core_word::{
+    AtomTable, HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS,
+};
 
 use dreamvm_core_bif::yielding::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
@@ -179,6 +183,105 @@ pub struct BinaryToList {
     hi: usize,
 }
 
+/// Copies `dst.len()` whole bytes starting at byte offset `start` from any
+/// whole-byte binary (byte-aligned or bit-shifted sub-binary) into `dst`.
+fn copy_whole_byte_range(heap: &HeapMut<'_>, bin: RawWord, start: usize, dst: &mut [u8]) -> bool {
+    let end = match start.checked_add(dst.len()) {
+        Some(e) => e,
+        None => return false,
+    };
+    {
+        let r = dreamvm_core_heap::region::TurnRead::new(
+            [&heap.young[..heap.young_top], heap.old, heap.lit, &[]],
+            heap.bins,
+        );
+        if let Some(view) = dreamvm_core_heap::binary::read_binary(&r, r.brand(bin)) {
+            if let Some(slice) = view.as_slice().get(start..end) {
+                dst.copy_from_slice(slice);
+                return true;
+            }
+            return false;
+        }
+    }
+    // Bit-shifted whole-byte sub-binary (`bit_len_rem == 0 && bit_off_rem != 0`).
+    let Some(tail) = heap.object_tail(bin, TAG_BOXED) else {
+        return false;
+    };
+    let Some(sub) = tail.first_chunk::<4>() else {
+        return false;
+    };
+    let hdr = sub[0].0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_SUB_BIN {
+        return false;
+    }
+    let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+    if bit_len_rem != 0 || bit_off_rem == 0 {
+        return false;
+    }
+    let orig = sub[1];
+    let byte_off = sub[2].0 as usize;
+    let byte_len = sub[3].0 as usize;
+    if end > byte_len {
+        return false;
+    }
+    let Some(bit_off) = byte_off
+        .checked_add(start)
+        .and_then(|b| b.checked_mul(8))
+        .and_then(|bits| bits.checked_add(usize::from(bit_off_rem)))
+    else {
+        return false;
+    };
+    let shift = bit_off & 7;
+    let start_byte = bit_off >> 3;
+    let Some(orig_tail) = heap.object_tail(orig, TAG_BOXED) else {
+        return false;
+    };
+    let Some(&orig_hdr_w) = orig_tail.first() else {
+        return false;
+    };
+    let orig_hdr = orig_hdr_w.0;
+    let orig_total = RawWord::header_payload(orig_hdr);
+    let Some(need_end_byte) = start_byte.checked_add(dst.len() + 1) else {
+        return false;
+    };
+    if need_end_byte > orig_total {
+        return false;
+    }
+    match orig_hdr & HDR_SUBTAG_MASK {
+        HDR_REFC_BIN => {
+            let Some(&id_w) = orig_tail.get(1) else {
+                return false;
+            };
+            let Some(slice) = heap.bins.get_slice(id_w.0 as u32, orig_total) else {
+                return false;
+            };
+            let Some(win) = slice.get(start_byte..need_end_byte) else {
+                return false;
+            };
+            for (out, pair) in dst.iter_mut().zip(win.array_windows::<2>()) {
+                *out = (pair[0] << shift) | (pair[1] >> (8 - shift));
+            }
+            true
+        }
+        HDR_HEAP_BIN => {
+            let Some(words) = orig_tail.get(1..1 + orig_total.div_ceil(8)) else {
+                return false;
+            };
+            let read_byte = |idx: usize| -> u8 {
+                let w = words.get(idx >> 3).map_or(0, |rw| rw.0);
+                ((w >> ((idx & 7) * 8)) & 0xFF) as u8
+            };
+            for (i, out) in dst.iter_mut().enumerate() {
+                let b0 = read_byte(start_byte + i);
+                let b1 = read_byte(start_byte + i + 1);
+                *out = (b0 << shift) | (b1 >> (8 - shift));
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 impl CoreYieldingBif for BinaryToList {
     fn step(
         &mut self,
@@ -198,32 +301,12 @@ impl CoreYieldingBif for BinaryToList {
         while remaining > 0 {
             let block_len = remaining.min(buf.len());
             let block_start = self.hi - block_len;
-            {
-                let r = dreamvm_core_heap::region::TurnRead::new(
-                    [
-                        &ctx.heap.young[..ctx.heap.young_top],
-                        ctx.heap.old,
-                        ctx.heap.lit,
-                        &[],
-                    ],
-                    ctx.heap.bins,
-                );
-                let Some(view) = dreamvm_core_heap::binary::read_binary(&r, r.brand(roots[LIST]))
-                else {
-                    return CoreYieldStep::Failed {
-                        err: BifErr::BadArg,
-                        culprit: RawWord::nil(),
-                        reductions: 1,
-                    };
+            if !copy_whole_byte_range(&ctx.heap, roots[LIST], block_start, &mut buf[..block_len]) {
+                return CoreYieldStep::Failed {
+                    err: BifErr::BadArg,
+                    culprit: RawWord::nil(),
+                    reductions: 1,
                 };
-                let Some(slice) = view.as_slice().get(block_start..self.hi) else {
-                    return CoreYieldStep::Failed {
-                        err: BifErr::BadArg,
-                        culprit: RawWord::nil(),
-                        reductions: 1,
-                    };
-                };
-                buf[..block_len].copy_from_slice(slice);
             }
             let block = &buf[..block_len];
             let need = block_len * 2;
