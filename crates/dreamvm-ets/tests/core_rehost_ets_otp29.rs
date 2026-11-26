@@ -2832,3 +2832,814 @@ fn s2b_compiled_match_spec_run_r_and_simd_prefilter_otp29_parity() {
     dreamvm_core_bif::registry::fallback_resource_table().drain_finalizers();
     assert_eq!(Ets::live_bytes(), base_ets);
 }
+
+fn call_compat_with_cause(
+    entry: &CoreBifEntry,
+    owner: &mut RegionOwner,
+    stub_ets: &CoreHeapStubRegistry,
+    atoms: &AtomTable,
+    caller: RawWord,
+    build_args: impl FnOnce(&mut HeapMut<'_>, &AtomTable) -> Vec<RawWord>,
+) -> (Result<RawWord, BifErr>, Option<&'static str>) {
+    dreamvm_core_bif::registry::clear_bif_call_meta();
+    let (res, _) = owner
+        .with_bif_ctx(|ctx| {
+            let raw_args = build_args(&mut ctx.heap, atoms);
+            let args: Vec<BifVal<'_>> = raw_args
+                .into_iter()
+                .map(BifVal::from_raw_unchecked_call)
+                .collect();
+            let mut env = CoreBifEnv::with_defaults(ctx, caller, atoms, stub_ets);
+            (entry.func)(&mut env, &args)
+                .into_result()
+                .map(BifVal::raw)
+        })
+        .expect("bif ctx");
+    let cause = dreamvm_core_bif::registry::take_error_cause();
+    (res, cause)
+}
+
+#[test]
+fn restore_boot_snapshot_invalidates_retained_tables_and_fast_cache() {
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    let stub = CoreHeapStubRegistry::new();
+    let _bind = bind_core_ets_registry(&stub, Arc::clone(&reg));
+    let mut owner_region = RegionOwner::with_capacity(4096, 1024);
+    let p1 = pid(1);
+
+    let (old_arc, old_handle) = owner_region
+        .with_heap_mut(|h| {
+            reg.create_table(
+                h,
+                &atoms,
+                p1,
+                atoms.intern("old_named"),
+                dreamvm_ets::CoreEtsCreateOptions {
+                    named_table: true,
+                    access: AccessMode::Public,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("create old_named")
+        })
+        .unwrap()
+        .0;
+
+    // Warm the thread-local fast table cache with `old_named`.
+    let compat_lookup = lookup_compat_bif("lookup", 2);
+    let (res, cause) =
+        call_compat_with_cause(compat_lookup, &mut owner_region, &stub, &atoms, p1, |_, _| {
+            vec![old_handle, RawWord::small(1)]
+        });
+    assert_eq!(res, Ok(RawWord::nil()));
+    assert_eq!(cause, None);
+
+    // Replace the directory via restore while still holding `old_arc` alive.
+    reg.restore_boot_snapshot(1, Vec::new())
+        .expect("empty restore succeeds");
+
+    // Fast path must no longer resolve the retired `old_named` table.
+    let (res_after, cause_after) =
+        call_compat_with_cause(compat_lookup, &mut owner_region, &stub, &atoms, p1, |_, _| {
+            vec![old_handle, RawWord::small(1)]
+        });
+    assert_eq!(res_after, Err(BifErr::BadArg));
+    assert_eq!(cause_after, Some("id"));
+    assert_eq!(reg.table_count(), 0);
+    drop(old_arc);
+}
+
+#[test]
+fn table_quota_reservation_releases_to_reserving_account_across_scopes() {
+    use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    let p1 = pid(1);
+
+    let acct_a = IsolateQuotaAccount::new(IsolateMemoryQuota {
+        max_ets_tables: 2,
+        ..IsolateMemoryQuota::default()
+    });
+    let acct_b = IsolateQuotaAccount::new(IsolateMemoryQuota {
+        max_ets_tables: 2,
+        ..IsolateMemoryQuota::default()
+    });
+
+    let reg = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    let (h1, h2) = with_isolate_quota(Some(&acct_a), || {
+        let (_, h1) = region
+            .with_heap_mut(|h| {
+                reg.create_table(h, &atoms, p1, atoms.intern("qa1"), Default::default(), None)
+                    .unwrap()
+            })
+            .unwrap()
+            .0;
+        let (_, h2) = region
+            .with_heap_mut(|h| {
+                reg.create_table(h, &atoms, p1, atoms.intern("qa2"), Default::default(), None)
+                    .unwrap()
+            })
+            .unwrap()
+            .0;
+        (h1, h2)
+    });
+    assert_eq!(acct_a.snapshot().ets_tables, 2);
+
+    // Delete first table with NO active quota scope -> must still release `acct_a`.
+    region
+        .with_heap_mut(|h| reg.delete_table(h, p1, h1).unwrap())
+        .unwrap();
+    assert_eq!(acct_a.snapshot().ets_tables, 1);
+
+    // Delete second table inside `acct_b` -> must release `acct_a`, leaving `acct_b` untouched.
+    with_isolate_quota(Some(&acct_b), || {
+        region
+            .with_heap_mut(|h| reg.delete_table(h, p1, h2).unwrap())
+            .unwrap();
+    });
+    assert_eq!(acct_a.snapshot().ets_tables, 0);
+    assert_eq!(acct_b.snapshot().ets_tables, 0);
+
+    // Restore under `acct_b` replaces a table created under `acct_a` and releases `acct_a`.
+    with_isolate_quota(Some(&acct_a), || {
+        region
+            .with_heap_mut(|h| {
+                reg.create_table(h, &atoms, p1, atoms.intern("qa3"), Default::default(), None)
+                    .unwrap()
+            })
+            .unwrap();
+    });
+    assert_eq!(acct_a.snapshot().ets_tables, 1);
+    let (next_id, snaps) = reg.export_boot_snapshot();
+    with_isolate_quota(Some(&acct_b), || {
+        reg.restore_boot_snapshot(next_id, snaps).unwrap();
+    });
+    assert_eq!(acct_a.snapshot().ets_tables, 0);
+    assert_eq!(acct_b.snapshot().ets_tables, 1);
+
+    // Dropping the registry releases remaining reservations automatically.
+    drop(reg);
+    assert_eq!(acct_b.snapshot().ets_tables, 0);
+}
+
+#[test]
+fn create_table_quota_audit_runs_outside_lock_and_estimates_lock_stripes() {
+    use dreamvm_core_heap::quota::{
+        IsolateMemoryQuota, IsolateQuotaAccount, IsolateQuotaAuditEvent, IsolateQuotaKind,
+        with_isolate_quota,
+    };
+    use dreamvm_ets::WriteConcurrency;
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    let p1 = pid(1);
+
+    let acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+        max_ets_tables: 1,
+        ..IsolateMemoryQuota::default()
+    });
+    let observed_count = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let reg_hook = Arc::clone(&reg);
+    let obs_hook = Arc::clone(&observed_count);
+    acct.set_audit_hook(Some(Arc::new(move |ev| {
+        if matches!(
+            ev,
+            IsolateQuotaAuditEvent::MemoryHardRefusal {
+                kind: IsolateQuotaKind::EtsTables,
+                ..
+            }
+        ) {
+            // Would deadlock if `try_acquire_ets_table` ran under `reg.inner.write()`.
+            obs_hook.store(reg_hook.table_count(), std::sync::atomic::Ordering::SeqCst);
+        }
+    })));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reg_worker = Arc::clone(&reg);
+    let atoms_worker = Arc::clone(&atoms);
+    let handle = thread::spawn(move || {
+        let mut worker_region = RegionOwner::with_capacity(4096, 1024);
+        with_isolate_quota(Some(&acct), || {
+            worker_region
+                .with_heap_mut(|h| {
+                    reg_worker
+                        .create_table(
+                            h,
+                            &atoms_worker,
+                            p1,
+                            atoms_worker.intern("t1"),
+                            Default::default(),
+                            None,
+                        )
+                        .expect("first table fits");
+                    let err = reg_worker.create_table(
+                        h,
+                        &atoms_worker,
+                        p1,
+                        atoms_worker.intern("t2"),
+                        Default::default(),
+                        None,
+                    );
+                    assert!(matches!(
+                        err,
+                        Err(dreamvm_core_heap::region::HeapErr::SystemLimit)
+                    ));
+                })
+                .unwrap();
+        });
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("create_table quota audit hook deadlocked on registry write lock");
+    handle.join().expect("quota audit worker thread panicked");
+    assert_eq!(observed_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Explicit 32,768 lock stripes (~4 MiB) must be refused by a 64 KiB ETS byte cap.
+    let byte_acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+        max_ets_bytes: 64 * 1024,
+        ..IsolateMemoryQuota::default()
+    });
+    let reg_bytes = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    with_isolate_quota(Some(&byte_acct), || {
+        region
+            .with_heap_mut(|h| {
+                let err = reg_bytes.create_table(
+                    h,
+                    &atoms,
+                    p1,
+                    atoms.intern("huge_locks"),
+                    dreamvm_ets::CoreEtsCreateOptions {
+                        access: AccessMode::Public,
+                        write_concurrency: WriteConcurrency::ExplicitLocks(32_768),
+                        ..Default::default()
+                    },
+                    None,
+                );
+                assert!(matches!(err, Err(dreamvm_core_heap::region::HeapErr::SystemLimit)));
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn restore_boot_snapshot_validates_inventory_limit_and_rolls_back_quota() {
+    use dreamvm_core_heap::ets::ETS_TID_REF_FLAG;
+    use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
+    use dreamvm_ets::core_rehost::EtsTableSnapshot;
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    let p1 = pid(1);
+
+    let (_, existing_handle) = region
+        .with_heap_mut(|h| {
+            reg.create_table(
+                h,
+                &atoms,
+                p1,
+                atoms.intern("keep_me"),
+                dreamvm_ets::CoreEtsCreateOptions {
+                    named_table: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+        })
+        .unwrap()
+        .0;
+
+    let make_snap = |id_num: u64, name: &str, named_table: bool| EtsTableSnapshot {
+        id_num,
+        tid_ref_id: ETS_TID_REF_FLAG | id_num,
+        table_type: TableType::Set,
+        named_table,
+        name_atom: atoms.intern(name),
+        owner_pid: p1,
+        access: AccessMode::Public,
+        keypos_1based: 1,
+        read_concurrency: false,
+        write_concurrency: dreamvm_ets::WriteConcurrency::Off,
+        compressed: false,
+        decentralized_counters: false,
+        heir: None,
+        rows: Vec::new(),
+    };
+
+    // 1. Inconsistent `tid_ref_id`, duplicate `id_num`, duplicate named table, `next_id <= id_num`.
+    let mut bad_ref = make_snap(1, "s1", false);
+    bad_ref.tid_ref_id = ETS_TID_REF_FLAG | 99;
+    assert!(reg.restore_boot_snapshot(2, vec![bad_ref]).is_err());
+    assert!(
+        reg.restore_boot_snapshot(3, vec![make_snap(1, "a", false), make_snap(1, "b", false)])
+            .is_err()
+    );
+    assert!(
+        reg.restore_boot_snapshot(3, vec![make_snap(1, "dup", true), make_snap(2, "dup", true)])
+            .is_err()
+    );
+    assert!(reg.restore_boot_snapshot(2, vec![make_snap(2, "a", false)]).is_err());
+
+    // 2. Destination `max_tables` ceiling.
+    reg.set_max_tables(1);
+    assert!(matches!(
+        reg.restore_boot_snapshot(3, vec![make_snap(1, "a", false), make_snap(2, "b", false)]),
+        Err(dreamvm_core_heap::region::HeapErr::SystemLimit)
+    ));
+    reg.set_max_tables(u32::MAX);
+
+    // 3. Isolate quota refusal mid-snapshot must leave existing directory intact and leak 0 slots.
+    let acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+        max_ets_tables: 1,
+        ..IsolateMemoryQuota::default()
+    });
+    with_isolate_quota(Some(&acct), || {
+        let err = reg.restore_boot_snapshot(
+            3,
+            vec![make_snap(1, "a", true), make_snap(2, "b", true)],
+        );
+        assert!(matches!(err, Err(dreamvm_core_heap::region::HeapErr::SystemLimit)));
+    });
+    assert_eq!(acct.snapshot().ets_tables, 0);
+    assert_eq!(reg.table_count(), 1);
+    let still_live = region
+        .with_heap_mut(|h| reg.resolve_table(h, existing_handle).is_some())
+        .unwrap()
+        .0;
+    assert!(still_live);
+}
+
+#[test]
+fn default_registry_exceeds_8192_tables_and_batched_shutdown_preserves_order() {
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    let mut region = RegionOwner::with_capacity(65536, 4096);
+    let p_keep = pid(1);
+    let p_drop = pid(2);
+
+    assert_eq!(reg.max_tables(), u32::MAX);
+
+    // Explicit `set_max_tables` below 8,192 is honored directly.
+    let capped = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    capped.set_max_tables(2);
+    assert_eq!(capped.max_tables(), 2);
+    region
+        .with_heap_mut(|h| {
+            capped
+                .create_table(h, &atoms, p_keep, atoms.intern("c1"), Default::default(), None)
+                .unwrap();
+            capped
+                .create_table(h, &atoms, p_keep, atoms.intern("c2"), Default::default(), None)
+                .unwrap();
+            assert!(matches!(
+                capped.create_table(h, &atoms, p_keep, atoms.intern("c3"), Default::default(), None),
+                Err(dreamvm_core_heap::region::HeapErr::SystemLimit)
+            ));
+        })
+        .unwrap();
+
+    // Default registry allows > 8,192 tables (matching OTP 29 where +e is a sizing hint).
+    let (k1, k2) = region
+        .with_heap_mut(|h| {
+            let (t_first, _) = reg
+                .create_table(h, &atoms, p_keep, atoms.intern("k1"), Default::default(), None)
+                .unwrap();
+            let tmp_name = atoms.intern("tmp_tab");
+            for _ in 0..8_200 {
+                reg.create_table(h, &atoms, p_drop, tmp_name, Default::default(), None)
+                    .expect("default registry must allow > 8192 tables");
+            }
+            let (t_last, _) = reg
+                .create_table(h, &atoms, p_keep, atoms.intern("k2"), Default::default(), None)
+                .unwrap();
+            (t_first.id(), t_last.id())
+        })
+        .unwrap()
+        .0;
+    assert_eq!(reg.table_count(), 8_202);
+    let removed = reg.shutdown_owner_without_heir(p_drop);
+    assert_eq!(removed, 8_200);
+    let remaining: Vec<_> = reg.tables().into_iter().map(|t| t.id()).collect();
+    assert_eq!(remaining, vec![k1, k2]);
+}
+
+#[test]
+fn give_away_reverts_when_recipient_dies_concurrently_without_settlement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    let p1 = pid(1);
+    let p2 = pid(2);
+
+    let (table, handle) = region
+        .with_heap_mut(|h| {
+            reg.create_table(h, &atoms, p1, atoms.intern("ga_race"), Default::default(), None)
+                .unwrap()
+        })
+        .unwrap()
+        .0;
+
+    // Alive for the two pre-commit probes, dead on the post-commit verification probe.
+    let probes = AtomicUsize::new(0);
+    let is_alive = |p: RawWord| -> bool {
+        if p == p2 {
+            probes.fetch_add(1, Ordering::SeqCst) < 2
+        } else {
+            true
+        }
+    };
+    let res = region
+        .with_heap_mut(|h| {
+            reg.give_away_in_heap(h, p1, handle, p2, atom(&atoms, "gift"), Some(&is_alive))
+        })
+        .unwrap()
+        .0;
+    assert!(matches!(res, Err(dreamvm_core_heap::region::HeapErr::BadArg)));
+    assert_eq!(table.owner_pid(), p1);
+}
+
+#[test]
+fn handle_owner_exit_probes_concurrently_changed_heir() {
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    let p_owner = pid(1);
+    let p_heir_1 = pid(2);
+    let p_heir_2 = pid(3);
+
+    let (t1, t2, h2) = region
+        .with_heap_mut(|h| {
+            let (t1, _) = reg
+                .create_table(
+                    h,
+                    &atoms,
+                    p_owner,
+                    atoms.intern("he1"),
+                    dreamvm_ets::CoreEtsCreateOptions {
+                        silent_heir: Some(p_heir_1),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            let (t2, h2) = reg
+                .create_table(h, &atoms, p_owner, atoms.intern("he2"), Default::default(), None)
+                .unwrap();
+            (t1, t2, h2)
+        })
+        .unwrap()
+        .0;
+
+    let mut mutated = false;
+    let batch = reg.handle_owner_exit(p_owner, |hp| {
+        if hp == p_heir_1 && !mutated {
+            mutated = true;
+            // Simulate concurrent `setopts` installing a previously unprobed heir on `t2`.
+            region
+                .with_heap_mut(|h| {
+                    let opt = h.alloc_tuple2(atom(&atoms, "heir"), p_heir_2);
+                    reg.setopts_in_heap(h, &atoms, p_owner, h2, opt, None)
+                        .expect("setopts during probe");
+                })
+                .unwrap();
+        }
+        hp == p_heir_1 || hp == p_heir_2
+    });
+    assert!(batch.destroyed_tables.is_empty());
+    assert_eq!(t1.owner_pid(), p_heir_1);
+    assert_eq!(t2.owner_pid(), p_heir_2);
+}
+
+#[test]
+fn compat_error_causes_match_otp29_and_fast_path_does_not_retry() {
+    use dreamvm_core_heap::quota::{
+        IsolateMemoryQuota, IsolateQuotaAccount, IsolateQuotaAuditEvent, with_isolate_quota,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    let stub = CoreHeapStubRegistry::new();
+    let _bind = bind_core_ets_registry(&stub, Arc::clone(&reg));
+    let mut region = RegionOwner::with_capacity(8192, 2048);
+    let p_owner = pid(1);
+    let p_other = pid(2);
+    let p_dead = pid(3);
+
+    reg.set_host_hooks(dreamvm_ets::CoreEtsHostHooks {
+        is_alive: Some(Arc::new(move |p| p != p_dead)),
+        ..Default::default()
+    });
+
+    let c_new = lookup_compat_bif("new", 2);
+    let c_insert = lookup_compat_bif("insert", 2);
+    let c_le3 = lookup_compat_bif("lookup_element", 3);
+    let c_uc3 = lookup_compat_bif("update_counter", 3);
+    let c_uc4 = lookup_compat_bif("update_counter", 4);
+    let c_ue3 = lookup_compat_bif("update_element", 3);
+    let c_ue4 = lookup_compat_bif("update_element", 4);
+    let c_ga = lookup_compat_bif("give_away", 3);
+    let c_so = lookup_compat_bif("setopts", 2);
+    let c_sd = lookup_compat_bif("select_delete", 2);
+
+    // 1. `new/2`: duplicate name with valid options -> `already_exists`; invalid option -> `None`.
+    let (res, cause) = call_compat_with_cause(c_new, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![atom(a, "dup_tab"), list(h, &[atom(a, "named_table"), atom(a, "public")])]
+    });
+    let t_pub = res.expect("create dup_tab");
+    assert_eq!(cause, None);
+
+    let (res, cause) = call_compat_with_cause(c_new, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![atom(a, "dup_tab"), list(h, &[atom(a, "named_table")])]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("already_exists"));
+
+    let (res, cause) = call_compat_with_cause(c_new, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![
+            atom(a, "dup_tab"),
+            list(h, &[atom(a, "named_table"), atom(a, "bogus_opt")]),
+        ]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, None);
+
+    // 2. Fast `insert/2`: quota refusal must fire audit ONCE (no retry via slow path).
+    let (res, _) = call_compat_with_cause(c_insert, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![t_pub, h.alloc_tuple2(atom(a, "k1"), RawWord::small(10))]
+    });
+    assert_eq!(res, Ok(RawWord::atom(ATOM_TRUE)));
+
+    let acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+        max_ets_bytes: 1,
+        ..IsolateMemoryQuota::default()
+    });
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let ref_hook = Arc::clone(&refusals);
+    acct.set_audit_hook(Some(Arc::new(move |ev| {
+        if matches!(ev, IsolateQuotaAuditEvent::MemoryHardRefusal { .. }) {
+            ref_hook.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    with_isolate_quota(Some(&acct), || {
+        let (res, cause) =
+            call_compat_with_cause(c_insert, &mut region, &stub, &atoms, p_owner, |h, a| {
+                vec![t_pub, h.alloc_tuple2(atom(a, "k_q"), RawWord::small(1))]
+            });
+        assert_eq!(res, Err(BifErr::SystemLimit));
+        assert_eq!(cause, None);
+    });
+    assert_eq!(refusals.load(Ordering::SeqCst), 1);
+
+    // 3. `lookup_element/3`: invalid pos on missing key -> `None`; bad table + bad pos -> `id`;
+    //    missing key with valid pos -> `badkey`; OOB on present key -> `None`.
+    let (res, cause) = call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
+        vec![t_pub, atom(a, "missing"), RawWord::small(0)]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, None);
+
+    let (res, cause) = call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
+        vec![atom(a, "no_such_tab"), atom(a, "missing"), RawWord::small(0)]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("id"));
+
+    let (res, cause) = call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
+        vec![t_pub, atom(a, "missing"), RawWord::small(2)]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("badkey"));
+
+    let (res, cause) = call_compat_with_cause(c_le3, &mut region, &stub, &atoms, p_owner, |_, a| {
+        vec![t_pub, atom(a, "k1"), RawWord::small(5)]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, None);
+
+    // 4. `give_away/3`: table/access -> recipient is_pid/alive -> `not_owner` -> `owner`.
+    let (res, cause) = call_compat_with_cause(c_ga, &mut region, &stub, &atoms, p_other, |_, a| {
+        vec![t_pub, atom(a, "not_pid"), atom(a, "g")]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, None);
+
+    let (res, cause) = call_compat_with_cause(c_ga, &mut region, &stub, &atoms, p_other, |_, a| {
+        vec![t_pub, p_dead, atom(a, "g")]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, None);
+
+    let (res, cause) = call_compat_with_cause(c_ga, &mut region, &stub, &atoms, p_other, |_, a| {
+        vec![t_pub, p_owner, atom(a, "g")]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("not_owner"));
+
+    let (res, cause) = call_compat_with_cause(c_ga, &mut region, &stub, &atoms, p_owner, |_, a| {
+        vec![t_pub, p_owner, atom(a, "g")]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("owner"));
+
+    // Protected table: non-owner gets `access` before recipient check, and `select_delete(T, [])` fails.
+    let (t_prot, _) = call_compat_with_cause(c_new, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![atom(a, "prot_tab"), list(h, &[atom(a, "protected")])]
+    });
+    let t_prot = t_prot.expect("create prot_tab");
+
+    let (res, cause) = call_compat_with_cause(c_ga, &mut region, &stub, &atoms, p_other, |_, a| {
+        vec![t_prot, atom(a, "not_pid"), atom(a, "g")]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("access"));
+
+    let (res, cause) = call_compat_with_cause(c_sd, &mut region, &stub, &atoms, p_other, |_, _| {
+        vec![t_prot, RawWord::nil()]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("access"));
+
+    // 5. `update_counter/3`: arithmetic operands validated before `keypos`/`position`; missing -> `badkey`.
+    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![t_pub, atom(a, "k1"), h.alloc_tuple2(RawWord::small(1), atom(a, "not_int"))]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, None);
+
+    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![
+            t_pub,
+            atom(a, "k1"),
+            h.alloc_tuple(&[
+                RawWord::small(1),
+                RawWord::small(1),
+                atom(a, "not_int"),
+                RawWord::small(0),
+            ]),
+        ]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, None);
+
+    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![t_pub, atom(a, "k1"), h.alloc_tuple2(RawWord::small(1), RawWord::small(1))]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("keypos"));
+
+    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![t_pub, atom(a, "k1"), h.alloc_tuple2(RawWord::small(5), RawWord::small(1))]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("position"));
+
+    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![t_pub, atom(a, "missing"), h.alloc_tuple2(RawWord::small(2), RawWord::small(1))]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("badkey"));
+
+    // BigInt single-arg increment on 1-tuple -> `position`.
+    let _ = call_compat_with_cause(c_insert, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![t_pub, h.alloc_tuple(&[atom(a, "k_short")])]
+    });
+    let (res, cause) = call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![t_pub, atom(a, "k_short"), from_i128(h, 1_i128 << 80)]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("position"));
+
+    // 6. `setopts/2`: non-owner on `public` table emits `cause == None`, on `protected` emits `"access"`.
+    let (res, cause) = call_compat_with_cause(c_so, &mut region, &stub, &atoms, p_other, |h, a| {
+        vec![t_pub, h.alloc_tuple2(atom(a, "heir"), atom(a, "none"))]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, None);
+
+    let (res, cause) = call_compat_with_cause(c_so, &mut region, &stub, &atoms, p_other, |h, a| {
+        vec![t_prot, h.alloc_tuple2(atom(a, "heir"), atom(a, "none"))]
+    });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("access"));
+
+    // 7. `bag` + bad default validates default BEFORE table type (matching OTP 29.1.2).
+    let (t_bag, _) = call_compat_with_cause(c_new, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![atom(a, "bag_err"), list(h, &[atom(a, "bag")])]
+    });
+    let t_bag = t_bag.expect("create bag_err");
+
+    let (res, cause) =
+        call_compat_with_cause(c_uc4, &mut region, &stub, &atoms, p_owner, |_, a| {
+            vec![t_bag, atom(a, "k"), RawWord::small(1), atom(a, "not_tuple")]
+        });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("default"));
+
+    let (res, cause) =
+        call_compat_with_cause(c_ue4, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![
+                t_bag,
+                atom(a, "k"),
+                h.alloc_tuple2(RawWord::small(2), RawWord::small(1)),
+                atom(a, "not_tuple"),
+            ]
+        });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("default"));
+
+    let (res, cause) =
+        call_compat_with_cause(c_uc4, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![
+                t_bag,
+                atom(a, "k"),
+                RawWord::small(1),
+                h.alloc_tuple2(atom(a, "k"), RawWord::small(0)),
+            ]
+        });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("table_type"));
+
+    let (res, cause) =
+        call_compat_with_cause(c_ue4, &mut region, &stub, &atoms, p_owner, |h, a| {
+            vec![
+                t_bag,
+                atom(a, "k"),
+                h.alloc_tuple2(RawWord::small(2), RawWord::small(1)),
+                h.alloc_tuple2(atom(a, "k"), RawWord::small(0)),
+            ]
+        });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, None);
+
+    // 8. Left-to-right cell-by-cell error_info ordering for `update_counter` & `update_element`.
+    let _ = call_compat_with_cause(c_insert, &mut region, &stub, &atoms, p_owner, |h, a| {
+        vec![
+            t_pub,
+            h.alloc_tuple(&[atom(a, "k_lr"), atom(a, "not_int"), RawWord::small(10)]),
+        ]
+    });
+
+    // `[{2,1},{5,1}]` on `{k_lr, not_int, 10}` fails on cell 1 (non-int target -> `None`).
+    let (res, cause) =
+        call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+            let op1 = h.alloc_tuple2(RawWord::small(2), RawWord::small(1));
+            let op2 = h.alloc_tuple2(RawWord::small(5), RawWord::small(1));
+            vec![t_pub, atom(a, "k_lr"), list(h, &[op1, op2])]
+        });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, None);
+
+    // `[{5,1},{2,not_int}]` fails on cell 1 (`5 > arity` -> `"position"`) before cell 2.
+    let (res, cause) =
+        call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+            let op1 = h.alloc_tuple2(RawWord::small(5), RawWord::small(1));
+            let op2 = h.alloc_tuple2(RawWord::small(2), atom(a, "not_int"));
+            vec![t_pub, atom(a, "k_lr"), list(h, &[op1, op2])]
+        });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("position"));
+
+    // `[{5,1}|bad_tail]` fails on cell 1 (`"position"`) before inspecting improper tail.
+    let (res, cause) =
+        call_compat_with_cause(c_uc3, &mut region, &stub, &atoms, p_owner, |h, a| {
+            let op1 = h.alloc_tuple2(RawWord::small(5), RawWord::small(1));
+            let improper = h.alloc_cons(op1, atom(a, "bad_tail"));
+            vec![t_pub, atom(a, "k_lr"), improper]
+        });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("position"));
+
+    // `update_element/3`: `[{5,a},bad]` and `[{5,a}|bad_tail]` fail on cell 1 (`"position"`).
+    let (res, cause) =
+        call_compat_with_cause(c_ue3, &mut region, &stub, &atoms, p_owner, |h, a| {
+            let op1 = h.alloc_tuple2(RawWord::small(5), atom(a, "a"));
+            vec![t_pub, atom(a, "k_lr"), list(h, &[op1, atom(a, "bad")])]
+        });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("position"));
+
+    let (res, cause) =
+        call_compat_with_cause(c_ue3, &mut region, &stub, &atoms, p_owner, |h, a| {
+            let op1 = h.alloc_tuple2(RawWord::small(5), atom(a, "a"));
+            let improper = h.alloc_cons(op1, atom(a, "bad_tail"));
+            vec![t_pub, atom(a, "k_lr"), improper]
+        });
+    assert_eq!(res, Err(BifErr::BadArg));
+    assert_eq!(cause, Some("position"));
+}

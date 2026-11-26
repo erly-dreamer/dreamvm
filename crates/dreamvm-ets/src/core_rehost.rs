@@ -9,7 +9,7 @@ use core::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,7 +43,11 @@ pub const ETS_REQ_REF_FLAG: u64 = 1_u64 << 59;
 const ETS_REF_KIND_MASK: u64 = ETS_TID_REF_FLAG | ETS_REQ_REF_FLAG;
 const ETS_REF_ID_MASK: u64 = (1_u64 << 59) - 1;
 
-/// OTP default `+e` maximum table floor.
+/// Default initial named-table index sizing hint (`+e` compatibility constant).
+///
+/// Matching OTP 29, the registry does not enforce a hard 8,192-table cap by
+/// default; callers may install an explicit ceiling with
+/// [`CoreEtsRegistry::set_max_tables`].
 pub const DEFAULT_MAX_TABLES: u32 = 8_192;
 
 /// Maximum explicit lock count accepted by `{write_concurrency, {debug_hash_fixed_number_of_locks, N}}`.
@@ -256,6 +260,128 @@ struct LiteralMsCache {
     next_evict: usize,
 }
 
+struct EtsTableQuotaReservation {
+    account: Mutex<Option<Weak<dreamvm_core_heap::quota::IsolateQuotaAccount>>>,
+}
+
+impl EtsTableQuotaReservation {
+    fn none() -> Self {
+        Self {
+            account: Mutex::new(None),
+        }
+    }
+
+    fn try_acquire() -> Result<Self, HeapErr> {
+        if !dreamvm_core_heap::quota::has_active_isolate_quota() {
+            return Ok(Self::none());
+        }
+        let acquired = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+            if acct.try_acquire_ets_table() {
+                Ok(Some(Arc::downgrade(acct)))
+            } else {
+                Err(HeapErr::SystemLimit)
+            }
+        });
+        match acquired {
+            Some(Ok(weak)) => Ok(Self {
+                account: Mutex::new(weak),
+            }),
+            Some(Err(e)) => Err(e),
+            None => Ok(Self::none()),
+        }
+    }
+
+    fn release(&self) {
+        let weak = self
+            .account
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(weak) = weak
+            && let Some(acct) = weak.upgrade()
+        {
+            acct.release_ets_table();
+        }
+    }
+}
+
+impl Drop for EtsTableQuotaReservation {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn estimate_new_table_bytes(
+    table_type: TableType,
+    access: AccessMode,
+    effective_rc: bool,
+    effective_wc: WriteConcurrency,
+    effective_dc: bool,
+) -> usize {
+    let use_catree = table_type == TableType::OrderedSet
+        && access != AccessMode::Private
+        && matches!(effective_wc, WriteConcurrency::On | WriteConcurrency::Auto);
+    let storage_bytes = match table_type {
+        TableType::OrderedSet => {
+            if use_catree {
+                512
+            } else {
+                256
+            }
+        }
+        TableType::Set | TableType::Bag | TableType::DuplicateBag => {
+            let locks: usize = if access == AccessMode::Private {
+                1
+            } else {
+                match effective_wc {
+                    WriteConcurrency::Off => 1,
+                    WriteConcurrency::On => 64,
+                    WriteConcurrency::Auto => {
+                        if effective_rc {
+                            128
+                        } else {
+                            64
+                        }
+                    }
+                    WriteConcurrency::ExplicitLocks(n) => {
+                        (n.clamp(64, 32_768).next_power_of_two()) as usize
+                    }
+                }
+            };
+            locks.saturating_mul(128).max(512)
+        }
+    };
+    let stripe_bytes = if effective_dc || use_catree {
+        64 * 128
+    } else {
+        0
+    };
+    storage_bytes.saturating_add(stripe_bytes)
+}
+
+#[cold]
+#[inline(never)]
+fn set_ets_cause(cause: &'static str) {
+    dreamvm_core_bif::registry::set_error_cause(cause);
+}
+
+#[inline]
+fn resolve_table_with_cause(
+    ets: &CoreEtsRegistry,
+    heap: &HeapMut<'_>,
+    tab: RawWord,
+) -> Option<Arc<CoreEtsTable>> {
+    if let Some(table) = ets.resolve_table(heap, tab) {
+        return Some(table);
+    }
+    set_ets_cause(if is_ets_tab_handle(heap, tab) {
+        "id"
+    } else {
+        "type"
+    });
+    None
+}
+
 /// Re-hosted ETS table wrapping `dreamvm_core_heap::ets_full::EtsTable` with
 /// access control, owner/heir metadata, fixation tracking, and per-table `OriginAlloc<Ets>` memory reporting.
 pub struct CoreEtsTable {
@@ -282,6 +408,7 @@ pub struct CoreEtsTable {
     literal_ms_cache: RwLock<LiteralMsCache>,
     table: Arc<EtsTable>,
     super_users: Arc<EtsSuperUsers>,
+    quota_reservation: EtsTableQuotaReservation,
 }
 
 impl CoreEtsTable {
@@ -607,6 +734,7 @@ impl CoreEtsTable {
         obj_or_list: RawWord,
     ) -> Result<(), HeapErr> {
         if !self.can_write(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         if heap.object_tail(obj_or_list, TAG_TUPLE).is_some() {
@@ -663,6 +791,7 @@ impl CoreEtsTable {
         obj_or_list: RawWord,
     ) -> Result<bool, HeapErr> {
         if !self.can_write(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         if obj_or_list.is_nil() {
@@ -719,6 +848,7 @@ impl CoreEtsTable {
         key: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         Ok(self.table.lookup_in_heap(heap, key))
@@ -737,9 +867,23 @@ impl CoreEtsTable {
         pos_1based: usize,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
-        self.table.lookup_element_in_heap(heap, key, pos_1based)
+        if pos_1based == 0 {
+            return Err(HeapErr::BadArg);
+        }
+        let val = self.table.lookup_element_default_in_heap(
+            heap,
+            key,
+            pos_1based,
+            RawWord::NON_VALUE,
+        )?;
+        if val == RawWord::NON_VALUE {
+            set_ets_cause("badkey");
+            return Err(HeapErr::BadArg);
+        }
+        Ok(val)
     }
 
     /// `ets:lookup_element/4` (OTP 26+/29 default value when key is missing).
@@ -757,6 +901,7 @@ impl CoreEtsTable {
         default_val: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         self.table
@@ -775,6 +920,7 @@ impl CoreEtsTable {
         key: RawWord,
     ) -> Result<bool, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         Ok(self.table.member_in_heap(heap, key))
@@ -792,6 +938,7 @@ impl CoreEtsTable {
         key: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_write(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         Ok(self.table.take_in_heap(heap, key))
@@ -809,6 +956,7 @@ impl CoreEtsTable {
         key: RawWord,
     ) -> Result<(), HeapErr> {
         if !self.can_write(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         let _ = self.table.delete_key_in_heap(heap, key);
@@ -827,6 +975,7 @@ impl CoreEtsTable {
         obj: RawWord,
     ) -> Result<(), HeapErr> {
         if !self.can_write(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         let _ = self.table.delete_object_in_heap(heap, obj)?;
@@ -850,6 +999,7 @@ impl CoreEtsTable {
     #[inline]
     pub fn delete_all_objects_counted(&self, caller: RawWord) -> Result<usize, HeapErr> {
         if !self.can_write(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         let _lock = self
@@ -872,22 +1022,28 @@ impl CoreEtsTable {
         spec: RawWord,
         default_tuple: Option<RawWord>,
     ) -> Result<bool, HeapErr> {
-        if !self.can_write(caller) || self.table_type.is_bag() {
+        if !self.can_write(caller) {
+            set_ets_cause("access");
+            return Err(HeapErr::BadArg);
+        }
+        if let Some(def_row) = default_tuple
+            && validate_tuple_arity(heap, def_row, self.keypos_1based).is_err()
+        {
+            set_ets_cause("default");
+            return Err(HeapErr::BadArg);
+        }
+        // `do_update_element` fails a bag without extended error_info cause.
+        if self.table_type.is_bag() {
             return Err(HeapErr::BadArg);
         }
         if let Some(def_row) = default_tuple {
-            validate_tuple_arity(heap, def_row, self.keypos_1based)?;
-            let updates = parse_element_updates(heap, spec)?;
-            for &(pos, _) in &updates {
-                if pos == 0 || pos == self.keypos_1based {
-                    return Err(HeapErr::BadArg);
-                }
-            }
-            let _lock = self
-                .mutation_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let exists = self.table.member_in_heap(heap, key);
+            let existing = lookup_first_row_in_heap(&self.table, heap, key);
+            let target_row = existing.unwrap_or(def_row);
+            let target_arity = tuple_arity_in_heap(heap, target_row)?;
+            let updates =
+                parse_element_updates_against_arity(heap, spec, self.keypos_1based, target_arity)?;
+            let mut default_quota_checked = false;
+            let exists = existing.is_some();
             if dreamvm_core_heap::quota::has_active_isolate_quota() {
                 let mut est = updates.iter().fold(0usize, |acc, &(_, v)| {
                     acc.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
@@ -901,6 +1057,7 @@ impl CoreEtsTable {
                     est = est.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
                         heap, key,
                     ));
+                    default_quota_checked = true;
                 }
                 let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
                     acct.enforce_ets_bytes(est)
@@ -910,17 +1067,44 @@ impl CoreEtsTable {
                     return Err(HeapErr::SystemLimit);
                 }
             }
-            if !exists {
-                let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
-                let arity = tuple_arity_in_heap(heap, patched)?;
-                for &(pos, _) in &updates {
-                    if pos > arity {
+            // Apply updates to the default row before publishing via `insert_new_in_heap`,
+            // avoiding any window where an un-updated default row is visible or clobbers a
+            // concurrent insert.
+            loop {
+                match self.table.update_element_in_heap(heap, key, &updates) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(HeapErr::BadArg) => {
+                        set_ets_cause("position");
                         return Err(HeapErr::BadArg);
                     }
+                    Err(e) => return Err(e),
                 }
-                self.table.insert_in_heap(heap, patched)?;
+                if !default_quota_checked && dreamvm_core_heap::quota::has_active_isolate_quota() {
+                    let est = dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, def_row)
+                        .saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
+                            heap, key,
+                        ));
+                    let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        acct.enforce_ets_bytes(est)
+                    })
+                    .unwrap_or(true);
+                    if !ok {
+                        return Err(HeapErr::SystemLimit);
+                    }
+                    default_quota_checked = true;
+                }
+                let final_tuple = patch_and_apply_default_tuple(
+                    heap,
+                    def_row,
+                    self.keypos_1based,
+                    key,
+                    &updates,
+                )?;
+                if self.table.insert_new_in_heap(heap, final_tuple)? {
+                    return Ok(true);
+                }
             }
-            return self.table.update_element_in_heap(heap, key, &updates);
         }
 
         // Single-probe zero-`Vec` fast path for valid `{Pos, Val}` tuple spec!
@@ -940,19 +1124,23 @@ impl CoreEtsTable {
                     return Err(HeapErr::SystemLimit);
                 }
             }
-            return self.table.update_element_in_heap(heap, key, &[pair]);
+            return match self.table.update_element_in_heap(heap, key, &[pair]) {
+                Ok(found) => Ok(found),
+                Err(HeapErr::BadArg) => {
+                    set_ets_cause("position");
+                    Err(HeapErr::BadArg)
+                }
+                Err(e) => Err(e),
+            };
         }
 
         // OTP `ets:update_element/3` returns `false` immediately if `key` is absent.
-        if !self.table.member_in_heap(heap, key) {
+        let Some(existing_row) = lookup_first_row_in_heap(&self.table, heap, key) else {
             return Ok(false);
-        }
-        let updates = parse_element_updates(heap, spec)?;
-        for &(pos, _) in &updates {
-            if pos == 0 || pos == self.keypos_1based {
-                return Err(HeapErr::BadArg);
-            }
-        }
+        };
+        let target_arity = tuple_arity_in_heap(heap, existing_row)?;
+        let updates =
+            parse_element_updates_against_arity(heap, spec, self.keypos_1based, target_arity)?;
         if dreamvm_core_heap::quota::has_active_isolate_quota() {
             let est = updates.iter().fold(0usize, |acc, &(_, v)| {
                 acc.saturating_add(dreamvm_core_heap::ets_full::estimate_ets_term_bytes(
@@ -967,7 +1155,14 @@ impl CoreEtsTable {
                 return Err(HeapErr::SystemLimit);
             }
         }
-        self.table.update_element_in_heap(heap, key, &updates)
+        match self.table.update_element_in_heap(heap, key, &updates) {
+            Ok(found) => Ok(found),
+            Err(HeapErr::BadArg) => {
+                set_ets_cause("position");
+                Err(HeapErr::BadArg)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// `ets:update_counter/3,4`.
@@ -984,59 +1179,119 @@ impl CoreEtsTable {
         op_arg: RawWord,
         default_tuple: Option<RawWord>,
     ) -> Result<RawWord, HeapErr> {
-        if !self.can_write(caller) || self.table_type.is_bag() {
+        if !self.can_write(caller) {
+            set_ets_cause("access");
+            return Err(HeapErr::BadArg);
+        }
+        if let Some(def_row) = default_tuple
+            && validate_tuple_arity(heap, def_row, self.keypos_1based).is_err()
+        {
+            set_ets_cause("default");
+            return Err(HeapErr::BadArg);
+        }
+        if self.table_type.is_bag() {
+            set_ets_cause("table_type");
             return Err(HeapErr::BadArg);
         }
         let default_pos = self.keypos_1based.saturating_add(1);
         if default_tuple.is_none()
             && !op_arg.is_nil()
             && heap.object_tail(op_arg, TAG_CONS).is_none()
+            && let Some(op) =
+                try_parse_fast_counter_op(heap, op_arg, self.keypos_1based, default_pos)
         {
-            let op = parse_one_counter_op(heap, op_arg, default_pos)?;
-            if op.pos_1based == 0 || op.pos_1based == self.keypos_1based {
-                return Err(HeapErr::BadArg);
-            }
-            return self.table.update_counter_in_heap(heap, key, op);
+            return match self.table.update_counter_in_heap(heap, key, op) {
+                Ok(val) => Ok(val),
+                Err(HeapErr::BadArg) => {
+                    self.classify_counter_storage_err(heap, key, op_arg, false);
+                    Err(HeapErr::BadArg)
+                }
+                Err(e) => Err(e),
+            };
         }
 
-        let (ops, is_list) = parse_counter_ops(heap, op_arg, default_pos)?;
-        for op in &ops {
-            if op.pos_1based == 0 || op.pos_1based == self.keypos_1based {
-                return Err(HeapErr::BadArg);
-            }
-        }
         if let Some(def_row) = default_tuple {
-            validate_tuple_arity(heap, def_row, self.keypos_1based)?;
             let _lock = self
                 .mutation_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !self.table.member_in_heap(heap, key) {
+            let existing = lookup_first_row_in_heap(&self.table, heap, key);
+            let target_row = existing.unwrap_or(def_row);
+            let (ops, is_list) = parse_counter_ops_against_row(
+                heap,
+                op_arg,
+                self.keypos_1based,
+                default_pos,
+                target_row,
+            )?;
+            if existing.is_none() {
                 let patched = patch_default_tuple_key(heap, def_row, self.keypos_1based, key)?;
-                validate_counter_ops_on_tuple(heap, patched, &ops)?;
                 self.table.insert_in_heap(heap, patched)?;
             }
-            return self.apply_parsed_counter_ops(heap, key, &ops, is_list);
+            return self.apply_parsed_counter_ops(heap, key, op_arg, &ops, is_list, true);
         }
-        self.apply_parsed_counter_ops(heap, key, &ops, is_list)
+
+        let Some(existing_row) = lookup_first_row_in_heap(&self.table, heap, key) else {
+            set_ets_cause("badkey");
+            return Err(HeapErr::BadArg);
+        };
+        let (ops, is_list) = parse_counter_ops_against_row(
+            heap,
+            op_arg,
+            self.keypos_1based,
+            default_pos,
+            existing_row,
+        )?;
+        self.apply_parsed_counter_ops(heap, key, op_arg, &ops, is_list, false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn classify_counter_storage_err(
+        &self,
+        heap: &mut HeapMut<'_>,
+        key: RawWord,
+        op_arg: RawWord,
+        has_default: bool,
+    ) {
+        let Some(row) = lookup_first_row_in_heap(&self.table, heap, key) else {
+            if !has_default {
+                set_ets_cause("badkey");
+            }
+            return;
+        };
+        let default_pos = self.keypos_1based.saturating_add(1);
+        let _ = parse_counter_ops_against_row(heap, op_arg, self.keypos_1based, default_pos, row);
     }
 
     fn apply_parsed_counter_ops(
         &self,
         heap: &mut HeapMut<'_>,
         key: RawWord,
+        op_arg: RawWord,
         ops: &[CounterOp],
         is_list: bool,
+        has_default: bool,
     ) -> Result<RawWord, HeapErr> {
         if is_list {
             if ops.is_empty() {
                 return if self.table.member_in_heap(heap, key) {
                     Ok(RawWord::nil())
                 } else {
+                    if !has_default {
+                        set_ets_cause("badkey");
+                    }
                     Err(HeapErr::BadArg)
                 };
             }
-            let vals = self.table.update_counter_many_in_heap(heap, key, ops)?;
+            let vals = match self.table.update_counter_many_in_heap(heap, key, ops) {
+                Ok(v) => v,
+                Err(HeapErr::BadArg) => {
+                    self.classify_counter_storage_err(heap, key, op_arg, has_default);
+                    return Err(HeapErr::BadArg);
+                }
+                Err(e) => return Err(e),
+            };
             let mut acc = RawWord::nil();
             for v in vals.into_iter().rev() {
                 acc = heap.alloc_cons(v, acc);
@@ -1044,7 +1299,14 @@ impl CoreEtsTable {
             Ok(acc)
         } else {
             let first = ops.first().copied().ok_or(HeapErr::BadArg)?;
-            self.table.update_counter_in_heap(heap, key, first)
+            match self.table.update_counter_in_heap(heap, key, first) {
+                Ok(v) => Ok(v),
+                Err(HeapErr::BadArg) => {
+                    self.classify_counter_storage_err(heap, key, op_arg, has_default);
+                    Err(HeapErr::BadArg)
+                }
+                Err(e) => Err(e),
+            }
         }
     }
 
@@ -1061,6 +1323,7 @@ impl CoreEtsTable {
         ms_word: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         let (ms, cached_heads) = self.compile_or_cached_ms(heap, atoms, ms_word)?;
@@ -1088,6 +1351,7 @@ impl CoreEtsTable {
         ms_word: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         let (ms, cached_heads) = self.compile_or_cached_ms(heap, atoms, ms_word)?;
@@ -1115,6 +1379,7 @@ impl CoreEtsTable {
         ms_word: RawWord,
     ) -> Result<usize, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         let (ms, cached_heads) = self.compile_or_cached_ms(heap, atoms, ms_word)?;
@@ -1147,6 +1412,7 @@ impl CoreEtsTable {
         ms_word: RawWord,
     ) -> Result<usize, HeapErr> {
         if !self.can_write(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         let (ms, _) = self.compile_or_cached_ms(heap, atoms, ms_word)?;
@@ -1166,7 +1432,12 @@ impl CoreEtsTable {
         caller: RawWord,
         ms_word: RawWord,
     ) -> Result<usize, HeapErr> {
-        if !self.can_write(caller) || self.table_type == TableType::Bag {
+        if !self.can_write(caller) {
+            set_ets_cause("access");
+            return Err(HeapErr::BadArg);
+        }
+        if self.table_type == TableType::Bag {
+            set_ets_cause("table_type");
             return Err(HeapErr::BadArg);
         }
         validate_select_replace_keeps_key(heap, atoms, self.keypos_1based, ms_word)?;
@@ -1248,6 +1519,7 @@ impl CoreEtsTable {
         pattern: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         let ms = compile_pattern_ms(heap, atoms, pattern, "$$")?;
@@ -1267,6 +1539,7 @@ impl CoreEtsTable {
         pattern: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         let ms = CompiledMatchSpec::compile_match_object_from_heap(heap, atoms, pattern)?;
@@ -1364,6 +1637,7 @@ impl CoreEtsTable {
         pattern: RawWord,
     ) -> Result<(), HeapErr> {
         if !self.can_write(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         let ms_word = {
@@ -1389,6 +1663,7 @@ impl CoreEtsTable {
         caller: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         Ok(self
@@ -1409,6 +1684,7 @@ impl CoreEtsTable {
         caller: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         Ok(self
@@ -1430,6 +1706,7 @@ impl CoreEtsTable {
         key: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         match self.table.next_in_heap(heap, key)? {
@@ -1451,6 +1728,7 @@ impl CoreEtsTable {
         key: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         match self.table.prev_in_heap(heap, key)? {
@@ -1471,13 +1749,16 @@ impl CoreEtsTable {
         caller: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
-        let Some(key_w) = self.table.first_in_heap(heap) else {
-            return Ok(end_of_table_word(atoms));
-        };
-        let objs = self.table.lookup_in_heap(heap, key_w);
-        Ok(heap.alloc_tuple2(key_w, objs))
+        match self.table.first_in_heap(heap) {
+            Some(key_w) => {
+                let objs = self.table.lookup_in_heap(heap, key_w);
+                Ok(heap.alloc_tuple2(key_w, objs))
+            }
+            None => Ok(end_of_table_word(atoms)),
+        }
     }
 
     /// `ets:last_lookup/1`.
@@ -1492,13 +1773,16 @@ impl CoreEtsTable {
         caller: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
-        let Some(key_w) = self.table.last_in_heap(heap) else {
-            return Ok(end_of_table_word(atoms));
-        };
-        let objs = self.table.lookup_in_heap(heap, key_w);
-        Ok(heap.alloc_tuple2(key_w, objs))
+        match self.table.last_in_heap(heap) {
+            Some(key_w) => {
+                let objs = self.table.lookup_in_heap(heap, key_w);
+                Ok(heap.alloc_tuple2(key_w, objs))
+            }
+            None => Ok(end_of_table_word(atoms)),
+        }
     }
 
     /// `ets:next_lookup/2`.
@@ -1514,6 +1798,7 @@ impl CoreEtsTable {
         key: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         match self.table.next_in_heap(heap, key)? {
@@ -1538,6 +1823,7 @@ impl CoreEtsTable {
         key: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         match self.table.prev_in_heap(heap, key)? {
@@ -1563,6 +1849,7 @@ impl CoreEtsTable {
         pos_0based: usize,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         if let Some(rows) = self.table.slot_in_heap(heap, pos_0based) {
@@ -1587,6 +1874,7 @@ impl CoreEtsTable {
         caller: RawWord,
     ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         Ok(self.table.tab2list_in_heap(heap))
@@ -1879,7 +2167,7 @@ impl CoreEtsRegistry {
                 order: Vec::new(),
                 next_id: 1,
                 next_req_id: 1,
-                max_tables: DEFAULT_MAX_TABLES,
+                max_tables: u32::MAX,
             }),
             atoms,
             boot_instant: Instant::now(),
@@ -1961,15 +2249,16 @@ impl CoreEtsRegistry {
         (Ets::live_bytes() / core::mem::size_of::<RawWord>()) as u64
     }
 
-    /// Configures the VM table count limit (enforcing OTP's minimum floor).
+    /// Configures an explicit registry table-count ceiling (`u32::MAX` leaves table
+    /// count bounded only by available memory and per-isolate quotas, matching OTP 29).
     pub fn set_max_tables(&self, limit: u32) {
         self.inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .max_tables = limit.max(DEFAULT_MAX_TABLES);
+            .max_tables = limit;
     }
 
-    /// Returns the effective VM table limit.
+    /// Returns the effective registry table-count ceiling (`u32::MAX` by default).
     #[must_use]
     pub fn max_tables(&self) -> u32 {
         self.inner
@@ -2048,15 +2337,42 @@ impl CoreEtsRegistry {
             debug_random_split_join: false,
         };
 
+        // Pre-check directory limits and name collision before charging isolate quotas or
+        // allocating storage, so rejected calls never run quota audit hooks under the write lock.
+        {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.tables.len() >= guard.max_tables as usize || guard.next_id > ETS_REF_ID_MASK {
+                return Err(HeapErr::SystemLimit);
+            }
+            if opts.named_table && guard.named.contains_key(&name_atom) {
+                set_ets_cause("already_exists");
+                return Err(HeapErr::BadArg);
+            }
+        }
+
         if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let est = estimate_new_table_bytes(
+                opts.table_type,
+                opts.access,
+                effective_rc,
+                effective_wc,
+                effective_dc,
+            );
             let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                acct.enforce_ets_bytes(512)
+                acct.enforce_ets_bytes(est)
             })
             .unwrap_or(true);
             if !ok {
                 return Err(HeapErr::SystemLimit);
             }
         }
+        // Acquire the isolate table-count reservation outside `self.inner.write()` so any
+        // synchronous quota audit hook never executes under the ETS directory guard.
+        // On a subsequent race failure below, `Drop` releases the reservation automatically.
+        let quota_reservation = EtsTableQuotaReservation::try_acquire()?;
         let b_before = Ets::live_bytes();
         let inner_table = Arc::new(EtsTable::with_options(
             to_heap_table_type(opts.table_type),
@@ -2077,21 +2393,13 @@ impl CoreEtsRegistry {
             return Err(HeapErr::SystemLimit);
         }
         if opts.named_table && guard.named.contains_key(&name_atom) {
+            set_ets_cause("already_exists");
             return Err(HeapErr::BadArg);
         }
 
         let id_num = guard.next_id;
         if id_num > ETS_REF_ID_MASK {
             return Err(HeapErr::SystemLimit);
-        }
-        if dreamvm_core_heap::quota::has_active_isolate_quota() {
-            let acquired = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                acct.try_acquire_ets_table()
-            })
-            .unwrap_or(true);
-            if !acquired {
-                return Err(HeapErr::SystemLimit);
-            }
         }
         guard.next_id = id_num.checked_add(1).ok_or(HeapErr::SystemLimit)?;
         let tid_ref_id = ETS_TID_REF_FLAG | id_num;
@@ -2129,6 +2437,7 @@ impl CoreEtsRegistry {
             literal_ms_cache: RwLock::new(LiteralMsCache::default()),
             table: inner_table,
             super_users: Arc::clone(&self.super_users),
+            quota_reservation,
         });
 
         guard.tables.insert(id_num, Arc::clone(&table));
@@ -2252,17 +2561,31 @@ impl CoreEtsRegistry {
         caller: RawWord,
         tab: RawWord,
     ) -> Result<(), HeapErr> {
-        let id = self.resolve_table_id(heap, tab).ok_or(HeapErr::BadArg)?;
+        let Some(id) = self.resolve_table_id(heap, tab) else {
+            set_ets_cause(if is_ets_tab_handle(heap, tab) {
+                "id"
+            } else {
+                "type"
+            });
+            return Err(HeapErr::BadArg);
+        };
         let removed = {
             let mut guard = self
                 .inner
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let table = guard.tables.get(&id).ok_or(HeapErr::BadArg)?;
+            let Some(table) = guard.tables.get(&id) else {
+                set_ets_cause("id");
+                return Err(HeapErr::BadArg);
+            };
             if !table.can_write(caller) {
+                set_ets_cause("access");
                 return Err(HeapErr::BadArg);
             }
-            let removed = guard.tables.remove(&id).ok_or(HeapErr::BadArg)?;
+            let Some(removed) = guard.tables.remove(&id) else {
+                set_ets_cause("id");
+                return Err(HeapErr::BadArg);
+            };
             remove_table_indexes_locked(&mut guard, &removed);
             removed
         };
@@ -2281,12 +2604,22 @@ impl CoreEtsRegistry {
         tab: RawWord,
         new_name_atom: u32,
     ) -> Result<RawWord, HeapErr> {
-        let id = self.resolve_table_id(heap, tab).ok_or(HeapErr::BadArg)?;
+        let Some(id) = self.resolve_table_id(heap, tab) else {
+            set_ets_cause(if is_ets_tab_handle(heap, tab) {
+                "id"
+            } else {
+                "type"
+            });
+            return Err(HeapErr::BadArg);
+        };
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let table = guard.tables.get(&id).cloned().ok_or(HeapErr::BadArg)?;
+        let Some(table) = guard.tables.get(&id).cloned() else {
+            set_ets_cause("id");
+            return Err(HeapErr::BadArg);
+        };
         let mut meta = table
             .metadata
             .write()
@@ -2295,6 +2628,7 @@ impl CoreEtsRegistry {
             && meta.owner_pid != caller
             && !table.super_users.contains(caller)
         {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         let old_name = meta.name_atom;
@@ -2319,12 +2653,13 @@ impl CoreEtsRegistry {
         }
     }
 
-    /// Transfers table ownership (`ets:give_away/3`), validating owner and recipient liveness
-    /// outside internal locks.
+    /// Transfers table ownership (`ets:give_away/3`), validating table access, recipient
+    /// liveness, and ownership in OTP `erl_db.c` order outside internal locks.
     ///
     /// # Errors
-    /// Returns `HeapErr::BadArg` if the table is missing, `caller` is not the owner,
-    /// `recipient` is not a valid local pid, `recipient == caller`, or `recipient` is not alive.
+    /// Returns `HeapErr::BadArg` if the table is missing, `caller` lacks write access or is
+    /// not the owner, `recipient` is not a valid local pid, `recipient == caller`, or
+    /// `recipient` is not alive.
     pub fn give_away_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -2334,21 +2669,23 @@ impl CoreEtsRegistry {
         gift_word: RawWord,
         is_process_alive: Option<&dyn Fn(RawWord) -> bool>,
     ) -> Result<CoreEtsOwnerTransfer, HeapErr> {
-        if recipient.as_pid().is_none() || recipient == caller {
+        let Some(table) = resolve_table_with_cause(self, heap, tab) else {
             return Err(HeapErr::BadArg);
-        }
-        let id = self.resolve_table_id(heap, tab).ok_or(HeapErr::BadArg)?;
-        let table = {
-            let guard = self
-                .inner
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.tables.get(&id).cloned().ok_or(HeapErr::BadArg)?
         };
-        if table.owner_pid() != caller {
+        let id = table.id.0;
+        if !table.can_write(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
-        if is_process_alive.is_some_and(|alive| !alive(recipient)) {
+        if recipient.as_pid().is_none() || is_process_alive.is_some_and(|alive| !alive(recipient)) {
+            return Err(HeapErr::BadArg);
+        }
+        if table.owner_pid() != caller {
+            set_ets_cause("not_owner");
+            return Err(HeapErr::BadArg);
+        }
+        if recipient == caller {
+            set_ets_cause("owner");
             return Err(HeapErr::BadArg);
         }
         let gift = DetachedRow::from_heap_mut(heap, gift_word)?;
@@ -2363,8 +2700,12 @@ impl CoreEtsRegistry {
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = guard.tables.get(&id).ok_or(HeapErr::BadArg)?;
+        let Some(current) = guard.tables.get(&id) else {
+            set_ets_cause("id");
+            return Err(HeapErr::BadArg);
+        };
         if !Arc::ptr_eq(current, &table) {
+            set_ets_cause("id");
             return Err(HeapErr::BadArg);
         }
         let mut meta = table
@@ -2372,6 +2713,7 @@ impl CoreEtsRegistry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if meta.owner_pid != caller {
+            set_ets_cause("not_owner");
             return Err(HeapErr::BadArg);
         }
         meta.owner_pid = recipient;
@@ -2381,6 +2723,31 @@ impl CoreEtsRegistry {
         let name_atom = meta.name_atom;
         drop(meta);
         drop(guard);
+
+        // If `recipient` exited concurrently and `handle_owner_exit(recipient)` already ran
+        // before our ownership store (or has not yet settled it), revert ownership to `caller`
+        // rather than leaving the table orphaned under a dead owner.
+        if is_process_alive.is_some_and(|alive| !alive(recipient)) {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(current) = guard.tables.get(&id)
+                && Arc::ptr_eq(current, &table)
+            {
+                let mut meta = table
+                    .metadata
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if meta.owner_pid == recipient {
+                    meta.owner_pid = caller;
+                    table
+                        .owner_pid_raw
+                        .store(caller.0, AtomicOrdering::Release);
+                    return Err(HeapErr::BadArg);
+                }
+            }
+        }
 
         Ok(CoreEtsOwnerTransfer {
             recipient,
@@ -2405,7 +2772,13 @@ impl CoreEtsRegistry {
         opts_word: RawWord,
         is_process_alive: Option<&dyn Fn(RawWord) -> bool>,
     ) -> Result<(), HeapErr> {
-        let table = self.resolve_table(heap, tab).ok_or(HeapErr::BadArg)?;
+        let Some(table) = resolve_table_with_cause(self, heap, tab) else {
+            return Err(HeapErr::BadArg);
+        };
+        if !table.can_write(caller) {
+            set_ets_cause("access");
+            return Err(HeapErr::BadArg);
+        }
         if table.owner_pid() != caller {
             return Err(HeapErr::BadArg);
         }
@@ -2495,6 +2868,9 @@ impl CoreEtsRegistry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if meta.owner_pid != caller {
+            if meta.access != AccessMode::Public && !table.super_users.contains(caller) {
+                set_ets_cause("access");
+            }
             return Err(HeapErr::BadArg);
         }
         if let Some(acc) = new_access {
@@ -2529,8 +2905,13 @@ impl CoreEtsRegistry {
         self.super_users.set(exiting_pid, false);
 
         let mut liveness_cache: HashMap<u64, bool> = HashMap::new();
-        loop {
-            let unqueried_heirs: Vec<RawWord> = {
+        let mut transfers = Vec::new();
+        let mut destroyed_tables = Vec::new();
+        let mut retired_slabs: Vec<Arc<CoreEtsTable>> = Vec::new();
+
+        // Pre-probe currently visible heirs outside the write lock on the first pass.
+        {
+            let initial_heirs: Vec<RawWord> = {
                 let guard = self
                     .inner
                     .read()
@@ -2550,10 +2931,87 @@ impl CoreEtsRegistry {
                         meta.heir
                             .as_ref()
                             .map(|(hp, _)| *hp)
-                            .filter(|hp| *hp != exiting_pid && !liveness_cache.contains_key(&hp.0))
+                            .filter(|hp| *hp != exiting_pid)
                     })
                     .collect()
             };
+            for hp in initial_heirs {
+                liveness_cache
+                    .entry(hp.0)
+                    .or_insert_with(|| heir_is_live(hp));
+            }
+        }
+
+        loop {
+            let mut unqueried_heirs: Vec<RawWord> = Vec::new();
+            {
+                let mut guard = self
+                    .inner
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut owned: Vec<(u64, Arc<CoreEtsTable>)> = guard
+                    .order
+                    .iter()
+                    .filter_map(|id| guard.tables.get(id).map(|t| (*id, Arc::clone(t))))
+                    .collect();
+                owned.sort_unstable_by_key(|(id, _)| *id);
+
+                let mut any_removed = false;
+                for (id, table) in owned {
+                    let mut meta = table
+                        .metadata
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if meta.owner_pid != exiting_pid {
+                        continue;
+                    }
+                    let live_heir = match &meta.heir {
+                        Some((hp, data)) if *hp != exiting_pid => match liveness_cache.get(&hp.0) {
+                            Some(&true) => Some((*hp, data.clone())),
+                            Some(&false) => None,
+                            None => {
+                                // Never assume an unprobed current heir is dead: defer this
+                                // table until `hp` is probed outside all registry locks.
+                                unqueried_heirs.push(*hp);
+                                continue;
+                            }
+                        },
+                        _ => None,
+                    };
+
+                    if let Some((heir_pid, maybe_data)) = live_heir {
+                        meta.owner_pid = heir_pid;
+                        table
+                            .owner_pid_raw
+                            .store(heir_pid.0, AtomicOrdering::Release);
+                        let name_atom = meta.name_atom;
+                        drop(meta);
+                        if let Some(data) = maybe_data {
+                            transfers.push(CoreEtsOwnerTransfer {
+                                recipient: heir_pid,
+                                named_table: table.named_table,
+                                name_atom,
+                                tid_ref_id: table.tid_ref_id,
+                                previous_owner: exiting_pid,
+                                data,
+                            });
+                        }
+                    } else {
+                        drop(meta);
+                        drop(table);
+                        if let Some(removed) = guard.tables.remove(&id) {
+                            retire_table_entry_locked(&mut guard, &removed);
+                            any_removed = true;
+                            destroyed_tables.push(TableId(id));
+                            retired_slabs.push(removed);
+                        }
+                    }
+                }
+                if any_removed {
+                    let inner = &mut *guard;
+                    inner.order.retain(|id| inner.tables.contains_key(id));
+                }
+            }
             if unqueried_heirs.is_empty() {
                 break;
             }
@@ -2561,87 +3019,6 @@ impl CoreEtsRegistry {
                 liveness_cache
                     .entry(hp.0)
                     .or_insert_with(|| heir_is_live(hp));
-            }
-
-            let guard = self
-                .inner
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let need_reprobe = guard.order.iter().any(|id| {
-                guard.tables.get(id).is_some_and(|t| {
-                    let meta = t
-                        .metadata
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    meta.owner_pid == exiting_pid
-                        && meta.heir.as_ref().is_some_and(|(hp, _)| {
-                            *hp != exiting_pid && !liveness_cache.contains_key(&hp.0)
-                        })
-                })
-            });
-            if !need_reprobe {
-                break;
-            }
-        }
-
-        let mut transfers = Vec::new();
-        let mut destroyed_tables = Vec::new();
-        let mut retired_slabs: Vec<Arc<CoreEtsTable>> = Vec::new();
-
-        {
-            let mut guard = self
-                .inner
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut owned: Vec<(u64, Arc<CoreEtsTable>)> = guard
-                .order
-                .iter()
-                .filter_map(|id| guard.tables.get(id).map(|t| (*id, Arc::clone(t))))
-                .collect();
-            owned.sort_unstable_by_key(|(id, _)| *id);
-
-            for (id, table) in owned {
-                let mut meta = table
-                    .metadata
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if meta.owner_pid != exiting_pid {
-                    continue;
-                }
-                let live_heir = meta
-                    .heir
-                    .as_ref()
-                    .filter(|(hp, _)| {
-                        *hp != exiting_pid && liveness_cache.get(&hp.0).copied().unwrap_or(false)
-                    })
-                    .map(|(hp, data)| (*hp, data.clone()));
-
-                if let Some((heir_pid, maybe_data)) = live_heir {
-                    meta.owner_pid = heir_pid;
-                    table
-                        .owner_pid_raw
-                        .store(heir_pid.0, AtomicOrdering::Release);
-                    let name_atom = meta.name_atom;
-                    drop(meta);
-                    if let Some(data) = maybe_data {
-                        transfers.push(CoreEtsOwnerTransfer {
-                            recipient: heir_pid,
-                            named_table: table.named_table,
-                            name_atom,
-                            tid_ref_id: table.tid_ref_id,
-                            previous_owner: exiting_pid,
-                            data,
-                        });
-                    }
-                } else {
-                    drop(meta);
-                    drop(table);
-                    if let Some(removed) = guard.tables.remove(&id) {
-                        remove_table_indexes_locked(&mut guard, &removed);
-                        destroyed_tables.push(TableId(id));
-                        retired_slabs.push(removed);
-                    }
-                }
             }
         }
         drop(all_tables);
@@ -2670,9 +3047,13 @@ impl CoreEtsRegistry {
                 .collect();
             for id in owned_ids {
                 if let Some(removed) = guard.tables.remove(&id) {
-                    remove_table_indexes_locked(&mut guard, &removed);
+                    retire_table_entry_locked(&mut guard, &removed);
                     retired.push(removed);
                 }
+            }
+            if !retired.is_empty() {
+                let inner = &mut *guard;
+                inner.order.retain(|id| inner.tables.contains_key(id));
             }
         }
         let count = retired.len();
@@ -2829,11 +3210,14 @@ impl CoreEtsRegistry {
         chunk: usize,
         reverse: bool,
     ) -> Result<RawWord, HeapErr> {
-        if chunk == 0 {
+        let Some(table) = resolve_table_with_cause(self, heap, tab) else {
+            return Err(HeapErr::BadArg);
+        };
+        if !table.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
-        let table = self.resolve_table(heap, tab).ok_or(HeapErr::BadArg)?;
-        if !table.can_read(caller) {
+        if chunk == 0 {
             return Err(HeapErr::BadArg);
         }
         self.sync_atoms(atoms);
@@ -3108,10 +3492,15 @@ impl CoreEtsRegistry {
                 t.get(1..=n).map(<[RawWord]>::to_vec)
             })
             .ok_or(HeapErr::BadArg)?;
-        let table = self
-            .resolve_table(heap, *elems.first().ok_or(HeapErr::BadArg)?)
-            .ok_or(HeapErr::BadArg)?;
+        let tab_word = *elems.first().ok_or(HeapErr::BadArg)?;
+        let Some(table) = self.resolve_table(heap, tab_word) else {
+            if is_ets_tab_handle(heap, tab_word) {
+                set_ets_cause("id");
+            }
+            return Err(HeapErr::BadArg);
+        };
         if !table.can_read(caller) {
+            set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
         self.sync_atoms(atoms);
@@ -3233,19 +3622,84 @@ impl CoreEtsRegistry {
         (guard.next_id, out)
     }
 
-    /// Rehydrates boot ETS tables at their exact `TableId` / `tid_ref_id` handles (`SNAP-1`).
+    /// Rehydrates boot ETS tables at their exact `TableId` / `tid_ref_id` handles.
+    ///
+    /// Validates the full snapshot inventory, destination `max_tables` ceiling, and
+    /// isolate table/byte quotas before mutating the directory. Any previously
+    /// published tables in this registry are invalidated and have their quota
+    /// reservations released when the replacement commits.
     ///
     /// # Errors
-    /// Returns [`HeapErr`] if table creation or row insertion fails.
+    /// Returns [`HeapErr::BadArg`] if snapshot identities, names, options, or
+    /// `next_id` are inconsistent, [`HeapErr::SystemLimit`] if destination
+    /// `max_tables` or isolate quotas refuse the snapshot, or any row insertion
+    /// error from `ets_full`.
     pub fn restore_boot_snapshot(
         &self,
         next_id: u64,
         snapshots: Vec<EtsTableSnapshot>,
     ) -> Result<(), HeapErr> {
+        let effective_next_id = if snapshots.is_empty() {
+            next_id.max(1)
+        } else {
+            next_id
+        };
+        if effective_next_id == 0 || effective_next_id > ETS_REF_ID_MASK.saturating_add(1) {
+            return Err(HeapErr::BadArg);
+        }
+
+        let mut seen_ids = HashSet::with_capacity(snapshots.len());
+        let mut seen_names = HashSet::new();
+        let mut est_bytes = 0usize;
+        for snap in &snapshots {
+            if snap.id_num == 0
+                || snap.id_num > ETS_REF_ID_MASK
+                || snap.id_num >= effective_next_id
+                || snap.tid_ref_id != (ETS_TID_REF_FLAG | snap.id_num)
+                || snap.keypos_1based == 0
+                || (snap.table_type == TableType::OrderedSet
+                    && matches!(snap.write_concurrency, WriteConcurrency::ExplicitLocks(_)))
+            {
+                return Err(HeapErr::BadArg);
+            }
+            if !seen_ids.insert(snap.id_num) {
+                return Err(HeapErr::BadArg);
+            }
+            if snap.named_table && !seen_names.insert(snap.name_atom) {
+                return Err(HeapErr::BadArg);
+            }
+            est_bytes = est_bytes.saturating_add(estimate_new_table_bytes(
+                snap.table_type,
+                snap.access,
+                snap.read_concurrency,
+                snap.write_concurrency,
+                snap.decentralized_counters,
+            ));
+        }
+
+        if snapshots.len() > self.max_tables() as usize {
+            return Err(HeapErr::SystemLimit);
+        }
+
+        if !snapshots.is_empty() && dreamvm_core_heap::quota::has_active_isolate_quota() {
+            let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                acct.enforce_ets_bytes(est_bytes)
+            })
+            .unwrap_or(true);
+            if !ok {
+                return Err(HeapErr::SystemLimit);
+            }
+        }
+
+        let mut reservations = Vec::with_capacity(snapshots.len());
+        for _ in 0..snapshots.len() {
+            reservations.push(EtsTableQuotaReservation::try_acquire()?);
+        }
+
         let node_atom = self.atoms.intern("nonode@nohost");
         let atoms_ptr = Arc::as_ptr(&self.atoms) as usize;
         let mut built = Vec::with_capacity(snapshots.len());
-        for snap in snapshots {
+        for (snap, quota_reservation) in snapshots.into_iter().zip(reservations) {
             let heap_wc = match snap.write_concurrency {
                 WriteConcurrency::Off => EtsWriteConcurrency::Off,
                 WriteConcurrency::On => EtsWriteConcurrency::On,
@@ -3304,56 +3758,63 @@ impl CoreEtsRegistry {
                 literal_ms_cache: RwLock::new(LiteralMsCache::default()),
                 table: inner_table,
                 super_users: Arc::clone(&self.super_users),
+                quota_reservation,
             });
             built.push((snap.id_num, snap.named_table, snap.name_atom, table));
         }
 
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.tables.clear();
-        guard.named.clear();
-        guard.order.clear();
-        guard.next_id = next_id.max(1);
-        for (id_num, named_table, name_atom, table) in built {
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                let acquired = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.try_acquire_ets_table()
-                })
-                .unwrap_or(true);
-                if !acquired {
-                    return Err(HeapErr::SystemLimit);
+        let old_tables: Vec<Arc<CoreEtsTable>> = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if built.len() > guard.max_tables as usize {
+                return Err(HeapErr::SystemLimit);
+            }
+            let old_tables: Vec<Arc<CoreEtsTable>> =
+                guard.tables.drain().map(|(_, t)| t).collect();
+            guard.named.clear();
+            guard.order.clear();
+            for old in &old_tables {
+                invalidate_retired_table(old);
+            }
+            guard.next_id = effective_next_id;
+            for (id_num, named_table, name_atom, table) in built {
+                if named_table {
+                    guard.named.insert(name_atom, id_num);
                 }
+                guard.order.push(id_num);
+                guard.tables.insert(id_num, table);
             }
-            if named_table {
-                guard.named.insert(name_atom, id_num);
-            }
-            guard.order.push(id_num);
-            guard.tables.insert(id_num, table);
-        }
+            old_tables
+        };
+        drop(old_tables);
         Ok(())
     }
 }
 
-fn remove_table_indexes_locked(guard: &mut CoreEtsRegistryInner, removed: &CoreEtsTable) {
-    if dreamvm_core_heap::quota::has_active_isolate_quota() {
-        let _ = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-            acct.release_ets_table();
-        });
-    }
+fn invalidate_retired_table(removed: &CoreEtsTable) {
+    removed.quota_reservation.release();
     removed
         .alive_in_registry
         .store(false, AtomicOrdering::Release);
     removed
         .registered_name_atom
         .store(u32::MAX, AtomicOrdering::Release);
+}
+
+fn retire_table_entry_locked(guard: &mut CoreEtsRegistryInner, removed: &CoreEtsTable) {
+    invalidate_retired_table(removed);
     if removed.named_table {
         let name = removed.name_atom();
         if guard.named.get(&name) == Some(&removed.id.0) {
             guard.named.remove(&name);
         }
     }
+}
+
+fn remove_table_indexes_locked(guard: &mut CoreEtsRegistryInner, removed: &CoreEtsTable) {
+    retire_table_entry_locked(guard, removed);
     guard.order.retain(|&oid| oid != removed.id.0);
 }
 
@@ -3628,6 +4089,41 @@ fn patch_default_tuple_key(
     Ok(heap.alloc_tuple(&patched))
 }
 
+fn patch_and_apply_default_tuple(
+    heap: &mut HeapMut<'_>,
+    def_row: RawWord,
+    keypos_1based: usize,
+    key: RawWord,
+    updates: &[(usize, RawWord)],
+) -> Result<RawWord, HeapErr> {
+    if def_row.0 == EMPTY_TUPLE_RAW {
+        return Err(HeapErr::BadArg);
+    }
+    let tail = heap
+        .object_tail(def_row, TAG_TUPLE)
+        .ok_or(HeapErr::BadArg)?;
+    let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+        return Err(HeapErr::BadArg);
+    }
+    let arity = RawWord::header_payload(hdr);
+    if keypos_1based == 0 || keypos_1based > arity {
+        return Err(HeapErr::BadArg);
+    }
+    let elems_slice = tail.get(1..1 + arity).ok_or(HeapErr::BadArg)?;
+    let mut patched = elems_slice.to_vec();
+    let key_slot = patched.get_mut(keypos_1based - 1).ok_or(HeapErr::BadArg)?;
+    *key_slot = key;
+    for &(pos, val) in updates {
+        if pos == 0 || pos > arity {
+            set_ets_cause("position");
+            return Err(HeapErr::BadArg);
+        }
+        patched[pos - 1] = val;
+    }
+    Ok(heap.alloc_tuple(&patched))
+}
+
 fn parse_ets_new_options(
     heap: &mut HeapMut<'_>,
     atoms: &AtomTable,
@@ -3777,22 +4273,80 @@ fn parse_write_concurrency(
     Ok(WriteConcurrency::ExplicitLocks(reduce_explicit_locks(n)))
 }
 
-fn parse_element_updates(
+fn lookup_first_row_in_heap(
+    table: &EtsTable,
+    heap: &mut HeapMut<'_>,
+    key: RawWord,
+) -> Option<RawWord> {
+    let found = table.lookup_in_heap(heap, key);
+    heap.object_tail(found, TAG_CONS)
+        .and_then(|c| c.first().copied())
+}
+
+fn parse_element_updates_against_arity(
     heap: &HeapMut<'_>,
     spec: RawWord,
+    keypos_1based: usize,
+    target_arity: usize,
 ) -> Result<Vec<(usize, RawWord)>, HeapErr> {
     if heap.object_tail(spec, TAG_TUPLE).is_some() {
-        return Ok(vec![parse_pos_val_pair(heap, spec)?]);
+        return Ok(vec![parse_pos_val_pair_against_arity(
+            heap,
+            spec,
+            keypos_1based,
+            target_arity,
+        )?]);
     }
-    if spec.is_nil() || heap.object_tail(spec, TAG_CONS).is_some() {
-        let items = collect_proper_list(heap, spec)?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            out.push(parse_pos_val_pair(heap, item)?);
-        }
-        return Ok(out);
+    if spec.is_nil() {
+        return Ok(Vec::new());
     }
-    Err(HeapErr::BadArg)
+    if heap.object_tail(spec, TAG_CONS).is_none() {
+        return Err(HeapErr::BadArg);
+    }
+    let mut out = Vec::new();
+    let mut cur = spec;
+    while let Some(pair) = heap.object_tail(cur, TAG_CONS) {
+        let head = *pair.first().ok_or(HeapErr::BadArg)?;
+        let tail = *pair.get(1).ok_or(HeapErr::BadArg)?;
+        out.push(parse_pos_val_pair_against_arity(
+            heap,
+            head,
+            keypos_1based,
+            target_arity,
+        )?);
+        cur = tail;
+    }
+    if !cur.is_nil() {
+        return Err(HeapErr::BadArg);
+    }
+    Ok(out)
+}
+
+fn parse_pos_val_pair_against_arity(
+    heap: &HeapMut<'_>,
+    w: RawWord,
+    keypos_1based: usize,
+    target_arity: usize,
+) -> Result<(usize, RawWord), HeapErr> {
+    let tail = heap.object_tail(w, TAG_TUPLE).ok_or(HeapErr::BadArg)?;
+    let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 2 {
+        return Err(HeapErr::BadArg);
+    }
+    let pos = tail
+        .get(1)
+        .and_then(|x| x.as_small())
+        .ok_or(HeapErr::BadArg)?;
+    if usize::try_from(pos).ok() == Some(keypos_1based) {
+        set_ets_cause("keypos");
+        return Err(HeapErr::BadArg);
+    }
+    if pos < 1 || (pos as usize) > target_arity {
+        set_ets_cause("position");
+        return Err(HeapErr::BadArg);
+    }
+    let val = *tail.get(2).ok_or(HeapErr::BadArg)?;
+    Ok((pos as usize, val))
 }
 
 fn parse_pos_val_pair(heap: &HeapMut<'_>, w: RawWord) -> Result<(usize, RawWord), HeapErr> {
@@ -3810,90 +4364,162 @@ fn parse_pos_val_pair(heap: &HeapMut<'_>, w: RawWord) -> Result<(usize, RawWord)
     Ok((pos as usize, val))
 }
 
-fn parse_counter_ops(
+fn try_parse_fast_counter_op(
+    heap: &HeapMut<'_>,
+    op_word: RawWord,
+    keypos_1based: usize,
+    default_pos: usize,
+) -> Option<CounterOp> {
+    if dreamvm_core_heap::bigint::is_integer_in_heap(heap, op_word) {
+        return Some(CounterOp::incr(default_pos, op_word));
+    }
+    let tail = heap.object_tail(op_word, TAG_TUPLE)?;
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+        return None;
+    }
+    let pos = tail.get(1)?.as_small()?;
+    if pos < 1 || (pos as usize) == keypos_1based {
+        return None;
+    }
+    let pos_1based = pos as usize;
+    match RawWord::header_payload(hdr) {
+        2 => {
+            let incr = *tail.get(2)?;
+            dreamvm_core_heap::bigint::is_integer_in_heap(heap, incr)
+                .then_some(CounterOp::incr(pos_1based, incr))
+        }
+        4 => {
+            let incr = *tail.get(2)?;
+            let thresh = *tail.get(3)?;
+            let set_v = *tail.get(4)?;
+            (dreamvm_core_heap::bigint::is_integer_in_heap(heap, incr)
+                && dreamvm_core_heap::bigint::is_integer_in_heap(heap, thresh)
+                && dreamvm_core_heap::bigint::is_integer_in_heap(heap, set_v))
+            .then_some(CounterOp::with_threshold(pos_1based, incr, thresh, set_v))
+        }
+        _ => None,
+    }
+}
+
+/// Validates and parses `ets:update_counter` operations left-to-right cell-by-cell
+/// against `target_row` in OTP `erl_db.c` order: tuple/integer operands, then `keypos`,
+/// then `position`, then target integer field.
+fn parse_counter_ops_against_row(
     heap: &HeapMut<'_>,
     op_arg: RawWord,
+    keypos_1based: usize,
     default_pos: usize,
+    target_row: RawWord,
 ) -> Result<(Vec<CounterOp>, bool), HeapErr> {
+    let target_arity = tuple_arity_in_heap(heap, target_row)?;
     if op_arg.is_nil() {
         return Ok((Vec::new(), true));
     }
     if heap.object_tail(op_arg, TAG_CONS).is_some() {
-        let items = collect_proper_list(heap, op_arg)?;
-        let mut ops = Vec::with_capacity(items.len());
-        for item in items {
-            ops.push(parse_one_counter_op(heap, item, default_pos)?);
+        let mut ops = Vec::new();
+        let mut cur = op_arg;
+        while let Some(pair) = heap.object_tail(cur, TAG_CONS) {
+            let head = *pair.first().ok_or(HeapErr::BadArg)?;
+            let tail = *pair.get(1).ok_or(HeapErr::BadArg)?;
+            ops.push(parse_one_counter_op_against_row(
+                heap,
+                head,
+                keypos_1based,
+                default_pos,
+                target_row,
+                target_arity,
+                false,
+            )?);
+            cur = tail;
+        }
+        if !cur.is_nil() {
+            return Err(HeapErr::BadArg);
         }
         Ok((ops, true))
     } else {
         Ok((
-            vec![parse_one_counter_op(heap, op_arg, default_pos)?],
+            vec![parse_one_counter_op_against_row(
+                heap,
+                op_arg,
+                keypos_1based,
+                default_pos,
+                target_row,
+                target_arity,
+                true,
+            )?],
             false,
         ))
     }
 }
 
-fn parse_one_counter_op(
+fn parse_one_counter_op_against_row(
     heap: &HeapMut<'_>,
     op_word: RawWord,
+    keypos_1based: usize,
     default_pos: usize,
+    target_row: RawWord,
+    target_arity: usize,
+    allow_bare_int: bool,
 ) -> Result<CounterOp, HeapErr> {
-    if dreamvm_core_heap::bigint::is_integer_in_heap(heap, op_word) {
-        return Ok(CounterOp::incr(default_pos, op_word));
-    }
-    let tail = heap
-        .object_tail(op_word, TAG_TUPLE)
-        .ok_or(HeapErr::BadArg)?;
-    let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
-    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-        return Err(HeapErr::BadArg);
-    }
-    match RawWord::header_payload(hdr) {
-        2 => {
-            let pos = tail
-                .get(1)
-                .and_then(|w| w.as_small())
-                .filter(|&p| p >= 1)
-                .ok_or(HeapErr::BadArg)? as usize;
-            let incr = *tail.get(2).ok_or(HeapErr::BadArg)?;
-            if !dreamvm_core_heap::bigint::is_integer_in_heap(heap, incr) {
-                return Err(HeapErr::BadArg);
-            }
-            Ok(CounterOp::incr(pos, incr))
-        }
-        4 => {
-            let pos = tail
-                .get(1)
-                .and_then(|w| w.as_small())
-                .filter(|&p| p >= 1)
-                .ok_or(HeapErr::BadArg)? as usize;
-            let incr = *tail.get(2).ok_or(HeapErr::BadArg)?;
-            let thresh = *tail.get(3).ok_or(HeapErr::BadArg)?;
-            let set_v = *tail.get(4).ok_or(HeapErr::BadArg)?;
-            if !dreamvm_core_heap::bigint::is_integer_in_heap(heap, incr)
-                || !dreamvm_core_heap::bigint::is_integer_in_heap(heap, thresh)
-                || !dreamvm_core_heap::bigint::is_integer_in_heap(heap, set_v)
-            {
-                return Err(HeapErr::BadArg);
-            }
-            Ok(CounterOp::with_threshold(pos, incr, thresh, set_v))
-        }
-        _ => Err(HeapErr::BadArg),
-    }
-}
-
-fn validate_counter_ops_on_tuple(
-    heap: &HeapMut<'_>,
-    tuple_word: RawWord,
-    ops: &[CounterOp],
-) -> Result<(), HeapErr> {
-    for op in ops {
-        let elem = tuple_element_1based(heap, tuple_word, op.pos_1based)?;
-        if !dreamvm_core_heap::bigint::is_integer_in_heap(heap, elem) {
+    let op = if allow_bare_int && dreamvm_core_heap::bigint::is_integer_in_heap(heap, op_word) {
+        if default_pos > target_arity {
+            set_ets_cause("position");
             return Err(HeapErr::BadArg);
         }
+        CounterOp::incr(default_pos, op_word)
+    } else {
+        let tail = heap
+            .object_tail(op_word, TAG_TUPLE)
+            .ok_or(HeapErr::BadArg)?;
+        let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+            return Err(HeapErr::BadArg);
+        }
+        let (pos_word, incr, thresh_set) = match RawWord::header_payload(hdr) {
+            2 => {
+                let pos_w = *tail.get(1).ok_or(HeapErr::BadArg)?;
+                let incr = *tail.get(2).ok_or(HeapErr::BadArg)?;
+                if !dreamvm_core_heap::bigint::is_integer_in_heap(heap, incr) {
+                    return Err(HeapErr::BadArg);
+                }
+                (pos_w, incr, None)
+            }
+            4 => {
+                let pos_w = *tail.get(1).ok_or(HeapErr::BadArg)?;
+                let incr = *tail.get(2).ok_or(HeapErr::BadArg)?;
+                let thresh = *tail.get(3).ok_or(HeapErr::BadArg)?;
+                let set_v = *tail.get(4).ok_or(HeapErr::BadArg)?;
+                if !dreamvm_core_heap::bigint::is_integer_in_heap(heap, incr)
+                    || !dreamvm_core_heap::bigint::is_integer_in_heap(heap, thresh)
+                    || !dreamvm_core_heap::bigint::is_integer_in_heap(heap, set_v)
+                {
+                    return Err(HeapErr::BadArg);
+                }
+                (pos_w, incr, Some((thresh, set_v)))
+            }
+            _ => return Err(HeapErr::BadArg),
+        };
+        let pos = pos_word.as_small().ok_or(HeapErr::BadArg)?;
+        if usize::try_from(pos).ok() == Some(keypos_1based) {
+            set_ets_cause("keypos");
+            return Err(HeapErr::BadArg);
+        }
+        if pos < 1 || (pos as usize) > target_arity {
+            set_ets_cause("position");
+            return Err(HeapErr::BadArg);
+        }
+        let pos_1based = pos as usize;
+        match thresh_set {
+            Some((thresh, set_v)) => CounterOp::with_threshold(pos_1based, incr, thresh, set_v),
+            None => CounterOp::incr(pos_1based, incr),
+        }
+    };
+    let elem = tuple_element_1based(heap, target_row, op.pos_1based)?;
+    if !dreamvm_core_heap::bigint::is_integer_in_heap(heap, elem) {
+        return Err(HeapErr::BadArg);
     }
-    Ok(())
+    Ok(op)
 }
 
 fn compile_pattern_ms(
@@ -4545,7 +5171,7 @@ pub fn ets_bif_insert<'call>(
     let [tab_arg, obj_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4565,7 +5191,7 @@ pub fn ets_bif_insert_new<'call>(
     let [tab_arg, obj_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4585,7 +5211,7 @@ pub fn ets_bif_lookup<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4602,10 +5228,14 @@ pub fn ets_bif_lookup_element_3<'call>(
     let [tab_arg, key_arg, pos_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(pos_i64) = pos_arg.as_small().filter(|&p| p >= 1) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    if !table.can_read(env.self_pid) {
+        set_ets_cause("access");
+        return BifRet::err(BifErr::BadArg);
+    }
+    let Some(pos_i64) = pos_arg.as_small().filter(|&p| p >= 1) else {
         return BifRet::err(BifErr::BadArg);
     };
     let pos = pos_i64 as usize;
@@ -4631,10 +5261,14 @@ pub fn ets_bif_lookup_element_4<'call>(
     let [tab_arg, key_arg, pos_arg, default_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(pos_i64) = pos_arg.as_small().filter(|&p| p >= 1) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    if !table.can_read(env.self_pid) {
+        set_ets_cause("access");
+        return BifRet::err(BifErr::BadArg);
+    }
+    let Some(pos_i64) = pos_arg.as_small().filter(|&p| p >= 1) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4657,7 +5291,7 @@ pub fn ets_bif_member<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4694,7 +5328,7 @@ pub fn ets_bif_delete_2<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4714,7 +5348,7 @@ pub fn ets_bif_delete_object<'call>(
     let [tab_arg, obj_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4734,7 +5368,7 @@ pub fn ets_bif_delete_all_objects<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     match table.delete_all_objects(env.self_pid) {
@@ -4751,10 +5385,11 @@ pub fn ets_bif_internal_delete_all<'call>(
     let [tab_arg, cont_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_write(env.self_pid) {
+        set_ets_cause("access");
         return BifRet::err(BifErr::BadArg);
     }
     if cont_arg.raw() != RawWord::atom(ATOM_UNDEFINED) {
@@ -4861,7 +5496,7 @@ pub fn ets_bif_take<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4878,7 +5513,7 @@ pub fn ets_bif_update_counter_3<'call>(
     let [tab_arg, key_arg, op_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4901,7 +5536,7 @@ pub fn ets_bif_update_counter_4<'call>(
     let [tab_arg, key_arg, op_arg, def_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4924,7 +5559,7 @@ pub fn ets_bif_update_element_3<'call>(
     let [tab_arg, key_arg, spec_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4950,7 +5585,7 @@ pub fn ets_bif_update_element_4<'call>(
     let [tab_arg, key_arg, spec_arg, def_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -4993,7 +5628,7 @@ pub fn ets_bif_select_2<'call>(
     let [tab_arg, ms_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
@@ -5017,16 +5652,18 @@ pub fn ets_bif_select_3<'call>(
     let [tab_arg, ms_arg, limit_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !table.can_read(env.self_pid) {
+        set_ets_cause("access");
+        return BifRet::err(BifErr::BadArg);
+    }
     let Some(limit_i64) = limit_arg.as_small().filter(|&l| l >= 1) else {
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
-    if ms_arg.raw().is_nil()
-        && env
-            .ets
-            .resolve_table(&env.ctx.heap, tab_arg.raw())
-            .is_some_and(|t| t.can_read(env.self_pid))
-    {
+    if ms_arg.raw().is_nil() {
         return BifRet::ok(BifVal::from_raw_unchecked_call(end_of_table_word(
             env.atoms,
         )));
@@ -5058,7 +5695,7 @@ pub fn ets_bif_select_count<'call>(
     let [tab_arg, ms_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
@@ -5083,12 +5720,12 @@ pub fn ets_bif_select_delete<'call>(
     let [tab_arg, ms_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
     // An empty match specification matches nothing (`analyze_pattern` with no heads).
-    if ms_arg.raw().is_nil() && table.can_read(env.self_pid) {
+    if ms_arg.raw().is_nil() && table.can_write(env.self_pid) {
         return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(0)));
     }
     match table.select_delete_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid, ms_arg.raw()) {
@@ -5108,7 +5745,7 @@ pub fn ets_bif_select_replace<'call>(
     let [tab_arg, ms_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
@@ -5137,7 +5774,7 @@ pub fn ets_bif_select_reverse_2<'call>(
     let [tab_arg, ms_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
@@ -5161,16 +5798,18 @@ pub fn ets_bif_select_reverse_3<'call>(
     let [tab_arg, ms_arg, limit_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !table.can_read(env.self_pid) {
+        set_ets_cause("access");
+        return BifRet::err(BifErr::BadArg);
+    }
     let Some(limit_i64) = limit_arg.as_small().filter(|&l| l >= 1) else {
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
-    if ms_arg.raw().is_nil()
-        && env
-            .ets
-            .resolve_table(&env.ctx.heap, tab_arg.raw())
-            .is_some_and(|t| t.can_read(env.self_pid))
-    {
+    if ms_arg.raw().is_nil() {
         return BifRet::ok(BifVal::from_raw_unchecked_call(end_of_table_word(
             env.atoms,
         )));
@@ -5210,7 +5849,7 @@ pub fn ets_bif_match_2<'call>(
     let [tab_arg, pat_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
@@ -5230,6 +5869,13 @@ pub fn ets_bif_match_3<'call>(
     let [tab_arg, pat_arg, limit_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !table.can_read(env.self_pid) {
+        set_ets_cause("access");
+        return BifRet::err(BifErr::BadArg);
+    }
     let Some(limit_i64) = limit_arg.as_small().filter(|&l| l >= 1) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -5268,7 +5914,7 @@ pub fn ets_bif_match_object_2<'call>(
     let [tab_arg, pat_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
@@ -5288,6 +5934,13 @@ pub fn ets_bif_match_object_3<'call>(
     let [tab_arg, pat_arg, limit_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !table.can_read(env.self_pid) {
+        set_ets_cause("access");
+        return BifRet::err(BifErr::BadArg);
+    }
     let Some(limit_i64) = limit_arg.as_small().filter(|&l| l >= 1) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -5322,7 +5975,7 @@ pub fn ets_bif_match_delete<'call>(
     let [tab_arg, pat_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     env.ets.sync_atoms(env.atoms);
@@ -5340,7 +5993,7 @@ pub fn ets_bif_first<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     BifRet::from_heap_result(table.first_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid))
@@ -5355,10 +6008,11 @@ pub fn ets_bif_lookup_binary_info<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_read(env.self_pid) {
+        set_ets_cause("access");
         return BifRet::err(BifErr::BadArg);
     }
     if table.table_type == TableType::OrderedSet {
@@ -5393,7 +6047,7 @@ pub fn ets_bif_last<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     BifRet::from_heap_result(table.last_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid))
@@ -5407,7 +6061,7 @@ pub fn ets_bif_next<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -5429,7 +6083,7 @@ pub fn ets_bif_prev<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -5451,7 +6105,7 @@ pub fn ets_bif_first_lookup<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     BifRet::from_heap_result(table.first_lookup_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid))
@@ -5465,7 +6119,7 @@ pub fn ets_bif_last_lookup<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     BifRet::from_heap_result(table.last_lookup_in_heap(&mut env.ctx.heap, env.atoms, env.self_pid))
@@ -5479,7 +6133,7 @@ pub fn ets_bif_next_lookup<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -5501,7 +6155,7 @@ pub fn ets_bif_prev_lookup<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -5523,10 +6177,14 @@ pub fn ets_bif_slot<'call>(
     let [tab_arg, pos_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(pos_i64) = pos_arg.as_small().filter(|&p| p >= 0) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    if !table.can_read(env.self_pid) {
+        set_ets_cause("access");
+        return BifRet::err(BifErr::BadArg);
+    }
+    let Some(pos_i64) = pos_arg.as_small().filter(|&p| p >= 0) else {
         return BifRet::err(BifErr::BadArg);
     };
     BifRet::from_heap_result(table.slot_in_heap(
@@ -5547,6 +6205,7 @@ pub fn ets_bif_info_1<'call>(
     };
     let tab = tab_arg.raw();
     if !is_ets_tab_handle(&env.ctx.heap, tab) {
+        set_ets_cause("type");
         return BifRet::err(BifErr::BadArg);
     }
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab) else {
@@ -5566,6 +6225,7 @@ pub fn ets_bif_info_2<'call>(
     };
     let tab = tab_arg.raw();
     if !is_ets_tab_handle(&env.ctx.heap, tab) {
+        set_ets_cause("type");
         return BifRet::err(BifErr::BadArg);
     }
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab) else {
@@ -5591,15 +6251,16 @@ pub fn ets_bif_safe_fixtable<'call>(
     let [tab_arg, flag_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Ok(fix) = parse_bool_atom(flag_arg.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_read(env.self_pid) {
+        set_ets_cause("access");
         return BifRet::err(BifErr::BadArg);
     }
+    let Ok(fix) = parse_bool_atom(flag_arg.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
     table.safe_fixtable(env.self_pid, fix);
     BifRet::ok(BifVal::atom(ATOM_TRUE))
 }
@@ -5638,6 +6299,13 @@ pub fn ets_bif_rename<'call>(
     let [tab_arg, name_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !table.can_write(env.self_pid) {
+        set_ets_cause("access");
+        return BifRet::err(BifErr::BadArg);
+    }
     let Some(new_name_atom) = name_arg.as_atom() else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -5678,7 +6346,7 @@ pub fn ets_bif_tab2list<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     BifRet::from_heap_result(table.tab2list_in_heap(&mut env.ctx.heap, env.self_pid))
@@ -6053,81 +6721,95 @@ fn try_fast_ets_compat<'call>(
                 return None;
             };
             let table = resolve_fast_table(env, tab_arg.raw())?;
-            let res = table
-                .lookup_in_heap(&mut env.ctx.heap, env.self_pid, key_arg.raw())
-                .ok()?;
-            Some(BifRet::ok(BifVal::from_raw_unchecked_call(res)))
+            Some(BifRet::from_heap_result(table.lookup_in_heap(
+                &mut env.ctx.heap,
+                env.self_pid,
+                key_arg.raw(),
+            )))
         }
         (b"insert", 2) => {
             let [tab_arg, obj_arg] = args else {
                 return None;
             };
             let table = resolve_fast_table(env, tab_arg.raw())?;
-            table
-                .insert_in_heap(&mut env.ctx.heap, env.self_pid, obj_arg.raw())
-                .ok()?;
-            Some(BifRet::ok(BifVal::atom(ATOM_TRUE)))
+            Some(
+                match table.insert_in_heap(&mut env.ctx.heap, env.self_pid, obj_arg.raw()) {
+                    Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
+                    Err(e) => BifRet::err(BifErr::from_heap_err(e)),
+                },
+            )
         }
         (b"lookup_element", 3) => {
             let [tab_arg, key_arg, pos_arg] = args else {
                 return None;
             };
-            let pos = pos_arg.as_small().filter(|&p| p >= 1)? as usize;
             let table = resolve_fast_table(env, tab_arg.raw())?;
+            if !table.can_read(env.self_pid) {
+                set_ets_cause("access");
+                return Some(BifRet::err(BifErr::BadArg));
+            }
+            let Some(pos_i64) = pos_arg.as_small().filter(|&p| p >= 1) else {
+                return Some(BifRet::err(BifErr::BadArg));
+            };
+            let pos = pos_i64 as usize;
             if let Some(imm) = table.lookup_immediate_element(env.self_pid, key_arg.raw(), pos) {
                 return Some(BifRet::ok(BifVal::from_raw_unchecked_call(imm)));
             }
-            let res = table
-                .lookup_element_in_heap(&mut env.ctx.heap, env.self_pid, key_arg.raw(), pos)
-                .ok()?;
-            Some(BifRet::ok(BifVal::from_raw_unchecked_call(res)))
+            Some(BifRet::from_heap_result(table.lookup_element_in_heap(
+                &mut env.ctx.heap,
+                env.self_pid,
+                key_arg.raw(),
+                pos,
+            )))
         }
         (b"lookup_element", 4) => {
             let [tab_arg, key_arg, pos_arg, def_arg] = args else {
                 return None;
             };
-            let pos = pos_arg.as_small().filter(|&p| p >= 1)? as usize;
             let table = resolve_fast_table(env, tab_arg.raw())?;
-            let res = table
-                .lookup_element_default_in_heap(
+            if !table.can_read(env.self_pid) {
+                set_ets_cause("access");
+                return Some(BifRet::err(BifErr::BadArg));
+            }
+            let Some(pos_i64) = pos_arg.as_small().filter(|&p| p >= 1) else {
+                return Some(BifRet::err(BifErr::BadArg));
+            };
+            Some(BifRet::from_heap_result(
+                table.lookup_element_default_in_heap(
                     &mut env.ctx.heap,
                     env.self_pid,
                     key_arg.raw(),
-                    pos,
+                    pos_i64 as usize,
                     def_arg.raw(),
-                )
-                .ok()?;
-            Some(BifRet::ok(BifVal::from_raw_unchecked_call(res)))
+                ),
+            ))
         }
         (b"update_counter", 3) => {
             let [tab_arg, key_arg, op_arg] = args else {
                 return None;
             };
             let table = resolve_fast_table(env, tab_arg.raw())?;
-            let res = table
-                .update_counter_in_heap(
-                    &mut env.ctx.heap,
-                    env.self_pid,
-                    key_arg.raw(),
-                    op_arg.raw(),
-                    None,
-                )
-                .ok()?;
-            Some(BifRet::ok(BifVal::from_raw_unchecked_call(res)))
+            Some(BifRet::from_heap_result(table.update_counter_in_heap(
+                &mut env.ctx.heap,
+                env.self_pid,
+                key_arg.raw(),
+                op_arg.raw(),
+                None,
+            )))
         }
         (b"member", 2) => {
             let [tab_arg, key_arg] = args else {
                 return None;
             };
             let table = resolve_fast_table(env, tab_arg.raw())?;
-            let present = table
-                .member_in_heap(&env.ctx.heap, env.self_pid, key_arg.raw())
-                .ok()?;
-            Some(BifRet::ok(BifVal::atom(if present {
-                ATOM_TRUE
-            } else {
-                ATOM_FALSE
-            })))
+            Some(
+                match table.member_in_heap(&env.ctx.heap, env.self_pid, key_arg.raw()) {
+                    Ok(present) => {
+                        BifRet::ok(BifVal::atom(if present { ATOM_TRUE } else { ATOM_FALSE }))
+                    }
+                    Err(e) => BifRet::err(BifErr::from_heap_err(e)),
+                },
+            )
         }
         _ => None,
     }
@@ -6152,27 +6834,14 @@ const fn bif_needs_host_hooks(name: &str) -> bool {
     )
 }
 
-#[cold]
-#[inline(never)]
-fn attach_ets_error_cause(
-    ets_env: &mut CoreEtsBifEnv<'_, '_, '_>,
-    mfa: (&str, usize),
-    args: &[BifVal<'_>],
-) {
-    if let Some(cause) = ets_error_cause(ets_env, mfa, args) {
-        dreamvm_core_bif::registry::set_error_cause(cause);
-    }
-}
-
 #[inline]
 fn dispatch_via_core_bif_env<'call, const NEEDS_HOOKS: bool>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
     f: CoreEtsBifFn,
-    mfa: (&str, usize),
 ) -> BifRet<'call> {
     if NEEDS_HOOKS {
-        return dispatch_via_core_bif_env_with_hooks(env, args, f, mfa);
+        return dispatch_via_core_bif_env_with_hooks(env, args, f);
     }
     let core_ets = resolve_core_ets_for_env(env.ets);
     let mut ets_env = CoreEtsBifEnv {
@@ -6188,9 +6857,6 @@ fn dispatch_via_core_bif_env<'call, const NEEDS_HOOKS: bool>(
         bad_culprit: env.bad_culprit,
     };
     let ret = f(&mut ets_env, args);
-    if ret.is_err() && ret != BifRet::err(BifErr::SystemLimit) {
-        attach_ets_error_cause(&mut ets_env, mfa, args);
-    }
     env.bad_culprit = ets_env.bad_culprit;
     ret
 }
@@ -6201,7 +6867,6 @@ fn dispatch_via_core_bif_env_with_hooks<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
     f: CoreEtsBifFn,
-    mfa: (&str, usize),
 ) -> BifRet<'call> {
     let core_ets = resolve_core_ets_for_env(env.ets);
     let hooks = core_ets
@@ -6240,177 +6905,8 @@ fn dispatch_via_core_bif_env_with_hooks<'call>(
         bad_culprit: env.bad_culprit,
     };
     let ret = f(&mut ets_env, args);
-    if ret.is_err() && ret != BifRet::err(BifErr::SystemLimit) {
-        attach_ets_error_cause(&mut ets_env, mfa, args);
-    }
     env.bad_culprit = ets_env.bad_culprit;
     ret
-}
-
-/// The `error_info` cause OTP reports for a failed `ets` call (`EXI_*` in
-/// `erl_db.c`). The table argument is checked first, as `db_get_table` does:
-/// not a table identifier (`type`), no such table (`id`), or not readable or
-/// writable by the caller (`access`). Then each operation names its own
-/// failures, in the order `erl_db.c` checks them.
-fn ets_error_cause(
-    env: &mut CoreEtsBifEnv<'_, '_, '_>,
-    (name, arity): (&str, usize),
-    args: &[BifVal<'_>],
-) -> Option<&'static str> {
-    let table_first = !matches!(
-        (name, arity),
-        (
-            "new" | "match_spec_compile" | "is_compiled_ms" | "match_spec_run_r",
-            _
-        ) | (
-            "internal_request_all" | "all" | "whereis" | "ets_super_user",
-            _
-        ) | ("select" | "select_reverse" | "match" | "match_object", 1)
-    );
-    if !table_first {
-        return match (name, arity) {
-            ("new", 2) => {
-                let named =
-                    list_contains_atom(&env.ctx.heap, args[1].raw(), "named_table", env.atoms);
-                (named
-                    && env
-                        .ets
-                        .resolve_table(&env.ctx.heap, args[0].raw())
-                        .is_some())
-                .then_some("already_exists")
-            }
-            // A continuation names its table first.
-            ("select" | "select_reverse" | "match" | "match_object", 1) => {
-                let tail = env.ctx.heap.object_tail(args[0].raw(), TAG_TUPLE)?;
-                let tab = *tail.get(1)?;
-                (is_ets_tab_handle(&env.ctx.heap, tab)
-                    && env.ets.resolve_table(&env.ctx.heap, tab).is_none())
-                .then_some("id")
-            }
-            _ => None,
-        };
-    }
-    let tab = args.first()?.raw();
-    let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab) else {
-        return Some(if is_ets_tab_handle(&env.ctx.heap, tab) {
-            "id"
-        } else {
-            "type"
-        });
-    };
-    let writes = matches!(
-        name,
-        "insert"
-            | "insert_new"
-            | "delete"
-            | "delete_object"
-            | "delete_all_objects"
-            | "internal_delete_all"
-            | "internal_select_delete"
-            | "take"
-            | "update_counter"
-            | "update_element"
-            | "select_delete"
-            | "select_replace"
-            | "match_delete"
-            | "give_away"
-            | "setopts"
-            | "rename"
-    );
-    let caller = env.self_pid;
-    if !table.can_read(caller) || (writes && !table.can_write(caller)) {
-        return Some("access");
-    }
-    let heap = &mut env.ctx.heap;
-    match (name, arity) {
-        ("update_counter" | "update_element", _) => {
-            let default = args.get(3).map(|d| d.raw());
-            if let Some(d) = default
-                && tuple_arity_in_heap(heap, d).map_or(true, |n| n < table.keypos_1based)
-            {
-                return Some("default");
-            }
-            // `do_update_element` fails a bag without extended information.
-            if table.table_type.is_bag() {
-                return (name == "update_counter").then_some("table_type");
-            }
-            let found = table.table.lookup_in_heap(heap, args[1].raw());
-            let object = match heap
-                .object_tail(found, TAG_CONS)
-                .and_then(|c| c.first().copied())
-            {
-                Some(object) => object,
-                None if name == "update_counter" && default.is_none() => return Some("badkey"),
-                None => default?,
-            };
-            let object_arity = tuple_arity_in_heap(heap, object).ok()?;
-            update_position_cause(heap, name, args[2].raw(), table.keypos_1based, object_arity)
-        }
-        ("lookup_element", 3) => {
-            (!table.table.member_in_heap(heap, args[1].raw())).then_some("badkey")
-        }
-        ("select_replace", 2) => table.table_type.is_bag().then_some("table_type"),
-        ("give_away", 3) => {
-            if table.owner_pid() != caller {
-                Some("not_owner")
-            } else {
-                (args[1].raw() == caller).then_some("owner")
-            }
-        }
-        _ => None,
-    }
-}
-
-/// `keypos` or `position` for the first update operation that names the key
-/// or lies outside an object of `object_arity`, checking each operation in
-/// turn as `do_update_counter` and `do_update_element` do: an operation that
-/// does not decode ends the check with no cause.
-fn update_position_cause(
-    heap: &HeapMut<'_>,
-    name: &str,
-    op_arg: RawWord,
-    keypos: usize,
-    object_arity: usize,
-) -> Option<&'static str> {
-    let counter = name == "update_counter";
-    let single = if counter && op_arg.as_small().is_some() {
-        return (keypos + 1 > object_arity).then_some("position");
-    } else if heap.object_tail(op_arg, TAG_TUPLE).is_some() {
-        Some(op_arg)
-    } else {
-        None
-    };
-    let mut ops = Vec::new();
-    match single {
-        Some(op) => ops.push(op),
-        None => {
-            let mut cur = op_arg;
-            while let Some(cell) = heap.object_tail(cur, TAG_CONS) {
-                ops.push(*cell.first()?);
-                cur = *cell.get(1)?;
-            }
-        }
-    }
-    for op in ops {
-        let elems = heap.object_tail(op, TAG_TUPLE)?;
-        let arity = RawWord::header_payload(elems.first()?.0);
-        let decodes = if counter {
-            matches!(arity, 2 | 4)
-        } else {
-            arity == 2
-        };
-        let position = elems.get(1).and_then(|w| w.as_small());
-        let (true, Some(position)) = (decodes, position) else {
-            return None;
-        };
-        if usize::try_from(position).ok() == Some(keypos) {
-            return Some("keypos");
-        }
-        if position < 1 || usize::try_from(position).map_or(true, |p| p > object_arity) {
-            return Some("position");
-        }
-    }
-    None
 }
 
 /// `[{Id, Size, Refc}]` for binary descriptors, in order (`erts_bld_bin_list`).
@@ -6424,21 +6920,6 @@ fn binary_info_list(heap: &mut HeapMut<'_>, infos: Vec<(u64, usize, usize)>) -> 
         list = heap.alloc_cons(tup, list);
     }
     list
-}
-
-fn list_contains_atom(heap: &HeapMut<'_>, list: RawWord, name: &str, atoms: &AtomTable) -> bool {
-    let want = atoms.intern(name);
-    let mut cur = list;
-    while let Some(cell) = heap.object_tail(cur, TAG_CONS) {
-        if cell.first().and_then(|w| w.as_atom()) == Some(want) {
-            return true;
-        }
-        let Some(&next) = cell.get(1) else {
-            return false;
-        };
-        cur = next;
-    }
-    false
 }
 
 /// Retains `dreamvm-ets`'s `CoreBifRegistration` inventory slice across static linking.
@@ -6477,7 +6958,6 @@ macro_rules! declare_core_ets_bifs {
                     env,
                     args,
                     $direct_fn,
-                    ($bif_name, $arity),
                 )
             }
         )*
