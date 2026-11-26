@@ -42,7 +42,7 @@ const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 /// (one in-flight per connection, and the receive loop accepts the sole
 /// inbound reply), so distinct identities are not required for correctness;
 /// this keeps the wire identity distinct per connection rather than reusing a
-/// fixed `<node.0.0>` across every probe. Mirrors `erly-rpc`'s
+/// fixed `<node.0.0>` across every probe. Mirrors `crate::rpc`'s
 /// `NEXT_RPC_INSTANCE`.
 static NEXT_DIST_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
@@ -245,6 +245,12 @@ pub struct BlockingDistState {
     pub(crate) connected_at: Instant,
     /// Backpressure hysteresis state.
     pub(crate) backpressure_warned: bool,
+    /// Count of keepalive ticks queued in `write_buf` that have not yet fully
+    /// left the queue. `ticks_sent` / [`DistConnectionEvent::TickSent`] fire
+    /// once per queued tick when the queue drains (possibly across several
+    /// partial flushes), not when a tick is enqueued, so the counters mean
+    /// "tick on the wire" even if multiple ticks queue behind a stalled write.
+    pub(crate) pending_ticks: u32,
     /// Local node identity; used by `health_check` to build a `from_pid` so
     /// the reply is addressed back to us, not to the peer's own node.
     pub(crate) local_node_name: NodeName,
@@ -301,6 +307,7 @@ impl BlockingDistState {
             last_event_at: None,
             connected_at: now,
             backpressure_warned: false,
+            pending_ticks: 0,
             local_node_name,
             local_creation,
             instance: NEXT_DIST_INSTANCE.fetch_add(1, Ordering::Relaxed),
@@ -509,6 +516,20 @@ impl BlockingDistState {
         }
     }
 
+    /// Record the connection-closed transition once, without returning it.
+    ///
+    /// Used at closure sites whose outcome is a typed error rather than a
+    /// `poll` batch (`send`'s terminal write failure, the local graceful
+    /// `close`): the follow-up `DistEvent::Closed` stays in `event_queue` for
+    /// the caller's next poll. Idempotent on `closed_signaled`.
+    fn mark_closed(&mut self, reason: NodeDownReason) {
+        if !self.closed_signaled {
+            self.closed_signaled = true;
+            self.push_lifecycle(DistConnectionEvent::Closed);
+            self.event_queue.push_back(DistEvent::Closed { reason });
+        }
+    }
+
     /// First-time-closure helper used at every peer-drop detection site in
     /// `poll`.
     ///
@@ -531,10 +552,26 @@ impl BlockingDistState {
         if self.closed_signaled {
             return Err(err);
         }
-        self.closed_signaled = true;
-        self.push_lifecycle(DistConnectionEvent::Closed);
-        self.event_queue.push_back(DistEvent::Closed { reason });
+        self.mark_closed(reason);
         Ok(self.event_queue.drain(..).collect())
+    }
+
+    /// Complete deferred tick sends when `write_buf` has fully drained.
+    ///
+    /// A no-op while the queue still holds bytes: the write clock advances
+    /// and each in-flight tick counts as sent exactly once when its bytes
+    /// leave the queue -- whether that happened in the tick step's own flush,
+    /// in a later partial flush's completion, or in `close`'s final flush.
+    fn note_write_drained(&mut self) {
+        if !self.write_buf.is_empty() {
+            return;
+        }
+        self.last_write_at = self.tick.clock_now();
+        let drained = std::mem::take(&mut self.pending_ticks);
+        for _ in 0..drained {
+            self.ticks_sent += 1;
+            self.push_lifecycle(DistConnectionEvent::TickSent);
+        }
     }
 
     /// Feed bytes that the peer pipelined immediately after the final
@@ -707,8 +744,12 @@ pub fn poll<T: BlockingTransport>(
             match try_flush_write_buf(&mut state.write_buf, transport) {
                 Ok(()) => {
                     if state.write_buf.is_empty() {
-                        state.last_write_at = state.tick.clock_now();
+                        state.note_write_drained();
                     }
+                    // Sample recovery here too: a queue that shrank via this
+                    // opportunistic flush must not stay stuck in the warned
+                    // state until some later send happens to sample it.
+                    state.check_backpressure();
                 }
                 Err(e) => {
                     // A flush failure on `write_buf` (which can hold queued
@@ -764,19 +805,20 @@ pub fn poll<T: BlockingTransport>(
             // through the queue also means a short write is accounted for
             // byte-exactly rather than re-queuing the whole tick.
             state.write_buf.extend_from_slice(&tick_bytes);
+            state.pending_ticks = state.pending_ticks.saturating_add(1);
             match try_flush_write_buf(&mut state.write_buf, transport) {
                 Ok(()) => {
                     // Advance the tick bookkeeping whether or not the bytes
                     // made it out: we already decided this interval needs a
                     // tick, and queuing it counts, so the condition must not
-                    // re-fire on the very next loop iteration. `ticks_sent` /
-                    // `TickSent` are reserved for a tick actually on the wire.
-                    state.last_write_at = state.tick.clock_now();
+                    // re-fire on the very next loop iteration. The `ticks_sent`
+                    // / `TickSent` completion is deferred to
+                    // `note_write_drained` when the queue empties -- in this
+                    // flush, or in a later partial flush's completion.
                     state.bytes_received_at_last_tick = state.bytes_received;
-                    if state.write_buf.is_empty() {
-                        state.ticks_sent += 1;
-                        state.push_lifecycle(DistConnectionEvent::TickSent);
-                    }
+                    state.last_write_at = state.tick.clock_now();
+                    state.note_write_drained();
+                    state.check_backpressure();
                 }
                 Err(e) => {
                     // A dedicated keepalive-tick send failed. Thread the typed
@@ -1081,10 +1123,19 @@ pub fn send<T: BlockingTransport>(
     match try_flush_write_buf(&mut state.write_buf, transport) {
         Ok(()) => {
             if state.write_buf.is_empty() {
-                state.last_write_at = state.tick.clock_now();
+                state.note_write_drained();
             }
         }
-        Err(e) => return Err(DriverError::Write { source: e }),
+        Err(e) => {
+            // A terminal write failure kills the connection. Keep the typed
+            // failure for this caller, but publish the closure transition once
+            // so the guard above refuses later admission and the caller's next
+            // poll observes the ordered `Closed` event -- the same transition
+            // `poll`'s flush path publishes for the identical error.
+            let err = DriverError::Write { source: e };
+            state.mark_closed(NodeDownReason::ConnectionClosed);
+            return Err(err);
+        }
     }
 
     state.check_backpressure();
@@ -1099,10 +1150,23 @@ pub fn send<T: BlockingTransport>(
 /// or the deadline is reached. Returns `Err(Timeout { stage: Write })` if the
 /// deadline expires -- either while waiting for room or while flushing.
 ///
+/// The deadline is checked before any new output is admitted: a call whose
+/// deadline has already passed encodes nothing. Once the message is admitted,
+/// a flush that completes the queue succeeds even if the clock passed during
+/// the final write; a residual still queued at expiry returns
+/// `Timeout { stage: Write }` with the bytes left in `write_buf`.
+///
 /// A full write buffer is backpressure here, not a failure: unlike `send`,
 /// this never returns `Err(WriteBufferFull)`. That mirrors OTP, where a
 /// sender past `+zdbbl` is suspended and later resumed rather than failed;
 /// only an explicit `nosuspend` send is refused outright.
+///
+/// Events already queued for the caller (or produced while this call waits)
+/// are held in a local buffer and re-injected into `event_queue` in FIFO
+/// order before every return, so the caller's next `poll` observes them
+/// exactly as they would have arrived without the send. A `Closed` event in
+/// a poll batch stops the wait and is re-queued with the rest; this call maps
+/// that stop to `Err(Closed)`.
 pub fn send_blocking<T: BlockingTransport>(
     state: &mut BlockingDistState,
     transport: &mut T,
@@ -1110,6 +1174,28 @@ pub fn send_blocking<T: BlockingTransport>(
     msg: DistMessage,
     deadline: Instant,
 ) -> Result<(), DriverError> {
+    // A connection whose closure has already been signalled admits nothing:
+    // the codec is still present here, so presence alone does not prove
+    // liveness.
+    if state.closed_signaled {
+        return Err(DriverError::Closed);
+    }
+
+    // An already-expired deadline admits no new output at all.
+    if Instant::now() >= deadline {
+        return Err(DriverError::Timeout {
+            stage: TimeoutStage::Write,
+        });
+    }
+
+    // Hold the caller's inbound FIFO out of `event_queue` for the duration of
+    // the wait. `poll` returns queued events before doing any transport work,
+    // so without this drain a batch staged by the handshake would make every
+    // internal poll return instantly and this wait would spin on the same
+    // events without ever driving the blocked write.
+    let mut pending_events: Vec<DistEvent> = state.event_queue.drain(..).collect();
+    let mut batch_closed = false;
+
     // Wait out the watermark rather than failing on it. OTP suspends a sender
     // whose distribution queue is over `+zdbbl` instead of returning an error
     // to it: `erts_dsig_send` calls `erts_suspend` on the `ERTS_DE_QFLG_BUSY`
@@ -1124,6 +1210,7 @@ pub fn send_blocking<T: BlockingTransport>(
     // with no rollback.
     while watermark_refusal(state).is_some() {
         if Instant::now() >= deadline {
+            reinject_pending_events(state, &mut pending_events);
             return Err(DriverError::Timeout {
                 stage: TimeoutStage::Write,
             });
@@ -1132,17 +1219,49 @@ pub fn send_blocking<T: BlockingTransport>(
             .tick
             .poll_interval
             .min(deadline.saturating_duration_since(Instant::now()));
-        let events = poll(state, transport, wakeup_rx, poll_dur)?;
-        if requeue_poll_events(state, events) {
-            return Err(DriverError::Closed);
+        let events = match poll(state, transport, wakeup_rx, poll_dur) {
+            Ok(events) => events,
+            Err(e) => {
+                reinject_pending_events(state, &mut pending_events);
+                return Err(e);
+            }
+        };
+        if append_poll_events(&mut pending_events, events) {
+            batch_closed = true;
+            break;
         }
     }
 
+    if batch_closed {
+        reinject_pending_events(state, &mut pending_events);
+        return Err(DriverError::Closed);
+    }
+
+    // Re-check the deadline after the watermark wait: the final internal poll
+    // may have made room right as the budget elapsed, and an expired call must
+    // not encode a new frame or advance the outbound atom cache.
+    if Instant::now() >= deadline {
+        reinject_pending_events(state, &mut pending_events);
+        return Err(DriverError::Timeout {
+            stage: TimeoutStage::Write,
+        });
+    }
+
     // Encode once.
-    let conn = state.connection.as_mut().ok_or(DriverError::Closed)?;
-    let bytes = conn
-        .send(msg)
-        .map_err(|source| DriverError::EncodeOnSend { source })?;
+    let conn = match state.connection.as_mut() {
+        Some(conn) => conn,
+        None => {
+            reinject_pending_events(state, &mut pending_events);
+            return Err(DriverError::Closed);
+        }
+    };
+    let bytes = match conn.send(msg) {
+        Ok(bytes) => bytes,
+        Err(source) => {
+            reinject_pending_events(state, &mut pending_events);
+            return Err(DriverError::EncodeOnSend { source });
+        }
+    };
 
     maybe_hexdump_send(&bytes);
 
@@ -1161,18 +1280,26 @@ pub fn send_blocking<T: BlockingTransport>(
     // needed a comment to guard against.
     loop {
         if state.connection.is_none() {
+            reinject_pending_events(state, &mut pending_events);
             return Err(DriverError::Closed);
         }
 
-        try_flush_write_buf(&mut state.write_buf, transport)
-            .map_err(|source| DriverError::Write { source })?;
+        if let Err(source) = try_flush_write_buf(&mut state.write_buf, transport) {
+            reinject_pending_events(state, &mut pending_events);
+            state.mark_closed(NodeDownReason::ConnectionClosed);
+            return Err(DriverError::Write { source });
+        }
+
+        state.check_backpressure();
 
         if state.write_buf.is_empty() {
-            state.last_write_at = state.tick.clock_now();
+            state.note_write_drained();
+            reinject_pending_events(state, &mut pending_events);
             return Ok(());
         }
 
         if Instant::now() >= deadline {
+            reinject_pending_events(state, &mut pending_events);
             return Err(DriverError::Timeout {
                 stage: TimeoutStage::Write,
             });
@@ -1186,38 +1313,45 @@ pub fn send_blocking<T: BlockingTransport>(
             .tick
             .poll_interval
             .min(deadline.saturating_duration_since(Instant::now()));
-        let events = poll(state, transport, wakeup_rx, poll_dur)?;
-        if requeue_poll_events(state, events) {
+        let events = match poll(state, transport, wakeup_rx, poll_dur) {
+            Ok(events) => events,
+            Err(e) => {
+                reinject_pending_events(state, &mut pending_events);
+                return Err(e);
+            }
+        };
+        if append_poll_events(&mut pending_events, events) {
+            reinject_pending_events(state, &mut pending_events);
             return Err(DriverError::Closed);
         }
     }
 }
 
-/// Re-queue events returned by an internal `poll` during `send_blocking`'s
-/// flush loop so the caller's next `poll()` observes them.
+/// Append a `send_blocking` poll batch to the caller's held FIFO, reporting
+/// whether the batch carried the terminal `Closed` event.
 ///
-/// `send_blocking` polls the transport between partial flushes to make
-/// progress and to surface connection-down errors promptly. Any
-/// `DistEvent::Message` / `DistEvent::Tick` the peer sends while the blocking
-/// write is in flight comes back from that poll; dropping it would silently
-/// lose inbound traffic (RPC replies, monitor signals, ticks). `poll` drains
-/// the event queue before returning, so the queue is empty here and a
-/// `push_back` of each event restores FIFO order for the next `poll`.
-///
-/// Returns `true` if the batch contained a `DistEvent::Closed`: the connection
-/// is going down (peer EOF, net-tick timeout, transport failure surfaced by
-/// `poll` as `Ok([.., Closed])`), so the flush loop must stop. The `Closed`
-/// event is still re-queued so the caller's next `poll` observes the
-/// lifecycle transition; the caller maps the stop to `Err(Closed)`.
-fn requeue_poll_events(state: &mut BlockingDistState, events: Vec<DistEvent>) -> bool {
+/// `poll` drains `event_queue` before returning, so pushing each event onto
+/// `pending_events` preserves FIFO order for the re-injection at return.
+fn append_poll_events(pending_events: &mut Vec<DistEvent>, events: Vec<DistEvent>) -> bool {
     let mut closed = false;
     for event in events {
         if matches!(event, DistEvent::Closed { .. }) {
             closed = true;
         }
-        state.event_queue.push_back(event);
+        pending_events.push(event);
     }
     closed
+}
+
+/// Re-inject `send_blocking`'s held events into `event_queue` in FIFO order.
+///
+/// The caller's next `poll` observes them exactly as they would have arrived
+/// without the send: previously staged events first, then events produced
+/// while the send was waiting, in original order.
+fn reinject_pending_events(state: &mut BlockingDistState, pending_events: &mut Vec<DistEvent>) {
+    for event in pending_events.drain(..).rev() {
+        state.event_queue.push_front(event);
+    }
 }
 
 /// Build the `(from_pid, tag_ref)` identity for a health-check probe from a
@@ -1229,7 +1363,7 @@ fn requeue_poll_events(state: &mut BlockingDistState, events: Vec<DistEvent>) ->
 /// the connection). The pid's `id`/`serial` split the 64-bit instance; the
 /// reference's first two id words carry the counter and the third carries the
 /// instance with its high bit forced on (kept non-zero so `Ref::new`'s
-/// zero-stripping cannot collapse it). Mirrors `erly-rpc`'s `Rpc::new` /
+/// zero-stripping cannot collapse it). Mirrors `crate::rpc`'s `Rpc::new` /
 /// `fresh_ref`.
 ///
 /// Uniqueness is pairwise across instances, not anchored away from zero: the
@@ -1378,9 +1512,17 @@ pub fn health_check<T: BlockingTransport>(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let poll_dur = state.tick.poll_interval.min(remaining);
-        // `?` propagates transport / closed errors; `non_probe_buf` is
-        // dropped on that path (the connection is dead, re-injection is moot).
-        let events = poll(state, transport, wakeup_rx, poll_dur)?;
+        // Re-inject the accepted messages on the error exit too: a second
+        // closure error means the close event was already published on an
+        // earlier batch, and the caller's next poll must still observe what
+        // the probe window accepted.
+        let events = match poll(state, transport, wakeup_rx, poll_dur) {
+            Ok(events) => events,
+            Err(e) => {
+                reinject(state, non_probe_buf);
+                return Err(e);
+            }
+        };
 
         let mut events_iter = events.into_iter();
         while let Some(event) = events_iter.next() {
@@ -1424,11 +1566,26 @@ pub fn health_check<T: BlockingTransport>(
                     // `poll` intercepts BadFrame via signal_closed_or_err and
                     // converts it to DistEvent::Closed before this arm is
                     // reached. Unreachable in practice; retained defensively.
-                    // Connection is dead; non_probe_buf dropped.
+                    // Custody still holds: everything accepted so far, this
+                    // event, and the batch tail are re-injected in order.
+                    non_probe_buf.push(event);
+                    for e in events_iter {
+                        non_probe_buf.push(e);
+                    }
+                    reinject(state, non_probe_buf);
                     return Err(DriverError::HealthCheckMismatch);
                 }
                 DistEvent::Closed { .. } => {
-                    // Connection is dead; non_probe_buf dropped.
+                    // The connection is dead. Preserve custody: messages
+                    // accepted earlier in the probe window, the close event
+                    // itself, and any batch tail are re-injected in FIFO
+                    // order so the caller's next `poll` observes the
+                    // application events plus one attributable closure.
+                    non_probe_buf.push(event);
+                    for e in events_iter {
+                        non_probe_buf.push(e);
+                    }
+                    reinject(state, non_probe_buf);
                     return Err(DriverError::Closed);
                 }
                 // Fragment frames: DFLAG_FRAGMENTS not negotiated by erly v0.1.
@@ -1442,12 +1599,12 @@ pub fn health_check<T: BlockingTransport>(
 /// If `msg` is the rex reply to a health-check probe tagged with
 /// `[alias | expected_alias]`, return the inner `Reply` term; otherwise `None`.
 ///
-/// Recognises the reply the same ways `erly-rpc`'s `on_event` does: the
+/// Recognises the reply the same ways `crate::rpc`'s `on_event` does: the
 /// modern `DOP_ALTACT_SIG_SEND` (op 37) alias reply a `DFLAG_ALTACT_SIG`-aware
 /// peer sends, the canonical `DOP_ALIAS_SEND` (op 33) a pre-ALTACT alias-aware
 /// peer sends, and the legacy pid-addressed shape a pre-alias peer would use.
 /// In every case the reply payload is the canonical `{[alias|Mref], Reply}`
-/// 2-tuple (mirroring `erly-rpc`'s `correlate_alias_reply`); the returned term
+/// 2-tuple (mirroring `crate::rpc`'s `correlate_alias_reply`); the returned term
 /// is the inner `Reply`, which the caller inspects (e.g. via `is_badrpc`) to
 /// distinguish a clean `erlang:node/0` result from a `{badrpc, _}` failure.
 /// Returning the body -- rather than a bare bool -- is what lets the probe
@@ -1491,7 +1648,7 @@ fn health_reply_term<'a>(
 
 /// Extract the inner `Reply` from a canonical `{[alias|Mref], Reply}` payload,
 /// confirming the `[alias|Mref]` tag references `expected_alias`. Mirrors
-/// `erly-rpc`'s `correlate_alias_reply` body check.
+/// `crate::rpc`'s `correlate_alias_reply` body check.
 fn alias_mref_reply<'a>(
     message: &'a erly_etf::Term,
     expected_alias: &erly_symbols::Ref,
@@ -1536,17 +1693,11 @@ pub fn close<T: BlockingTransport>(
 
     // Emit the lifecycle close transition so a caller polling after `close`
     // observes a typed `DistEvent::Closed` rather than only a bare
-    // `Err(Closed)`. Mirrors `signal_closed_or_err`: idempotent on
-    // `closed_signaled` so a connection torn down by the peer (poll already
-    // signalled) is not double-reported when the caller then calls `close`.
-    // A local graceful close maps to OTP's `connection_closed` nodedown reason.
-    if !state.closed_signaled {
-        state.closed_signaled = true;
-        state.push_lifecycle(DistConnectionEvent::Closed);
-        state.event_queue.push_back(DistEvent::Closed {
-            reason: NodeDownReason::ConnectionClosed,
-        });
-    }
+    // `Err(Closed)`. Idempotent on `closed_signaled` so a connection torn
+    // down by the peer (poll already signalled) is not double-reported when
+    // the caller then calls `close`. A local graceful close maps to OTP's
+    // `connection_closed` nodedown reason.
+    state.mark_closed(NodeDownReason::ConnectionClosed);
 
     if !state.write_buf.is_empty() {
         // Best-effort bounded flush. The socket is non-blocking, so the drain
@@ -1560,6 +1711,7 @@ pub fn close<T: BlockingTransport>(
                 break;
             }
             if state.write_buf.is_empty() {
+                state.note_write_drained();
                 break;
             }
             let writable = {
@@ -1573,6 +1725,9 @@ pub fn close<T: BlockingTransport>(
             }
         }
         state.write_buf.clear();
+        state.pending_ticks = 0;
+    } else {
+        state.pending_ticks = 0;
     }
 
     transport
@@ -1583,11 +1738,11 @@ pub fn close<T: BlockingTransport>(
 #[cfg(test)]
 mod tests {
     use super::{
-        BlockingDistState, DriverError, close, health_reply_term, poll, probe_identity, send,
-        send_blocking, try_flush_write_buf,
+        BlockingDistState, DriverError, close, health_check, health_reply_term, poll,
+        probe_identity, send, send_blocking, try_flush_write_buf,
     };
     use crate::blocking::clock::ClockSource;
-    use crate::blocking::events::TimeoutStage;
+    use crate::blocking::events::{DistConnectionEvent, TimeoutStage};
     use crate::blocking::tick::TickConfig;
     use crate::blocking::transport::BlockingTransport;
     use crate::{Connection, DFlag, DFlags, DistEvent, DistMessage, PeerInfo};
@@ -3326,5 +3481,633 @@ mod tests {
             intended.len(),
             "no byte may be dropped or duplicated between the socket and the queue"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Tick telemetry across deferred completion
+    // -----------------------------------------------------------------------
+
+    /// A keepalive tick queued behind a partially-flushed buffer counts as
+    /// sent (and emits `TickSent`) when the queue finally drains, not only
+    /// when the tick step's own flush empties it in one pass.
+    ///
+    /// Fail-when-reverted: with the accounting only in the tick step, the
+    /// deferred completion never increments `ticks_sent` and never publishes
+    /// `TickSent`.
+    /// A transport that accepts a fixed total budget of write bytes, then
+    /// blocks every further write until `unblock` is called. Lets a test
+    /// split one frame across poll calls deterministically.
+    struct BudgetWriteTransport {
+        budget: Cell<usize>,
+        blocked: Cell<bool>,
+        written: RefCell<Vec<u8>>,
+        fake_fd: FakeSocketFd,
+    }
+
+    impl BudgetWriteTransport {
+        fn new(budget: usize) -> Self {
+            Self {
+                budget: Cell::new(budget),
+                blocked: Cell::new(false),
+                written: RefCell::new(Vec::new()),
+                fake_fd: FakeSocketFd::new(),
+            }
+        }
+
+        fn unblock(&self) {
+            self.blocked.set(false);
+            self.budget.set(16);
+        }
+    }
+
+    impl io::Read for BudgetWriteTransport {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            // Nothing inbound; a non-blocking socket reports WouldBlock.
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+    }
+
+    impl io::Write for BudgetWriteTransport {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.blocked.get() || self.budget.get() == 0 {
+                self.blocked.set(true);
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            let n = buf.len().min(self.budget.get());
+            self.budget.set(self.budget.get() - n);
+            if self.budget.get() == 0 {
+                self.blocked.set(true);
+            }
+            self.written.borrow_mut().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl BlockingTransport for BudgetWriteTransport {
+        fn set_nonblocking(&mut self, _nonblocking: bool) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn shutdown_write(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn socket_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {
+            self.fake_fd.borrow()
+        }
+    }
+
+    /// A keepalive tick queued behind a partially-flushed buffer counts as
+    /// sent (and emits `TickSent`) when the queue finally drains, not only
+    /// when the tick step's own flush empties it in one pass.
+    ///
+    /// Fail-when-reverted: with the accounting only in the tick step, the
+    /// deferred completion never increments `ticks_sent` and never publishes
+    /// `TickSent`.
+    #[test]
+    fn deferred_tick_completion_counts_as_sent() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+
+        // Accept exactly 2 write bytes total, so the 4-byte tick frame can
+        // only half-leave the queue no matter how many flush attempts run.
+        let mut transport = BudgetWriteTransport::new(2);
+        let wakeup = test_wakeup_pipe();
+
+        // Advance past tick_interval (200ms / 4 = 50ms) so the tick fires.
+        FakeClock::advance(&shared, Duration::from_millis(60));
+        poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(5),
+        )
+        .expect("first poll queues the tick");
+
+        assert_eq!(
+            state.write_buf.len(),
+            2,
+            "half the tick frame must remain queued"
+        );
+        assert_eq!(state.ticks_sent, 0, "nothing is on the wire yet");
+        assert_eq!(
+            state.pending_ticks, 1,
+            "the queued tick must be marked in flight"
+        );
+
+        // Still blocked: the residual stays and nothing is counted.
+        poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(5),
+        )
+        .expect("second poll keeps the residual queued");
+        assert_eq!(state.ticks_sent, 0, "a queued tick is not a sent tick");
+
+        // Release the socket: the opportunistic flush drains the residual and
+        // the deferred tick completes.
+        transport.unblock();
+        poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(5),
+        )
+        .expect("third poll completes the drain");
+
+        assert!(state.write_buf.is_empty());
+        assert_eq!(state.ticks_sent, 1, "the deferred tick must be counted");
+        assert_eq!(state.pending_ticks, 0);
+        let events = state.drain_lifecycle_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, DistConnectionEvent::TickSent)),
+            "TickSent must be published on deferred completion",
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // send_blocking admission guards
+    // -----------------------------------------------------------------------
+
+    /// `send_blocking` refuses a connection whose closure has already been
+    /// signalled, even though the codec is still present: no encode, no
+    /// atom-cache advance, no write against the dead transport.
+    ///
+    /// Fail-when-reverted: with only the codec-presence check, the message is
+    /// encoded and flushed to `Ok(())` on a dead connection.
+    #[test]
+    fn send_blocking_refuses_admission_after_closure_signalled() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        state.closed_signaled = true;
+        let mut transport = ScriptedTransport::idle();
+        let wakeup = test_wakeup_pipe();
+
+        let msg = watermark_reg_send("dead_target", 32);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        use std::os::unix::io::AsFd;
+        let err = send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline)
+            .expect_err("a closed connection must refuse admission");
+
+        assert!(
+            matches!(err, DriverError::Closed),
+            "expected Closed, got: {err:?}"
+        );
+        assert_eq!(state.messages_sent, 0, "nothing may be encoded");
+    }
+
+    /// `send_blocking` with an already-expired deadline admits no new output:
+    /// no encode, no queue insertion, no write attempt.
+    ///
+    /// Fail-when-reverted: without the entry check the message is admitted
+    /// and an immediate complete drain returns `Ok(())`.
+    #[test]
+    fn send_blocking_refuses_admission_after_expired_deadline() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        let mut transport = ScriptedTransport::idle();
+        let wakeup = test_wakeup_pipe();
+
+        let msg = watermark_reg_send("late_target", 32);
+        let deadline = Instant::now() - Duration::from_secs(1);
+        use std::os::unix::io::AsFd;
+        let err = send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline)
+            .expect_err("an expired deadline must admit nothing");
+
+        assert!(
+            matches!(
+                err,
+                DriverError::Timeout {
+                    stage: TimeoutStage::Write
+                }
+            ),
+            "expected Timeout(Write), got: {err:?}"
+        );
+        assert_eq!(state.messages_sent, 0, "nothing may be encoded");
+        assert!(state.write_buf.is_empty(), "nothing may be queued");
+    }
+
+    /// Staged inbound events must not starve a `send_blocking` wait: with
+    /// events already queued, `poll` returns them before doing transport
+    /// work, so the pre-fix requeue cycle spun on the same events without
+    /// ever flushing the blocked write and ran out the deadline.
+    ///
+    /// Fail-when-reverted: with the events left in `event_queue`, the
+    /// watermark wait short-circuits every internal poll and `send_blocking`
+    /// returns `Timeout(Write)` although the socket is fully writable.
+    #[test]
+    fn send_blocking_makes_room_despite_staged_inbound_events() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        state.tick.max_pending_writes_bytes = 512;
+
+        // Fill the queue to the watermark so admission is refused.
+        state.write_buf.extend_from_slice(&vec![0u8; 512]);
+        // Stage an inbound event: the handshake remainder shape that used to
+        // pin the wait.
+        state.event_queue.push_back(DistEvent::Tick);
+
+        let mut transport = ScriptedTransport::idle();
+        let wakeup = test_wakeup_pipe();
+
+        let msg = watermark_reg_send("room_target", 32);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        use std::os::unix::io::AsFd;
+        send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline)
+            .expect("the writable socket must drain the queue and admit the message");
+
+        assert!(state.write_buf.is_empty());
+        // The caller's staged event is still delivered, in FIFO order.
+        assert!(
+            matches!(state.event_queue.front(), Some(DistEvent::Tick)),
+            "the staged event must survive the send; queue: {:?}",
+            state.event_queue
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // send closure publication and backpressure sampling
+    // -----------------------------------------------------------------------
+
+    /// A terminal write failure in `send` publishes the closure transition
+    /// once and refuses later admission, while keeping the typed write
+    /// failure for the caller that hit it.
+    ///
+    /// Fail-when-reverted: with the guard left clear, the second `send`
+    /// re-encodes against the failed transport and returns `Write` again.
+    #[test]
+    fn send_publishes_closure_once_on_terminal_write_error() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        let mut transport = ScriptedTransport::idle();
+        transport.write_fail = true;
+
+        let first = watermark_reg_send("fail_target", 32);
+        let first_err = send(&mut state, &mut transport, first)
+            .expect_err("the broken transport must fail the flush");
+        assert!(
+            matches!(first_err, DriverError::Write { .. }),
+            "the typed write failure must survive, got: {first_err:?}"
+        );
+        assert!(state.closed_signaled, "closure must be signalled");
+        assert_eq!(state.messages_sent, 1, "the refused message was encoded");
+        assert!(
+            state
+                .event_queue
+                .iter()
+                .any(|e| matches!(e, DistEvent::Closed { .. })),
+            "the follow-up Closed event must be queued for the caller's next poll"
+        );
+
+        let second = watermark_reg_send("fail_target", 32);
+        let second_err = send(&mut state, &mut transport, second)
+            .expect_err("a closed connection must refuse further sends");
+        assert!(
+            matches!(second_err, DriverError::Closed),
+            "later admission must be refused with Closed, got: {second_err:?}"
+        );
+        assert_eq!(state.messages_sent, 1, "nothing further may be encoded");
+    }
+
+    /// A write queue that drains via `poll`'s opportunistic flush publishes
+    /// `BackpressureRecovered` at the drain itself, instead of leaving the
+    /// warning stuck until some later send samples the state.
+    ///
+    /// Fail-when-reverted: without the recovery sample on the flush path, the
+    /// lifecycle stream never reports the recovery.
+    #[test]
+    fn poll_drain_publishes_backpressure_recovery() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        state.tick.max_pending_writes_bytes = 1000;
+
+        // One 400-byte flush attempt per call, so `send` leaves most of the
+        // message queued above the 500-byte warning threshold (50%).
+        let mut transport = ScriptedTransport::partial_writes(400);
+        let wakeup = test_wakeup_pipe();
+
+        let big = watermark_reg_send("burst_target", 1000);
+        send(&mut state, &mut transport, big).expect("send queues the burst");
+        assert!(
+            state.backpressure_warned,
+            "the queued residual must cross the warning threshold"
+        );
+        let warned = state.drain_lifecycle_events();
+        assert!(
+            warned
+                .iter()
+                .any(|e| matches!(e, DistConnectionEvent::BackpressureWarning { .. })),
+            "warning must be published; got {warned:?}"
+        );
+
+        // A writable socket: poll's opportunistic flush drains the queue.
+        let mut drained_transport = ScriptedTransport::idle();
+        poll(
+            &mut state,
+            &mut drained_transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(10),
+        )
+        .expect("poll drains the queue");
+
+        assert!(state.write_buf.is_empty());
+        assert!(!state.backpressure_warned, "recovery must be sampled");
+        let recovered = state.drain_lifecycle_events();
+        assert!(
+            recovered
+                .iter()
+                .any(|e| matches!(e, DistConnectionEvent::BackpressureRecovered)),
+            "BackpressureRecovered must be published on the drain; got {recovered:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // health_check custody across terminal exits
+    // -----------------------------------------------------------------------
+
+    /// A terminal exit from `health_check` preserves the application messages
+    /// the probe window accepted plus the close event itself, in FIFO order,
+    /// for the caller's next poll.
+    ///
+    /// Fail-when-reverted: the terminal arm drops `non_probe_buf` and the
+    /// consumed `Closed` event, so the caller's next `poll` returns neither.
+    #[test]
+    fn health_check_terminal_exit_preserves_accepted_events() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+
+        // The peer sends an unrelated application message, then closes.
+        let inbound = inbound_regsend_frame(flags);
+        let mut transport = ScriptedTransport::with_read(inbound);
+        {
+            let mut q = transport.read_queue.borrow_mut();
+            q.push_back(Ok(Vec::new())); // EOF: peer closed cleanly
+        }
+        let wakeup = test_wakeup_pipe();
+
+        let err = health_check(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(500),
+        )
+        .expect_err("the closed connection must fail the probe");
+
+        assert!(
+            matches!(err, DriverError::Closed),
+            "expected Closed, got: {err:?}"
+        );
+        assert_eq!(state.event_queue.len(), 2, "both events must survive");
+        assert!(
+            matches!(state.event_queue.front(), Some(DistEvent::Message(_))),
+            "the accepted message must come first; got {:?}",
+            state.event_queue
+        );
+        assert!(
+            matches!(state.event_queue.back(), Some(DistEvent::Closed { .. })),
+            "the close event must come last; got {:?}",
+            state.event_queue
+        );
+    }
+
+    /// A flush error in `send_blocking` must re-inject held inbound events in
+    /// FIFO order and then publish `Closed` after them, refusing subsequent
+    /// sends with `DriverError::Closed`.
+    ///
+    /// Fail-when-reverted: omitting `mark_closed` after `reinject_pending_events`
+    /// leaves `closed_signaled == false`, queues no `DistEvent::Closed`, and lets
+    /// a follow-up `send` encode another message.
+    #[test]
+    fn send_blocking_flush_error_marks_closed_after_reinjecting_pending_events() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        state.event_queue.push_back(DistEvent::Tick);
+
+        let mut transport = ScriptedTransport::idle();
+        transport.write_fail = true;
+        let wakeup = test_wakeup_pipe();
+
+        let msg = watermark_reg_send("flush_fail_target", 32);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let err = send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline)
+            .expect_err("broken write must fail");
+        assert!(matches!(err, DriverError::Write { .. }));
+        assert!(state.closed_signaled);
+        assert_eq!(state.event_queue.len(), 2);
+        assert!(matches!(state.event_queue.front(), Some(DistEvent::Tick)));
+        assert!(matches!(
+            state.event_queue.back(),
+            Some(DistEvent::Closed { .. })
+        ));
+
+        let second = watermark_reg_send("after_fail", 16);
+        let err2 = send(&mut state, &mut transport, second)
+            .expect_err("closed connection must refuse subsequent send");
+        assert!(matches!(err2, DriverError::Closed));
+    }
+
+    /// Multiple deferred ticks queued behind a stalled hidden-peer write are
+    /// all counted on drain; `close()` accounts ticks that drain and clears
+    /// ticks abandoned with an unflushed tail.
+    ///
+    /// Fail-when-reverted: a boolean `tick_flush_pending` collapses two queued
+    /// ticks into `ticks_sent == 1`.
+    #[test]
+    fn multiple_deferred_ticks_count_on_drain_and_close_handles_pending_ticks() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        // Hidden peer (`Published` cleared) ticks even while writes are in flight
+        // when nothing has been read since the last tick.
+        let flags = DFlags::default().clear(DFlag::Published);
+        let mut state = make_state(flags, clock, t0);
+        let mut transport = BudgetWriteTransport::new(0);
+        let wakeup = test_wakeup_pipe();
+
+        // Queue two ticks across two tick intervals while writes are stalled.
+        FakeClock::advance(&shared, Duration::from_millis(60));
+        poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(2),
+        )
+        .expect("first tick queued");
+        FakeClock::advance(&shared, Duration::from_millis(60));
+        poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(2),
+        )
+        .expect("second tick queued");
+
+        assert_eq!(state.pending_ticks, 2);
+        assert_eq!(state.ticks_sent, 0);
+
+        // Drain via close(): both ticks reach the wire and are counted.
+        transport.unblock();
+        close(&mut state, &mut transport).expect("close drains");
+        assert_eq!(state.ticks_sent, 2);
+        assert_eq!(state.pending_ticks, 0);
+        let tick_events = state
+            .drain_lifecycle_events()
+            .into_iter()
+            .filter(|e| matches!(e, DistConnectionEvent::TickSent))
+            .count();
+        assert_eq!(tick_events, 2);
+
+        // Separate state: close() abandons an unflushed tick when write fails.
+        let t1 = Instant::now();
+        let (clock2, shared2) = FakeClock::new(t1);
+        let mut state2 = make_state(flags, clock2, t1);
+        let mut stalled = BudgetWriteTransport::new(0);
+        FakeClock::advance(&shared2, Duration::from_millis(60));
+        poll(
+            &mut state2,
+            &mut stalled,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(2),
+        )
+        .expect("tick queued");
+        assert_eq!(state2.pending_ticks, 1);
+
+        let mut failing = ScriptedTransport::idle();
+        failing.write_fail = true;
+        let _ = close(&mut state2, &mut failing);
+        assert_eq!(state2.ticks_sent, 0, "abandoned tick must not be counted");
+        assert_eq!(state2.pending_ticks, 0, "pending_ticks must be cleared");
+    }
+
+    /// When `poll`'s Step 4 tick flush drops `write_buf` below the recovery
+    /// threshold, `BackpressureRecovered` is published immediately.
+    ///
+    /// Fail-when-reverted: omitting `state.check_backpressure()` in Step 4
+    /// leaves `backpressure_warned == true` when Step 3 only partially drained
+    /// and Step 4 completes the drain.
+    #[test]
+    fn poll_tick_step_flush_publishes_backpressure_recovery() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        let flags = DFlags::default().clear(DFlag::Published);
+        let mut state = make_state(flags, clock, t0);
+        state.tick.max_pending_writes_bytes = 1000;
+        // Start warned with 600 bytes queued (warn=500, recover=250).
+        state.write_buf.extend_from_slice(&[0u8; 600]);
+        state.backpressure_warned = true;
+        let _ = state.drain_lifecycle_events();
+
+        // Each `try_flush_write_buf` call writes at most 300 bytes and then
+        // returns WouldBlock: Step 3 shrinks 600 -> 300 (still >= 250, stays
+        // warned), then Step 4 queues a 4-byte tick (304) and writes 300 -> 4
+        // (< 250, must publish BackpressureRecovered).
+        let mut transport = ScriptedTransport::partial_writes(300);
+        let wakeup = test_wakeup_pipe();
+        FakeClock::advance(&shared, Duration::from_millis(60));
+        poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(2),
+        )
+        .expect("poll succeeds");
+
+        assert!(
+            !state.backpressure_warned,
+            "Step 4 drain must clear warning"
+        );
+        let events = state.drain_lifecycle_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, DistConnectionEvent::BackpressureRecovered)),
+            "Step 4 flush must publish BackpressureRecovered; got {events:?}"
+        );
+    }
+
+    /// When the watermark wait drains room only as `deadline` expires,
+    /// `send_blocking` must return `Timeout(Write)` without encoding or
+    /// admitting the message.
+    ///
+    /// Fail-when-reverted: without the post-watermark deadline re-check, the
+    /// message is encoded and flushed to `Ok(())` past the deadline.
+    #[test]
+    fn send_blocking_rechecks_deadline_after_watermark_wait() {
+        struct SlowDrainTransport {
+            delay: Duration,
+            fake_fd: FakeSocketFd,
+        }
+        impl io::Read for SlowDrainTransport {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+        }
+        impl io::Write for SlowDrainTransport {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                std::thread::sleep(self.delay);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl BlockingTransport for SlowDrainTransport {
+            fn set_nonblocking(&mut self, _nonblocking: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn shutdown_write(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn socket_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {
+                self.fake_fd.rx.as_fd()
+            }
+        }
+
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        state.tick.max_pending_writes_bytes = 64;
+        state.write_buf.extend_from_slice(&[0u8; 64]);
+
+        let mut transport = SlowDrainTransport {
+            delay: Duration::from_millis(25),
+            fake_fd: FakeSocketFd::new(),
+        };
+        let wakeup = test_wakeup_pipe();
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let msg = watermark_reg_send("post_watermark_late", 16);
+
+        let err = send_blocking(&mut state, &mut transport, wakeup.rx.as_fd(), msg, deadline)
+            .expect_err("deadline expired during watermark drain");
+        assert!(matches!(
+            err,
+            DriverError::Timeout {
+                stage: TimeoutStage::Write
+            }
+        ));
+        assert_eq!(state.messages_sent, 0, "expired call must not encode");
     }
 }
