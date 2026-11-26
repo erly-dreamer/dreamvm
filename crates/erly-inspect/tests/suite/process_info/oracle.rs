@@ -1,10 +1,32 @@
+use std::collections::BTreeSet;
+
 use erly_etf::{Term, decode_with_prefix};
 use erly_inspect::process_info::{
-    Item, ProcessInfoError, QueryForm, parse_process_flag_save_calls_reply,
-    parse_process_info_reply, parse_processes_reply,
+    Item, Mfa, ProcessInfoError, ProcessPriority, ProcessStatus, QueryForm,
+    parse_process_flag_save_calls_reply, parse_process_info_reply, parse_processes_reply,
 };
+use erly_symbols::{Atom, Pid};
 
 const ORACLE_TOML: &str = include_str!("../../fixtures/process_info_oracle.toml");
+
+const EXPECTED_ROSTER: [(&str, &str); 16] = [
+    ("processes", "-"),
+    ("all_items", "-"),
+    ("single_item", "memory"),
+    ("single_item", "message_queue_len"),
+    ("single_item", "status"),
+    ("single_item", "trap_exit"),
+    ("single_item", "links"),
+    ("single_item", "current_function"),
+    ("multi_item", "memory,message_queue_len"),
+    ("multi_item", "status,priority,trap_exit"),
+    ("unregistered_name", "-"),
+    ("named_pid", "-"),
+    ("dict_pid", "-"),
+    ("dead_pid", "-"),
+    ("process_flag_local", "5"),
+    ("process_flag_nonlocal", "-"),
+];
 
 // ---------------------------------------------------------------------------
 // Oracle TOML schema
@@ -29,7 +51,17 @@ struct Entry {
 
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
-    assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
+    let mut seen = BTreeSet::new();
+    for entry in &parsed.entry {
+        assert!(
+            seen.insert((entry.scenario.as_str(), entry.extra.as_str())),
+            "duplicate oracle scenario ({}, {})",
+            entry.scenario,
+            entry.extra
+        );
+    }
+    let expected: BTreeSet<(&str, &str)> = EXPECTED_ROSTER.into_iter().collect();
+    assert_eq!(seen, expected, "process_info oracle roster mismatch");
     parsed.entry
 }
 
@@ -50,11 +82,20 @@ fn decode_reply(entry: &Entry) -> Term {
 }
 
 /// Parse the comma-separated extra field into a vec of `Item` values.
+///
+/// Matches the Erlang probe grammar (`string:split(Extra, ",", all)` ->
+/// `list_to_atom`), rejecting empty segments or surrounding whitespace.
 fn items_from_extra(extra: &str) -> Vec<Item> {
+    assert!(!extra.is_empty(), "oracle extra must not be empty");
     extra
         .split(',')
-        .filter(|s| !s.is_empty())
-        .map(|s| item_from_str(s.trim()))
+        .map(|s| {
+            assert!(
+                !s.is_empty() && s == s.trim(),
+                "non-canonical selector token {s:?} in extra {extra:?}"
+            );
+            item_from_str(s)
+        })
         .collect()
 }
 
@@ -134,26 +175,33 @@ fn process_info_decoders_match_otp() {
 // Per-scenario assertion helpers
 // ---------------------------------------------------------------------------
 
-/// `erlang:processes/0` -- decoder returns a non-empty Vec<Pid>.
+/// `erlang:processes/0` -- decoder returns the complete ordered 51-pid capture.
 fn assert_processes(entry: &Entry, reply: Term) {
     let pids = parse_processes_reply(reply, "erlang:processes/0")
         .unwrap_or_else(|e| panic!("{}: parse_processes_reply failed: {e:?}", entry.description));
-    assert!(
-        !pids.is_empty(),
-        "{}: processes/0 must return at least one pid (the peer has live procs)",
+    let node = Atom::known("pi_oracle_peer@127.0.0.1");
+    let expected_ids: [u32; 51] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 43, 45, 46, 47, 49, 50, 51, 52, 53, 55, 56, 58, 59, 60, 61,
+        62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 82, 83, 88, 90,
+        92, 94, 96,
+    ];
+    let expected: Vec<Pid> = expected_ids
+        .into_iter()
+        .map(|id| Pid::new(node.clone(), id, 0, 0x6b01_13b1))
+        .collect();
+    assert_eq!(
+        pids, expected,
+        "{}: processes/0 must decode the exact ordered 51-pid capture",
         entry.description
     );
 }
 
-/// `erlang:process_info(Pid)` -- BIF-default 17-item proplist.
+/// `erlang:process_info(Pid)` -- BIF-default proplist (16 captured properties;
+/// `messages` is omitted from the default set and `registered_name` is omitted
+/// when unregistered; `suspending` is included).
 ///
-/// The probe targets a live anonymous pid so we expect `Some(info)`.
-/// The BIF-default set includes these 17 items (per `pi_1_keys[]` in
-/// `erl_bif_info.c:1007-1025`):
-///   registered_name, current_function, initial_call, status,
-///   messages, message_queue_len, links, dictionary, trap_exit,
-///   error_handler, priority, group_leader, total_heap_size,
-///   heap_size, stack_size, reductions, garbage_collection.
+/// The probe targets a live anonymous pid sleeping in `timer:sleep/1`, so we
+/// expect `Some(info)` with all 16 captured properties projected.
 fn assert_all_items(entry: &Entry, reply: Term) {
     let info = parse_process_info_reply(reply, "erlang:process_info/1", QueryForm::Default, &[])
         .unwrap_or_else(|e| {
@@ -164,30 +212,83 @@ fn assert_all_items(entry: &Entry, reply: Term) {
         })
         .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
 
-    // The BIF-default reply always includes memory-adjacent integers.
-    assert!(
-        info.heap_size.is_some(),
-        "{}: heap_size must be present in BIF-default reply",
+    assert!(info.registered_name.is_none(), "{}", entry.description);
+    assert_eq!(
+        info.current_function,
+        Some(Mfa::new(Atom::known("timer"), Atom::known("sleep"), 1)),
+        "{}",
         entry.description
     );
-    assert!(
-        info.total_heap_size.is_some(),
-        "{}: total_heap_size must be present in BIF-default reply",
+    assert_eq!(
+        info.initial_call,
+        Some(Mfa::new(Atom::known("timer"), Atom::known("sleep"), 1)),
+        "{}",
         entry.description
     );
-    assert!(
-        info.reductions.is_some(),
-        "{}: reductions must be present in BIF-default reply",
+    assert_eq!(
+        info.status,
+        Some(ProcessStatus::Waiting),
+        "{}",
         entry.description
     );
-    assert!(
-        info.status.is_some(),
-        "{}: status must be present in BIF-default reply",
+    assert!(info.messages.is_none(), "{}", entry.description);
+    assert_eq!(info.message_queue_len, Some(0), "{}", entry.description);
+    assert_eq!(
+        info.links.as_deref(),
+        Some(&[][..]),
+        "{}",
         entry.description
     );
-    assert!(
-        info.priority.is_some(),
-        "{}: priority must be present in BIF-default reply",
+    assert_eq!(
+        info.dictionary.as_deref(),
+        Some(&[][..]),
+        "{}",
+        entry.description
+    );
+    assert_eq!(info.trap_exit, Some(false), "{}", entry.description);
+    assert_eq!(
+        info.error_handler,
+        Some(Atom::known("error_handler")),
+        "{}",
+        entry.description
+    );
+    assert_eq!(
+        info.priority,
+        Some(ProcessPriority::Normal),
+        "{}",
+        entry.description
+    );
+    assert_eq!(
+        info.group_leader,
+        Some(Pid::new(
+            Atom::known("pi_oracle_peer@127.0.0.1"),
+            74,
+            0,
+            0x6b01_13b1,
+        )),
+        "{}",
+        entry.description
+    );
+    assert_eq!(info.total_heap_size, Some(233), "{}", entry.description);
+    assert_eq!(info.heap_size, Some(233), "{}", entry.description);
+    assert_eq!(info.stack_size, Some(1), "{}", entry.description);
+    assert_eq!(info.reductions, Some(223), "{}", entry.description);
+
+    let gc = info
+        .garbage_collection
+        .as_ref()
+        .expect("garbage_collection present");
+    assert_eq!(gc.minor_gcs, Some(0), "{}", entry.description);
+    assert_eq!(gc.fullsweep_after, Some(65_535), "{}", entry.description);
+    assert_eq!(gc.min_heap_size, Some(233), "{}", entry.description);
+    assert_eq!(gc.min_bin_vheap_size, Some(46_422), "{}", entry.description);
+    assert!(gc.max_heap_size.is_some(), "{}", entry.description);
+    assert!(gc.extra.is_empty(), "{}", entry.description);
+
+    assert_eq!(
+        info.suspending.as_deref(),
+        Some(&[][..]),
+        "{}",
         entry.description
     );
 }
@@ -273,10 +374,23 @@ fn assert_named_pid(entry: &Entry, reply: Term) {
 
 /// `erlang:process_info(UnregisteredPid, [registered_name])` -- returns `[]`.
 ///
-/// OTP returns `{registered_name, []}` for an unregistered process.
-/// The decoder maps `[]` to `None` on the `Option<Atom>` field
-/// (`decode_registered_name` returns `Ok(None)` for `Term::Nil`).
+/// OTP returns `{registered_name, []}` for an unregistered process, which
+/// normalizes to `None` on `ProcessInfo::registered_name` (shared with an
+/// unqueried name). Checking the raw reply shape separately ensures the
+/// fixture actually carries `[{registered_name, []}]`.
 fn assert_unregistered_name(entry: &Entry, reply: Term) {
+    assert_eq!(
+        reply,
+        Term::List {
+            elements: vec![Term::Tuple(vec![
+                Term::Atom(Atom::known("registered_name")),
+                Term::Nil,
+            ])],
+            tail: Box::new(Term::Nil),
+        },
+        "{}: raw OTP reply must be [{{registered_name, []}}]",
+        entry.description
+    );
     let items = [Item::RegisteredName];
     let info =
         parse_process_info_reply(reply, "erlang:process_info/2", QueryForm::ItemList, &items)
@@ -288,13 +402,9 @@ fn assert_unregistered_name(entry: &Entry, reply: Term) {
             })
             .unwrap_or_else(|| panic!("{}: expected Some(info), got None", entry.description));
 
-    // `registered_name` is `Option<Atom>`. OTP returns `[]` for an unregistered
-    // process; the decoder maps `[]` -> `None`. This scenario verifies the
-    // real wire shape: OTP does emit `{registered_name, []}` in the proplist
-    // and our decoder handles it correctly.
     assert!(
         info.registered_name.is_none(),
-        "{}: registered_name must be None for unregistered pid (OTP returns [])",
+        "{}: registered_name must normalize [] -> None for unregistered pid",
         entry.description
     );
 }

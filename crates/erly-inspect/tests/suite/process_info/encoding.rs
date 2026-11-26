@@ -19,7 +19,13 @@ fn synthetic_pid() -> Pid {
 
 fn list_elements(env: &RpcEnvelope) -> &Vec<Term> {
     match &env.args {
-        Term::List { elements, .. } => elements,
+        Term::List { elements, tail } => {
+            assert!(
+                matches!(tail.as_ref(), Term::Nil),
+                "expected proper args list with Nil tail, got {tail:?}"
+            );
+            elements
+        }
         other => panic!("expected list args, got {other:?}"),
     }
 }
@@ -29,7 +35,13 @@ fn items_arg(env: &RpcEnvelope) -> &Vec<Term> {
     let elems = list_elements(env);
     assert_eq!(elems.len(), 2, "process_info/2 args should have 2 elements");
     match &elems[1] {
-        Term::List { elements, .. } => elements,
+        Term::List { elements, tail } => {
+            assert!(
+                matches!(tail.as_ref(), Term::Nil),
+                "expected proper item list with Nil tail, got {tail:?}"
+            );
+            elements
+        }
         other => panic!("expected item list as second arg, got {other:?}"),
     }
 }

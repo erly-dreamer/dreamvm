@@ -39,21 +39,23 @@ fn arb_pid() -> impl Strategy<Value = Pid> {
         .prop_map(|(node, id, serial, creation)| Pid::new(node, id, serial, creation))
 }
 
-/// A representative subset of unit-variant Items covering diverse wire atoms.
-fn arb_unit_item() -> impl Strategy<Value = Item> {
+/// A representative subset of unit-variant Items paired with their independent
+/// literal wire atom names (complete literal coverage of all variants lives in
+/// `process_info/encoding.rs`).
+fn arb_unit_item() -> impl Strategy<Value = (Item, &'static str)> {
     prop_oneof![
-        Just(Item::RegisteredName),
-        Just(Item::Status),
-        Just(Item::MessageQueueLen),
-        Just(Item::HeapSize),
-        Just(Item::Memory),
-        Just(Item::Reductions),
-        Just(Item::Priority),
-        Just(Item::TrapExit),
-        Just(Item::CurrentFunction),
-        Just(Item::GarbageCollection),
-        Just(Item::Links),
-        Just(Item::MinHeapSize),
+        Just((Item::RegisteredName, "registered_name")),
+        Just((Item::Status, "status")),
+        Just((Item::MessageQueueLen, "message_queue_len")),
+        Just((Item::HeapSize, "heap_size")),
+        Just((Item::Memory, "memory")),
+        Just((Item::Reductions, "reductions")),
+        Just((Item::Priority, "priority")),
+        Just((Item::TrapExit, "trap_exit")),
+        Just((Item::CurrentFunction, "current_function")),
+        Just((Item::GarbageCollection, "garbage_collection")),
+        Just((Item::Links, "links")),
+        Just((Item::MinHeapSize, "min_heap_size")),
     ]
 }
 
@@ -119,13 +121,15 @@ proptest! {
     /// items: any Pid + non-empty item list -> module=erlang,
     /// function=process_info, args=[Pid, [item_atoms]].
     ///
-    /// The item list is always sent as a list (even single-element), and each
-    /// unit-variant Item encodes as its bare atom.
+    /// Checks structural invariants (Pid preservation, list shapes, length,
+    /// ordering, Nil terminators) against independent literal wire atom names
+    /// for the sampled subset.
     #[test]
     fn structural_process_info_unit_items(
         pid in arb_pid(),
-        items in prop::collection::vec(arb_unit_item(), 1..=6)
+        item_pairs in prop::collection::vec(arb_unit_item(), 1..=6)
     ) {
+        let items: Vec<Item> = item_pairs.iter().map(|(item, _)| item.clone()).collect();
         let expected_pid = pid.clone();
         let env = encode_process_info_items_call(pid, &items);
         assert_mf(&env, "erlang", "process_info");
@@ -146,9 +150,9 @@ proptest! {
             }
             other => panic!("item list is not a List: {other:?}"),
         };
-        prop_assert_eq!(item_terms.len(), items.len());
-        for (term, item) in item_terms.iter().zip(items.iter()) {
-            let expected_atom = Term::Atom(Atom::known(item.atom_name()));
+        prop_assert_eq!(item_terms.len(), item_pairs.len());
+        for (term, (_, expected_name)) in item_terms.iter().zip(item_pairs.iter()) {
+            let expected_atom = Term::Atom(Atom::known(expected_name));
             prop_assert_eq!(term, &expected_atom);
         }
     }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use dreamvm_test_support::otp_harness::mock::{
-    MockAdapter, atom, atom_term, mock_peer_info, mock_rpc,
+    MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list,
 };
 use erly_dist::DistMessage;
 use erly_etf::Term;
@@ -38,8 +38,8 @@ fn process_info_reply() -> Term {
     }
 }
 
-/// Extract the call target (M, F) from a RegSend envelope.
-fn extract_call_target(msg: &DistMessage) -> (String, String) {
+/// Extract `(module, function, args)` from a RegSend envelope.
+fn extract_call(msg: &DistMessage) -> (&str, &str, &Term) {
     let DistMessage::RegSend {
         to_name, message, ..
     } = msg
@@ -54,14 +54,14 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
     let Term::Tuple(request) = &envelope[2] else {
         panic!("request is a tuple");
     };
-    assert!(request.len() >= 3);
+    assert!(request.len() >= 4);
     let Term::Atom(m) = &request[1] else {
         panic!("M is atom");
     };
     let Term::Atom(f) = &request[2] else {
         panic!("F is atom");
     };
-    (m.as_str().to_string(), f.as_str().to_string())
+    (m.as_str(), f.as_str(), &request[3])
 }
 
 // ---------------------------------------------------------------------------
@@ -79,7 +79,8 @@ fn sequential_calls_send_three_envelopes_in_order() {
 
     live.list_processes().expect("list_processes");
     live.info(pid.clone()).expect("info");
-    live.info_items(pid, &[Item::Status]).expect("info_items");
+    live.info_items(pid.clone(), &[Item::Status])
+        .expect("info_items");
 
     let messages = sent.lock().unwrap();
     assert_eq!(
@@ -89,17 +90,20 @@ fn sequential_calls_send_three_envelopes_in_order() {
         messages.len()
     );
 
-    let (m0, f0) = extract_call_target(&messages[0]);
-    assert_eq!(m0, "erlang");
-    assert_eq!(f0, "processes");
+    let (m0, f0, a0) = extract_call(&messages[0]);
+    assert_eq!((m0, f0), ("erlang", "processes"));
+    assert_eq!(a0, &Term::Nil);
 
-    let (m1, f1) = extract_call_target(&messages[1]);
-    assert_eq!(m1, "erlang");
-    assert_eq!(f1, "process_info");
+    let (m1, f1, a1) = extract_call(&messages[1]);
+    assert_eq!((m1, f1), ("erlang", "process_info"));
+    assert_eq!(a1, &proper_list(vec![Term::Pid(pid.clone())]));
 
-    let (m2, f2) = extract_call_target(&messages[2]);
-    assert_eq!(m2, "erlang");
-    assert_eq!(f2, "process_info");
+    let (m2, f2, a2) = extract_call(&messages[2]);
+    assert_eq!((m2, f2), ("erlang", "process_info"));
+    assert_eq!(
+        a2,
+        &proper_list(vec![Term::Pid(pid), proper_list(vec![atom_term("status")])])
+    );
 }
 
 /// Drop does not send any cleanup RPC -- process_info and processes are read-only.

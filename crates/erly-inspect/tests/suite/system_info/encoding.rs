@@ -17,10 +17,14 @@ fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::known(s))
 }
 
-/// Extract the single argument from a one-arg call list.
+/// Extract the single argument from a one-arg proper call list.
 fn single_arg(env: &RpcEnvelope) -> &Term {
     match &env.args {
-        Term::List { elements, .. } => {
+        Term::List { elements, tail } => {
+            assert!(
+                matches!(tail.as_ref(), Term::Nil),
+                "expected proper one-arg list with Nil tail, got {tail:?}"
+            );
             assert_eq!(
                 elements.len(),
                 1,
