@@ -210,6 +210,28 @@ fn dcl_op_with_non_atom_tab_surfaces_error() {
     assert!(matches!(err, MnesiaError::DclOpShape { .. }));
 }
 
+#[test]
+fn dcl_update_counter_accepts_i64_range_bigint_increment() {
+    let big_incr = i64::from(i32::MAX) + 123;
+    let big_term = Term::BigInt(erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: (big_incr as u64).to_le_bytes().to_vec(),
+    });
+    let bytes = disk_log_bytes(&[
+        log_header("dcl_log", "1.0"),
+        Term::Tuple(vec![
+            Term::Tuple(vec![small_atom("counters"), integer(1)]),
+            Term::Tuple(vec![small_atom("counters"), big_term]),
+            small_atom("update_counter"),
+        ]),
+    ]);
+    let ops = parse_dcl(&bytes).expect("i64-range BigInt increment must decode");
+    assert!(matches!(
+        ops.as_slice(),
+        [DclOp::UpdateCounter { increment, .. }] if *increment == big_incr
+    ));
+}
+
 // ----- cstruct ------------------------------------------------------
 
 /// A schema row that declares all four storage lists empty has no

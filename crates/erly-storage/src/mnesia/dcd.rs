@@ -8,7 +8,7 @@ use erly_symbols::Atom;
 
 use crate::mnesia::error::MnesiaError;
 
-/// DCD log version recognised by v0.1. Pinned to `mnesia_log.erl:209-216`.
+/// DCD log version recognised by this parser. Pinned to `mnesia_log.erl:209-216`.
 pub(crate) const DCD_LOG_VERSION: &str = "1.0";
 
 /// Parse a `<tab>.DCD` byte slice. Returns the records in

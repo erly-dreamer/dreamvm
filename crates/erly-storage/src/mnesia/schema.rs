@@ -5,7 +5,7 @@
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-use crate::mnesia::cstruct::{Cstruct, Schema, cstruct_from_proplist};
+use crate::mnesia::cstruct::{Schema, cstruct_from_proplist_with_backends};
 use crate::mnesia::error::MnesiaError;
 
 /// Parse a `schema.DAT` byte slice. Returns the typed schema.
@@ -20,16 +20,85 @@ use crate::mnesia::error::MnesiaError;
 pub fn parse_schema(bytes: &[u8]) -> Result<Schema, MnesiaError> {
     let dets = crate::dets::parse(bytes).map_err(|source| MnesiaError::Schema { source })?;
     let capacity = (dets.header().no_objects as usize).min(bytes.len());
-    let mut tables: Vec<Cstruct> = Vec::with_capacity(capacity);
+    let mut raw_rows: Vec<(Atom, Vec<(Atom, Term)>)> = Vec::with_capacity(capacity);
     for obj in dets.objects() {
         let obj = obj.map_err(|source| MnesiaError::Schema { source })?;
-        let cstruct = decode_schema_row(obj.into_object())?;
-        tables.push(cstruct);
+        raw_rows.push(decode_schema_row(obj.into_object())?);
+    }
+    build_schema(raw_rows)
+}
+
+fn build_schema(raw_rows: Vec<(Atom, Vec<(Atom, Term)>)>) -> Result<Schema, MnesiaError> {
+    let ext_backends = raw_rows
+        .iter()
+        .find(|(name, _)| name.as_str() == "schema")
+        .map(|(_, proplist)| extract_external_backend_aliases(proplist))
+        .unwrap_or_default();
+
+    let mut tables = Vec::with_capacity(raw_rows.len());
+    for (name, proplist) in raw_rows {
+        tables.push(cstruct_from_proplist_with_backends(
+            name,
+            proplist,
+            &ext_backends,
+        )?);
     }
     Ok(Schema { tables })
 }
 
-fn decode_schema_row(mut term: Term) -> Result<Cstruct, MnesiaError> {
+/// Extract registered external backend aliases from the `schema` row's
+/// `user_properties` (`{mnesia_backend_types, [{Alias, Mod}, ...]}`).
+fn extract_external_backend_aliases(schema_proplist: &[(Atom, Term)]) -> Vec<Atom> {
+    let Some((_, user_props)) = schema_proplist
+        .iter()
+        .find(|(k, _)| k.as_str() == "user_properties")
+    else {
+        return Vec::new();
+    };
+    let Term::List { elements, tail } = user_props else {
+        return Vec::new();
+    };
+    if !matches!(tail.as_ref(), Term::Nil) {
+        return Vec::new();
+    }
+    for prop in elements {
+        let Term::Tuple(fields) = prop else {
+            continue;
+        };
+        if fields.len() != 2 {
+            continue;
+        }
+        let Term::Atom(key) = &fields[0] else {
+            continue;
+        };
+        if key.as_str() != "mnesia_backend_types" {
+            continue;
+        }
+        let Term::List {
+            elements: types,
+            tail: types_tail,
+        } = &fields[1]
+        else {
+            return Vec::new();
+        };
+        if !matches!(types_tail.as_ref(), Term::Nil) {
+            return Vec::new();
+        }
+        return types
+            .iter()
+            .filter_map(|entry| match entry {
+                Term::Tuple(pair) if pair.len() == 2 => match &pair[0] {
+                    Term::Atom(alias) => Some(alias.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+fn decode_schema_row(mut term: Term) -> Result<(Atom, Vec<(Atom, Term)>), MnesiaError> {
     // Each row is `{schema, TableName, CreateList}`.
     let fields = match &mut term {
         Term::Tuple(fields) => std::mem::take(fields),
@@ -62,7 +131,7 @@ fn decode_schema_row(mut term: Term) -> Result<Cstruct, MnesiaError> {
         }
     };
     let proplist = decode_proplist(proplist)?;
-    cstruct_from_proplist(name, proplist)
+    Ok((name, proplist))
 }
 
 fn decode_proplist(mut term: Term) -> Result<Vec<(Atom, Term)>, MnesiaError> {
@@ -104,4 +173,81 @@ fn decode_proplist(mut term: Term) -> Result<Vec<(Atom, Term)>, MnesiaError> {
         out.push((key, value));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mnesia::Storage;
+
+    fn list_of(elements: Vec<Term>) -> Term {
+        if elements.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements,
+                tail: Box::new(Term::Nil),
+            }
+        }
+    }
+
+    #[test]
+    fn build_schema_decodes_registered_external_backend_aliases() {
+        let schema_row = (
+            Atom::known("schema"),
+            vec![
+                (Atom::known("type"), Term::Atom(Atom::known("set"))),
+                (
+                    Atom::known("disc_copies"),
+                    list_of(vec![Term::Atom(Atom::known("nonode@nohost"))]),
+                ),
+                (
+                    Atom::known("user_properties"),
+                    list_of(vec![Term::Tuple(vec![
+                        Term::Atom(Atom::known("mnesia_backend_types")),
+                        list_of(vec![Term::Tuple(vec![
+                            Term::Atom(Atom::known("leveldb_copies")),
+                            Term::Atom(Atom::known("mnesia_eleveldb")),
+                        ])]),
+                    ])]),
+                ),
+            ],
+        );
+        let ext_row = (
+            Atom::known("ext_tab"),
+            vec![
+                (Atom::known("type"), Term::Atom(Atom::known("set"))),
+                (
+                    Atom::known("leveldb_copies"),
+                    list_of(vec![Term::Atom(Atom::known("nonode@nohost"))]),
+                ),
+            ],
+        );
+
+        let schema = build_schema(vec![ext_row, schema_row]).expect("schema decodes");
+        let ext_tab = schema
+            .get(&Atom::known("ext_tab"))
+            .expect("ext_tab present");
+        assert_eq!(
+            ext_tab.storage,
+            Storage::External {
+                backend: Atom::known("leveldb_copies"),
+                nodes: vec![Atom::known("nonode@nohost")],
+            }
+        );
+        assert_eq!(
+            ext_tab.storage_for_node(&Atom::known("nonode@nohost")),
+            Some(Storage::External {
+                backend: Atom::known("leveldb_copies"),
+                nodes: vec![Atom::known("nonode@nohost")],
+            })
+        );
+        assert!(
+            !ext_tab
+                .extras
+                .iter()
+                .any(|(k, _)| k.as_str() == "leveldb_copies"),
+            "registered backend alias must not fall into extras"
+        );
+    }
 }

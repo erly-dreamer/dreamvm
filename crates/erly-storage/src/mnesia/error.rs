@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use erly_symbols::Atom;
 
-/// Errors surfaced by the erly-mnesia API.
+/// Errors surfaced by [`crate::mnesia`].
 #[derive(Debug, thiserror::Error)]
 pub enum MnesiaError {
     /// Filesystem read failed.

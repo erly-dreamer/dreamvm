@@ -197,110 +197,146 @@ pub struct IndexSpec {
 }
 
 /// Decode a single schema row's CreateList proplist into a
-/// [`Cstruct`]. The `name` argument is the table name from the
-/// row's second tuple slot.
-pub(crate) fn cstruct_from_proplist(
+/// [`Cstruct`], resolving any registered external backend aliases.
+pub(crate) fn cstruct_from_proplist_with_backends(
     name: Atom,
     proplist: Vec<(Atom, Term)>,
+    ext_backends: &[Atom],
 ) -> Result<Cstruct, MnesiaError> {
     let mut table_type: Option<TableType> = None;
-    let mut ram_copies: Vec<Atom> = Vec::new();
-    let mut disc_copies: Vec<Atom> = Vec::new();
-    let mut disc_only_copies: Vec<Atom> = Vec::new();
-    let mut external_copies: Vec<(Atom, Vec<Atom>)> = Vec::new();
+    let mut ram_copies: Option<Vec<Atom>> = None;
+    let mut disc_copies: Option<Vec<Atom>> = None;
+    let mut disc_only_copies: Option<Vec<Atom>> = None;
+    let mut external_copies_prop: Option<Vec<(Atom, Vec<Atom>)>> = None;
+    let mut alias_copies: Vec<(Atom, Vec<Atom>)> = Vec::new();
+    let mut seen_name = false;
     // Mnesia's data model fixes keypos to 2 (record name at slot 1,
     // key at slot 2). We surface it on Cstruct for callers building
     // DETS-style readers, but it is not encoded in the proplist.
     let keypos: u32 = 2;
-    // OTP default: [key, val] per mnesia_schema.erl::list2cs/2 line 807.
-    let mut attributes: Vec<Atom> = vec![
-        Atom::from_latin1(b"key").expect("static"),
-        Atom::from_latin1(b"val").expect("static"),
-    ];
+    let mut attributes: Option<Vec<Atom>> = None;
     let mut record_name: Option<Atom> = None;
-    let mut index: Vec<IndexSpec> = Vec::new();
-    // OTP defaults per list2cs/2 (mnesia_schema.erl:810-865).
-    let mut load_order: i64 = 0;
-    let mut access_mode: AccessMode = AccessMode::ReadWrite;
-    let mut majority: bool = false;
-    let mut local_content: bool = false;
-    let mut snmp: Term = Term::Nil;
-    let mut user_properties: Term = Term::Nil;
-    let mut frag_properties: Term = Term::Nil;
-    let mut storage_properties: Term = Term::Nil;
-    // OTP default: {{2,0},[]} per mnesia_schema.erl::list2cs/2 line 816.
-    let mut version: Term = Term::Tuple(vec![
-        Term::Tuple(vec![Term::SmallInteger(2), Term::SmallInteger(0)]),
-        Term::Nil,
-    ]);
-    // OTP default is ?unique_cookie (dynamic; cannot reproduce at decode
-    // time). Atom("undefined") is the sentinel for "key absent in proplist."
-    // See the field doc comment on Cstruct::cookie for details.
-    let mut cookie: Term = Term::Atom(Atom::from_latin1(b"undefined").expect("static"));
+    let mut index: Option<Vec<IndexSpec>> = None;
+    let mut load_order: Option<i64> = None;
+    let mut access_mode: Option<AccessMode> = None;
+    let mut majority: Option<bool> = None;
+    let mut local_content: Option<bool> = None;
+    let mut snmp: Option<Term> = None;
+    let mut user_properties: Option<Term> = None;
+    let mut frag_properties: Option<Term> = None;
+    let mut storage_properties: Option<Term> = None;
+    let mut version: Option<Term> = None;
+    let mut cookie: Option<Term> = None;
     let mut extras: Vec<(Atom, Term)> = Vec::new();
 
     for (key, val) in proplist {
         match key.as_str() {
             "type" => {
+                reject_duplicate_prop(&table_type, "type")?;
                 table_type = Some(decode_table_type(&val)?);
             }
             "ram_copies" => {
-                ram_copies = decode_atom_list(&val, "ram_copies")?;
+                reject_duplicate_prop(&ram_copies, "ram_copies")?;
+                ram_copies = Some(decode_atom_list(&val, "ram_copies")?);
             }
             "disc_copies" => {
-                disc_copies = decode_atom_list(&val, "disc_copies")?;
+                reject_duplicate_prop(&disc_copies, "disc_copies")?;
+                disc_copies = Some(decode_atom_list(&val, "disc_copies")?);
             }
             "disc_only_copies" => {
-                disc_only_copies = decode_atom_list(&val, "disc_only_copies")?;
+                reject_duplicate_prop(&disc_only_copies, "disc_only_copies")?;
+                disc_only_copies = Some(decode_atom_list(&val, "disc_only_copies")?);
             }
             "external_copies" => {
-                external_copies = decode_external_copies(&val)?;
+                reject_duplicate_prop(&external_copies_prop, "external_copies")?;
+                external_copies_prop = Some(decode_external_copies(&val)?);
             }
             "attributes" => {
-                attributes = decode_atom_list(&val, "attributes")?;
+                reject_duplicate_prop(&attributes, "attributes")?;
+                attributes = Some(decode_atom_list(&val, "attributes")?);
             }
             "record_name" => {
+                reject_duplicate_prop(&record_name, "record_name")?;
                 record_name = Some(decode_atom(&val, "record_name")?);
             }
             "index" => {
-                index = decode_index_list(&val)?;
+                reject_duplicate_prop(&index, "index")?;
+                index = Some(decode_index_list(&val)?);
             }
             "load_order" => {
-                load_order = decode_integer(&val, "load_order")?;
+                reject_duplicate_prop(&load_order, "load_order")?;
+                load_order = Some(decode_integer(&val, "load_order")?);
             }
             "access_mode" => {
-                access_mode = decode_access_mode(&val)?;
+                reject_duplicate_prop(&access_mode, "access_mode")?;
+                access_mode = Some(decode_access_mode(&val)?);
             }
             "majority" => {
-                majority = decode_bool(&val, "majority")?;
+                reject_duplicate_prop(&majority, "majority")?;
+                majority = Some(decode_bool(&val, "majority")?);
             }
             "local_content" => {
-                local_content = decode_bool(&val, "local_content")?;
+                reject_duplicate_prop(&local_content, "local_content")?;
+                local_content = Some(decode_bool(&val, "local_content")?);
             }
             "snmp" => {
-                snmp = val;
+                reject_duplicate_prop(&snmp, "snmp")?;
+                snmp = Some(val);
             }
             "user_properties" => {
-                user_properties = val;
+                reject_duplicate_prop(&user_properties, "user_properties")?;
+                user_properties = Some(val);
             }
             "frag_properties" => {
-                frag_properties = val;
+                reject_duplicate_prop(&frag_properties, "frag_properties")?;
+                frag_properties = Some(val);
             }
             "storage_properties" => {
-                storage_properties = val;
+                reject_duplicate_prop(&storage_properties, "storage_properties")?;
+                storage_properties = Some(val);
             }
             "version" => {
-                version = val;
+                reject_duplicate_prop(&version, "version")?;
+                version = Some(val);
             }
             "cookie" => {
-                cookie = val;
+                reject_duplicate_prop(&cookie, "cookie")?;
+                cookie = Some(val);
             }
             "name" => {
-                // Mirror of the table-name; we already have it
-                // from the row's second slot. Skip.
+                if seen_name {
+                    return Err(MnesiaError::CstructFieldShape {
+                        key: "name",
+                        detail: "duplicate property".into(),
+                    });
+                }
+                seen_name = true;
+                let inner_name = decode_atom(&val, "name")?;
+                if inner_name != name {
+                    return Err(MnesiaError::CstructFieldShape {
+                        key: "name",
+                        detail: format!(
+                            "create-list `name` (`{inner_name}`) does not match row table `{name}`"
+                        ),
+                    });
+                }
             }
             _ => {
-                extras.push((key, val));
+                if ext_backends.iter().any(|alias| alias == &key) {
+                    if alias_copies.iter().any(|(seen, _)| seen == &key) {
+                        return Err(MnesiaError::CstructFieldShape {
+                            key: "external_copies",
+                            detail: format!(
+                                "duplicate external backend property `{}`",
+                                key.as_str()
+                            ),
+                        });
+                    }
+                    let nodes = decode_atom_list(&val, "external_copies")?;
+                    alias_copies.push((key, nodes));
+                } else {
+                    extras.push((key, val));
+                }
             }
         }
     }
@@ -310,15 +346,45 @@ pub(crate) fn cstruct_from_proplist(
         detail: "missing".into(),
     })?;
 
+    let mut external_copies = external_copies_prop.unwrap_or_default();
+    external_copies.extend(alias_copies);
+
     let storage_layout = StorageLayout {
-        ram_copies,
-        disc_copies,
-        disc_only_copies,
+        ram_copies: ram_copies.unwrap_or_default(),
+        disc_copies: disc_copies.unwrap_or_default(),
+        disc_only_copies: disc_only_copies.unwrap_or_default(),
         external_copies,
     };
     let storage = dominant_storage(&name, &storage_layout)?;
 
+    // OTP defaults per list2cs/2 (mnesia_schema.erl:807-865).
+    let attributes = attributes.unwrap_or_else(|| {
+        vec![
+            Atom::from_latin1(b"key").expect("static"),
+            Atom::from_latin1(b"val").expect("static"),
+        ]
+    });
     let record_name = record_name.unwrap_or_else(|| name.clone());
+    let index = index.unwrap_or_default();
+    let load_order = load_order.unwrap_or(0);
+    let access_mode = access_mode.unwrap_or(AccessMode::ReadWrite);
+    let majority = majority.unwrap_or(false);
+    let local_content = local_content.unwrap_or(false);
+    let snmp = snmp.unwrap_or(Term::Nil);
+    let user_properties = user_properties.unwrap_or(Term::Nil);
+    let frag_properties = frag_properties.unwrap_or(Term::Nil);
+    let storage_properties = storage_properties.unwrap_or(Term::Nil);
+    let version = version.unwrap_or_else(|| {
+        Term::Tuple(vec![
+            Term::Tuple(vec![Term::SmallInteger(2), Term::SmallInteger(0)]),
+            Term::Nil,
+        ])
+    });
+    // OTP default is ?unique_cookie (dynamic; cannot reproduce at decode
+    // time). Atom("undefined") is the sentinel for "key absent in proplist."
+    // See the field doc comment on Cstruct::cookie for details.
+    let cookie =
+        cookie.unwrap_or_else(|| Term::Atom(Atom::from_latin1(b"undefined").expect("static")));
 
     Ok(Cstruct {
         name,
@@ -341,6 +407,16 @@ pub(crate) fn cstruct_from_proplist(
         cookie,
         extras,
     })
+}
+
+fn reject_duplicate_prop<T>(slot: &Option<T>, key: &'static str) -> Result<(), MnesiaError> {
+    if slot.is_some() {
+        return Err(MnesiaError::CstructFieldShape {
+            key,
+            detail: "duplicate property".into(),
+        });
+    }
+    Ok(())
 }
 
 fn decode_table_type(term: &Term) -> Result<TableType, MnesiaError> {
@@ -367,15 +443,13 @@ fn decode_atom(term: &Term, key: &'static str) -> Result<Atom, MnesiaError> {
 }
 
 fn decode_integer(term: &Term, key: &'static str) -> Result<i64, MnesiaError> {
+    if let Some(n) = erly_etf::term_to_i64(term) {
+        return Ok(n);
+    }
     match term {
-        Term::SmallInteger(n) => Ok(i64::from(*n)),
-        Term::Integer(n) => Ok(i64::from(*n)),
-        // A mnesia load_order is a small startup sort key; a value that
-        // only fits in a BigInt is not a shape OTP produces here. Fail
-        // loud rather than fabricate a truncated value.
         Term::BigInt(_) => Err(MnesiaError::CstructFieldShape {
             key,
-            detail: "integer out of supported range (bignum)".into(),
+            detail: "integer out of supported i64 range (bignum)".into(),
         }),
         other => Err(MnesiaError::CstructFieldShape {
             key,
@@ -517,11 +591,34 @@ fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
         // Any other shape is a format error; fail loud.
         let preferred = Term::Atom(Atom::from_latin1(b"ordered").expect("static"));
         let spec = match el {
-            // Shape 3: {P, Type} 2-tuple.
-            Term::Tuple(fields) if fields.len() == 2 => IndexSpec {
-                attribute: fields[0].clone(),
-                kind: fields[1].clone(),
-            },
+            // Shape 3: {P, Type} 2-tuple where P is a non-negative integer,
+            // attribute atom, or `{PluginAtom}` and Type is `bag | ordered`.
+            Term::Tuple(fields) if fields.len() == 2 => {
+                if !is_valid_index_attr(&fields[0]) {
+                    return Err(MnesiaError::CstructFieldShape {
+                        key: "index",
+                        detail: format!(
+                            "index pair position must be a non-negative integer, atom, or \
+                             single-atom tuple, got {}",
+                            term_kind(&fields[0])
+                        ),
+                    });
+                }
+                if !matches!(&fields[1], Term::Atom(a) if a.as_str() == "bag" || a.as_str() == "ordered")
+                {
+                    return Err(MnesiaError::CstructFieldShape {
+                        key: "index",
+                        detail: format!(
+                            "index pair kind must be `bag` or `ordered`, got {}",
+                            term_kind(&fields[1])
+                        ),
+                    });
+                }
+                IndexSpec {
+                    attribute: fields[0].clone(),
+                    kind: fields[1].clone(),
+                }
+            }
             // Shape 2: single-atom tuple {A}.
             Term::Tuple(fields) if fields.len() == 1 => {
                 if !matches!(fields[0], Term::Atom(_)) {
@@ -538,11 +635,13 @@ fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
                     kind: preferred,
                 }
             }
-            // Shape 1: bare integer.
-            Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_) => IndexSpec {
-                attribute: el.clone(),
-                kind: preferred,
-            },
+            // Shape 1: bare non-negative integer.
+            Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_) if is_nonneg_int(el) => {
+                IndexSpec {
+                    attribute: el.clone(),
+                    kind: preferred,
+                }
+            }
             // Shape 1: bare atom.
             Term::Atom(_) => IndexSpec {
                 attribute: el.clone(),
@@ -553,8 +652,8 @@ fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
                 return Err(MnesiaError::CstructFieldShape {
                     key: "index",
                     detail: format!(
-                        "unrecognised index entry shape: {}; expected integer, atom, \
-                         single-atom tuple, or 2-tuple",
+                        "unrecognised index entry shape: {}; expected non-negative integer, \
+                         atom, single-atom tuple, or {{pos, bag | ordered}} 2-tuple",
                         term_kind(other)
                     ),
                 });
@@ -563,6 +662,21 @@ fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
         out.push(spec);
     }
     Ok(out)
+}
+
+fn is_nonneg_int(term: &Term) -> bool {
+    match term {
+        Term::SmallInteger(_) => true,
+        Term::Integer(n) => *n >= 0,
+        Term::BigInt(b) => b.sign == erly_etf::Sign::Positive,
+        _ => false,
+    }
+}
+
+fn is_valid_index_attr(term: &Term) -> bool {
+    is_nonneg_int(term)
+        || matches!(term, Term::Atom(_))
+        || matches!(term, Term::Tuple(fields) if fields.len() == 1 && matches!(fields[0], Term::Atom(_)))
 }
 
 /// Select the dominant storage class from the four node lists.
@@ -597,7 +711,11 @@ fn dominant_storage(name: &Atom, layout: &StorageLayout) -> Result<Storage, Mnes
             nodes: layout.disc_only_copies.clone(),
         });
     }
-    if let Some((backend, nodes)) = layout.external_copies.first() {
+    if let Some((backend, nodes)) = layout
+        .external_copies
+        .iter()
+        .find(|(_, nodes)| !nodes.is_empty())
+    {
         return Ok(Storage::External {
             backend: backend.clone(),
             nodes: nodes.clone(),
@@ -629,6 +747,13 @@ fn term_kind(term: &Term) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cstruct_from_proplist(
+        name: Atom,
+        proplist: Vec<(Atom, Term)>,
+    ) -> Result<Cstruct, MnesiaError> {
+        cstruct_from_proplist_with_backends(name, proplist, &[])
+    }
 
     fn layout(
         ram: Vec<Atom>,
@@ -1144,5 +1269,111 @@ mod tests {
             "absent cookie must be the Atom(undefined) sentinel; \
              see Cstruct::cookie doc for why"
         );
+    }
+
+    #[test]
+    fn dominant_storage_skips_empty_external_backends_and_rejects_all_empty() {
+        let res = dominant_storage(
+            &Atom::known("t"),
+            &layout(
+                vec![],
+                vec![],
+                vec![],
+                vec![
+                    (Atom::known("empty_be"), vec![]),
+                    (Atom::known("real_be"), vec![Atom::known("a@host")]),
+                ],
+            ),
+        )
+        .expect("second non-empty external backend should be selected");
+        assert_eq!(
+            res,
+            Storage::External {
+                backend: Atom::known("real_be"),
+                nodes: vec![Atom::known("a@host")],
+            }
+        );
+
+        let err = dominant_storage(
+            &Atom::known("t"),
+            &layout(
+                vec![],
+                vec![],
+                vec![],
+                vec![(Atom::known("empty_be"), vec![])],
+            ),
+        )
+        .unwrap_err();
+        assert!(matches!(err, MnesiaError::CstructNoStorage { .. }));
+    }
+
+    #[test]
+    fn decode_index_list_validates_pair_position_and_kind() {
+        let bad_kind = list_of(vec![Term::Tuple(vec![
+            Term::SmallInteger(3),
+            Term::Atom(Atom::known("bogus")),
+        ])]);
+        assert!(matches!(
+            decode_index_list(&bad_kind).unwrap_err(),
+            MnesiaError::CstructFieldShape { key: "index", .. }
+        ));
+
+        let bad_pos = list_of(vec![Term::Tuple(vec![
+            Term::Binary(b"bad".to_vec()),
+            Term::Atom(Atom::known("ordered")),
+        ])]);
+        assert!(matches!(
+            decode_index_list(&bad_pos).unwrap_err(),
+            MnesiaError::CstructFieldShape { key: "index", .. }
+        ));
+
+        let neg_pos = list_of(vec![Term::Tuple(vec![
+            Term::Integer(-1),
+            Term::Atom(Atom::known("bag")),
+        ])]);
+        assert!(matches!(
+            decode_index_list(&neg_pos).unwrap_err(),
+            MnesiaError::CstructFieldShape { key: "index", .. }
+        ));
+
+        let valid = list_of(vec![
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("email")),
+                Term::Atom(Atom::known("bag")),
+            ]),
+            Term::Tuple(vec![
+                Term::Tuple(vec![Term::Atom(Atom::known("ngram"))]),
+                Term::Atom(Atom::known("ordered")),
+            ]),
+        ]);
+        assert_eq!(decode_index_list(&valid).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cstruct_accepts_i64_bigint_load_order_and_rejects_mismatched_name_or_duplicates() {
+        let big_val = i64::from(i32::MAX) + 42;
+        let big_term = Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: (big_val as u64).to_le_bytes().to_vec(),
+        });
+        let mut props = minimal_proplist();
+        props.push((Atom::known("load_order"), big_term));
+        props.push((Atom::known("name"), Term::Atom(Atom::known("t"))));
+        let cs = cstruct_from_proplist(Atom::known("t"), props).expect("i64 bigint fits");
+        assert_eq!(cs.load_order, big_val);
+
+        let mut mismatch = minimal_proplist();
+        mismatch.push((Atom::known("name"), Term::Atom(Atom::known("other"))));
+        assert!(matches!(
+            cstruct_from_proplist(Atom::known("t"), mismatch).unwrap_err(),
+            MnesiaError::CstructFieldShape { key: "name", .. }
+        ));
+
+        let mut dup = minimal_proplist();
+        dup.push((Atom::known("type"), Term::Atom(Atom::known("bag"))));
+        assert!(matches!(
+            cstruct_from_proplist(Atom::known("t"), dup).unwrap_err(),
+            MnesiaError::CstructFieldShape { key: "type", .. }
+        ));
     }
 }

@@ -9,7 +9,7 @@ use erly_symbols::Atom;
 use crate::mnesia::dcd::validate_log_header;
 use crate::mnesia::error::MnesiaError;
 
-/// DCL log version recognised by v0.1. Pinned to `mnesia_log.erl:209-216`.
+/// DCL log version recognised by this parser. Pinned to `mnesia_log.erl:209-216`.
 pub(crate) const DCL_LOG_VERSION: &str = "1.0";
 
 /// One op from a `<tab>.DCL` redo log.
@@ -40,9 +40,10 @@ pub enum DclOp {
         /// Incr}` 2-tuple that mnesia writes as the value field per
         /// `mnesia_log.erl:1011-1014`.
         record_name: Atom,
-        /// The counter increment (may be negative; mnesia clamps to
-        /// zero on underflow). From `{RecName, Incr}` per
-        /// `mnesia_log.erl:1011-1014`.
+        /// The counter increment (may be negative; when missing or when
+        /// the update would go negative, mnesia replaces the record with
+        /// `{RecName, Key, max(Incr, 0)}`). From `{RecName, Incr}` per
+        /// `mnesia_log.erl:1011-1024`.
         increment: i64,
     },
     ClearTable {
@@ -191,23 +192,18 @@ fn decode_update_counter_value(mut term: Term, table: &Atom) -> Result<(Atom, i6
             });
         }
     };
-    let increment = match &increment {
-        Term::SmallInteger(n) => i64::from(*n),
-        Term::Integer(n) => i64::from(*n),
-        Term::BigInt(_) => {
-            // ETS counters are bounded by the native integer range.
-            // BigInt values are rejected rather than truncated silently.
-            return Err(MnesiaError::DclOpShape {
-                table: table.clone(),
-                detail: "update_counter Incr is a bigint; expected a native integer".into(),
-            });
-        }
-        _ => {
-            return Err(MnesiaError::DclOpShape {
-                table: table.clone(),
-                detail: "update_counter Incr must be an integer".into(),
-            });
-        }
+    let increment = if let Some(n) = erly_etf::term_to_i64(&increment) {
+        n
+    } else if matches!(&increment, Term::BigInt(_)) {
+        return Err(MnesiaError::DclOpShape {
+            table: table.clone(),
+            detail: "update_counter Incr is out of supported i64 range".into(),
+        });
+    } else {
+        return Err(MnesiaError::DclOpShape {
+            table: table.clone(),
+            detail: "update_counter Incr must be an integer".into(),
+        });
     };
     Ok((record_name, increment))
 }

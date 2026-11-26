@@ -3,7 +3,7 @@
 //! Decode a mnesia directory on disk into typed values: the schema
 //! (`schema.DAT`), `disc_copies` snapshots (`.DCD`), transaction redo
 //! logs (`.DCL`), and `disc_only_copies` tables (`.DAT`). No running
-//! BEAM is needed; the crate reads the files directly.
+//! BEAM is needed; this module reads the files directly.
 //!
 //! ## Quick start
 //!
@@ -25,12 +25,12 @@
 //! `disc_only_copies` tables are stored as DETS v9 files (`schema.DAT`,
 //! `<tab>.DAT`); `disc_copies` tables are stored as `disk_log`
 //! halt-logs: a `<tab>.DCD` snapshot plus a `<tab>.DCL` redo log that
-//! is replayed on top. This crate composes [`crate::dets`] and
+//! is replayed on top. This module composes [`crate::dets`] and
 //! [`crate::disk_log`] to read a whole directory, and also exposes the
 //! per-file parsers for callers that already hold the bytes.
 //!
 //! If you are coming from Rust and have not worked with mnesia before:
-//! the directory this crate reads is the one OTP creates under
+//! the directory this module reads is the one OTP creates under
 //! `mnesia_dir` (typically `Mnesia.<node>/`). A snapshot of that
 //! directory from a stopped node is enough to recover every on-disk
 //! table and the schema that describes them.
@@ -51,7 +51,7 @@
 //! - [`DclOp`] - the typed op stream from a `.DCL` redo log.
 //! - [`MnesiaError`] - typed errors for each failure mode.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
 //! - [`crate::dets`] - DETS v9 parser, used for `schema.DAT` and
 //!   `disc_only_copies` `.DAT` files.
@@ -70,7 +70,7 @@
 //! directory walker uses `std::fs` synchronously to list the directory
 //! and read files on demand.
 //!
-//! Read-only. The crate never writes, locks, or modifies a mnesia
+//! Read-only. This module never writes, locks, or modifies a mnesia
 //! directory; it is safe to point at a snapshot from a stopped node.
 //! Tables whose storage class is `ram_copies` or an external backend
 //! have no on-disk file; [`TableView::RamCopies`] and
@@ -84,7 +84,7 @@ mod disc_only;
 mod error;
 mod schema;
 
-// The foreign vocabulary this crate hands back: `parse_disc_only`
+// Re-exports of the foreign types surfaced by this module: `parse_disc_only`
 // returns `DetsObject`s, `Cstruct::extras` carries `(Atom, Term)` pairs,
 // and `MnesiaError::{Schema, Dcd}` source the DETS and disk-log errors.
 pub use crate::dets::{DetsError, DetsObject};
