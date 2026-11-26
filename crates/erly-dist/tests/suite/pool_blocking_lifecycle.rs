@@ -571,6 +571,51 @@ fn with_peer_up_peer_returns_result() {
     assert_eq!(result.unwrap(), 99u32);
 }
 
+/// Output a callback leaves queued in `Rpc` (the `noproc` monitor
+/// auto-reply here) must be flushed before the worker's next idle poll,
+/// not a full poll timeout later.
+#[test]
+fn callback_output_is_flushed_before_the_next_idle_poll() {
+    use erly_symbols::{Atom, Pid, Ref};
+
+    let (adapter, sent) = MockAdapter::new(vec![]);
+    let mut pool = pool_from_list(vec![Ok(adapter)], ReconnectPolicy::None);
+    let n = node("flush@127.0.0.1");
+    pool.add_peer(n.clone());
+    wait_for_event(&mut pool, is_peer_up, BUDGET);
+
+    pool.with_peer(&n, |_adapter, rpc| {
+        let monitorer = Pid::new(Atom::known("peer@host"), 1, 0, 1);
+        let mref = Ref::new(Atom::known("peer@host"), 1, &[42, 0, 1])
+            .expect("ids slice has length 3");
+        rpc.on_event(DistEvent::Message(Box::new(DistMessage::MonitorP {
+            from: monitorer,
+            to: erly_dist::MonitorTarget::Pid(rpc.self_pid().clone()),
+            ref_: mref,
+        })));
+        // Deliberately leave the auto-reply queued in `rpc`.
+    })
+    .expect("callback delivered");
+
+    // The worker idles in `poll(WORKER_POLL_TIMEOUT)` (100 ms). The queued
+    // reply must go out before that wait, not after it.
+    let flush_deadline = Instant::now() + Duration::from_millis(50);
+    let flushed = loop {
+        if !sent.lock().unwrap().is_empty() {
+            break true;
+        }
+        if Instant::now() >= flush_deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(
+        flushed,
+        "output queued by a completed callback must be flushed before the \
+         next idle poll wait"
+    );
+}
+
 #[test]
 fn erpc_enabled_when_spawn_negotiated() {
     use erly_symbols::Atom;

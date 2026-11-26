@@ -425,21 +425,16 @@ where
         }
 
         // Flush outbound messages the Rpc produced.
-        while let Some(out) = rpc.take_outbound() {
-            if let Err(e) = adapter.send(out) {
-                let reason = map_adapter_error(e);
-                let now = Instant::now();
-                *failure_count = failure_count.saturating_add(1);
-                let _ = event_tx.send(WorkerEvent::PeerDown {
-                    generation,
-                    node: node.clone(),
-                    reason: reason.clone(),
-                    at: now,
-                });
-                let ns = make_reconnect_state(config, 1, PeerFailure::Down(reason), now);
-                emit_state_transition(event_tx, node, generation, &ns, *failure_count, now, 1);
-                return ns;
-            }
+        if let Some(ns) = flush_rpc_outbound(
+            node,
+            adapter,
+            rpc,
+            event_tx,
+            config,
+            generation,
+            failure_count,
+        ) {
+            return ns;
         }
 
         // Check for Closed event.
@@ -469,7 +464,60 @@ where
                 Err(TryRecvError::Empty) => break,
             }
         }
+
+        // A command callback can leave automatically queued responses in
+        // `Rpc` (for example the `noproc` monitor auto-reply). Flush them
+        // before the next idle poll: the poll that just returned may have
+        // consumed the command wakeup, so without this drain the queued
+        // output waits a full `WORKER_POLL_TIMEOUT` for the next poll
+        // return.
+        if let Some(ns) = flush_rpc_outbound(
+            node,
+            adapter,
+            rpc,
+            event_tx,
+            config,
+            generation,
+            failure_count,
+        ) {
+            return ns;
+        }
     }
+}
+
+/// Flush `Rpc`-queued output through the adapter.
+///
+/// Returns the reconnect state to propagate when the adapter rejected a
+/// message, `None` when the queue drained cleanly.
+fn flush_rpc_outbound<A>(
+    node: &NodeName,
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    event_tx: &Sender<WorkerEvent>,
+    config: &PoolConfig,
+    generation: u64,
+    failure_count: &mut u64,
+) -> Option<WorkerState>
+where
+    A: Adapter + Send + 'static,
+{
+    while let Some(out) = rpc.take_outbound() {
+        if let Err(e) = adapter.send(out) {
+            let reason = map_adapter_error(e);
+            let now = Instant::now();
+            *failure_count = failure_count.saturating_add(1);
+            let _ = event_tx.send(WorkerEvent::PeerDown {
+                generation,
+                node: node.clone(),
+                reason: reason.clone(),
+                at: now,
+            });
+            let ns = make_reconnect_state(config, 1, PeerFailure::Down(reason), now);
+            emit_state_transition(event_tx, node, generation, &ns, *failure_count, now, 1);
+            return Some(ns);
+        }
+    }
+    None
 }
 
 /// Drain commands until Shutdown or channel disconnect.
