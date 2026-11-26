@@ -7,6 +7,9 @@
 //! Addresses are instruction indices. Immediate terms print exactly; compound
 //! terms print as their shape (`{...}/3`, `[...]`, `<<...>>`), because the dump
 //! must not allocate on, or walk unbounded structure of, the process it describes.
+//! Quoted atom previews use `term_printer`'s escape sequences; a name the atom
+//! table cannot resolve prints as `''`, and a saved-word block whose base
+//! precedes the previous block's end clamps to it silently.
 
 use std::fmt::Write as _;
 
@@ -130,7 +133,7 @@ pub fn render_backtrace(
 }
 
 fn location(module: &CodeModule, pc: u32, atoms: &AtomTable) -> String {
-    let name = |a: u32| atoms.resolve(a).unwrap_or_default();
+    let name = |a: u32| quote_atom(&atoms.resolve(a).unwrap_or_default());
     match module.function_containing_pc(pc) {
         Some(f) => format!(
             "{}:{}/{} + {}",
@@ -183,13 +186,18 @@ fn render_word(heap: &RegionOwner, atoms: &AtomTable, word: RawWord) -> String {
 }
 
 fn boxed_shape(subtag: Option<u64>) -> &'static str {
-    use dreamvm_core_word::{HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLOAT, HDR_LOCAL_REF};
+    use dreamvm_core_word::{
+        HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLOAT, HDR_HEAP_BIN, HDR_LOCAL_REF,
+        HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN,
+    };
     match subtag {
         Some(HDR_BIG_INT) => "#Integer<...>",
         Some(HDR_FLOAT) => "#Float<...>",
         Some(HDR_CLOSURE) => "#Fun<...>",
         Some(HDR_LOCAL_REF) => "#Ref<...>",
         Some(HDR_EXTERNAL_ID) => "#ExternalId<...>",
+        Some(HDR_HEAP_BIN) | Some(HDR_SUB_BIN) | Some(HDR_REFC_BIN) => "<<...>>",
+        Some(HDR_MATCH_CTX) => "#MatchCtx<...>",
         _ => "#Term<...>",
     }
 }
@@ -199,10 +207,30 @@ fn quote_atom(text: &str) -> String {
     let bare = chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@');
     if bare {
-        text.to_owned()
-    } else {
-        format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+        return text.to_owned();
     }
+    // The same escape sequences `term_printer::quoted_atom` uses, so a
+    // diagnostic dump never emits raw control bytes.
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for c in text.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{b}' => out.push_str("\\v"),
+            c if u32::from(c) < 32 || (128..160).contains(&u32::from(c)) => {
+                let _ = write!(out, "\\{:03o}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 #[cfg(test)]
@@ -217,8 +245,10 @@ mod eep54_tests {
 
     #[test]
     fn cold_eep54_diagnostic_renders_expected_vs_actual_and_materializes_error_info_map() {
-        // Assemble a tiny real OTP `.beam` fixture from `dreamvm-test-support` and attach a
-        // `DrmT` caller signature so `backtrace.rs` runs completely in-memory with zero external I/O!
+        // Setup: load the committed `arith.beam` fixture from
+        // `dreamvm-test-support`, then attach a `DrmT` caller signature in
+        // memory. The assertions afterwards run completely in-memory with
+        // zero external I/O over the loaded module's heap.
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../dreamvm-test-support/fixtures/arith.beam");
         let plain_bytes = std::fs::read(fixture_path).expect("read arith.beam fixture");
@@ -302,5 +332,49 @@ mod eep54_tests {
         assert!(printed.contains("dreamvm_error_info"), "{printed}");
         assert!(printed.contains("format_error"), "{printed}");
         assert!(printed.contains("cause"), "{printed}");
+    }
+
+    #[test]
+    fn render_backtrace_quotes_mfa_atoms_and_separates_match_ctx() {
+        use dreamvm_core_word::{HeaderSubtag, HeaderWord, SPACE_YOUNG};
+
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dreamvm-test-support/fixtures/arith.beam");
+        let plain_bytes = std::fs::read(fixture_path).expect("read arith.beam fixture");
+        let atoms = AtomTable::with_bootstrap();
+        let mut module = load_beam_module(&plain_bytes, &atoms).unwrap();
+        module.name_atom = atoms.intern("weird\nmod");
+        module.functions[0].fun_atom = atoms.intern("bad\tfun");
+        let fn_entry = module.functions[0].entry_pc;
+        let fn_offset = fn_entry.saturating_sub(module.functions[0].func_info_pc);
+        let fn_arity = module.functions[0].arity;
+
+        let mut heap = RegionOwner::with_capacity(64, 8);
+        let match_ctx_idx = heap.young_top;
+        heap.young[match_ctx_idx] = RawWord(HeaderWord::new(HeaderSubtag::MatchCtx, 0, 0).0);
+        heap.young_top = match_ctx_idx + 1;
+        let match_ctx_word = RawWord::direct(TAG_BOXED, SPACE_YOUNG, match_ctx_idx);
+
+        let stack = StackView {
+            module: &module,
+            pc: fn_entry,
+            call_frames: &[],
+            saved_words: &[match_ctx_word],
+        };
+        let dump = render_backtrace(&stack, None, &heap, &atoms);
+        let first_line = dump.lines().next().expect("program counter line");
+        let expected_mfa = format!("'weird\\nmod':'bad\\tfun'/{fn_arity} + {fn_offset}");
+        assert!(
+            first_line.contains(&expected_mfa),
+            "MFA atoms with control chars must stay quoted on one line ({expected_mfa}): {dump}"
+        );
+        assert!(
+            dump.contains("y(0)     #MatchCtx<...>"),
+            "HDR_MATCH_CTX must render separately from binary preview: {dump}"
+        );
+        assert!(
+            !dump.contains("y(0)     <<...>>"),
+            "HDR_MATCH_CTX must not fall into binary <<...>> preview: {dump}"
+        );
     }
 }

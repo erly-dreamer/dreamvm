@@ -185,7 +185,8 @@ fn headless_io_startup_and_requests() {
         r#"
         lists:foreach(fun(F) ->
             ok = apply(headless_io_tests, F, []), io:format("~p ok~n", [F])
-        end, [registration, preloaded, eof, split_utf8, batch]), halt().
+        end, [registration, preloaded, eof, split_utf8, batch, encoding,
+              setopts_validation]), halt().
     "#,
     );
     assert!(result.status.success(), "{result:?}");
@@ -459,5 +460,274 @@ fn forced_port_command_on_live_pid_returns_badarg_not_notsup() {
     sim.dir.set_subsystems(Some(Arc::new(NoForceHooks)));
     let pid = sim.spawn_beam_mfa(MODULE, "port_command_force_live_pid", &[]);
     sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+}
+
+#[test]
+fn embedded_dreamvm_user_io_beam_honors_device_setopts_and_encoding() {
+    let _ = dreamvm_bif_stdlib::core_bif_link_anchor();
+    const DRIVER_SRC: &str = r#"-module(embedded_user_io_probe).
+-export([run/0, id/1]).
+-compile({no_inline, [id/1]}).
+
+id(X) -> X.
+
+req(Dev, Req) ->
+    Tag = make_ref(),
+    Dev ! {io_request, self(), Tag, Req},
+    receive
+        {io_reply, Tag, Reply} -> Reply;
+        {'DOWN', _, process, Dev, Reason} -> error({device_died, Req, Reason})
+    after 2000 ->
+        error({timeout, Req})
+    end.
+
+run() ->
+    {Out, OutMon} = spawn_monitor(dreamvm_user_io, loop, [[{encoding, latin1}], dreamvm_host_stdout]),
+    {Err, ErrMon} = spawn_monitor(dreamvm_user_io, loop, [[{encoding, latin1}], dreamvm_host_stderr]),
+    try
+        ok = req(Out, {put_chars, latin1, <<233>>}),
+        ok = req(Out, {put_chars, latin1, ?MODULE, id, [<<233>>]}),
+        ok = req(Out, {put_chars, unicode, [8364]}),
+        ok = req(Out, {put_chars, unicode, [<<195>>, <<169>>]}),
+        ok = req(Out, {setopts, [{binary, false}, {binary, true}]}),
+        false = proplists:get_value(binary, req(Out, getopts)),
+        ok = req(Out, {setopts, [unicode, {list, false}, echo, {log, all}]}),
+        OutOpts = req(Out, getopts),
+        unicode = proplists:get_value(encoding, OutOpts),
+        true = proplists:get_value(binary, OutOpts),
+        true = proplists:get_value(echo, OutOpts),
+        all = proplists:get_value(log, OutOpts),
+        {error, enotsup} = req(Out, {setopts, [{echo, maybe_val}]}),
+        {error, enotsup} = req(Out, {setopts, [{onlcr, true}]}),
+        {error, hd} = req(Out, {put_chars, unicode, erlang, hd, [[]]}),
+        ok = req(Out, {put_chars, latin1, <<233>>}),
+        ok = req(Out, {put_chars, latin1, ?MODULE, id, [<<233>>]}),
+
+        ok = req(Err, {setopts, [{onlcr, true}, latin1]}),
+        ok = req(Err, {put_chars, unicode, [16#010A, $\n, 16#20AC]}),
+        ok = req(Err, {setopts, [{onlcr, true}, unicode, {log, output}]}),
+        {error, enotsup} = req(Err, {setopts, [binary]}),
+        {error, {request, {setopts, bad_nonlist}}} = req(Err, {setopts, bad_nonlist}),
+        {error, put_chars} = req(Err, {put_chars, unicode, erlang, hd, [[]]}),
+        ok = req(Err, {put_chars, unicode, <<"a\nb">>}),
+        ok = req(Err, {put_chars, latin1, <<"c\nd">>}),
+        ok = req(Err, {put_chars, latin1, <<233>>}),
+        {error, put_chars} = req(Err, {put_chars, latin1, [256]}),
+        true
+    after
+        demonitor(OutMon, [flush]),
+        demonitor(ErrMon, [flush]),
+        exit(Out, kill),
+        exit(Err, kill)
+    end.
+"#;
+
+    let dir = scratch();
+    let driver_erl = dir.join("embedded_user_io_probe.erl");
+    std::fs::write(&driver_erl, DRIVER_SRC).unwrap();
+    let driver_str = driver_erl.to_string_lossy().into_owned();
+    compile(&dir, &[&driver_str], false);
+    let driver_beam = std::fs::read(dir.join("embedded_user_io_probe.beam")).unwrap();
+
+    let stdlib_out = otp(
+        &dir,
+        r#"io:format("~s", [code:lib_dir(stdlib, ebin)]), halt()."#,
+    );
+    assert!(stdlib_out.status.success(), "{stdlib_out:?}");
+    let stdlib_ebin = PathBuf::from(String::from_utf8_lossy(&stdlib_out.stdout).trim());
+
+    let mut sim = SimCluster::new(1, 42);
+    type HostWrites = Vec<(bool, Vec<u8>)>;
+    let writes = Arc::new(std::sync::Mutex::new(HostWrites::new()));
+    let writes_sink = Arc::clone(&writes);
+    sim.code_server
+        .set_host_writer(Arc::new(move |is_err, bytes| {
+            writes_sink.lock().unwrap().push((is_err, bytes.to_vec()));
+            Ok(())
+        }));
+
+    for mod_name in ["lists", "proplists"] {
+        let beam_bytes = std::fs::read(stdlib_ebin.join(format!("{mod_name}.beam"))).unwrap();
+        let m = load_beam_module(&beam_bytes, &sim.atoms).unwrap();
+        sim.load_beam_module(m, 4_000, 400_000).unwrap();
+    }
+    let user_io = load_beam_module(DREAMVM_USER_IO_BEAM, &sim.atoms).unwrap();
+    sim.load_beam_module(user_io, 4_000, 400_000).unwrap();
+    let driver = load_beam_module(&driver_beam, &sim.atoms).unwrap();
+    sim.load_beam_module(driver, 4_000, 400_000).unwrap();
+
+    let pid = sim.spawn_beam_mfa("embedded_user_io_probe", "run", &[]);
+    sim.run_until_quiescent(4_000, 400_000);
+    let rec = sim.completed_record(pid).expect("probe must finish");
+    if rec.uncaught_exception.is_some() {
+        let mut tmp = dreamvm_core_heap::RegionOwner::with_capacity(256, 16);
+        let rw = rec.exit_reason.materialize_into(&mut tmp);
+        let rendered = tmp
+            .with_turn_read(rw, |read, _| {
+                dreamvm_core_heap::term_printer::render_term(
+                    read,
+                    &sim.atoms,
+                    None,
+                    rw,
+                    i64::MAX,
+                    None,
+                )
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
+            .flatten()
+            .unwrap_or_default();
+        panic!("embedded_user_io_probe failed: {rendered}");
+    }
+    assert_true(&sim, pid);
+
+    let otp_stderr_latin1 = otp(
+        &dir,
+        r#"io:setopts(standard_error, [latin1, {onlcr, true}]), io:put_chars(standard_error, [16#010A, $\n, 16#20AC]), halt()."#,
+    );
+    assert!(otp_stderr_latin1.status.success(), "{otp_stderr_latin1:?}");
+    assert_eq!(
+        otp_stderr_latin1.stderr, b"\\x{10A}\r\n\\x{20AC}",
+        "pinned OTP 29.1.2 standard_error latin1+onlcr reference bytes"
+    );
+
+    let captured = writes.lock().unwrap().clone();
+    assert_eq!(
+        captured,
+        vec![
+            (false, vec![233]),
+            (false, vec![233]),
+            (false, b"\\x{20AC}".to_vec()),
+            (false, vec![233]),
+            (false, vec![0xC3, 0xA9]),
+            (false, vec![0xC3, 0xA9]),
+            (true, otp_stderr_latin1.stderr),
+            (true, b"a\r\nb".to_vec()),
+            (true, b"c\nd".to_vec()),
+            (true, vec![0xC3, 0xA9]),
+        ]
+    );
+}
+
+#[test]
+fn embedded_dreamvm_user_io_propagates_host_write_errors() {
+    let _ = dreamvm_bif_stdlib::core_bif_link_anchor();
+    const DRIVER_SRC: &str = r#"-module(embedded_user_io_err_probe).
+-export([run/0, id/1]).
+-compile({no_inline, [id/1]}).
+
+id(X) -> X.
+
+req(Dev, Req) ->
+    Tag = make_ref(),
+    Dev ! {io_request, self(), Tag, Req},
+    receive
+        {io_reply, Tag, Reply} -> Reply;
+        {'DOWN', _, process, Dev, Reason} -> error({device_died, Req, Reason})
+    after 2000 ->
+        error({timeout, Req})
+    end.
+
+assert_put_chars_epipe(Dev) ->
+    try io:put_chars(Dev, <<"hi">>) of
+        Other -> error({unexpected_put_chars_ok, Other})
+    catch
+        error:badarg:Stack ->
+            [{io, put_chars, [Dev, <<"hi">>], Info} | _] = Stack,
+            #{cause := {device, epipe}} = proplists:get_value(error_info, Info),
+            ok
+    end.
+
+run() ->
+    {Out, OutMon} = spawn_monitor(dreamvm_user_io, loop, [[{encoding, unicode}], dreamvm_host_stdout]),
+    {Err, ErrMon} = spawn_monitor(dreamvm_user_io, loop, [[{encoding, unicode}], dreamvm_host_stderr]),
+    try
+        {error, epipe} = dreamvm_user_io:host_write(dreamvm_host_stdout, <<"hi">>),
+        {error, epipe} = dreamvm_user_io:host_write(dreamvm_host_stderr, <<"hi">>),
+        {error, epipe} = req(Out, {put_chars, unicode, <<"hi">>}),
+        {error, epipe} = req(Out, {put_chars, unicode, ?MODULE, id, [<<"hi">>]}),
+        {error, epipe} = req(Err, {put_chars, unicode, <<"hi">>}),
+        {error, epipe} = req(Err, {put_chars, latin1, <<"hi">>}),
+        {error, epipe} = io:request(Out, {put_chars, unicode, <<"hi">>}),
+        {error, epipe} = io:request(Err, {put_chars, unicode, <<"hi">>}),
+        ok = assert_put_chars_epipe(Out),
+        ok = assert_put_chars_epipe(Err),
+        true = is_process_alive(Out),
+        true = is_process_alive(Err),
+        true
+    after
+        demonitor(OutMon, [flush]),
+        demonitor(ErrMon, [flush]),
+        exit(Out, kill),
+        exit(Err, kill)
+    end.
+"#;
+
+    let dir = scratch();
+    let driver_erl = dir.join("embedded_user_io_err_probe.erl");
+    std::fs::write(&driver_erl, DRIVER_SRC).unwrap();
+    let driver_str = driver_erl.to_string_lossy().into_owned();
+    compile(&dir, &[&driver_str], false);
+    let driver_beam = std::fs::read(dir.join("embedded_user_io_err_probe.beam")).unwrap();
+
+    let stdlib_out = otp(
+        &dir,
+        r#"io:format("~s", [code:lib_dir(stdlib, ebin)]), halt()."#,
+    );
+    assert!(stdlib_out.status.success(), "{stdlib_out:?}");
+    let stdlib_ebin = PathBuf::from(String::from_utf8_lossy(&stdlib_out.stdout).trim());
+
+    let mut sim = SimCluster::new(1, 43);
+    sim.code_server
+        .set_host_writer(Arc::new(move |_is_err, _bytes| {
+            #[cfg(unix)]
+            {
+                Err(std::io::Error::from_raw_os_error(
+                    rustix::io::Errno::PIPE.raw_os_error(),
+                ))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+        }));
+
+    for mod_name in ["lists", "proplists", "io"] {
+        let beam_bytes = std::fs::read(stdlib_ebin.join(format!("{mod_name}.beam"))).unwrap();
+        let m = load_beam_module(&beam_bytes, &sim.atoms).unwrap();
+        sim.load_beam_module(m, 4_000, 400_000).unwrap();
+    }
+    let user_io = load_beam_module(DREAMVM_USER_IO_BEAM, &sim.atoms).unwrap();
+    sim.load_beam_module(user_io, 4_000, 400_000).unwrap();
+    let driver = load_beam_module(&driver_beam, &sim.atoms).unwrap();
+    sim.load_beam_module(driver, 4_000, 400_000).unwrap();
+
+    let pid = sim.spawn_beam_mfa("embedded_user_io_err_probe", "run", &[]);
+    sim.run_until_quiescent(4_000, 400_000);
+    let rec = sim.completed_record(pid).expect("probe must finish");
+    if rec.uncaught_exception.is_some() {
+        let mut tmp = dreamvm_core_heap::RegionOwner::with_capacity(256, 16);
+        let rw = rec.exit_reason.materialize_into(&mut tmp);
+        let rendered = tmp
+            .with_turn_read(rw, |read, _| {
+                dreamvm_core_heap::term_printer::render_term(
+                    read,
+                    &sim.atoms,
+                    None,
+                    rw,
+                    i64::MAX,
+                    None,
+                )
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
+            .flatten()
+            .unwrap_or_default();
+        panic!("embedded_user_io_err_probe failed: {rendered}");
+    }
     assert_true(&sim, pid);
 }

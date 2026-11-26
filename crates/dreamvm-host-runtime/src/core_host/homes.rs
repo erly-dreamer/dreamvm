@@ -8786,7 +8786,9 @@ impl CoreVm {
                 signal_traps: Arc::clone(&signal_traps),
                 tty_output: {
                     let cs = Arc::clone(&cs_arc);
-                    Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
+                    Arc::new(move |is_stderr, bytes: &[u8]| {
+                        let _ = cs.write_host_output(is_stderr, bytes);
+                    })
                 },
             });
             dir.set_subsystems(Some(
@@ -9465,6 +9467,7 @@ mod tty_tests {
             .expect("BEAM VM")
             .set_host_writer(Arc::new(move |_is_stderr, bytes: &[u8]| {
                 sink.lock().expect("capture").extend_from_slice(bytes);
+                Ok(())
             }));
         let (tx, rx) = mpsc::channel();
         // A fiber runs on its scheduler thread, where the binding lives.

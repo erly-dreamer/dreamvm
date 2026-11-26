@@ -19,7 +19,6 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_word::{AtomTable, RawWord};
@@ -61,7 +60,10 @@ target() ->
 "#;
 
 fn scratch() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("dreamvm_foreign_trace_readback_{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "dreamvm_foreign_trace_readback_{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&path).unwrap();
     path
 }

@@ -992,9 +992,7 @@ fn sim_heal_network_resets_the_configured_link_delay() {
 #[test]
 fn sim_delivered_frames_counts_only_admitted_destinations() {
     let beam = compile_pair_link_beam();
-    let peer_arg = |cluster: &mut MultiNodeSimCluster| {
-        cluster.nodes[0].atoms.intern("node_y@sim")
-    };
+    let peer_arg = |cluster: &mut MultiNodeSimCluster| cluster.nodes[0].atoms.intern("node_y@sim");
     let run = |with_dead_send: bool| {
         let mut cluster = MultiNodeSimCluster::new(&["node_x@sim", "node_y@sim"], 2, 0xD3AD);
         cluster.load_beam_on_all_nodes(&beam).expect("load beam");
@@ -1065,7 +1063,12 @@ fn sim_remote_send_carries_sender_metadata_to_the_receiver() {
     let result_w = rec
         .normal_return
         .as_ref()
-        .unwrap_or_else(|| panic!("sender_reset_probe must return normally: {:?}", rec.exit_reason))
+        .unwrap_or_else(|| {
+            panic!(
+                "sender_reset_probe must return normally: {:?}",
+                rec.exit_reason
+            )
+        })
         .materialize_into(&mut tmp_owner);
     let rendered = tmp_owner
         .with_turn_read(result_w, |read, _| {

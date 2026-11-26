@@ -69,7 +69,8 @@ fill(N) -> [N | fill(N - 1)].
 "#;
 
 fn scratch() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("dreamvm_send_trace_reloc_{}", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("dreamvm_send_trace_reloc_{}", std::process::id()));
     std::fs::create_dir_all(&path).unwrap();
     path
 }

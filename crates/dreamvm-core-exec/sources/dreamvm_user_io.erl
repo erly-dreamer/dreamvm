@@ -387,9 +387,13 @@ user_drv_loop(ShellStarted) ->
             {Reply, NewShellStarted} = handle_start_shell(Args, ShellStarted),
             From ! {Tag, Reply},
             user_drv_loop(NewShellStarted);
-        %% Any other gen_statem:call is not modelled by this responder;
-        %% answer the BEAM-shaped "unsupported here" rather than letting the
-        %% caller block forever on a reply that never comes.
+        %% Any other local `gen_statem:call` that reaches this registered
+        %% name is not modelled by this responder; answer the BEAM-shaped
+        %% "unsupported here" rather than letting the caller block forever
+        %% on a reply that never comes. The reply covers the local
+        %% infinite-call wire form only: `{'$gen_call', {Pid, Mref}, Req}`
+        %% with the bare monitor reference as the tag, which is what a
+        %% same-node `gen_statem:call/2` sends.
         {'$gen_call', {From, Tag}, _Other} ->
             From ! {Tag, {error, enotsup}},
             user_drv_loop(ShellStarted);
@@ -501,8 +505,8 @@ loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending) ->
         %% -- option requests --------------------------------------------------
 
         {io_request, From, ReplyAs, {setopts, NewOpts}} ->
-            Merged = merge_opts(NewOpts, Opts),
-            reply(From, ReplyAs, ok),
+            {Reply, Merged} = apply_opts(NewOpts, Opts, Device),
+            reply(From, ReplyAs, Reply),
             loop(Merged, Device, Input, Decoder, Buffer, Eof, Pending);
 
         {io_request, From, ReplyAs, getopts} ->
@@ -523,7 +527,7 @@ loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending) ->
         %% Result, Rest}`; `Rest` becomes the next request's input buffer.
 
         {io_request, From, ReplyAs, {get_line, Encoding, Prompt}} ->
-            write_chars(Device, Prompt, effective_encoding(Opts)),
+            write_chars(Device, Prompt, unicode, Opts),
             {ReadyInput, ReadyEof} = ensure_input(Device, Input, Eof),
             Request = {From, ReplyAs, get_line, Encoding, start,
                        proplists:get_value(binary, Opts, false)},
@@ -532,7 +536,7 @@ loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending) ->
             loop(Opts, Device, ReadyInput, Decoder, NewBuffer, ReadyEof, NewPending);
 
         {io_request, From, ReplyAs, {get_chars, Encoding, Prompt, N}} ->
-            write_chars(Device, Prompt, effective_encoding(Opts)),
+            write_chars(Device, Prompt, unicode, Opts),
             {ReadyInput, ReadyEof} = ensure_input(Device, Input, Eof),
             Request = {From, ReplyAs, {get_chars, N}, Encoding, start,
                        proplists:get_value(binary, Opts, false)},
@@ -541,7 +545,7 @@ loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending) ->
             loop(Opts, Device, ReadyInput, Decoder, NewBuffer, ReadyEof, NewPending);
 
         {io_request, From, ReplyAs, {get_until, Encoding, Prompt, M, F, As}} ->
-            write_chars(Device, Prompt, effective_encoding(Opts)),
+            write_chars(Device, Prompt, unicode, Opts),
             {ReadyInput, ReadyEof} = ensure_input(Device, Input, Eof),
             Request = {From, ReplyAs, {get_until, M, F, As}, Encoding, start,
                        proplists:get_value(binary, Opts, false)},
@@ -703,8 +707,11 @@ handle_requests([], From, ReplyAs, Opts, _Device) ->
     reply(From, ReplyAs, ok),
     Opts;
 handle_requests([{setopts, NewOpts} | Rest], From, ReplyAs, Opts, Device) ->
-    Merged = merge_opts(NewOpts, Opts),
-    handle_requests(Rest, From, ReplyAs, Merged, Device);
+    {Reply, Merged} = apply_opts(NewOpts, Opts, Device),
+    case Reply of
+        ok -> handle_requests(Rest, From, ReplyAs, Merged, Device);
+        Error -> reply(From, ReplyAs, Error), Opts
+    end;
 handle_requests([Request | Rest], From, ReplyAs, Opts, Device) ->
     case output_request(Request, Opts, Device) of
         ok -> handle_requests(Rest, From, ReplyAs, Opts, Device);
@@ -714,15 +721,20 @@ handle_requests(_ImproperTail, From, ReplyAs, Opts, _Device) ->
     reply(From, ReplyAs, {error, request}),
     Opts.
 
-output_request({put_chars, Encoding, Chars}, Opts, Device) ->
-    put_chars_reply(Device, Chars, effective_encoding(Opts), Encoding);
-output_request({put_chars, _Encoding, Mod, Fun, Args}, Opts, Device) ->
+output_request({put_chars, Encoding, Chars}, Opts, Device)
+  when Encoding =:= latin1; Encoding =:= unicode; Encoding =:= utf8 ->
+    put_chars_reply(Device, Chars, Encoding, Opts);
+output_request({put_chars, Encoding, Mod, Fun, Args}, Opts, Device)
+  when Encoding =:= latin1; Encoding =:= unicode; Encoding =:= utf8 ->
     try
-        case write_formatted_chars(Device, apply(Mod, Fun, Args), effective_encoding(Opts)) of
+        case write_chars(Device, apply(Mod, Fun, Args), Encoding, Opts) of
             ok -> ok;
+            {error, Reason} -> {error, Reason};
+            error when Device =:= dreamvm_host_stderr -> {error, put_chars};
             error -> {error, Fun}
         end
     catch
+        _:_ when Device =:= dreamvm_host_stderr -> {error, put_chars};
         _:_ -> {error, Fun}
     end;
 output_request({put_chars, Chars}, Opts, Device) ->
@@ -764,15 +776,20 @@ reply(From, ReplyAs, Reply) ->
 %%     unicode, Chars}, ...)` answers `{error, {put_chars, unicode, Chars}}`.
 %%   * stderr is served by `standard_error.erl`, whose `io_request({put_chars,
 %%     unicode, Chars}, ...)` answers the bare `{error, put_chars}`.
-put_chars_reply(Device, Chars, DeviceEncoding, RequestEncoding) ->
-    case write_chars(Device, Chars, DeviceEncoding) of
+put_chars_reply(Device, Chars, RequestEncoding, Opts) ->
+    case write_chars(Device, Chars, RequestEncoding, Opts) of
         ok -> ok;
+        {error, Reason} -> {error, Reason};
         error when Device =:= dreamvm_host_stderr -> {error, put_chars};
         error -> {error, {put_chars, RequestEncoding, Chars}}
     end.
 
 %% Write IoData (binary, charlist, iolist) to the configured host sink.
-%% Returns `ok`, or `error` when `Chars` is not valid character data.
+%% Returns `ok`, `{error, Reason}` when the host sink reports an I/O failure,
+%% or `error` when `Chars` is not valid character data for `RequestEncoding`.
+%%
+%% Both direct and function-form `put_chars` requests route here so the whole
+%% payload validates and encodes before any host write occurs.
 %%
 %% This no-TTY server writes through one of the DREAM-private sentinels
 %% `dreamvm_host_stdout` / `dreamvm_host_stderr`, which `host_write/2` maps to
@@ -784,36 +801,35 @@ put_chars_reply(Device, Chars, DeviceEncoding, RequestEncoding) ->
 %% this server's host output via those names would route the request back into
 %% an io_server (this one, or its GL) and dead-lock. The private sentinels are
 %% NOT registered names and are NOT the `standard_io` alias. The private BIF
-%% accepts only these two atoms. The `Bytes` have already been down-coded to
-%% the device encoding by `encode_for_device`, so the host write is byte-correct.
-write_chars(Device, Chars, Encoding) ->
-    case encode_for_device(Chars, Encoding) of
+%% accepts only these two atoms. The `Bytes` have already been transcoded from
+%% `RequestEncoding` to `DeviceEncoding` by `encode_for_device/4`, applying
+%% OTP `standard_error` `\x{HEX}` escaping (> 255) and `onlcr` newline
+%% expansion on `dreamvm_host_stderr` unicode writes.
+write_chars(Device, Chars, RequestEncoding, Opts) ->
+    case encode_for_device(Device, Chars, RequestEncoding, Opts) of
         {ok, Bytes} ->
-            try ?MODULE:host_write(Device, Bytes) catch _:_ -> ok end,
-            ok;
+            host_write_ok(Device, Bytes);
         error ->
             error
     end.
 
-%% Function-form put_chars requests carry the raw result of `io_lib:format/2`.
-%% That formatter can return a deep list containing an invalid Unicode scalar;
-%% an io_server must reject such a result as `{error, format}` / `{error,
-%% fwrite}`. Validate the complete result before writing so a valid prefix is
-%% never emitted before a later invalid codepoint is discovered.
-write_formatted_chars(Device, Chars, Encoding) ->
-    case unicode:characters_to_binary(Chars, unicode, utf8) of
-        Utf8 when is_binary(Utf8) ->
-            Bytes = case Encoding of
-                latin1 -> downcode_latin1(Chars, <<>>);
-                _ -> Utf8
-            end,
-            try ?MODULE:host_write(Device, Bytes) of
-                _ -> ok
-            catch
-                _:_ -> error
-            end;
-        _ ->
-            error
+expand_nl_to_crlf(<<$\n, Rest/binary>>, Acc) ->
+    expand_nl_to_crlf(Rest, <<Acc/binary, $\r, $\n>>);
+expand_nl_to_crlf(<<Byte, Rest/binary>>, Acc) ->
+    expand_nl_to_crlf(Rest, <<Acc/binary, Byte>>);
+expand_nl_to_crlf(<<>>, Acc) ->
+    Acc.
+
+%% The one host write both request shapes perform. A `{error, Reason}` return
+%% from `host_write/2` (e.g. `epipe`, `eio`) propagates to the caller, and a
+%% raised writer call folds to `error` -- never a silent `ok`.
+host_write_ok(Device, Bytes) ->
+    try ?MODULE:host_write(Device, Bytes) of
+        ok -> ok;
+        {error, Reason} -> {error, Reason};
+        _ -> ok
+    catch
+        _:_ -> error
     end.
 
 %% The selected VM installs this private BIF for the two host sinks. A remote
@@ -873,19 +889,71 @@ effective_encoding(Opts) ->
 %% and OTP rejects it on both a unicode and a latin1 device; emitting the byte
 %% raw was a silent divergence -- the caller believed a transcoded character
 %% had been written and the terminal received mojibake instead.
-encode_for_device(Chars, latin1) ->
+%% Device-aware transcoding. `dreamvm_host_stderr` mirrors OTP
+%% `standard_error:wrap_characters_to_binary/3` for non-latin1 requests:
+%% codepoints > 255 escape as `\x{HEX}` under `latin1` encoding (never
+%% truncated to low bytes), and actual `$\n` (`U+000A`) codepoints expand to
+%% `\r\n` when `{onlcr, true}` is enabled.
+encode_for_device(dreamvm_host_stderr, Chars, RequestEncoding, Opts)
+  when RequestEncoding =/= latin1 ->
+    Onlcr = proplists:get_value(onlcr, Opts, false) =:= true,
+    encode_stderr_unicode(Chars, effective_encoding(Opts), Onlcr);
+encode_for_device(_Device, Chars, RequestEncoding, Opts) ->
+    encode_for_device(Chars, RequestEncoding, effective_encoding(Opts)).
+
+encode_stderr_unicode(Chars, latin1, Onlcr) ->
     case chardata_utf8(Chars) of
-        {ok, _Utf8} -> {ok, downcode_latin1(Chars, <<>>)};
+        {ok, Utf8Bin} -> {ok, downcode_stderr_latin1(Utf8Bin, Onlcr, <<>>)};
         error -> error
     end;
-encode_for_device(Chars, _Encoding) ->
-    %% Unicode device (a valid installed UTF-8 locale): the payload is unicode
-    %% codepoints (a charlist / deep iolist of code points, or an already-UTF-8
-    %% binary), exactly as for the latin1 branch. UTF-8-encode it to bytes so the
-    %% raw host-fd write in `write_chars/3` emits real UTF-8 (e.g. `[16#E9]` ->
-    %% `<<16#C3,16#A9>>`), matching C BEAM's unicode standard_io. Passing the raw
-    %% codepoint list through would make `io:put_chars` badarg on any code point
-    %% > 255 (the `catch` then silently drops the write).
+encode_stderr_unicode(Chars, _DeviceEncoding, true) ->
+    case chardata_utf8(Chars) of
+        {ok, Utf8Bin} -> {ok, expand_nl_to_crlf(Utf8Bin, <<>>)};
+        error -> error
+    end;
+encode_stderr_unicode(Chars, _DeviceEncoding, false) ->
+    chardata_utf8(Chars).
+
+downcode_stderr_latin1(<<$\n, Rest/binary>>, true, Acc) ->
+    downcode_stderr_latin1(Rest, true, <<Acc/binary, $\r, $\n>>);
+downcode_stderr_latin1(<<C/utf8, Rest/binary>>, Onlcr, Acc) when C =< 255 ->
+    downcode_stderr_latin1(Rest, Onlcr, <<Acc/binary, C>>);
+downcode_stderr_latin1(<<C/utf8, Rest/binary>>, Onlcr, Acc) ->
+    downcode_stderr_latin1(Rest, Onlcr, <<Acc/binary, (latin1_escape(C))/binary>>);
+downcode_stderr_latin1(<<>>, _Onlcr, Acc) ->
+    Acc.
+
+%% Transcode a `put_chars` payload from `RequestEncoding` to `DeviceEncoding`.
+%%
+%%   * `(latin1, latin1)` -> `iolist_to_binary/1` (raw Latin-1 bytes; rejects
+%%     codepoints > 255 or non-iodata).
+%%   * `(latin1, unicode)` -> `unicode:characters_to_binary(Chars, latin1, utf8)`
+%%     (promotes Latin-1 bytes such as `<<233>>` to UTF-8).
+%%   * `(unicode, latin1)` -> validate and assemble UTF-8 across the whole
+%%     iolist with `unicode:characters_to_binary/3` (so valid UTF-8 sequences
+%%     split across adjacent binary chunks decode cleanly), then down-code each
+%%     codepoint per OTP's non-tty `prim_tty:char_to_latin1/2` (`< 512` to low
+%%     byte, `>= 512` to `\x{HEX}`).
+%%   * `(unicode, unicode)` -> `unicode:characters_to_binary(Chars, unicode, utf8)`.
+encode_for_device(Chars, latin1, latin1) ->
+    try iolist_to_binary(Chars) of
+        Bin -> {ok, Bin}
+    catch
+        _:_ -> error
+    end;
+encode_for_device(Chars, latin1, _DeviceEncoding) ->
+    try unicode:characters_to_binary(Chars, latin1, utf8) of
+        Bin when is_binary(Bin) -> {ok, Bin};
+        _Error -> error
+    catch
+        _:_ -> error
+    end;
+encode_for_device(Chars, _RequestEncoding, latin1) ->
+    case chardata_utf8(Chars) of
+        {ok, Utf8Bin} -> {ok, downcode_utf8_to_latin1(Utf8Bin, <<>>)};
+        error -> error
+    end;
+encode_for_device(Chars, _RequestEncoding, _DeviceEncoding) ->
     chardata_utf8(Chars).
 
 %% `Chars` as a UTF-8 binary, or `error` when it is not character data.
@@ -900,26 +968,13 @@ chardata_utf8(Chars) ->
         _:_ -> error
     end.
 
-%% Walk an iodata payload of unicode codepoints, appending each codepoint's
-%% latin1 down-coded byte(s). An embedded binary is treated as UTF-8 bytes and
-%% decoded a codepoint at a time; an embedded integer is a codepoint directly;
-%% nested lists recurse. A binary byte that is not a valid UTF-8 sequence start
-%% (a raw latin1 byte that never went through ~ts conversion) passes through.
-downcode_latin1([], Acc) ->
-    Acc;
-downcode_latin1([H | T], Acc) when is_integer(H), H < 512 ->
-    downcode_latin1(T, <<Acc/binary, H>>);
-downcode_latin1([H | T], Acc) when is_integer(H) ->
-    downcode_latin1(T, <<Acc/binary, (latin1_escape(H))/binary>>);
-downcode_latin1([H | T], Acc) ->
-    downcode_latin1(T, downcode_latin1(H, Acc));
-downcode_latin1(<<C/utf8, Rest/binary>>, Acc) when C < 512 ->
-    downcode_latin1(Rest, <<Acc/binary, C>>);
-downcode_latin1(<<C/utf8, Rest/binary>>, Acc) ->
-    downcode_latin1(Rest, <<Acc/binary, (latin1_escape(C))/binary>>);
-downcode_latin1(<<Byte, Rest/binary>>, Acc) ->
-    downcode_latin1(Rest, <<Acc/binary, Byte>>);
-downcode_latin1(<<>>, Acc) ->
+%% Down-code a validated UTF-8 binary per OTP's non-tty
+%% `prim_tty:char_to_latin1/2` (`< 512` -> low byte, `>= 512` -> `\x{HEX}`).
+downcode_utf8_to_latin1(<<C/utf8, Rest/binary>>, Acc) when C < 512 ->
+    downcode_utf8_to_latin1(Rest, <<Acc/binary, C>>);
+downcode_utf8_to_latin1(<<C/utf8, Rest/binary>>, Acc) ->
+    downcode_utf8_to_latin1(Rest, <<Acc/binary, (latin1_escape(C))/binary>>);
+downcode_utf8_to_latin1(<<>>, Acc) ->
     Acc.
 
 %% Escape codepoints at 16#200+ per OTP
@@ -927,25 +982,102 @@ downcode_latin1(<<>>, Acc) ->
 latin1_escape(C) ->
     <<"\\x{", (integer_to_binary(C, 16))/binary, "}">>.
 
-%% Merge a new proplist of opts into the stored opts. Later entries in
-%% NewOpts win over existing entries (matching OTP's do_setopts behaviour
-%% which calls lists:keystore on each recognised key).
+%% Applies a `setopts` request to the stored options under each device's
+%% applicable keys, shorthand expansions, and value domains, matching OTP
+%% 29.1.2 `group.erl` (`dreamvm_host_stdout`) and `standard_error.erl`
+%% (`dreamvm_host_stderr`). The whole request validates before anything
+%% applies: any unsupported option answers `{error, enotsup}` with stored
+%% options unchanged, and an all-valid request applies in order and answers
+%% `ok`.
+%%
+%%   * `dreamvm_host_stdout` (`group.erl`, `shell =:= noshell`):
+%%     expands `latin1`, `unicode`, `list`, `{list, Bool}`, `binary`, `echo`;
+%%     accepts `{binary, Bool}`, `{encoding, latin1 | unicode | utf8}`,
+%%     `{echo, Bool}`, `{log, none | output | input | all}`.
+%%     Malformed non-list or improper-list requests answer `{error, enotsup}`
+%%     and keep serving instead of crashing the server.
+%%   * `dreamvm_host_stderr` (`standard_error.erl`):
+%%     answers `{error, {request, {setopts, NewOpts}}}` when `not is_list(NewOpts)`;
+%%     expands `latin1`, `unicode`, `utf8`;
+%%     accepts `{encoding, latin1 | unicode | utf8}`, `{onlcr, Bool}`,
+%%     `{log, none | output | input | all}`.
+%%     Improper lists answer `{error, enotsup}` and keep serving.
+%%
+%% See docs/reference/otp-implementation-differences.md.
+apply_opts(NewOpts, Opts, dreamvm_host_stderr) when not is_list(NewOpts) ->
+    {{error, {request, {setopts, NewOpts}}}, Opts};
+apply_opts(NewOpts, Opts, dreamvm_host_stderr) ->
+    case expand_and_validate_stderr_opts(NewOpts, []) of
+        {ok, Normalized} -> {ok, merge_opts(Normalized, Opts)};
+        Error -> {Error, Opts}
+    end;
+apply_opts(NewOpts, Opts, dreamvm_host_stdout) when is_list(NewOpts) ->
+    case expand_and_validate_stdout_opts(NewOpts, []) of
+        {ok, Normalized} -> {ok, merge_opts(Normalized, Opts)};
+        Error -> {Error, Opts}
+    end;
+apply_opts(_NotAList, Opts, dreamvm_host_stdout) ->
+    {{error, enotsup}, Opts}.
+
+%% Duplicate options follow each OTP server's precedence: `dreamvm_host_stdout`
+%% uses `proplists:get_value` first-wins (`group:do_setopts/2`), while
+%% `dreamvm_host_stderr` applies left-to-right last-wins
+%% (`standard_error:setopts/1`).
+expand_and_validate_stdout_opts([], Acc) ->
+    %% Keep reversed so `merge_opts/2` writes earlier options last (first wins).
+    {ok, Acc};
+expand_and_validate_stdout_opts([latin1 | Rest], Acc) ->
+    expand_and_validate_stdout_opts(Rest, [{encoding, latin1} | Acc]);
+expand_and_validate_stdout_opts([unicode | Rest], Acc) ->
+    expand_and_validate_stdout_opts(Rest, [{encoding, unicode} | Acc]);
+expand_and_validate_stdout_opts([binary | Rest], Acc) ->
+    expand_and_validate_stdout_opts(Rest, [{binary, true} | Acc]);
+expand_and_validate_stdout_opts([list | Rest], Acc) ->
+    expand_and_validate_stdout_opts(Rest, [{binary, false} | Acc]);
+expand_and_validate_stdout_opts([{list, V} | Rest], Acc) when is_boolean(V) ->
+    expand_and_validate_stdout_opts(Rest, [{binary, not V} | Acc]);
+expand_and_validate_stdout_opts([echo | Rest], Acc) ->
+    expand_and_validate_stdout_opts(Rest, [{echo, true} | Acc]);
+expand_and_validate_stdout_opts([{binary, V} | Rest], Acc) when is_boolean(V) ->
+    expand_and_validate_stdout_opts(Rest, [{binary, V} | Acc]);
+expand_and_validate_stdout_opts([{encoding, E} | Rest], Acc)
+    when E =:= unicode; E =:= utf8 ->
+    expand_and_validate_stdout_opts(Rest, [{encoding, unicode} | Acc]);
+expand_and_validate_stdout_opts([{encoding, latin1} | Rest], Acc) ->
+    expand_and_validate_stdout_opts(Rest, [{encoding, latin1} | Acc]);
+expand_and_validate_stdout_opts([{echo, V} | Rest], Acc) when is_boolean(V) ->
+    expand_and_validate_stdout_opts(Rest, [{echo, V} | Acc]);
+expand_and_validate_stdout_opts([{log, L} | Rest], Acc)
+    when L =:= none; L =:= output; L =:= input; L =:= all ->
+    expand_and_validate_stdout_opts(Rest, [{log, L} | Acc]);
+expand_and_validate_stdout_opts(_NotApplicable, _Acc) ->
+    {error, enotsup}.
+
+expand_and_validate_stderr_opts([], Acc) ->
+    {ok, lists:reverse(Acc)};
+expand_and_validate_stderr_opts([latin1 | Rest], Acc) ->
+    expand_and_validate_stderr_opts(Rest, [{encoding, latin1} | Acc]);
+expand_and_validate_stderr_opts([unicode | Rest], Acc) ->
+    expand_and_validate_stderr_opts(Rest, [{encoding, unicode} | Acc]);
+expand_and_validate_stderr_opts([utf8 | Rest], Acc) ->
+    expand_and_validate_stderr_opts(Rest, [{encoding, unicode} | Acc]);
+expand_and_validate_stderr_opts([{encoding, E} | Rest], Acc)
+    when E =:= unicode; E =:= utf8 ->
+    expand_and_validate_stderr_opts(Rest, [{encoding, unicode} | Acc]);
+expand_and_validate_stderr_opts([{encoding, latin1} | Rest], Acc) ->
+    expand_and_validate_stderr_opts(Rest, [{encoding, latin1} | Acc]);
+expand_and_validate_stderr_opts([{onlcr, V} | Rest], Acc) when is_boolean(V) ->
+    expand_and_validate_stderr_opts(Rest, [{onlcr, V} | Acc]);
+expand_and_validate_stderr_opts([{log, L} | Rest], Acc)
+    when L =:= none; L =:= output; L =:= input; L =:= all ->
+    expand_and_validate_stderr_opts(Rest, [{log, L} | Acc]);
+expand_and_validate_stderr_opts(_NotApplicable, _Acc) ->
+    {error, enotsup}.
+
+%% Merge validated `{Key, Val}` options into the stored proplist. Later entries
+%% win over existing entries via `lists:keystore/4`.
 merge_opts([], Stored) ->
     Stored;
 merge_opts([{Key, Val} | Rest], Stored) ->
     Updated = lists:keystore(Key, 1, Stored, {Key, Val}),
-    merge_opts(Rest, Updated);
-merge_opts([Key | Rest], Stored) when is_atom(Key) ->
-    %% Bare atom shortcut (e.g. `binary`, `list`) -- expand per OTP's
-    %% proplists:unfold / expand_encoding convention and recurse.
-    Expanded = case Key of
-        binary  -> [{binary, true}];
-        list    -> [{binary, false}];
-        latin1  -> [{encoding, latin1}];
-        unicode -> [{encoding, unicode}];
-        utf8    -> [{encoding, utf8}];
-        _       -> []
-    end,
-    merge_opts(Expanded ++ Rest, Stored);
-merge_opts([_ | Rest], Stored) ->
-    merge_opts(Rest, Stored).
+    merge_opts(Rest, Updated).

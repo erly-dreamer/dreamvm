@@ -10697,7 +10697,42 @@ fn eval_load_nif(
 }
 
 #[inline]
-pub(crate) fn is_preloaded_module_name(name: &str) -> bool {
+pub(crate) fn host_io_error_to_posix_atom(err: &std::io::Error) -> &'static str {
+    #[cfg(unix)]
+    if let Some(raw) = err.raw_os_error() {
+        use rustix::io::Errno;
+        match Errno::from_raw_os_error(raw) {
+            Errno::PERM => return "eperm",
+            Errno::NOENT => return "enoent",
+            Errno::INTR => return "eintr",
+            Errno::IO => return "eio",
+            Errno::NXIO => return "enxio",
+            Errno::BADF => return "ebadf",
+            Errno::AGAIN => return "eagain",
+            Errno::ACCESS => return "eacces",
+            Errno::FAULT => return "efault",
+            Errno::INVAL => return "einval",
+            Errno::NOTTY => return "enotty",
+            Errno::PIPE => return "epipe",
+            Errno::NOSPC => return "enospc",
+            Errno::FBIG => return "efbig",
+            Errno::ROFS => return "erofs",
+            Errno::NODEV => return "enodev",
+            _ => {}
+        }
+    }
+    match err.kind() {
+        std::io::ErrorKind::BrokenPipe => "epipe",
+        std::io::ErrorKind::PermissionDenied => "eacces",
+        std::io::ErrorKind::NotFound => "enoent",
+        std::io::ErrorKind::InvalidInput => "einval",
+        std::io::ErrorKind::Interrupted => "eintr",
+        std::io::ErrorKind::WouldBlock => "eagain",
+        _ => "eio",
+    }
+}
+
+fn is_preloaded_module_name(name: &str) -> bool {
     dreamvm_core_code::OTP_PRELOADED_MODULES.contains(&name)
 }
 
@@ -13986,8 +14021,15 @@ fn try_eval_host_boot_bif(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            cs.write_host_output(is_stderr, &bytes);
-            Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)))
+            match cs.write_host_output(is_stderr, &bytes) {
+                Ok(()) => Some(Ok(RawWord::atom(dreamvm_core_word::ATOM_OK))),
+                Err(err) => {
+                    let reason_a = atoms.intern(host_io_error_to_posix_atom(&err));
+                    let tup =
+                        alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(reason_a)]);
+                    Some(Ok(tup))
+                }
+            }
         }
         // OTP's `code_server` fetches init's loaded modules once it has registered, and
         // from then on loads code itself, reached through `error_handler`. A module this VM

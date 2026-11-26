@@ -370,8 +370,8 @@ impl FabricState {
     fn notify_pair_link_exits(&mut self, a: usize, b: usize) {
         let mut remaining_links = Vec::with_capacity(self.proc_links.len());
         for lnk in self.proc_links.drain(..) {
-            let matches_pair = (lnk.node_a == a && lnk.node_b == b)
-                || (lnk.node_a == b && lnk.node_b == a);
+            let matches_pair =
+                (lnk.node_a == a && lnk.node_b == b) || (lnk.node_a == b && lnk.node_b == a);
             if !matches_pair {
                 remaining_links.push(lnk);
                 continue;

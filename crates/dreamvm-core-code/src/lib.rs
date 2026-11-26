@@ -2304,7 +2304,7 @@ pub const fn unpack_cow_debug_break_trap_payload(payload: u64) -> Option<u32> {
 pub type BeamAutoloadFn = Arc<dyn Fn(&str, &[String]) -> Option<(Vec<u8>, String)> + Send + Sync>;
 
 /// Callback invoked by `dreamvm_user_io:host_write/2` (`is_stderr: bool`, `bytes: &[u8]`).
-pub type HostWriteFn = Arc<dyn Fn(bool, &[u8]) + Send + Sync>;
+pub type HostWriteFn = Arc<dyn Fn(bool, &[u8]) -> std::io::Result<()> + Send + Sync>;
 
 /// Optional virtual-filesystem reader for embedded OTP/Elixir archives (`/__dream_embedded_*__`).
 /// A `None` result means the reader supplied no bytes, including after a lookup or read failure.
@@ -5493,22 +5493,22 @@ impl CodeServer {
             .and_then(|f| f(path))
     }
 
-    pub fn write_host_output(&self, is_stderr: bool, bytes: &[u8]) {
+    pub fn write_host_output(&self, is_stderr: bool, bytes: &[u8]) -> std::io::Result<()> {
         if let Some(w) = self
             .host_writer
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            w(is_stderr, bytes);
+            w(is_stderr, bytes)
         } else {
             use std::io::Write as _;
             if is_stderr {
-                let _ = std::io::stderr().write_all(bytes);
-                let _ = std::io::stderr().flush();
+                let mut err = std::io::stderr().lock();
+                err.write_all(bytes).and_then(|()| err.flush())
             } else {
-                let _ = std::io::stdout().write_all(bytes);
-                let _ = std::io::stdout().flush();
+                let mut out = std::io::stdout().lock();
+                out.write_all(bytes).and_then(|()| out.flush())
             }
         }
     }

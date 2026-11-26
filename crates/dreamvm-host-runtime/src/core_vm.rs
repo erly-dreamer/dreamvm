@@ -902,7 +902,9 @@ impl CoreVm {
             vm_context,
             tty_output: {
                 let cs = Arc::clone(&shared_cs);
-                Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
+                Arc::new(move |is_stderr, bytes: &[u8]| {
+                    let _ = cs.write_host_output(is_stderr, bytes);
+                })
             },
         });
         dir.set_subsystems(Some(
@@ -1045,7 +1047,9 @@ impl CoreVm {
             vm_context,
             tty_output: {
                 let cs = Arc::clone(&shared_cs);
-                Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
+                Arc::new(move |is_stderr, bytes: &[u8]| {
+                    let _ = cs.write_host_output(is_stderr, bytes);
+                })
             },
         });
         dir.set_subsystems(Some(
@@ -4769,6 +4773,7 @@ mod tests {
             let sink = Arc::clone(&captured);
             vm.set_host_writer(Arc::new(move |_is_stderr, bytes| {
                 sink.lock().unwrap().extend_from_slice(bytes);
+                Ok(())
             }));
 
             let halted = boot_erl_until_halt(
@@ -4824,6 +4829,7 @@ mod tests {
             let sink = Arc::clone(&captured);
             vm.set_host_writer(Arc::new(move |_is_stderr, bytes| {
                 sink.lock().unwrap().extend_from_slice(bytes);
+                Ok(())
             }));
 
             let halted =
@@ -4915,6 +4921,7 @@ mod tests {
         let sink = Arc::clone(&captured);
         vm.set_host_writer(Arc::new(move |_is_stderr, bytes| {
             sink.lock().unwrap().extend_from_slice(bytes);
+            Ok(())
         }));
 
         let code_expr = "defmodule MultiPar do \
@@ -4963,6 +4970,7 @@ mod tests {
         let sink = Arc::clone(&captured);
         vm.set_host_writer(Arc::new(move |_is_stderr, bytes| {
             sink.lock().unwrap().extend_from_slice(bytes);
+            Ok(())
         }));
 
         let halted = boot_erl_until_halt(

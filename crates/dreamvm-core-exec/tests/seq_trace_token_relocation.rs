@@ -74,30 +74,6 @@ fn compile(dir: &Path, src: &str, module: &str) {
     assert!(output.status.success(), "{output:?}");
 }
 
-fn otp(dir: &Path, eval: &str) -> String {
-    let output = output_bounded(
-        Command::new("mise")
-            .current_dir(CRATE_DIR)
-            .env("ERL_CRASH_DUMP", "/dev/null")
-            .args([
-                "exec",
-                "--",
-                "bash",
-                "-c",
-                "cd \"$1\" && exec erl +S 2 -noshell -pa . -eval \"$2\"",
-                "erl",
-            ])
-            .arg(dir)
-            .arg(eval),
-        Duration::from_secs(20),
-    );
-    assert!(
-        output.status.success(),
-        "the pinned OTP oracle must run the probe: {output:?}"
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
 #[test]
 fn seq_token_replacement_keeps_the_relocated_operand() {
     let dir = scratch();
