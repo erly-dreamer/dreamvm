@@ -40,7 +40,9 @@ pub const ETF_VERSION_MAGIC: u8 = 131;
 
 /// Maximum size of the input body supplied to a term decoder.
 pub const MAX_ETF_BYTES: usize = 256 * 1024 * 1024;
-/// Maximum aggregate number of child slots in open decode frames.
+/// Default for [`EtfDecodeOpts::max_containers`]: the outstanding child
+/// element positions across open decode frames (list tails included), not the
+/// total number of containers or allocated bytes.
 pub const MAX_ETF_CONTAINERS: usize = 16 * 1024 * 1024;
 /// Separate byte limit on a single big integer's wire magnitude.
 pub const MAX_BIGINT_BYTES: usize = 32 * 1024;
@@ -187,11 +189,21 @@ pub enum ExportEntries<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EtfDecodeOpts {
+    /// `binary_to_term/2` `safe`: atom resolution is read-only (an unknown
+    /// atom is `badarg`) where unsafe decoding may intern, and a pid, port,
+    /// or reference naming a node already interned keeps that identity while
+    /// an unknown remote node identity is `badarg` instead of interning it.
+    /// This option does
+    /// not gate `EXPORT_EXT` resolution; pass an [`ExportEntries`] policy
+    /// separately — without one these low-level entry points accept every
+    /// export.
     pub safe: bool,
     pub used: bool,
     /// Byte cap on the supplied term body. Individual tags have additional limits.
     pub max_bytes: usize,
-    /// Cap on the aggregate child slots in open frames, including list tails.
+    /// Cap on the outstanding child element positions across open frames
+    /// (list tails included) — not on the total number of containers or on
+    /// allocated bytes. Empty tuples and maps reserve no positions.
     pub max_containers: usize,
     /// Inside `LOCAL_EXT`: a `NIL` node names this VM (creation 0).
     pub local: bool,
@@ -1726,6 +1738,15 @@ pub type SharedLocalFunResolver = std::sync::Arc<dyn LocalFunEncoder + Send + Sy
 
 /// Encodes a term from `TurnRead<'_, '_>` or `&HeapMut<'_>` into ETF v131 bytes
 /// using an explicit work stack. A heap source can include spilled terms.
+///
+/// The supported round-trip domain is the decoder's: the encode side admits
+/// integer magnitudes up to the `LARGE_BIG_EXT` field width while decoding
+/// caps one magnitude at [`MAX_BIGINT_BYTES`], so a term past a decoder cap
+/// does not round-trip. Plain encoding resolves atoms and nodes read-only;
+/// distribution encoding (a cache attached through
+/// [`FragmentFramer::encode_dist_frames`]) interns node names into the atom
+/// table and claims cache slots, so it can mutate the supplied identity
+/// tables.
 pub fn encode_etf_v131(
     src: &impl RawWordSource,
     root: RawWord,
@@ -1999,7 +2020,6 @@ fn encode_term_body_with_cache(
                                 out.extend_from_slice(&len32.to_be_bytes());
                                 if let Some(exact) = slice.get(..byte_len) {
                                     out.extend_from_slice(exact);
-                                    note_iovec_payload(src, w, out.len() - byte_len, byte_len);
                                 }
                             } else {
                                 let byte_len = bin.bit_len.div_ceil(8);
@@ -2382,75 +2402,6 @@ pub struct IovecMark {
     pub source: RawWord,
 }
 
-/// Smallest payload `term_to_iovec` references rather than copies: OTP's
-/// `ERL_ONHEAP_BIN_LIMIT`, so only binaries that live off-heap qualify.
-const IOVEC_REFERENCE_MIN_BYTES: usize = 64;
-
-thread_local! {
-    static IOVEC_MARKS: core::cell::RefCell<Option<Vec<IovecMark>>> =
-        const { core::cell::RefCell::new(None) };
-}
-
-/// Runs `encode` and returns, with its result, the byte-aligned binary payloads
-/// it wrote that an iovec can reference (`term_to_iovec`). Outside this call the
-/// encoders record nothing.
-pub fn collect_iovec_marks<R>(encode: impl FnOnce() -> R) -> (R, Vec<IovecMark>) {
-    IOVEC_MARKS.with(|marks| *marks.borrow_mut() = Some(Vec::new()));
-    let result = encode();
-    let marks = IOVEC_MARKS
-        .with(|marks| marks.borrow_mut().take())
-        .unwrap_or_default();
-    (result, marks)
-}
-
-/// Moves every mark recorded so far by `delta` bytes, for an encoder that
-/// copies its buffer behind a longer prefix.
-pub fn shift_iovec_marks(delta: usize) {
-    IOVEC_MARKS.with(|marks| {
-        if let Some(marks) = marks.borrow_mut().as_mut() {
-            for mark in marks {
-                mark.start += delta;
-            }
-        }
-    });
-}
-
-/// The payloads recorded so far by the running collection.
-pub fn iovec_marks() -> Vec<IovecMark> {
-    IOVEC_MARKS.with(|marks| marks.borrow().clone().unwrap_or_default())
-}
-
-/// Records binary `word`'s payload, just written at `start..start + len`, when an
-/// iovec can reference it: a collection is running, the payload is larger than
-/// an on-heap binary and starts on a byte boundary of its off-heap backing.
-pub fn note_iovec_payload(src: &impl RawWordSource, word: RawWord, start: usize, len: usize) {
-    if len <= IOVEC_REFERENCE_MIN_BYTES {
-        return;
-    }
-    IOVEC_MARKS.with(|marks| {
-        let mut marks = marks.borrow_mut();
-        let Some(marks) = marks.as_mut() else { return };
-        let Some(tail) = src.read_tail(word, TAG_BOXED) else {
-            return;
-        };
-        let Some(hdr) = tail.first().map(|w| w.0) else {
-            return;
-        };
-        let aligned = match hdr & HDR_SUBTAG_MASK {
-            HDR_REFC_BIN => true,
-            HDR_SUB_BIN => RawWord::sub_bin_rem_bits(hdr).1 == 0,
-            _ => false,
-        };
-        if aligned {
-            marks.push(IovecMark {
-                start,
-                len,
-                source: word,
-            });
-        }
-    });
-}
-
 /// Writes this VM's node for a local pid, port or reference and returns the
 /// creation to follow it. A `local` encoding names the node `NIL` with creation
 /// 0 (`external.c` `INTERNAL_LOCAL_SYSNAME`).
@@ -2604,6 +2555,10 @@ pub fn decode_etf_v131_to_heap(
 
 /// [`decode_etf_v131_to_heap`] that resolves each `EXPORT_EXT` through `exports` and
 /// decodes each fun `local_funs` resolves as that local fun.
+///
+/// `exports` and `opts.safe` are separate controls: `safe` restricts atom
+/// resolution to existing atoms, while the `EXPORT_EXT` policy is whatever
+/// `exports` supplies — `None` accepts every export.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_etf_v131_to_heap_checked(
     bytes: &[u8],
@@ -2756,6 +2711,10 @@ pub fn decode_etf_v131_to_detached_checked(
 /// directly into `HeapMut<'_>`. Consumes the control term and, when requested,
 /// one payload term from the start of the body. Additional bytes are ignored.
 ///
+/// Every `attab` entry must be an atom id of `ctx.atoms`, as
+/// [`decode_dist_atom_cache_section`] builds it; a cache reference is trusted
+/// against that attachment without re-resolving a name.
+///
 /// A distribution decode makes a stub for each `EXPORT_EXT` through `exports`, as OTP's
 /// `dec_term` does for a decode that is not `safe`.
 pub fn decode_dist_body_to_heap(
@@ -2807,6 +2766,10 @@ pub fn decode_dist_body_to_heap(
 /// directly into a `SPACE_DETACHED` `DetachedEtfSlab`. Consumes the control term
 /// and, when requested, one payload term from the start of the body.
 /// Additional bytes are ignored.
+///
+/// Every `attab` entry must be an atom id of `ctx.atoms`, as
+/// [`decode_dist_atom_cache_section`] builds it; a cache reference is trusted
+/// against that attachment without re-resolving a name.
 ///
 /// A distribution decode makes a stub for each `EXPORT_EXT` through `exports`, as OTP's
 /// `dec_term` does for a decode that is not `safe`.
@@ -2889,9 +2852,15 @@ fn float_ext_value(text: &[u8]) -> Option<f64> {
     if at != text.len() {
         return None;
     }
-    let mut normalized = text.to_vec();
-    normalized[radix] = b'.';
-    let value: f64 = core::str::from_utf8(&normalized).ok()?.parse().ok()?;
+    // `f64::parse` only accepts `.` as the radix point; an already-ordinary
+    // text parses in place instead of copying.
+    let value: f64 = if text[radix] == b'.' {
+        core::str::from_utf8(text).ok()?.parse().ok()?
+    } else {
+        let mut normalized = text.to_vec();
+        normalized[radix] = b'.';
+        core::str::from_utf8(&normalized).ok()?.parse().ok()?
+    };
     value.is_finite().then_some(value)
 }
 
@@ -2900,17 +2869,22 @@ fn float_ext_value(text: &[u8]) -> Option<f64> {
 ///
 /// A local reference's are [`dreamvm_core_word::local_ref_numbers`]. A cold
 /// handle (a resource or magic reference) is the low 18 bits of its slot, then
-/// the rest of its slot above its kind, then its generation with bit 31 set. Its
-/// first number stays below `MAX_REFERENCE`, as every reference of this node's
-/// does, and varies from handle to handle as an OTP magic reference's does, which
-/// `phash2/1` hashes.
+/// the rest of its slot above its kind — whose spare bit 22 carries the
+/// generation's bit 31 — then its generation's low 31 bits with bit 31 set as
+/// the cold-handle marker, so a generation of `2^31` or above round-trips as
+/// its handle too. Its first number stays below `MAX_REFERENCE`, as every
+/// reference of this node's does, and varies from handle to handle as an OTP
+/// magic reference's does, which `phash2/1` hashes.
 pub fn local_ref_wire_numbers(hdr: u64, word1: u64) -> [u32; 3] {
     if hdr & HDR_SUBTAG_MASK == HDR_COLD_HANDLE {
         let slot = word1 as u32;
+        let generation = RawWord::header_payload(hdr) as u32;
         [
             slot & (dreamvm_core_word::MAX_REFERENCE - 1),
-            ((slot >> 18) << 8) | u32::from(HeaderWord(hdr).flags()),
-            0x8000_0000 | (RawWord::header_payload(hdr) as u32 & 0x7FFF_FFFF),
+            ((slot >> 18) << 8)
+                | u32::from(HeaderWord(hdr).flags())
+                | ((generation & 0x8000_0000) >> 9),
+            0x8000_0000 | (generation & 0x7FFF_FFFF),
         ]
     } else {
         dreamvm_core_word::local_ref_numbers(RawWord::header_payload(hdr) as u64, word1)
@@ -2928,8 +2902,9 @@ pub fn local_ref_wire_numbers(hdr: u64, word1: u64) -> [u32; 3] {
 /// makes an ordinary reference when the lookup fails (`erts_magic_ref_lookup_bin`
 /// in `dec_term`). A released or reused slot, or a decode without a table,
 /// yields a plain local reference from the same three numbers, so it still
-/// prints, compares, and re-encodes as before. References this VM creates leave
-/// bit 31 of the third number clear.
+/// prints, compares, and re-encodes as before. The generation's bit 31 travels
+/// in the second number's spare bit 22 ([`local_ref_wire_numbers`]); references
+/// this VM creates leave bit 31 of the third number clear.
 fn local_ref_words(
     numbers: [u32; 3],
     cold_table: Option<&SharedColdResourceTable>,
@@ -2937,18 +2912,19 @@ fn local_ref_words(
     let [n0, n1, n2] = numbers;
     let (payload, word1) = dreamvm_core_word::local_ref_from_numbers(numbers)?;
     let slot_idx = n0 | ((n1 >> 8) << 18);
+    let generation = (n2 & 0x7FFF_FFFF) | ((n1 & 0x0040_0000) << 9);
     if n2 & 0x8000_0000 != 0
-        && n1 >> 22 == 0
+        && n1 >> 23 == 0
         && let Some(kind) = ColdKind::from_u8(n1 as u8)
         && let Some(table) = cold_table
         && let Some(cold) = table.custody(ColdHandleId {
             slot_idx,
-            generation: n2 & 0x7FFF_FFFF,
+            generation,
             kind,
         })
     {
         return Some((
-            cold_handle_header(kind, n2 & 0x7FFF_FFFF),
+            cold_handle_header(kind, generation),
             RawWord(u64::from(slot_idx)),
             Some(cold),
         ));
@@ -3004,6 +2980,13 @@ trait DecodeArena: RawWordSource {
     /// Allocates a boxed object whose header and body are `words`.
     fn alloc_boxed_words(&mut self, words: &[RawWord]) -> RawWord;
     fn alloc_export_fun(&mut self, m_atom: u32, f_atom: u32, arity: u32) -> RawWord;
+    /// Allocates the wire form of a fun. A `NATIVE_FUN_WIRE_MAGIC` payload
+    /// carries `(module atom, arity)` metadata while its single free variable
+    /// is the captured custody reference that identifies the callable; that the
+    /// callable exists, is of the expected kind, and is owned here is verified
+    /// at invocation, so decoding an unresolvable one stays silent and dispatch
+    /// fails explicitly. The custody reference decodes like any cold-handle
+    /// reference and keeps that custody alive while the fun stays reachable.
     #[allow(clippy::too_many_arguments)]
     fn alloc_wire_fun(
         &mut self,
@@ -3374,6 +3357,12 @@ impl DecodeArena for HeapMutArena<'_, '_> {
     }
 }
 
+/// Decodes into a `DetachedEtfSlab`: a term's coordinate is its
+/// `SPACE_DETACHED` index into `slab.words`, and a decode-local binary is a
+/// `pending_bins` slot offset by the slab's existing bin count — in contrast
+/// to [`HeapMutArena`]'s young/overflow coordinates. Both arenas write the
+/// same semantic object layouts through the `RawWord` header helpers but keep
+/// their allocation owners and spill rules separate.
 struct DetachedSlabArena<'a> {
     slab: &'a mut DetachedEtfSlab,
     // Existing slabs hold these slots aside until a checked append succeeds.
@@ -3730,17 +3719,6 @@ enum DecodeFrame {
     },
 }
 
-fn lookup_atom_readonly(atoms: &AtomTable, name: &str) -> Option<u32> {
-    atoms.with_read_slice(|by_id| {
-        for (idx, s) in by_id.iter().enumerate().skip(1) {
-            if s == name {
-                return Some(idx as u32);
-            }
-        }
-        None
-    })
-}
-
 fn lookup_node_readonly(
     nodes: &NodeIdentityTable,
     node_name: &str,
@@ -3816,7 +3794,7 @@ fn resolve_wire_atom(
             let raw = r.read_slice(len)?;
             let s = validate_utf8_atom_str(raw)?;
             let atom_id = if safe {
-                lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
+                atoms.lookup(s).ok_or(EtfDecodeErr::BadArg)?
             } else {
                 atoms.try_intern(s).map_err(|_| EtfDecodeErr::SystemLimit)?
             };
@@ -3837,7 +3815,7 @@ fn resolve_wire_atom(
                 s.push(char::from(b));
             }
             let atom_id = if safe {
-                lookup_atom_readonly(atoms, &s).ok_or(EtfDecodeErr::BadArg)?
+                atoms.lookup(&s).ok_or(EtfDecodeErr::BadArg)?
             } else {
                 atoms
                     .try_intern(&s)
@@ -3933,11 +3911,20 @@ const ETF_DECODE_COPY_BYTES_PER_UNIT: u64 = 8;
 /// The slab's words live outside any process heap, so a collection while the
 /// decode is paused has nothing of it to trace. `exports` and `local_funs`
 /// are consulted afresh by each slice, against the code loaded at that
-/// moment; each fun `local_funs` resolves decodes as that local fun.
+/// moment; each fun `local_funs` resolves decodes as that local fun. The
+/// cursor carries only position, units, and container state: each call
+/// re-clamps `opts` (`max_bytes` to [`MAX_ETF_BYTES`], `max_containers` to
+/// [`MAX_ETF_CONTAINERS`]) and re-reads `ctx`'s identity owners, so a resume
+/// must pass the same options and identity owners the decode started with.
+///
+/// `units_limit` is an absolute ceiling on the cursor's cumulative units for
+/// this decode, not a per-slice allowance; a caller derives it from the
+/// cursor's current units plus its turn's budget and bills the difference.
 ///
 /// # Errors
 /// Returns [`EtfDecodeErr`] as [`decode_etf_v131_to_detached`] does; the slab
-/// then holds partial words and is discarded.
+/// then holds partial words and both it and the cursor must be discarded (read
+/// [`EtfDecodeCursor::units`] first if billing work spent, never resume from it).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_etf_body_slice_to_detached(
     body: &[u8],
@@ -4129,7 +4116,7 @@ fn decode_body_slice(
                 let raw = r.read_slice(len)?;
                 let s = validate_utf8_atom_str(raw)?;
                 let atom_id = if opts.safe {
-                    lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
+                    atoms.lookup(s).ok_or(EtfDecodeErr::BadArg)?
                 } else {
                     atoms.try_intern(s).map_err(|_| EtfDecodeErr::SystemLimit)?
                 };
@@ -4153,7 +4140,7 @@ fn decode_body_slice(
                     s.push(char::from(b));
                 }
                 let atom_id = if opts.safe {
-                    lookup_atom_readonly(atoms, &s).ok_or(EtfDecodeErr::BadArg)?
+                    atoms.lookup(&s).ok_or(EtfDecodeErr::BadArg)?
                 } else {
                     atoms
                         .try_intern(&s)
@@ -4329,6 +4316,10 @@ fn decode_body_slice(
                     Some(arena.alloc_boxed_words(encoded.as_words()))
                 } else {
                     // The local allocator also enforces OTP's first-word limit.
+                    // DREAM's local reference identity is the first three
+                    // declared words ([`local_ref_words`]); this VM never
+                    // produces a wider local identity, and one on the wire
+                    // decodes as that three-word reference.
                     let ref_w = arena.alloc_local_ref([ids[0], ids[1], ids[2]]);
                     Some(ref_w.ok_or(EtfDecodeErr::BadArg)?)
                 }
@@ -4360,6 +4351,11 @@ fn decode_body_slice(
                 }
             }
             TAG_NEW_FUN_EXT => {
+                // The size field is historical: pinned OTP skips it here and
+                // ignores it in its size pass for writer compatibility
+                // (`dec_term` / `decoded_size`, `external.c`). DREAM's writer
+                // patches it (`EncodeWork::PatchNewFunSize`); the reader only
+                // advances past it and validates the remaining fields.
                 let _size = r.read_u32_be()?;
                 let arity = r.read_u8()?;
                 let uniq: [u8; 16] = r
@@ -5183,7 +5179,7 @@ pub fn decode_dist_atom_cache_section(
             let raw = r.read_slice(atom_len)?;
             let s = validate_utf8_atom_str(raw)?;
             let atom_id = if safe {
-                lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
+                atoms.lookup(s).ok_or(EtfDecodeErr::BadArg)?
             } else {
                 atoms.try_intern(s).map_err(|_| EtfDecodeErr::SystemLimit)?
             };
@@ -5376,6 +5372,10 @@ impl FragmentFramer {
     }
 }
 
+/// One complete distribution message: the connection's atom cache attachment
+/// for its header and the message body that follows it. Every `attab` entry
+/// is an atom id of the decoding context's atom table, as
+/// [`decode_dist_atom_cache_section`] builds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletedDistFrame {
     pub attab: Vec<u32>,
@@ -5783,6 +5783,45 @@ mod wire_decode_tests {
     }
 
     #[test]
+    fn a_restored_high_bit_generation_round_trips_through_the_wire_numbers() {
+        let table = SharedColdResourceTable::new();
+        // A restored boot descriptor can carry bit 31 in its slot generation.
+        let id = ColdHandleId {
+            slot_idx: 0,
+            generation: 0x8000_0001,
+            kind: ColdKind::MagicRef,
+        };
+        let cold = table
+            .restore_boot_descriptor_at(
+                id,
+                &crate::cold_resources::BootColdDescriptor::MagicCounters { values: Vec::new() },
+            )
+            .unwrap();
+        let hdr = cold_handle_header(id.kind, id.generation);
+        let word1 = RawWord(u64::from(id.slot_idx));
+        let numbers = local_ref_wire_numbers(hdr.0, word1.0);
+        // Bit 31 of the generation travels in the second number's spare bit 22.
+        assert_eq!(
+            numbers,
+            [
+                0,
+                u32::from(ColdKind::MagicRef as u8) | 0x0040_0000,
+                0x8000_0000 | 1,
+            ]
+        );
+        let (decoded_hdr, slot, decoded) = local_ref_words(numbers, Some(&table)).unwrap();
+        assert_eq!(decoded_hdr, hdr);
+        assert_eq!(slot, word1);
+        assert!(decoded.is_some_and(|d| d.same_custody(&cold)));
+
+        // A low generation keeps the second number's carry bit clear, so its
+        // wire bytes are exactly what they were before the bit-31 carry.
+        let low = local_ref_wire_numbers(cold_handle_header(id.kind, 1).0, word1.0);
+        assert_eq!(low[1] & 0x0040_0000, 0);
+        assert_eq!(low[2], 0x8000_0000 | 1);
+    }
+
+    #[test]
     fn a_released_or_unresolved_cold_handle_decodes_to_a_plain_reference() {
         let table = SharedColdResourceTable::new();
         let id = table.alloc_resource(7u64).id();
@@ -6026,7 +6065,7 @@ mod wire_decode_tests {
             },
         );
         assert_eq!(result.err(), Some(EtfDecodeErr::SystemLimit));
-        assert_eq!(lookup_atom_readonly(&atoms, "new_field"), None);
+        assert_eq!(atoms.lookup("new_field"), None);
     }
 
     #[test]
