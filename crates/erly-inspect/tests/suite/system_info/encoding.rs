@@ -37,10 +37,16 @@ fn single_arg(env: &RpcEnvelope) -> &Term {
     }
 }
 
-/// Extract two args from a two-arg call list.
+/// Extract two args from a two-arg call list. The outer list must be
+/// proper: the OTP BIF callers these fixtures pin take proper argument
+/// lists, so an improper tail would change the wire shape under test.
 fn two_args(env: &RpcEnvelope) -> (&Term, &Term) {
     match &env.args {
-        Term::List { elements, .. } => {
+        Term::List { elements, tail } => {
+            assert!(
+                matches!(tail.as_ref(), Term::Nil),
+                "expected proper two-arg list with Nil tail, got {tail:?}"
+            );
             assert_eq!(elements.len(), 2, "expected two args");
             (&elements[0], &elements[1])
         }
@@ -1049,14 +1055,16 @@ fn nodes_filtered_multi_produces_list() {
     ]))
     .unwrap();
     let arg = single_arg(&env);
-    match arg {
-        Term::List { elements, .. } => {
-            assert_eq!(elements.len(), 2);
-            assert_eq!(elements[0], atom_term("visible"));
-            assert_eq!(elements[1], atom_term("hidden"));
+    // The whole inner filter term is pinned, terminator included: a
+    // nonempty tail would still be an atom list but not the OTP
+    // argument shape.
+    assert_eq!(
+        arg,
+        &Term::List {
+            elements: vec![atom_term("visible"), atom_term("hidden")],
+            tail: Box::new(Term::Nil),
         }
-        other => panic!("expected list, got {other:?}"),
-    }
+    );
 }
 
 #[test]
@@ -1113,14 +1121,15 @@ fn nodes_with_info_only_connection_id() {
         node_type: false,
     };
     let env = encode_nodes_with_info_call(&NodeFilter::Connected, &opts).unwrap();
-    let (_, opts_arg) = two_args(&env);
-    match opts_arg {
-        Term::Map(pairs) => {
-            assert_eq!(pairs.len(), 1);
-            assert!(matches!(&pairs[0].0, Term::Atom(a) if a.as_str() == "connection_id"));
-        }
-        other => panic!("expected Map opts, got {other:?}"),
-    }
+    let (filter_arg, opts_arg) = two_args(&env);
+    // The selector is part of the wire shape under test.
+    assert_eq!(filter_arg, &atom_term("connected"));
+    // Compare the exact sole option pair: a different key, a value
+    // other than `true`, or an extra entry must fail.
+    assert_eq!(
+        opts_arg,
+        &Term::Map(vec![(atom_term("connection_id"), atom_term("true"))])
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1182,25 +1191,46 @@ fn system_flag_max_heap_size_map_omits_unspecified_options() {
 
 #[test]
 fn system_flag_max_heap_size_map_encodes_all_options() {
-    let env = encode_system_flag_call(&SystemFlag::MaxHeapSize(MaxHeapSize::Options(
-        MaxHeapSizeOptions {
-            size: 3_000,
-            kill: Some(false),
-            error_logger: Some(true),
-            include_shared_binaries: Some(false),
-        },
-    )))
-    .unwrap();
-    let (_, val) = two_args(&env);
-    assert_eq!(
-        val,
-        &Term::Map(vec![
-            (atom_term("size"), Term::Integer(3_000)),
-            (atom_term("kill"), atom_term("false")),
-            (atom_term("error_logger"), atom_term("true")),
-            (atom_term("include_shared_binaries"), atom_term("false")),
-        ])
-    );
+    // Two exact-map cases with complementary presence and values so a
+    // swapped encoding of any two of the three boolean fields fails:
+    // the first separates include_shared_binaries from kill, the
+    // second separates error_logger from kill while omitting
+    // include_shared_binaries.
+    for (kill, error_logger, include_shared_binaries, expected) in [
+        (
+            Some(false),
+            Some(true),
+            Some(true),
+            vec![
+                (atom_term("size"), Term::Integer(3_000)),
+                (atom_term("kill"), atom_term("false")),
+                (atom_term("error_logger"), atom_term("true")),
+                (atom_term("include_shared_binaries"), atom_term("true")),
+            ],
+        ),
+        (
+            Some(true),
+            Some(false),
+            None,
+            vec![
+                (atom_term("size"), Term::Integer(3_000)),
+                (atom_term("kill"), atom_term("true")),
+                (atom_term("error_logger"), atom_term("false")),
+            ],
+        ),
+    ] {
+        let env = encode_system_flag_call(&SystemFlag::MaxHeapSize(MaxHeapSize::Options(
+            MaxHeapSizeOptions {
+                size: 3_000,
+                kill,
+                error_logger,
+                include_shared_binaries,
+            },
+        )))
+        .unwrap();
+        let (_, val) = two_args(&env);
+        assert_eq!(val, &Term::Map(expected));
+    }
 }
 
 #[test]

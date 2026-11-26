@@ -22,7 +22,7 @@
 // covered by the unit tests in `tests/encoding.rs`; proptest adds no value
 // for zero-argument encoders.
 
-use erly_etf::Term;
+use erly_etf::{Sign, Term};
 use erly_symbols::Atom;
 use proptest::prelude::*;
 
@@ -139,6 +139,34 @@ fn assert_single_atom_arg(env: &erly_inspect::system_info::RpcEnvelope, expected
     }
 }
 
+/// Assert that the encoded value term for a generated
+/// `non_neg_integer()` flag input is exact: `Integer` precisely when
+/// the value fits `i32`, otherwise a positive `BigInt` whose complete
+/// little-endian digit string reproduces the value. A signed carrier
+/// wrapping a wide value, a negative sign, or a stray high digit must
+/// fail, not just a matching low-32 window.
+fn assert_nonneg_integer_flag_value(term: &Term, n: u32) {
+    let fits_i32 = i32::try_from(n).is_ok();
+    match term {
+        Term::Integer(i) => {
+            assert!(
+                fits_i32,
+                "value {n} above i32::MAX must encode as BigInt, got Integer"
+            );
+            assert_eq!(*i as u64, u64::from(n));
+        }
+        Term::BigInt(b) => {
+            assert!(
+                !fits_i32,
+                "value {n} within i32 must encode as Integer, got BigInt"
+            );
+            assert_eq!(b.sign, Sign::Positive);
+            assert_eq!(b.digits, n.to_le_bytes().to_vec());
+        }
+        other => panic!("unexpected value term: {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Round-trip / structural property tests
 // ---------------------------------------------------------------------------
@@ -243,21 +271,7 @@ proptest! {
             other => panic!("expected two-element args, got {other:?}"),
         };
         assert_eq!(elements[0], Term::Atom(Atom::known("backtrace_depth")));
-        // value must encode as Integer (fits i32) or BigInt (> i32::MAX)
-        match &elements[1] {
-            Term::Integer(i) => {
-                prop_assert_eq!(*i as u32, n);
-            }
-            Term::BigInt(b) => {
-                // Reconstruct u32 from little-endian digits.
-                let mut val: u64 = 0;
-                for (i, &byte) in b.digits.iter().enumerate() {
-                    val |= u64::from(byte) << (i * 8);
-                }
-                prop_assert_eq!(val as u32, n);
-            }
-            other => panic!("unexpected value term: {other:?}"),
-        }
+        assert_nonneg_integer_flag_value(&elements[1], n);
     }
 
     /// `encode_system_flag_call` structural check for FullsweepAfter: same
@@ -276,18 +290,6 @@ proptest! {
             other => panic!("expected two-element args, got {other:?}"),
         };
         assert_eq!(elements[0], Term::Atom(Atom::known("fullsweep_after")));
-        match &elements[1] {
-            Term::Integer(i) => {
-                prop_assert_eq!(*i as u32, n);
-            }
-            Term::BigInt(b) => {
-                let mut val: u64 = 0;
-                for (i, &byte) in b.digits.iter().enumerate() {
-                    val |= u64::from(byte) << (i * 8);
-                }
-                prop_assert_eq!(val as u32, n);
-            }
-            other => panic!("unexpected value term: {other:?}"),
-        }
+        assert_nonneg_integer_flag_value(&elements[1], n);
     }
 }

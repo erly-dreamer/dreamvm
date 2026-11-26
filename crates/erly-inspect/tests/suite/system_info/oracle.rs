@@ -29,9 +29,56 @@ struct Entry {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The frozen capture's exact scenario roster: every `(bif, call_arg)`
+/// pair the pinned run produced, in file order. Asserting the whole
+/// sequence keeps an omitted, repeated, or substituted scenario from
+/// escaping validation because its row passes alone.
+const EXPECTED_SCENARIOS: [(&str, &str); 30] = [
+    ("system_info", "otp_release"),
+    ("system_info", "schedulers"),
+    ("system_info", "compat_rel"),
+    ("system_info", "os_type"),
+    ("system_info", "os_version"),
+    ("system_info", "endian"),
+    ("system_info", "break_ignored"),
+    ("system_info", "creation"),
+    ("system_info", "smp_support"),
+    ("system_info", "ets_realloc_moves"),
+    ("system_info", "ets_always_compress"),
+    ("system_info", "snifs"),
+    ("system_info", "sequential_tracer"),
+    ("system_info", "emu_flavor"),
+    ("system_info", "build_type"),
+    ("system_info", "logical_processors"),
+    ("system_info", "time_offset"),
+    ("system_info", "time_warp_mode"),
+    ("system_info", "heap_sizes"),
+    ("system_info", "heap_type"),
+    ("system_info", "multi_scheduling"),
+    ("system_info", "dynamic_trace"),
+    ("statistics", "run_queue"),
+    ("statistics", "reductions"),
+    ("statistics", "garbage_collection"),
+    ("statistics", "io"),
+    ("statistics", "run_queue_lengths"),
+    ("memory", "-"),
+    ("memory_one", "total"),
+    ("nodes", "-"),
+];
+
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
     assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
+    let roster: Vec<(&str, &str)> = parsed
+        .entry
+        .iter()
+        .map(|e| (e.bif.as_str(), e.call_arg.as_str()))
+        .collect();
+    assert_eq!(
+        roster.as_slice(),
+        EXPECTED_SCENARIOS.as_slice(),
+        "oracle scenario roster drifted from the pinned capture"
+    );
     parsed.entry
 }
 
@@ -522,6 +569,17 @@ fn assert_memory(entry: &Entry, reply: Term) {
         "{}: memory processes must be > 0, got {processes}",
         entry.description
     );
+    let processes_used = snap.processes_used.unwrap_or_else(|| {
+        panic!(
+            "{}: memory snapshot missing `processes_used`",
+            entry.description
+        )
+    });
+    assert!(
+        processes_used > 0,
+        "{}: memory processes_used must be > 0, got {processes_used}",
+        entry.description
+    );
     let system = snap
         .system
         .unwrap_or_else(|| panic!("{}: memory snapshot missing `system`", entry.description));
@@ -536,6 +594,14 @@ fn assert_memory(entry: &Entry, reply: Term) {
     assert!(
         atom > 0,
         "{}: memory atom must be > 0, got {atom}",
+        entry.description
+    );
+    let atom_used = snap
+        .atom_used
+        .unwrap_or_else(|| panic!("{}: memory snapshot missing `atom_used`", entry.description));
+    assert!(
+        atom_used > 0,
+        "{}: memory atom_used must be > 0, got {atom_used}",
         entry.description
     );
     let binary = snap
