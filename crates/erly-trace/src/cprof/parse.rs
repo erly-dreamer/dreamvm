@@ -54,6 +54,20 @@ fn parse_analyse_01(mut elements: Vec<Term>) -> Result<CprofAnalysis, CprofError
     let total_call_count = extract_count(count_term, "total_call_count")?;
     let modules = parse_module_list(list_term)?;
 
+    // OTP computes AllCallCount by summing the published module counts
+    // (cprof.erl:332-336), so a contradicting total is not stock output.
+    let module_sum = modules
+        .iter()
+        .map(|m| m.mod_call_count)
+        .fold(0u64, u64::saturating_add);
+    if module_sum != total_call_count {
+        return Err(CprofError::InvalidShape {
+            detail: format!(
+                "total_call_count {total_call_count} does not match the sum of module counts {module_sum}"
+            ),
+        });
+    }
+
     Ok(CprofAnalysis {
         total_call_count,
         modules,
@@ -74,11 +88,7 @@ fn parse_analyse_2(mut elements: Vec<Term>) -> Result<CprofAnalysis, CprofError>
     let mod_call_count = extract_count(count_term, "mod_call_count")?;
     let functions = parse_func_list(func_list_term)?;
 
-    let cprof_module = CprofModule {
-        module,
-        mod_call_count,
-        functions,
-    };
+    let cprof_module = build_module(module, mod_call_count, functions)?;
 
     Ok(CprofAnalysis {
         total_call_count: mod_call_count,
@@ -123,6 +133,51 @@ fn parse_module_entry(mut term: Term) -> Result<CprofModule, CprofError> {
     let module = extract_atom(mod_term, "module")?;
     let mod_call_count = extract_count(count_term, "mod_call_count")?;
     let functions = parse_func_list(func_list_term)?;
+
+    let cprof_module = build_module(module, mod_call_count, functions)?;
+    Ok(cprof_module)
+}
+
+/// Assemble a [`CprofModule`] once the raw fields are decoded, checking the
+/// two invariants OTP's producer guarantees (cprof.erl:373-383):
+///
+/// - every function MFA is built from the enclosing module atom, so a
+///   function row attributed to a different module is not stock output;
+/// - `mod_call_count` sums every function in the module before the
+///   `Limit` filter, so it is never below the retained sum.
+///
+/// Both checks run once here at the decode boundary; the model and
+/// [`CprofModule::hidden_call_count`] trust them afterwards.
+fn build_module(
+    module: Atom,
+    mod_call_count: u64,
+    functions: Vec<CprofFunction>,
+) -> Result<CprofModule, CprofError> {
+    for f in &functions {
+        if f.mfa.module != module {
+            return Err(CprofError::InvalidShape {
+                detail: format!(
+                    "function {}/{} is attributed to module {} but appeared under module entry {}",
+                    f.mfa.module.as_str(),
+                    f.mfa.function.as_str(),
+                    f.mfa.module.as_str(),
+                    module.as_str()
+                ),
+            });
+        }
+    }
+
+    let visible = functions
+        .iter()
+        .map(|f| f.call_count)
+        .fold(0u64, u64::saturating_add);
+    if visible > mod_call_count {
+        return Err(CprofError::InvalidShape {
+            detail: format!(
+                "mod_call_count {mod_call_count} is below the sum of retained function counts {visible}"
+            ),
+        });
+    }
 
     Ok(CprofModule {
         module,

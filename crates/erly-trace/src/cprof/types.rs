@@ -58,13 +58,18 @@ impl CprofModule {
     /// when no filtering occurred (i.e. when `Limit = 0` or all functions
     /// survived the filter).
     ///
-    /// `saturating_sub` rather than `-`: OTP guarantees
-    /// `mod_call_count >= sum(functions[*].call_count)` because `mod_call_count`
-    /// is the total over every function in the module. The subtraction is safe on
-    /// any analysis produced by OTP; saturation defends against fabricated
-    /// `CprofAnalysis::new()` data where the invariant might not hold.
+    /// OTP guarantees `mod_call_count >= sum(functions[*].call_count)` because
+    /// `mod_call_count` is the total over every function in the module
+    /// (cprof.erl `analyse/2` sums before the `Limit` filter), and the parser
+    /// rejects terms that violate it. Saturation defends against fabricated
+    /// [`CprofAnalysis::new()`] data where the invariant might not hold: the
+    /// visible sum and the subtraction both saturate instead of overflowing.
     pub fn hidden_call_count(&self) -> u64 {
-        let visible: u64 = self.functions.iter().map(|f| f.call_count).sum();
+        let visible = self
+            .functions
+            .iter()
+            .map(|f| f.call_count)
+            .fold(0u64, u64::saturating_add);
         self.mod_call_count.saturating_sub(visible)
     }
 }

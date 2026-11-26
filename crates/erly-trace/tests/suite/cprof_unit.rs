@@ -161,9 +161,14 @@ fn bigint_u64(n: u64) -> Term {
 
 #[test]
 fn bigint_count_accepted() {
-    // Use a count > u32::MAX to exercise the BigInt path.
+    // Use a count > u32::MAX to exercise the BigInt path. OTP computes the
+    // aggregate from the published module counts (cprof.erl:332-336), so
+    // the synthetic reply carries a module row whose count equals the total.
     let large: u64 = u32::MAX as u64 + 1;
-    let term = tuple(vec![bigint_u64(large), nil()]);
+    let term = tuple(vec![
+        bigint_u64(large),
+        list(vec![tuple(vec![atom("mymod"), bigint_u64(large), nil()])]),
+    ]);
     let analysis = parse_term(term).unwrap();
     assert_eq!(analysis.total_call_count(), large);
 }
@@ -424,7 +429,13 @@ fn mfa_module_not_atom_rejected() {
 
 #[test]
 fn integer_i32_non_negative_accepted() {
-    let term = tuple(vec![integer(1000), nil()]);
+    // OTP computes the aggregate from the published module counts
+    // (cprof.erl:332-336), so the synthetic reply carries a module row
+    // whose count equals the total.
+    let term = tuple(vec![
+        integer(1000),
+        list(vec![tuple(vec![atom("mymod"), integer(1000), nil()])]),
+    ]);
     let analysis = parse_term(term).unwrap();
     assert_eq!(analysis.total_call_count(), 1000);
 }
@@ -545,4 +556,107 @@ fn analysis_new_with_empty_modules_is_legal() {
     let analysis = CprofAnalysis::new(0, vec![]);
     assert_eq!(analysis.total_call_count(), 0);
     assert!(analysis.modules().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Decoder-side consistency: OTP cprof.erl invariants (cprof.erl:332-336,
+// 373-383) are checked once at the boundary, so the model can trust them.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn aggregate_total_mismatch_is_rejected() {
+    // OTP computes AllCallCount by summing the published module counts, so
+    // a total that contradicts the rows is not stock output.
+    let mods = vec![
+        mod_entry("lists", 100, vec![func_entry("lists", "foldl", 3, 100)]),
+        mod_entry("mymod", 5, vec![func_entry("mymod", "go", 0, 5)]),
+    ];
+    let term = analyse_01(200, mods);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidShape { .. }),
+        "expected InvalidShape for contradictory aggregate total, got {err:?}"
+    );
+}
+
+#[test]
+fn cross_module_function_row_is_rejected() {
+    // OTP builds every MFA from the enclosing module atom, so a function
+    // row attributed to a different module is not stock output.
+    let funcs = vec![func_entry("other_mod", "do_it", 1, 42)];
+    let term = analyse_01(42, vec![mod_entry("mymod", 42, funcs)]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidShape { .. }),
+        "expected InvalidShape for cross-module function row, got {err:?}"
+    );
+}
+
+#[test]
+fn cross_module_function_row_rejected_in_single_module_form() {
+    let funcs = vec![func_entry("other_mod", "do_it", 1, 42)];
+    let term = tuple(vec![atom("mymod"), small(42), list(funcs)]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidShape { .. }),
+        "expected InvalidShape for cross-module function row, got {err:?}"
+    );
+}
+
+#[test]
+fn module_count_below_visible_sum_is_rejected() {
+    // OTP's ModCallCount covers every function in the module (including
+    // Limit-filtered ones), so it can never be below the retained sum.
+    let funcs = vec![func_entry("mymod", "do_it", 1, 20)];
+    let term = analyse_01(20, vec![mod_entry("mymod", 10, funcs)]);
+    let err = parse_term(term).unwrap_err();
+    assert!(
+        matches!(err, CprofError::InvalidShape { .. }),
+        "expected InvalidShape for mod_call_count below the visible sum, got {err:?}"
+    );
+}
+
+#[test]
+fn module_count_above_visible_sum_is_accepted() {
+    // Limit filtering legitimately hides functions from the retained list
+    // while their counts stay inside ModCallCount (cprof.erl doc).
+    let funcs = vec![func_entry("mymod", "kept", 0, 20)];
+    let term = analyse_01(30, vec![mod_entry("mymod", 30, funcs)]);
+    let analysis = parse_term(term).unwrap();
+    assert_eq!(analysis.modules()[0].hidden_call_count(), 10);
+}
+
+// ---------------------------------------------------------------------------
+// hidden_call_count: width-safe accumulation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hidden_call_count_sums_without_overflow_panic() {
+    // Two individually representable counts whose sum exceeds u64::MAX
+    // must saturate instead of panicking (or wrapping in release).
+    let big = u64::MAX;
+    let m = CprofModule {
+        module: Atom::from_utf8(b"mymod".as_slice()).unwrap(),
+        mod_call_count: big,
+        functions: vec![
+            CprofFunction {
+                mfa: Mfa {
+                    module: Atom::from_utf8(b"mymod".as_slice()).unwrap(),
+                    function: Atom::from_utf8(b"foo".as_slice()).unwrap(),
+                    arity: 0,
+                },
+                call_count: big,
+            },
+            CprofFunction {
+                mfa: Mfa {
+                    module: Atom::from_utf8(b"mymod".as_slice()).unwrap(),
+                    function: Atom::from_utf8(b"bar".as_slice()).unwrap(),
+                    arity: 1,
+                },
+                call_count: big,
+            },
+        ],
+    };
+    // The visible sum saturates at u64::MAX, so hidden saturates to 0.
+    assert_eq!(m.hidden_call_count(), 0);
 }
