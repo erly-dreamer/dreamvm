@@ -38,7 +38,9 @@ pub enum HubRole {
 /// [`TopologyPolicy::FullMesh`] is the permanent default and preserves 100% stock
 /// OTP `29.1.2` full-mesh semantics. [`TopologyPolicy::HubTier`] bounds edge socket
 /// fan-out to `K` Core arbiters while preserving per-`(sender_pid, dst_node)` causal FIFO
-/// across deterministic 2-hop `Worker -> Core -> Worker` relays.
+/// across deterministic 2-hop `Worker -> Core -> Worker` relays. That FIFO holds while
+/// a `Worker`'s connected `Core` set is stable; uplink churn can re-route a pair to a
+/// different relay, and ordering across such transitions is not promised.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TopologyPolicy {
     /// Standard OTP full-mesh connectivity (`N * (N - 1) / 2` sockets on demand).
@@ -50,7 +52,9 @@ pub enum TopologyPolicy {
         role: HubRole,
         /// Declared `Core` arbiter node names.
         core_nodes: Vec<NodeName>,
-        /// Maximum number of persistent `Core` uplinks maintained by a `Worker` (`>= 1`).
+        /// Maximum number of persistent `Core` uplinks maintained by a `Worker`.
+        /// Constructors normalize values below `1` to `1`, and uplink selection
+        /// clamps again, so a raw value below `1` behaves as `1`.
         worker_fanout_k: usize,
     },
 }
@@ -180,7 +184,10 @@ pub fn select_hub_relay<'a>(
 pub struct HubRoutedEnvelope<'a> {
     /// Remaining relay hops, from zero through [`MAX_HUB_ROUTE_TTL`].
     pub ttl: u8,
-    /// Authenticated originating node name (`"name@host"`).
+    /// Originating node name (`"name@host"`) as declared on the wire. Decoding
+    /// validates only its extent and UTF-8; the receiving connection
+    /// authenticates it against its physical peer or topology policy before
+    /// trusting it.
     pub src_node: &'a str,
     /// Originating node incarnation `creation` (`1..`).
     pub src_creation: u32,

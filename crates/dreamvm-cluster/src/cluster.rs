@@ -588,7 +588,9 @@ impl LocalCluster {
     ///
     /// # Panics
     ///
-    /// Panics only if called after cluster consumption.
+    /// Panics only if the cluster has no EPMD lease, which cannot occur on a
+    /// live cluster: startup publishes the lease before the cluster is
+    /// returned, and only the consuming stop paths or `Drop` release it.
     #[must_use]
     pub fn epmd_address(&self) -> SocketAddr {
         self.epmd
@@ -601,7 +603,9 @@ impl LocalCluster {
     ///
     /// # Panics
     ///
-    /// Panics only if called after cluster consumption.
+    /// Panics only if the cluster has no EPMD lease, which cannot occur on a
+    /// live cluster: startup publishes the lease before the cluster is
+    /// returned, and only the consuming stop paths or `Drop` release it.
     #[must_use]
     pub fn epmd_ownership(&self) -> EpmdOwnership {
         self.epmd

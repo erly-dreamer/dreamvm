@@ -52,8 +52,8 @@
 //!   (with feature `tls`, enabled by default): PEM certificate loading, mutual
 //!   and server-auth TLS, and X.509 CN/SAN node-name pinning.
 //! - `quic_bridge`, `NodeQuicConfig`, and `QuicTransportTuning` (with feature
-//!   `quic`): multi-stream QUIC distribution (`64` causal actor lanes plus
-//!   ephemeral bulk streams).
+//!   `quic`): multi-stream QUIC distribution (default `64` causal actor lanes,
+//!   tunable through `QuicTransportTuning`, plus ephemeral bulk streams).
 //! - `CoreClusterReload` / `ClusterReload` (with feature `beam-reload`):
 //!   sans-I/O two-phase-commit state machine and ETF v131 wire codec for
 //!   coordinated cross-node `.beam` hot reloads.
