@@ -14,8 +14,24 @@ use dreamvm_core_word::{
 
 use crate::region::{HeapErr, HeapMut, TurnRead};
 
-/// Upper bound on allocated `BigInt` limb count (~128 MiB) matching OTP `system_limit`.
-const MAX_BIGINT_LIMBS: usize = 1 << 24;
+// OTP's BIG_ARITY_MAX (erl_term.h) bounds normalized arithmetic results in
+// native digits. DREAM stores 64-bit limbs even on a 32-bit target.
+const MAX_BIGINT_BITS: usize = if cfg!(target_pointer_width = "64") {
+    65_535 * 64
+} else {
+    131_071 * 32
+};
+const MAX_BIGINT_LIMBS: usize = MAX_BIGINT_BITS.div_ceil(64);
+
+fn check_magnitude_size(len: usize, high: u64) -> Result<(), HeapErr> {
+    if len > MAX_BIGINT_LIMBS
+        || (len == MAX_BIGINT_LIMBS
+            && (high.leading_zeros() as usize) < MAX_BIGINT_LIMBS * 64 - MAX_BIGINT_BITS)
+    {
+        return Err(HeapErr::SystemLimit);
+    }
+    Ok(())
+}
 
 /// Zero-copy read view of an `HDR_BIG_INT` object (`[header, limb_0..limb_{n-1}]`).
 #[derive(Clone, Copy, Debug)]
@@ -30,6 +46,11 @@ impl<'a> BigIntView<'a> {
         self.raw_limbs.len()
     }
 
+    /// Returns the limb at the zero-based index, least significant first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx >= self.limb_count()`.
     #[inline(always)]
     pub fn limb(&self, idx: usize) -> u64 {
         self.raw_limbs[idx].0
@@ -70,15 +91,16 @@ pub fn read_bigint_view<'a, 'turn>(
         return None;
     }
     let idx = (w >> 5) as usize;
-    let tail = read.space_slice(w).get(idx..)?;
+    view_bigint_tail(read.space_slice(w).get(idx..)?)
+}
+
+#[inline(always)]
+fn view_bigint_tail(tail: &[RawWord]) -> Option<BigIntView<'_>> {
     let hdr = tail.first()?.0;
     if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
         return None;
     }
     let limb_count = RawWord::header_payload(hdr);
-    if limb_count == 0 {
-        return None;
-    }
     let limbs = tail.get(1..1 + limb_count)?;
     if limbs.last()?.0 == 0 {
         return None;
@@ -164,43 +186,25 @@ fn read_int_in_heap<'h>(heap: &'h HeapMut<'_>, raw: RawWord) -> Result<IntSource
             mag: v.unsigned_abs(),
         });
     }
-    let Some(tail) = heap.object_tail(raw, TAG_BOXED) else {
-        return Err(HeapErr::BadArg);
-    };
-    let Some(&hdr_w) = tail.first() else {
-        return Err(HeapErr::BadArg);
-    };
-    let hdr = hdr_w.0;
-    if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
-        return Err(HeapErr::BadArg);
-    }
-    let limb_count = RawWord::header_payload(hdr);
-    if limb_count == 0 {
-        return Err(HeapErr::BadArg);
-    }
-    let Some(limbs) = tail.get(1..1 + limb_count) else {
-        return Err(HeapErr::BadArg);
-    };
-    if limbs.last().is_none_or(|w| w.0 == 0) {
-        return Err(HeapErr::BadArg);
-    }
+    let view = heap
+        .object_tail(raw, TAG_BOXED)
+        .and_then(view_bigint_tail)
+        .ok_or(HeapErr::BadArg)?;
     Ok(IntSource::Big {
-        neg: RawWord::big_int_is_negative(hdr),
-        limbs,
+        neg: view.is_negative,
+        limbs: view.raw_limbs,
     })
 }
 
 /// Allocates a canonical integer (`RawWord::small` if within `i61`, otherwise `HDR_BIG_INT`).
+/// Fallible producers must establish their magnitude limit before calling this constructor.
 #[inline]
 pub fn from_sign_and_limbs(heap: &mut HeapMut<'_>, is_negative: bool, limbs: &[u64]) -> RawWord {
-    let mut len = limbs.len();
-    while len > 0 && limbs[len - 1] == 0 {
-        len -= 1;
-    }
+    let trimmed = trim_u64(limbs);
+    let len = trimmed.len();
     if len == 0 {
         return RawWord::small(0);
     }
-    let trimmed = &limbs[..len];
     if len == 1 {
         let mag = trimmed[0];
         if !is_negative && mag <= SMALL_MAX as u64 {
@@ -211,6 +215,16 @@ pub fn from_sign_and_limbs(heap: &mut HeapMut<'_>, is_negative: bool, limbs: &[u
         }
     }
     alloc_bigint_raw(heap, is_negative, trimmed)
+}
+
+fn box_arithmetic_result(
+    heap: &mut HeapMut<'_>,
+    neg: bool,
+    limbs: &[u64],
+) -> Result<RawWord, HeapErr> {
+    let limbs = trim_u64(limbs);
+    check_magnitude_size(limbs.len(), limbs.last().copied().unwrap_or(0))?;
+    Ok(from_sign_and_limbs(heap, neg, limbs))
 }
 
 #[inline(always)]
@@ -448,8 +462,7 @@ fn add_signed_sources(
     }
 }
 
-/// Packs `Result<RawWord, HeapErr>` into a single `u64` register (`rax`) via `ERR_SENTINEL_TAG`
-/// (`0x7D`), matching `BifRet<'call>` so cold slow-path calls never spill a `Result` `sret` slot.
+/// Packs a cold bigint result into a scalar, using the BIF error sentinel tag.
 #[inline(always)]
 const fn pack_sentinel_res(res: Result<RawWord, HeapErr>) -> u64 {
     match res {
@@ -462,10 +475,10 @@ const fn pack_sentinel_res(res: Result<RawWord, HeapErr>) -> u64 {
 const fn unpack_sentinel_res(raw: u64) -> Result<RawWord, HeapErr> {
     if (raw & 0xFF) == ERR_SENTINEL_TAG {
         let err = match ((raw >> 8) & 0xFF) as u8 {
-            2 => HeapErr::BadArity,
-            3 => HeapErr::BadMap,
-            4 => HeapErr::BadKey,
-            5 => HeapErr::SystemLimit,
+            code if code == HeapErr::BadArity as u8 => HeapErr::BadArity,
+            code if code == HeapErr::BadMap as u8 => HeapErr::BadMap,
+            code if code == HeapErr::BadKey as u8 => HeapErr::BadKey,
+            code if code == HeapErr::SystemLimit as u8 => HeapErr::SystemLimit,
             _ => HeapErr::BadArg,
         };
         Err(err)
@@ -487,7 +500,7 @@ pub fn bigint_add(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawW
     unpack_sentinel_res(bigint_add_slow(heap, a, b))
 }
 
-/// Exported `--emit=asm` verification seam returning `BifRet`-compatible `u64` in `rax` (`0` `sret`).
+/// Exposes the scalar addition path for inspection with `--emit=asm`.
 #[inline(never)]
 pub fn bigint_add_probe(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
     if ((a.0 | b.0) & TAG_MASK) == 0 {
@@ -512,10 +525,7 @@ fn bigint_add_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
             let sb = read_int_in_heap(heap, b)?;
             add_signed_sources(sa.is_negative(), sa, sb.is_negative(), sb)
         };
-        if limbs.len() > MAX_BIGINT_LIMBS {
-            return Err(HeapErr::SystemLimit);
-        }
-        Ok(from_sign_and_limbs(heap, neg, &limbs))
+        box_arithmetic_result(heap, neg, &limbs)
     })())
 }
 
@@ -544,10 +554,7 @@ fn bigint_sub_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
             let sb = read_int_in_heap(heap, b)?;
             add_signed_sources(sa.is_negative(), sa, !sb.is_negative(), sb)
         };
-        if limbs.len() > MAX_BIGINT_LIMBS {
-            return Err(HeapErr::SystemLimit);
-        }
-        Ok(from_sign_and_limbs(heap, neg, &limbs))
+        box_arithmetic_result(heap, neg, &limbs)
     })())
 }
 
@@ -573,7 +580,7 @@ fn bigint_neg_slow(heap: &mut HeapMut<'_>, a: RawWord) -> u64 {
         }
         let sa = read_int_in_heap(heap, a)?;
         let limbs = sa.to_vec();
-        Ok(from_sign_and_limbs(heap, !sa.is_negative(), &limbs))
+        box_arithmetic_result(heap, !sa.is_negative(), &limbs)
     })())
 }
 
@@ -602,7 +609,7 @@ fn bigint_abs_slow(heap: &mut HeapMut<'_>, a: RawWord) -> u64 {
             return Ok(a);
         }
         let limbs = sa.to_vec();
-        Ok(from_sign_and_limbs(heap, false, &limbs))
+        box_arithmetic_result(heap, false, &limbs)
     })())
 }
 
@@ -621,18 +628,19 @@ pub fn bigint_mul(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawW
     unpack_sentinel_res(bigint_mul_slow(heap, a, b))
 }
 
-/// Threshold (in `u64` limbs of the shorter operand) above which `bigint_mul` switches from
-/// slice schoolbook multiplication to zero-churn thread-local Karatsuba multiplication (`N2`).
+/// The shortest operand length eligible for Karatsuba multiplication.
 const KARATSUBA_THRESHOLD: usize = 32;
 
-/// Upper bound (`262,144` `u64`s = `2 MiB`) on idle capacity kept in the thread-local
-/// Karatsuba workspace so one oversized bignum never pins RAM indefinitely.
+/// Maximum idle capacity (`2 MiB`) retained in thread-local scratch after a
+/// normal return.
 const MAX_RETAINED_KARATSUBA_SCRATCH_WORDS: usize = 262_144;
 
 thread_local! {
     static KARATSUBA_WORKSPACE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
+// A warmed workspace can be reused without allocation. Growth and reentrant
+// calls may allocate.
 fn with_karatsuba_workspace<R>(need: usize, f: impl FnOnce(&mut [u64]) -> R) -> R {
     KARATSUBA_WORKSPACE.with(|cell| {
         if let Ok(mut buf) = cell.try_borrow_mut() {
@@ -668,12 +676,12 @@ fn bigint_mul_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
             }
             (sa.is_negative() ^ sb.is_negative(), sa.len(), sb.len())
         };
-        if alen.saturating_add(blen) > MAX_BIGINT_LIMBS {
+        if alen.saturating_add(blen) > MAX_BIGINT_LIMBS + 1 {
             return Err(HeapErr::SystemLimit);
         }
 
         // Dedicated 1-limb scalar fast path (`BigInt * Small` / `BigInt * 1-limb BigInt`):
-        // writes directly into `heap.young` (or `heap.overflow`) with zero `Vec<u64>` allocations.
+        // writes directly into Young when it has headroom.
         if blen == 1 {
             let scalar = read_int_in_heap(heap, b)?.limb(0);
             return mul_bigint_by_u64_in_place(heap, neg, a, alen, scalar);
@@ -692,6 +700,7 @@ fn bigint_mul_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
         // Direct in-place `heap.young` schoolbook fast path (`2..KARATSUBA_THRESHOLD` limbs):
         // zero `Vec<u64>` allocations and zero thread-local borrows!
         if short_len < KARATSUBA_THRESHOLD
+            && long_len + short_len < MAX_BIGINT_LIMBS
             && let Some(res) =
                 try_mul_schoolbook_in_young(heap, neg, long_raw, long_len, short_raw, short_len)
         {
@@ -700,7 +709,7 @@ fn bigint_mul_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
 
         let scratch_len = mul_scratch_words(long_len, short_len);
         let total_ws = long_len + short_len + (long_len + short_len) + scratch_len;
-        Ok(with_karatsuba_workspace(total_ws, |ws| {
+        with_karatsuba_workspace(total_ws, |ws| {
             let (a_buf, r1) = ws.split_at_mut(long_len);
             let (b_buf, r2) = r1.split_at_mut(short_len);
             let (prod_buf, scratch) = r2.split_at_mut(long_len + short_len);
@@ -711,8 +720,8 @@ fn bigint_mul_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
                 copy_int_source_to_u64(ss, b_buf);
             }
             mul_limbs_into(prod_buf, a_buf, b_buf, scratch);
-            from_sign_and_limbs(heap, neg, prod_buf)
-        }))
+            box_arithmetic_result(heap, neg, prod_buf)
+        })
     })())
 }
 
@@ -733,9 +742,9 @@ fn copy_int_source_to_u64(src: IntSource<'_>, dst: &mut [u64]) {
     }
 }
 
-/// Multiplies a `BigInt` (`a_raw`, `alen` limbs) by a non-zero `u64` scalar, writing limbs
-/// directly into `heap.young` when headroom permits (or directly into `OverflowScratch`
-/// when `young` is full, with `0` `Vec<u64>` allocs in both cases).
+/// Multiplies a `BigInt` by a nonzero `u64`. With Young headroom and a direct
+/// source, limbs go straight to the result. Otherwise, the workspace stages
+/// them before boxing.
 fn mul_bigint_by_u64_in_place(
     heap: &mut HeapMut<'_>,
     neg: bool,
@@ -775,6 +784,12 @@ fn mul_bigint_by_u64_in_place(
             } else {
                 alen
             };
+            let top_limb = if carry != 0 {
+                carry as u64
+            } else {
+                body.last().map_or(0, |w| w.0)
+            };
+            check_magnitude_size(out_len, top_limb)?;
             // Edge case: `+(1 << 60) * -1 == SMALL_MIN` must normalize back to `Small`.
             if out_len == 1
                 && let Some(&first_w) = body.first()
@@ -794,11 +809,11 @@ fn mul_bigint_by_u64_in_place(
     }
 
     // Cold fallback when `young` lacks headroom or `a_raw` sits in `OverflowScratch`:
-    // use the thread-local workspace so even overflow spill allocates zero temporary `Vec<u64>`.
-    Ok(with_karatsuba_workspace(alen + 1, |out| {
+    // use the same reusable workspace as the general multiplier.
+    with_karatsuba_workspace(alen + 1, |out| {
         let sa = read_int_in_heap(heap, a_raw).expect("validated BigInt source");
         let Some((carry_slot, body)) = out.split_last_mut() else {
-            return RawWord::small(0);
+            return Err(HeapErr::BadArg);
         };
         let s128 = scalar as u128;
         let mut carry = 0u128;
@@ -807,13 +822,9 @@ fn mul_bigint_by_u64_in_place(
             *slot = p as u64;
             carry = p >> 64;
         }
-        if carry != 0 {
-            *carry_slot = carry as u64;
-            from_sign_and_limbs(heap, neg, out)
-        } else {
-            from_sign_and_limbs(heap, neg, body)
-        }
-    }))
+        *carry_slot = carry as u64;
+        box_arithmetic_result(heap, neg, out)
+    })
 }
 
 /// Writes `long * short` (`2 <= short_len < KARATSUBA_THRESHOLD`) directly into `heap.young`
@@ -1063,7 +1074,7 @@ fn karatsuba_scratch_bound(mut n: usize) -> usize {
     total
 }
 
-/// Exact scratch `u64` words required by `mul_limbs_into` for `long_len >= short_len`.
+/// Scratch bound for `mul_limbs_into` given `long_len >= short_len`.
 #[inline]
 fn mul_scratch_words(long_len: usize, short_len: usize) -> usize {
     if short_len < KARATSUBA_THRESHOLD {
@@ -1075,10 +1086,10 @@ fn mul_scratch_words(long_len: usize, short_len: usize) -> usize {
     }
 }
 
-/// Zero-allocation slice-partitioned multiplication (`out[..a.len() + b.len()] = a * b`).
-/// All intermediate buffers are sliced from `scratch` via `split_at_mut_checked`, performing
-/// **zero** heap allocations and **zero** `panic_bounds_check` calls across recursive steps.
+/// Writes `a * b` without allocating. The caller provides at least
+/// `a.len() + b.len()` output words and scratch for the normalized operand lengths.
 fn mul_limbs_into(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
+    debug_assert!(out.len() >= a.len() + b.len());
     let Some(out) = out.get_mut(..a.len() + b.len()) else {
         return;
     };
@@ -1096,6 +1107,7 @@ fn mul_limbs_into(out: &mut [u64], a: &[u64], b: &[u64], scratch: &mut [u64]) {
     let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
     let alen = long.len();
     let blen = short.len();
+    debug_assert!(scratch.len() >= mul_scratch_words(alen, blen));
     if blen < KARATSUBA_THRESHOLD {
         mul_schoolbook_into(out, long, short);
         return;
@@ -1437,6 +1449,40 @@ fn tc_limb(src: IntSource<'_>, first_nz: usize, idx: usize) -> u64 {
     }
 }
 
+fn bitwise_limbs(sa: IntSource<'_>, sb: IntSource<'_>, op: BitOp) -> (bool, Vec<u64>) {
+    let fz_a = if sa.is_negative() {
+        first_nonzero_limb(sa)
+    } else {
+        0
+    };
+    let fz_b = if sb.is_negative() {
+        first_nonzero_limb(sb)
+    } else {
+        0
+    };
+    let sign_a = if sa.is_negative() { u64::MAX } else { 0 };
+    let sign_b = if sb.is_negative() { u64::MAX } else { 0 };
+
+    let len = sa.len().max(sb.len());
+    let mut out = Vec::with_capacity(len + 1);
+    for i in 0..len {
+        out.push(op.apply(tc_limb(sa, fz_a, i), tc_limb(sb, fz_b, i)));
+    }
+    let negative = op.apply(sign_a, sign_b) != 0;
+    if negative {
+        let mut carry = 1u64;
+        for slot in &mut out {
+            let (v, c) = (!*slot).overflowing_add(carry);
+            *slot = v;
+            carry = u64::from(c);
+        }
+        if carry != 0 {
+            out.push(carry);
+        }
+    }
+    (negative, out)
+}
+
 #[cold]
 #[inline(never)]
 fn bitwise_binary_op_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord, op: BitOp) -> u64 {
@@ -1444,31 +1490,8 @@ fn bitwise_binary_op_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord, op: Bi
     pack_sentinel_res((|| {
         let sa = read_int_in_heap(heap, a)?;
         let sb = read_int_in_heap(heap, b)?;
-        let fz_a = first_nonzero_limb(sa);
-        let fz_b = first_nonzero_limb(sb);
-        let sign_a = if sa.is_negative() { u64::MAX } else { 0 };
-        let sign_b = if sb.is_negative() { u64::MAX } else { 0 };
-
-        let len = sa.len().max(sb.len());
-        let mut out = Vec::with_capacity(len + 1);
-        for i in 0..len {
-            out.push(op.apply(tc_limb(sa, fz_a, i), tc_limb(sb, fz_b, i)));
-        }
-        let out_sign = op.apply(sign_a, sign_b);
-        if out_sign == 0 {
-            Ok(from_sign_and_limbs(heap, false, &out))
-        } else {
-            let mut carry = 1u64;
-            for slot in &mut out {
-                let (v, c) = (!*slot).overflowing_add(carry);
-                *slot = v;
-                carry = u64::from(c);
-            }
-            if carry != 0 {
-                out.push(carry);
-            }
-            Ok(from_sign_and_limbs(heap, true, &out))
-        }
+        let (negative, limbs) = bitwise_limbs(sa, sb, op);
+        box_arithmetic_result(heap, negative, &limbs)
     })())
 }
 
@@ -1524,10 +1547,7 @@ fn bigint_bnot_slow(heap: &mut HeapMut<'_>, a: RawWord) -> u64 {
                 IntSource::Small { neg: false, mag: 1 },
             )
         };
-        if limbs.len() > MAX_BIGINT_LIMBS {
-            return Err(HeapErr::SystemLimit);
-        }
-        Ok(from_sign_and_limbs(heap, !neg, &limbs))
+        box_arithmetic_result(heap, !neg, &limbs)
     })())
 }
 
@@ -1547,7 +1567,7 @@ pub fn bigint_bsl(heap: &mut HeapMut<'_>, a: RawWord, shift: RawWord) -> Result<
     };
     match res {
         ShiftOut::Immediate(w) => Ok(w),
-        ShiftOut::Limbs(neg, limbs) => Ok(from_sign_and_limbs(heap, neg, &limbs)),
+        ShiftOut::Limbs(neg, limbs) => box_arithmetic_result(heap, neg, &limbs),
     }
 }
 
@@ -1567,7 +1587,7 @@ pub fn bigint_bsr(heap: &mut HeapMut<'_>, a: RawWord, shift: RawWord) -> Result<
     };
     match res {
         ShiftOut::Immediate(w) => Ok(w),
-        ShiftOut::Limbs(neg, limbs) => Ok(from_sign_and_limbs(heap, neg, &limbs)),
+        ShiftOut::Limbs(neg, limbs) => box_arithmetic_result(heap, neg, &limbs),
     }
 }
 
@@ -1587,7 +1607,7 @@ pub fn bigint_bsl_i64(heap: &mut HeapMut<'_>, a: RawWord, shift: i64) -> Result<
     };
     match res {
         ShiftOut::Immediate(w) => Ok(w),
-        ShiftOut::Limbs(neg, limbs) => Ok(from_sign_and_limbs(heap, neg, &limbs)),
+        ShiftOut::Limbs(neg, limbs) => box_arithmetic_result(heap, neg, &limbs),
     }
 }
 
@@ -1607,7 +1627,7 @@ pub fn bigint_bsr_i64(heap: &mut HeapMut<'_>, a: RawWord, shift: i64) -> Result<
     };
     match res {
         ShiftOut::Immediate(w) => Ok(w),
-        ShiftOut::Limbs(neg, limbs) => Ok(from_sign_and_limbs(heap, neg, &limbs)),
+        ShiftOut::Limbs(neg, limbs) => box_arithmetic_result(heap, neg, &limbs),
     }
 }
 
@@ -1641,28 +1661,32 @@ fn shift_left_u64_limbs(sa: IntSource<'_>, shift: u64) -> Result<ShiftOut, HeapE
         return Err(HeapErr::SystemLimit);
     };
     let alen = sa.len();
-    let Some(new_len) = alen
-        .checked_add(word_shift)
-        .and_then(|n| n.checked_add(usize::from(bit_shift != 0)))
-    else {
-        return Err(HeapErr::SystemLimit);
-    };
-    if new_len > MAX_BIGINT_LIMBS {
-        return Err(HeapErr::SystemLimit);
-    }
-    let mut out = vec![0u64; new_len];
+    let high = sa.limb(alen - 1);
+    let magnitude_bits = (alen - 1) * 64 + (64 - high.leading_zeros() as usize);
+    let shift = usize::try_from(shift).map_err(|_| HeapErr::SystemLimit)?;
+    let bits = magnitude_bits
+        .checked_add(shift)
+        .filter(|&len| len <= MAX_BIGINT_BITS)
+        .ok_or(HeapErr::SystemLimit)?;
+    let mut out = vec![0u64; bits.div_ceil(64)];
+    let (body, carry_slot) = out
+        .get_mut(word_shift..)
+        .and_then(|window| window.split_at_mut_checked(alen))
+        .ok_or(HeapErr::SystemLimit)?;
     if bit_shift == 0 {
-        for i in 0..alen {
-            out[word_shift + i] = sa.limb(i);
+        for (i, slot) in body.iter_mut().enumerate() {
+            *slot = sa.limb(i);
         }
     } else {
         let mut carry = 0u64;
-        for i in 0..alen {
+        for (i, slot) in body.iter_mut().enumerate() {
             let v = sa.limb(i);
-            out[word_shift + i] = (v << bit_shift) | carry;
+            *slot = (v << bit_shift) | carry;
             carry = v >> (64 - bit_shift);
         }
-        out[word_shift + alen] = carry;
+        if let Some(slot) = carry_slot.first_mut() {
+            *slot = carry;
+        }
     }
     Ok(ShiftOut::Limbs(sa.is_negative(), out))
 }
@@ -2104,24 +2128,22 @@ impl OwnedBigInt {
         }
     }
 
+    fn arithmetic_result(neg: bool, limbs: Vec<u64>) -> Result<Self, HeapErr> {
+        let out = Self::normalized(neg, limbs);
+        check_magnitude_size(out.limbs.len(), out.limbs.last().copied().unwrap_or(0))?;
+        Ok(out)
+    }
+
     pub(crate) fn add_signed(&self, other: &Self) -> Result<Self, HeapErr> {
         let (neg, limbs) =
             add_signed_sources(self.neg, self.as_source(), other.neg, other.as_source());
-        let out = Self::normalized(neg, limbs);
-        if out.limbs.len() > MAX_BIGINT_LIMBS {
-            return Err(HeapErr::SystemLimit);
-        }
-        Ok(out)
+        Self::arithmetic_result(neg, limbs)
     }
 
     pub(crate) fn sub_signed(&self, other: &Self) -> Result<Self, HeapErr> {
         let (neg, limbs) =
             add_signed_sources(self.neg, self.as_source(), !other.neg, other.as_source());
-        let out = Self::normalized(neg, limbs);
-        if out.limbs.len() > MAX_BIGINT_LIMBS {
-            return Err(HeapErr::SystemLimit);
-        }
-        Ok(out)
+        Self::arithmetic_result(neg, limbs)
     }
 
     pub(crate) fn mul_signed(&self, other: &Self) -> Result<Self, HeapErr> {
@@ -2130,7 +2152,7 @@ impl OwnedBigInt {
         }
         let alen = self.limbs.len();
         let blen = other.limbs.len();
-        if alen.saturating_add(blen) > MAX_BIGINT_LIMBS {
+        if alen.saturating_add(blen) > MAX_BIGINT_LIMBS + 1 {
             return Err(HeapErr::SystemLimit);
         }
         let mut prod = vec![0u64; alen + blen];
@@ -2143,7 +2165,7 @@ impl OwnedBigInt {
         with_karatsuba_workspace(scratch_len, |scratch| {
             mul_limbs_into(&mut prod, long, short, scratch);
         });
-        Ok(Self::normalized(self.neg ^ other.neg, prod))
+        Self::arithmetic_result(self.neg ^ other.neg, prod)
     }
 
     pub(crate) fn div_rem_signed(&self, other: &Self) -> Option<(Self, Self)> {
@@ -2177,36 +2199,8 @@ impl OwnedBigInt {
     }
 
     pub(crate) fn bitwise_op(&self, other: &Self, op: BitOp) -> Result<Self, HeapErr> {
-        let sa = self.as_source();
-        let sb = other.as_source();
-        let fz_a = first_nonzero_limb(sa);
-        let fz_b = first_nonzero_limb(sb);
-        let sign_a = if self.neg { u64::MAX } else { 0 };
-        let sign_b = if other.neg { u64::MAX } else { 0 };
-        let len = sa.len().max(sb.len());
-        let mut out = Vec::with_capacity(len + 1);
-        for i in 0..len {
-            out.push(op.apply(tc_limb(sa, fz_a, i), tc_limb(sb, fz_b, i)));
-        }
-        let out_sign = op.apply(sign_a, sign_b);
-        if out_sign == 0 {
-            Ok(Self::normalized(false, out))
-        } else {
-            let mut carry = 1u64;
-            for slot in &mut out {
-                let (v, c) = (!*slot).overflowing_add(carry);
-                *slot = v;
-                carry = u64::from(c);
-            }
-            if carry != 0 {
-                out.push(carry);
-            }
-            let norm = Self::normalized(true, out);
-            if norm.limbs.len() > MAX_BIGINT_LIMBS {
-                return Err(HeapErr::SystemLimit);
-            }
-            Ok(norm)
-        }
+        let (negative, limbs) = bitwise_limbs(self.as_source(), other.as_source(), op);
+        Self::arithmetic_result(negative, limbs)
     }
 
     pub(crate) fn bnot_val(&self) -> Result<Self, HeapErr> {
@@ -2216,11 +2210,7 @@ impl OwnedBigInt {
             false,
             IntSource::Small { neg: false, mag: 1 },
         );
-        let norm = Self::normalized(!neg, limbs);
-        if norm.limbs.len() > MAX_BIGINT_LIMBS {
-            return Err(HeapErr::SystemLimit);
-        }
-        Ok(norm)
+        Self::arithmetic_result(!neg, limbs)
     }
 
     pub(crate) fn to_f64(&self) -> Option<f64> {
@@ -2457,7 +2447,7 @@ mod p10_mul_tests {
         });
 
         // 3. Verify `MAX_BIGINT_LIMBS` `HeapErr::SystemLimit`.
-        let half_max = (MAX_BIGINT_LIMBS / 2) + 1;
+        let half_max = MAX_BIGINT_LIMBS.div_ceil(2) + 1;
         let mut huge_owner = RegionOwner::with_capacity(half_max + 16, 0);
         huge_owner
             .with_heap_mut(|h| {
@@ -2470,4 +2460,46 @@ mod p10_mul_tests {
             })
             .unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bigint_arithmetic_admits_the_normalized_otp_boundary() {
+    use crate::region::RegionOwner;
+
+    let otp_limbs = if cfg!(target_pointer_width = "64") {
+        65_535
+    } else {
+        65_536
+    };
+    let mut owner = RegionOwner::with_capacity(8 * otp_limbs, 0);
+    owner
+        .with_heap_mut(|heap| {
+            let mut ones = vec![u64::MAX; otp_limbs];
+            *ones.last_mut().unwrap() >>= otp_limbs * 64 - MAX_BIGINT_BITS;
+            let max = from_sign_and_limbs(heap, false, &ones);
+            let one = RawWord::small(1);
+            assert_eq!(bigint_add(heap, max, one), Err(HeapErr::SystemLimit));
+            assert_eq!(bigint_bnot(heap, max), Err(HeapErr::SystemLimit));
+            assert_eq!(
+                bigint_bxor(heap, max, RawWord::small(-1)),
+                Err(HeapErr::SystemLimit)
+            );
+
+            let shift = 64 * (otp_limbs - 1) + 1;
+            let near = bigint_bsl_i64(heap, one, shift as i64).unwrap();
+            assert_eq!(read_int_in_heap(heap, near).unwrap().len(), otp_limbs);
+            assert_eq!(bigint_mul(heap, near, one).unwrap().tag(), TAG_BOXED);
+
+            let detached = OwnedBigInt::normalized(false, ones);
+            assert!(matches!(
+                detached.add_signed(&OwnedBigInt::from_i64(1)),
+                Err(HeapErr::SystemLimit)
+            ));
+            assert!(matches!(
+                detached.bitwise_op(&OwnedBigInt::from_i64(-1), BitOp::Xor),
+                Err(HeapErr::SystemLimit)
+            ));
+        })
+        .unwrap();
 }
