@@ -72,10 +72,7 @@ pub use artifacts::{
     parse_sys_config, parse_vm_args, vm_args_code_dirs,
 };
 #[cfg(feature = "loader")]
-pub use boot::{
-    ApplyEntry, BootInstruction, BootScript, BootScriptError, KernelProcessEntry, ResolveError,
-    parse_boot_script,
-};
+pub use boot::{ApplyEntry, BootInstruction, KernelProcessEntry};
 #[cfg(feature = "loader")]
 pub(crate) use bundle::archive_entry;
 #[cfg(feature = "loader")]
