@@ -18,6 +18,7 @@ struct State<T> {
     sender_dropped: bool,
     receiver_dropped: bool,
     waker: Option<Waker>,
+    on_cancel: Option<Box<dyn FnOnce() + Send>>,
 }
 
 pub(crate) struct OneshotSender<T> {
@@ -33,13 +34,27 @@ pub(crate) struct OneshotReceiver<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RecvClosed;
 
+#[derive(Debug)]
+pub(crate) enum SpawnBlockingError {
+    #[cfg_attr(feature = "tokio", allow(dead_code))]
+    SpawnFailed(std::io::Error),
+    Panicked,
+}
+
 pub(crate) fn channel<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
+    channel_with_cancel(None)
+}
+
+fn channel_with_cancel<T>(
+    on_cancel: Option<Box<dyn FnOnce() + Send>>,
+) -> (OneshotSender<T>, OneshotReceiver<T>) {
     let inner = Arc::new(Inner {
         state: Mutex::new(State {
             value: None,
             sender_dropped: false,
             receiver_dropped: false,
             waker: None,
+            on_cancel,
         }),
         cv: Condvar::new(),
     });
@@ -134,8 +149,14 @@ impl<T> Drop for OneshotReceiver<T> {
         if self.done {
             return;
         }
-        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.receiver_dropped = true;
+        let on_cancel = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.receiver_dropped = true;
+            guard.on_cancel.take()
+        };
+        if let Some(cb) = on_cancel {
+            cb();
+        }
     }
 }
 
@@ -143,25 +164,46 @@ impl<T> Drop for OneshotReceiver<T> {
 /// `feature = "tokio"` is enabled, or on a short-lived OS thread otherwise.
 pub(crate) async fn spawn_blocking_async<R: Send + 'static>(
     f: impl FnOnce() -> R + Send + 'static,
-) -> Result<R, RecvClosed> {
+) -> Result<R, SpawnBlockingError> {
     #[cfg(feature = "tokio")]
     {
-        tokio::task::spawn_blocking(f).await.map_err(|_| RecvClosed)
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|_| SpawnBlockingError::Panicked)
     }
     #[cfg(not(feature = "tokio"))]
     {
         let (tx, rx) = channel();
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("dream-blocking".to_owned())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
                 if let Ok(val) = res {
                     let _ = tx.send(val);
                 }
-            });
-        if spawned.is_err() {
-            return Err(RecvClosed);
-        }
-        rx.await
+            })
+            .map_err(SpawnBlockingError::SpawnFailed)?;
+        rx.await.map_err(|_| SpawnBlockingError::Panicked)
     }
+}
+
+/// Non-Tokio twin of [`spawn_blocking_async`] that invokes `on_cancel` if the
+/// returned future is dropped before `f` publishes its result, letting the
+/// blocking worker wake and exit promptly.
+#[cfg(not(feature = "tokio"))]
+pub(crate) async fn spawn_blocking_cancellable<R: Send + 'static>(
+    on_cancel: impl FnOnce() + Send + 'static,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, SpawnBlockingError> {
+    let (tx, rx) = channel_with_cancel(Some(Box::new(on_cancel)));
+    std::thread::Builder::new()
+        .name("dream-blocking".to_owned())
+        .spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            if let Ok(val) = res {
+                let _ = tx.send(val);
+            }
+        })
+        .map_err(SpawnBlockingError::SpawnFailed)?;
+    rx.await.map_err(|_| SpawnBlockingError::Panicked)
 }

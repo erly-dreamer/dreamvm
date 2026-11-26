@@ -317,6 +317,14 @@ pub enum CoreSpawnError {
     /// `ThreadTierPool` ceiling reached and permit acquisition timed out.
     #[error("OS thread tier pool exhausted (system_limit)")]
     ThreadPoolExhausted,
+    /// The OS refused to create a thread for a thread-home process.
+    #[error("OS thread creation failed ({kind:?}): {message}")]
+    ThreadSpawnFailed {
+        /// Underlying OS I/O error kind.
+        kind: std::io::ErrorKind,
+        /// Underlying OS error description.
+        message: String,
+    },
     /// The VM is at its process limit (`+P`).
     #[error("process limit reached (system_limit)")]
     ProcessLimitReached,
@@ -4555,6 +4563,42 @@ pub(crate) fn block_on_host_thread<F: Future>(fut: F, deadline: Option<Instant>)
     }
 }
 
+/// Like [`block_on_host_thread`], returning `None` and dropping `fut` promptly
+/// as soon as `cancel` is set.
+#[cfg(not(feature = "tokio"))]
+fn block_on_host_thread_cancellable<F: Future>(
+    fut: F,
+    deadline: Option<Instant>,
+    cancel: &AtomicBool,
+) -> Option<F::Output> {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = core::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = core::pin::pin!(fut);
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return Some(out);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        match deadline {
+            Some(deadline) => {
+                std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+            None => std::thread::park(),
+        }
+    }
+}
+
 /// Why [`CoreNode::with_process`] returned no value from its body.
 #[derive(Debug, thiserror::Error)]
 pub enum CoreScopeError {
@@ -4923,10 +4967,14 @@ impl CoreNode {
     }
 
     /// Resolves a locally registered process name to its live [`CoreProcessHandle`].
+    ///
+    /// Returns `None` if `name` is unregistered or currently bound to an open port
+    /// rather than a process.
     #[must_use]
     pub fn whereis(&self, name: &str) -> Option<CoreProcessHandle> {
         let atom_id = lookup_atom_existing(&self.inner.atoms, name)?;
         let raw_pid = self.inner.dir.whereis_name(atom_id)?;
+        raw_pid.as_pid()?;
         Some(CoreProcessHandle {
             raw_pid,
             node: self.clone(),
@@ -5134,28 +5182,95 @@ impl CoreNode {
     }
 }
 
+struct BirthMonitorOutcomeState {
+    outcome: Option<OwnedTerm>,
+    closed: bool,
+    #[cfg(not(feature = "tokio"))]
+    next_waiter_id: u64,
+    #[cfg(not(feature = "tokio"))]
+    wakers: Vec<(u64, core::task::Waker)>,
+}
+
 pub(crate) struct BirthMonitorSharedState {
-    outcome: Mutex<Option<OwnedTerm>>,
+    state: Mutex<BirthMonitorOutcomeState>,
     cvar: std::sync::Condvar,
     #[cfg(feature = "tokio")]
     notify: tokio::sync::Notify,
+}
+
+impl BirthMonitorSharedState {
+    fn publish_outcome(&self, reason: OwnedTerm) {
+        #[cfg(not(feature = "tokio"))]
+        let wakers = {
+            let mut g = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.outcome = Some(reason);
+            core::mem::take(&mut g.wakers)
+        };
+        #[cfg(feature = "tokio")]
+        {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .outcome = Some(reason);
+        }
+        self.cvar.notify_all();
+        #[cfg(feature = "tokio")]
+        self.notify.notify_waiters();
+        #[cfg(not(feature = "tokio"))]
+        for (_, w) in wakers {
+            w.wake();
+        }
+    }
+
+    fn mark_closed(&self) {
+        #[cfg(not(feature = "tokio"))]
+        let wakers = {
+            let mut g = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.closed = true;
+            core::mem::take(&mut g.wakers)
+        };
+        #[cfg(feature = "tokio")]
+        {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .closed = true;
+        }
+        self.cvar.notify_all();
+        #[cfg(feature = "tokio")]
+        self.notify.notify_waiters();
+        #[cfg(not(feature = "tokio"))]
+        for (_, w) in wakers {
+            w.wake();
+        }
+    }
 }
 
 fn wait_birth_monitor_blocking(
     state: &BirthMonitorSharedState,
     inner: &CoreNodeInner,
     timeout: Option<Duration>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<OwnedTerm, WaitError> {
     let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     let mut guard = state
-        .outcome
+        .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
-        if let Some(reason) = guard.clone() {
+        if let Some(reason) = guard.outcome.clone() {
             return Ok(reason);
         }
-        if inner.stopped.load(Ordering::Acquire) {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(WaitError::VmStopped);
+        }
+        if guard.closed || inner.stopped.load(Ordering::Acquire) {
             return Err(WaitError::VmStopped);
         }
         let slice = match deadline {
@@ -5185,6 +5300,7 @@ pub(crate) struct BirthMonitorWatcher {
 
 impl BirthMonitorWatcher {
     pub(crate) fn abort_before_spawn(self) {
+        self.state.mark_closed();
         let _ = self.inner.dir.send_signal(
             self.obs_pid,
             dreamvm_core_actor::SignalEnvelope::Message {
@@ -5242,11 +5358,13 @@ impl Drop for CoreBirthMonitorReceipt {
     fn drop(&mut self) {
         let resolved = self
             .state
-            .outcome
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outcome
             .is_some();
         if !resolved {
+            self.state.mark_closed();
             let _ = self.inner.dir.send_signal(
                 self.child_raw_pid,
                 dreamvm_core_actor::SignalEnvelope::Demonitor {
@@ -5297,17 +5415,18 @@ impl CoreBirthMonitorReceipt {
         {
             loop {
                 let notified = self.state.notify.notified();
-                if let Some(reason) = self
-                    .state
-                    .outcome
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone()
                 {
-                    return Ok(reason);
-                }
-                if self.inner.stopped.load(Ordering::Acquire) {
-                    return Err(WaitError::VmStopped);
+                    let g = self
+                        .state
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(reason) = g.outcome.clone() {
+                        return Ok(reason);
+                    }
+                    if g.closed || self.inner.stopped.load(Ordering::Acquire) {
+                        return Err(WaitError::VmStopped);
+                    }
                 }
                 tokio::select! {
                     () = notified => {}
@@ -5321,13 +5440,72 @@ impl CoreBirthMonitorReceipt {
         }
         #[cfg(not(feature = "tokio"))]
         {
-            let state = Arc::clone(&self.state);
-            let inner = Arc::clone(&self.inner);
-            crate::oneshot::spawn_blocking_async(move || {
-                wait_birth_monitor_blocking(&state, &inner, None)
-            })
+            struct BirthMonitorWaitFuture<'a> {
+                receipt: &'a CoreBirthMonitorReceipt,
+                waiter_id: Option<u64>,
+            }
+            impl Drop for BirthMonitorWaitFuture<'_> {
+                fn drop(&mut self) {
+                    if let Some(id) = self.waiter_id.take() {
+                        let mut g = self
+                            .receipt
+                            .state
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(pos) = g.wakers.iter().position(|(wid, _)| *wid == id) {
+                            g.wakers.swap_remove(pos);
+                        }
+                    }
+                }
+            }
+            impl Future for BirthMonitorWaitFuture<'_> {
+                type Output = Result<OwnedTerm, WaitError>;
+
+                fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                    let mut g = self
+                        .receipt
+                        .state
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(reason) = g.outcome.clone() {
+                        if let Some(id) = self.waiter_id.take()
+                            && let Some(pos) = g.wakers.iter().position(|(wid, _)| *wid == id)
+                        {
+                            g.wakers.swap_remove(pos);
+                        }
+                        return Poll::Ready(Ok(reason));
+                    }
+                    if g.closed || self.receipt.inner.stopped.load(Ordering::Acquire) {
+                        if let Some(id) = self.waiter_id.take()
+                            && let Some(pos) = g.wakers.iter().position(|(wid, _)| *wid == id)
+                        {
+                            g.wakers.swap_remove(pos);
+                        }
+                        return Poll::Ready(Err(WaitError::VmStopped));
+                    }
+                    if let Some(id) = self.waiter_id {
+                        if let Some((_, existing)) = g.wakers.iter_mut().find(|(wid, _)| *wid == id)
+                        {
+                            existing.clone_from(cx.waker());
+                        } else {
+                            g.wakers.push((id, cx.waker().clone()));
+                        }
+                    } else {
+                        let id = g.next_waiter_id;
+                        g.next_waiter_id = g.next_waiter_id.wrapping_add(1);
+                        self.waiter_id = Some(id);
+                        g.wakers.push((id, cx.waker().clone()));
+                    }
+                    Poll::Pending
+                }
+            }
+            BirthMonitorWaitFuture {
+                receipt: self,
+                waiter_id: None,
+            }
             .await
-            .map_err(|_| WaitError::VmStopped)?
         }
     }
 
@@ -5342,9 +5520,10 @@ impl CoreBirthMonitorReceipt {
     pub async fn wait_timeout(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
         if let Some(reason) = self
             .state
-            .outcome
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outcome
             .clone()
         {
             return Ok(reason);
@@ -5356,9 +5535,10 @@ impl CoreBirthMonitorReceipt {
                 Err(_) => {
                     if let Some(reason) = self
                         .state
-                        .outcome
+                        .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .outcome
                         .clone()
                     {
                         Ok(reason)
@@ -5370,13 +5550,38 @@ impl CoreBirthMonitorReceipt {
         }
         #[cfg(not(feature = "tokio"))]
         {
+            if timeout.is_zero() {
+                let g = self
+                    .state
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(reason) = g.outcome.clone() {
+                    return Ok(reason);
+                }
+                if g.closed || self.inner.stopped.load(Ordering::Acquire) {
+                    return Err(WaitError::VmStopped);
+                }
+                return Err(WaitError::Timeout);
+            }
             let state = Arc::clone(&self.state);
             let inner = Arc::clone(&self.inner);
-            crate::oneshot::spawn_blocking_async(move || {
-                wait_birth_monitor_blocking(&state, &inner, Some(timeout))
-            })
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_cb = Arc::clone(&cancel);
+            let state_cb = Arc::clone(&state);
+            crate::oneshot::spawn_blocking_cancellable(
+                move || {
+                    cancel_cb.store(true, Ordering::Release);
+                    let _g = state_cb
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state_cb.cvar.notify_all();
+                },
+                move || wait_birth_monitor_blocking(&state, &inner, Some(timeout), Some(&cancel)),
+            )
             .await
-            .map_err(|_| WaitError::VmStopped)?
+            .map_err(WaitError::from_spawn_blocking)?
         }
     }
 
@@ -5386,7 +5591,7 @@ impl CoreBirthMonitorReceipt {
     ///
     /// Returns [`WaitError::VmStopped`] if the VM stops before the `'DOWN'` arrives.
     pub fn wait_blocking(&self) -> Result<OwnedTerm, WaitError> {
-        wait_birth_monitor_blocking(&self.state, &self.inner, None)
+        wait_birth_monitor_blocking(&self.state, &self.inner, None, None)
     }
 
     /// Blocking twin of [`Self::wait_timeout`].
@@ -5395,8 +5600,64 @@ impl CoreBirthMonitorReceipt {
     ///
     /// Returns [`WaitError::Timeout`] on deadline expiry or [`WaitError::VmStopped`] on shutdown.
     pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
-        wait_birth_monitor_blocking(&self.state, &self.inner, Some(timeout))
+        wait_birth_monitor_blocking(&self.state, &self.inner, Some(timeout), None)
     }
+}
+
+struct BirthObserverCloseGuard(Arc<BirthMonitorSharedState>);
+impl Drop for BirthObserverCloseGuard {
+    fn drop(&mut self) {
+        self.0.mark_closed();
+    }
+}
+
+fn make_birth_observer_home(
+    obs_pid: RawWord,
+    mon_ref: u64,
+    origin_slot: u16,
+    account: dreamvm_alloc::NativeAccount,
+    state_bg: Arc<BirthMonitorSharedState>,
+    inner_bg: Arc<CoreNodeInner>,
+) -> AsyncFutureHome {
+    // Arm the close guard before constructing the future so dropping an
+    // unpolled observer still closes the receipt and wakes pending waiters.
+    let close_guard = BirthObserverCloseGuard(Arc::clone(&state_bg));
+    let dir = Arc::clone(&inner_bg.dir);
+    AsyncFutureHome::new(obs_pid, dir, move |handle| {
+        let _init_acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+        let cpid = CorePid::from_raw(handle.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
+        let drop_guard = OwnerDownOnDrop {
+            owners: Arc::clone(&inner_bg.owners),
+            pid: cpid,
+            _account: account,
+        };
+        #[cfg(feature = "tokio")]
+        let tokio = inner_bg.tokio.clone();
+        EnterTokio {
+            #[cfg(feature = "tokio")]
+            handle: tokio,
+            origin_slot,
+            owner: None,
+            future: Box::pin(async move {
+                let _keep = drop_guard;
+                let _close_guard = close_guard;
+                let mut heap = RegionOwner::with_capacity(32, 32);
+                loop {
+                    let msg_det = handle.recv().await;
+                    if msg_det.as_atom() == Some(dreamvm_core_word::ATOM_OK) {
+                        return RawWord::atom(dreamvm_core_word::ATOM_NORMAL);
+                    }
+                    if let Some(SyncCallMatch::Down(reason)) =
+                        match_sync_call_msg(&mut heap, &msg_det, u64::MAX, mon_ref)
+                    {
+                        let owned = inner_bg.owned_term(&reason);
+                        state_bg.publish_outcome(owned);
+                        return RawWord::atom(dreamvm_core_word::ATOM_NORMAL);
+                    }
+                }
+            }),
+        }
+    })
 }
 
 impl CoreNode {
@@ -5412,7 +5673,14 @@ impl CoreNode {
             .ok_or(CoreSpawnError::ProcessLimitReached)?;
         let mon_ref = alloc_kernel_ref_id();
         let state = Arc::new(BirthMonitorSharedState {
-            outcome: Mutex::new(None),
+            state: Mutex::new(BirthMonitorOutcomeState {
+                outcome: None,
+                closed: false,
+                #[cfg(not(feature = "tokio"))]
+                next_waiter_id: 0,
+                #[cfg(not(feature = "tokio"))]
+                wakers: Vec::new(),
+            }),
             cvar: std::sync::Condvar::new(),
             #[cfg(feature = "tokio")]
             notify: tokio::sync::Notify::new(),
@@ -5428,46 +5696,8 @@ impl CoreNode {
                 1,
             );
         }
-        let home = AsyncFutureHome::new(obs_pid, Arc::clone(dir), move |handle| {
-            let _init_acct = dreamvm_alloc::enter_origin_slot(origin_slot);
-            let cpid = CorePid::from_raw(handle.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
-            let drop_guard = OwnerDownOnDrop {
-                owners: Arc::clone(&inner_bg.owners),
-                pid: cpid,
-                _account: account,
-            };
-            #[cfg(feature = "tokio")]
-            let tokio = inner_bg.tokio.clone();
-            EnterTokio {
-                #[cfg(feature = "tokio")]
-                handle: tokio,
-                origin_slot,
-                owner: None,
-                future: Box::pin(async move {
-                    let _keep = drop_guard;
-                    let mut heap = RegionOwner::with_capacity(32, 32);
-                    loop {
-                        let msg_det = handle.recv().await;
-                        if msg_det.as_atom() == Some(dreamvm_core_word::ATOM_OK) {
-                            return RawWord::atom(dreamvm_core_word::ATOM_NORMAL);
-                        }
-                        if let Some(SyncCallMatch::Down(reason)) =
-                            match_sync_call_msg(&mut heap, &msg_det, u64::MAX, mon_ref)
-                        {
-                            let owned = inner_bg.owned_term(&reason);
-                            *state_bg
-                                .outcome
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owned);
-                            state_bg.cvar.notify_all();
-                            #[cfg(feature = "tokio")]
-                            state_bg.notify.notify_waiters();
-                            return RawWord::atom(dreamvm_core_word::ATOM_NORMAL);
-                        }
-                    }
-                }),
-            }
-        });
+        let home =
+            make_birth_observer_home(obs_pid, mon_ref, origin_slot, account, state_bg, inner_bg);
         dir.shards[obs_sched as usize].enqueue_spawn(PendingSpawn {
             pid: obs_pid,
             slot_idx: obs_slot,
@@ -5773,12 +6003,30 @@ impl CoreNode {
                     .dir
                     .send_signal(pid, dreamvm_core_actor::SignalEnvelope::PollHome);
             })
-            .map_err(|_| CoreSpawnError::ThreadPoolExhausted)?;
-        self.inner
-            .thread_joins
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(join);
+            .map_err(|err| CoreSpawnError::ThreadSpawnFailed {
+                kind: err.kind(),
+                message: err.to_string(),
+            })?;
+        let mut finished = Vec::new();
+        {
+            let mut joins = self
+                .inner
+                .thread_joins
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut idx = 0;
+            while idx < joins.len() {
+                if joins[idx].is_finished() {
+                    finished.push(joins.swap_remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+            joins.push(join);
+        }
+        for done in finished {
+            let _ = done.join();
+        }
         Ok(bridge)
     }
 
@@ -6155,36 +6403,60 @@ impl CoreNode {
         #[cfg(not(feature = "tokio"))]
         {
             let node = self.clone();
-            crate::oneshot::spawn_blocking_async(move || {
-                let fut = node.with_process(async move |ctx| {
-                    if target_raw == ctx.handle.self_pid() {
-                        return Err(CallError::CallingSelf);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_thread: Arc<Mutex<Option<std::thread::Thread>>> = Arc::new(Mutex::new(None));
+            let cancel_cb = Arc::clone(&cancel);
+            let worker_cb = Arc::clone(&worker_thread);
+            crate::oneshot::spawn_blocking_cancellable(
+                move || {
+                    cancel_cb.store(true, Ordering::Release);
+                    if let Some(t) = worker_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                    {
+                        t.unpark();
                     }
-                    let mut pending = ctx.handle.call_gen_server(target_raw, req_payload);
-                    core::future::poll_fn(|cx| {
-                        if let Poll::Ready(res) = Pin::new(&mut pending).poll(cx) {
-                            return Poll::Ready(match res {
-                                Ok(det) => Ok(det),
-                                Err(down_reason) => {
-                                    Err(CallError::ServerDown(ctx.inner.owned_term(&down_reason)))
-                                }
-                            });
-                        }
-                        if Instant::now() >= deadline {
-                            return Poll::Ready(Err(CallError::Timeout));
-                        }
-                        Poll::Pending
-                    })
-                    .await
-                });
-                match block_on_host_thread(fut, Some(deadline)) {
-                    Ok(res) => res,
-                    Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
-                    Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => {
-                        Err(CallError::VmStopped)
+                },
+                move || {
+                    *worker_thread
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(std::thread::current());
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(CallError::Timeout);
                     }
-                }
-            })
+                    let fut = node.with_process(async move |ctx| {
+                        if target_raw == ctx.handle.self_pid() {
+                            return Err(CallError::CallingSelf);
+                        }
+                        let mut pending = ctx.handle.call_gen_server(target_raw, req_payload);
+                        core::future::poll_fn(|cx| {
+                            if let Poll::Ready(res) = Pin::new(&mut pending).poll(cx) {
+                                return Poll::Ready(match res {
+                                    Ok(det) => Ok(det),
+                                    Err(down_reason) => Err(CallError::ServerDown(
+                                        ctx.inner.owned_term(&down_reason),
+                                    )),
+                                });
+                            }
+                            if Instant::now() >= deadline {
+                                return Poll::Ready(Err(CallError::Timeout));
+                            }
+                            Poll::Pending
+                        })
+                        .await
+                    });
+                    match block_on_host_thread_cancellable(fut, Some(deadline), &cancel) {
+                        Some(Ok(res)) => res,
+                        Some(Err(CoreScopeError::Panicked(payload))) => resume_unwind(payload),
+                        Some(Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed)) => {
+                            Err(CallError::VmStopped)
+                        }
+                        None => Err(CallError::Timeout),
+                    }
+                },
+            )
             .await
             .unwrap_or(Err(CallError::VmStopped))
         }
@@ -6361,6 +6633,7 @@ impl CoreNode {
         let mut idle_left = budget.max_idle;
         let mut paid_until_ms: Option<u64> = None;
 
+        let exported_before = self.inner.exported(module, function, args.len());
         let runner_pid = match &self.inner.backend {
             CorePoolBackend::Beam(mtx) => {
                 let guard = mtx
@@ -6390,6 +6663,10 @@ impl CoreNode {
                 CorePoolBackend::Native(_) => None,
             };
             if let Some(done) = rec {
+                let used = total_reds().saturating_sub(start_reds).max(done.total_reds);
+                if used > budget.max_reductions {
+                    return Err(BoundedEvalError::ReductionLimit { used });
+                }
                 if let Some(ret_det) = done.normal_return {
                     return detached_term_to_slab(&ret_det)
                         .ok_or(BoundedEvalError::Eval(EvalError::VmStopped));
@@ -6399,6 +6676,7 @@ impl CoreNode {
                     None => (Some(dreamvm_core_word::ATOM_EXIT), done.exit_reason),
                 };
                 if reason.as_atom() == Some(dreamvm_core_word::ATOM_UNDEF)
+                    && !exported_before
                     && !self.inner.exported(module, function, args.len())
                 {
                     return Err(BoundedEvalError::Eval(EvalError::Undef {
@@ -9452,6 +9730,161 @@ mod custody_unit_tests {
             ),
             "caught trap_exit apply failure must raise_exit instead of acking"
         );
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn whereis_ignores_registered_port_word() {
+        struct OpenPortHook(RawWord);
+        impl dreamvm_core_actor::CoreSubsystemHooks for OpenPortHook {
+            fn is_port_alive(&self, port: RawWord) -> bool {
+                port == self.0
+            }
+        }
+
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let name_atom = vm.node().intern_atom("registered_port_probe");
+        let port_word = RawWord::port(42, 0);
+        vm.node()
+            .inner
+            .dir
+            .set_subsystems(Some(Arc::new(OpenPortHook(port_word))));
+        assert!(vm.node().inner.dir.register_name(name_atom, port_word));
+        assert_eq!(vm.node().inner.dir.whereis_name(name_atom), Some(port_word));
+        assert!(
+            vm.node().whereis("registered_port_probe").is_none(),
+            "whereis must not wrap a registered port word as a CoreProcessHandle"
+        );
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn finished_thread_home_join_handles_are_reaped_before_shutdown() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        for _ in 0..24 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _h = vm
+                .node()
+                .spawn_process(CoreProcessSpec::thread(move |_ctx| {
+                    let _ = tx.send(());
+                    Ok(())
+                }))
+                .unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Let the worker thread finish exiting so is_finished() becomes true.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let held = vm.node().inner.thread_joins.lock().unwrap().len();
+        assert!(
+            held <= 6,
+            "finished thread join handles must be reaped during VM lifetime, held {held}"
+        );
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn wait_error_distinguishes_worker_spawn_and_panic_from_vm_stopped() {
+        let spawn_err = WaitError::from_spawn_blocking(crate::oneshot::SpawnBlockingError::SpawnFailed(
+            std::io::Error::new(std::io::ErrorKind::WouldBlock, "EAGAIN"),
+        ));
+        assert!(matches!(
+            spawn_err,
+            WaitError::WorkerSpawn(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        let panic_err =
+            WaitError::from_spawn_blocking(crate::oneshot::SpawnBlockingError::Panicked);
+        assert!(matches!(panic_err, WaitError::WorkerPanicked));
+    }
+
+    #[cfg(not(feature = "tokio"))]
+    #[test]
+    fn non_tokio_abandoned_birth_wait_and_async_call_release_state_promptly() {
+        struct NoopWake;
+        impl std::task::Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = core::task::Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let node = vm.node().clone();
+        let (child, receipt) = node
+            .spawn_process_monitored(CoreProcessSpec::async_fn(|ctx| async move {
+                loop {
+                    let _ = ctx.recv_raw().await;
+                }
+            }))
+            .unwrap();
+
+        // Wait for observer and child to settle before snapshotting Arc count.
+        std::thread::sleep(Duration::from_millis(20));
+        let baseline = Arc::strong_count(&node.inner);
+
+        // 1. Poll and abandon non-Tokio wait() — spawns zero OS thread, retains zero Arcs,
+        // and unregisters distinct cancelled wakers on future drop.
+        let mut distinct_wakers = Vec::new();
+        for _ in 0..8 {
+            let wake_handle = Arc::new(NoopWake);
+            let distinct_waker = core::task::Waker::from(Arc::clone(&wake_handle));
+            let mut distinct_cx = Context::from_waker(&distinct_waker);
+            {
+                let mut fut = Box::pin(receipt.wait());
+                assert!(fut.as_mut().poll(&mut distinct_cx).is_pending());
+            }
+            drop(distinct_waker);
+            distinct_wakers.push(wake_handle);
+        }
+        assert!(
+            receipt.state.state.lock().unwrap().wakers.is_empty(),
+            "cancelled wait() futures must unregister their wakers on drop"
+        );
+        for wake_handle in &distinct_wakers {
+            assert_eq!(
+                Arc::strong_count(wake_handle),
+                1,
+                "cancelled wait() waker Arc must not be retained by live receipt"
+            );
+        }
+        assert_eq!(Arc::strong_count(&node.inner), baseline);
+
+        // 2. Poll and abandon non-Tokio wait_timeout(60s) — worker wakes and releases Arc promptly.
+        {
+            let mut fut = Box::pin(receipt.wait_timeout(Duration::from_secs(60)));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&node.inner) > baseline && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            Arc::strong_count(&node.inner),
+            baseline,
+            "abandoned non-Tokio wait_timeout worker must release VM Arc promptly"
+        );
+
+        // 3. Poll and abandon non-Tokio call_raw_async_until(60s) — worker drops scoped call promptly.
+        let req = node.inner.encode_detached(&1_i64).unwrap();
+        {
+            let mut fut = Box::pin(node.call_raw_async_until(
+                CoreDest::RawPid(child.raw_pid()),
+                req,
+                Instant::now() + Duration::from_secs(60),
+            ));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let call_deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&node.inner) > baseline && Instant::now() < call_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            Arc::strong_count(&node.inner),
+            baseline,
+            "abandoned non-Tokio async call worker must release VM Arc promptly"
+        );
+
+        drop(receipt);
+        let _ = child.exit("kill");
         let _ = vm.stop();
     }
 }

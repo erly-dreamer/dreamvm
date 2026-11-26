@@ -102,6 +102,21 @@ pub enum WaitError {
     /// The process was still running at the deadline; it keeps running.
     #[error("wait timed out")]
     Timeout,
+    /// The host could not start a blocking wait worker thread.
+    #[error("wait worker thread failed to start: {0}")]
+    WorkerSpawn(#[source] std::io::Error),
+    /// The blocking wait worker terminated unexpectedly before publishing a result.
+    #[error("wait worker terminated unexpectedly")]
+    WorkerPanicked,
+}
+
+impl WaitError {
+    pub(crate) fn from_spawn_blocking(err: crate::oneshot::SpawnBlockingError) -> Self {
+        match err {
+            crate::oneshot::SpawnBlockingError::SpawnFailed(io) => Self::WorkerSpawn(io),
+            crate::oneshot::SpawnBlockingError::Panicked => Self::WorkerPanicked,
+        }
+    }
 }
 
 /// Why a `global` or `via` destination did not resolve.

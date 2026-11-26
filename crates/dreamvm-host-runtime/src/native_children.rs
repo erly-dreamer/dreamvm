@@ -383,9 +383,11 @@ impl RegisteredStart {
             }
             Ok(Err(SpawnError::InvalidName { .. })) => Err(StartFailure::Atom("badarg")),
             Ok(Err(SpawnError::VmStopped)) => Err(StartFailure::Atom("shutdown")),
-            Ok(Err(SpawnError::ThreadPoolSaturated { .. } | SpawnError::ProcessLimitReached)) => {
-                Err(StartFailure::Atom("system_limit"))
-            }
+            Ok(Err(
+                SpawnError::ThreadPoolSaturated { .. }
+                | SpawnError::ThreadSpawnFailed { .. }
+                | SpawnError::ProcessLimitReached,
+            )) => Err(StartFailure::Atom("system_limit")),
             Ok(Err(SpawnError::InitTimeout { .. })) => Err(StartFailure::Atom("timeout")),
             Ok(Err(SpawnError::InitFailed { reason })) => Err(StartFailure::Reason(reason)),
             Ok(Err(SpawnError::FactoryPanicked { message })) => {

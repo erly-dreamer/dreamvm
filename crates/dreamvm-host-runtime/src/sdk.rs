@@ -358,6 +358,14 @@ pub enum SpawnError {
         /// Configured thread ceiling.
         ceiling: usize,
     },
+    /// The OS refused to create a thread for a thread-home process.
+    #[error("OS thread creation failed ({kind:?}): {message}")]
+    ThreadSpawnFailed {
+        /// Underlying OS I/O error kind.
+        kind: std::io::ErrorKind,
+        /// Underlying OS error description.
+        message: String,
+    },
     /// Process or service initialization failed before readiness.
     #[error("initialization failed: {reason:?}")]
     InitFailed {
@@ -7361,7 +7369,7 @@ impl ProcessHandle {
         let h = self.clone();
         crate::oneshot::spawn_blocking_async(move || h.wait_timeout_blocking(timeout))
             .await
-            .map_err(|_| WaitError::VmStopped)?
+            .map_err(WaitError::from_spawn_blocking)?
     }
 
     /// Async [`Self::wait_blocking`].
@@ -7373,7 +7381,7 @@ impl ProcessHandle {
         let h = self.clone();
         crate::oneshot::spawn_blocking_async(move || h.wait_blocking())
             .await
-            .map_err(|_| WaitError::VmStopped)?
+            .map_err(WaitError::from_spawn_blocking)?
     }
 
     /// Delivers an explicit exit signal (`reason_atom`) to this process.
@@ -8417,6 +8425,9 @@ impl Node {
             CoreSpawnError::ThreadPoolExhausted => SpawnError::ThreadPoolSaturated {
                 ceiling: self.max_threads,
             },
+            CoreSpawnError::ThreadSpawnFailed { kind, message } => {
+                SpawnError::ThreadSpawnFailed { kind, message }
+            }
             CoreSpawnError::InitFailed(reason) => SpawnError::InitFailed {
                 reason: init_failure_reason(self, &reason),
             },
@@ -8837,9 +8848,9 @@ impl Node {
             CoreSpawnError::VmStopped => SpecError::VmStopped,
             CoreSpawnError::NameRegistrationFailed(n) => SpecError::NameRegistrationFailed(n),
             CoreSpawnError::ProcessLimitReached => SpecError::ProcessLimitReached,
-            CoreSpawnError::ThreadPoolExhausted | CoreSpawnError::InitFailed(_) => {
-                SpecError::VmStopped
-            }
+            CoreSpawnError::ThreadPoolExhausted
+            | CoreSpawnError::ThreadSpawnFailed { .. }
+            | CoreSpawnError::InitFailed(_) => SpecError::VmStopped,
         })?;
         let sup_raw_pid = core_handle.raw_pid();
 

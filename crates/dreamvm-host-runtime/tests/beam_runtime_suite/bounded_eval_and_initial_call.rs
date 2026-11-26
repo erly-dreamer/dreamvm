@@ -18,6 +18,7 @@ const PROBE_ERL: &str = "\
 -module(sdk_bounded_ic_probe).
 -export([
     add/2,
+    burn/1,
     my_ic/2,
     ic_of/1,
     unset_processes/0,
@@ -31,6 +32,8 @@ const PROBE_ERL: &str = "\
     stop_bg/1
 ]).
 add(A, B) -> A + B.
+burn(0) -> 42;
+burn(N) -> burn(N - 1).
 my_ic(_A, _B) -> erlang:process_info(self(), initial_call).
 ic_of(P) -> erlang:process_info(P, initial_call).
 unset_processes() ->
@@ -112,6 +115,19 @@ fn eval_bounded_enforces_reduction_and_idle_budgets() {
         .eval_bounded_blocking("sdk_bounded_ic_probe", "add", &[20_i64, 22_i64], roomy)
         .expect("roomy eval_bounded_blocking");
     assert_eq!(sum, 42);
+
+    // A returning evaluation whose reductions exceed the budget must still be
+    // rejected as ReductionLimit rather than slipping through on completion.
+    let small_reds = EntryBudget {
+        max_reductions: 50,
+        max_idle: Duration::from_secs(1),
+    };
+    let over_budget: Result<i64, BoundedEvalError> =
+        node.eval_bounded_blocking("sdk_bounded_ic_probe", "burn", &[500_i64], small_reds);
+    assert!(
+        matches!(over_budget, Err(BoundedEvalError::ReductionLimit { used }) if used > 50),
+        "completed over-budget eval must report ReductionLimit, got {over_budget:?}"
+    );
 
     let tight_reds = EntryBudget {
         max_reductions: 40_000,
