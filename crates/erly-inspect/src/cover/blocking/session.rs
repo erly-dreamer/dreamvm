@@ -39,9 +39,11 @@ use crate::cover::blocking::types::{
 ///   original `.beam` bytes the companion reloads. The bytes come from the
 ///   per-module state rather than the module filter: only modules that
 ///   actually reached `cover_instrument/3` have anything to revert.
-/// - [`CoverPath::Native`] is `code:set_coverage_mode/1`, which is
-///   node-global, so one [`CleanupAction::SetCoverageModeNone`] reverts
-///   every module at once and the module list is irrelevant.
+/// - [`CoverPath::Native`] is node-global `code:set_coverage_mode/1`, which
+///   only affects code loaded after the call. One
+///   [`CleanupAction::SetCoverageModeNone`] resets that default so
+///   subsequent loads are uninstrumented; already-loaded instrumented
+///   modules are not visited, and no module list is involved.
 pub(crate) fn cleanup_actions_for(
     resolved_path: CoverPath,
     form_patch_states: &[FormPatchModuleState],
@@ -168,14 +170,19 @@ where
     Ok(())
 }
 
-/// Map an [`AnchorError`] to [`CoverClientError::AnchorRequired`].
+/// Map an [`AnchorError`] from an anchor-policy install onto the cover
+/// error family.
 ///
-/// Called when an anchor-policy install fails, from either coverage
-/// session family. Every [`AnchorError`] shape except a transport error
-/// (preserved as [`CoverClientError::Adapter`]) collapses into
-/// `AnchorRequired` with a static `reason` naming which install cause
-/// fired; the typed cause stays reachable through the direct
-/// [`crate::anchor::Anchor`] API.
+/// Called by both [`AnchorPolicy::RequireAnchor`] and
+/// [`AnchorPolicy::OptionalAnchor`] installs in the single-peer and
+/// cluster session families. Install failures (companion absent or
+/// incompatible, incomplete RPC, timeout, orphaned install, badrpc
+/// envelope, cleanup window too short) collapse into
+/// [`CoverClientError::AnchorRequired`] with a static `reason` naming
+/// which install cause fired; the typed cause stays reachable through
+/// the direct [`crate::anchor::Anchor`] API. Transport errors surface
+/// as [`CoverClientError::Adapter`], and `SpawnNotNegotiated`,
+/// `UnexpectedReply`, and `ActionCountOverflow` pass through unchanged.
 pub(crate) fn anchor_err_to_cover<E: std::error::Error + Send + Sync + 'static>(
     e: AnchorError<E>,
 ) -> CoverClientError {
@@ -211,7 +218,7 @@ pub(crate) fn anchor_err_to_cover<E: std::error::Error + Send + Sync + 'static>(
     }
 }
 
-/// Query `erlang:loaded_modules/0` to get all loaded module atoms.
+/// Query `erlang:loaded/0` to get all loaded module atoms.
 fn query_loaded_modules<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
@@ -384,9 +391,11 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     /// `Anchor::install` borrows `rpc` and `adapter` for the lifetime of the
     /// returned handle. The session needs those borrows too. We resolve this by
     /// installing the anchor inside `begin`, stashing only the `anchor_pid`
-    /// (not the handle), then dropping the `Anchor` handle. The handle's `Drop`
-    /// is fire-and-forget (no RPC); it does not issue a cleanup_now. On `end()`,
-    /// we reconstruct the cleanup_now RPC manually using the stashed pid.
+    /// (not the handle), then dropping the `Anchor` handle. Dropping the
+    /// handle only releases the local borrow: its `Drop` issues no RPC, and
+    /// the peer-side anchor process monitors the node connection
+    /// independently. The session keeps the stashed pid and issues the
+    /// cleanup_now itself on `end()` (and best-effort on `Drop`).
     ///
     /// # Partial-failure cleanup
     ///
@@ -439,7 +448,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                 let anchor = Anchor::install(rpc, adapter, local_node, vec![], timeout)
                     .map_err(anchor_err_to_cover)?;
                 let pid = anchor.anchor_pid().clone();
-                // Drop the Anchor handle. Its Drop is fire-and-forget;
+                // Drop the Anchor handle. Its Drop issues no RPC;
                 // our stashed (pid, action_count) takes over the cleanup_now
                 // responsibility. Action count starts at 0 (install with vec![]).
                 drop(anchor);
@@ -678,9 +687,11 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                     &self.instrumented,
                     timeout,
                 )?;
-                // Stop coverage on the peer so its counter arrays stop growing.
-                // Scope doc: native-path cleanup is "stopping coverage mode on
-                // the peer is sufficient." Mirrors `erly-cover-tokio::end`.
+                // Reset the peer's default coverage mode so subsequent code
+                // loads are not instrumented (already-loaded instrumented
+                // modules keep their counters). Scope doc: native-path
+                // cleanup is "stopping coverage mode on the peer is
+                // sufficient." Mirrors `erly-cover-tokio::end`.
                 native_set_coverage_mode_none(self.rpc, self.adapter, timeout)?;
                 snap
             }

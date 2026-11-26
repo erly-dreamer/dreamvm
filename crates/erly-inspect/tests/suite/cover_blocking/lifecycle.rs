@@ -216,10 +216,11 @@ fn fp_begin_registers_cover_uncover_per_module_with_original_beam() {
     }
 }
 
-/// The native path is `code:set_coverage_mode/1`, which is node-global: one
-/// call covers every module and one call reverts every module. So `begin`
-/// registers exactly one bare `set_coverage_mode_none` action regardless of
-/// how many modules the filter resolved to -- not one action per module.
+/// The native path is `code:set_coverage_mode/1`, which is node-global and
+/// only affects code loaded after the call: one call sets the default mode
+/// and one call resets it. So `begin` registers exactly one bare
+/// `set_coverage_mode_none` action regardless of how many modules the
+/// filter resolved to -- not one action per module.
 #[test]
 fn native_begin_registers_one_set_coverage_mode_none() {
     let pid = make_pid();
