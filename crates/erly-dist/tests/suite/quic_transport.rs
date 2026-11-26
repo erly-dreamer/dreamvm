@@ -1873,6 +1873,165 @@ async fn bulk_stream_mid_reset_and_inflight_byte_budget_enforcement() {
             "two unclaimed 40 KiB bulk streams must trip 64 KiB connection-wide budget"
         );
     }
+
+    // 5. A unidirectional stream stalled mid-header must NOT head-of-line
+    //    block subsequent causal lanes from being accepted and decoded.
+    {
+        let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+
+        let mut stalled = qconn.open_uni().await.unwrap();
+        stalled.write_all(&[0x01]).await.unwrap();
+
+        let mut enc = erly_dist::Connection::establish(DFlags::default(), 1, 1);
+        let frame = enc
+            .send(DistMessage::Send {
+                to: Pid::new(Atom::from_static("n1@127.0.0.1"), 1, 0, 1),
+                message: Term::Atom(Atom::from_static("unblocked")),
+                trace_token: None,
+            })
+            .unwrap();
+        let mut lane0 = qconn.open_uni().await.unwrap();
+        lane0.write_all(&[0x01, 0x00]).await.unwrap();
+        lane0.write_all(&frame).await.unwrap();
+
+        let events = tokio::time::timeout(
+            Duration::from_secs(1),
+            server_conn.poll_with_timeout(Duration::from_secs(1)),
+        )
+        .await
+        .expect("stalled uni header must not block other streams")
+        .unwrap();
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Message(_))),
+            "expected Message event despite stalled peer uni header, got {events:?}"
+        );
+        drop((stalled, lane0, server_conn));
+    }
+
+    // 6. Clean EOF mid-frame on a persistent causal lane publishes Closed +
+    //    ProtocolViolation instead of silently abandoning the partial frame.
+    {
+        let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+
+        let mut lane0 = qconn.open_uni().await.unwrap();
+        lane0
+            .write_all(&[0x01, 0x00, 0, 0, 0, 10, 1, 2])
+            .await
+            .unwrap();
+        let _ = lane0.finish();
+
+        let events = server_conn
+            .poll_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
+            "expected Closed after truncated causal lane EOF, got {events:?}"
+        );
+        let fatal = server_conn
+            .poll_with_timeout(Duration::from_millis(50))
+            .await
+            .expect_err("subsequent poll must surface ProtocolViolation");
+        assert!(
+            matches!(fatal, QuicDistError::ProtocolViolation { .. }),
+            "expected ProtocolViolation, got {fatal:?}"
+        );
+    }
+
+    // 6b. Clean EOF after a complete `DIST_FRAG_HEADER` (with `buf` drained
+    //     into `decoder.fragment_bufs`) and before `DIST_FRAG_CONT(1)` must
+    //     publish Closed + ProtocolViolation rather than silently discarding
+    //     the half-reassembled message.
+    {
+        let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+
+        let mut enc = erly_dist::Connection::establish(DFlags::default(), 1, 1);
+        let fragmented = enc
+            .send(DistMessage::Send {
+                to: Pid::new(Atom::from_static("n1@127.0.0.1"), 1, 0, 1),
+                message: Term::Binary(vec![0xABu8; erly_dist::FRAGMENT_SIZE + 1024]),
+                trace_token: None,
+            })
+            .unwrap();
+        let first_len =
+            u32::from_be_bytes([fragmented[0], fragmented[1], fragmented[2], fragmented[3]])
+                as usize;
+        assert!(
+            4 + first_len < fragmented.len(),
+            "test payload must produce at least two distribution fragments"
+        );
+
+        let mut lane0 = qconn.open_uni().await.unwrap();
+        lane0.write_all(&[0x01, 0x00]).await.unwrap();
+        lane0.write_all(&fragmented[..4 + first_len]).await.unwrap();
+        let _ = lane0.finish();
+
+        let events = server_conn
+            .poll_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
+            "expected Closed after mid-fragment causal lane EOF, got {events:?}"
+        );
+        let fatal = server_conn
+            .poll_with_timeout(Duration::from_millis(50))
+            .await
+            .expect_err("subsequent poll must surface ProtocolViolation");
+        assert!(
+            matches!(fatal, QuicDistError::ProtocolViolation { .. }),
+            "expected ProtocolViolation, got {fatal:?}"
+        );
+    }
+
+    // 7. Trailing bytes after the single frame on an ephemeral bulk stream are
+    //    rejected with ProtocolViolation before committing to rendezvous.
+    {
+        let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+        let (_ep, qconn, mut server_conn) = connect_raw_peer(&pki, accept_opts).await;
+
+        let tok = erly_dist::tokio::quic::BulkTransferToken::new(77, 1);
+        let mut enc = erly_dist::Connection::establish(
+            DFlags::default()
+                .clear(DFlag::DistHdrAtomCache)
+                .clear(DFlag::Fragments),
+            1,
+            1,
+        );
+        let frame = enc
+            .send(DistMessage::Send {
+                to: Pid::new(Atom::from_static("n1@127.0.0.1"), 1, 0, 1),
+                message: Term::Binary(vec![0x55u8; 2048]),
+                trace_token: None,
+            })
+            .unwrap();
+        let mut s = qconn.open_uni().await.unwrap();
+        s.write_all(&[0x02, 0x00]).await.unwrap();
+        s.write_all(&tok.0).await.unwrap();
+        s.write_all(&frame).await.unwrap();
+        s.write_all(&[0xFF]).await.unwrap();
+        let _ = s.finish();
+
+        let events = server_conn
+            .poll_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Closed { .. })),
+            "trailing byte on bulk stream must close connection, got {events:?}"
+        );
+        let fatal = server_conn
+            .poll_with_timeout(Duration::from_millis(50))
+            .await
+            .expect_err("subsequent poll must surface ProtocolViolation");
+        assert!(
+            matches!(fatal, QuicDistError::ProtocolViolation { .. }),
+            "expected ProtocolViolation, got {fatal:?}"
+        );
+    }
 }
 
 trait BudgetAcceptClone {
@@ -2619,4 +2778,204 @@ async fn zero_timeout_poll_preserves_remaining_pre_close_messages() {
         server_conn.poll_with_timeout(Duration::ZERO).await.is_err(),
         "poll after Closed delivery must fail"
     );
+}
+
+/// Concurrent resumed 1-RTT and full-handshake attempts sharing one
+/// `QuicClientEndpoint` cache entry must isolate their TLS handshake
+/// observation windows so the full handshake cannot cause the resumed attempt
+/// to skip `verify_resumed_server_cert` or report `is_session_resumed() == false`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_full_handshake_does_not_corrupt_resumed_1rtt_detection_or_pin_check() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use erly_dist::tokio::tls::{ServerCertVerifier, TlsClientMode, VerifyError};
+    use rustls::pki_types::CertificateDer;
+
+    struct CountingVerifier {
+        inner: Arc<dyn ServerCertVerifier>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ServerCertVerifier for CountingVerifier {
+        fn verify(
+            &self,
+            peer_cert: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            peer_node: &NodeName,
+        ) -> Result<(), VerifyError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.verify(peer_cert, intermediates, peer_node)
+        }
+    }
+
+    let pki = TempPki::generate();
+    let server_id = identity("n1@127.0.0.1", HandshakeRole::Acceptor);
+    let client_id = identity("n2@127.0.0.1", HandshakeRole::Initiator);
+
+    let mut accept_opts1 = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+    accept_opts1.transport.allow_0rtt_handshake = false;
+    let mut listener1 = bind_without_epmd(
+        &server_id,
+        "test-cookie",
+        "127.0.0.1:0".parse().unwrap(),
+        accept_opts1,
+    )
+    .await
+    .unwrap();
+    let addr1 = listener1.local_addr();
+
+    // Second listener with identical cert & NodeName but distinct TLS ticket
+    // keys so connects to `addr2` always fall back to a full TLS 1.3 handshake
+    // while sharing the exact same `CachedClientTls` entry on the client.
+    let mut accept_opts2 = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
+    accept_opts2.transport.allow_0rtt_handshake = false;
+    let mut listener2 = bind_without_epmd(
+        &server_id,
+        "test-cookie",
+        "127.0.0.1:0".parse().unwrap(),
+        accept_opts2,
+    )
+    .await
+    .unwrap();
+    let addr2 = listener2.local_addr();
+
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let mut connect_opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
+    connect_opts.transport.allow_0rtt_handshake = false;
+    if let TlsClientMode::MutualAuth {
+        ref mut additional_verifier,
+        ..
+    } = connect_opts.tls.mode
+    {
+        let inner = additional_verifier
+            .take()
+            .expect("from_dist_tls installs ServerSidePinVerifier");
+        *additional_verifier = Some(Arc::new(CountingVerifier {
+            inner,
+            calls: Arc::clone(&verify_calls),
+        }));
+    }
+
+    let endpoint = QuicClientEndpoint::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+
+    // 1. Prime the per-node TLS 1.3 session store via a full handshake to listener1.
+    let accept_initial = tokio::spawn(async move {
+        let conn = listener1.accept().await.unwrap();
+        (listener1, conn)
+    });
+    let initial_client = endpoint
+        .connect_at(
+            addr1,
+            &client_id,
+            &server_id.node_name,
+            "test-cookie",
+            &connect_opts,
+        )
+        .await
+        .unwrap();
+    let (mut listener1, initial_server) = accept_initial.await.unwrap();
+    assert!(!initial_client.is_session_resumed());
+    assert!(!initial_server.is_session_resumed());
+    assert_eq!(verify_calls.load(Ordering::Acquire), 1);
+
+    // Wait for listener1's post-handshake NewSessionTicket to land in the cache.
+    let ticket_deadline = Instant::now() + Duration::from_secs(2);
+    while endpoint.session_tickets_stored_for(&server_id.node_name) == 0 {
+        assert!(
+            Instant::now() < ticket_deadline,
+            "expected TLS 1.3 session ticket from listener1"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    initial_client.close().await.unwrap();
+    initial_server.close().await.unwrap();
+
+    // 2. Launch a resumed 1-RTT connect to listener1 (delayed accept) concurrently
+    //    with a full-handshake connect to listener2 (immediate accept).
+    let accept_resumed = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        listener1.accept().await.unwrap()
+    });
+    let accept_full = tokio::spawn(async move { listener2.accept().await.unwrap() });
+
+    let ep_resumed = endpoint.clone();
+    let client_id_resumed = client_id.clone();
+    let peer_resumed = server_id.node_name.clone();
+    let opts_resumed = QuicConnectOptions {
+        tls: erly_dist::tokio::tls::TlsConfig {
+            mode: match &connect_opts.tls.mode {
+                TlsClientMode::MutualAuth {
+                    root_store,
+                    client_cert_chain,
+                    client_private_key,
+                    additional_verifier,
+                } => TlsClientMode::MutualAuth {
+                    root_store: Arc::clone(root_store),
+                    client_cert_chain: client_cert_chain.clone(),
+                    client_private_key: client_private_key.clone_key(),
+                    additional_verifier: additional_verifier.clone(),
+                },
+                _ => unreachable!(),
+            },
+            server_name_override: connect_opts.tls.server_name_override.clone(),
+            allowed_versions: connect_opts.tls.allowed_versions.clone(),
+            require_ocsp_staple: connect_opts.tls.require_ocsp_staple,
+        },
+        transport: connect_opts.transport.clone(),
+        ..QuicConnectOptions::default()
+    };
+
+    let resumed_task = tokio::spawn(async move {
+        ep_resumed
+            .connect_at(
+                addr1,
+                &client_id_resumed,
+                &peer_resumed,
+                "test-cookie",
+                &opts_resumed,
+            )
+            .await
+            .unwrap()
+    });
+
+    // Give the resumed attempt time to enter connect_with_endpoint before
+    // launching the concurrent full-handshake attempt on the same cache key.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let full_client = endpoint
+        .connect_at(
+            addr2,
+            &client_id,
+            &server_id.node_name,
+            "test-cookie",
+            &connect_opts,
+        )
+        .await
+        .unwrap();
+    let resumed_client = resumed_task.await.unwrap();
+    let resumed_server = accept_resumed.await.unwrap();
+    let full_server = accept_full.await.unwrap();
+
+    assert!(
+        resumed_client.is_session_resumed(),
+        "concurrent full handshake must not clear resumed 1-RTT status"
+    );
+    assert!(
+        !full_client.is_session_resumed(),
+        "listener2 fallback must report full handshake"
+    );
+    assert!(
+        !resumed_server.is_session_resumed(),
+        "acceptor reports false per Quinn metadata contract"
+    );
+    assert_eq!(
+        verify_calls.load(Ordering::Acquire),
+        3,
+        "additional verifier must run on initial full, resumed 1-RTT, and concurrent full handshakes"
+    );
+
+    resumed_client.close().await.unwrap();
+    full_client.close().await.unwrap();
+    resumed_server.close().await.unwrap();
+    full_server.close().await.unwrap();
 }

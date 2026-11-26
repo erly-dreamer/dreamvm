@@ -473,6 +473,13 @@ impl Connection {
         self.observer = None;
     }
 
+    /// Whether any fragmented distribution message is still awaiting
+    /// continuation frames (`DIST_FRAG_CONT`).
+    #[cfg(feature = "quic")]
+    pub(crate) fn has_incomplete_fragments(&self) -> bool {
+        !self.fragment_bufs.is_empty()
+    }
+
     /// Frame one already encoded send without walking or flattening its ETF terms.
     #[doc(hidden)]
     #[allow(clippy::result_large_err)] // Exact source return must not allocate on rejection.
