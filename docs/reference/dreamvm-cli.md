@@ -330,7 +330,8 @@ On Unix, `dreamvm erl -epmd 'COMMAND' -name NAME` uses `COMMAND` to start an
 external EPMD before the VM starts. This is useful for an OTP-compatible custom
 launcher or wrapper; most applications should use `--epmd-mode` instead. The
 custom command runs only for a named node, and `-start_epmd false` suppresses
-it. If the command does not leave an EPMD listening, node startup fails rather
+it while keeping `-start_epmd` visible through `init:get_argument(start_epmd)`.
+If the command does not leave an EPMD listening, node startup fails rather
 than silently falling back to DREAM's embedded daemon.
 
 `dreamvm erl -no_epmd -proto_dist PROTOCOL` starts an unnamed VM without

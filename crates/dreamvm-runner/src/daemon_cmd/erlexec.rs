@@ -431,12 +431,6 @@ pub(super) fn extract_erlexec_frontend_flags(
             i += 2;
             continue;
         }
-        if tokens[i] == "-start_epmd" {
-            // Parsing above proved that the positional value exists and is a
-            // lowercase erlexec boolean.
-            i += 2;
-            continue;
-        }
         if tokens[i] == "-epmd" {
             // Parsing above proved that the positional command exists. Like
             // erlexec, consume it at the launcher boundary rather than
@@ -1347,4 +1341,59 @@ pub(super) fn elixir_cli_flag_class(tok: &str) -> Option<(CompatFlagSupport, usi
         _ => return None,
     };
     Some(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toks(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn extract_erlexec_frontend_flags_preserves_start_epmd_for_init() {
+        let frontend = extract_erlexec_frontend_flags(toks(&[
+            "-start_epmd",
+            "false",
+            "-noshell",
+            "-env",
+            "FOO",
+            "bar",
+            "-epmd",
+            "/bin/true",
+            "-extra",
+            "-start_epmd",
+            "bogus",
+        ]))
+        .expect("valid frontend flags");
+
+        assert_eq!(frontend.epmd_mode, Some("external"));
+        assert_eq!(frontend.epmd_start_command.as_deref(), Some("/bin/true"));
+        assert_eq!(frontend.environment, vec!["FOO=bar".to_owned()]);
+        assert_eq!(
+            frontend.flags,
+            toks(&[
+                "-start_epmd",
+                "false",
+                "-noshell",
+                "-extra",
+                "-start_epmd",
+                "bogus",
+            ])
+        );
+    }
+
+    #[test]
+    fn extract_erlexec_frontend_flags_preserves_repeated_start_epmd_in_order() {
+        let frontend =
+            extract_erlexec_frontend_flags(toks(&["-start_epmd", "true", "-start_epmd", "false"]))
+                .expect("valid repeated start_epmd");
+
+        assert_eq!(frontend.epmd_mode, Some("external"));
+        assert_eq!(
+            frontend.flags,
+            toks(&["-start_epmd", "true", "-start_epmd", "false"])
+        );
+    }
 }
