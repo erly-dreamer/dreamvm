@@ -389,8 +389,9 @@ pub(crate) fn erts_vsn_for_otp(otp_vsn: &str) -> String {
 
 /// Locate the workspace release binary.
 ///
-/// Strategy: use `cargo metadata` to find the workspace root, then
-/// `<workspace_root>/target/release/dreamvm`.
+/// Strategy: resolve Cargo's `target_directory` through `cargo metadata`
+/// (which honors per-worktree `target-dir` overrides and `CARGO_TARGET_DIR`),
+/// then `<target_directory>/release/dreamvm`.
 fn locate_release_binary() -> Result<PathBuf, String> {
     // `target_directory`, not `workspace_root` + "target": a worktree that
     // redirects `target-dir` to a per-slot disk builds nothing in-tree, so the

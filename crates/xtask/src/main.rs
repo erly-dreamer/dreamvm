@@ -1036,8 +1036,9 @@ fn cmd_preflight() -> Result<(), String> {
             &["xtask", "check-companion-beams"],
             None,
         ),
-        // LAST: expected to fail until every corpus suite has a baseline, and
-        // it must not mask the checks above it.
+        // LAST: it compares the upstream suite candidates against the checked-in
+        // baselines, so a missing or stale baseline surfaces here rather than
+        // masking the checks above it.
         (
             "corpus-coverage",
             &["xtask", "corpus-coverage", "--check"],

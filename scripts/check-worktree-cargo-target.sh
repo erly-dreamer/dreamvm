@@ -26,6 +26,11 @@ fail() {
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
     configured="$CARGO_TARGET_DIR"
     source_name="CARGO_TARGET_DIR"
+elif [[ -n "${CARGO_BUILD_TARGET_DIR:-}" ]]; then
+    # Cargo resolves `build.target-dir` from this env mapping too, and both
+    # env overrides beat the config file, so guard the same chain Cargo uses.
+    configured="$CARGO_BUILD_TARGET_DIR"
+    source_name="CARGO_BUILD_TARGET_DIR"
 elif [[ -f "$config" ]]; then
     configured="$(awk '
         /^[[:space:]]*\[build\][[:space:]]*$/ { in_build = 1; next }
