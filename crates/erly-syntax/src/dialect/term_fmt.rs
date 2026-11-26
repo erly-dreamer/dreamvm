@@ -298,7 +298,7 @@ fn fmt_leaf(f: &mut fmt::Formatter<'_>, dialect: Dialect, term: &Term) -> fmt::R
         }
         Term::Atom(atom) => atom_fmt::fmt_atom(f, dialect, atom),
         Term::Nil => f.write_str("[]"),
-        Term::Binary(bytes) => fmt_binary(f, bytes),
+        Term::Binary(bytes) => fmt_binary(f, dialect, bytes),
         Term::BitBinary(bb) => {
             // Render as `<<N bits>>`.
             //
@@ -368,20 +368,22 @@ fn fmt_biguint_decimal(f: &mut fmt::Formatter<'_>, digits_le: &[u8]) -> fmt::Res
 }
 
 /// Render a binary as Erlang/Elixir `<<...>>`.
-fn fmt_binary(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
+fn fmt_binary(f: &mut fmt::Formatter<'_>, dialect: Dialect, bytes: &[u8]) -> fmt::Result {
     // If the bytes are valid UTF-8 and contain only printable-ish characters,
     // render as a string binary for readability. Otherwise render as a byte list.
     // This matches the crashdump-engine convention.
     //
     // String contents are escaped per Erlang string syntax: `"` and `\` must
     // be backslash-escaped; otherwise the produced `<<"...">>` is not parseable
-    // back as a binary literal.
+    // back as a binary literal. For Erlang/Gleam, non-ASCII UTF-8 strings carry
+    // `/utf8` so the rendered literal preserves the original UTF-8 bytes rather
+    // than re-encoding code points as Latin-1 bytes.
     if bytes.len() <= 32 {
         if let Ok(s) = std::str::from_utf8(bytes)
             && !s.is_empty()
             && s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t')
         {
-            return fmt_string_binary(f, s);
+            return fmt_string_binary(f, dialect, s);
         }
         f.write_str("<<")?;
         for (i, b) in bytes.iter().enumerate() {
@@ -393,7 +395,7 @@ fn fmt_binary(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
         f.write_str(">>")
     } else if let Ok(s) = std::str::from_utf8(bytes) {
         if s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') {
-            return fmt_string_binary(f, s);
+            return fmt_string_binary(f, dialect, s);
         }
         write!(f, "<<...>> ({} bytes)", bytes.len())
     } else {
@@ -401,10 +403,14 @@ fn fmt_binary(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     }
 }
 
-fn fmt_string_binary(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+fn fmt_string_binary(f: &mut fmt::Formatter<'_>, dialect: Dialect, s: &str) -> fmt::Result {
     f.write_str("<<\"")?;
     escape_erl_string(f, s)?;
-    f.write_str("\">>")
+    if !s.is_ascii() && matches!(dialect, Dialect::Erlang | Dialect::Gleam) {
+        f.write_str("\"/utf8>>")
+    } else {
+        f.write_str("\">>")
+    }
 }
 
 /// Escape a UTF-8 string for inclusion in an Erlang `"..."` string literal.

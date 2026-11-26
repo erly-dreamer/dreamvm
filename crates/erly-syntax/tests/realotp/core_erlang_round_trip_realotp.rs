@@ -31,6 +31,7 @@
 // `escript_available()` when the BEAM toolchain is absent and run by
 // default otherwise, per `CONTRIBUTING.md` test discipline.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -105,12 +106,17 @@ fn rendered_oracle_modules_compile_via_from_core() {
         .map(|(name, source)| (name.as_str(), source.as_str()))
         .collect();
 
+    let mut seen = BTreeSet::new();
     for (name, fields) in probe(&blocks, false) {
         let source = sources
             .iter()
             .find(|(candidate, _)| *candidate == name)
             .map(|(_, source)| source.as_str())
             .unwrap_or_else(|| panic!("probe reported an unexpected fixture `{name}`"));
+        assert!(
+            seen.insert(name.clone()),
+            "probe reported duplicate fixture `{name}`"
+        );
         assert_eq!(
             fields.first().map(String::as_str),
             Some("ok"),
@@ -118,6 +124,12 @@ fn rendered_oracle_modules_compile_via_from_core() {
             fields.join("\t")
         );
     }
+
+    let expected: BTreeSet<String> = FIXTURE_NAMES.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(
+        seen, expected,
+        "probe fixture coverage mismatch: expected every fixture exactly once"
+    );
 }
 
 #[test]
@@ -189,7 +201,7 @@ fn float_literals_round_trip_through_otp() {
     let source = render(&float_module()).unwrap();
     let results = probe(&[("floats", &source)], true);
 
-    let mut seen = Vec::new();
+    let mut seen = BTreeSet::new();
     for (_, fields) in &results {
         let mut fields = fields.iter().map(String::as_str);
         match fields.next() {
@@ -209,6 +221,10 @@ fn float_literals_round_trip_through_otp() {
             .find(|(candidate, _)| *candidate == name)
             .map(|(_, value)| *value)
             .unwrap_or_else(|| panic!("probe reported an unexpected function `{name}`"));
+        assert!(
+            seen.insert(name.to_owned()),
+            "probe reported duplicate float function `{name}`\n\nRendered source:\n{source}"
+        );
         let got_bits =
             u64::from_str_radix(bits_hex, 16).expect("probe reports 16 hex digits of float bits");
 
@@ -219,21 +235,45 @@ fn float_literals_round_trip_through_otp() {
              (ours {expected:e}, recompiled {:e})\n\nRendered source:\n{source}",
             f64::from_bits(got_bits)
         );
-        assert!(
-            source.contains(float_to_list),
-            "{name}: rendered source carries no `{float_to_list}` -- \
-             render disagrees with float_to_list/1, which is what \
-             core_pp.erl uses for float literals\n\nRendered source:\n{source}"
+        let def_header = format!("'{name}'/0 =");
+        let def_start = source.find(&def_header).unwrap_or_else(|| {
+            panic!(
+                "rendered source missing definition `{def_header}`\n\nRendered source:\n{source}"
+            )
+        });
+        let def_tail = &source[def_start + def_header.len()..];
+        let def_end = def_tail
+            .find("\n'")
+            .or_else(|| def_tail.find("\nend"))
+            .unwrap_or(def_tail.len());
+        let def_body = &def_tail[..def_end];
+        // Compare the complete trimmed expression line, not a substring: a
+        // non-canonical spelling such as `03.50000000000000000000e+00`
+        // contains the canonical `3.50000000000000000000e+00`, and a wrong
+        // literal with the canonical text only in a trailing comment
+        // (`3.5 % 3.50000000000000000000e+00`) carries the canonical token.
+        let literal_line = def_body
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
+        assert_eq!(
+            literal_line, float_to_list,
+            "{name}: rendered expression line `{literal_line}` is not exactly \
+             float_to_list/1 output `{float_to_list}` -- render disagrees with \
+             float_to_list/1, which is what core_pp.erl uses for float literals\n\n\
+             Rendered source:\n{source}"
         );
-        seen.push(name.to_owned());
     }
 
+    let expected: BTreeSet<String> = ROUND_TRIP_FLOATS
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
     assert_eq!(
-        seen.len(),
-        ROUND_TRIP_FLOATS.len(),
-        "probe reported {} floats for {} functions: {seen:?}\n\nRendered source:\n{source}",
-        seen.len(),
-        ROUND_TRIP_FLOATS.len()
+        seen, expected,
+        "probe float function coverage mismatch\n\nRendered source:\n{source}"
     );
 }
 

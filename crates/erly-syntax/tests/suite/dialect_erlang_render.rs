@@ -421,6 +421,28 @@ fn erlang_term_binary_escapes_quote_and_backslash() {
 }
 
 #[test]
+fn erlang_term_binary_non_ascii_utf8_preserves_bytes_with_utf8_specifier() {
+    let short = Term::Binary("caf\u{e9}".as_bytes().to_vec());
+    assert_eq!(erl().term(&short).to_string(), "<<\"caf\u{e9}\"/utf8>>");
+
+    let emoji = Term::Binary("\u{1f600}".as_bytes().to_vec());
+    assert_eq!(erl().term(&emoji).to_string(), "<<\"\u{1f600}\"/utf8>>");
+
+    // Long (>32 byte) printable UTF-8 binaries take the same /utf8 path in Erlang.
+    let long_bytes = "caf\u{e9}-".repeat(10).into_bytes();
+    assert!(long_bytes.len() > 32);
+    let long = Term::Binary(long_bytes);
+    let rendered = erl().term(&long).to_string();
+    assert!(rendered.starts_with("<<\"") && rendered.ends_with("\"/utf8>>"));
+
+    // Elixir string binaries default to UTF-8, so no Erlang `/utf8` suffix is emitted.
+    assert_eq!(
+        Dialect::Elixir.term(&short).to_string(),
+        "<<\"caf\u{e9}\">>"
+    );
+}
+
+#[test]
 fn erlang_term_export_uses_canonical_atom_quoting() {
     // `fun M:F/A` must canonical-quote both atoms; bare `Atom` Display would
     // emit `fun lists:odd name/0` for a name that needs quoting.
