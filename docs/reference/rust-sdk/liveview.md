@@ -25,13 +25,15 @@ transport behavior.
 Every projection and render phase is bounded by `dreamvm_liveview::Limits`
 (enforced through `ProjectionBudget`). Checked arithmetic rejects overflow, and
 breaching any ceiling returns `ViewError::LimitExceeded` before allocating or
-publishing partial output.
+publishing partial output. At the linked BEAM boundary, `ViewError::LimitExceeded`
+and `ViewError::AllocationRefused` raise `system_limit`, while malformed wire
+arguments, invalid fields, and unrecognized views or events raise `badarg`.
 
 | Limit field | Default value | Scope and accounting |
 | --- | --- | --- |
 | `depth` | `16` | Logical container nesting (maps/records, tuples, and lists). Proper list tails do not increase depth; `Component<A>` and `Option<T>` wrappers add no extra level. |
 | `nodes` | `65_536` | Aggregate scalars, containers, list cells, keys, and prepared descriptor roles visited or built. |
-| `rows` | `1_024` | Maximum rows admitted by a `KeyedRows<A>` collection. |
+| `rows` | `1_024` | Maximum rows admitted by a `KeyedRows<A>` collection (`KeyedRows::new` and scoped `KeyedRows` decode both cap at `1_024` rows, or a lower phase `rows` limit). |
 | `binary_bytes` | `65_536` (`64 KiB`) | Largest visible whole-byte binary admitted before copying (and the byte ceiling for `InternalRoute`). |
 | `bytes` | `1_048_576` (`1 MiB`) | Aggregate copied, escaped, and encoded bytes per phase. |
 | `lookup_pairs` | `4_096` | Maximum candidate key/value cohort admitted by a single map lookup (`MAX_MAP_PAIRS`). |

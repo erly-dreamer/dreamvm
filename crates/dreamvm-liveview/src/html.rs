@@ -80,6 +80,48 @@ fn escape_context(
     Ok(out)
 }
 
+pub(crate) const MAX_ROUTE_BYTES: usize = 65_536;
+
+pub(crate) fn validate_route_str(source: &str) -> Result<(), ViewError> {
+    let bytes = source.as_bytes();
+    if !source.starts_with('/')
+        || source.starts_with("//")
+        || source.len() > MAX_ROUTE_BYTES
+        || bytes
+            .iter()
+            .any(|b| b.is_ascii_control() || *b == b'\\' || *b == b' ')
+    {
+        return Err(ViewError::InvalidRoute);
+    }
+    let mut i = 0;
+    let mut in_path = true;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'?' | b'#') {
+            in_path = false;
+        }
+        if bytes[i] == b'%' {
+            let Some(hex) = bytes.get(i + 1..i + 3) else {
+                return Err(ViewError::InvalidRoute);
+            };
+            let digit = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            let Some(value) = digit(hex[0]).zip(digit(hex[1])).map(|(a, b)| a * 16 + b) else {
+                return Err(ViewError::InvalidRoute);
+            };
+            if value.is_ascii_control() || (in_path && matches!(value, b'\\' | b'/')) {
+                return Err(ViewError::InvalidRoute);
+            }
+            i += 2;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Checked same-origin path. It is a navigation value, never authorization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InternalRoute(String);
@@ -92,45 +134,10 @@ impl InternalRoute {
     ///
     /// # Errors
     /// Returns [`ViewError::InvalidRoute`] for external, ambiguous, malformed or oversized route syntax.
-    pub fn parse(text: impl AsRef<str> + Into<String>) -> Result<Self, ViewError> {
-        let source = text.as_ref();
-        let bytes = source.as_bytes();
-        if !source.starts_with('/')
-            || source.starts_with("//")
-            || source.len() > 65_536
-            || bytes
-                .iter()
-                .any(|b| b.is_ascii_control() || *b == b'\\' || *b == b' ')
-        {
-            return Err(ViewError::InvalidRoute);
-        }
-        let mut i = 0;
-        let mut in_path = true;
-        while i < bytes.len() {
-            if matches!(bytes[i], b'?' | b'#') {
-                in_path = false;
-            }
-            if bytes[i] == b'%' {
-                let Some(hex) = bytes.get(i + 1..i + 3) else {
-                    return Err(ViewError::InvalidRoute);
-                };
-                let digit = |b: u8| match b {
-                    b'0'..=b'9' => Some(b - b'0'),
-                    b'a'..=b'f' => Some(b - b'a' + 10),
-                    b'A'..=b'F' => Some(b - b'A' + 10),
-                    _ => None,
-                };
-                let Some(value) = digit(hex[0]).zip(digit(hex[1])).map(|(a, b)| a * 16 + b) else {
-                    return Err(ViewError::InvalidRoute);
-                };
-                if value.is_ascii_control() || (in_path && matches!(value, b'\\' | b'/')) {
-                    return Err(ViewError::InvalidRoute);
-                }
-                i += 2;
-            }
-            i += 1;
-        }
-        Ok(Self(text.into()))
+    pub fn parse<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Result<Self, ViewError> {
+        let cow = text.into();
+        validate_route_str(&cow)?;
+        Ok(Self(cow.into_owned()))
     }
 
     /// Build a local route by percent-encoding each path segment.
@@ -142,16 +149,22 @@ impl InternalRoute {
     ) -> Result<Self, ViewError> {
         let mut text = String::new();
         for segment in segments {
+            if text.len() >= MAX_ROUTE_BYTES {
+                return Err(ViewError::InvalidRoute);
+            }
             text.push('/');
             for byte in segment.as_ref().bytes() {
                 if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                    if text.len() >= MAX_ROUTE_BYTES {
+                        return Err(ViewError::InvalidRoute);
+                    }
                     text.push(char::from(byte));
                 } else {
+                    if text.len() + 3 > MAX_ROUTE_BYTES {
+                        return Err(ViewError::InvalidRoute);
+                    }
                     use std::fmt::Write;
                     write!(&mut text, "%{byte:02X}").map_err(|_| ViewError::InvalidRoute)?;
-                }
-                if text.len() > 65_536 {
-                    return Err(ViewError::InvalidRoute);
                 }
             }
         }
@@ -439,6 +452,9 @@ pub fn attribute_boolean(
     b.nodes(1)?;
     if *v {
         let total_len = name.len() + 1;
+        if total_len > b.limits.binary_bytes {
+            return Err(ViewError::LimitExceeded);
+        }
         b.bytes(total_len)?;
         if total_len <= 23 {
             let mut buf = [0u8; 23];

@@ -47,22 +47,27 @@ impl ViewEffects {
         name: impl AsRef<str>,
         payload: impl IntoIterator<Item = (impl AsRef<str>, Value)>,
     ) -> Result<(), ViewError> {
-        self.budget.nodes(3)?;
-        crate::dispatch::admit_text(name.as_ref(), &self.budget)?;
-        let mut pairs = Vec::new();
-        for (key, value) in payload {
-            self.budget.nodes(3)?;
-            crate::dispatch::admit_text(key.as_ref(), &self.budget)?;
-            crate::dispatch::admit_value(&value, &self.budget)?;
-            pairs
-                .try_reserve(1)
-                .map_err(|_| ViewError::AllocationRefused)?;
-            pairs.push((key.as_ref().to_owned(), value));
-        }
+        let name = name.as_ref();
+        self.budget.nodes(2)?;
+        crate::dispatch::admit_text(name, &self.budget)?;
+        let pairs = self.budget.nested(|| {
+            let mut pairs = Vec::new();
+            for (key, value) in payload {
+                let key = key.as_ref();
+                self.budget.nodes(3)?;
+                crate::dispatch::admit_text(key, &self.budget)?;
+                crate::dispatch::admit_value(&value, &self.budget)?;
+                pairs
+                    .try_reserve(1)
+                    .map_err(|_| ViewError::AllocationRefused)?;
+                pairs.push((key.to_owned(), value));
+            }
+            Ok(pairs)
+        })?;
         self.pushes
             .try_reserve(1)
             .map_err(|_| ViewError::AllocationRefused)?;
-        self.pushes.push((name.as_ref().to_owned(), pairs));
+        self.pushes.push((name.to_owned(), pairs));
         Ok(())
     }
 

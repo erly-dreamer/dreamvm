@@ -167,6 +167,7 @@ impl Registration {
                 finish::<V>(V::handle_params(params, route, assigns, ctx)?, false)
             },
             resume: |env, args, ctx| {
+                let allow_reply = boolean(args, 5)?;
                 let cont = make_payload(env, args, 1)?
                     .assign::<<V::Host as HostProtocol>::Continuation>(
                         "__dreamvm_value__",
@@ -192,16 +193,14 @@ impl Registration {
                         )
                         .map_err(|_| HostError::InvalidReply),
                 };
-                ready(
-                    V::resume_host(cont, reply, original, ctx)?,
-                    boolean(args, 5)?,
-                )
+                ready(V::resume_host(cont, reply, original, ctx)?, allow_reply)
             },
             render: |source, track, b| {
                 let template = V::template();
                 if template.context != ContentContext::Html {
                     return Err(ViewError::InvalidContext);
                 }
+                source.ensure_map()?;
                 b.nodes(template.slots.len())?;
                 let mut dynamics = Vec::new();
                 dynamics
@@ -645,6 +644,22 @@ fn encode_dynamic<S: TermSink>(sink: &mut S, v: Dynamic) -> Result<RawWord, Enco
     }
 }
 
+#[inline]
+const fn view_err_to_bif_err(err: ViewError) -> BifErr {
+    match err {
+        ViewError::LimitExceeded | ViewError::AllocationRefused => BifErr::SystemLimit,
+        ViewError::UnknownView
+        | ViewError::UnknownEvent
+        | ViewError::ProjectionRefused
+        | ViewError::InvalidField
+        | ViewError::InvalidContext
+        | ViewError::DuplicateKey
+        | ViewError::InvalidRoute
+        | ViewError::MultipleNavigation
+        | ViewError::HostUnavailable => BifErr::BadArg,
+    }
+}
+
 fn invoke<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -652,8 +667,9 @@ fn invoke<'ctx, 'call, 'vm>(
     connected: bool,
 ) -> BifRet<'call> {
     let budget = ProjectionBudget::default();
-    let Ok(view) = find(env, args, &budget) else {
-        return BifRet::err(BifErr::BadArg);
+    let view = match find(env, args, &budget) {
+        Ok(view) => view,
+        Err(err) => return BifRet::err(view_err_to_bif_err(err)),
     };
     let pid = caller_pid(env);
     let ctx = ViewCtx {
@@ -661,8 +677,9 @@ fn invoke<'ctx, 'call, 'vm>(
         connected,
         budget: &budget,
     };
-    let Ok(result) = which(view)(env, args, &ctx) else {
-        return BifRet::err(BifErr::BadArg);
+    let result = match which(view)(env, args, &ctx) {
+        Ok(result) => result,
+        Err(err) => return BifRet::err(view_err_to_bif_err(err)),
     };
     let mut sink = BifCtxSink::new(env.ctx, env.atoms);
     match encode_action(&mut sink, result) {
@@ -686,12 +703,16 @@ fn cbif_liveview_template<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     }
     let budget = ProjectionBudget::default();
-    let Ok(view) = find(env, args, &budget) else {
-        return BifRet::err(BifErr::BadArg);
+    let view = match find(env, args, &budget) {
+        Ok(view) => view,
+        Err(err) => return BifRet::err(view_err_to_bif_err(err)),
     };
     let (segments, fingerprint, root, context) = (view.template)();
-    if context != ContentContext::Html || crate::render::metadata(segments, &budget).is_err() {
+    if context != ContentContext::Html {
         return BifRet::err(BifErr::BadArg);
+    }
+    if let Err(err) = crate::render::metadata(segments, &budget) {
+        return BifRet::err(view_err_to_bif_err(err));
     }
     let mut sink = BifCtxSink::new(env.ctx, env.atoms);
     let built = (|| -> Result<RawWord, EncodeError> {
@@ -791,16 +812,22 @@ fn cbif_liveview_render_dynamics<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     }
     let budget = ProjectionBudget::default();
-    let (Ok(view), Ok(track)) = (find(env, args, &budget), boolean(args, 2)) else {
-        return BifRet::err(BifErr::BadArg);
+    let track = match boolean(args, 2) {
+        Ok(track) => track,
+        Err(err) => return BifRet::err(view_err_to_bif_err(err)),
+    };
+    let view = match find(env, args, &budget) {
+        Ok(view) => view,
+        Err(err) => return BifRet::err(view_err_to_bif_err(err)),
     };
     let values = {
-        let Ok(source) = make_payload(env, args, 1) else {
-            return BifRet::err(BifErr::BadArg);
+        let source = match make_payload(env, args, 1) {
+            Ok(source) => source,
+            Err(err) => return BifRet::err(view_err_to_bif_err(err)),
         };
         match (view.render)(source, track, &budget) {
             Ok(values) => values,
-            Err(_) => return BifRet::err(BifErr::BadArg),
+            Err(err) => return BifRet::err(view_err_to_bif_err(err)),
         }
     };
     let mut sink = BifCtxSink::new(env.ctx, env.atoms);

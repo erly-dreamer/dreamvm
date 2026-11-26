@@ -152,3 +152,115 @@ fn opaque_data_never_relaxes_path_authority_controls_or_escape_validation() {
         "/page?literal=%255C"
     );
 }
+
+#[test]
+fn route_parse_validates_single_cow_representation_and_from_segments_bounds_separators() {
+    use dreamvm_liveview::{InternalRoute, ViewError};
+    use std::borrow::Cow;
+
+    assert_eq!(
+        InternalRoute::parse(Cow::Borrowed("//evil.invalid/hijack")),
+        Err(ViewError::InvalidRoute)
+    );
+    assert_eq!(
+        InternalRoute::parse(Cow::Owned("//evil.invalid/hijack".to_owned())),
+        Err(ViewError::InvalidRoute)
+    );
+    assert_eq!(
+        InternalRoute::parse(String::from("/owned/ok"))
+            .unwrap()
+            .as_str(),
+        "/owned/ok"
+    );
+
+    let mut visited = 0usize;
+    let empty_segments = std::iter::from_fn(|| {
+        visited += 1;
+        if visited > 100_000 { None } else { Some("") }
+    });
+    assert_eq!(
+        InternalRoute::from_segments(empty_segments),
+        Err(ViewError::InvalidRoute)
+    );
+    assert!(
+        visited <= 65_537,
+        "from_segments must stop at the route length ceiling instead of visiting {visited} segments"
+    );
+
+    let exact_seg = "a".repeat(65_535);
+    let exact = InternalRoute::from_segments([exact_seg.as_str()]).unwrap();
+    assert_eq!(exact.as_str().len(), 65_536);
+}
+
+#[test]
+fn boolean_attribute_respects_binary_bytes_and_push_event_matches_ready_depth_and_single_borrow() {
+    use dreamvm_liveview::{Limits, ViewEffects, ViewError, attribute_boolean};
+    use std::cell::Cell;
+
+    let tight = ProjectionBudget::new(Limits {
+        binary_bytes: 4,
+        ..Limits::default()
+    });
+    assert_eq!(
+        attribute_boolean(&true, "disabled", &tight).unwrap_err(),
+        ViewError::LimitExceeded
+    );
+    assert!(
+        attribute_boolean(&false, "disabled", &tight)
+            .unwrap()
+            .is_empty_content()
+    );
+    let exact = ProjectionBudget::new(Limits {
+        binary_bytes: 9,
+        ..Limits::default()
+    });
+    assert_eq!(
+        text(attribute_boolean(&true, "disabled", &exact).unwrap()),
+        " disabled"
+    );
+
+    // Build a Value with nesting depth 16: inside a push_event payload container
+    // (1 level), total depth is 17 > default depth 16, matching Ready admission.
+    let mut depth16 = Value::Integer(1);
+    for _ in 0..16 {
+        depth16 = Value::List(vec![depth16]);
+    }
+    let mut effects = ViewEffects::default();
+    assert_eq!(
+        effects.push_event("deep", [("v", depth16)]),
+        Err(ViewError::LimitExceeded)
+    );
+
+    let mut depth15 = Value::Integer(1);
+    for _ in 0..15 {
+        depth15 = Value::List(vec![depth15]);
+    }
+    let mut ok_effects = ViewEffects::default();
+    ok_effects.push_event("ok_depth", [("v", depth15)]).unwrap();
+
+    struct SingleBorrowStr {
+        calls: Cell<usize>,
+        second: String,
+    }
+    impl AsRef<str> for SingleBorrowStr {
+        fn as_ref(&self) -> &str {
+            let n = self.calls.get();
+            self.calls.set(n + 1);
+            if n == 0 { "ok" } else { &self.second }
+        }
+    }
+    let name = SingleBorrowStr {
+        calls: Cell::new(0),
+        second: "x".repeat(70_000),
+    };
+    let key = SingleBorrowStr {
+        calls: Cell::new(0),
+        second: "y".repeat(70_000),
+    };
+    let mut single_effects = ViewEffects::default();
+    single_effects
+        .push_event(&name, [(&key, Value::Integer(7))])
+        .unwrap();
+    assert_eq!(name.calls.get(), 1, "event name must be borrowed once");
+    assert_eq!(key.calls.get(), 1, "payload key must be borrowed once");
+}
