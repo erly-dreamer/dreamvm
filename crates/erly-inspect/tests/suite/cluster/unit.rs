@@ -402,26 +402,24 @@ fn process_info_parses_group_leader() {
 }
 
 #[test]
-fn process_info_undefined_key_becomes_none() {
-    // When OTP returns the atom `undefined` for a specific key in the proplist.
+fn process_info_bare_undefined_element_is_unexpected_reply() {
+    // OTP wraps every per-item result in a two-tuple
+    // (`erl_bif_info.c` `process_info_aux`); a bare `undefined` element
+    // only ever appears as the top-level dead-process return. Inside the
+    // list it would shift the positional validation, so the parser
+    // rejects the reply instead of skipping the element.
     let mut rpc = test_rpc();
     let pid = test_pid();
     let keys = ProcessInfoKeys(vec![Item::Status, Item::Reductions]);
     let (_, _, parser) = erly_inspect::cluster::process::info(&mut rpc, pid, keys).expect("info");
-    // status returns `undefined` for some reason, reductions returns 0.
     let reply = make_list(vec![
         Term::Atom(Atom::known("undefined")),
         tuple2(Term::Atom(Atom::known("reductions")), int(0)),
     ]);
-    let result = parser
-        .parse(reply)
-        .expect("parse with undefined key")
-        .expect("alive");
-    assert_eq!(
-        result.status, None,
-        "status should be None when key is undefined"
+    assert!(
+        parser.parse(reply).is_err(),
+        "a bare undefined element must be rejected, not skipped"
     );
-    assert_eq!(result.reductions, Some(0));
 }
 
 #[test]

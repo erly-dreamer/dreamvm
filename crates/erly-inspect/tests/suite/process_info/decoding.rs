@@ -65,6 +65,23 @@ fn registered_name_empty_list_means_unregistered() {
 }
 
 #[test]
+fn registered_name_empty_elements_with_improper_tail_is_decode_error() {
+    let improper_empty = Term::List {
+        elements: vec![],
+        tail: Box::new(atom_term("not_nil")),
+    };
+    let reply = proplist_reply("registered_name", improper_empty);
+    let err = query_one(Item::RegisteredName, reply).unwrap_err();
+    assert!(matches!(
+        err,
+        ProcessInfoError::DecodeItem {
+            item: Item::RegisteredName,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn registered_name_wrong_shape_is_decode_error() {
     let reply = proplist_reply("registered_name", Term::SmallInteger(42));
     let err = query_one(Item::RegisteredName, reply).unwrap_err();
@@ -1842,6 +1859,127 @@ fn multiple_dictionary_keys_accumulate_in_order() {
     assert_eq!(info.dictionary_keys[1].value, Some(second_value));
 }
 
+#[test]
+fn dictionary_key_mismatch_is_unexpected_reply() {
+    let requested = atom_term("requested_key");
+    let returned = atom_term("different_key");
+    let reply = proper_list(vec![Term::Tuple(vec![
+        Term::Tuple(vec![atom_term("dictionary"), returned]),
+        atom_term("value"),
+    ])]);
+    let err = parse_process_info_reply(
+        reply,
+        PROCESS_INFO,
+        QueryForm::ItemList,
+        &[Item::DictionaryKey(requested)],
+    )
+    .unwrap_err();
+    assert!(matches!(err, ProcessInfoError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn dictionary_key_matches_equivalent_integer_wire_tags() {
+    let requested = Term::Integer(7);
+    let returned = Term::SmallInteger(7);
+    let reply = proper_list(vec![Term::Tuple(vec![
+        Term::Tuple(vec![atom_term("dictionary"), returned.clone()]),
+        atom_term("ok"),
+    ])]);
+    let info = parse_process_info_reply(
+        reply,
+        PROCESS_INFO,
+        QueryForm::ItemList,
+        &[Item::DictionaryKey(requested)],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(info.dictionary_keys.len(), 1);
+    assert_eq!(info.dictionary_keys[0].key, returned);
+    assert_eq!(info.dictionary_keys[0].value, Some(atom_term("ok")));
+}
+
+#[test]
+fn process_info_items_descriptor_decodes_dictionary_key_queries() {
+    use erly_inspect::process_info::calls::ProcessInfoItems;
+
+    let key = atom_term("session");
+    let call = ProcessInfoItems {
+        pid: synthetic_pid(),
+        items: vec![Item::Status, Item::DictionaryKey(key.clone())],
+    };
+    let env = call.encode();
+    assert_eq!(env.function.as_str(), "process_info");
+
+    let reply = proper_list(vec![
+        Term::Tuple(vec![atom_term("status"), atom_term("waiting")]),
+        Term::Tuple(vec![
+            Term::Tuple(vec![atom_term("dictionary"), key.clone()]),
+            Term::SmallInteger(42),
+        ]),
+    ]);
+    let info = call.decode(reply).unwrap().unwrap();
+    assert_eq!(info.status, Some(ProcessStatus::Waiting));
+    assert_eq!(info.dictionary_keys.len(), 1);
+    assert_eq!(info.dictionary_keys[0].key, key);
+    assert_eq!(info.dictionary_keys[0].value, Some(Term::SmallInteger(42)));
+}
+
+#[test]
+fn item_list_rejects_unrequested_key_and_empty_nonempty_mismatch() {
+    // Requesting `[Item::Status]` must reject `{memory, 1024}`.
+    let wrong_key = proplist_reply("memory", Term::Integer(1024));
+    let err = parse_process_info_reply(
+        wrong_key,
+        PROCESS_INFO,
+        QueryForm::ItemList,
+        &[Item::Status],
+    )
+    .unwrap_err();
+    assert!(matches!(err, ProcessInfoError::UnexpectedReply { .. }));
+
+    // Requesting `[Item::Status]` must reject empty `[]` (both Nil and List).
+    assert!(matches!(
+        parse_process_info_reply(
+            Term::Nil,
+            PROCESS_INFO,
+            QueryForm::ItemList,
+            &[Item::Status]
+        ),
+        Err(ProcessInfoError::UnexpectedReply { .. })
+    ));
+    let empty_list = Term::List {
+        elements: vec![],
+        tail: Box::new(Term::Nil),
+    };
+    assert!(matches!(
+        parse_process_info_reply(
+            empty_list,
+            PROCESS_INFO,
+            QueryForm::ItemList,
+            &[Item::Status]
+        ),
+        Err(ProcessInfoError::UnexpectedReply { .. })
+    ));
+
+    // Requesting `[]` must reject non-empty replies.
+    let extra = proplist_reply("status", atom_term("waiting"));
+    assert!(matches!(
+        parse_process_info_reply(extra, PROCESS_INFO, QueryForm::ItemList, &[]),
+        Err(ProcessInfoError::UnexpectedReply { .. })
+    ));
+}
+
+#[test]
+fn default_form_rejects_noncanonical_empty_list() {
+    let empty_list = Term::List {
+        elements: vec![],
+        tail: Box::new(Term::Nil),
+    };
+    let err =
+        parse_process_info_reply(empty_list, PROCESS_INFO, QueryForm::Default, &[]).unwrap_err();
+    assert!(matches!(err, ProcessInfoError::UnexpectedReply { .. }));
+}
+
 // ---------------------------------------------------------------------------
 // Per-item undefined in proplist leaves field None
 // ---------------------------------------------------------------------------
@@ -2055,6 +2193,19 @@ fn process_flag_save_calls_negative_integer_is_unexpected_reply() {
     assert!(
         matches!(err, ProcessInfoError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn process_flag_save_calls_max_bound_decodes_and_above_is_unexpected_reply() {
+    let max_val = parse_process_flag_save_calls_reply(Term::Integer(10_000), PROCESS_FLAG).unwrap();
+    assert_eq!(max_val, 10_000);
+
+    let above_max =
+        parse_process_flag_save_calls_reply(Term::Integer(10_001), PROCESS_FLAG).unwrap_err();
+    assert!(
+        matches!(above_max, ProcessInfoError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for 10001, got {above_max:?}"
     );
 }
 

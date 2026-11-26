@@ -46,18 +46,21 @@ pub enum Locking {
 
 /// Typed result of `erlang:port_info/1`.
 ///
-/// OTP guarantees the following items appear in the proplist:
-/// `id`, `connected`, `links`, `name`, `input`, `output`.
-/// The item `registered_name` only appears if the port has a name;
-/// absent in the proplist when the port is anonymous.
+/// OTP normally emits `id`, `connected`, `links`, `name`, `input`, `output`,
+/// and `os_pid` (with `registered_name` included only when the port is
+/// registered). Every field is wrapped in `Option` so partial replies remain
+/// distinguishable from explicit empty or `undefined` values:
 ///
-/// `os_pid` is always emitted by OTP 26+; the value differs by port
-/// type: `undefined` for non-spawned ports (such as `fd` or
-/// `spawn_fd`), a non-negative integer for ports opened with `spawn`
-/// or `spawn_executable`.
+/// - `None` means the key was absent from the returned proplist.
+/// - `links`: `Some(vec![])` means `{links, []}` was present; `None` means
+///   `links` was omitted.
+/// - `os_pid`: `Some(None)` means `{os_pid, undefined}` was present (e.g. an
+///   `fd` or `spawn_fd` port); `Some(Some(n))` means `{os_pid, n}` was
+///   present (e.g. a `spawn` or `spawn_executable` port); `None` means
+///   `os_pid` was omitted.
 ///
-/// The decoder populates each field from the proplist; unknown keys are
-/// silently ignored (forward-compatibility for newer OTP versions).
+/// Unknown keys are silently ignored for forward-compatibility with newer OTP
+/// versions; duplicate recognized keys are rejected as malformed.
 ///
 /// OTP spec: `erts/preloaded/src/erlang.erl:12248-12258`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -67,7 +70,10 @@ pub struct PortInfo {
     /// `{connected, Pid}` -- the process connected to the port.
     pub connected: Option<Pid>,
     /// `{links, [Pid]}` -- processes linked to this port.
-    pub links: Vec<Pid>,
+    ///
+    /// `None` when the `links` key was absent from the proplist; `Some(vec![])`
+    /// when `{links, []}` was returned.
+    pub links: Option<Vec<Pid>>,
     /// `{name, String}` -- command name from `open_port/2`.
     pub name: Option<String>,
     /// `{input, non_neg_integer()}` -- bytes read from the port.
@@ -80,11 +86,11 @@ pub struct PortInfo {
     pub registered_name: Option<Atom>,
     /// `{os_pid, non_neg_integer() | undefined}` -- OS-level process id.
     ///
-    /// OTP always emits this key in the `port_info/1` proplist (OTP 26-29).
-    /// The value is `None` when OTP returned `{os_pid, undefined}` (non-spawned
-    /// ports such as `fd` or `spawn_fd` ports); `Some(n)` when OTP returned a
+    /// `None` when the `os_pid` key was absent from the proplist;
+    /// `Some(None)` when OTP returned `{os_pid, undefined}` (non-spawned ports
+    /// such as `fd` or `spawn_fd`); `Some(Some(n))` when OTP returned a
     /// non-negative integer (ports opened via `spawn` or `spawn_executable`).
-    pub os_pid: Option<u64>,
+    pub os_pid: Option<Option<u64>>,
 }
 
 // ---------------------------------------------------------------------------

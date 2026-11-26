@@ -146,11 +146,12 @@ fn port_info_reply_full_proplist_decodes_known_keys() {
         .unwrap();
     assert_eq!(info.id, Some(3));
     assert_eq!(info.connected, Some(pid));
-    assert!(info.links.is_empty());
+    assert_eq!(info.links, Some(vec![]));
     assert_eq!(info.name, Some("test_driver".to_owned()));
     assert_eq!(info.input, Some(0));
     assert_eq!(info.output, Some(0));
     assert!(info.registered_name.is_none());
+    assert_eq!(info.os_pid, None);
 }
 
 #[test]
@@ -189,7 +190,7 @@ fn port_info_reply_with_os_pid() {
     let info = parse_port_info_reply(reply, "erlang:port_info/1")
         .unwrap()
         .unwrap();
-    assert_eq!(info.os_pid, Some(12345));
+    assert_eq!(info.os_pid, Some(Some(12345)));
 }
 
 #[test]
@@ -207,7 +208,182 @@ fn port_info_reply_with_os_pid_undefined() {
     let info = parse_port_info_reply(reply, "erlang:port_info/1")
         .unwrap()
         .unwrap();
+    assert_eq!(info.os_pid, Some(None));
+}
+
+#[test]
+fn port_info_reply_empty_list_variant_is_unexpected_reply() {
+    let empty_list = Term::List {
+        elements: vec![],
+        tail: Box::new(Term::Nil),
+    };
+    let err = parse_port_info_reply(empty_list, "erlang:port_info/1").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PortInfoError::UnexpectedReply {
+                call: "erlang:port_info/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for noncanonical empty list, got {err:?}"
+    );
+}
+
+#[test]
+fn port_info_reply_duplicate_recognized_key_is_malformed_proplist() {
+    let dup_id = proper_list(vec![
+        tuple2(atom_term("id"), Term::SmallInteger(1)),
+        tuple2(atom_term("id"), Term::SmallInteger(2)),
+    ]);
+    assert!(matches!(
+        parse_port_info_reply(dup_id, "erlang:port_info/1"),
+        Err(PortInfoError::MalformedPropertyList {
+            call: "erlang:port_info/1",
+            ..
+        })
+    ));
+
+    // Explicit `{os_pid, undefined}` followed by another `os_pid` entry must
+    // also be caught as a duplicate rather than overwritten.
+    let dup_os_pid = proper_list(vec![
+        tuple2(atom_term("os_pid"), atom_term("undefined")),
+        tuple2(atom_term("os_pid"), Term::Integer(99)),
+    ]);
+    assert!(matches!(
+        parse_port_info_reply(dup_os_pid, "erlang:port_info/1"),
+        Err(PortInfoError::MalformedPropertyList {
+            call: "erlang:port_info/1",
+            ..
+        })
+    ));
+
+    let dup_links = proper_list(vec![
+        tuple2(atom_term("links"), Term::Nil),
+        tuple2(atom_term("links"), proper_list(vec![Term::Pid(make_pid())])),
+    ]);
+    assert!(matches!(
+        parse_port_info_reply(dup_links, "erlang:port_info/1"),
+        Err(PortInfoError::MalformedPropertyList {
+            call: "erlang:port_info/1",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn port_info_reply_distinguishes_absent_links_and_os_pid() {
+    let reply = proper_list(vec![tuple2(atom_term("id"), Term::SmallInteger(9))]);
+    let info = parse_port_info_reply(reply, "erlang:port_info/1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.id, Some(9));
+    assert_eq!(info.links, None);
     assert_eq!(info.os_pid, None);
+}
+
+#[test]
+fn port_info_improper_pid_and_monitor_lists_are_rejected() {
+    let pid = make_pid();
+    let improper_pids = Term::List {
+        elements: vec![Term::Pid(pid.clone())],
+        tail: Box::new(Term::Pid(pid.clone())),
+    };
+    let links_item = tuple2(atom_term("links"), improper_pids.clone());
+    assert!(matches!(
+        parse_port_info_item_reply(links_item, &Item::Links, "erlang:port_info/2"),
+        Err(PortInfoError::WrongValueType { key: "links", .. })
+    ));
+    let monitored_by_item = tuple2(atom_term("monitored_by"), improper_pids.clone());
+    assert!(matches!(
+        parse_port_info_item_reply(monitored_by_item, &Item::MonitoredBy, "erlang:port_info/2"),
+        Err(PortInfoError::WrongValueType {
+            key: "monitored_by",
+            ..
+        })
+    ));
+    let whole_reply = proper_list(vec![tuple2(atom_term("links"), improper_pids)]);
+    assert!(matches!(
+        parse_port_info_reply(whole_reply, "erlang:port_info/1"),
+        Err(PortInfoError::WrongValueType { key: "links", .. })
+    ));
+
+    let improper_monitors = Term::List {
+        elements: vec![tuple2(atom_term("process"), Term::Pid(pid.clone()))],
+        tail: Box::new(tuple2(atom_term("process"), Term::Pid(pid))),
+    };
+    let monitors_item = tuple2(atom_term("monitors"), improper_monitors);
+    assert!(matches!(
+        parse_port_info_item_reply(monitors_item, &Item::Monitors, "erlang:port_info/2"),
+        Err(PortInfoError::WrongValueType {
+            key: "monitors",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn port_info_segmented_proper_pid_and_monitor_lists_are_accepted() {
+    // A proper list may arrive as chained segments: `[P1 | [P2]]` spells
+    // the same list as `[P1, P2]`. The pid and monitor decoders must walk
+    // segments to the final nil tail instead of rejecting the first
+    // non-nil segment tail as improper.
+    let first = make_pid();
+    let second = Pid::new(atom("peer@example"), 7, 0, 2);
+    let segmented_pids = Term::List {
+        elements: vec![Term::Pid(first.clone())],
+        tail: Box::new(Term::List {
+            elements: vec![Term::Pid(second.clone())],
+            tail: Box::new(Term::Nil),
+        }),
+    };
+    let links = parse_port_info_item_reply(
+        tuple2(atom_term("links"), segmented_pids.clone()),
+        &Item::Links,
+        "erlang:port_info/2",
+    )
+    .expect("segmented proper links must decode")
+    .expect("a recognized item always yields Some");
+    assert_eq!(links, PortInfoItem::Links(vec![first, second]));
+
+    let monitored_by = parse_port_info_item_reply(
+        tuple2(atom_term("monitored_by"), segmented_pids),
+        &Item::MonitoredBy,
+        "erlang:port_info/2",
+    )
+    .expect("segmented proper monitored_by must decode")
+    .expect("a recognized item always yields Some");
+    assert_eq!(
+        monitored_by,
+        PortInfoItem::MonitoredBy(vec![
+            make_pid(),
+            Pid::new(atom("peer@example"), 7, 0, 2)
+        ])
+    );
+
+    let monitor_first = make_pid();
+    let monitor_second = Pid::new(atom("peer@example"), 9, 0, 2);
+    let segmented_monitors = Term::List {
+        elements: vec![tuple2(atom_term("process"), Term::Pid(monitor_first.clone()))],
+        tail: Box::new(Term::List {
+            elements: vec![tuple2(
+                atom_term("process"),
+                Term::Pid(monitor_second.clone()),
+            )],
+            tail: Box::new(Term::Nil),
+        }),
+    };
+    let monitors = parse_port_info_item_reply(
+        tuple2(atom_term("monitors"), segmented_monitors),
+        &Item::Monitors,
+        "erlang:port_info/2",
+    )
+    .expect("segmented proper monitors must decode")
+    .expect("a recognized item always yields Some");
+    assert_eq!(
+        monitors,
+        PortInfoItem::Monitors(vec![monitor_first, monitor_second])
+    );
 }
 
 #[test]

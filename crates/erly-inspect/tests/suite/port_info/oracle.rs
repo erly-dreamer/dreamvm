@@ -163,14 +163,18 @@ fn assert_info1(entry: &Entry, reply: Term) {
         "{}: connected present in /1 proplist",
         entry.description
     );
+    let links = info
+        .links
+        .as_deref()
+        .expect("links key present in /1 proplist");
     assert_eq!(
-        info.links.len(),
+        links.len(),
         1,
         "{}: spawned port links to its connected pid",
         entry.description
     );
     assert_eq!(
-        Some(&info.links[0]),
+        Some(&links[0]),
         info.connected.as_ref(),
         "{}: linked pid matches connected pid",
         entry.description
@@ -201,7 +205,7 @@ fn assert_info1(entry: &Entry, reply: Term) {
     );
     // Spawned `cat` port carries a real os_pid.
     assert!(
-        info.os_pid.is_some(),
+        matches!(info.os_pid, Some(Some(_))),
         "{}: spawned port carries an os_pid",
         entry.description
     );

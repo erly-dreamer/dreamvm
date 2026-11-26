@@ -47,7 +47,7 @@ async fn ports_and_info_decode_typed_results() {
     let decoded = live.info(port).await.unwrap();
     assert_eq!(decoded.id, Some(7));
     assert_eq!(decoded.connected, Some(pid.clone()));
-    assert_eq!(decoded.links, [pid]);
+    assert_eq!(decoded.links.as_deref(), Some(std::slice::from_ref(&pid)));
     assert_eq!(decoded.name.as_deref(), Some("tcp_inet"));
     assert_eq!(decoded.input, Some(12));
     assert_eq!(decoded.output, Some(34));
@@ -55,7 +55,7 @@ async fn ports_and_info_decode_typed_results() {
         decoded.registered_name.as_ref().map(|name| name.as_str()),
         Some("listener")
     );
-    assert_eq!(decoded.os_pid, Some(456));
+    assert_eq!(decoded.os_pid, Some(Some(456)));
 }
 
 #[tokio::test]

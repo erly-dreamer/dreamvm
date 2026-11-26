@@ -11,7 +11,7 @@
 //!   save_calls, N)`, the one mutation BIF in the `process_flag` family
 //!   that targets an explicit (rather than the calling) process.
 //!
-//! All three return an [`RpcEnvelope`] ready to feed to `Rpc::call`.
+//! All four return an [`RpcEnvelope`] ready to feed to `Rpc::call`.
 
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};

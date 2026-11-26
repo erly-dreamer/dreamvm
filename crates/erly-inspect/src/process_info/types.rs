@@ -353,10 +353,19 @@ pub struct DictionaryEntry {
 /// Typed output of `erlang:process_info/1,2`.
 ///
 /// Most fields are `Option<T>`. A field is `Some(v)` only when the
-/// corresponding [`Item`] was queried and the BIF returned a value for it.
-/// A field is `None` when the item was not requested OR when the BIF
-/// returned a bare `undefined` element for that item in the proplist
-/// (per-item unavailability).
+/// corresponding [`Item`] was queried and the BIF returned a value for
+/// it. A field is `None` when the item was not requested, or when OTP
+/// returned a recognized wrapped unavailability value for it -- e.g.
+/// `{current_function, undefined}`, `{current_location, undefined}`, or
+/// `{registered_name, []}`.
+///
+/// A bare `undefined` atom inside the proplist is not a per-item
+/// marker: OTP always wraps per-item results in a two-tuple
+/// (`erl_bif_info.c` `process_info_aux`), so a malformed bare
+/// `undefined` element is rejected as
+/// [`crate::process_info::ProcessInfoError::UnexpectedReply`]. Only a
+/// top-level `undefined`
+/// reply means the process is dead, surfacing as `Ok(None)`.
 ///
 /// Exception: `parent` and `label` use `Option<Option<T>>` because the BIF
 /// wraps their `undefined` return in the normal `{key, undefined}` tuple

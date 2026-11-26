@@ -21,12 +21,16 @@
 
 use crate::deps::erly_rpc::take_badrpc_reason;
 use erly_etf::{
-    Term, decode_string as etf_decode_string, describe_term, expect_atom as etf_expect_atom,
-    expect_bool as etf_expect_bool, expect_list_ref as etf_expect_list_ref,
-    expect_nonneg_integer as etf_expect_nonneg_integer, expect_pid as etf_expect_pid,
-    expect_tuple_ref as etf_expect_tuple_ref,
+    Term, compare_terms_exact, decode_string as etf_decode_string, describe_term,
+    expect_atom as etf_expect_atom, expect_bool as etf_expect_bool,
+    expect_list_ref as etf_expect_list_ref, expect_nonneg_integer as etf_expect_nonneg_integer,
+    expect_pid as etf_expect_pid, expect_tuple_ref as etf_expect_tuple_ref,
 };
 use erly_symbols::{Atom, Pid};
+
+/// Maximum `save_calls` capacity accepted and returned by OTP
+/// (`erts/emulator/beam/bif.c`, `erlang:process_flag/3` spec).
+const MAX_SAVE_CALLS: u16 = 10_000;
 
 use crate::process_info::types::{
     BinaryRef, DictionaryEntry, GarbageCollection, LastCall, LastCalls, LinkTarget, MaxHeapSize,
@@ -75,13 +79,14 @@ pub fn parse_process_info_reply(
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
         // A bare `[]` is a legitimate empty result only for the explicit
-        // `/2` list form (`process_info(Pid, [])`). For the default `/1`
-        // form OTP never returns `[]` for a live process, so a top-level
-        // `[]` there is rejected rather than fabricated into an all-`None`
-        // `ProcessInfo`. See `QueryForm`.
+        // `/2` list form with an empty item list (`process_info(Pid, [])`).
+        // Both the default `/1` form and any non-empty `/2` request always
+        // yield a non-empty reply for a live process.
         Term::Nil => match form {
-            crate::process_info::QueryForm::ItemList => return Ok(Some(ProcessInfo::default())),
-            crate::process_info::QueryForm::Default => {
+            crate::process_info::QueryForm::ItemList if requested_items.is_empty() => {
+                return Ok(Some(ProcessInfo::default()));
+            }
+            _ => {
                 return Err(ProcessInfoError::UnexpectedReply {
                     call,
                     term: Box::new(term),
@@ -97,7 +102,7 @@ pub fn parse_process_info_reply(
         }
     }
 
-    let elements: Vec<Term> = match &mut term {
+    let is_unexpected_len = match &mut term {
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
                 return Err(ProcessInfoError::UnexpectedReply {
@@ -105,23 +110,53 @@ pub fn parse_process_info_reply(
                     term: std::mem::replace(tail, Box::new(Term::Nil)),
                 });
             }
-            std::mem::take(elements)
+            match form {
+                crate::process_info::QueryForm::Default => elements.is_empty(),
+                crate::process_info::QueryForm::ItemList => elements.len() != requested_items.len(),
+            }
         }
+        _ => unreachable!("already matched above"),
+    };
+    if is_unexpected_len {
+        return Err(ProcessInfoError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        });
+    }
+    let elements: Vec<Term> = match &mut term {
+        Term::List { elements, .. } => std::mem::take(elements),
         _ => unreachable!("already matched above"),
     };
     let mut info = ProcessInfo::default();
 
     for (i, mut element) in elements.into_iter().enumerate() {
         match &mut element {
-            // Bare `undefined` atom in the proplist: a per-item
-            // unavailability marker. Field stays None.
-            Term::Atom(a) if a.as_str() == "undefined" => continue,
+            // Every per-item result is a two-tuple (`erl_bif_info.c`
+            // `process_info_aux` TUPLE2s `{key, value}` with `undefined`
+            // as the value for unavailable items); a bare `undefined`
+            // element only ever appears as the top-level dead-process
+            // return handled above. Anything else here would silently
+            // shift the positional validation below, so it is rejected.
             Term::Tuple(elems) if elems.len() == 2 => {
                 let (key, value) = elems.split_at_mut(1);
 
                 match &mut key[0] {
                     // `{atom_key, Value}` -- the common proplist entry shape.
                     Term::Atom(a) => {
+                        if matches!(form, crate::process_info::QueryForm::ItemList) {
+                            let expected_match = matches!(
+                                requested_items.get(i),
+                                Some(item)
+                                    if !matches!(item, Item::DictionaryKey(_))
+                                        && item.atom_name() == a.as_str()
+                            );
+                            if !expected_match {
+                                return Err(ProcessInfoError::UnexpectedReply {
+                                    call,
+                                    term: Box::new(element),
+                                });
+                            }
+                        }
                         let value = std::mem::replace(&mut value[0], Term::Nil);
                         apply_proplist_entry(&mut info, a.as_str(), value, call)?;
                     }
@@ -137,11 +172,13 @@ pub fn parse_process_info_reply(
                             && matches!(&kt[0], Term::Atom(t) if t.as_str() == "dictionary") =>
                     {
                         // `{{dictionary, Key}, Value}` -- route to the per-key
-                        // accumulator if the corresponding requested item is a
-                        // DictionaryKey. Anything else (e.g. a bare `{dictionary, ...}`
-                        // in a non-DictionaryKey position) falls to UnexpectedReply.
-                        match requested_items.get(i) {
-                            Some(crate::process_info::Item::DictionaryKey(_)) => {
+                        // accumulator only when the corresponding requested item
+                        // is a DictionaryKey with the exact same BEAM key term.
+                        match (form, requested_items.get(i)) {
+                            (
+                                crate::process_info::QueryForm::ItemList,
+                                Some(crate::process_info::Item::DictionaryKey(requested_key)),
+                            ) if compare_terms_exact(&kt[1], requested_key).is_eq() => {
                                 let returned_key = std::mem::replace(&mut kt[1], Term::Nil);
                                 let value = std::mem::replace(&mut value[0], Term::Nil);
                                 apply_dictionary_key_entry(&mut info, returned_key, value);
@@ -235,7 +272,7 @@ pub fn parse_processes_reply(
 /// envelope surfaces as `Err(BadRpc)`, most notably the
 /// `{'EXIT', {badarg, _}}` shape when `Pid` is not local to the executing
 /// node (`erlang.erl` line 5514). Any reply that is not a non-negative
-/// integer fitting `u16` surfaces as `Err(UnexpectedReply)` -- there is no
+/// integer in `0..=10000` surfaces as `Err(UnexpectedReply)` -- there is no
 /// per-item shape here (unlike `process_info`'s proplist), so `DecodeItem`
 /// does not apply; the entire reply term either is or is not the expected
 /// scalar.
@@ -254,7 +291,8 @@ pub fn parse_process_flag_save_calls_reply(
     }
     let value = etf_expect_nonneg_integer(&term)
         .ok()
-        .and_then(|v| u16::try_from(v).ok());
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v <= MAX_SAVE_CALLS);
     value.ok_or_else(|| ProcessInfoError::UnexpectedReply {
         call,
         term: Box::new(term),
@@ -515,7 +553,11 @@ impl<'a> BorrowedItemContext<'a> {
 fn decode_registered_name(t: &Term, call: &'static str) -> Result<Option<Atom>, ProcessInfoError> {
     match t {
         Term::Nil => Ok(None),
-        Term::List { elements, .. } if elements.is_empty() => Ok(None),
+        Term::List { elements, tail }
+            if elements.is_empty() && matches!(tail.as_ref(), Term::Nil) =>
+        {
+            Ok(None)
+        }
         Term::Atom(_) => Ok(Some(expect_atom(t, Item::RegisteredName, call)?)),
         other => Err(decode_error(Item::RegisteredName, other, call)),
     }

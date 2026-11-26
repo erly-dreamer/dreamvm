@@ -47,7 +47,8 @@ pub enum PortInfoError {
         got: TermDescription,
     },
 
-    /// A property-list entry was not a two-element tuple with an atom key.
+    /// A property-list entry was not a two-element tuple with an atom key,
+    /// or a recognized key appeared twice in the list.
     #[error("malformed property-list entry in {call} reply: {got}")]
     MalformedPropertyList {
         /// The remote call whose reply contained the malformed entry.

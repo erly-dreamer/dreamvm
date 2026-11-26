@@ -48,27 +48,36 @@ impl RpcCall for ProcessInfoAll {
 }
 
 /// Typed `erlang:process_info(Pid, Items)` call.
+///
+/// Unlike [`Processes`] and [`ProcessInfoAll`], decoding an explicit item-list
+/// reply depends on the requested [`Item`]s (both to validate returned entries
+/// against the request and to match `{dictionary, Key}` replies), so this
+/// descriptor exposes stateful [`Self::encode`] and [`Self::decode`] methods
+/// rather than implementing the stateless [`RpcCall`] trait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfoItems {
     /// Target pid.
     pub pid: Pid,
-    /// Items to request (note: avoid [`Item::DictionaryKey`] here since
-    /// stateless `decode` has no per-call key context).
+    /// Items to request, including [`Item::DictionaryKey`] queries.
     pub items: Vec<Item>,
 }
 
-impl RpcCall for ProcessInfoItems {
-    type Output = Option<ProcessInfo>;
-    type Error = ProcessInfoError;
-
-    fn encode(&self) -> RpcEnvelope {
+impl ProcessInfoItems {
+    /// Encode this query into an outbound [`RpcEnvelope`].
+    pub fn encode(&self) -> RpcEnvelope {
         from_wire_envelope(encode_process_info_items_call(
             self.pid.clone(),
             &self.items,
         ))
     }
 
-    fn decode(reply: Term) -> Result<Self::Output, Self::Error> {
-        parse_process_info_reply(reply, "erlang:process_info", QueryForm::ItemList, &[])
+    /// Decode a peer reply [`Term`] against [`Self::items`].
+    pub fn decode(&self, reply: Term) -> Result<Option<ProcessInfo>, ProcessInfoError> {
+        parse_process_info_reply(
+            reply,
+            "erlang:process_info",
+            QueryForm::ItemList,
+            &self.items,
+        )
     }
 }

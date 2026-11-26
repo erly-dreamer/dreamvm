@@ -130,6 +130,12 @@ pub fn parse_port_info_reply(
                     got: describe_term(tail),
                 });
             }
+            if elements.is_empty() {
+                return Err(PortInfoError::UnexpectedReply {
+                    call,
+                    got: erly_etf::TermDescription::List { length: 0 },
+                });
+            }
             std::mem::take(elements)
         }
         _ => unreachable!("matched above"),
@@ -149,7 +155,7 @@ pub fn parse_port_info_reply(
                         });
                     }
                 };
-                apply_port_info_entry(&mut info, key, &elems[1], call)?;
+                apply_port_info_entry(&mut info, key, &elems[0], &elems[1], call)?;
             }
             other => {
                 return Err(PortInfoError::MalformedPropertyList {
@@ -238,43 +244,83 @@ pub fn parse_port_info_item_reply(
 // ---------------------------------------------------------------------------
 
 /// Apply one `{Key, Value}` proplist entry to the `PortInfo` being built.
-/// Unknown keys are silently ignored for forward-compatibility.
+/// Unknown keys are silently ignored for forward-compatibility; repeated
+/// recognized keys are rejected as malformed.
 fn apply_port_info_entry(
     info: &mut PortInfo,
     key: &str,
+    key_term: &Term,
     value: &Term,
     call: &'static str,
 ) -> Result<(), PortInfoError> {
+    fn set_once<T>(
+        slot: &mut Option<T>,
+        value: T,
+        key_term: &Term,
+        call: &'static str,
+    ) -> Result<(), PortInfoError> {
+        if slot.is_some() {
+            return Err(PortInfoError::MalformedPropertyList {
+                call,
+                got: describe_term(key_term),
+            });
+        }
+        *slot = Some(value);
+        Ok(())
+    }
+
     match key {
-        "id" => {
-            info.id = Some(require_nonneg_integer(value, "id", call)?);
-        }
-        "connected" => {
-            info.connected = Some(require_pid(value, "connected", call)?);
-        }
-        "links" => {
-            info.links = require_pid_list(value, "links", call)?;
-        }
-        "name" => {
-            info.name = Some(require_charlist_string(value, "name", call)?);
-        }
-        "input" => {
-            info.input = Some(require_nonneg_integer(value, "input", call)?);
-        }
-        "output" => {
-            info.output = Some(require_nonneg_integer(value, "output", call)?);
-        }
-        "registered_name" => {
-            info.registered_name = Some(require_atom(value, "registered_name", call)?);
-        }
+        "id" => set_once(
+            &mut info.id,
+            require_nonneg_integer(value, "id", call)?,
+            key_term,
+            call,
+        )?,
+        "connected" => set_once(
+            &mut info.connected,
+            require_pid(value, "connected", call)?,
+            key_term,
+            call,
+        )?,
+        "links" => set_once(
+            &mut info.links,
+            require_pid_list(value, "links", call)?,
+            key_term,
+            call,
+        )?,
+        "name" => set_once(
+            &mut info.name,
+            require_charlist_string(value, "name", call)?,
+            key_term,
+            call,
+        )?,
+        "input" => set_once(
+            &mut info.input,
+            require_nonneg_integer(value, "input", call)?,
+            key_term,
+            call,
+        )?,
+        "output" => set_once(
+            &mut info.output,
+            require_nonneg_integer(value, "output", call)?,
+            key_term,
+            call,
+        )?,
+        "registered_name" => set_once(
+            &mut info.registered_name,
+            require_atom(value, "registered_name", call)?,
+            key_term,
+            call,
+        )?,
         "os_pid" => {
             // OTP: `{os_pid, non_neg_integer() | 'undefined'}`.
-            // The key is always emitted (OTP 26-29); only the value differs:
-            // `undefined` for non-spawned ports, a non-neg integer otherwise.
-            info.os_pid = match value {
+            // `Some(None)` records an explicit `{os_pid, undefined}`, distinct
+            // from `None` when the key was absent from the proplist.
+            let os_pid = match value {
                 Term::Atom(a) if a.as_str() == "undefined" => None,
                 other => Some(require_nonneg_integer(other, "os_pid", call)?),
             };
+            set_once(&mut info.os_pid, os_pid, key_term, call)?;
         }
         // Unknown keys: silently skip for forward-compatibility.
         _ => {}
@@ -398,30 +444,42 @@ fn require_locking(t: &Term, call: &'static str) -> Result<Locking, PortInfoErro
 }
 
 /// Decode a proper list of pids.
+///
+/// A proper list may arrive as chained `Term::List` segments
+/// (`[P1 | [P2]]` spells `[P1, P2]`), so the walk continues through
+/// list-valued segment tails until `Term::Nil`; any other tail is a
+/// typed `WrongValueType` carrying the non-list tail term.
 fn require_pid_list(
     t: &Term,
     key: &'static str,
     call: &'static str,
 ) -> Result<Vec<Pid>, PortInfoError> {
-    let elements = match t {
-        Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => elements,
-        other => {
-            return Err(PortInfoError::WrongValueType {
-                key,
-                call,
-                got: describe_term(other),
-            });
-        }
-    };
-    let mut pids = Vec::with_capacity(elements.len());
-    for elem in elements {
-        // Term's custom Drop makes deeply nested ETF destruction stack-safe,
-        // so Rust does not permit moving a variant field out of it.
-        match elem {
-            Term::Pid(p) => pids.push(p.clone()),
+    let mut pids = Vec::new();
+    let mut cur = t;
+    loop {
+        match cur {
+            Term::Nil => return Ok(pids),
+            Term::List { elements, tail } => {
+                pids.reserve(elements.len());
+                for elem in elements.iter() {
+                    // Term's custom Drop makes deeply nested ETF destruction
+                    // stack-safe, so Rust does not permit moving a variant
+                    // field out of it.
+                    match elem {
+                        Term::Pid(p) => pids.push(p.clone()),
+                        other => {
+                            return Err(PortInfoError::NonPidInList {
+                                key,
+                                call,
+                                got: describe_term(other),
+                            });
+                        }
+                    }
+                }
+                cur = tail;
+            }
             other => {
-                return Err(PortInfoError::NonPidInList {
+                return Err(PortInfoError::WrongValueType {
                     key,
                     call,
                     got: describe_term(other),
@@ -429,59 +487,68 @@ fn require_pid_list(
             }
         }
     }
-    Ok(pids)
 }
 
 /// Decode `[{process, Pid}]` from a `monitors` value.
 ///
 /// OTP documents `{monitors, [{process, Pid}]}`. Each entry is a two-element
-/// tuple `{process, Pid}`; we extract the pid.
+/// tuple `{process, Pid}`; we extract the pid. Like
+/// [`require_pid_list`], the walk continues through list-valued segment
+/// tails until `Term::Nil`.
 fn require_monitor_list(
     t: &Term,
     key: &'static str,
     call: &'static str,
 ) -> Result<Vec<Pid>, PortInfoError> {
-    let elements = match t {
-        Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => elements,
-        other => {
-            return Err(PortInfoError::WrongValueType {
-                key,
-                call,
-                got: describe_term(other),
-            });
-        }
-    };
-    let mut pids = Vec::with_capacity(elements.len());
-    for elem in elements {
-        // The enclosing Term's custom Drop requires cloning identity fields.
-        match elem {
-            Term::Tuple(fields) if fields.len() == 2 => match (&fields[0], &fields[1]) {
-                (Term::Atom(a), Term::Pid(p)) if a.as_str() == "process" => {
-                    pids.push(p.clone());
+    let mut pids = Vec::new();
+    let mut cur = t;
+    loop {
+        match cur {
+            Term::Nil => return Ok(pids),
+            Term::List { elements, tail } => {
+                pids.reserve(elements.len());
+                for elem in elements.iter() {
+                    // The enclosing Term's custom Drop requires cloning
+                    // identity fields.
+                    match elem {
+                        Term::Tuple(fields) if fields.len() == 2 => {
+                            match (&fields[0], &fields[1]) {
+                                (Term::Atom(a), Term::Pid(p)) if a.as_str() == "process" => {
+                                    pids.push(p.clone());
+                                }
+                                // Whole-entry diagnostic so a `{badtag, Pid}` doesn't
+                                // surface as "non-pid: pid <0.1.0>" (which contradicts
+                                // itself). Describing the full entry preserves the tag
+                                // for the reader.
+                                _ => {
+                                    return Err(PortInfoError::NonPidInList {
+                                        key,
+                                        call,
+                                        got: describe_term(elem),
+                                    });
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(PortInfoError::NonPidInList {
+                                key,
+                                call,
+                                got: describe_term(elem),
+                            });
+                        }
+                    }
                 }
-                // Whole-entry diagnostic so a `{badtag, Pid}` doesn't
-                // surface as "non-pid: pid <0.1.0>" (which contradicts
-                // itself). Describing the full entry preserves the tag
-                // for the reader.
-                _ => {
-                    return Err(PortInfoError::NonPidInList {
-                        key,
-                        call,
-                        got: describe_term(elem),
-                    });
-                }
-            },
-            _ => {
-                return Err(PortInfoError::NonPidInList {
+                cur = tail;
+            }
+            other => {
+                return Err(PortInfoError::WrongValueType {
                     key,
                     call,
-                    got: describe_term(elem),
+                    got: describe_term(other),
                 });
             }
         }
     }
-    Ok(pids)
 }
 
 /// Decode an OTP charlist (`[integer()]`) to a Rust `String`.

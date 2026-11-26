@@ -99,9 +99,13 @@
 //! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
 //! connection management, no threads, no logging. Unknown proplist
 //! keys returned by a newer OTP peer than this crate was built
-//! against are silently ignored for forward-compatibility; nested
-//! tagged shapes (such as the `monitors` tag atom) surface typed
-//! errors instead of being dropped.
+//! against are handled per reply form: the default `/1` summary
+//! ignores them for forward-compatibility, while the explicit `/2`
+//! selector form position-checks every reply entry against the
+//! requested items, so a mismatched or unrecognized selector key is a
+//! typed [`ProcessInfoError::UnexpectedReply`], never silently
+//! dropped. Nested tagged shapes (such as the `monitors` tag atom)
+//! surface typed errors instead of being dropped.
 // `ProcessInfoError::DecodeItem` (and the blocking wrapping
 // `ProcessInfoClientError::DecodeItem`) contains an `Item` which can hold
 // an arbitrary `Term` via the `DictionaryKey(Term)` variant. Boxing
