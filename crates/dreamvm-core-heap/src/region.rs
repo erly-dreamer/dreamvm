@@ -1499,6 +1499,10 @@ impl<'a> HeapMut<'a> {
         self.overflow_mut().alloc_tuple(elems)
     }
 
+    /// Boxes `val` behind a float header (overflow region when the young block is full).
+    /// Callers pass a finite `f64`: the admission boundaries (ETF decoding, the native
+    /// encoders, the Rustler bridge) reject non-finite values, and term order only
+    /// defines a comparison for finite floats.
     pub fn alloc_float(&mut self, val: f64) -> RawWord {
         let top = self.young_top;
         if let Some(end) = top.checked_add(2)

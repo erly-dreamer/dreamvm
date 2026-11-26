@@ -1,12 +1,12 @@
 //! OTP 29 total term ordering (`<`, `=<`, `>`, `>=`) and exact/arithmetic equality
 //! (`=:=`, `==`) over `TurnRead<'_, '_>`, `HeapMut<'_>` (including `TAG_OVERFLOW`), and
 //! cross-space `SPACE_DETACHED` ETS slabs (`CompareSource`):
-//! - Global type rank: `Number < Atom < Reference < Fun < Port < Pid < Tuple < Map < Nil < Cons < Bitstring`
+//! - Global type rank: `Number < Atom < Reference < Fun < Port < Pid < Tuple < NativeRecord < Map < Nil < Cons < Bitstring`
 //! - Exact OTP 27+/29 `+0.0 =/= -0.0` (`=:=` & map-key order) vs `+0.0 == -0.0` (`==` & arithmetic order)
 //! - Lossless `Small` (`i61`) / `BigInt` (`HDR_BIG_INT`) <-> `f64` comparison without `2^53` rounding loss
 //! - Value-based `HDR_LOCAL_REF`, `HDR_CLOSURE` (`LocalFun < ExternalFun`, `M:F/A` & env), `HDR_EXTERNAL_ID`, and `HDR_COLD_HANDLE`
 //! - Bit-level MSB-first `HeapBin` / `RefcBin` / `SubBin` comparison (`<<1:3>> > <<1:4>>`)
-//! - Iterative explicit work-stack for arbitrarily deep lists, tuples, closures, and map keys/values (`0` recursion on singleton map chains)
+//! - Iterative explicit work-stack for arbitrarily deep lists, tuples, closures, and map keys/values (`0` recursion on singleton map chains); tuple and map siblings queue on that stack, and sorting a multi-entry map's keys re-enters `beam_cmp` per key pair
 
 use core::cmp::Ordering;
 use core::hint::cold_path;
@@ -142,6 +142,10 @@ pub fn beam_eq_arith(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
 
 /// Total OTP 29 term comparison (`exact == true` for `=:=` / map-key order where
 /// `Integer < Float` and `-0.0 < +0.0`; `exact == false` for `<`, `=<`, `>`, `>=`, `==`).
+/// Without an atom table this orders atoms (and, resolver-free, node and loaded-fun
+/// identities the same way) by internal id, an internal order choice rather than the
+/// user-visible name order; canonical comparisons pass an `AtomTable` via
+/// [`beam_cmp_with_atom_table`].
 #[inline(always)]
 pub fn beam_cmp(read: TurnRead<'_, '_>, a: RawWord, b: RawWord, exact: bool) -> Ordering {
     if ((a.0 | b.0) & TAG_MASK) == 0 {
@@ -190,7 +194,8 @@ pub fn beam_eq_exact_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool
     if a.0 == b.0 {
         return true;
     }
-    if heap.ptr_tag(a).is_none() || heap.ptr_tag(a) != heap.ptr_tag(b) {
+    let pa = heap.ptr_tag(a);
+    if pa.is_none() || pa != heap.ptr_tag(b) {
         return false;
     }
     beam_eq_exact_heap_slow(heap, a, b, None)
@@ -207,7 +212,8 @@ pub fn beam_eq_exact_in_heap_with_atom_table(
     if a.0 == b.0 {
         return true;
     }
-    if heap.ptr_tag(a).is_none() || heap.ptr_tag(a) != heap.ptr_tag(b) {
+    let pa = heap.ptr_tag(a);
+    if pa.is_none() || pa != heap.ptr_tag(b) {
         return false;
     }
     beam_eq_exact_heap_slow(heap, a, b, tables)
@@ -220,6 +226,9 @@ pub fn beam_eq_arith_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool
 }
 
 /// Total OTP 29 term comparison inside a BIF (`HeapMut`), including `TAG_OVERFLOW` objects.
+/// Without an atom table this orders atoms (and, resolver-free, node and loaded-fun
+/// identities too) by internal id, an internal order choice; pass
+/// [`beam_cmp_in_heap_with_atom_table`] for the user-visible name order.
 #[inline]
 pub fn beam_cmp_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord, exact: bool) -> Ordering {
     if ((a.0 | b.0) & TAG_MASK) == 0 {
@@ -256,6 +265,9 @@ pub fn beam_cmp_in_heap_with_atom_table(
 }
 
 /// Crate-internal cross-source exact structural equality (`=:=`) across distinct `DetachedRow` / `HeapMut` / `TurnRead` slabs.
+///
+/// Atom and node identities compare by id across the two sources, so both slabs must
+/// come from one VM's shared atom/node namespace for the result to be meaningful.
 #[inline(always)]
 pub(crate) fn beam_eq_exact_cross<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>>(
     sa: SA,
@@ -305,6 +317,10 @@ fn beam_eq_exact_cross_slow<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>
 }
 
 /// Crate-internal cross-source OTP 29 total term comparison across distinct slabs.
+/// Atom and local-fun names resolve only when the caller supplies the VM tables; without
+/// them the order falls back to internal ids (see [`beam_cmp`]). Atom and node ids are
+/// compared across the two sources as one namespace, which holds when both slabs come
+/// from the same VM.
 #[inline]
 pub(crate) fn beam_cmp_cross<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>(
     sa: SA,
@@ -1001,6 +1017,10 @@ fn beam_cmp_generic<
                     if la != lb {
                         la.cmp(&lb)
                     } else {
+                        // Canonical native records are coherent: the key tuple at word 2
+                        // holds `la` atom keys and the values from word 3 hold the same
+                        // arity as the header's field count, so equal field counts slice
+                        // both sides identically.
                         let mut key_ord = Ordering::Equal;
                         if la > 0
                             && let (Some(ka), Some(kb)) = (
@@ -1155,13 +1175,28 @@ fn beam_cmp_generic<
                 let mut ca = cur_a;
                 let mut cb = cur_b;
                 let mut stepped_pair = false;
+                let mut equal_unreadable = false;
                 while sa.ptr_tag(ca) == Some(TAG_CONS) && sb.ptr_tag(cb) == Some(TAG_CONS) {
                     if words_trivially_same::<SAME_SRC, SA, SB>(sa, ca, sb, cb) {
                         break;
                     }
-                    let (Some((ha, ta)), Some((hb, tb))) = (read_cons(sa, ca), read_cons(sb, cb))
-                    else {
-                        break;
+                    let cons_a = read_cons(sa, ca);
+                    let cons_b = read_cons(sb, cb);
+                    let (Some((ha, ta)), Some((hb, tb))) = (cons_a, cons_b) else {
+                        // A tagged cell whose body is unreadable cannot be walked. Two
+                        // unreadable cells at different coordinates rank on their raw
+                        // words; two at the same coordinate — distinct slabs, equal
+                        // coordinates — count as equal here so the queued siblings on
+                        // the work stack still decide the comparison.
+                        if cons_a.is_none() && cons_b.is_none() {
+                            if ca.0 != cb.0 {
+                                return ca.0.cmp(&cb.0);
+                            }
+                            equal_unreadable = true;
+                            break;
+                        }
+                        // An unreadable cell orders below a readable one.
+                        return cons_a.is_some().cmp(&cons_b.is_some());
                     };
                     if words_trivially_same::<SAME_SRC, SA, SB>(sa, ha, sb, hb) {
                         ca = ta;
@@ -1179,7 +1214,7 @@ fn beam_cmp_generic<
                 if stepped_pair {
                     continue;
                 }
-                if !words_trivially_same::<SAME_SRC, SA, SB>(sa, ca, sb, cb) {
+                if !equal_unreadable && !words_trivially_same::<SAME_SRC, SA, SB>(sa, ca, sb, cb) {
                     cur_a = ca;
                     cur_b = cb;
                     continue;
@@ -1429,6 +1464,10 @@ fn flatmap_slices_from_tail<'a, S: CompareSource<'a>>(
 /// OTP's `CMP_NODES` (`erts/emulator/beam/utils.c`): equal nodes compare equal, others by
 /// name as atoms compare (their text), then by creation. Without a node table, this VM's
 /// node sorts first and remote nodes by slot.
+///
+/// The name order (and the raw-immediate fallback) assumes one shared atom and node
+/// namespace — the single VM's tables, which ordinary in-VM detached comparison supplies.
+/// Comparing raw words across independent VMs is out of scope.
 pub(crate) fn cmp_identity_nodes(
     nodes: Option<&NodeIdentityTable>,
     a: IdentityNode,
@@ -1601,14 +1640,39 @@ fn cmp_closures_head<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>(
         return ClosureCmp::Done(ord);
     }
 
-    // ERTS orders local funs by their fun entries' module, index and `old_uniq`, then
-    // by their number of free variables and the variables (`utils.c`, `FUN_DEF`).
-    let (Some(id_a), Some(id_b)) = (local_fun_entry(ta, funs), local_fun_entry(tb, funs)) else {
-        // A comparison without the VM's tables (an internal one, which orders atoms by
-        // id too) orders a generation's funs by their entry's id and lambda.
-        let ord = (ha.0 >> 7 & 0xFF, packed_a).cmp(&(hb.0 >> 7 & 0xFF, packed_b));
+    // Partition native funs first so DREAM's extension closures (which carry no
+    // `old_uniq`) sort strictly before all BEAM-local and wire funs regardless of
+    // whether `funs` resolves a BEAM fun's generation entry. Among BEAM-local and
+    // wire funs, unresolved entries sort before resolved `(module, index, old_uniq)`
+    // entries (`utils.c`, `FUN_DEF`; like OTP, order never reads the full wire
+    // `uniq` that exact equality checks between two wire funs in `closures_eq_head`).
+    let flags_a = HeaderWord(ha.0).flags();
+    let flags_b = HeaderWord(hb.0).flags();
+    let nat_a = (flags_a & CLOSURE_FLAG_NATIVE_FUN) != 0;
+    let nat_b = (flags_b & CLOSURE_FLAG_NATIVE_FUN) != 0;
+    if nat_a != nat_b {
+        return ClosureCmp::Done((!nat_a).cmp(&!nat_b));
+    }
+    if nat_a {
         let (len_a, len_b) = (RawWord::header_payload(ha.0), RawWord::header_payload(hb.0));
-        let ord = ord.then(len_a.cmp(&len_b));
+        let ord = packed_a.cmp(&packed_b).then(len_a.cmp(&len_b));
+        return match (ta.get(2..2 + len_a), tb.get(2..2 + len_b)) {
+            (Some(ea), Some(eb)) if ord == Ordering::Equal && len_a > 0 => {
+                ClosureCmp::PushEnv(ea, eb)
+            }
+            _ => ClosureCmp::Done(ord),
+        };
+    }
+
+    let (id_a, id_b) = (local_fun_entry(ta, funs), local_fun_entry(tb, funs));
+    let (Some(id_a), Some(id_b)) = (id_a, id_b) else {
+        if id_a.is_some() != id_b.is_some() {
+            return ClosureCmp::Done(id_a.is_some().cmp(&id_b.is_some()));
+        }
+        // Neither BEAM fun resolved in `funs`: order by header flags, packed
+        // `(generation, fun_idx)` word, capture count, and captures.
+        let (len_a, len_b) = (RawWord::header_payload(ha.0), RawWord::header_payload(hb.0));
+        let ord = (flags_a, packed_a, len_a).cmp(&(flags_b, packed_b, len_b));
         return match (ta.get(2..2 + len_a), tb.get(2..2 + len_b)) {
             (Some(ea), Some(eb)) if ord == Ordering::Equal && len_a > 0 => {
                 ClosureCmp::PushEnv(ea, eb)
@@ -1616,12 +1680,13 @@ fn cmp_closures_head<'a, 'b, 's, SA: CompareSource<'a>, SB: CompareSource<'b>>(
             _ => ClosureCmp::Done(ord),
         };
     };
-    let ord = cmp_atom_ids(id_a.module_atom, id_b.module_atom, resolve_atom)
+    let ord = id_a
+        .old_uniq
+        .is_some()
+        .cmp(&id_b.old_uniq.is_some())
+        .then_with(|| cmp_atom_ids(id_a.module_atom, id_b.module_atom, resolve_atom))
         .then_with(|| id_a.index.cmp(&id_b.index))
-        .then_with(|| match (id_a.old_uniq, id_b.old_uniq) {
-            (Some(ua), Some(ub)) => ua.cmp(&ub),
-            _ => Ordering::Equal,
-        })
+        .then_with(|| id_a.old_uniq.cmp(&id_b.old_uniq))
         .then_with(|| id_a.env_len.cmp(&id_b.env_len));
     if ord != Ordering::Equal || id_a.env_len == 0 {
         return ClosureCmp::Done(ord);
@@ -1742,6 +1807,10 @@ fn cmp_numbers<'a, 'b, SA: CompareSource<'a>, SB: CompareSource<'b>>(
             cmp_int_slices(na, la, nb, lb)
         }
         (NumRef::Float(fa), NumRef::Float(fb)) => {
+            // Heap floats are finite by admission (ETF decoding, the native encoders and
+            // the Rustler bridge all reject non-finite values), so `exact` orders with
+            // `total_cmp` and the arithmetic branches compare admitted finite values; a
+            // raw non-finite bit pattern that bypassed admission has no order here.
             if exact {
                 fa.total_cmp(&fb)
             } else if fa == fb {
@@ -1931,6 +2000,10 @@ pub(crate) fn extract_bitstring<'a, S: CompareSource<'a>>(
 
 /// The `(key, value)` pairs of the map at `map` in iteration order, read from any
 /// [`TermSource`](crate::ets_full::TermSource), including overflow-region terms.
+///
+/// Precondition: `map` is a canonical map whose words live in `src`; the returned pairs
+/// are raw coordinates meaningful only in that source. Passing a word that is absent or
+/// not a map returns an empty `Vec` (malformed maps have no partial-read guarantee).
 pub fn map_pairs_in_source<'a, S: crate::ets_full::TermSource<'a>>(
     src: S,
     map: RawWord,
@@ -2074,6 +2147,214 @@ mod tests {
             &same_b,
             same_b.root
         ));
+    }
+
+    #[test]
+    fn detached_ordering_dereferences_tuple_keys_through_their_own_sources() {
+        use crate::ets_full::CmpSrc;
+
+        // Both rows lay their key tuples out at the same slab coordinates, so the key
+        // words are raw-equal pointers into different sources. Total order must still
+        // dereference each key through its own row: `#{(1, 2) => ok}` sorts below
+        // `#{(3, 4) => ok}` by key, not equal by coordinate.
+        let a = row_with_tuple_key((1, 2), ATOM_OK);
+        let b = row_with_tuple_key((3, 4), ATOM_OK);
+        assert_eq!(
+            beam_cmp_cross(CmpSrc(&a), a.root, CmpSrc(&b), b.root, true, None, None),
+            Ordering::Less
+        );
+        assert_eq!(
+            beam_cmp_cross(CmpSrc(&b), b.root, CmpSrc(&a), a.root, true, None, None),
+            Ordering::Greater
+        );
+
+        // Identical content in distinct rows still orders Equal.
+        let same = row_with_tuple_key((1, 2), ATOM_OK);
+        assert_eq!(
+            beam_cmp_cross(
+                CmpSrc(&a),
+                a.root,
+                CmpSrc(&same),
+                same.root,
+                true,
+                None,
+                None
+            ),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn ordering_of_unreadable_cons_cells_terminates_on_the_raw_fallback() {
+        use dreamvm_core_word::{SPACE_YOUNG, TAG_CONS};
+
+        use crate::region::RegionOwner;
+
+        let mut owner = RegionOwner::with_capacity(8, 0);
+        owner
+            .with_heap_mut(|heap| {
+                // Two readable cons cells whose tails are cons-tagged words pointing past
+                // the initialized prefix: not producible from validated bytecode, but the
+                // order walk must terminate on them the way the equality walk does.
+                let cell_a = heap.young_top;
+                let cell_b = cell_a + 2;
+                heap.young[cell_a] = RawWord::small(1);
+                heap.young[cell_a + 1] = RawWord::direct(TAG_CONS, SPACE_YOUNG, cell_b + 2);
+                heap.young[cell_b] = RawWord::small(1);
+                heap.young[cell_b + 1] = RawWord::direct(TAG_CONS, SPACE_YOUNG, cell_b + 3);
+                heap.young_top = cell_b + 2;
+                let list_a = RawWord::direct(TAG_CONS, SPACE_YOUNG, cell_a);
+                let list_b = RawWord::direct(TAG_CONS, SPACE_YOUNG, cell_b);
+                assert_eq!(
+                    beam_cmp_in_heap(heap, list_a, list_b, false),
+                    Ordering::Less
+                );
+                assert!(!beam_eq_exact_in_heap(heap, list_a, list_b));
+
+                // The unreadable pair alone also ranks on the raw fallback.
+                let dangle_a = RawWord::direct(TAG_CONS, SPACE_YOUNG, cell_b + 2);
+                let dangle_b = RawWord::direct(TAG_CONS, SPACE_YOUNG, cell_b + 3);
+                assert_eq!(
+                    beam_cmp_in_heap(heap, dangle_a, dangle_b, false),
+                    Ordering::Less
+                );
+            })
+            .unwrap();
+
+        // Equal unreadable coordinates across two slabs must not decide the whole
+        // comparison: `{dangling, 1}` still orders below `{dangling, 2}` through the
+        // tuple sibling the work stack holds while the spine pair compares equal.
+        use crate::ets_full::CmpSrc;
+
+        let row_with_dangling_pair = |value: i64| {
+            let mut words: EtsWordVec = Vec::new_in(OriginAlloc::new());
+            words.push(RawWord::tuple_header(2));
+            words.push(RawWord::direct(TAG_CONS, SPACE_DETACHED, 2));
+            words.push(RawWord::small(value));
+            let bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+            let cold: EtsColdVec = Vec::new_in(OriginAlloc::new());
+            DetachedRow::from_parts(
+                words,
+                bins,
+                cold,
+                RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0),
+            )
+        };
+        let da = row_with_dangling_pair(1);
+        let db = row_with_dangling_pair(2);
+        assert_eq!(
+            beam_cmp_cross(CmpSrc(&da), da.root, CmpSrc(&db), db.root, true, None, None),
+            Ordering::Less
+        );
+        assert_eq!(
+            beam_cmp_cross(CmpSrc(&db), db.root, CmpSrc(&da), da.root, true, None, None),
+            Ordering::Greater
+        );
+        let dsame = row_with_dangling_pair(1);
+        assert_eq!(
+            beam_cmp_cross(
+                CmpSrc(&da),
+                da.root,
+                CmpSrc(&dsame),
+                dsame.root,
+                true,
+                None,
+                None
+            ),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn wire_and_native_funs_order_transitively_by_kind() {
+        use crate::region::RegionOwner;
+        use dreamvm_core_word::{CLOSURE_FLAG_HAS_MOD_ID, FunIdentity, FunIdentityTable};
+        use std::sync::Arc;
+
+        let mut owner = RegionOwner::with_capacity(256, 0);
+        let atoms = AtomTable::new();
+        let mod_atom = atoms.intern("b95_fun_mod");
+        let funs = Arc::new(FunIdentityTable::default());
+        funs.record(
+            1,
+            FunIdentity {
+                module_atom: mod_atom,
+                lambdas: Box::new([(0, 10)]),
+            },
+        );
+        atoms.attach_fun_table(funs);
+
+        owner
+            .with_heap_mut(|heap| {
+                // Two wire funs of the same module and index, ordered by `old_uniq`:
+                // `[hdr, (index << 32) | module, (arity << 32) | old_index, old_uniq,
+                //       uniq, creator, free variables...]`.
+                // Captures are chosen (`list` on w1, `number` on w2, `ref` on native)
+                // so `w2_cap < native_cap < w1_cap` would close `w1 < w2 < native < w1`
+                // if native funs were not partitioned ahead of BEAM/wire funs.
+                let list_cap = heap.alloc_cons(RawWord::small(1), RawWord::nil());
+                let w1 = heap.alloc_closure(
+                    CLOSURE_FLAG_WIRE_FUN,
+                    u64::from(mod_atom),
+                    &[
+                        RawWord::small(0),
+                        RawWord::small(1),
+                        RawWord::nil(),
+                        RawWord::nil(),
+                        list_cap,
+                    ],
+                );
+                let w2 = heap.alloc_closure(
+                    CLOSURE_FLAG_WIRE_FUN,
+                    u64::from(mod_atom),
+                    &[
+                        RawWord::small(0),
+                        RawWord::small(2),
+                        RawWord::nil(),
+                        RawWord::nil(),
+                        RawWord::small(1),
+                    ],
+                );
+                let reference = heap.alloc_local_ref(99);
+                let native = heap.alloc_closure(
+                    CLOSURE_FLAG_NATIVE_FUN,
+                    u64::from(mod_atom) << 32,
+                    &[reference],
+                );
+                assert_eq!(beam_cmp_in_heap(heap, w1, w2, true), Ordering::Less);
+                assert_eq!(beam_cmp_in_heap(heap, w2, native, true), Ordering::Greater);
+                assert_eq!(beam_cmp_in_heap(heap, native, w1, true), Ordering::Less);
+                assert_eq!(beam_cmp_in_heap(heap, native, w2, true), Ordering::Less);
+                assert!(!beam_eq_exact_in_heap(heap, native, w1));
+
+                // Partial fun-table coverage: generation 1 is recorded (`resolved`),
+                // generation 2 is absent (`unresolved`). Native < unresolved < resolved.
+                let resolved = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 1, &[]);
+                let unresolved = heap.alloc_closure(CLOSURE_FLAG_HAS_MOD_ID, 2, &[]);
+                assert_eq!(
+                    beam_cmp_in_heap_with_atom_table(heap, Some(&atoms), native, unresolved, true),
+                    Ordering::Less
+                );
+                assert_eq!(
+                    beam_cmp_in_heap_with_atom_table(
+                        heap,
+                        Some(&atoms),
+                        unresolved,
+                        resolved,
+                        true
+                    ),
+                    Ordering::Less
+                );
+                assert_eq!(
+                    beam_cmp_in_heap_with_atom_table(heap, Some(&atoms), native, resolved, true),
+                    Ordering::Less
+                );
+                assert_eq!(
+                    beam_cmp_in_heap_with_atom_table(heap, Some(&atoms), resolved, native, true),
+                    Ordering::Greater
+                );
+            })
+            .unwrap();
     }
 
     fn row(words: EtsWordVec) -> DetachedRow {

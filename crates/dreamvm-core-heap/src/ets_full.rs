@@ -1628,6 +1628,9 @@ fn hash_term_exact_slow<'a, S: TermSource<'a>>(
 }
 
 /// Cross-source exact structural equality (`=:=`, OTP 29), delegating to `compare::beam_eq_exact_cross`.
+///
+/// Precondition: `a` must resolve in `sa`, `b` must resolve in `sb`, and both sources
+/// must share a single VM atom and node namespace.
 #[inline(always)]
 pub fn term_eq_exact_cross<'a, 'b, SA: TermSource<'a>, SB: TermSource<'b>>(
     sa: SA,
@@ -1639,6 +1642,9 @@ pub fn term_eq_exact_cross<'a, 'b, SA: TermSource<'a>, SB: TermSource<'b>>(
 }
 
 /// Cross-source exact structural equality (`=:=`, OTP 29), resolving local closures via `atoms`.
+///
+/// Precondition: `a` must resolve in `sa`, `b` must resolve in `sb`, and both sources
+/// must share the single VM atom, node, and fun namespace in `atoms`.
 #[inline(always)]
 pub fn term_eq_exact_cross_with_atoms<'a, 'b, SA: TermSource<'a>, SB: TermSource<'b>>(
     sa: SA,
@@ -1654,6 +1660,9 @@ pub fn term_eq_exact_cross_with_atoms<'a, 'b, SA: TermSource<'a>, SB: TermSource
 /// `exact == false` for `==`, `<`, `=<`, `>`, `>=`, and `ordered_set`), delegating to
 /// `compare::beam_cmp_cross`. `atoms` carries this VM's node and fun tables, so pids,
 /// ports, references and local funs order as the general term order puts them.
+///
+/// Precondition: `a` must resolve in `sa`, `b` must resolve in `sb`, and both sources
+/// must share a single VM atom, node, and fun namespace.
 #[inline]
 pub fn term_cmp_cross<'a, 'b, 's, SA: TermSource<'a>, SB: TermSource<'b>>(
     sa: SA,
