@@ -3,6 +3,8 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(any(feature = "fs", feature = "ports"))]
+mod errno;
 #[cfg(feature = "fs")]
 pub mod fs;
 #[cfg(feature = "net")]

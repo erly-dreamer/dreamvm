@@ -1,115 +1,72 @@
 //! `std::io::Error` -> [`PosixError`] mapping.
 //!
-//! Maps Rust `ErrorKind` and raw OS error codes onto the OTP posix atom set.
-//! Reference: `kernel/src/file.erl:315-333` for the documented posix atom set.
+//! Maps native OS error codes through the shared target-qualified
+//! [`crate::errno::errno_name`] table (matching OTP's `erl_errno_id`), then
+//! falls back to Rust `ErrorKind` for synthetic `io::Error` values without a
+//! native errno. Reference: `erts/emulator/beam/erl_errno_str.c` and
+//! `lib/kernel/src/file.erl:315-333`.
 
 use std::io;
 
 use erly_inspect::file::PosixError;
 
-/// Convert a `std::io::Error` to the closest `PosixError`.
+/// Convert a `std::io::Error` to its [`PosixError`] representation.
 ///
-/// Matches `ErrorKind` for the well-known stable set, then falls through to
-/// raw OS error codes for the Linux-specific variants Rust does not yet (or
-/// does not stably) expose as `ErrorKind`. The final fallback is `Eio`.
+/// On Unix, native OS error codes are mapped first through the target-qualified
+/// [`crate::errno::errno_name`] table so distinct errnos that share a Rust
+/// `ErrorKind` (such as `EPERM` vs `EACCES`, or `ETIMEDOUT` vs synthetic
+/// timeouts) keep their exact OTP atom names, and unnamed native codes surface
+/// as `errno_<N>` rather than collapsing into `eio`.
 ///
-/// This is not a security gate; it is a protocol-fidelity mapping so the host
-/// returns the same posix atoms a real OTP `prim_file` port would.
-///
-/// ENOTEMPTY (errno 39): `file.erl`'s `posix()` type (file.erl:315-333) does
-/// NOT include `enotempty`, so `erly-file` models it as
-/// `PosixError::Other("enotempty")`. Producing `PosixError::Other("enotempty")`
-/// on the host side round-trips faithfully through `PosixError::from_atom_str`.
-/// Using `Eacces` ("permission denied") would mislead a caller diagnosing a
-/// non-empty-directory failure.
+/// Synthetic `io::Error` values without a raw OS error code (and non-Unix host
+/// errors) map via `ErrorKind`, with `PosixError::Eio` as the generic fallback.
 pub fn io_error_to_posix(e: &io::Error) -> PosixError {
-    // Primary: match Rust's stable ErrorKind set.
-    match e.kind() {
-        io::ErrorKind::NotFound => return PosixError::Enoent,
-        io::ErrorKind::PermissionDenied => return PosixError::Eacces,
-        io::ErrorKind::AlreadyExists => return PosixError::Eexist,
-        io::ErrorKind::WouldBlock => return PosixError::Eagain,
-        io::ErrorKind::InvalidInput => return PosixError::Einval,
-        io::ErrorKind::TimedOut => return PosixError::Eio, // ETIMEDOUT: no variant; Eio fallback
-        io::ErrorKind::WriteZero => return PosixError::Enospc,
-        io::ErrorKind::Interrupted => return PosixError::Eintr,
-        io::ErrorKind::BrokenPipe => return PosixError::Epipe,
-        io::ErrorKind::OutOfMemory => return PosixError::Enomem,
-        io::ErrorKind::IsADirectory => return PosixError::Eisdir,
-        io::ErrorKind::NotADirectory => return PosixError::Enotdir,
-        // ENOTEMPTY: not in OTP's posix() type (file.erl:315-333). Round-trip
-        // faithfully as PosixError::Other("enotempty") via from_atom_str.
-        io::ErrorKind::DirectoryNotEmpty => return PosixError::Other("enotempty".to_owned()),
-        io::ErrorKind::ReadOnlyFilesystem => return PosixError::Erofs,
-        // FilesystemLoop is unstable (io_error_more, #86442); ELOOP (40) is
-        // handled below via the raw OS error code.
-        io::ErrorKind::FileTooLarge => return PosixError::Efbig,
-        io::ErrorKind::CrossesDevices => return PosixError::Exdev,
-        io::ErrorKind::TooManyLinks => return PosixError::Emlink,
-        io::ErrorKind::InvalidFilename => return PosixError::Enametoolong,
-        io::ErrorKind::StorageFull => return PosixError::Enospc,
-        io::ErrorKind::Unsupported => return PosixError::Enotsup,
-        // Other: fall through to OS code.
-        io::ErrorKind::Other => {}
-        // Non-exhaustive: fall through to OS code for all other kinds.
-        _ => {}
-    }
-
-    // Secondary: raw OS error code (Linux errno numbers, stable ABI).
+    // Primary (Unix): preserve native OS errno identity verbatim before any
+    // lossy `ErrorKind` bucket (e.g. `EPERM` vs `EACCES`, `ETIMEDOUT`,
+    // `EDQUOT`, or unnamed `errno_<N>`).
+    #[cfg(unix)]
     if let Some(code) = e.raw_os_error() {
-        match code {
-            // errno 1: EPERM
-            1 => return PosixError::Eperm,
-            // errno 3: ESRCH
-            3 => return PosixError::Esrch,
-            // errno 6: ENXIO
-            6 => return PosixError::Enxio,
-            // errno 9: EBADF
-            9 => return PosixError::Ebadf,
-            // errno 12: ENOMEM
-            12 => return PosixError::Enomem,
-            // errno 16: EBUSY
-            16 => return PosixError::Ebusy,
-            // errno 18: EXDEV
-            18 => return PosixError::Exdev,
-            // errno 19: ENODEV
-            19 => return PosixError::Enodev,
-            // errno 20: ENOTDIR
-            20 => return PosixError::Enotdir,
-            // errno 21: EISDIR
-            21 => return PosixError::Eisdir,
-            // errno 22: EINVAL
-            22 => return PosixError::Einval,
-            // errno 23: ENFILE (too many open files in system)
-            23 => return PosixError::Enfile,
-            // errno 24: EMFILE (too many open files)
-            24 => return PosixError::Emfile,
-            // errno 27: EFBIG
-            27 => return PosixError::Efbig,
-            // errno 28: ENOSPC
-            28 => return PosixError::Enospc,
-            // errno 30: EROFS
-            30 => return PosixError::Erofs,
-            // errno 31: EMLINK
-            31 => return PosixError::Emlink,
-            // errno 34: ERANGE
-            34 => return PosixError::Erange,
-            // errno 36: ENAMETOOLONG
-            36 => return PosixError::Enametoolong,
-            // errno 38: ENOSYS
-            38 => return PosixError::Enosys,
-            // errno 39: ENOTEMPTY -- not in OTP's posix() type (file.erl:315-333).
-            // Round-trip faithfully as PosixError::Other("enotempty") via from_atom_str.
-            39 => return PosixError::Other("enotempty".to_owned()),
-            // errno 40: ELOOP
-            40 => return PosixError::Eloop,
-            // errno 75: EOVERFLOW
-            75 => return PosixError::Eoverflow,
-            _ => {}
-        }
+        return raw_errno_to_posix(code);
     }
 
-    PosixError::Eio
+    // Secondary: synthetic `io::Error` (no raw OS code) or non-Unix host error.
+    match e.kind() {
+        io::ErrorKind::NotFound => PosixError::Enoent,
+        io::ErrorKind::PermissionDenied => PosixError::Eacces,
+        io::ErrorKind::AlreadyExists => PosixError::Eexist,
+        io::ErrorKind::WouldBlock => PosixError::Eagain,
+        io::ErrorKind::InvalidInput => PosixError::Einval,
+        io::ErrorKind::TimedOut => PosixError::Other("etimedout".to_owned()),
+        io::ErrorKind::WriteZero | io::ErrorKind::StorageFull => PosixError::Enospc,
+        io::ErrorKind::Interrupted => PosixError::Eintr,
+        io::ErrorKind::BrokenPipe => PosixError::Epipe,
+        io::ErrorKind::OutOfMemory => PosixError::Enomem,
+        io::ErrorKind::IsADirectory => PosixError::Eisdir,
+        io::ErrorKind::NotADirectory => PosixError::Enotdir,
+        io::ErrorKind::DirectoryNotEmpty => PosixError::Other("enotempty".to_owned()),
+        io::ErrorKind::ReadOnlyFilesystem => PosixError::Erofs,
+        io::ErrorKind::FileTooLarge => PosixError::Efbig,
+        io::ErrorKind::CrossesDevices => PosixError::Exdev,
+        io::ErrorKind::TooManyLinks => PosixError::Emlink,
+        io::ErrorKind::InvalidFilename => PosixError::Enametoolong,
+        io::ErrorKind::Unsupported => PosixError::Enotsup,
+        io::ErrorKind::QuotaExceeded => PosixError::Edquot,
+        io::ErrorKind::ResourceBusy => PosixError::Ebusy,
+        io::ErrorKind::Deadlock => PosixError::Edeadlk,
+        io::ErrorKind::ExecutableFileBusy => PosixError::Etxtbsy,
+        io::ErrorKind::StaleNetworkFileHandle => PosixError::Estale,
+        _ => PosixError::Eio,
+    }
+}
+
+/// Convert a raw Unix `errno` integer into a [`PosixError`] via the shared
+/// target-qualified table, preserving unnamed codes as `errno_<N>`.
+#[cfg(unix)]
+pub(crate) fn raw_errno_to_posix(code: i32) -> PosixError {
+    match crate::errno::errno_name(code) {
+        Some(name) => PosixError::from_atom_str(name),
+        None => PosixError::Other(format!("errno_{code}")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -133,10 +90,53 @@ mod tests {
     }
 
     #[test]
-    fn permission_denied_maps_to_eacces() {
+    fn synthetic_permission_denied_maps_to_eacces() {
         assert_eq!(
             io_error_to_posix(&kind_err(io::ErrorKind::PermissionDenied)),
             PosixError::Eacces
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_eperm_and_eacces_stay_distinct() {
+        assert_eq!(
+            io_error_to_posix(&io::Error::from_raw_os_error(libc::EPERM)),
+            PosixError::Eperm
+        );
+        assert_eq!(
+            io_error_to_posix(&io::Error::from_raw_os_error(libc::EACCES)),
+            PosixError::Eacces
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_etimedout_and_edquot_keep_their_names() {
+        assert_eq!(
+            io_error_to_posix(&io::Error::from_raw_os_error(libc::ETIMEDOUT)),
+            PosixError::Other("etimedout".to_owned())
+        );
+        assert_eq!(
+            io_error_to_posix(&io::Error::from_raw_os_error(libc::EDQUOT)),
+            PosixError::Edquot
+        );
+    }
+
+    #[test]
+    fn synthetic_timed_out_maps_to_etimedout() {
+        assert_eq!(
+            io_error_to_posix(&kind_err(io::ErrorKind::TimedOut)),
+            PosixError::Other("etimedout".to_owned())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unnamed_native_errno_preserves_numeric_identity() {
+        assert_eq!(
+            io_error_to_posix(&io::Error::from_raw_os_error(41)),
+            PosixError::Other("errno_41".to_owned())
         );
     }
 
@@ -164,40 +164,44 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn raw_enospc_maps_to_enospc() {
         assert_eq!(
-            io_error_to_posix(&io::Error::from_raw_os_error(28)),
+            io_error_to_posix(&io::Error::from_raw_os_error(libc::ENOSPC)),
             PosixError::Enospc
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn raw_eloop_maps_to_eloop() {
         assert_eq!(
-            io_error_to_posix(&io::Error::from_raw_os_error(40)),
+            io_error_to_posix(&io::Error::from_raw_os_error(libc::ELOOP)),
             PosixError::Eloop
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn raw_emfile_maps_to_emfile() {
         assert_eq!(
-            io_error_to_posix(&io::Error::from_raw_os_error(24)),
+            io_error_to_posix(&io::Error::from_raw_os_error(libc::EMFILE)),
             PosixError::Emfile
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn raw_erofs_maps_to_erofs() {
         assert_eq!(
-            io_error_to_posix(&io::Error::from_raw_os_error(30)),
+            io_error_to_posix(&io::Error::from_raw_os_error(libc::EROFS)),
             PosixError::Erofs
         );
     }
 
     #[test]
-    fn unknown_maps_to_eio() {
+    fn unknown_synthetic_error_maps_to_eio() {
         assert_eq!(
             io_error_to_posix(&io::Error::other("mystery")),
             PosixError::Eio
@@ -206,20 +210,17 @@ mod tests {
 
     #[test]
     fn directory_not_empty_maps_to_other_enotempty() {
-        // DirectoryNotEmpty (ENOTEMPTY) is not in OTP's posix() type set
-        // (file.erl:315-333). We map it to PosixError::Other("enotempty") so
-        // it round-trips faithfully through from_atom_str rather than
-        // misleading callers with eacces ("permission denied").
         assert_eq!(
             io_error_to_posix(&kind_err(io::ErrorKind::DirectoryNotEmpty)),
             PosixError::Other("enotempty".to_owned())
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn raw_enotempty_maps_to_other_enotempty() {
         assert_eq!(
-            io_error_to_posix(&io::Error::from_raw_os_error(39)),
+            io_error_to_posix(&io::Error::from_raw_os_error(libc::ENOTEMPTY)),
             PosixError::Other("enotempty".to_owned())
         );
     }
