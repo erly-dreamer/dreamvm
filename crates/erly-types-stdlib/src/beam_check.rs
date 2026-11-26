@@ -119,6 +119,34 @@ pub struct VerifiedModulesResult {
 /// Fatal parse/decoding error preventing static verification from completing.
 #[derive(Debug)]
 pub enum SpecCheckError {
+    /// Two inputs in the batch carry the same module atom. A batch cannot
+    /// attribute diagnostics or verification to one identity twice.
+    DuplicateModule {
+        /// Repeated module name.
+        module: Atom,
+    },
+    /// The input label does not match the artifact's module identity. The
+    /// artifact identity is the first atom-table entry, the same rule
+    /// `beam_lib` uses to read a `.beam` module's name; when debug
+    /// metadata is present, its `-module` / metadata module atom must
+    /// agree with the label as well.
+    ModuleMismatch {
+        /// Expected module label supplied by the caller.
+        module: Atom,
+        /// Module identity read from the artifact's atom table.
+        artifact: Atom,
+    },
+    /// An export entry's arity exceeds the BEAM function-arity range
+    /// (max 255), so the container is malformed and the export table
+    /// cannot be checked as a whole.
+    UnsupportedExportArity {
+        /// Module name.
+        module: Atom,
+        /// Exported function name.
+        function: Atom,
+        /// Out-of-range wire arity.
+        arity: u32,
+    },
     /// Failed to parse `.beam` IFF structure.
     BeamParse {
         /// Module name.
@@ -166,6 +194,34 @@ pub enum SpecCheckError {
 impl fmt::Display for SpecCheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DuplicateModule { module } => {
+                write!(
+                    f,
+                    "{}: module listed more than once in the check batch",
+                    module.as_str()
+                )
+            }
+            Self::ModuleMismatch { module, artifact } => {
+                write!(
+                    f,
+                    "{}: input label does not match the artifact's module {}",
+                    module.as_str(),
+                    artifact.as_str()
+                )
+            }
+            Self::UnsupportedExportArity {
+                module,
+                function,
+                arity,
+            } => {
+                write!(
+                    f,
+                    "{}: export {}/{} exceeds the BEAM maximum arity of 255",
+                    module.as_str(),
+                    function.as_str(),
+                    arity
+                )
+            }
             Self::BeamParse { module, source } => {
                 write!(f, "{}: failed to parse .beam: {source}", module.as_str())
             }
@@ -213,6 +269,9 @@ impl std::error::Error for SpecCheckError {
             Self::SpecBuild { source, .. } => Some(source),
             Self::ElixirDbgi { source, .. } => Some(source),
             Self::ElixirSpec { source, .. } => Some(source),
+            Self::DuplicateModule { .. }
+            | Self::ModuleMismatch { .. }
+            | Self::UnsupportedExportArity { .. } => None,
         }
     }
 }
@@ -227,13 +286,24 @@ struct AnalyzedModule {
 }
 
 /// Run static cross-module spec, remote-type, and behaviour verification across `modules`.
+///
+/// The batch must carry each module identity at most once; diagnostics and
+/// verification results are attributed per module atom, so a repeated identity
+/// has no coherent admission rule and is rejected with
+/// [`SpecCheckError::DuplicateModule`].
 pub fn check_beam_modules(
     modules: &[BeamModuleInput<'_>],
 ) -> Result<SpecCheckSummary, SpecCheckError> {
     let ctx = crate::fresh_ctx();
     let mut analyzed = Vec::with_capacity(modules.len());
 
+    let mut seen_modules = BTreeSet::new();
     for input in modules {
+        if !seen_modules.insert(input.module.clone()) {
+            return Err(SpecCheckError::DuplicateModule {
+                module: input.module.clone(),
+            });
+        }
         analyzed.push(extract_module_info(input)?);
     }
 
@@ -446,6 +516,26 @@ fn extract_module_info(input: &BeamModuleInput<'_>) -> Result<AnalyzedModule, Sp
             source,
         })?;
 
+    // The artifact's module identity is the first atom-table entry -- the
+    // same rule OTP's `beam_lib` uses (`extract_module/2` reads atom 1 as
+    // the module name). Validate the caller-supplied label against it so a
+    // selection mixup fails instead of misattributing diagnostics and
+    // stamps.
+    let artifact_module = parsed
+        .atoms()
+        .first()
+        .ok_or(SpecCheckError::BeamParse {
+            module: input.module.clone(),
+            source: BeamError::AtomTableMissing,
+        })?
+        .clone();
+    if artifact_module != input.module {
+        return Err(SpecCheckError::ModuleMismatch {
+            module: input.module.clone(),
+            artifact: artifact_module,
+        });
+    }
+
     let raw_exports = parsed
         .exports()
         .map_err(|source| SpecCheckError::BeamParse {
@@ -454,9 +544,14 @@ fn extract_module_info(input: &BeamModuleInput<'_>) -> Result<AnalyzedModule, Sp
         })?;
     let mut exports = BTreeSet::new();
     for exp in raw_exports {
-        if let Ok(arity_u8) = u8::try_from(exp.arity) {
-            exports.insert((exp.name, arity_u8));
-        }
+        let Ok(arity_u8) = u8::try_from(exp.arity) else {
+            return Err(SpecCheckError::UnsupportedExportArity {
+                module: input.module.clone(),
+                function: exp.name,
+                arity: exp.arity,
+            });
+        };
+        exports.insert((exp.name, arity_u8));
     }
 
     let mut behaviours: BTreeSet<Atom> = extract_beam_behaviours(&parsed)
@@ -482,6 +577,17 @@ fn extract_module_info(input: &BeamModuleInput<'_>) -> Result<AnalyzedModule, Sp
                         module: input.module.clone(),
                         source,
                     })?;
+                // The abstract form's `-module` name must agree with the
+                // artifact identity: a rebranded container whose debug
+                // metadata still names the original module would
+                // otherwise silently attribute contracts to the wrong
+                // identity.
+                if erl_mod.name != input.module {
+                    return Err(SpecCheckError::ModuleMismatch {
+                        module: input.module.clone(),
+                        artifact: erl_mod.name.clone(),
+                    });
+                }
                 for form in &erl_mod.forms {
                     if let Form::Behaviour { name, .. } = form {
                         behaviours.insert(name.clone());
@@ -517,6 +623,14 @@ fn extract_module_info(input: &BeamModuleInput<'_>) -> Result<AnalyzedModule, Sp
                         module: input.module.clone(),
                         source,
                     })?;
+                // Same identity agreement for the Elixir backend: the
+                // decoded metadata's module atom must match the label.
+                if ex_dbgi.module != input.module {
+                    return Err(SpecCheckError::ModuleMismatch {
+                        module: input.module.clone(),
+                        artifact: ex_dbgi.module.clone(),
+                    });
+                }
                 spec_db = erly_syntax::elixir_spec::parse(&ex_dbgi).map_err(|source| {
                     SpecCheckError::ElixirSpec {
                         module: input.module.clone(),
@@ -818,37 +932,57 @@ fn check_remote_types_in_expr(
                 );
             }
             if let Some(remote_mod) = module {
-                let type_arity = u8::try_from(args.len()).unwrap_or(u8::MAX);
-                let target_mod_ref = ModuleRef::from_atom(remote_mod);
-                let tref = TypeRef::new(target_mod_ref.clone(), name.clone(), type_arity);
-                let resolved = if analyzed_refs.contains(&target_mod_ref) {
-                    if &target_mod_ref == current_mod_ref {
-                        declared_types_by_mod
-                            .get(&target_mod_ref)
-                            .is_some_and(|set| set.contains(&tref))
+                let resolved = if let Ok(type_arity) = u8::try_from(args.len()) {
+                    let target_mod_ref = ModuleRef::from_atom(remote_mod);
+                    let tref = TypeRef::new(target_mod_ref.clone(), name.clone(), type_arity);
+                    if analyzed_refs.contains(&target_mod_ref) {
+                        if &target_mod_ref == current_mod_ref {
+                            declared_types_by_mod
+                                .get(&target_mod_ref)
+                                .is_some_and(|set| set.contains(&tref))
+                        } else {
+                            exported_types_by_mod
+                                .get(&target_mod_ref)
+                                .is_some_and(|set| set.contains(&tref))
+                        }
                     } else {
-                        exported_types_by_mod
-                            .get(&target_mod_ref)
-                            .is_some_and(|set| set.contains(&tref))
+                        ctx.resolve_user_type_body(&tref, args.len()).is_some()
+                            || is_known_otp_stdlib_type(
+                                remote_mod.as_str(),
+                                name.as_str(),
+                                args.len(),
+                            )
                     }
                 } else {
-                    ctx.resolve_user_type_body(&tref, args.len()).is_some()
-                        || is_known_otp_stdlib_type(remote_mod.as_str(), name.as_str(), args.len())
+                    // An application wider than the representable type arity
+                    // cannot match any declaration; never substitute a
+                    // narrowed identity that a different declaration could
+                    // satisfy.
+                    false
                 };
                 if !resolved {
+                    let size_note = if args.len() > u8::MAX as usize {
+                        format!(
+                            " (application width {} exceeds the maximum type arity of 255)",
+                            args.len()
+                        )
+                    } else {
+                        String::new()
+                    };
                     diagnostics.push(SpecDiagnostic {
                         module: module_atom.clone(),
                         function: fn_name.clone(),
                         arity: fn_arity,
                         kind: SpecDiagnosticKind::UnresolvedRemoteType,
                         message: format!(
-                            "spec for {}:{}/{} references unresolved remote type {}:{}/{}",
+                            "spec for {}:{}/{} references unresolved remote type {}:{}/{}{}",
                             module_atom.as_str(),
                             fn_name.as_str(),
                             fn_arity,
                             remote_mod.as_str(),
                             name.as_str(),
-                            args.len()
+                            args.len(),
+                            size_note
                         ),
                     });
                 }
