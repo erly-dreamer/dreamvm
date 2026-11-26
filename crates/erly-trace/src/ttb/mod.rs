@@ -116,7 +116,7 @@ pub use metadata::{PidInfo, TtbMetadata, parse_metadata};
 pub use session::{NodeEntry, NodeTraceEvent, TtbSession, open};
 
 // Re-export the full trace-event vocabulary so callers do not need to
-// pull in erly-trace-events directly. `NodeTraceEvent::event` is a
+// reach into [`crate::events`] directly. `NodeTraceEvent::event` is a
 // `TraceEvent`, and destructuring it reaches `TraceMessage`,
 // `TraceEventKind`, `Tracee`, `Timestamp`, and the per-kind payload
 // types; re-exporting only `TraceEvent` left every one of those

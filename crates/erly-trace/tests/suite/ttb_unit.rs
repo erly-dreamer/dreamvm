@@ -1,4 +1,4 @@
-//! Per-error-variant + per-shape unit tests for erly-ttb.
+//! Per-error-variant + per-shape unit tests for `erly-trace`'s `ttb` module.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -756,5 +756,257 @@ fn resolve_pid_unknown_returns_none() {
     assert!(
         session.resolve_pid(&unknown).is_none(),
         "resolve_pid should return None for a pid not in the table"
+    );
+}
+
+// ------------------------------------------------------------------
+// Integrity edge-input tests (probe identity, orphan pairing,
+// companion shape, metadata-failure diagnostics, partial-result
+// discovery)
+// ------------------------------------------------------------------
+
+#[test]
+fn probe_rejects_sidecars_without_node_identity() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // A parseable sidecar with no `node` key, plus its trace file: the
+    // directory has readable metadata but no session identity, so the
+    // probe must not report a session.
+    let stem = "nodeless@host-log";
+    write_ti_no_node_key(tmp.path(), stem);
+    std::fs::write(tmp.path().join(stem), b"").expect("write trace");
+
+    let result = erly_trace::ttb::probe(tmp.path()).expect("probe Ok");
+    assert!(
+        !result,
+        "identity-less sidecars must not probe as a session"
+    );
+}
+
+#[test]
+fn orphan_detection_appends_the_metadata_suffix() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // OTP pairs a trace file with `<trace name>.ti` (appending, not
+    // replacing a final extension), so a dotted trace name and its
+    // sidecar form a complete pair with no orphan.
+    std::fs::write(tmp.path().join("node1.trace"), b"").expect("write trace");
+    write_ti_with_node(tmp.path(), "node1.trace", "nodea@host");
+
+    let report = erly_trace::ttb::inspect(tmp.path()).expect("inspect Ok");
+    assert!(
+        report.orphan_trace_files.is_empty(),
+        "dotted pair must not be reported as orphaned: {:?}",
+        report.orphan_trace_files
+    );
+    assert!(
+        report.issues.is_empty(),
+        "no root issues expected: {:?}",
+        report.issues
+    );
+}
+
+#[test]
+fn non_regular_trace_companion_yields_missing_trace_and_no_entry() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // A directory occupying the trace file's name is not a usable
+    // companion: the node reports TraceFileMissing and produces no
+    // entry.
+    let stem = "dircompanion@host-log";
+    write_ti_with_node(tmp.path(), stem, "dircompanion@host");
+    std::fs::create_dir(tmp.path().join(stem)).expect("create trace-shaped dir");
+
+    let report = erly_trace::ttb::inspect(tmp.path()).expect("inspect Ok");
+    let node = &report.nodes[0];
+    assert!(
+        node.entry.is_none(),
+        "non-regular companion yields no entry"
+    );
+    assert!(
+        node.issues
+            .iter()
+            .any(|i| matches!(i, IntegrityIssue::TraceFileMissing { .. })),
+        "expected TraceFileMissing, got: {:?}",
+        node.issues
+    );
+    assert!(
+        !node.trace_present,
+        "trace_present must require a regular file"
+    );
+}
+
+#[test]
+fn metadata_failure_still_reports_the_missing_trace() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Garbage `.ti` bytes and no trace companion: the report must name
+    // both facts, not only the metadata cause.
+    let ti_path = tmp.path().join("bad@host-log.ti");
+    std::fs::write(&ti_path, b"\x0aXY").expect("write bad .ti");
+
+    let report = erly_trace::ttb::inspect(tmp.path()).expect("inspect Ok");
+    let node = &report.nodes[0];
+    assert!(
+        node.issues
+            .iter()
+            .any(|i| matches!(i, IntegrityIssue::MetadataParseFailed { .. })),
+        "expected MetadataParseFailed, got: {:?}",
+        node.issues
+    );
+    assert!(
+        node.issues
+            .iter()
+            .any(|i| matches!(i, IntegrityIssue::TraceFileMissing { .. })),
+        "expected TraceFileMissing alongside the metadata failure, got: {:?}",
+        node.issues
+    );
+}
+
+#[test]
+fn partial_result_directory_sidecars_are_discovered() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Root node segment plus an OTP autoresume partial-result segment
+    // (`ttb_partial_result1`, the `?partial_dir` naming `ttb:stop/1`
+    // moves into the session) for the *same* node: `ttb:format/2` reads
+    // both levels, and `read_node` must return events from all segments
+    // for that node ordered by timestamp.
+    write_node_pair_with_trace(
+        tmp.path(),
+        "nodea@host-log",
+        "nodea@host",
+        &trace_ts_exit(30),
+    );
+    let partial = tmp.path().join("ttb_partial_result1");
+    std::fs::create_dir(&partial).expect("create partial dir");
+    write_node_pair_with_trace(&partial, "nodea@host-log", "nodea@host", &trace_ts_exit(10));
+
+    let report = erly_trace::ttb::inspect(tmp.path()).expect("inspect Ok");
+    assert_eq!(report.nodes.len(), 2, "both levels are inspected");
+    assert!(
+        report.nodes.iter().all(|n| n.issues.is_empty()),
+        "both pairs are complete: {:?}",
+        report
+            .nodes
+            .iter()
+            .flat_map(|n| &n.issues)
+            .collect::<Vec<_>>()
+    );
+    let probe = erly_trace::ttb::probe(tmp.path()).expect("probe Ok");
+    assert!(probe, "session with a partial-result segment probes true");
+    let session = erly_trace::ttb::open_best_effort(tmp.path()).expect("open Ok");
+    assert_eq!(session.nodes().len(), 2);
+
+    let node_atom: Atom = "nodea@host".parse().unwrap();
+    let events = session.read_node(&node_atom).expect("read_node Ok");
+    let timestamps: Vec<Option<Timestamp>> = events
+        .iter()
+        .map(|ev| match ev {
+            TraceEvent::Trace(msg) => msg.timestamp.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        timestamps,
+        vec![
+            Some(Timestamp::Monotonic(10)),
+            Some(Timestamp::Monotonic(30))
+        ],
+        "read_node must include and sort all segments for the same node"
+    );
+}
+
+#[test]
+fn partial_result_discovery_stops_at_depth_one_and_skips_dir_symlinks() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_node_pair(tmp.path(), "root@host-log", "root@host");
+    let partial1 = tmp.path().join("ttb_partial_result1");
+    std::fs::create_dir(&partial1).expect("create depth-1 partial dir");
+    write_node_pair(&partial1, "seg1@host-log", "seg1@host");
+
+    // Nested depth-2 partial directory must not be traversed.
+    let nested = partial1.join("ttb_partial_result2");
+    std::fs::create_dir(&nested).expect("create depth-2 partial dir");
+    write_node_pair(&nested, "deep@host-log", "deep@host");
+
+    // Symlinked partial directory pointing back at the root must not
+    // loop or duplicate entries.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(tmp.path(), tmp.path().join("ttb_partial_result_loop"))
+        .expect("create symlink loop");
+
+    // A directory occupying `<trace>.ti` is not a regular sidecar file,
+    // so `<trace>` must still be flagged as an orphan.
+    std::fs::write(tmp.path().join("dirsidecar-log"), b"").expect("write trace");
+    std::fs::create_dir(tmp.path().join("dirsidecar-log.ti")).expect("create dir sidecar");
+
+    let report = erly_trace::ttb::inspect(tmp.path()).expect("inspect Ok");
+    assert_eq!(
+        report.nodes.len(),
+        2,
+        "only root and depth-1 partial dir should be discovered"
+    );
+    assert!(
+        report
+            .orphan_trace_files
+            .iter()
+            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("dirsidecar-log")),
+        "trace whose .ti companion is a directory must be flagged as orphan"
+    );
+}
+
+#[test]
+fn parse_metadata_long_form_huge_declared_size_is_truncated() {
+    // `{'$size', 2^32 + 4}` in little-endian BigInt digits (`[4, 0, 0, 0, 1]`)
+    // declares a body the file cannot contain. On 64-bit hosts it converts
+    // cleanly and surfaces as `MetadataTruncated` with the full declared size;
+    // on 32-bit hosts `usize::try_from` rejects it as `MetadataFrameShape`
+    // rather than truncating to 4 and trying to decode the 4 body bytes.
+    let size_marker = Term::Tuple(vec![
+        Term::Atom("$size".parse().unwrap()),
+        Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: vec![4, 0, 0, 0, 1],
+        }),
+    ]);
+    let sb = erly_etf::encode_with_prefix(&size_marker);
+    let mut bytes = vec![sb.len() as u8];
+    bytes.extend_from_slice(&sb);
+    // Four body bytes: far fewer than 2^32 + 4, but equal to the
+    // low 32 bits if narrowed unsafely.
+    bytes.extend_from_slice(&[1, 2, 3, 4]);
+
+    let err = parse_metadata(&bytes).unwrap_err();
+    #[cfg(target_pointer_width = "64")]
+    assert!(
+        matches!(
+            err,
+            TtbError::MetadataTruncated {
+                declared,
+                remaining: 4,
+                ..
+            } if declared == (1usize << 32) + 4
+        ),
+        "expected MetadataTruncated with declared 2^32+4 on 64-bit, got: {err:?}"
+    );
+    #[cfg(target_pointer_width = "32")]
+    assert!(
+        matches!(err, TtbError::MetadataFrameShape { .. }),
+        "expected MetadataFrameShape on 32-bit, got: {err:?}"
+    );
+
+    // `{'$size', 2^64}` (9 little-endian digits) exceeds u64 on all targets
+    // and must be rejected as `MetadataFrameShape`.
+    let overflow_marker = Term::Tuple(vec![
+        Term::Atom("$size".parse().unwrap()),
+        Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
+        }),
+    ]);
+    let overflow_sb = erly_etf::encode_with_prefix(&overflow_marker);
+    let mut overflow_bytes = vec![overflow_sb.len() as u8];
+    overflow_bytes.extend_from_slice(&overflow_sb);
+    overflow_bytes.extend_from_slice(&[1, 2, 3, 4]);
+    let overflow_err = parse_metadata(&overflow_bytes).unwrap_err();
+    assert!(
+        matches!(overflow_err, TtbError::MetadataFrameShape { .. }),
+        "expected MetadataFrameShape for 2^64 declared size, got: {overflow_err:?}"
     );
 }

@@ -61,12 +61,24 @@ impl TtbSession {
     }
 
     pub fn read_node(&self, node: &Atom) -> Result<Vec<TraceEvent>, TtbError> {
-        let entry = self
-            .nodes
-            .iter()
-            .find(|n| &n.node == node)
-            .ok_or_else(|| TtbError::UnknownNode { name: node.clone() })?;
-        read_node_events(entry)
+        let mut matched = 0usize;
+        let mut all = Vec::new();
+        for entry in self.nodes.iter().filter(|n| &n.node == node) {
+            matched += 1;
+            let events = read_node_events(entry)?;
+            if matched == 1 {
+                all = events;
+            } else {
+                all.extend(events);
+            }
+        }
+        if matched == 0 {
+            return Err(TtbError::UnknownNode { name: node.clone() });
+        }
+        if matched > 1 {
+            all.sort_by_cached_key(event_timestamp);
+        }
+        Ok(all)
     }
 
     /// Look up a pid's recorded process info from the session's

@@ -150,11 +150,15 @@ fn read_frame(bytes: &[u8], cursor: &mut usize) -> Result<Term, TtbError> {
 
 fn decode_size(term: &Term) -> Result<usize, String> {
     match term {
-        Term::SmallInteger(n) => Ok(*n as usize),
-        Term::Integer(n) if *n >= 0 => Ok(*n as usize),
+        Term::SmallInteger(n) => Ok(usize::from(*n)),
+        Term::Integer(n) if *n >= 0 => {
+            usize::try_from(*n).map_err(|_| format!("$size value out of range: {term:?}"))
+        }
         Term::BigInt(b) => {
             // Accept up to 8 bytes -- realistic .ti sizes do not
-            // exceed u64.
+            // exceed u64. Convert with `try_from` so a declared length
+            // beyond `usize` (reachable on 32-bit targets) is rejected
+            // instead of silently truncated.
             if !matches!(b.sign, erly_etf::Sign::Positive) || b.digits.len() > 8 {
                 return Err(format!("$size value out of range: {term:?}"));
             }
@@ -162,7 +166,7 @@ fn decode_size(term: &Term) -> Result<usize, String> {
             for (i, byte) in b.digits.iter().enumerate() {
                 v |= (*byte as u64) << (i * 8);
             }
-            Ok(v as usize)
+            usize::try_from(v).map_err(|_| format!("$size value out of range: {term:?}"))
         }
         other => Err(format!("$size value is not an integer: {other:?}")),
     }

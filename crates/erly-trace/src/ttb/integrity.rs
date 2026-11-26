@@ -75,12 +75,16 @@ impl SessionIntegrity {
         self.nodes.iter().filter(|n| n.trace_present).count()
     }
 
-    /// True if there is at least one `.ti` file and at least one
-    /// readable node or readable metadata file. A directory whose
-    /// `.ti` files are all malformed returns `false`. This check
+    /// True if there is at least one `.ti` file and at least one of
+    /// them parsed and named its node. A directory whose `.ti` files
+    /// are all malformed or identity-less returns `false`. This check
     /// favors false negatives over false positives on edge inputs.
     pub fn is_ttb_session(&self) -> bool {
-        !self.nodes.is_empty() && (self.readable_nodes() > 0 || self.readable_metadata_files() > 0)
+        !self.nodes.is_empty()
+            && self
+                .nodes
+                .iter()
+                .any(|n| n.metadata.is_some() && n.node.is_some())
     }
 }
 
@@ -89,7 +93,8 @@ impl SessionIntegrity {
 pub struct NodeIntegrity {
     pub ti_path: PathBuf,
     pub trace_path: PathBuf,
-    /// Whether the per-node trace file was present at inspect time.
+    /// Whether the per-node trace file existed as a regular file at
+    /// inspect time.
     pub trace_present: bool,
     /// The `node` atom from the `.ti` file, if successfully extracted.
     pub node: Option<Atom>,
@@ -133,31 +138,17 @@ pub enum IntegrityIssue {
 
 /// Diagnostic walk of a TTB session directory. Returns a structured
 /// report of every per-node and root-level issue without short-circuiting.
-/// Only errors on `read_dir()` failure on the root.
+/// OTP autoresume partial-result segments (`ttb_partial_result*`
+/// directories beside the session files, which `ttb:stop/1` moves into
+/// the session and `ttb:format/2` reads like the root) are part of
+/// discovery: their `.ti` sidecars and trace companions are inspected
+/// like root-level files. Only errors on `read_dir()` failure.
 pub fn inspect(path: impl AsRef<Path>) -> Result<SessionIntegrity, TtbError> {
     let root = path.as_ref().to_path_buf();
-    let entries = fs::read_dir(&root).map_err(|source| TtbError::Io {
-        path: root.clone(),
-        source,
-    })?;
-
     let mut ti_paths: Vec<PathBuf> = Vec::new();
     let mut other_files: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| TtbError::Io {
-            path: root.clone(),
-            source,
-        })?;
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        if p.extension().and_then(|e| e.to_str()) == Some("ti") {
-            ti_paths.push(p);
-        } else {
-            other_files.push(p);
-        }
-    }
+    scan_session_files(&root, true, &mut ti_paths, &mut other_files)?;
+
     ti_paths.sort();
     other_files.sort();
 
@@ -174,7 +165,7 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<SessionIntegrity, TtbError> {
         if is_wrap_segment(&file) {
             wrap_segment_files.push(file.clone());
             root_issues.push(IntegrityIssue::UnsupportedWrapSegment { path: file });
-        } else if !file.with_extension("ti").exists() {
+        } else if !sidecar_for(&file).is_file() {
             orphan_trace_files.push(file.clone());
             root_issues.push(IntegrityIssue::OrphanTraceFile { path: file });
         }
@@ -208,11 +199,86 @@ pub fn open_best_effort(path: impl AsRef<Path>) -> Result<TtbSession, TtbError> 
 // Private helpers
 // ------------------------------------------------------------------
 
+/// OTP autoresume keeps fetched partial-result segments in
+/// `ttb_partial_result<N>` directories beside the session files
+/// (`ttb.erl` `?partial_dir`, moved into the session directory by
+/// `stop/1` and read by `format/2` like the root).
+const PARTIAL_RESULT_PREFIX: &str = "ttb_partial_result";
+
+/// Collect the `.ti` sidecars and other files of one session directory
+/// level. When `allow_subdirs` is true, a real (non-symlink) child
+/// directory named `ttb_partial_result*` is descended into once
+/// (one level, matching `ttb:format/2`'s wildcard); symlinked
+/// directories, deeper nesting, and every other non-file entry are
+/// skipped.
+fn scan_session_files(
+    dir: &Path,
+    allow_subdirs: bool,
+    ti_paths: &mut Vec<PathBuf>,
+    other_files: &mut Vec<PathBuf>,
+) -> Result<(), TtbError> {
+    let entries = fs::read_dir(dir).map_err(|source| TtbError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| TtbError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let p = entry.path();
+        let file_type = entry.file_type().map_err(|source| TtbError::Io {
+            path: p.clone(),
+            source,
+        })?;
+        if file_type.is_symlink() {
+            if p.is_dir() {
+                continue;
+            }
+        } else if file_type.is_dir() {
+            if allow_subdirs && is_partial_result_dir(&p) {
+                scan_session_files(&p, false, ti_paths, other_files)?;
+            }
+            continue;
+        }
+        if !p.is_file() {
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) == Some("ti") {
+            ti_paths.push(p);
+        } else {
+            other_files.push(p);
+        }
+    }
+    Ok(())
+}
+
+fn is_partial_result_dir(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(PARTIAL_RESULT_PREFIX))
+}
+
+/// The metadata sidecar OTP pairs with a trace file: the trace name
+/// with `.ti` appended (`ttb.erl` `get_metafile/1`).
+/// [`inspect_node`]'s `ti_path.with_extension("")` is the inverse, so
+/// orphan detection must append rather than replace a final extension.
+fn sidecar_for(trace: &Path) -> PathBuf {
+    let mut name = trace.as_os_str().to_os_string();
+    name.push(".ti");
+    PathBuf::from(name)
+}
+
 fn inspect_node(ti_path: PathBuf) -> NodeIntegrity {
     let trace_path = ti_path.with_extension("");
     let mut issues: Vec<IntegrityIssue> = Vec::new();
 
-    let trace_present = trace_path.exists();
+    let trace_present = trace_path.is_file();
+    if !trace_present {
+        issues.push(IntegrityIssue::TraceFileMissing {
+            path: trace_path.clone(),
+        });
+    }
 
     let bytes = match fs::read(&ti_path) {
         Ok(b) => b,
@@ -259,14 +325,8 @@ fn inspect_node(ti_path: PathBuf) -> NodeIntegrity {
         });
     }
 
-    if !trace_present {
-        issues.push(IntegrityIssue::TraceFileMissing {
-            path: trace_path.clone(),
-        });
-    }
-
-    let entry = match (&node, trace_present) {
-        (Some(n), true) => Some(NodeEntry {
+    let entry = match &node {
+        Some(n) if trace_present => Some(NodeEntry {
             node: n.clone(),
             trace_path: trace_path.clone(),
             metadata: Arc::clone(&metadata),
