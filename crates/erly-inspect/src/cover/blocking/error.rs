@@ -53,9 +53,15 @@ pub enum CoverClientError {
         reason: &'static str,
     },
 
-    /// `AnchorPolicy::RequireAnchor` selected but the companion library is not
-    /// on the peer's code path.
-    #[error("anchor required but companion not available: {reason}")]
+    /// `AnchorPolicy::RequireAnchor` selected but the anchor could not be
+    /// installed. This covers every [`crate::anchor::AnchorError`] shape the
+    /// install drive can produce: the companion library absent or
+    /// version-mismatched, an incomplete anchor RPC, a reply deadline, an
+    /// orphaned mid-install failure, and remote `{badrpc, _}` envelopes.
+    /// The static `reason` names which of those fired; callers who need the
+    /// typed cause install through the direct
+    /// [`crate::anchor::Anchor`] API instead, which retains it.
+    #[error("anchor install failed: {reason}")]
     AnchorRequired {
         /// Static description of why the anchor could not be installed.
         reason: &'static str,
@@ -99,6 +105,26 @@ pub enum CoverClientError {
         call: &'static str,
         /// The reason term from `{badrpc, Reason}`. Boxed to keep size even.
         reason: Box<Term>,
+    },
+
+    /// The caller-side deadline expired before the peer replied. No reply
+    /// term was observed for `context`, so there is no shape to describe;
+    /// distinct from [`CoverClientError::UnexpectedReply`], which is for a
+    /// reply that arrived with the wrong shape.
+    #[error("peer reply to {context} timed out")]
+    Timeout {
+        /// The BIF or RPC call whose reply did not arrive in time.
+        context: &'static str,
+    },
+
+    /// The distribution channel closed before the peer replied. No reply
+    /// term was observed for `context`; distinct from
+    /// [`CoverClientError::UnexpectedReply`], which is for a reply that
+    /// arrived with the wrong shape.
+    #[error("dist channel went down before {context} completed")]
+    NodeDown {
+        /// The BIF or RPC call that was in flight when the channel closed.
+        context: &'static str,
     },
 
     /// Reply term did not match any expected shape for the driven BIF or cover

@@ -427,9 +427,9 @@ fn snapshot_and_reset_sends_get_then_reset() {
 fn end_sends_final_snapshot_and_cleanup_anchor() {
     let pid = make_pid();
     let mut replies = require_anchor_begin_replies(&pid);
-    // end: get_coverage + set_coverage_mode(none) cleanup + cleanup_anchor
+    // end: the anchor recipe is the single teardown path, so only the
+    // final get_coverage snapshot and cleanup_anchor run.
     replies.push(get_coverage_reply_for("run", 0, 1));
-    replies.push(atom_term("function")); // previous mode returned by set_coverage_mode(none)
     replies.push(cleanup_ok());
 
     let (adapter, sent) = MockAdapter::new(replies);
@@ -449,17 +449,14 @@ fn end_sends_final_snapshot_and_cleanup_anchor() {
     let _snap = session.end(TIMEOUT).expect("end");
 
     let msgs = sent.lock().unwrap();
-    // 7 begin + 1 get_coverage + 1 set_coverage_mode(none) + 1 cleanup_anchor
-    assert_eq!(msgs.len(), 10, "expected 10 RPCs, got {}", msgs.len());
+    // 7 begin + 1 get_coverage + 1 cleanup_anchor
+    assert_eq!(msgs.len(), 9, "expected 9 RPCs, got {}", msgs.len());
     let (m7, f7) = extract_mf(&msgs[7]);
     assert_eq!(m7, "code");
     assert_eq!(f7, "get_coverage");
     let (m8, f8) = extract_mf(&msgs[8]);
-    assert_eq!(m8, "code");
-    assert_eq!(f8, "set_coverage_mode");
-    let (m9, f9) = extract_mf(&msgs[9]);
-    assert_eq!(m9, "erly_companion");
-    assert_eq!(f9, "cleanup_anchor");
+    assert_eq!(m8, "erly_companion");
+    assert_eq!(f8, "cleanup_anchor");
 }
 
 // ---------------------------------------------------------------------------
@@ -562,9 +559,9 @@ fn no_anchor_begin_issues_no_install_rpcs() {
 fn anchor_pid_stashed_flows_to_cleanup_on_end() {
     let pid = make_pid();
     let mut replies = require_anchor_begin_replies(&pid);
-    // end: get_coverage + set_coverage_mode(none) cleanup + cleanup_anchor
+    // end: the registered anchor recipe is the one authoritative teardown,
+    // so only get_coverage (final snapshot) and cleanup_anchor run.
     replies.push(get_coverage_reply_for("run", 0, 0));
-    replies.push(atom_term("function")); // previous mode returned by set_coverage_mode(none)
     replies.push(cleanup_ok());
 
     let (adapter, sent) = MockAdapter::new(replies);
@@ -583,10 +580,19 @@ fn anchor_pid_stashed_flows_to_cleanup_on_end() {
     session.end(TIMEOUT).expect("end");
 
     let msgs = sent.lock().unwrap();
-    // Verify cleanup_anchor was actually sent (anchor_pid flowed through).
-    let last_mf = extract_mf(msgs.last().unwrap());
-    assert_eq!(last_mf.0, "erly_companion");
-    assert_eq!(last_mf.1, "cleanup_anchor");
+    // Verify cleanup_anchor was actually sent (anchor_pid flowed through)
+    // and that no direct set_coverage_mode(none) accompanied it: the
+    // recipe is the single teardown path.
+    let mfs: Vec<(String, String)> = msgs.iter().map(extract_mf).collect();
+    let after_snapshot = &mfs[mfs.len() - 2..];
+    assert_eq!(
+        after_snapshot,
+        &[
+            ("code".to_owned(), "get_coverage".to_owned()),
+            ("erly_companion".to_owned(), "cleanup_anchor".to_owned()),
+        ],
+        "anchored end must issue only the snapshot and the recipe cleanup; got {mfs:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1057,5 +1063,221 @@ fn begin_cleans_up_anchor_when_query_loaded_modules_fails() {
     assert_eq!(
         flast, "cleanup_anchor",
         "must send cleanup_anchor on partial failure"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Rollback after failed anchor registration (native path)
+// ---------------------------------------------------------------------------
+
+/// When `update_anchor` fails after the instrumentation already ran, the
+/// just-applied coverage mode must be torn down directly, best-effort,
+/// before `begin` returns: the anchor's registered recipe cannot be relied
+/// on because the update may never have reached the peer. The direct
+/// `set_coverage_mode(none)` fires between the failed update and begin's
+/// anchor cleanup.
+#[test]
+fn begin_failed_anchor_update_teardowns_instrumentation_directly() {
+    let pid = make_pid();
+
+    let badrpc = |reason: &str| Term::Tuple(vec![atom_term("badrpc"), atom_term(reason)]);
+
+    // Script:
+    //  1. coverage_support -> true
+    //  2-4. anchor install (probe-first, companion already loaded)
+    //  5. erlang:loaded -> [my_worker]
+    //  6. set_coverage_mode -> previous mode "function"  (instrumentation applied)
+    //  7. update_anchor -> {badrpc, nodedown}            <- registration fails
+    //  8. set_coverage_mode(none) -> "none"              <- direct rollback
+    //  9. cleanup_anchor -> ok                           <- begin's anchor cleanup
+    let replies = vec![
+        atom_term("true"),
+        charlist("27"),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(pid.clone())),
+        proper_list(vec![atom_term("my_worker")]),
+        atom_term("function"),
+        badrpc("nodedown"),
+        atom_term("none"),
+        atom_term("ok"),
+    ];
+
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
+    let Err(err) = result else {
+        panic!("begin must fail when update_anchor returns a badrpc envelope");
+    };
+    assert!(
+        matches!(err, CoverClientError::BadRpc { .. }),
+        "expected begin to surface the update_anchor BadRpc, got {err:?}"
+    );
+
+    let msgs = sent.lock().unwrap();
+    let mfs: Vec<(String, String)> = msgs.iter().map(extract_mf).collect();
+    // ... loaded, set_coverage_mode (step 6), update_anchor (fails),
+    // set_coverage_mode (direct rollback), cleanup_anchor (begin's branch).
+    let find_from = |start: usize, module: &str, function: &str| -> usize {
+        mfs[start..]
+            .iter()
+            .position(|(m, f)| m == module && f == function)
+            .map(|i| i + start)
+            .unwrap_or_else(|| {
+                panic!("expected {module}:{function} after index {start}; got {mfs:?}")
+            })
+    };
+    let update_idx = find_from(0, "erly_companion", "update_anchor");
+    let rollback_idx = find_from(update_idx + 1, "code", "set_coverage_mode");
+    let cleanup_idx = find_from(rollback_idx + 1, "erly_companion", "cleanup_anchor");
+    // The direct rollback carries the none-mode args, not the instrumented
+    // mode from step 6.
+    let rollback_args = extract_args(&msgs[rollback_idx]);
+    assert!(
+        rollback_args
+            .iter()
+            .any(|t| matches!(t, Term::Atom(atom) if atom.as_str() == "none")),
+        "direct rollback must request mode none; args were {rollback_args:?}"
+    );
+    assert_eq!(
+        mfs.last().unwrap().1,
+        "cleanup_anchor",
+        "begin's anchor cleanup must come last; got {mfs:?}"
+    );
+    assert_eq!(cleanup_idx, mfs.len() - 1);
+}
+
+// ---------------------------------------------------------------------------
+// end() failure keeps the Drop fallback armed
+// ---------------------------------------------------------------------------
+
+/// `end` sets its `ended` flag only after the full teardown succeeds. An
+/// error in the teardown (here: the anchor recipe's `cleanup_anchor`
+/// returns `{badrpc, _}`) must leave the `Drop` fallback armed so the
+/// stashed anchor still receives a fire-and-forget `cleanup_anchor`.
+#[test]
+fn end_error_leaves_drop_fallback_armed_for_anchor_cleanup() {
+    let pid = make_pid();
+    let mut replies = require_anchor_begin_replies(&pid);
+    // end: get_coverage ok, then the recipe cleanup fails.
+    replies.push(get_coverage_reply_for("run", 0, 0));
+    replies.push(Term::Tuple(vec![
+        atom_term("badrpc"),
+        atom_term("nodedown"),
+    ]));
+
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+    // The scripted {badrpc, _} on the recipe cleanup surfaces as a typed
+    // reply error; the exact variant is the parser's business -- what this
+    // test pins is that end() failed and the Drop fallback still fired.
+    let Err(err) = session.end(TIMEOUT) else {
+        panic!("end must fail when the recipe cleanup returns a badrpc envelope");
+    };
+    let _ = err;
+    // Session dropped here. The Drop fallback must still have dispatched
+    // the fire-and-forget anchor cleanup.
+    let msgs = sent.lock().unwrap();
+    let (mlast, flast) = extract_mf(msgs.last().unwrap());
+    assert_eq!(mlast, "erly_companion");
+    assert_eq!(
+        flast,
+        "cleanup_anchor",
+        "Drop fallback must dispatch cleanup_anchor when end() failed; got {:?}",
+        msgs.iter().map(extract_mf).collect::<Vec<_>>()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Companion preflight classification
+// ---------------------------------------------------------------------------
+
+/// `function_exported` answering `false` means the required export is
+/// unavailable: the module may not be loaded, or it may be loaded without
+/// the export. The probe cannot tell the two causes apart, so the typed
+/// reason must describe the capability as unavailable rather than claim
+/// either one.
+#[test]
+fn companion_probe_false_reports_unavailable_capability() {
+    let replies = vec![
+        // erlang:loaded -> [my_worker]
+        proper_list(vec![atom_term("my_worker")]),
+        // erlang:function_exported -> false
+        atom_term("false"),
+    ];
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::NoAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let Err(err) = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT) else {
+        panic!("probe false must fail begin");
+    };
+    match err {
+        CoverClientError::CompanionRequired { reason } => {
+            assert!(
+                reason.contains("cover_instrument/3"),
+                "reason must name the missing export, got: {reason}"
+            );
+        }
+        other => panic!("expected CompanionRequired, got {other:?}"),
+    }
+}
+
+/// A malformed (non-boolean) success payload is a malformed reply, not
+/// companion absence.
+#[test]
+fn companion_probe_malformed_payload_is_unexpected_reply() {
+    let replies = vec![
+        // erlang:loaded -> [my_worker]
+        proper_list(vec![atom_term("my_worker")]),
+        // erlang:function_exported -> integer 42 (malformed)
+        Term::Integer(42),
+    ];
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::NoAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let Err(err) = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT) else {
+        panic!("malformed probe reply must fail begin");
+    };
+    assert!(
+        matches!(err, CoverClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for the malformed probe payload, got {err:?}"
     );
 }

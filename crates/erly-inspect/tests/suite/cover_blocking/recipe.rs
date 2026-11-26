@@ -207,9 +207,9 @@ fn watch_next_snapshot_yields_a_snapshot() {
 fn watch_end_runs_session_cleanup() {
     let pid = make_pid();
     let mut replies = require_anchor_begin_replies(&pid);
-    // end: final get_coverage + set_coverage_mode(none) cleanup + cleanup_anchor.
+    // end: the anchor recipe is the single teardown path, so only the
+    // final get_coverage snapshot and cleanup_anchor run.
     replies.push(get_coverage_reply_for("run", 0, 0));
-    replies.push(atom_term("function")); // set_coverage_mode(none) previous-mode reply
     replies.push(atom_term("ok"));
 
     let (mut adapter, sent) = MockAdapter::new(replies);

@@ -522,6 +522,12 @@ fn blocking_to_tokio_err(e: crate::cover::blocking::CoverClientError) -> CoverTo
         },
         BE::Adapter { source } => CoverTokioClientError::Backend { source },
         BE::Cluster { source } => CoverTokioClientError::Backend { source },
+        // Local timeout and channel-close outcomes carry no reply term, so
+        // they are preserved as boxed sources rather than flattened into a
+        // reply-shape error.
+        BE::Timeout { .. } | BE::NodeDown { .. } => CoverTokioClientError::Backend {
+            source: Box::new(e),
+        },
     }
 }
 

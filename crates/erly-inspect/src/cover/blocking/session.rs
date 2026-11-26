@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use crate::anchor::{Anchor, AnchorError, CleanupAction};
 use crate::deps::erly_erldist::{Adapter, DistMessage};
 use crate::deps::erly_rpc::{PendingId, Rpc, Status, take_badrpc_reason};
-use erly_etf::{Term, TermDescription};
+use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::cover::blocking::error::CoverClientError;
@@ -74,23 +74,20 @@ fn drive_pending<A: Adapter>(
 ) -> Result<Term, CoverClientError> {
     match rpc.poll(pending_id) {
         Status::Ready(reply) => return Ok(reply),
+        // Locally observed channel close: no reply term was received, so
+        // this is distinct from a malformed reply (`UnexpectedReply`).
         Status::Unknown => {
-            return Err(CoverClientError::UnexpectedReply {
-                context,
-                term: TermDescription::OtherShape,
-            });
+            return Err(CoverClientError::NodeDown { context });
         }
         Status::Pending => {}
     }
     crate::deps::erly_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
-        crate::deps::erly_rpc_blocking::DriveError::Timeout => CoverClientError::UnexpectedReply {
-            context,
-            term: TermDescription::Atom("timeout".to_owned()),
-        },
-        crate::deps::erly_rpc_blocking::DriveError::NodeDown => CoverClientError::UnexpectedReply {
-            context,
-            term: TermDescription::OtherShape,
-        },
+        crate::deps::erly_rpc_blocking::DriveError::Timeout => {
+            CoverClientError::Timeout { context }
+        }
+        crate::deps::erly_rpc_blocking::DriveError::NodeDown => {
+            CoverClientError::NodeDown { context }
+        }
         crate::deps::erly_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter {
             source: Box::new(e),
         },
@@ -173,8 +170,12 @@ where
 
 /// Map an [`AnchorError`] to [`CoverClientError::AnchorRequired`].
 ///
-/// Called when `AnchorPolicy::RequireAnchor` is in effect and the anchor
-/// install fails because the companion library is absent.
+/// Called when an anchor-policy install fails, from either coverage
+/// session family. Every [`AnchorError`] shape except a transport error
+/// (preserved as [`CoverClientError::Adapter`]) collapses into
+/// `AnchorRequired` with a static `reason` naming which install cause
+/// fired; the typed cause stays reachable through the direct
+/// [`crate::anchor::Anchor`] API.
 pub(crate) fn anchor_err_to_cover<E: std::error::Error + Send + Sync + 'static>(
     e: AnchorError<E>,
 ) -> CoverClientError {
@@ -267,11 +268,16 @@ fn decode_cleanup_now_reply(reply: Term) -> Result<(), CoverClientError> {
     }
 }
 
-/// Probe whether `erly_companion` is loaded on the peer.
+/// Probe whether the peer's `erly_companion` supports the form-patch path.
 ///
 /// Uses `erlang:function_exported(erly_companion, cover_instrument, 3)`:
-/// returns `true` when the module is loaded and exports the function;
-/// `false` when absent.  Any other reply shape is treated as absent.
+/// returns `true` when the module is loaded and exports the function.
+/// `false` answers "no such export" without distinguishing the two
+/// causes -- the module not being loaded, or a loaded module that lacks
+/// the export -- so `CompanionRequired` describes the capability as
+/// unavailable rather than claiming one cause. Any other success shape
+/// surfaces `UnexpectedReply`; `{badrpc, _}` envelopes surface `BadRpc`
+/// separately.
 ///
 /// Called before instrumentation when `companion_required_for_form_patch` is
 /// `true` so that we fail fast with a typed error rather than letting the
@@ -309,10 +315,22 @@ pub(crate) fn probe_companion_present<A: Adapter>(
         });
     }
     match &reply {
+        // `true`: the module is loaded and exports the form-patch entry.
         Term::Atom(a) if a.as_str() == "true" => Ok(()),
-        _ => Err(CoverClientError::CompanionRequired {
-            reason: "erly_companion not loaded on peer (form-patch path requires it; \
-                     use RequireAnchor or pre-load the companion)",
+        // `false`: `erlang:function_exported/3` found no such export. This
+        // covers both causes -- the module is not loaded, or it is loaded
+        // without the export (a companion too old for form-patch) -- and
+        // the probe cannot tell them apart, so the reason describes the
+        // capability as unavailable instead of claiming either.
+        Term::Atom(a) if a.as_str() == "false" => Err(CoverClientError::CompanionRequired {
+            reason: "erly_companion:cover_instrument/3 is not available on peer (module not \
+                     loaded, or loaded without form-patch support; use RequireAnchor to load \
+                     a current companion)",
+        }),
+        // Any other success payload is a malformed reply, not absence.
+        _ => Err(CoverClientError::UnexpectedReply {
+            context: "erlang:function_exported/3",
+            term: erly_etf::describe_term(&reply),
         }),
     }
 }
@@ -534,7 +552,26 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         let final_anchor_pid = if let Some((pid, _)) = anchor_pid {
             let actions = cleanup_actions_for(resolved_path, &form_patch_states);
             let new_count = actions.len();
-            update_anchor_actions(rpc, adapter, pid, actions, timeout)?;
+            if let Err(update_err) = update_anchor_actions(rpc, adapter, pid, actions, timeout) {
+                // The update may not have reached the peer, so the anchor's
+                // registered recipe cannot be relied on for rollback. Undo
+                // the instrumentation this session just applied directly,
+                // best-effort, before returning; `begin`'s error branch then
+                // also terminates the anchor with whatever action list the
+                // peer actually holds.
+                match resolved_path {
+                    CoverPath::Native => {
+                        let _ = native_set_coverage_mode_none(rpc, adapter, timeout);
+                    }
+                    CoverPath::FormPatch => {
+                        let _ = fp_uncover_all(rpc, adapter, &form_patch_states, timeout);
+                    }
+                    CoverPath::Auto => {
+                        unreachable!("resolve_path must not return CoverPath::Auto")
+                    }
+                }
+                return Err(update_err);
+            }
             Some((pid.clone(), new_count))
         } else {
             None
@@ -616,10 +653,24 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
 
     /// End the session: take a final snapshot, run cleanup, return the
     /// snapshot.
+    ///
+    /// When an anchor is registered, its recipe is the one authoritative
+    /// teardown: `cleanup_anchor_now` runs the registered reset/uncover
+    /// actions synchronously and the reply confirms them. Without an
+    /// anchor, the direct teardown runs instead. The `ended` flag is set
+    /// only after the full teardown succeeds, so an error return leaves
+    /// the `Drop` fallback armed: the fire-and-forget anchor cleanup then
+    /// still runs for whatever the explicit path did not reach.
     pub fn end(mut self, timeout: Duration) -> Result<CoverageSnapshot, CoverClientError> {
-        self.ended = true;
-        let snap = match self.resolved_path {
-            CoverPath::Native => {
+        let snap = match (self.resolved_path, self.anchor_pid.is_some()) {
+            (CoverPath::Native, true) => native_snapshot(
+                self.rpc,
+                self.adapter,
+                self.mode,
+                &self.instrumented,
+                timeout,
+            )?,
+            (CoverPath::Native, false) => {
                 let snap = native_snapshot(
                     self.rpc,
                     self.adapter,
@@ -633,7 +684,14 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                 native_set_coverage_mode_none(self.rpc, self.adapter, timeout)?;
                 snap
             }
-            CoverPath::FormPatch => {
+            (CoverPath::FormPatch, true) => fp_snapshot(
+                self.rpc,
+                self.adapter,
+                &self.form_patch_states,
+                self.mode,
+                timeout,
+            )?,
+            (CoverPath::FormPatch, false) => {
                 let snap = fp_snapshot(
                     self.rpc,
                     self.adapter,
@@ -645,14 +703,18 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                 fp_uncover_all(self.rpc, self.adapter, &self.form_patch_states, timeout)?;
                 snap
             }
-            CoverPath::Auto => unreachable!("resolved_path is never Auto"),
+            (CoverPath::Auto, _) => unreachable!("resolved_path is never Auto"),
         };
 
-        // Run anchor cleanup_now if we have a stashed pid.
+        // Anchored sessions tear down through the registered recipe; the
+        // synchronous reply confirms the actions completed. Without an
+        // anchor there is nothing further to run.
         if let Some((ref pid, action_count)) = self.anchor_pid {
             cleanup_anchor_now(self.rpc, self.adapter, pid, action_count, timeout)?;
         }
 
+        // Teardown fully resolved: suppress the `Drop` fallback.
+        self.ended = true;
         Ok(snap)
     }
 
@@ -668,9 +730,13 @@ impl<A: Adapter> Drop for CoverSession<'_, A> {
             return;
         }
         // Form-patch: fire-and-forget cover_uncover for each module. No reply
-        // wait (cannot block in Drop); peer-side anchor handles the rest if
-        // present.
-        if self.resolved_path == CoverPath::FormPatch && !self.form_patch_states.is_empty() {
+        // wait (cannot block in Drop). With a registered anchor this is the
+        // recipe's job -- the cleanup_anchor dispatch below runs the stored
+        // actions -- so the direct uncover is skipped.
+        if self.anchor_pid.is_none()
+            && self.resolved_path == CoverPath::FormPatch
+            && !self.form_patch_states.is_empty()
+        {
             fp_uncover_fire_and_forget(self.rpc, self.adapter, &self.form_patch_states);
         }
         // Best-effort: send cleanup_anchor without waiting for the reply.
@@ -1053,7 +1119,7 @@ mod tests {
             |_module, _reply| {
                 Err(CoverClientError::UnexpectedReply {
                     context: "code:get_coverage/2",
-                    term: TermDescription::OtherShape,
+                    term: erly_etf::TermDescription::OtherShape,
                 })
             },
         )
