@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! # `dreamvm-core-heap` (Layer 5)
+//! # `dreamvm-core-heap` (Layer 11)
 //!
 //! Generational per-actor memory subsystem and data engines built on Rust `1.100.0`:
 //! - `origin_alloc`: sole audited `unsafe impl Allocator` module (`OriginAlloc<Processes>`,
@@ -13,7 +13,7 @@
 //!   atom lookup, and a single-slot `MapKeyIC`.
 //! - `hamt` (`#[forbid(unsafe_code)]`): Dual-bitmap 32-way CHAMP large-map trie (`datamap` +
 //!   `nodemap`, inline `(K, V)` pairs, zero `TAG_CONS` leaf cells) and `FlatMap(32) -> HAMT(33)`.
-//! - `portable_hash` (`#[forbid(unsafe_code)]`): Zero-copy `TurnReadHashSource` adapter onto
+//! - `portable_hash` (`#[forbid(unsafe_code)]`): `TurnReadHashSource` adapter onto
 //!   `erly-term-hash` (`erlang:phash2/1,2` and `erlang:phash/2`).
 //! - `binary` (`#[forbid(unsafe_code)]`): `HeapBin`, `RefcBin`, `WritableBin` (`bs_append`), and
 //!   4-word `SubBin` with Rust `1.98` `[u8]::subslice_range` zero-`unsafe` windowing.

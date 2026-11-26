@@ -19,7 +19,7 @@ use dreamvm_core_word::{
     local_fun_entry,
 };
 
-use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw};
+use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw, copy_packed_byte_range};
 use crate::cold_resources::{
     ColdCustodyTable, ColdHandleId, ColdKind, ColdRef, SharedColdResourceTable, cold_handle_header,
 };
@@ -668,21 +668,13 @@ fn read_bin_range<'a>(
 ) -> Option<Cow<'a, [u8]>> {
     let hdr = tail.first()?.0;
     let total = RawWord::header_payload(hdr);
-    let len = end.checked_sub(start)?;
     if end > total {
         return None;
     }
     match hdr & HDR_SUBTAG_MASK {
         HDR_HEAP_BIN => {
             let words = tail.get(1..1 + total.div_ceil(8))?;
-            let mut bytes = Vec::with_capacity(len);
-            for (i, word) in words.get(start / 8..end.div_ceil(8))?.iter().enumerate() {
-                let base = (start / 8 + i) * 8;
-                let lo = start.saturating_sub(base);
-                let hi = (end - base).min(8);
-                bytes.extend_from_slice(&word.0.to_le_bytes()[lo..hi]);
-            }
-            Some(Cow::Owned(bytes))
+            Some(Cow::Owned(copy_packed_byte_range(words, start, end)?))
         }
         HDR_REFC_BIN => {
             let bin_id = tail.get(1)?.0 as u32;

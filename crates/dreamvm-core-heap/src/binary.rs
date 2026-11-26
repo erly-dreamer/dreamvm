@@ -838,16 +838,30 @@ fn unpack_heap_bin_tail<'a>(
             len: byte_len as u8,
         })
     } else {
-        // Large literal `HDR_HEAP_BIN` stored directly in `SPACE_LITERAL` (`LitT`).
-        let mut full = Vec::with_capacity(data_words * 8);
-        for w in words {
-            full.extend_from_slice(&w.0.to_le_bytes());
-        }
-        full.truncate(total);
-        Some(BinView::Owned(
-            full.get(byte_off..byte_off + byte_len)?.to_vec(),
-        ))
+        Some(BinView::Owned(copy_packed_byte_range(
+            words,
+            byte_off,
+            byte_off + byte_len,
+        )?))
     }
+}
+
+pub(crate) fn copy_packed_byte_range(
+    words: &[RawWord],
+    start: usize,
+    end: usize,
+) -> Option<Vec<u8>> {
+    let len = end.checked_sub(start)?;
+    let first_word = start / 8;
+    let words = words.get(first_word..end.div_ceil(8))?;
+    let mut out = Vec::with_capacity(len);
+    for (i, word) in words.iter().enumerate() {
+        let base = (first_word + i) * 8;
+        let lo = start.saturating_sub(base);
+        let hi = (end - base).min(8);
+        out.extend_from_slice(&word.0.to_le_bytes()[lo..hi]);
+    }
+    Some(out)
 }
 
 #[cfg(test)]

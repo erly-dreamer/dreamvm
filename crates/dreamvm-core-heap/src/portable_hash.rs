@@ -1,12 +1,11 @@
-//! Zero-copy `erly-term-hash::TermSource` adapter over [`TurnRead`] (`erlang:phash2/1,2` and
-//! `erlang:phash/2`).
+//! Portable OTP term hashing directly over [`TurnRead`] for `phash2` and `phash`.
 //!
-//! Eliminates binary `.to_vec()` copies on `RefcBin` / byte-aligned `SubBin` / top-level
-//! `HeapBin` inputs, eliminates `collect_map_pairs` `Vec` allocations on `FlatMap` and CHAMP
-//! `HDR_HAMT_NODE` maps, and bypasses `AtomTable::with_read_slice` when hashing non-atom scalar
-//! or binary terms.
+//! Borrows byte-aligned off-heap binaries and traverses maps without collecting
+//! their pairs. Small root binaries unpack on the stack. Packed or shifted
+//! windows materialize only the bytes needed by the hash.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, FunIdentityTable, HDR_BIG_INT, HDR_CLOSURE,
@@ -19,26 +18,27 @@ use erly_symbols::term_hash::{
     TermView, make_hash2, phash_range,
 };
 
-use crate::binary::{BinView, ON_HEAP_BIN_LIMIT, read_binary, read_bits_be_u64};
-use crate::etf_wire::local_ref_wire_numbers;
+use crate::binary::{BinView, read_binary};
+use crate::etf_wire::{local_ref_wire_numbers, read_bitstring};
 use crate::hamt::{HAMT_MAX_PATH, HamtNodeView, decode_hamt_node, hamt_head_size};
 use crate::region::TurnRead;
 
 const MAX_INLINE_BIG_BYTES: usize = 64;
 
-enum RootInlineKind<'a> {
+enum RootView<'a> {
     None,
-    Binary(&'a [u8]),
+    Binary(BinView<'a>),
     BigInt { negative: bool, bytes: &'a [u8] },
 }
 
-/// Zero-copy [`TermSource`] backed directly by [`TurnRead`].
+/// [`TermSource`] backed directly by [`TurnRead`].
 pub struct TurnReadHashSource<'a, 'turn> {
     read: &'a TurnRead<'a, 'turn>,
     atoms: &'a [String],
     funs: Option<&'a FunIdentityTable>,
     root: RawWord,
-    root_inline: RootInlineKind<'a>,
+    root_view: RootView<'a>,
+    binary_bytes: AtomicU32,
 }
 
 impl<'a, 'turn> TurnReadHashSource<'a, 'turn> {
@@ -55,8 +55,19 @@ impl<'a, 'turn> TurnReadHashSource<'a, 'turn> {
             atoms,
             funs,
             root,
-            root_inline: RootInlineKind::None,
+            root_view: RootView::None,
+            binary_bytes: AtomicU32::new(0),
         }
+    }
+
+    #[inline]
+    fn count_binary_bytes(&self, len: usize) {
+        // Billing reads the counter after its private, synchronous traversal.
+        let bytes = self.binary_bytes.load(Ordering::Relaxed);
+        self.binary_bytes.store(
+            bytes.saturating_add(u32::try_from(len).unwrap_or(u32::MAX)),
+            Ordering::Relaxed,
+        );
     }
 
     #[inline]
@@ -98,12 +109,16 @@ impl<'a, 'turn> TermSource<'a> for TurnReadHashSource<'a, 'turn> {
             return Ok(TermView::Port(number));
         }
         if node == self.root {
-            match self.root_inline {
-                RootInlineKind::None => {}
-                RootInlineKind::Binary(bytes) => return Ok(TermView::Binary(bytes)),
-                RootInlineKind::BigInt { negative, bytes } => {
+            match &self.root_view {
+                RootView::None => {}
+                RootView::Binary(view) => {
+                    let bytes = view.as_slice();
+                    self.count_binary_bytes(bytes.len());
+                    return Ok(TermView::Binary(bytes));
+                }
+                RootView::BigInt { negative, bytes } => {
                     return Ok(TermView::BigInteger(BigInteger {
-                        negative,
+                        negative: *negative,
                         magnitude_le: Cow::Borrowed(bytes),
                     }));
                 }
@@ -206,48 +221,12 @@ impl<'a, 'turn> TermSource<'a> for TurnReadHashSource<'a, 'turn> {
                     return Ok(TermView::Map { size });
                 }
                 HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
-                    if let Some(bv) = read_binary(self.read, self.read.brand(node)) {
-                        return match bv {
-                            BinView::Borrowed(slice) => Ok(TermView::Binary(slice)),
-                            BinView::Inline { buf, len } => {
-                                let byte_len = len as usize;
-                                Ok(TermView::BitString(BitString {
-                                    bytes: Cow::Owned(buf[..byte_len].to_vec()),
-                                    bit_len: byte_len * 8,
-                                }))
-                            }
-                            BinView::Owned(vec) => {
-                                let bit_len = vec.len() * 8;
-                                Ok(TermView::BitString(BitString {
-                                    bytes: Cow::Owned(vec),
-                                    bit_len,
-                                }))
-                            }
-                        };
-                    }
-                    let (bytes_w, rem_bits) = if (hdr & HDR_SUBTAG_MASK) == HDR_SUB_BIN {
-                        let b = s.get(idx + 3).map_or(0, |w| w.0 as usize);
-                        let (r, _) = RawWord::sub_bin_rem_bits(hdr);
-                        (b, r as usize)
-                    } else {
-                        (RawWord::header_payload(hdr), 0)
-                    };
-                    let total_bits = bytes_w * 8 + rem_bits;
-                    let mut packed = Vec::with_capacity(total_bits.div_ceil(8));
-                    let mut pos = 0usize;
-                    while pos < total_bits {
-                        let chunk = (total_bits - pos).min(8);
-                        let v = read_bits_be_u64(self.read, self.read.brand(node), pos, chunk)
-                            .ok_or(HashError::InvalidSource {
-                                detail: "bad bitstring",
-                            })?;
-                        packed.push((v as u8) << (8 - chunk));
-                        pos += chunk;
-                    }
-                    return Ok(TermView::BitString(BitString {
-                        bytes: Cow::Owned(packed),
-                        bit_len: total_bits,
-                    }));
+                    let (bytes, bit_len) =
+                        read_bitstring(self.read, node).ok_or(HashError::InvalidSource {
+                            detail: "bad bitstring",
+                        })?;
+                    self.count_binary_bytes(bytes.len());
+                    return Ok(TermView::BitString(BitString { bytes, bit_len }));
                 }
                 HDR_CLOSURE => {
                     let flags = ((hdr >> 7) & 0xFF) as u8;
@@ -440,23 +419,18 @@ impl<'a, 'turn> TermSource<'a> for TurnReadHashSource<'a, 'turn> {
 fn classify_root_fast<'a>(
     read: &'a TurnRead<'a, '_>,
     term: RawWord,
-    inline_bin_buf: &'a mut [u8; ON_HEAP_BIN_LIMIT],
     inline_big_buf: &'a mut [u8; MAX_INLINE_BIG_BYTES],
-) -> (
-    bool, /* needs_atoms */
-    RootInlineKind<'a>,
-    u32, /* bin_bytes */
-) {
+) -> (bool, RootView<'a>) {
     if term.as_small().is_some()
         || term.is_nil()
         || term.0 == EMPTY_TUPLE_RAW
         || term.as_pid().is_some()
         || term.as_port_number().is_some()
     {
-        return (false, RootInlineKind::None, 0);
+        return (false, RootView::None);
     }
     if term.as_atom().is_some() {
-        return (true, RootInlineKind::None, 0);
+        return (true, RootView::None);
     }
     if term.tag() == TAG_BOXED {
         let s = read.space_slice(term.0);
@@ -465,7 +439,7 @@ fn classify_root_fast<'a>(
             let hdr = hdr_w.0;
             match hdr & HDR_SUBTAG_MASK {
                 HDR_FLOAT | HDR_LOCAL_REF | HDR_COLD_HANDLE | HDR_EXTERNAL_ID => {
-                    return (false, RootInlineKind::None, 0);
+                    return (false, RootView::None);
                 }
                 HDR_BIG_INT => {
                     let limb_count = RawWord::header_payload(hdr);
@@ -477,54 +451,36 @@ fn classify_root_fast<'a>(
                         }
                         return (
                             false,
-                            RootInlineKind::BigInt {
+                            RootView::BigInt {
                                 negative: RawWord::big_int_is_negative(hdr),
                                 bytes: &inline_big_buf[..limb_count * 8],
                             },
-                            0,
                         );
                     }
-                    return (false, RootInlineKind::None, 0);
+                    return (false, RootView::None);
                 }
                 HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
-                    if let Some(bv) = read_binary(read, read.brand(term)) {
-                        match bv {
-                            BinView::Borrowed(slice) => {
-                                return (false, RootInlineKind::Binary(slice), slice.len() as u32);
-                            }
-                            BinView::Inline { buf, len } => {
-                                let n = len as usize;
-                                inline_bin_buf[..n].copy_from_slice(&buf[..n]);
-                                return (
-                                    false,
-                                    RootInlineKind::Binary(&inline_bin_buf[..n]),
-                                    n as u32,
-                                );
-                            }
-                            BinView::Owned(_) => {}
-                        }
-                    }
-                    return (false, RootInlineKind::None, 0);
+                    let inline = read_binary(read, read.brand(term))
+                        .map_or(RootView::None, RootView::Binary);
+                    return (false, inline);
                 }
                 _ => {}
             }
         }
     }
-    (true, RootInlineKind::None, 0)
+    (true, RootView::None)
 }
 
-/// Computes OTP's 32-bit `make_hash2` word plus visited node count and top-level binary byte count
-/// (for reduction billing), with zero `.to_vec()` copies on binaries and zero `Vec` allocations on
-/// maps.
+/// Computes OTP's 32-bit `make_hash2` word and work counts for reduction billing.
+/// Binary work counts the bytes inspected by the traversal, including binary
+/// probes during list classification. Partial bytes count as one byte.
 pub fn make_hash2_turn_read(
     read: &TurnRead<'_, '_>,
     atoms: &AtomTable,
     term: RawWord,
 ) -> Result<(HashOutcome, u32), HashError> {
-    let mut inline_bin = [0u8; ON_HEAP_BIN_LIMIT];
     let mut inline_big = [0u8; MAX_INLINE_BIG_BYTES];
-    let (needs_atoms, root_inline, bin_bytes) =
-        classify_root_fast(read, term, &mut inline_bin, &mut inline_big);
+    let (needs_atoms, root_view) = classify_root_fast(read, term, &mut inline_big);
 
     if !needs_atoms {
         let src = TurnReadHashSource {
@@ -532,23 +488,23 @@ pub fn make_hash2_turn_read(
             atoms: &[],
             funs: None,
             root: term,
-            root_inline,
+            root_view,
+            binary_bytes: AtomicU32::new(0),
         };
-        let outcome = make_hash2(&src)?;
-        return Ok((outcome, bin_bytes));
+        return Ok((make_hash2(&src)?, src.binary_bytes.load(Ordering::Relaxed)));
     }
 
-    let outcome = atoms.with_read_slice(|atom_slice| {
+    atoms.with_read_slice(|atom_slice| {
         let src = TurnReadHashSource {
             read,
             atoms: atom_slice,
             funs: atoms.fun_table(),
             root: term,
-            root_inline: RootInlineKind::None,
+            root_view: RootView::None,
+            binary_bytes: AtomicU32::new(0),
         };
-        make_hash2(&src)
-    })?;
-    Ok((outcome, 0))
+        Ok((make_hash2(&src)?, src.binary_bytes.load(Ordering::Relaxed)))
+    })
 }
 
 /// Computes `erlang:phash2/1` (`27`-bit OTP portable hash) directly over [`TurnRead`].
@@ -569,10 +525,8 @@ pub fn phash_range_turn_read(
     term: RawWord,
     range: u64,
 ) -> Result<Option<u64>, HashError> {
-    let mut inline_bin = [0u8; ON_HEAP_BIN_LIMIT];
     let mut inline_big = [0u8; MAX_INLINE_BIG_BYTES];
-    let (needs_atoms, root_inline, _) =
-        classify_root_fast(read, term, &mut inline_bin, &mut inline_big);
+    let (needs_atoms, root_view) = classify_root_fast(read, term, &mut inline_big);
 
     if !needs_atoms {
         let src = TurnReadHashSource {
@@ -580,7 +534,8 @@ pub fn phash_range_turn_read(
             atoms: &[],
             funs: None,
             root: term,
-            root_inline,
+            root_view,
+            binary_bytes: AtomicU32::new(0),
         };
         return phash_range(&src, range);
     }
@@ -591,7 +546,8 @@ pub fn phash_range_turn_read(
             atoms: atom_slice,
             funs: atoms.fun_table(),
             root: term,
-            root_inline: RootInlineKind::None,
+            root_view: RootView::None,
+            binary_bytes: AtomicU32::new(0),
         };
         phash_range(&src, range)
     })
@@ -604,6 +560,42 @@ mod tests {
     use crate::flatmap::alloc_flatmap_pairs_raw;
     use crate::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
     use crate::region::RegionOwner;
+
+    #[test]
+    fn portable_hash_counts_logical_binary_work_in_compounds() {
+        let atoms = AtomTable::new();
+        let mut packed = vec![RawWord(u64::from_le_bytes([0x96; 8])); 176];
+        packed[0] = RawWord::heap_bin_header(1400);
+        let packed_bin = RawWord::direct(TAG_BOXED, dreamvm_core_word::SPACE_LITERAL, 0);
+        let mut owner = RegionOwner::with_capacity(128, 0);
+        let ((window, refc_window, root), _) = owner
+            .with_heap_mut(|heap| {
+                let bin = alloc_binary_raw(heap, &[0x96; 1400]);
+                let refc_window = alloc_sub_bin_raw(heap, 3, 2, bin, 5, 1024).unwrap();
+                let window = alloc_sub_bin_raw(heap, 3, 2, packed_bin, 5, 1024).unwrap();
+                (window, refc_window, heap.alloc_tuple2(window, refc_window))
+            })
+            .unwrap();
+        let read = TurnRead::new(
+            [&owner.young[..owner.young_top], &[], &packed, &[]],
+            &owner.bins,
+        );
+
+        let (packed_hash, packed_bytes) = make_hash2_turn_read(&read, &atoms, window).unwrap();
+        assert_eq!(
+            (packed_hash, packed_bytes),
+            make_hash2_turn_read(&read, &atoms, refc_window).unwrap()
+        );
+        assert_eq!(packed_bytes, 1025);
+        assert_eq!(packed_hash.hash & ((1u32 << 27) - 1), 98_261_737);
+        let (pair_hash, pair_bytes) = make_hash2_turn_read(&read, &atoms, root).unwrap();
+        assert_eq!(pair_bytes, 2050);
+        assert_eq!(pair_hash.hash & ((1u32 << 27) - 1), 98_431_332);
+        assert_eq!(
+            phash_range_turn_read(&read, &atoms, window, 1 << 32).unwrap(),
+            Some(3_556_794_058)
+        );
+    }
 
     #[test]
     fn turn_read_hash_source_hashes_binaries_and_champ_maps_zero_copy() {
