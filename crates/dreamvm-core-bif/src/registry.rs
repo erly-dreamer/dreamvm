@@ -1011,10 +1011,14 @@ impl AdaptiveBifSlot {
             }
         } else {
             let next_warn = self.next_warn_overrun.load(Ordering::Relaxed);
-            if overruns < next_warn {
+            if next_warn == 0 || overruns < next_warn {
                 return None;
             }
-            let doubled = next_warn.saturating_mul(2).max(next_warn.saturating_add(1));
+            let doubled = if next_warn == u32::MAX {
+                0
+            } else {
+                next_warn.saturating_mul(2).max(next_warn.saturating_add(1))
+            };
             if self
                 .next_warn_overrun
                 .compare_exchange(next_warn, doubled, Ordering::Relaxed, Ordering::Relaxed)
@@ -1041,6 +1045,39 @@ impl AdaptiveBifSlot {
         })
     }
 
+    /// Atomically updates either `base_cost` (`is_base = true`) or `per_kb_cost`
+    /// (`is_base = false`) in `packed_cost` while preserving the live sibling component.
+    #[inline]
+    fn merge_packed_cost(&self, is_base: bool, updated: u16) -> (u16, u16) {
+        let mut merged_pair = Self::unpack_cost(self.packed_cost.load(Ordering::Relaxed));
+        let _ = self
+            .packed_cost
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                let (cur_base, cur_kb) = Self::unpack_cost(cur);
+                let (next_base, next_kb) = if is_base {
+                    (updated, cur_kb)
+                } else {
+                    (cur_base, updated)
+                };
+                merged_pair = (next_base, next_kb);
+                let merged = Self::pack_cost(next_base, next_kb);
+                (merged != cur).then_some(merged)
+            });
+        merged_pair
+    }
+
+    #[inline]
+    fn saturating_inc_overruns(&self) -> u32 {
+        match self
+            .overrun_count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                cur.checked_add(1)
+            }) {
+            Ok(prev) => prev + 1,
+            Err(cur) => cur,
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn record_sample(
@@ -1050,18 +1087,25 @@ impl AdaptiveBifSlot {
         elapsed_ns: u64,
     ) -> (u16, u16, bool, Option<FairnessWarningNotice>) {
         let cur_stage = self.warmup_stage.load(Ordering::Relaxed);
-        let prev_ewma = self.ewma_cpu_ns.load(Ordering::Relaxed);
-        let new_ewma = if prev_ewma == 0 {
-            elapsed_ns
-        } else {
-            ((prev_ewma.saturating_mul(3)).saturating_add(elapsed_ns)) >> 2
-        };
-        if prev_ewma == 0
-            || cur_stage < WARMUP_STAGE_WARMED
-            || new_ewma.abs_diff(prev_ewma) > (prev_ewma >> 3)
-        {
-            self.ewma_cpu_ns.store(new_ewma, Ordering::Relaxed);
-        }
+        let mut new_ewma = elapsed_ns;
+        let _ = self
+            .ewma_cpu_ns
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev_ewma| {
+                let next = if prev_ewma == 0 {
+                    elapsed_ns
+                } else {
+                    (prev_ewma.saturating_mul(3).saturating_add(elapsed_ns)) >> 2
+                };
+                new_ewma = next;
+                if prev_ewma == 0
+                    || cur_stage < WARMUP_STAGE_WARMED
+                    || next.abs_diff(prev_ewma) > (prev_ewma >> 3)
+                {
+                    Some(next)
+                } else {
+                    None
+                }
+            });
         let prev_max = self.max_cpu_ns.load(Ordering::Relaxed);
         let max_ns = if elapsed_ns > prev_max {
             self.max_cpu_ns
@@ -1075,7 +1119,8 @@ impl AdaptiveBifSlot {
         let packed = self.packed_cost.load(Ordering::Relaxed);
         let (old_base, old_kb) = Self::unpack_cost(packed);
 
-        let (new_base, new_kb, sample_exceeds_deadband) = if w_bytes < 512 {
+        let is_base_sample = w_bytes < 512;
+        let (mut new_base, mut new_kb, sample_exceeds_deadband) = if is_base_sample {
             let sample_base = raw_reds.clamp(1, MAX_ADAPTIVE_BIF_REDS as u64) as u16;
             let updated_base = if u32::from(sample_base) > u32::from(old_base) * 4 {
                 let prev_jump = self.pending_base_jump.load(Ordering::Relaxed);
@@ -1139,14 +1184,14 @@ impl AdaptiveBifSlot {
             cur_stage
         };
 
-        let new_packed = Self::pack_cost(new_base, new_kb);
-        if new_packed != packed && (cur_stage < WARMUP_STAGE_WARMED || sample_exceeds_deadband) {
-            self.packed_cost.store(new_packed, Ordering::Relaxed);
+        if cur_stage < WARMUP_STAGE_WARMED || sample_exceeds_deadband {
+            let updated = if is_base_sample { new_base } else { new_kb };
+            (new_base, new_kb) = self.merge_packed_cost(is_base_sample, updated);
         }
 
         let counted_overrun = elapsed_ns >= 1_000_000;
         let overruns = if counted_overrun {
-            self.overrun_count.fetch_add(1, Ordering::Relaxed) + 1
+            self.saturating_inc_overruns()
         } else {
             self.overrun_count.load(Ordering::Relaxed)
         };
@@ -1307,6 +1352,10 @@ impl CoreBifRegistry {
                 table
                     .public_index
                     .insert((reg.module, reg.function, arity), slot);
+            } else {
+                table
+                    .public_index
+                    .remove(&(reg.module, reg.function, arity));
             }
             table
                 .all_index
@@ -1403,6 +1452,17 @@ impl CoreBifRegistry {
             &*PUBLIC_CORE_BIF_INDEX
         };
         if let Some(&slot) = idx_map.get(&(module, name, arity)) {
+            if !include_private && HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire)
+            {
+                let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+                if table
+                    .slot_overrides
+                    .get(&slot)
+                    .is_some_and(|ov| !ov.is_public)
+                {
+                    return None;
+                }
+            }
             return Some(slot);
         }
         if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
@@ -1498,11 +1558,18 @@ impl CoreBifRegistry {
         }
         if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
             let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
-            for e in table
-                .slot_overrides
-                .values()
-                .chain(table.dynamic_entries.iter())
-            {
+            for e in table.slot_overrides.values() {
+                if e.module == module {
+                    if e.is_public {
+                        if !out.contains(&(e.function, e.arity)) {
+                            out.push((e.function, e.arity));
+                        }
+                    } else {
+                        out.retain(|&pair| pair != (e.function, e.arity));
+                    }
+                }
+            }
+            for e in &table.dynamic_entries {
                 if e.is_public && e.module == module && !out.contains(&(e.function, e.arity)) {
                     out.push((e.function, e.arity));
                 }
@@ -1568,6 +1635,8 @@ impl CoreBifRegistry {
             return Some((e.module, e.function, e.arity));
         }
         if slot >= EXT_PROVIDER_BASE {
+            EXTERNAL_BIF_PROVIDER.get()?;
+            let _ = u32::try_from(slot - EXT_PROVIDER_BASE).ok()?;
             return Some(("<external>", "<bif>", 0));
         }
         if let Some(e) = CORE_BIF_TABLE.get(slot) {
@@ -1598,7 +1667,8 @@ impl CoreBifRegistry {
             return Some(f(&arc));
         }
         if slot >= EXT_PROVIDER_BASE {
-            let ext_idx = (slot - EXT_PROVIDER_BASE) as u32;
+            EXTERNAL_BIF_PROVIDER.get()?;
+            let ext_idx = u32::try_from(slot - EXT_PROVIDER_BASE).ok()?;
             if let Some(arc) = EXT_ADAPTIVE_SLOTS
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1684,20 +1754,27 @@ impl CoreBifRegistry {
             let prev_max = s.max_cpu_ns.fetch_max(turn_elapsed_ns, Ordering::Relaxed);
             let max_ns = prev_max.max(turn_elapsed_ns);
             let ewma_ns = {
-                let prev = s.ewma_cpu_ns.load(Ordering::Relaxed);
-                if prev == 0 {
-                    s.ewma_cpu_ns.store(turn_elapsed_ns, Ordering::Relaxed);
-                    turn_elapsed_ns
-                } else if count_overrun {
-                    let next = (prev.saturating_mul(3).saturating_add(turn_elapsed_ns)) >> 2;
-                    s.ewma_cpu_ns.store(next, Ordering::Relaxed);
-                    next
-                } else {
-                    prev
-                }
+                let mut observed = turn_elapsed_ns;
+                let _ = s
+                    .ewma_cpu_ns
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+                        if prev == 0 {
+                            observed = turn_elapsed_ns;
+                            Some(turn_elapsed_ns)
+                        } else if count_overrun {
+                            let next =
+                                (prev.saturating_mul(3).saturating_add(turn_elapsed_ns)) >> 2;
+                            observed = next;
+                            Some(next)
+                        } else {
+                            observed = prev;
+                            None
+                        }
+                    });
+                observed
             };
             let overruns = if count_overrun {
-                s.overrun_count.fetch_add(1, Ordering::Relaxed) + 1
+                s.saturating_inc_overruns()
             } else {
                 s.overrun_count.load(Ordering::Relaxed)
             };
@@ -4621,5 +4698,232 @@ mod adaptive_cost_tests {
             assert!(res.into_result().is_ok());
         });
         assert!(atoms.lookup("s4a_registry_unseen_atom").is_some());
+    }
+
+    inventory::submit! {
+        CoreBifRegistration {
+            module: "test_dev_vis_static",
+            function: "pub_to_priv",
+            arity: 1,
+            base_cost: 1,
+            capability: None,
+            is_public: true,
+            wants_process: false,
+            func: cbif_test_extra_reds,
+            native_impl: "dreamvm-core-bif::test",
+            origin: "unit",
+        }
+    }
+
+    inventory::submit! {
+        CoreBifRegistration {
+            module: "test_dev_vis_static",
+            function: "priv_to_pub_to_priv",
+            arity: 1,
+            base_cost: 1,
+            capability: None,
+            is_public: false,
+            wants_process: false,
+            func: cbif_test_extra_reds,
+            native_impl: "dreamvm-core-bif::test",
+            origin: "unit",
+        }
+    }
+
+    #[test]
+    fn adaptive_overrun_count_saturates_and_warning_threshold_exhausts() {
+        let slot = AdaptiveBifSlot::new(1, false, true, 0);
+        slot.warmup_stage
+            .store(WARMUP_STAGE_WARMED, Ordering::Relaxed);
+        slot.ewma_cpu_ns.store(2_000_000, Ordering::Relaxed);
+        slot.overrun_count.store(u32::MAX, Ordering::Relaxed);
+        slot.next_warn_overrun.store(u32::MAX, Ordering::Relaxed);
+
+        let (_, _, counted, first_warn) = slot.record_sample(0, 16, 2_000_000);
+        assert!(counted);
+        assert_eq!(slot.overrun_count.load(Ordering::Relaxed), u32::MAX);
+        assert!(
+            first_warn.is_some(),
+            "final threshold at u32::MAX must emit once"
+        );
+        assert_eq!(slot.next_warn_overrun.load(Ordering::Relaxed), 0);
+
+        let (_, _, counted2, second_warn) = slot.record_sample(0, 16, 2_000_000);
+        assert!(counted2);
+        assert_eq!(slot.overrun_count.load(Ordering::Relaxed), u32::MAX);
+        assert!(
+            second_warn.is_none(),
+            "saturated overrun count must not wrap or repeat warnings"
+        );
+    }
+
+    #[test]
+    fn adaptive_concurrent_base_and_kb_updates_preserve_sibling_component() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Deterministic sibling-preservation contract on `merge_packed_cost`.
+        let unit = AdaptiveBifSlot::new(10, false, false, 0);
+        unit.packed_cost
+            .store(AdaptiveBifSlot::pack_cost(10, 22), Ordering::Relaxed);
+        assert_eq!(unit.merge_packed_cost(true, 15), (15, 22));
+        assert_eq!(unit.snapshot_costs_for_test(), (15, 22));
+        assert_eq!(unit.merge_packed_cost(false, 31), (15, 31));
+        assert_eq!(unit.snapshot_costs_for_test(), (15, 31));
+
+        // 2. Spin-synchronized concurrent `record_sample` race: pre-seed `ewma_cpu_ns`
+        //    and `max_cpu_ns` to `elapsed_ns` so neither thread mutates the cache line
+        //    before `packed_cost.load()`, ensuring both threads enter the read-modify-write
+        //    window in Shared L1d state. With a non-atomic load-then-store, one thread
+        //    clobbers the sibling component back to 30; with `try_update`, both advance
+        //    (`base == 48` and `per_kb >= 36`) on every single trial.
+        const TRIALS: usize = 8_000;
+        const ELAPSED_NS: u64 = 100 * TARGET_NS_PER_RED;
+        let slots: Arc<Vec<AdaptiveBifSlot>> = Arc::new(
+            (0..TRIALS)
+                .map(|_| {
+                    let s = AdaptiveBifSlot::new(30, false, false, 0);
+                    s.packed_cost
+                        .store(AdaptiveBifSlot::pack_cost(30, 30), Ordering::Relaxed);
+                    s.warmup_stage.store(WARMUP_STAGE_WARMED, Ordering::Relaxed);
+                    s.ewma_cpu_ns.store(ELAPSED_NS, Ordering::Relaxed);
+                    s.max_cpu_ns.store(ELAPSED_NS, Ordering::Relaxed);
+                    s
+                })
+                .collect(),
+        );
+        let t1_at = Arc::new(AtomicUsize::new(0));
+        let t2_at = Arc::new(AtomicUsize::new(0));
+
+        let s1 = Arc::clone(&slots);
+        let a1 = Arc::clone(&t1_at);
+        let b1 = Arc::clone(&t2_at);
+        let t1 = std::thread::spawn(move || {
+            for (i, slot) in s1.iter().enumerate() {
+                let target = i + 1;
+                a1.store(target, Ordering::Release);
+                while b1.load(Ordering::Acquire) < target {
+                    core::hint::spin_loop();
+                }
+                let _ = slot.record_sample(0, 32, ELAPSED_NS);
+            }
+        });
+        let s2 = Arc::clone(&slots);
+        let a2 = Arc::clone(&t1_at);
+        let b2 = Arc::clone(&t2_at);
+        let t2 = std::thread::spawn(move || {
+            for (i, slot) in s2.iter().enumerate() {
+                let target = i + 1;
+                b2.store(target, Ordering::Release);
+                while a2.load(Ordering::Acquire) < target {
+                    core::hint::spin_loop();
+                }
+                let _ = slot.record_sample(0, 1024, ELAPSED_NS);
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        for (i, slot) in slots.iter().enumerate() {
+            let (base_after, kb_after) = slot.snapshot_costs_for_test();
+            assert!(
+                base_after == 48 && kb_after >= 36,
+                "trial {i}: concurrent base and per-KiB updates clobbered sibling component: ({base_after}, {kb_after})"
+            );
+        }
+    }
+
+    #[test]
+    fn static_dev_override_transitions_public_visibility_consistently() {
+        let m = "test_dev_vis_static";
+        let orig_pub = CoreBifRegistry::resolve_by_names(m, "pub_to_priv", 1)
+            .expect("initially public static slot");
+        assert!(CoreBifRegistry::public_exports_for_module(m).contains(&("pub_to_priv", 1)));
+
+        // Override static public slot to private.
+        let make_priv = CoreBifRegistration {
+            module: m,
+            function: "pub_to_priv",
+            arity: 1,
+            base_cost: 1,
+            capability: None,
+            is_public: false,
+            wants_process: false,
+            func: cbif_test_extra_reds,
+            native_impl: "dreamvm-core-bif::test",
+            origin: "unit",
+        };
+        let slot = CoreBifRegistry::upsert_dev_bif(&make_priv, "vis_test", 1).unwrap();
+        assert_eq!(slot, orig_pub);
+        assert_eq!(CoreBifRegistry::resolve_by_names(m, "pub_to_priv", 1), None);
+        assert_eq!(
+            CoreBifRegistry::resolve_nif_stub_by_names(m, "pub_to_priv", 1),
+            Some(orig_pub)
+        );
+        assert!(!CoreBifRegistry::public_exports_for_module(m).contains(&("pub_to_priv", 1)));
+
+        // Override static private slot to public, then back to private.
+        assert_eq!(
+            CoreBifRegistry::resolve_by_names(m, "priv_to_pub_to_priv", 1),
+            None
+        );
+        let priv_slot = CoreBifRegistry::resolve_nif_stub_by_names(m, "priv_to_pub_to_priv", 1)
+            .expect("initially private static slot");
+        let make_pub = CoreBifRegistration {
+            module: m,
+            function: "priv_to_pub_to_priv",
+            arity: 1,
+            base_cost: 1,
+            capability: None,
+            is_public: true,
+            wants_process: false,
+            func: cbif_test_extra_reds,
+            native_impl: "dreamvm-core-bif::test",
+            origin: "unit",
+        };
+        assert_eq!(
+            CoreBifRegistry::upsert_dev_bif(&make_pub, "vis_test", 2),
+            Some(priv_slot)
+        );
+        assert_eq!(
+            CoreBifRegistry::resolve_by_names(m, "priv_to_pub_to_priv", 1),
+            Some(priv_slot)
+        );
+        assert!(
+            CoreBifRegistry::public_exports_for_module(m).contains(&("priv_to_pub_to_priv", 1))
+        );
+
+        let back_priv = CoreBifRegistration {
+            is_public: false,
+            ..make_pub
+        };
+        assert_eq!(
+            CoreBifRegistry::upsert_dev_bif(&back_priv, "vis_test", 3),
+            Some(priv_slot)
+        );
+        assert_eq!(
+            CoreBifRegistry::resolve_by_names(m, "priv_to_pub_to_priv", 1),
+            None
+        );
+        assert!(
+            !CoreBifRegistry::public_exports_for_module(m).contains(&("priv_to_pub_to_priv", 1))
+        );
+    }
+
+    #[test]
+    fn external_slot_metadata_and_stats_require_installed_provider() {
+        if EXTERNAL_BIF_PROVIDER.get().is_none() {
+            let ext_slot = EXT_PROVIDER_BASE + 7;
+            assert_eq!(CoreBifRegistry::slot_mfa(ext_slot), None);
+            assert_eq!(CoreBifRegistry::adaptive_stats(ext_slot), None);
+            assert!(
+                EXT_ADAPTIVE_SLOTS
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&7)
+                    .is_none(),
+                "provider-absent stats query must not allocate external slot state"
+            );
+        }
     }
 }
