@@ -238,7 +238,7 @@ fn in_env_cross_arena_panics() {
     assert!(res.is_err());
 }
 
-fn exercise_full_codec_and_collections<'a>(env: Env<'a>, atoms: &AtomTable) {
+fn exercise_full_codec_and_collections<'a>(env: Env<'a>, _atoms: &AtomTable) {
     // 1. Asymmetric `i61` boundaries + `u64::MAX` + `i128::MIN/MAX` + `u128::MAX`
     let small_min_t = SMALL_MIN.encode(env);
     assert_eq!(small_min_t.raw().tag(), TAG_SMALL);
@@ -347,9 +347,9 @@ fn exercise_full_codec_and_collections<'a>(env: Env<'a>, atoms: &AtomTable) {
     assert_eq!(dec6, (1, "two".to_owned(), true, NifAtom::ok(), 5, -6.5));
 
     // 4. `<= 32` FlatMap with REVERSED AtomId vs UTF-8 order!
-    let z_key = NifAtom::from_raw_id(atoms.intern("z_alpha_rev"));
-    let a_key = NifAtom::from_raw_id(atoms.intern("a_omega_rev"));
-    assert!(z_key.0 < a_key.0);
+    let z_key = env.intern_atom("z_alpha_rev").unwrap();
+    let a_key = env.intern_atom("a_omega_rev").unwrap();
+    assert!(z_key.as_u32() < a_key.as_u32());
     let mut small_map = HashMap::new();
     small_map.insert(z_key, 100i64);
     small_map.insert(a_key, 200i64);
@@ -765,28 +765,31 @@ fn otp29_differential_11_term_ranks_reverse_atom_order_and_phash2_dual_arena() {
 
     fn build_11_ranks<'a>(
         env: Env<'a>,
+        atoms: &AtomTable,
         z_early: u32,
         a_late: u32,
     ) -> Vec<(&'static str, NifTerm<'a>)> {
-        let ext_fun = env.alloc_ext_fun("erlang", "hd", 1);
+        let ext_fun = env.alloc_ext_fun("erlang", "hd", 1).unwrap();
         let raw_bin = [0xA0u8];
         let bin_t =
             NifBinary::from_owned(OwnedNifBinary::from_slice(&raw_bin).unwrap(), env).to_term(env);
         let bitstr_t = env.alloc_sub_bitstring(bin_t, 0, 3).unwrap();
+        let z_atom = NifAtom::from_table(atoms, z_early);
+        let a_atom = NifAtom::from_table(atoms, a_late);
         let mut flat_rev = HashMap::new();
-        flat_rev.insert(NifAtom::from_raw_id(z_early), 1i64);
-        flat_rev.insert(NifAtom::from_raw_id(a_late), 2i64);
+        flat_rev.insert(z_atom, 1i64);
+        flat_rev.insert(a_atom, 2i64);
 
         let mut flat_b = HashMap::new();
-        flat_b.insert(NifAtom::from_raw_id(z_early), 1i64);
-        flat_b.insert(NifAtom::from_raw_id(a_late), 3i64);
+        flat_b.insert(z_atom, 1i64);
+        flat_b.insert(a_atom, 3i64);
 
         vec![
             ("int_neg", (-5i64).encode(env)),
             ("bigint", (1u128 << 80).encode(env)),
             ("float", 3.5f64.encode(env)),
-            ("atom_a", NifAtom::from_raw_id(a_late).to_term(env)),
-            ("atom_z", NifAtom::from_raw_id(z_early).to_term(env)),
+            ("atom_a", a_atom.to_term(env)),
+            ("atom_z", z_atom.to_term(env)),
             ("ref", env.make_ref()),
             ("fun", ext_fun),
             ("port", env.brand_raw(RawWord::port(7, 0))),
@@ -889,7 +892,7 @@ fn otp29_differential_11_term_ranks_reverse_atom_order_and_phash2_dual_arena() {
     let mut owner = RegionOwner::with_capacity(16, 16);
     owner
         .with_nif_env(&atoms, ResourceTableRef::None, None, |env| {
-            let terms = build_11_ranks(env, z_early, a_late);
+            let terms = build_11_ranks(env, &atoms, z_early, a_late);
             verify_arena(terms);
         })
         .unwrap();
@@ -897,7 +900,7 @@ fn otp29_differential_11_term_ranks_reverse_atom_order_and_phash2_dual_arena() {
     // 2. Check in `OwnedEnv` (`DetachedArena`)
     let mut owned = OwnedEnv::with_atoms(Arc::clone(&atoms));
     owned.run(|env| {
-        let terms = build_11_ranks(env, z_early, a_late);
+        let terms = build_11_ranks(env, &atoms, z_early, a_late);
         verify_arena(terms);
     });
 }
@@ -1011,7 +1014,7 @@ fn adversarial_boxed_hamt_gc_relocation_dedup_utf8_improper_list_and_pin_stabili
             assert_eq!(vec![1i64].encode(env).get_type(), TermType::List);
             assert_eq!(1.5f64.encode(env).get_type(), TermType::Float);
             assert_eq!(
-                env.alloc_ext_fun("erlang", "abs", 1).get_type(),
+                env.alloc_ext_fun("erlang", "abs", 1).unwrap().get_type(),
                 TermType::Fun
             );
             assert_eq!(42i64.encode(env).get_type(), TermType::Integer);
@@ -1239,7 +1242,477 @@ fn nif_atom_creation_on_a_full_table_raises_system_limit() {
                 env.intern_atom_latin1(b"nif_brand_new_latin1"),
                 Err(NifError::RaiseAtom("system_limit"))
             ));
+            assert!(matches!(
+                env.alloc_ext_fun("nif_brand_new_mod", "f", 1),
+                Err(NifError::RaiseAtom("system_limit"))
+            ));
             assert!(env.intern_atom("nif_fill_0").is_ok());
+            assert!(env.alloc_ext_fun("nif_fill_0", "nif_fill_0", 1).is_ok());
         });
+    });
+}
+
+#[test]
+fn detached_slab_roundtrips_native_record_with_canonical_layout() {
+    use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+    use dreamvm_core_word::{SPACE_YOUNG, TAG_BOXED};
+
+    let mut src = RegionOwner::with_capacity(128, 32);
+    let hdr = RawWord::native_rec_header(2, true);
+    let identity_word = RawWord(0xCAFE_BABE_0000_0007); // low bits match TAG_OVERFLOW (0b111)
+    let (slab, _) = src
+        .with_heap_mut(|heap| {
+            let keys = heap.alloc_tuple(&[RawWord::atom(1), RawWord::atom(2)]);
+            let field0 = heap.alloc_cons(RawWord::small(10), RawWord::nil());
+            let field1 = dreamvm_core_heap::binary::alloc_binary_raw(heap, b"payload");
+            let base = heap.young_top;
+            heap.young[base] = hdr;
+            heap.young[base + 1] = identity_word;
+            heap.young[base + 2] = keys;
+            heap.young[base + 3] = field0;
+            heap.young[base + 4] = field1;
+            heap.young_top = base + 5;
+            let rec = RawWord::direct(TAG_BOXED, SPACE_YOUNG, base);
+            DetachedTermSlab::from_heap(heap, rec).expect("native record detaches")
+        })
+        .expect("source heap");
+
+    let mut dst = RegionOwner::with_capacity(128, 32);
+    let (copied, _) = dst
+        .with_heap_mut(|heap| slab.copy_into_heap(heap).expect("native record copies"))
+        .expect("dest heap");
+
+    let (rec_words, _) = dst
+        .with_heap_mut(|heap| {
+            let words = heap.object_tail(copied, TAG_BOXED).expect("boxed record");
+            [words[0], words[1], words[2], words[3], words[4]]
+        })
+        .unwrap();
+    assert_eq!(rec_words[0], hdr);
+    assert_eq!(
+        rec_words[1], identity_word,
+        "metadata word must not be traced"
+    );
+
+    dst.with_turn_read(rec_words[2], |read, kw| {
+        assert_eq!(read.tuple_arity(kw), Some(2));
+    })
+    .unwrap();
+    dst.with_turn_read(rec_words[3], |read, cw| {
+        let (h, t) = read.as_cons(cw).expect("field0 cons");
+        assert_eq!(h.raw().as_small(), Some(10));
+        assert!(t.raw().is_nil());
+    })
+    .unwrap();
+    dst.with_turn_read(rec_words[4], |read, bw| {
+        assert_eq!(
+            dreamvm_core_heap::binary::read_binary(read, bw)
+                .expect("field1 binary")
+                .as_slice(),
+            b"payload"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn saved_term_and_detached_arena_load_enforce_arena_identity() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut arena_a = OwnedEnv::with_atoms(Arc::clone(&atoms));
+    let mut arena_b = OwnedEnv::with_atoms(Arc::clone(&atoms));
+    let mut arena_c = OwnedEnv::with_atoms(Arc::clone(&atoms));
+
+    let saved_a = arena_a.run(|env_a| {
+        let t = (11i64, "from_a").encode(env_a);
+        env_a.save(t).unwrap()
+    });
+    // Seed arena_b with unrelated data at the same starting word index.
+    let _saved_b = arena_b.run(|env_b| {
+        let t = (99i64, "from_b").encode(env_b);
+        env_b.save(t).unwrap()
+    });
+
+    // Cross-arena Env::load must reject saved_a; DetachedArena::load from arena_a into env_b must deep-copy.
+    arena_b.run(|env_b| {
+        assert!(matches!(env_b.load(&saved_a), Err(NifError::BadArg)));
+        let copied = arena_a
+            .load(&saved_a, env_b)
+            .expect("cross-arena deep copy");
+        let decoded: (i64, String) = copied.decode().unwrap();
+        assert_eq!(decoded, (11, "from_a".to_owned()));
+    });
+    // Cross-arena DetachedArena::load (passing arena_a's token to arena_b) must reject saved_a.
+    arena_c.run(|env_c| {
+        assert!(matches!(
+            arena_b.load(&saved_a, env_c),
+            Err(NifError::BadArg)
+        ));
+    });
+    assert!(matches!(
+        arena_b.extract_detached(&saved_a),
+        Err(NifError::BadArg)
+    ));
+}
+
+#[test]
+fn detached_copies_translate_atoms_across_independent_tables() {
+    let atoms_a = Arc::new(AtomTable::with_bootstrap());
+    let atoms_b = Arc::new(AtomTable::with_bootstrap());
+    let atoms_c = Arc::new(AtomTable::with_bootstrap());
+
+    // Diverge dynamic atom indices intentionally across all three tables.
+    let _ = atoms_a.intern("alpha_only_a");
+    let _ = atoms_b.intern("beta_decoy_b");
+    let _ = atoms_c.intern("gamma_decoy_c1");
+    let _ = atoms_c.intern("gamma_decoy_c2");
+
+    let mut arena_a = OwnedEnv::with_atoms(Arc::clone(&atoms_a));
+    let mut arena_b = OwnedEnv::with_atoms(Arc::clone(&atoms_b));
+    let mut arena_c = OwnedEnv::with_atoms(Arc::clone(&atoms_c));
+
+    // Save a term from arena_a into arena_b (different atom tables).
+    let saved_in_b = arena_a.run(|env_a| {
+        let a = env_a.intern_atom("alpha_only_a").unwrap();
+        let b = env_a.intern_atom("second_atom").unwrap();
+        let term = (a, vec![b]).encode(env_a);
+        arena_b.save(term).unwrap()
+    });
+
+    // Verify arena_b reads the original names, not "beta_decoy_b".
+    arena_b.run(|env_b| {
+        let loaded = env_b.load(&saved_in_b).unwrap();
+        let (t0, list): (NifTerm<'_>, Vec<NifTerm<'_>>) = loaded.decode().unwrap();
+        assert_eq!(t0.atom_to_string().unwrap(), "alpha_only_a");
+        assert_eq!(list[0].atom_to_string().unwrap(), "second_atom");
+    });
+
+    // Load from arena_b into arena_c (third table).
+    arena_c.run(|env_c| {
+        let loaded_c = arena_b.load(&saved_in_b, env_c).unwrap();
+        let (t0, list): (NifTerm<'_>, Vec<NifTerm<'_>>) = loaded_c.decode().unwrap();
+        assert_eq!(t0.atom_to_string().unwrap(), "alpha_only_a");
+        assert_eq!(list[0].atom_to_string().unwrap(), "second_atom");
+    });
+
+    // Extract slab from arena_b and copy_into_env into arena_c.
+    let slab = arena_b.extract_detached(&saved_in_b).unwrap();
+    arena_c.run(|env_c| {
+        let imported = slab.copy_into_env(env_c).unwrap();
+        let (t0, list): (NifTerm<'_>, Vec<NifTerm<'_>>) = imported.decode().unwrap();
+        assert_eq!(t0.atom_to_string().unwrap(), "alpha_only_a");
+        assert_eq!(list[0].atom_to_string().unwrap(), "second_atom");
+    });
+}
+
+#[test]
+fn nif_atom_rejects_cross_table_to_term_while_allowing_bootstrap_atoms() {
+    let mut arena_a = OwnedEnv::new();
+    let mut arena_b = OwnedEnv::new();
+
+    let dyn_a = arena_a.run(|env_a| env_a.intern_atom("owned_by_a").unwrap());
+    arena_b.run(|env_b| {
+        // Seed arena_b with an unrelated atom at the same numeric slot.
+        let _ = env_b.intern_atom("decoy_in_b").unwrap();
+
+        // Bootstrap atoms remain valid across tables.
+        assert_eq!(NifAtom::ok().to_term(env_b).atom_to_string().unwrap(), "ok");
+        assert!(!env_b.is_badarg_marked());
+
+        // Dynamic atom from arena_a must not silently alias "decoy_in_b".
+        let bad = dyn_a.to_term(env_b);
+        assert!(env_b.is_badarg_marked());
+        assert!(bad.atom_to_string().is_err());
+    });
+}
+
+#[test]
+fn invoke_rustler_nif_catches_panicking_error_encoders() {
+    use dreamvm_core_bif::nif_rustler_bridge::invoke_rustler_nif_with_exception;
+
+    struct PanickingEncoder;
+    impl Encoder for PanickingEncoder {
+        fn encode<'a>(&self, _env: Env<'a>) -> NifTerm<'a> {
+            panic!("boom inside error encoder");
+        }
+    }
+
+    fn err_term_panic<'a>(_env: Env<'a>, _args: &[NifTerm<'a>]) -> NifResult<NifTerm<'a>> {
+        Err(NifError::Term(Box::new(PanickingEncoder)))
+    }
+    fn raise_term_panic<'a>(_env: Env<'a>, _args: &[NifTerm<'a>]) -> NifResult<NifTerm<'a>> {
+        Err(NifError::RaiseTerm(Box::new(PanickingEncoder)))
+    }
+
+    let atoms = AtomTable::with_bootstrap();
+    let mut owner = RegionOwner::with_capacity(64, 32);
+    for nif_fn in [
+        err_term_panic as for<'a> fn(Env<'a>, &[NifTerm<'a>]) -> NifResult<NifTerm<'a>>,
+        raise_term_panic,
+    ] {
+        let mut raised = None;
+        let (ret, _) = owner
+            .with_bif_ctx(|ctx| {
+                invoke_rustler_nif_with_exception(
+                    ctx,
+                    &atoms,
+                    ResourceTableRef::None,
+                    None,
+                    &[],
+                    &mut raised,
+                    nif_fn,
+                )
+                .into_result()
+                .map(|v| v.raw())
+            })
+            .unwrap();
+        assert_eq!(ret, Err(BifErr::BadArg));
+        let raised_atom = raised
+            .and_then(RawWord::as_atom)
+            .expect("nif_panicked atom");
+        assert_eq!(
+            atoms.get_str(raised_atom, |s| s == "nif_panicked"),
+            Some(true)
+        );
+    }
+}
+
+#[test]
+fn nif_hash_phash2_matches_heap_portable_hash_for_high_bit_refs_and_handles() {
+    use dreamvm_core_heap::cold_resources::{
+        ColdHandleId, ColdKind, alloc_untracked_cold_handle_in_heap,
+    };
+    use dreamvm_core_heap::portable_hash::phash2_turn_read;
+
+    let atoms = AtomTable::with_bootstrap();
+    let mut owner = RegionOwner::with_capacity(128, 32);
+    let ((high_ref, high_handle, nif_ref_hash, nif_handle_hash), _) = owner
+        .with_bif_ctx(|ctx| {
+            // Local ref with bits above the 18-bit first reference number set.
+            let high_ref = ctx.heap.alloc_local_ref((1u64 << 20) | 42);
+            // Cold handle with slot_idx >= MAX_REFERENCE (1 << 18).
+            let high_handle = alloc_untracked_cold_handle_in_heap(
+                &mut ctx.heap,
+                ColdHandleId {
+                    kind: ColdKind::Resource,
+                    slot_idx: (1u32 << 20) | 7,
+                    generation: 3,
+                },
+            );
+            let (nif_ref_hash, nif_handle_hash) =
+                with_nif_env(ctx, &atoms, ResourceTableRef::None, None, |env| {
+                    let ref_term = env.brand_raw(high_ref);
+                    let handle_term = env.brand_raw(high_handle);
+                    (
+                        ref_term.hash_phash2().unwrap(),
+                        handle_term.hash_phash2().unwrap(),
+                    )
+                });
+            (high_ref, high_handle, nif_ref_hash, nif_handle_hash)
+        })
+        .unwrap();
+
+    let expected_ref = owner
+        .with_turn_read(high_ref, |read, w| {
+            phash2_turn_read(read, &atoms, w.raw()).unwrap()
+        })
+        .unwrap();
+    let expected_handle = owner
+        .with_turn_read(high_handle, |read, w| {
+            phash2_turn_read(read, &atoms, w.raw()).unwrap()
+        })
+        .unwrap();
+    assert_eq!(nif_ref_hash, expected_ref);
+    assert_eq!(nif_handle_hash, expected_handle);
+}
+
+#[test]
+fn cross_table_copy_rebuilds_flatmap_hamt_and_ext_fun_identities() {
+    let atoms_a = Arc::new(AtomTable::with_bootstrap());
+    let atoms_b = Arc::new(AtomTable::with_bootstrap());
+
+    // Table A assigns z_key < a_key; Table B assigns a_key < z_key (reversed AtomId order!).
+    let za = atoms_a.intern("remap_z_key");
+    let aa = atoms_a.intern("remap_a_key");
+    assert!(za < aa);
+
+    let _ = atoms_b.intern("remap_decoy_b1");
+    let _ = atoms_b.intern("remap_decoy_b2");
+    let ab = atoms_b.intern("remap_a_key");
+    let zb = atoms_b.intern("remap_z_key");
+    assert!(ab < zb);
+
+    // Diverge module/function atom IDs for alloc_ext_fun across tables too.
+    let _ = atoms_a.intern("remap_mod");
+    let _ = atoms_a.intern("remap_fun");
+    let _ = atoms_b.intern("remap_decoy_b3");
+    let _ = atoms_b.intern("remap_fun");
+    let _ = atoms_b.intern("remap_mod");
+
+    // Pre-seed reversed-order HAMT keys in table B so all 40 keys get different IDs.
+    for i in (0..40).rev() {
+        let _ = atoms_b.intern(&format!("remap_hamt_k_{i:02}"));
+    }
+
+    let mut arena_a = OwnedEnv::with_atoms(Arc::clone(&atoms_a));
+    let mut arena_b = OwnedEnv::with_atoms(Arc::clone(&atoms_b));
+
+    let (saved_flat, saved_hamt, saved_fun) = arena_a.run(|env_a| {
+        // 1. Reversed-AtomId FlatMap
+        let mut flat = HashMap::new();
+        flat.insert(NifAtom::from_table(&atoms_a, za), 10i64);
+        flat.insert(NifAtom::from_table(&atoms_a, aa), 20i64);
+        let flat_t = flat.encode(env_a);
+
+        // 2. >32-key HAMT with dynamic atom keys
+        let mut hamt = HashMap::new();
+        for i in 0..40 {
+            let k = env_a.intern_atom(&format!("remap_hamt_k_{i:02}")).unwrap();
+            hamt.insert(k, i as i64 * 7);
+        }
+        let hamt_t = hamt.encode(env_a);
+
+        // 3. External fun with dynamic module & function atoms
+        let fun_t = env_a.alloc_ext_fun("remap_mod", "remap_fun", 2).unwrap();
+
+        (
+            arena_b.save(flat_t).unwrap(),
+            arena_b.save(hamt_t).unwrap(),
+            arena_b.save(fun_t).unwrap(),
+        )
+    });
+
+    arena_b.run(|env_b| {
+        // Reversed-AtomId FlatMap must match a natively constructed FlatMap in table B.
+        let loaded_flat = env_b.load(&saved_flat).unwrap();
+        let mut native_flat = HashMap::new();
+        native_flat.insert(NifAtom::from_table(&atoms_b, zb), 10i64);
+        native_flat.insert(NifAtom::from_table(&atoms_b, ab), 20i64);
+        let native_flat_t = native_flat.encode(env_b);
+        assert!(
+            loaded_flat.eq_exact(native_flat_t),
+            "remapped FlatMap must satisfy exact equality with native FlatMap in destination table"
+        );
+        assert_eq!(
+            loaded_flat
+                .map_get(NifAtom::from_table(&atoms_b, zb))
+                .unwrap()
+                .decode::<i64>()
+                .unwrap(),
+            10
+        );
+        assert_eq!(
+            loaded_flat
+                .map_get(NifAtom::from_table(&atoms_b, ab))
+                .unwrap()
+                .decode::<i64>()
+                .unwrap(),
+            20
+        );
+
+        // >32-key HAMT must find every key under table B's atom IDs / hashes.
+        let loaded_hamt = env_b.load(&saved_hamt).unwrap();
+        assert_eq!(loaded_hamt.map_size().unwrap(), 40);
+        for i in 0..40 {
+            let k_b = env_b.intern_atom(&format!("remap_hamt_k_{i:02}")).unwrap();
+            let v: i64 = loaded_hamt
+                .map_get(k_b)
+                .unwrap_or_else(|_| panic!("HAMT missing remapped key remap_hamt_k_{i:02}"))
+                .decode()
+                .unwrap();
+            assert_eq!(v, i as i64 * 7);
+        }
+
+        // External fun must carry table B's module and function atom IDs.
+        let loaded_fun = env_b.load(&saved_fun).unwrap();
+        let native_fun = env_b.alloc_ext_fun("remap_mod", "remap_fun", 2).unwrap();
+        assert!(
+            loaded_fun.eq_exact(native_fun),
+            "remapped external fun must equal natively constructed fun in destination table"
+        );
+        assert_eq!(
+            loaded_fun.hash_phash2().unwrap(),
+            native_fun.hash_phash2().unwrap()
+        );
+    });
+
+    // 4. Native record packed `(mod_atom, rec_atom)` header word + field keys tuple remapped across tables.
+    let mod_a = atoms_a.intern("remap_rec_mod");
+    let rec_a = atoms_a.intern("remap_rec_name");
+    let fld_a = atoms_a.intern("remap_rec_field");
+    let _ = atoms_b.intern("remap_rec_decoy");
+    let rec_b = atoms_b.intern("remap_rec_name");
+    let mod_b = atoms_b.intern("remap_rec_mod");
+    let fld_b = atoms_b.intern("remap_rec_field");
+    assert_ne!(mod_a, mod_b);
+    assert_ne!(rec_a, rec_b);
+    assert_ne!(fld_a, fld_b);
+
+    let saved_rec = arena_a.run(|env_a| {
+        let mut src_owner = RegionOwner::with_capacity(64, 16);
+        let (rec_slab, _) = src_owner
+            .with_heap_mut(|heap| {
+                use dreamvm_core_word::{SPACE_YOUNG, TAG_BOXED};
+                let keys = heap.alloc_tuple(&[RawWord::atom(fld_a)]);
+                let base = heap.young_top;
+                heap.young[base] = RawWord::native_rec_header(1, true);
+                heap.young[base + 1] = RawWord(((mod_a as u64) << 32) | (rec_a as u64));
+                heap.young[base + 2] = keys;
+                heap.young[base + 3] = RawWord::small(77);
+                heap.young_top = base + 4;
+                let rec = RawWord::direct(TAG_BOXED, SPACE_YOUNG, base);
+                dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab::from_heap(heap, rec)
+                    .unwrap()
+            })
+            .unwrap();
+        let rec_in_a = rec_slab.copy_into_env(env_a).unwrap();
+        arena_b.save(rec_in_a).unwrap()
+    });
+
+    arena_b.run(|env_b| {
+        let loaded_rec = env_b.load(&saved_rec).unwrap();
+        let mut dst_owner = RegionOwner::with_capacity(64, 16);
+        let (native_slab, _) = dst_owner
+            .with_heap_mut(|heap| {
+                use dreamvm_core_word::{SPACE_YOUNG, TAG_BOXED};
+                let keys = heap.alloc_tuple(&[RawWord::atom(fld_b)]);
+                let base = heap.young_top;
+                heap.young[base] = RawWord::native_rec_header(1, true);
+                heap.young[base + 1] = RawWord(((mod_b as u64) << 32) | (rec_b as u64));
+                heap.young[base + 2] = keys;
+                heap.young[base + 3] = RawWord::small(77);
+                heap.young_top = base + 4;
+                let rec = RawWord::direct(TAG_BOXED, SPACE_YOUNG, base);
+                dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab::from_heap(heap, rec)
+                    .unwrap()
+            })
+            .unwrap();
+        let native_rec = native_slab.copy_into_env(env_b).unwrap();
+        assert!(
+            loaded_rec.eq_exact(native_rec),
+            "remapped native record must match natively built record in destination table"
+        );
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "bootstrap atom IDs")]
+fn nif_atom_from_raw_id_rejects_dynamic_id_in_debug() {
+    let _ = NifAtom::from_raw_id(dreamvm_core_word::BOOTSTRAP_ATOMS.len() as u32 + 1);
+}
+
+#[test]
+fn nif_atom_from_table_enforces_table_ownership() {
+    let atoms_a = Arc::new(AtomTable::with_bootstrap());
+    let atoms_b = Arc::new(AtomTable::with_bootstrap());
+    let dyn_a_id = atoms_a.intern("table_owned_a");
+    let _ = atoms_b.intern("table_decoy_b");
+    let atom_a = NifAtom::from_table(&atoms_a, dyn_a_id);
+
+    let mut arena_b = OwnedEnv::with_atoms(Arc::clone(&atoms_b));
+    arena_b.run(|env_b| {
+        let bad = atom_a.to_term(env_b);
+        assert!(env_b.is_badarg_marked());
+        assert!(bad.atom_to_string().is_err());
     });
 }

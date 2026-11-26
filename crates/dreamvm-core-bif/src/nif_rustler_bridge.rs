@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::mem::DropGuard;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use dreamvm_core_heap::bigint::{
@@ -32,25 +33,28 @@ use dreamvm_core_heap::cold_resources::{
 use dreamvm_core_heap::compare::{
     beam_cmp_in_heap_with_atom_table, beam_eq_arith_in_heap, beam_eq_exact_in_heap,
 };
+use dreamvm_core_heap::etf_wire::{RawWordSource, collect_map_pairs_iter, local_ref_wire_numbers};
 use dreamvm_core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw, alloc_flatmap_sharing_keys,
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
+    alloc_flatmap_pairs_with_atoms_raw, alloc_flatmap_sharing_keys,
     alloc_flatmap_with_descriptor_raw, flatmap_keys_word,
 };
-use dreamvm_core_heap::hamt::map_put_raw;
+use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs_with_atoms, map_put_raw};
 use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
-    BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, OffHeapBinTable,
-    OverflowScratch, ProcWordVec, RegionOwner, TrackedBinBox, TurnRead, alloc_tracked_bin_box,
+    BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeapErr, HeapMut, OffHeapBinTable, OverflowScratch,
+    ProcWordVec, RegionOwner, TrackedBinBox, TurnRead, alloc_tracked_bin_box,
     compute_flatmap_flags, decode_header_layout,
 };
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
-    CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
-    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
-    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_ATOM_TAG,
-    IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG, IMM_PORT_TAG, RawWord,
-    SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable,
+    BOOTSTRAP_ATOMS, BrandWord, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_HAS_MOD_ID,
+    CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE,
+    HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
+    IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG, IMM_PORT_TAG,
+    RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
     TAG_OVERFLOW, TAG_SMALL, TAG_TUPLE,
 };
 use erly_symbols::term_hash::{
@@ -90,29 +94,6 @@ const fn is_tuple_word(w: RawWord) -> bool {
 }
 
 const TAG_IMM_BITS: u64 = 0b001;
-
-#[inline(always)]
-fn decode_layout_ext(hdr: u64) -> Option<HeaderLayout> {
-    let sub = hdr & HDR_SUBTAG_MASK;
-    if sub == HDR_COLD_HANDLE {
-        return Some(HeaderLayout {
-            total_words: 2,
-            traced_start: 0,
-            traced_end: 0,
-            marks_refc_bin: false,
-        });
-    }
-    if sub == HDR_NATIVE_REC {
-        let fields = RawWord::header_payload(hdr);
-        return Some(HeaderLayout {
-            total_words: 2 + fields,
-            traced_start: 1,
-            traced_end: 2 + fields,
-            marks_refc_bin: false,
-        });
-    }
-    decode_header_layout(hdr)
-}
 
 // ============================================================================
 // Rustler `0.37.4` TermType, Errors, Options, & Truthiness
@@ -377,7 +358,7 @@ pub struct NifCallState<'a> {
     pub resources: ResourceTableRef<'a>,
     pub self_pid: Option<RawWord>,
     pub badarg_marked: bool,
-    owned_generation: Option<u64>,
+    owned_arena: Option<(u64, u64)>,
     kept_handles: Option<KeptHandleMap>,
     _brand: PhantomData<fn(&'a ()) -> &'a ()>,
 }
@@ -451,14 +432,12 @@ impl<'a> Env<'a> {
         }
         // A full atom table raises `system_limit` in the calling process; OTP's
         // `enif_make_atom` would stop the emulator (see `AtomTableFull`).
-        let id = self
-            .0
-            .state
-            .borrow()
+        let st = self.0.state.borrow();
+        let id = st
             .atoms
             .try_intern(name)
             .map_err(|_| NifError::RaiseAtom("system_limit"))?;
-        Ok(NifAtom(id))
+        Ok(NifAtom::for_table(id, st.atoms.table_id()))
     }
 
     #[inline]
@@ -470,14 +449,12 @@ impl<'a> Env<'a> {
         for &b in bytes {
             s.push(b as char);
         }
-        let id = self
-            .0
-            .state
-            .borrow()
+        let st = self.0.state.borrow();
+        let id = st
             .atoms
             .try_intern(&s)
             .map_err(|_| NifError::RaiseAtom("system_limit"))?;
-        Ok(NifAtom(id))
+        Ok(NifAtom::for_table(id, st.atoms.table_id()))
     }
 
     #[inline]
@@ -485,12 +462,12 @@ impl<'a> Env<'a> {
         if name.chars().count() > 255 {
             return None;
         }
-        self.0.state.borrow().atoms.with_read_slice(|slice| {
-            slice
-                .iter()
-                .enumerate()
-                .skip(1)
-                .find_map(|(idx, s)| (s == name).then_some(NifAtom(idx as u32)))
+        let st = self.0.state.borrow();
+        let table_id = st.atoms.table_id();
+        st.atoms.with_read_slice(|slice| {
+            slice.iter().enumerate().skip(1).find_map(|(idx, s)| {
+                (s == name).then_some(NifAtom::for_table(idx as u32, table_id))
+            })
         })
     }
 
@@ -570,20 +547,21 @@ impl<'a> Env<'a> {
             return Err(NifError::BadArg);
         }
         let st = self.0.state.borrow();
-        let Some(generation) = st.owned_generation else {
+        let Some((arena_id, generation)) = st.owned_arena else {
             return Err(NifError::BadArg);
         };
         let root = term.raw;
-        Ok(SavedTerm { root, generation })
+        Ok(SavedTerm {
+            root,
+            arena_id,
+            generation,
+        })
     }
 
     /// Loads a `SavedTerm` belonging to this `OwnedEnv` (`DetachedArena`).
     pub fn load(&self, saved: &SavedTerm) -> NifResult<NifTerm<'a>> {
         let st = self.0.state.borrow();
-        let Some(generation) = st.owned_generation else {
-            return Err(NifError::BadArg);
-        };
-        if saved.generation != generation {
+        if st.owned_arena != Some((saved.arena_id, saved.generation)) {
             return Err(NifError::BadArg);
         }
         Ok(NifTerm {
@@ -597,19 +575,21 @@ impl<'a> Env<'a> {
         NifTerm { env: *self, raw }
     }
 
-    pub fn alloc_ext_fun(&self, module: &str, fun: &str, arity: i64) -> NifTerm<'a> {
+    /// Allocates an external function term `fun module:fun/arity` using checked atom admission.
+    pub fn alloc_ext_fun(&self, module: &str, fun: &str, arity: i64) -> NifResult<NifTerm<'a>> {
         if module.chars().count() > 255 || fun.chars().count() > 255 || !(0..=255).contains(&arity)
         {
-            return self.make_badarg_term();
+            return Err(NifError::BadArg);
         }
-        let mut st = self.0.state.borrow_mut();
-        let mod_id = st.atoms.intern(module) as u64;
-        let fun_id = st.atoms.intern(fun) as u64;
+        let mod_id = self.intern_atom(module)?.as_u32() as u64;
+        let fun_id = self.intern_atom(fun)?.as_u32() as u64;
         let packed = (mod_id << 32) | fun_id;
-        let raw = st
-            .heap
-            .alloc_closure(CLOSURE_FLAG_EXT_FUN, packed, &[RawWord::small(arity)]);
-        NifTerm { env: *self, raw }
+        let raw = self.0.state.borrow_mut().heap.alloc_closure(
+            CLOSURE_FLAG_EXT_FUN,
+            packed,
+            &[RawWord::small(arity)],
+        );
+        Ok(NifTerm { env: *self, raw })
     }
 
     pub fn alloc_sub_bitstring(
@@ -659,7 +639,7 @@ pub fn with_nif_env<'call, R>(
             resources,
             self_pid,
             badarg_marked: false,
-            owned_generation: None,
+            owned_arena: None,
             kept_handles: None,
             _brand: PhantomData,
         }),
@@ -2234,10 +2214,13 @@ impl<'a> From<NewBinary<'a>> for NifTerm<'a> {
 // `OwnedEnv` (`DetachedArena`), `SavedTerm`, & `DetachedTermSlab`
 // ============================================================================
 
+static NEXT_DETACHED_ARENA_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Opaque handle to a term stored inside an `OwnedEnv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedTerm {
     root: RawWord,
+    arena_id: u64,
     generation: u64,
 }
 
@@ -2257,6 +2240,7 @@ pub struct DetachedTermSlab {
     pub cold_refs: Vec<ColdRef>,
     pub root: RawWord,
     kept_handles: Option<KeptHandleMap>,
+    atoms: Option<Arc<AtomTable>>,
 }
 
 impl DetachedTermSlab {
@@ -2268,8 +2252,14 @@ impl DetachedTermSlab {
             cold_refs: Vec::new(),
             root: RawWord::nil(),
             kept_handles: None,
+            atoms: None,
         };
-        let root = copy_dag_iterative(CopySrc::State(src, None), raw, CopyDst::Slab(&mut slab))?;
+        let root = copy_dag_iterative(
+            CopySrc::State(src, None),
+            raw,
+            CopyDst::Slab(&mut slab),
+            None,
+        )?;
         slab.root = root;
         Ok(slab)
     }
@@ -2292,6 +2282,7 @@ impl DetachedTermSlab {
             CopySrc::Slab(self),
             self.root,
             CopyDst::Heap(dst, &mut dummy_kept),
+            None,
         )
     }
 
@@ -2301,13 +2292,20 @@ impl DetachedTermSlab {
         let mut dst_st = env.0.state.borrow_mut();
         let NifCallState {
             ref mut heap,
+            atoms: dst_atoms,
             ref mut kept_handles,
             ..
         } = *dst_st;
+        let atom_remap = self
+            .atoms
+            .as_deref()
+            .filter(|src_atoms| src_atoms.table_id() != dst_atoms.table_id())
+            .map(|src_atoms| (src_atoms, dst_atoms));
         let root = copy_dag_iterative(
             CopySrc::Slab(self),
             self.root,
             CopyDst::Heap(heap, kept_handles),
+            atom_remap,
         )?;
         Ok(NifTerm { env, raw: root })
     }
@@ -2331,6 +2329,7 @@ pub struct DetachedArena {
     atoms: Arc<AtomTable>,
     resources: Option<Arc<SharedColdResourceTable>>,
     kept_handles: Option<KeptHandleMap>,
+    arena_id: u64,
     generation: u64,
 }
 
@@ -2362,6 +2361,7 @@ impl DetachedArena {
             atoms,
             resources: None,
             kept_handles: None,
+            arena_id: NEXT_DETACHED_ARENA_ID.fetch_add(1, AtomicOrdering::Relaxed),
             generation: 1,
         }
     }
@@ -2421,7 +2421,7 @@ impl DetachedArena {
                 resources,
                 self_pid: None,
                 badarg_marked: false,
-                owned_generation: Some(self.generation),
+                owned_arena: Some((self.arena_id, self.generation)),
                 kept_handles: kept_moved,
                 _brand: PhantomData,
             }),
@@ -2491,22 +2491,30 @@ impl DetachedArena {
                 *ov = heap_slot.overflow.take();
             },
         );
+        let atom_remap = (src_st.atoms.table_id() != self.atoms.table_id())
+            .then_some((src_st.atoms, self.atoms.as_ref()));
         let root = copy_dag_iterative(
             CopySrc::State(&src_st.heap, src_st.kept_handles.as_ref()),
             term.raw,
             CopyDst::Heap(&mut guard.4, kept_slot),
+            atom_remap,
         )?;
         drop(guard);
-        Ok(SavedTerm { root, generation })
+        Ok(SavedTerm {
+            root,
+            arena_id: self.arena_id,
+            generation,
+        })
     }
 
-    /// Loads `saved` into an arbitrary `Env<'a>` (zero-copy rebrand if same generation, else iterative DAG copy).
+    /// Loads `saved` into an arbitrary `Env<'a>` (zero-copy rebrand if same arena and generation,
+    /// else iterative DAG copy).
     pub fn load<'a>(&self, saved: &SavedTerm, env: Env<'a>) -> NifResult<NifTerm<'a>> {
-        if saved.generation != self.generation {
+        if saved.arena_id != self.arena_id || saved.generation != self.generation {
             return Err(NifError::BadArg);
         }
         let mut dst_st = env.0.state.borrow_mut();
-        if dst_st.owned_generation == Some(self.generation) {
+        if dst_st.owned_arena == Some((self.arena_id, self.generation)) {
             return Ok(NifTerm {
                 env,
                 raw: saved.root,
@@ -2514,13 +2522,17 @@ impl DetachedArena {
         }
         let NifCallState {
             ref mut heap,
+            atoms: dst_atoms,
             ref mut kept_handles,
             ..
         } = *dst_st;
+        let atom_remap = (self.atoms.table_id() != dst_atoms.table_id())
+            .then_some((self.atoms.as_ref(), dst_atoms));
         let root = copy_dag_iterative(
             CopySrc::Arena(self),
             saved.root,
             CopyDst::Heap(heap, kept_handles),
+            atom_remap,
         )?;
         Ok(NifTerm { env, raw: root })
     }
@@ -2528,7 +2540,7 @@ impl DetachedArena {
     /// Extracts `saved` into a self-contained `SPACE_DETACHED` `DetachedTermSlab` and clears this `OwnedEnv`
     /// (`0` `OriginAlloc<Processes>` / `OriginAlloc<Binary>` bytes retained after `extract_detached`).
     pub fn extract_detached(&mut self, saved: &SavedTerm) -> NifResult<DetachedTermSlab> {
-        if saved.generation != self.generation {
+        if saved.arena_id != self.arena_id || saved.generation != self.generation {
             return Err(NifError::BadArg);
         }
         let mut slab = DetachedTermSlab {
@@ -2537,8 +2549,14 @@ impl DetachedArena {
             cold_refs: Vec::new(),
             root: RawWord::nil(),
             kept_handles: None,
+            atoms: Some(Arc::clone(&self.atoms)),
         };
-        let root = copy_dag_iterative(CopySrc::Arena(self), saved.root, CopyDst::Slab(&mut slab))?;
+        let root = copy_dag_iterative(
+            CopySrc::Arena(self),
+            saved.root,
+            CopyDst::Slab(&mut slab),
+            None,
+        )?;
         slab.root = root;
         self.clear();
         Ok(slab)
@@ -2652,6 +2670,25 @@ impl CopySrc<'_, '_> {
                 .as_ref()?
                 .get(&(slot_idx, generation))
                 .cloned(),
+        }
+    }
+}
+
+impl RawWordSource for CopySrc<'_, '_> {
+    fn read_tail(&self, word: RawWord, expected_tag: u64) -> Option<&[RawWord]> {
+        self.object_tail(word, expected_tag)
+    }
+
+    fn read_bin_slice(&self, bin_id: u32, byte_len: usize) -> Option<&[u8]> {
+        let bins = match self {
+            Self::State(heap, _) => &*heap.bins,
+            Self::Arena(arena) => &arena.bins,
+            Self::Slab(slab) => &slab.bins,
+        };
+        let slot = bins.slots.get(bin_id as usize)?;
+        match slot.backing.as_ref()? {
+            BinBacking::Shared(arc) => arc.get(..byte_len),
+            BinBacking::Writable(vec) => vec.get(..byte_len),
         }
     }
 }
@@ -2778,15 +2815,79 @@ enum CopyWork {
         traced_start: usize,
         traced_end: usize,
     },
+    BuildRemappedMap {
+        key: (u8, usize),
+        is_hamt: bool,
+        pair_count: usize,
+    },
+}
+
+#[inline]
+fn remap_atom_id(atom_id: u32, src_atoms: &AtomTable, dst_atoms: &AtomTable) -> NifResult<u32> {
+    src_atoms
+        .with_str(atom_id, |name| {
+            dst_atoms
+                .try_intern(name)
+                .map_err(|_| NifError::RaiseAtom("system_limit"))
+        })
+        .ok_or(NifError::BadArg)?
+}
+
+#[inline]
+fn remap_immediate_word(
+    w: RawWord,
+    atom_remap: Option<(&AtomTable, &AtomTable)>,
+) -> NifResult<RawWord> {
+    if let Some((src_atoms, dst_atoms)) = atom_remap
+        && let Some(atom_id) = w.as_atom()
+    {
+        return Ok(RawWord::atom(remap_atom_id(atom_id, src_atoms, dst_atoms)?));
+    }
+    Ok(w)
+}
+
+fn remap_packed_header_words(
+    hdr: u64,
+    words: &mut [RawWord],
+    src_atoms: &AtomTable,
+    dst_atoms: &AtomTable,
+) -> NifResult<()> {
+    let subtag = hdr & HDR_SUBTAG_MASK;
+    if subtag == HDR_CLOSURE
+        && let Some(word1) = words.get_mut(1)
+    {
+        let flags = ((hdr >> 7) & 0xFF) as u8;
+        let packed = word1.0;
+        if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+            let new_mod = remap_atom_id((packed >> 32) as u32, src_atoms, dst_atoms)?;
+            let new_fun = remap_atom_id(packed as u32, src_atoms, dst_atoms)?;
+            *word1 = RawWord(((new_mod as u64) << 32) | (new_fun as u64));
+        } else if (flags & CLOSURE_FLAG_NATIVE_FUN) != 0 {
+            let new_mod = remap_atom_id((packed >> 32) as u32, src_atoms, dst_atoms)?;
+            *word1 = RawWord(((new_mod as u64) << 32) | (packed & 0xFFFF_FFFF));
+        } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 || (flags & CLOSURE_FLAG_HAS_MOD_ID) == 0 {
+            let new_mod = remap_atom_id(packed as u32, src_atoms, dst_atoms)?;
+            *word1 = RawWord((packed & 0xFFFF_FFFF_0000_0000) | (new_mod as u64));
+        }
+    } else if subtag == HDR_NATIVE_REC
+        && let Some(word1) = words.get_mut(1)
+    {
+        let packed = word1.0;
+        let new_mod = remap_atom_id((packed >> 32) as u32, src_atoms, dst_atoms)?;
+        let new_rec = remap_atom_id(packed as u32, src_atoms, dst_atoms)?;
+        *word1 = RawWord(((new_mod as u64) << 32) | (new_rec as u64));
+    }
+    Ok(())
 }
 
 fn copy_dag_iterative(
     src: CopySrc<'_, '_>,
     root: RawWord,
     mut dst: CopyDst<'_, '_>,
+    atom_remap: Option<(&AtomTable, &AtomTable)>,
 ) -> NifResult<RawWord> {
     if is_immediate_word(root) {
-        return Ok(root);
+        return remap_immediate_word(root, atom_remap);
     }
     let mut memo: HashMap<(u8, usize), RawWord> = HashMap::new();
     let mut work = vec![CopyWork::Visit(root)];
@@ -2796,7 +2897,7 @@ fn copy_dag_iterative(
         match item {
             CopyWork::Visit(w) => {
                 if is_immediate_word(w) {
-                    results.push(w);
+                    results.push(remap_immediate_word(w, atom_remap)?);
                     continue;
                 }
                 let key = src_node_key(w);
@@ -2821,7 +2922,8 @@ fn copy_dag_iterative(
                 };
                 let tail = src.object_tail(w, ptr_tag).ok_or(NifError::BadArg)?;
                 let hdr = tail.first().ok_or(NifError::BadArg)?.0;
-                if (hdr & HDR_SUBTAG_MASK) == HDR_REFC_BIN {
+                let subtag = hdr & HDR_SUBTAG_MASK;
+                if subtag == HDR_REFC_BIN {
                     let byte_len = RawWord::header_payload(hdr);
                     let bin_id = tail.get(1).ok_or(NifError::BadArg)?.0 as u32;
                     let shared = src
@@ -2832,9 +2934,22 @@ fn copy_dag_iterative(
                     results.push(out);
                     continue;
                 }
-                let layout = decode_layout_ext(hdr).ok_or(NifError::BadArg)?;
+                if atom_remap.is_some() && (subtag == HDR_FLATMAP || subtag == HDR_HAMT_NODE) {
+                    let pairs = collect_map_pairs_iter(&src, w).ok_or(NifError::BadArg)?;
+                    work.push(CopyWork::BuildRemappedMap {
+                        key,
+                        is_hamt: subtag == HDR_HAMT_NODE,
+                        pair_count: pairs.len(),
+                    });
+                    for &(k, v) in pairs.iter().rev() {
+                        work.push(CopyWork::Visit(v));
+                        work.push(CopyWork::Visit(k));
+                    }
+                    continue;
+                }
+                let layout = decode_header_layout(hdr).ok_or(NifError::BadArg)?;
                 let obj_words = tail.get(..layout.total_words).ok_or(NifError::BadArg)?;
-                if (hdr & HDR_SUBTAG_MASK) == HDR_COLD_HANDLE
+                if subtag == HDR_COLD_HANDLE
                     && let Some(slot_w) = obj_words.get(1)
                 {
                     let gen_id = RawWord::header_payload(hdr) as u32;
@@ -2845,11 +2960,22 @@ fn copy_dag_iterative(
                     }
                 }
                 if layout.traced_start == layout.traced_end {
-                    let out = dst.alloc_words(ptr_tag, obj_words, 0..0);
+                    let out = if let Some((src_atoms, dst_atoms)) = atom_remap
+                        && (subtag == HDR_CLOSURE || subtag == HDR_NATIVE_REC)
+                    {
+                        let mut words_vec = obj_words.to_vec();
+                        remap_packed_header_words(hdr, &mut words_vec, src_atoms, dst_atoms)?;
+                        dst.alloc_words(ptr_tag, &words_vec, 0..0)
+                    } else {
+                        dst.alloc_words(ptr_tag, obj_words, 0..0)
+                    };
                     memo.insert(key, out);
                     results.push(out);
                 } else {
-                    let words_vec = obj_words.to_vec();
+                    let mut words_vec = obj_words.to_vec();
+                    if let Some((src_atoms, dst_atoms)) = atom_remap {
+                        remap_packed_header_words(hdr, &mut words_vec, src_atoms, dst_atoms)?;
+                    }
                     let child_slice = obj_words
                         .get(layout.traced_start..layout.traced_end)
                         .ok_or(NifError::BadArg)?;
@@ -2901,6 +3027,39 @@ fn copy_dag_iterative(
                     results.push(out);
                 }
             }
+            CopyWork::BuildRemappedMap {
+                key,
+                is_hamt,
+                pair_count,
+            } => {
+                if results.len() < pair_count.saturating_mul(2) {
+                    return Err(NifError::BadArg);
+                }
+                let mut pairs = Vec::with_capacity(pair_count);
+                for _ in 0..pair_count {
+                    let v = results.pop().ok_or(NifError::BadArg)?;
+                    let k = results.pop().ok_or(NifError::BadArg)?;
+                    pairs.push((k, v));
+                }
+                if let Some(&cached) = memo.get(&key) {
+                    results.push(cached);
+                } else {
+                    let Some((_, dst_atoms)) = atom_remap else {
+                        return Err(NifError::BadArg);
+                    };
+                    let CopyDst::Heap(ref mut heap, _) = dst else {
+                        return Err(NifError::BadArg);
+                    };
+                    let out = if is_hamt || pairs.len() > MAX_FLATMAP_ARITY {
+                        alloc_hamt_from_pairs_with_atoms(heap, Some(dst_atoms), &pairs)
+                    } else {
+                        alloc_flatmap_pairs_with_atoms_raw(heap, Some(dst_atoms), &pairs)
+                            .map_err(NifError::from_heap_err)?
+                    };
+                    memo.insert(key, out);
+                    results.push(out);
+                }
+            }
         }
     }
     results.pop().ok_or(NifError::BadArg)
@@ -2910,55 +3069,91 @@ fn copy_dag_iterative(
 // `NifAtom`, `Encoder`, & `Decoder<'a>` Surface
 // ============================================================================
 
-/// Zero-cost interned BEAM atom handle (`u32` `AtomTable` index).
+/// Zero-cost interned BEAM atom handle tagged with its owning `AtomTable::table_id()`.
+///
+/// Invariant: `table_id == 0` iff `id <= BOOTSTRAP_ATOMS.len()`. Bootstrap atoms
+/// (`1..=BOOTSTRAP_ATOMS.len()`) are table-independent; dynamic atoms interned
+/// through an [`Env`] or wrapped via [`Self::from_table`] carry that table's id,
+/// so [`Self::to_term`] rejects cross-table reuse instead of aliasing an unrelated
+/// atom in the destination table.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-#[repr(transparent)]
-pub struct NifAtom(pub u32);
+pub struct NifAtom {
+    id: u32,
+    table_id: u64,
+}
 
 impl NifAtom {
     #[inline(always)]
+    const fn for_table(id: u32, table_id: u64) -> Self {
+        let owner = if id <= BOOTSTRAP_ATOMS.len() as u32 {
+            0
+        } else {
+            table_id
+        };
+        Self {
+            id,
+            table_id: owner,
+        }
+    }
+
+    /// Wraps a bootstrap atom index (`1..=BOOTSTRAP_ATOMS.len()`).
+    ///
+    /// For dynamic atoms owned by an [`AtomTable`], use [`Self::from_table`] or
+    /// [`Env::intern_atom`].
+    #[inline(always)]
     pub const fn from_raw_id(id: u32) -> Self {
-        Self(id)
+        debug_assert!(
+            id as usize <= BOOTSTRAP_ATOMS.len(),
+            "NifAtom::from_raw_id only accepts bootstrap atom IDs; use NifAtom::from_table for dynamic atoms"
+        );
+        Self { id, table_id: 0 }
+    }
+
+    /// Wraps an atom index belonging to `atoms`, tagging dynamic atoms with
+    /// `atoms.table_id()` and bootstrap atoms with `table_id == 0`.
+    #[inline(always)]
+    pub fn from_table(atoms: &AtomTable, id: u32) -> Self {
+        Self::for_table(id, atoms.table_id())
     }
 
     #[inline(always)]
     pub const fn as_u32(self) -> u32 {
-        self.0
+        self.id
     }
 
     #[inline(always)]
     pub const fn to_raw(self) -> RawWord {
-        RawWord::atom(self.0)
+        RawWord::atom(self.id)
     }
 
     #[inline(always)]
     pub const fn ok() -> Self {
-        Self(ATOM_OK)
+        Self::from_raw_id(ATOM_OK)
     }
 
     #[inline(always)]
     pub const fn error() -> Self {
-        Self(ATOM_ERROR)
+        Self::from_raw_id(ATOM_ERROR)
     }
 
     #[inline(always)]
     pub const fn true_() -> Self {
-        Self(ATOM_TRUE)
+        Self::from_raw_id(ATOM_TRUE)
     }
 
     #[inline(always)]
     pub const fn false_() -> Self {
-        Self(ATOM_FALSE)
+        Self::from_raw_id(ATOM_FALSE)
     }
 
     #[inline(always)]
     pub const fn undefined() -> Self {
-        Self(ATOM_UNDEFINED)
+        Self::from_raw_id(ATOM_UNDEFINED)
     }
 
     #[inline(always)]
     pub const fn badarg() -> Self {
-        Self(ATOM_BADARG)
+        Self::from_raw_id(ATOM_BADARG)
     }
 
     #[inline]
@@ -2968,14 +3163,22 @@ impl NifAtom {
 
     #[inline]
     pub fn from_term(term: NifTerm<'_>) -> NifResult<Self> {
-        term.raw.as_atom().map(Self).ok_or(NifError::BadArg)
+        let id = term.raw.as_atom().ok_or(NifError::BadArg)?;
+        let table_id = term.env.0.state.borrow().atoms.table_id();
+        Ok(Self::for_table(id, table_id))
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn to_term<'a>(self, env: Env<'a>) -> NifTerm<'a> {
+        if self.table_id != 0 {
+            let dst_table_id = env.0.state.borrow().atoms.table_id();
+            if self.table_id != dst_table_id {
+                return env.make_badarg_term();
+            }
+        }
         NifTerm {
             env,
-            raw: RawWord::atom(self.0),
+            raw: RawWord::atom(self.id),
         }
     }
 }
@@ -3487,7 +3690,7 @@ impl<T: Encoder, E: Encoder> Encoder for Result<T, E> {
 impl<'a, T: Decoder<'a>, E: Decoder<'a>> Decoder<'a> for Result<T, E> {
     fn decode(term: NifTerm<'a>) -> NifResult<Self> {
         let (tag, payload): (NifAtom, NifTerm<'a>) = term.decode()?;
-        match tag.0 {
+        match tag.as_u32() {
             ATOM_OK => Ok(Ok(payload.decode()?)),
             ATOM_ERROR => Ok(Err(payload.decode()?)),
             _ => Err(NifError::BadArg),
@@ -3702,7 +3905,7 @@ fn invoke_rustler_nif_inner<'call>(
 ) -> BifRet<'call> {
     with_nif_env(ctx, atoms, resources, self_pid, |env| {
         let res = catch_unwind(AssertUnwindSafe(|| {
-            if args.len() <= 8 {
+            let call_res = if args.len() <= 8 {
                 let mut stack_terms = [NifTerm {
                     env,
                     raw: RawWord::nil(),
@@ -3721,65 +3924,67 @@ fn invoke_rustler_nif_inner<'call>(
                     });
                 }
                 nif_fn(env, &heap_terms)
+            };
+            match call_res {
+                Ok(term) => {
+                    if env.is_badarg_marked() {
+                        (BifRet::err(BifErr::BadArg), None)
+                    } else {
+                        (BifRet::ok(BifVal::from_raw_unchecked_call(term.raw)), None)
+                    }
+                }
+                Err(NifError::BadArg) => (BifRet::err(BifErr::BadArg), None),
+                Err(NifError::Atom(name)) => {
+                    if env.is_badarg_marked() {
+                        (BifRet::err(BifErr::BadArg), None)
+                    } else {
+                        match env.intern_atom(name) {
+                            Ok(atom) => (BifRet::ok(BifVal::atom(atom.as_u32())), None),
+                            Err(_) => (BifRet::err(BifErr::BadArg), None),
+                        }
+                    }
+                }
+                Err(NifError::Term(enc)) => {
+                    let payload = enc.encode(env);
+                    if env.is_badarg_marked() {
+                        (BifRet::err(BifErr::BadArg), None)
+                    } else {
+                        let tup = env
+                            .0
+                            .state
+                            .borrow_mut()
+                            .heap
+                            .alloc_tuple2(RawWord::atom(ATOM_ERROR), payload.raw);
+                        (BifRet::ok(BifVal::from_raw_unchecked_call(tup)), None)
+                    }
+                }
+                Err(NifError::RaiseAtom(name)) => match env.intern_atom(name) {
+                    Ok(atom) => (
+                        BifRet::err(map_raise_atom_err(name)),
+                        Some(RawWord::atom(atom.as_u32())),
+                    ),
+                    Err(_) => (
+                        BifRet::err(BifErr::BadArg),
+                        Some(RawWord::atom(ATOM_BADARG)),
+                    ),
+                },
+                Err(NifError::RaiseTerm(enc)) => {
+                    let payload = enc.encode(env);
+                    let raised = if env.is_badarg_marked() {
+                        RawWord::atom(ATOM_BADARG)
+                    } else {
+                        payload.raw
+                    };
+                    (BifRet::err(BifErr::BadArg), Some(raised))
+                }
             }
         }));
         match res {
-            Ok(Ok(term)) => {
-                if env.is_badarg_marked() {
-                    BifRet::err(BifErr::BadArg)
-                } else {
-                    BifRet::ok(BifVal::from_raw_unchecked_call(term.raw))
+            Ok((ret, raised)) => {
+                if let (Some(out), Some(val)) = (raised_out, raised) {
+                    *out = Some(val);
                 }
-            }
-            Ok(Err(NifError::BadArg)) => BifRet::err(BifErr::BadArg),
-            Ok(Err(NifError::Atom(name))) => {
-                if env.is_badarg_marked() {
-                    BifRet::err(BifErr::BadArg)
-                } else {
-                    match env.intern_atom(name) {
-                        Ok(atom) => BifRet::ok(BifVal::atom(atom.0)),
-                        Err(_) => BifRet::err(BifErr::BadArg),
-                    }
-                }
-            }
-            Ok(Err(NifError::Term(enc))) => {
-                let payload = enc.encode(env);
-                if env.is_badarg_marked() {
-                    BifRet::err(BifErr::BadArg)
-                } else {
-                    let tup = env
-                        .0
-                        .state
-                        .borrow_mut()
-                        .heap
-                        .alloc_tuple2(RawWord::atom(ATOM_ERROR), payload.raw);
-                    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
-                }
-            }
-            Ok(Err(NifError::RaiseAtom(name))) => match env.intern_atom(name) {
-                Ok(atom) => {
-                    if let Some(out) = raised_out {
-                        *out = Some(RawWord::atom(atom.0));
-                    }
-                    BifRet::err(map_raise_atom_err(name))
-                }
-                Err(_) => {
-                    if let Some(out) = raised_out {
-                        *out = Some(RawWord::atom(ATOM_BADARG));
-                    }
-                    BifRet::err(BifErr::BadArg)
-                }
-            },
-            Ok(Err(NifError::RaiseTerm(enc))) => {
-                let payload = enc.encode(env);
-                if env.is_badarg_marked() {
-                    if let Some(out) = raised_out {
-                        *out = Some(RawWord::atom(ATOM_BADARG));
-                    }
-                } else if let Some(out) = raised_out {
-                    *out = Some(payload.raw);
-                }
-                BifRet::err(BifErr::BadArg)
+                ret
             }
             Err(_) => {
                 if let Some(out) = raised_out {
@@ -3920,21 +4125,13 @@ impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
                     .0;
                 Ok(TermView::Float(f64::from_bits(bits)))
             }
-            HDR_LOCAL_REF => {
-                let id = s
+            HDR_LOCAL_REF | HDR_COLD_HANDLE => {
+                let word1 = s
                     .get(1)
                     .ok_or(HashError::InvalidSource { detail: "bad ref" })?
                     .0;
-                Ok(TermView::Reference(id as u32))
-            }
-            HDR_COLD_HANDLE => {
-                let slot_idx = s
-                    .get(1)
-                    .ok_or(HashError::InvalidSource {
-                        detail: "bad handle",
-                    })?
-                    .0;
-                Ok(TermView::Reference(slot_idx as u32))
+                let [first, _, _] = local_ref_wire_numbers(hdr, word1);
+                Ok(TermView::Reference(first))
             }
             HDR_EXTERNAL_ID => {
                 let id = s
