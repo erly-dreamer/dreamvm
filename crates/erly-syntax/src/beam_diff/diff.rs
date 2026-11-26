@@ -112,11 +112,13 @@ fn diff_imports(left: &[erly_beam::Import], right: &[erly_beam::Import]) -> Impo
 // Attributes
 // ---------------------------------------------------------------------------
 
-/// Group a proplist into a `BTreeMap<&Atom, Vec<&Term>>` so multiset
-/// comparison can run per-key.
+/// Group a proplist into a `BTreeMap<&Atom, Vec<&Term>>` so comparison
+/// can run per key.
 ///
-/// Order under each key preserves source order; the diff compares
-/// value vectors as ordered sequences.
+/// Multiplicity is retained, and the values under each key keep the
+/// order the chunks were decoded in; the diff compares each key's
+/// value vector as an ordered sequence, so a same-key permutation
+/// counts as changed (cross-key interleaving is ignored).
 fn group_proplist(entries: &[(Atom, Term)]) -> BTreeMap<&Atom, Vec<&Term>> {
     let mut out: BTreeMap<&Atom, Vec<&Term>> = BTreeMap::new();
     for (k, v) in entries {
@@ -210,10 +212,33 @@ fn diff_compile_info(left: &CompiledModule, right: &CompiledModule) -> CompileIn
         match r.get(k) {
             Some(rv) if rv == lv => {}
             Some(rv) => match key_str {
-                // Both sides present + differ: typed-field comparison
-                // above already populated `compiler_version_changed` /
-                // `source_changed` for the string keys.
-                "version" | "source" => {}
+                // Both sides present + differ: the typed-field comparison
+                // above populated `compiler_version_changed` /
+                // `source_changed` for a first-occurrence string change.
+                // The convenience fields carry only the first decoded
+                // value, so a difference confined to later occurrences of
+                // the key would otherwise be invisible and the whole
+                // diff could report empty; route the named sequence
+                // through `other` whenever the typed slot stayed silent,
+                // or whenever the occurrences after the first also
+                // differ alongside a reported first-string change.
+                "version" | "source" => {
+                    let typed_silent = if key_str == "version" {
+                        diff.compiler_version_changed.is_none()
+                    } else {
+                        diff.source_changed.is_none()
+                    };
+                    let tails_differ = lv.get(1..) != rv.get(1..);
+                    if typed_silent || tails_differ {
+                        diff.other.insert(
+                            (*k).clone(),
+                            AttributeValueDiff {
+                                left: clone_terms(lv),
+                                right: clone_terms(rv),
+                            },
+                        );
+                    }
+                }
                 "options" => {
                     diff.options_changed = Some((clone_terms(lv), clone_terms(rv)));
                 }
@@ -347,18 +372,23 @@ fn diff_records(
 ///
 /// Returns `None` when the lists are equal (no diff). Otherwise the
 /// `RecordFieldsDiff` carries the set difference plus the `reordered`
-/// flag: `reordered = true` iff the sets of fields are equal but the
-/// order differs (OTP records are positionally indexed, so a reorder
-/// breaks every caller).
+/// flag: `reordered = true` iff the fields surviving on both sides
+/// appear in a different relative order (OTP records are positionally
+/// indexed, so a reorder breaks every caller). The flag is computed
+/// from the common-field subsequences independently of membership
+/// changes, so a mixed edit that also reorders survivors is reported.
 fn compare_record_fields(left: &[Atom], right: &[Atom]) -> Option<RecordFieldsDiff> {
     if left == right {
         return None;
     }
     let l_set: BTreeSet<&Atom> = left.iter().collect();
     let r_set: BTreeSet<&Atom> = right.iter().collect();
+    let common: BTreeSet<&Atom> = l_set.intersection(&r_set).copied().collect();
+    let l_survivors: Vec<&Atom> = left.iter().filter(|a| common.contains(a)).collect();
+    let r_survivors: Vec<&Atom> = right.iter().filter(|a| common.contains(a)).collect();
+    let reordered = l_survivors != r_survivors;
     let added: BTreeSet<Atom> = r_set.difference(&l_set).map(|a| (*a).clone()).collect();
     let removed: BTreeSet<Atom> = l_set.difference(&r_set).map(|a| (*a).clone()).collect();
-    let reordered = added.is_empty() && removed.is_empty() && left != right;
     Some(RecordFieldsDiff {
         added,
         removed,
@@ -696,9 +726,14 @@ mod tests {
     // -----------------------------------------------------------------
 
     fn charlist(s: &str) -> Term {
+        // OTP charlists are lists of full Unicode scalars: code points
+        // above 255 are plain integers, never truncated.
         let elements: Vec<Term> = s
             .chars()
-            .map(|c| Term::SmallInteger(u8::try_from(u32::from(c)).unwrap_or(0)))
+            .map(|c| match u8::try_from(u32::from(c)) {
+                Ok(byte) => Term::SmallInteger(byte),
+                Err(_) => Term::Integer(i32::try_from(u32::from(c)).expect("scalar fits i32")),
+            })
             .collect();
         if elements.is_empty() {
             Term::Nil
@@ -799,6 +834,75 @@ mod tests {
     }
 
     #[test]
+    fn compile_info_later_occurrence_change_is_visible() {
+        // Both sides share the same first `version` string, so the typed
+        // first-string slot stays None; a change confined to a later
+        // occurrence of the key must still surface through `other`
+        // (otherwise the whole diff could report empty). The occurrence
+        // values are charlists, the shape the factory validates.
+        let mut left = empty_module();
+        left.compile_info = vec![
+            (Atom::known("version"), charlist("8.5")),
+            (Atom::known("version"), charlist("8.5.\u{03bb}")),
+        ];
+        left.compiler_version = Some("8.5".to_string());
+        let mut right = empty_module();
+        right.compile_info = vec![
+            (Atom::known("version"), charlist("8.5")),
+            (Atom::known("version"), charlist("8.5.\u{03bc}")),
+        ];
+        right.compiler_version = Some("8.5".to_string());
+        let d = diff_modules(&left, &right);
+        assert!(d.compile_info.compiler_version_changed.is_none());
+        let entry = d
+            .compile_info
+            .other
+            .get(&Atom::known("version"))
+            .expect("later-occurrence difference must surface in other");
+        // The grouped value vectors carry both occurrences per side.
+        assert_eq!(entry.left, vec![charlist("8.5"), charlist("8.5.\u{03bb}")]);
+        assert_eq!(entry.right, vec![charlist("8.5"), charlist("8.5.\u{03bc}")]);
+        assert!(!d.compile_info.is_empty());
+    }
+
+    #[test]
+    fn compile_info_simultaneous_first_and_later_changes_are_both_visible() {
+        // The first `version` string differs AND a later occurrence
+        // differs: the typed slot reports the first-string change while
+        // the raw sequence difference stays visible through `other`.
+        let mut left = empty_module();
+        left.compile_info = vec![
+            (Atom::known("source"), charlist("/old.erl")),
+            (Atom::known("source"), charlist("/old-extra.erl")),
+        ];
+        left.source = Some("/old.erl".to_string());
+        let mut right = empty_module();
+        right.compile_info = vec![
+            (Atom::known("source"), charlist("/new.erl")),
+            (Atom::known("source"), charlist("/new-extra.erl")),
+        ];
+        right.source = Some("/new.erl".to_string());
+        let d = diff_modules(&left, &right);
+        assert_eq!(
+            d.compile_info.source_changed,
+            Some(("/old.erl".to_string(), "/new.erl".to_string()))
+        );
+        let entry = d
+            .compile_info
+            .other
+            .get(&Atom::known("source"))
+            .expect("the differing tails must stay visible alongside the typed change");
+        assert_eq!(
+            entry.left,
+            vec![charlist("/old.erl"), charlist("/old-extra.erl")]
+        );
+        assert_eq!(
+            entry.right,
+            vec![charlist("/new.erl"), charlist("/new-extra.erl")]
+        );
+    }
+
+    #[test]
     fn compile_info_multi_value_per_key_groups() {
         // compile_info is a proplist; the same key can appear multiple times.
         // `group_proplist` must collect all values per key so the diff sees the
@@ -870,6 +974,25 @@ mod tests {
         assert!(p_diff.reordered);
         assert!(p_diff.added.is_empty());
         assert!(p_diff.removed.is_empty());
+    }
+
+    #[test]
+    fn records_mixed_edit_reports_reordered_survivors() {
+        // A membership edit that ALSO reorders the surviving fields must
+        // still flag `reordered`: z is added while the survivors x, y
+        // swap relative order ([x, y] -> [y, x]).
+        let mut left = empty_module();
+        left.abstract_form = Some(vec![rec_form("r", &["x", "y"])]);
+        let mut right = empty_module();
+        right.abstract_form = Some(vec![rec_form("r", &["z", "y", "x"])]);
+        let d = diff_modules(&left, &right);
+        let r_diff = &d.absform.as_ref().unwrap().records.changed[&Atom::known("r")];
+        assert_eq!(r_diff.added, BTreeSet::from([Atom::known("z")]));
+        assert!(r_diff.removed.is_empty());
+        assert!(
+            r_diff.reordered,
+            "a mixed edit reordering the survivors must set the reorder flag"
+        );
     }
 
     fn native_rec_form(name: &str, fields: &[&str]) -> Form {

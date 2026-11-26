@@ -122,16 +122,28 @@ pub use types::{
 /// Build a [`CompiledModule`] from a borrowed [`ParsedBeam`].
 ///
 /// Pulls the relevant chunks (`ExpT`, `ImpT`, `Attr`, `CInf`, `Dbgi`)
-/// via the `ParsedBeam` accessors and decodes each. Stripped binaries
-/// (`Dbgi` absent or non-Erlang) flow into `abstract_form: None`; the
-/// downstream diff then degrades to chunk-only comparison.
+/// via the `ParsedBeam` accessors and decodes each. The abstract-form
+/// view is populated only from `Dbgi` carrying Erlang abstract code;
+/// when `Dbgi` is absent, empty, encrypted, or produced by a
+/// non-Erlang backend (Elixir, other `DebugInfo::Other`), the binary
+/// is not "stripped" in the erlang sense but its Erlang abstract-form
+/// view is unavailable, so `abstract_form` is `None` and the
+/// downstream diff degrades to chunk-only comparison. There is no
+/// legacy `Abst` fallback lookup.
 ///
 /// # Errors
 ///
 /// Returns [`BeamDiffError::BeamFormat`] if a chunk decode fails
 /// upstream, [`BeamDiffError::ErlAst`] if absform parsing fails, or
-/// [`BeamDiffError::MissingModuleAtom`] if the input has no atom-table
-/// entry (rare; representable for hand-rolled inputs).
+/// [`BeamDiffError::MissingModuleAtom`] if the input's atom table is
+/// empty. The metadata validation over the decoded `Attr` / `CInf`
+/// proplists can also fail through the same call with
+/// [`BeamDiffError::MalformedProplist`] (a non-`{atom(), Value}`
+/// entry or a non-proper-list chunk),
+/// [`BeamDiffError::MalformedBehaviour`] (a `behaviour` / `behavior`
+/// value that is neither an atom nor a proper list of atoms), or
+/// [`BeamDiffError::MalformedCompileInfoString`] (a present `version`
+/// / `source` value that is not a charlist).
 pub fn from_parsed_beam(parsed: &ParsedBeam<'_>) -> Result<CompiledModule, BeamDiffError> {
     build::from_parsed_beam(parsed)
 }

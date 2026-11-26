@@ -30,9 +30,12 @@ pub enum BeamDiffError {
     /// A `erly-erl-ast::parse_forms` call failed while turning the
     /// `Dbgi` chunk's abstract-code term into a form list.
     ErlAst(ParseError),
-    /// The input has no atom-table entry and no `-module` form: there
-    /// is no way to determine the module's identity. Rare but
-    /// representable; typed rather than panicked.
+    /// The input's atom table is empty, so the module identity cannot
+    /// be taken from the leading atom-table entry. Rare but
+    /// representable (the tooling container can retain a decoded empty
+    /// atom vector); typed rather than panicked. A `-module` form in
+    /// the debug info does not rescue this: the identity is read from
+    /// the atom table only.
     MissingModuleAtom {
         /// Source position of the offending input. `Anno::default()`
         /// when no source-position context is available.
@@ -105,7 +108,18 @@ impl fmt::Display for BeamDiffError {
     }
 }
 
-impl std::error::Error for BeamDiffError {}
+impl std::error::Error for BeamDiffError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            BeamDiffError::BeamFormat(e) => Some(e),
+            BeamDiffError::ErlAst(e) => Some(e),
+            BeamDiffError::MissingModuleAtom { .. }
+            | BeamDiffError::MalformedProplist { .. }
+            | BeamDiffError::MalformedBehaviour { .. }
+            | BeamDiffError::MalformedCompileInfoString { .. } => None,
+        }
+    }
+}
 
 impl From<BeamError> for BeamDiffError {
     fn from(e: BeamError) -> Self {
@@ -175,6 +189,39 @@ mod tests {
         assert!(
             s.starts_with("erlang AST parse error: "),
             "Display prefix: got {s}"
+        );
+    }
+
+    /// Standard-source traversal must expose each wrapped typed cause:
+    /// a diagnostic printing `{:?}` chains via `Error::source`, so both
+    /// wrapper variants surface their inner error there. The locally
+    /// generated variants have no inner cause and stay terminal.
+    #[test]
+    fn source_traverses_wrapped_causes() {
+        use std::error::Error as _;
+        let format_err =
+            erly_beam::ParsedBeam::parse(b"").expect_err("empty input must fail parsing");
+        let beam: BeamDiffError = format_err.into();
+        assert!(
+            beam.source().is_some(),
+            "BeamFormat must expose its BeamError cause"
+        );
+
+        let bogus = erly_etf::Term::Atom("not_a_form_list".parse().unwrap());
+        let parse_err =
+            crate::erl_ast::parse_forms(bogus).expect_err("non-list input must fail parse_forms");
+        let ast: BeamDiffError = parse_err.into();
+        assert!(
+            ast.source().is_some(),
+            "ErlAst must expose its ParseError cause"
+        );
+
+        let local = BeamDiffError::MalformedBehaviour {
+            got: erly_etf::TermDescription::Integer(1),
+        };
+        assert!(
+            local.source().is_none(),
+            "locally generated variants are terminal"
         );
     }
 }

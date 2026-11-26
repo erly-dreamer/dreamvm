@@ -18,8 +18,9 @@ use erly_symbols::{Atom, FunctionRef, ModuleRef};
 /// `attributes` and `compile_info` carry decoded proplist entries:
 /// each `(Atom, Term)` pair is one element of the OTP proplist. Order
 /// is the compiler-emitted order from the `Attr` chunk (OTP allows
-/// duplicate keys, e.g. multiple `-vsn` attributes; the diff is
-/// multiset-aware).
+/// duplicate keys, e.g. multiple `-vsn` attributes; the diff groups
+/// entries by key and compares each key's values as an ordered
+/// sequence).
 ///
 /// `abstract_form` is `Some` only when the source `Dbgi` chunk
 /// contained `DebugInfo::Erlang` and `parse_forms` succeeded; for
@@ -90,7 +91,9 @@ pub struct ModuleDiff {
     pub exports: ExportsDiff,
     /// Set-difference over [`erly_beam::Import`] entries.
     pub imports: ImportsDiff,
-    /// Multiset-aware diff over the `Attr` proplist.
+    /// Grouped diff over the `Attr` proplist: entries are grouped by
+    /// key and each key's value list is compared as an ordered
+    /// sequence in stored chunk order.
     pub attributes: AttributesDiff,
     /// Set-difference over the `behaviour` / `behavior` attribute
     /// values. Both spellings flow into the same set.
@@ -176,10 +179,11 @@ impl ImportsDiff {
     }
 }
 
-/// Attribute-proplist diff. Multiset-aware: a key may appear multiple
-/// times in the OTP proplist (`-vsn(...)` is the canonical pathological
-/// case), and the diff compares the value-list under each key as an
-/// ordered sequence (preserving source order).
+/// Attribute-proplist diff. Entries are grouped by key (a key may
+/// appear multiple times in the OTP proplist; `-vsn(...)` is the
+/// canonical pathological case), and the value list under each key is
+/// compared as an ordered sequence in stored chunk order, so a
+/// same-key permutation counts as changed.
 ///
 /// Keys unique to one side flow into `added` / `removed`; keys present
 /// on both sides whose value lists differ flow into `changed`. The

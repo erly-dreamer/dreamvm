@@ -423,9 +423,15 @@ mod tests {
     // ---- extract_compile_info_string ----------------------------------
 
     fn charlist_term(s: &str) -> Term {
+        // OTP charlists are lists of full Unicode scalars: code points
+        // above 255 are plain integers, never truncated (the non-ASCII
+        // extraction test constructs the same shape directly).
         let elements: Vec<Term> = s
             .chars()
-            .map(|c| Term::SmallInteger(u8::try_from(u32::from(c)).unwrap_or(0)))
+            .map(|c| match u8::try_from(u32::from(c)) {
+                Ok(byte) => Term::SmallInteger(byte),
+                Err(_) => Term::Integer(i32::try_from(u32::from(c)).expect("scalar fits i32")),
+            })
             .collect();
         if elements.is_empty() {
             Term::Nil
@@ -438,6 +444,28 @@ mod tests {
     }
 
     #[test]
+    fn charlist_term_encodes_non_ascii_scalars_whole() {
+        // The helper must not replace scalars outside u8 with 0: OTP
+        // charlists carry full code points as plain integers. The
+        // second scalar (U+00E9) fits u8; the third (U+03BB, 955) does
+        // not, so narrowing to u8 would zero it and fail this test.
+        let term = charlist_term("caf\u{e9}\u{03bb}");
+        let Term::List { elements, tail } = &term else {
+            panic!("expected a proper list term");
+        };
+        assert!(matches!(tail.as_ref(), Term::Nil));
+        let scalars: Vec<i64> = elements
+            .iter()
+            .map(|el| match el {
+                Term::SmallInteger(b) => i64::from(*b),
+                Term::Integer(i) => i64::from(*i),
+                other => panic!("unexpected charlist element: {other:?}"),
+            })
+            .collect();
+        assert_eq!(scalars, vec![99, 97, 102, 233, 955]);
+    }
+
+    #[test]
     fn extract_compile_info_string_absent_key_is_none() {
         let info = vec![(Atom::known("source"), Term::SmallInteger(1))];
         let v = extract_compile_info_string(&info, "version").unwrap();
@@ -446,9 +474,12 @@ mod tests {
 
     #[test]
     fn extract_compile_info_string_decodes_charlist() {
-        let info = vec![(Atom::known("version"), charlist_term("8.5"))];
+        // The value carries a scalar above U+00FF (U+03BB, 955) so a
+        // u8-narrowing regression in the decode would substitute 0 and
+        // fail the equality.
+        let info = vec![(Atom::known("version"), charlist_term("8.5\u{03bb}"))];
         let v = extract_compile_info_string(&info, "version").unwrap();
-        assert_eq!(v.as_deref(), Some("8.5"));
+        assert_eq!(v.as_deref(), Some("8.5\u{03bb}"));
     }
 
     #[test]
