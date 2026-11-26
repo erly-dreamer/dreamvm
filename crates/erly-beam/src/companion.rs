@@ -44,10 +44,10 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-anchor` is the primary caller; `Anchor::install` loads the
+//! - `erly-inspect` is the primary caller; `Anchor::install` loads the
 //!   matching companion onto the peer before installing its lifecycle
 //!   hook.
-//! - `erly-beam-format` parses the `.beam` bytes (used internally to
+//! - `erly-beam` (this crate) parses the `.beam` bytes (used internally to
 //!   validate each blob's `vsn` attribute).
 //! - `erly-etf` provides the `Term` type used to decode the `.beam`
 //!   `Attr` chunk.
@@ -82,7 +82,7 @@ const BEAM_OTP_29: &[u8] = include_bytes!("../beams/erly_companion_otp29.beam");
 // ---------------------------------------------------------------------------
 
 /// The companion's wire-shape protocol version that this build of
-/// `erly-companion-beams` knows how to drive.
+/// `erly-beam` knows how to drive.
 ///
 /// The `vsn` attribute inside every bundled `.beam` equals this value;
 /// the crate checks agreement on first access via [`all`]. A mismatch
@@ -143,10 +143,10 @@ pub fn all() -> &'static [CompanionBeam] {
 /// protocol shape does not match what the rest of the toolbox expects.
 fn build_entry(otp_major: u32, module: Atom, bytes: &'static [u8]) -> CompanionBeam {
     let vsn = parse_vsn(bytes)
-        .unwrap_or_else(|e| panic!("erly-companion-beams: OTP {otp_major} bundled .beam: {e}"));
+        .unwrap_or_else(|e| panic!("erly-beam::companion: OTP {otp_major} bundled .beam: {e}"));
     if vsn != COMPANION_PROTOCOL_VSN {
         panic!(
-            "erly-companion-beams: OTP {otp_major} bundled .beam has vsn {vsn}, expected {COMPANION_PROTOCOL_VSN} -- regenerate via `cargo xtask gen-companion-beams`"
+            "erly-beam::companion: OTP {otp_major} bundled .beam has vsn {vsn}, expected {COMPANION_PROTOCOL_VSN} -- regenerate via `cargo xtask gen-companion-beams`"
         );
     }
     CompanionBeam {
@@ -211,7 +211,7 @@ fn parse_vsn(bytes: &[u8]) -> Result<u32, String> {
 /// Pick the `.beam` whose `otp_major` matches the peer's OTP major version.
 ///
 /// Returns `None` if the peer's OTP major is outside the bundled range;
-/// callers (typically `erly-anchor`) surface this as a typed error naming
+/// callers (typically `erly-inspect`) surface this as a typed error naming
 /// the OTP version they saw and the supported range.
 pub fn for_otp_major(major: u32) -> Option<&'static CompanionBeam> {
     all().iter().find(|b| b.otp_major == major)

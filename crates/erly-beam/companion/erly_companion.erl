@@ -1,10 +1,10 @@
 %% erly_companion -- peer-side helper for the erly toolbox.
 %%
 %% Implements the `erly-inspect` companion library contract.
-%% The Rust side (initially erly-anchor) loads this module onto
+%% The Rust side (e.g. erly-inspect) loads this module onto
 %% a peer at runtime via `code:load_binary/3`, then drives it
 %% over rpc. The compiled .beam bytes ship in the
-%% erly-companion-beams crate as `include_bytes!()` constants
+%% erly-beam crate as `include_bytes!()` constants
 %% (one per supported peer-OTP major).
 %%
 %% The wire-shape protocol with the Rust side is fixed at the
@@ -30,7 +30,7 @@
          cover_uncover/2]).
 
 %% The companion protocol version this module speaks. Must equal
-%% `erly_companion_beams::COMPANION_PROTOCOL_VSN` on the Rust
+%% `erly_beam::companion::COMPANION_PROTOCOL_VSN` on the Rust
 %% side; `check-companion-beams` asserts the bundled .beams all
 %% carry the same value.
 -define(PROTOCOL_VSN, 6).
@@ -41,6 +41,11 @@
 %% "Behavioural guarantees" -- per-action 5-second timeout,
 %% skip on failure, no short-circuit).
 -define(ACTION_TIMEOUT_MS, 5000).
+
+%% Brief bounded wait for the worker's `'DOWN'` after `exit(Pid, kill)`
+%% on an action timeout, kept far below `DISPATCH_MARGIN_MS` so a wedged
+%% action cannot double its budget past `reply_timeout_for/1`.
+-define(KILL_DRAIN_TIMEOUT_MS, 100).
 
 %% Small overhead budget added on top of the per-action budget in
 %% `reply_timeout_for/1` to cover dispatch-loop bookkeeping between
@@ -80,7 +85,7 @@ update_anchor(AnchorPid, NewActions)
         when is_pid(AnchorPid), is_list(NewActions) ->
     case validate_actions(NewActions) of
         ok ->
-            request_reply(AnchorPid, {update, NewActions, self()});
+            request_reply(AnchorPid, {update, NewActions});
         {error, _} = Err ->
             Err
     end;
@@ -107,13 +112,15 @@ ping_anchor(_) ->
 %% time out while the peer is still running cleanup.
 %%
 %% Reply shapes:
-%%   `ok`                         -- all actions completed (some may
-%%                                   have errored; errors are non-fatal
-%%                                   per the "skip on failure" contract).
+%%   `ok`                         -- every action completed successfully.
 %%   `{error, {action_failures, Fs}}` -- one or more actions failed;
 %%                                   `Fs` is a list of `{Action, Reason}`
-%%                                   pairs. The anchor has completed its
-%%                                   run; consumers should escalate.
+%%                                   pairs in the actions' configured order.
+%%                                   Failures do not short-circuit
+%%                                   the run ("skip on failure"): every
+%%                                   action still runs, the anchor has
+%%                                   completed its run, and consumers
+%%                                   should escalate.
 %%   `{error, timeout}`           -- the reply window expired before the
 %%                                   anchor responded. The anchor process
 %%                                   may still be running actions on the
@@ -122,14 +129,15 @@ ping_anchor(_) ->
 cleanup_anchor(AnchorPid, ActionCount)
         when is_pid(AnchorPid), is_integer(ActionCount), ActionCount >= 0 ->
     Timeout = reply_timeout_for(ActionCount),
-    request_reply_cleanup(AnchorPid, {cleanup, self()}, Timeout);
+    request_reply_cleanup(AnchorPid, Timeout);
 cleanup_anchor(_, _) ->
     {error, badarg}.
 
 %% Compute the reply-wait timeout for a cleanup of `ActionCount` actions.
-%% Each action has a hard per-action cap of `ACTION_TIMEOUT_MS`; the
-%% dispatch loop between actions adds at most `DISPATCH_MARGIN_MS` of
-%% overhead total. The result is always at least `DISPATCH_MARGIN_MS`
+%% Each action has a hard per-action cap of `ACTION_TIMEOUT_MS`;
+%% `DISPATCH_MARGIN_MS` is an allowance (not an enforced bound) added to
+%% the reply wait to cover dispatch-loop bookkeeping between actions.
+%% The result is always at least `DISPATCH_MARGIN_MS`
 %% (so the zero-action case still waits long enough for the round-trip).
 reply_timeout_for(ActionCount) ->
     ActionCount * ?ACTION_TIMEOUT_MS + ?DISPATCH_MARGIN_MS.
@@ -140,7 +148,7 @@ reply_timeout_for(ActionCount) ->
 %% asymmetric destructive verbs -- the consumer calls dismiss
 %% when the operation succeeds and the revert should NOT fire.
 dismiss_anchor(AnchorPid) when is_pid(AnchorPid) ->
-    request_reply(AnchorPid, {dismiss, self()});
+    request_reply(AnchorPid, dismiss);
 dismiss_anchor(_) ->
     {error, badarg}.
 
@@ -164,11 +172,11 @@ collect_keys(_, _, 0, Acc) -> lists:reverse(Acc);
 collect_keys(Tab, Key, N, Acc) ->
     collect_keys(Tab, ets:next(Tab, Key), N - 1, [Key | Acc]).
 
-%% -- form-patch coverage (erly-cover-blocking) --
+%% -- form-patch coverage (erly-inspect / erly-trace) --
 %%
 %% The erly form-patch path runs its OWN counter array, NOT OTP's `cover`
 %% module. The instrumented forms (shipped from the Rust side after the
-%% `erly-erl-rewrite` Instrument pass) carry per-site bump calls of the shape
+%% `erly-syntax` rewrite Instrument pass) carry per-site bump calls of the shape
 %% `counters:add(persistent_term:get({cover, Module}), Index, 1)`, so the
 %% counter array must exist in `persistent_term` under `{cover, Module}` before
 %% the instrumented module runs. Its teardown is therefore `cover_uncover/2`
@@ -180,29 +188,29 @@ collect_keys(Tab, Key, N, Acc) ->
 
 %% Compile instrumented Erlang source and hot-load it. `Source` is a binary
 %% carrying the instrumented module's source text, produced Rust-side by
-%% `erly_erl_ast::print_module` after the `erly-erl-rewrite` Instrument pass
+%% `erly_syntax::erl_ast::print_module` after the `erly-syntax` Instrument pass
 %% (the printer is round-trip-faithful: re-parsing through `erl_parse` yields an
 %% equivalent form list). `NumSites` sizes the counter array (number of bump
 %% sites the Instrument pass emitted). Scans + parses the source into forms,
-%% allocates the counter array, stores it in `persistent_term`, compiles, and
-%% loads. On scan / parse / compile / load failure the `persistent_term` entry
-%% is rolled back (or never created) so a failed instrument leaves no orphaned
-%% counter ref. Returns `{ok, Module}` | `{error, Reason}`.
+%% compiles them, and only after compilation succeeds allocates the counter
+%% array, stores it in `persistent_term`, and loads the new bytecode. On scan,
+%% parse, or compile failure no counter ref is created and any live binding
+%% stays untouched. On load failure or exception the previous `{cover, Module}`
+%% binding, if any, is restored (or erased if previously absent), so a failed
+%% replacement leaves the still-current previous generation with the counter
+%% ref its bumps read through. Returns `{ok, Module}` | `{error, Reason}`.
 cover_instrument(Module, Source, NumSites)
         when is_atom(Module), is_binary(Source),
              is_integer(NumSites), NumSites >= 0 ->
     try
         case cover_source_to_forms(Source) of
             {ok, Forms} ->
-                Cref = counters:new(max(NumSites, 1), [write_concurrency]),
-                persistent_term:put({cover, Module}, Cref),
                 case compile:forms(Forms, [binary, return_errors]) of
                     {ok, Module, Bin} ->
-                        cover_load_instrumented(Module, Bin);
+                        cover_load_instrumented(Module, Bin, NumSites);
                     {ok, Module, Bin, _Warnings} ->
-                        cover_load_instrumented(Module, Bin);
+                        cover_load_instrumented(Module, Bin, NumSites);
                     Other ->
-                        persistent_term:erase({cover, Module}),
                         {error, {compile, Other}}
                 end;
             {error, _} = Err ->
@@ -235,14 +243,28 @@ cover_parse_forms([{dot, _} = Dot | Rest], Partial, Acc) ->
 cover_parse_forms([Tok | Rest], Partial, Acc) ->
     cover_parse_forms(Rest, [Tok | Partial], Acc).
 
-cover_load_instrumented(Module, Bin) ->
-    case code:load_binary(Module, "erly_cover_instrumented", Bin) of
+cover_load_instrumented(Module, Bin, NumSites) ->
+    Prev = persistent_term:get({cover, Module}, undefined),
+    Cref = counters:new(max(NumSites, 1), [write_concurrency]),
+    persistent_term:put({cover, Module}, Cref),
+    try code:load_binary(Module, "erly_cover_instrumented", Bin) of
         {module, Module} ->
             {ok, Module};
         {error, LoadErr} ->
-            persistent_term:erase({cover, Module}),
+            cover_restore_previous(Module, Prev),
             {error, {load, LoadErr}}
+    catch
+        Class:Reason:Stack ->
+            cover_restore_previous(Module, Prev),
+            erlang:raise(Class, Reason, Stack)
     end.
+
+%% Restore the `{cover, Module}` binding a still-current previous
+%% generation bumps through; erase only when there was none.
+cover_restore_previous(Module, undefined) ->
+    persistent_term:erase({cover, Module});
+cover_restore_previous(Module, Prev) ->
+    persistent_term:put({cover, Module}, Prev).
 
 %% Read the counter array for an instrumented module. Returns
 %% `{ok, [Count]}` indexed `1..NumSites`, or `{error, not_instrumented}`
@@ -264,17 +286,20 @@ cover_read(_, _) ->
 %% Uncover an instrumented module: reload the original `.beam` bytes (shipped
 %% from the Rust side, which captured them via `code:get_object_code/1` before
 %% instrumenting), then erase the `persistent_term` counter ref so the array
-%% can be GC'd. The erase runs even if the reload fails, so a half-uncovered
-%% module never strands its counter ref. Returns `ok` | `{error, Reason}`.
+%% can be GC'd. A rejected reload returns the error and leaves the binding in
+%% place: the still-current instrumented code bumps through `{cover, Module}`,
+%% so disposing of the counter would crash every subsequent execution of it.
+%% The counter ref is erased only once the original bytes are current again.
+%% Returns `ok` | `{error, {reload, Reason}}`.
 cover_uncover(Module, OriginalBin)
         when is_atom(Module), is_binary(OriginalBin) ->
-    Result =
-        case code:load_binary(Module, "erly_cover_original", OriginalBin) of
-            {module, Module} -> ok;
-            {error, LoadErr} -> {error, {reload, LoadErr}}
-        end,
-    persistent_term:erase({cover, Module}),
-    Result;
+    case code:load_binary(Module, "erly_cover_original", OriginalBin) of
+        {module, Module} ->
+            _ = persistent_term:erase({cover, Module}),
+            ok;
+        {error, LoadErr} ->
+            {error, {reload, LoadErr}}
+    end;
 cover_uncover(_, _) ->
     {error, badarg}.
 
@@ -282,16 +307,28 @@ cover_uncover(_, _) ->
 
 %% Generic fixed-timeout request/reply for RPCs whose turnaround
 %% does not depend on action count (update_anchor, dismiss_anchor).
-request_reply(AnchorPid, Msg) ->
+%%
+%% `Request` is `{update, NewActions}` or `dismiss`; this helper builds
+%% the matching anchor message (`{update, NewActions, self(), Ref}` or
+%% `{dismiss, self(), Ref}`) carrying a fresh `Ref`. The anchor echoes
+%% the ref in `{anchor_reply, Ref, Reply}`, so a reply that lands after
+%% a timeout is correlated with its own invocation and can never satisfy
+%% a later call from this process. The monitor is scoped to this RPC;
+%% the anchor process itself owns no monitors against the consumer
+%% beyond `monitor_node/2`.
+request_reply(AnchorPid, Request) ->
     %% Monitor before sending so an already-dead (or concurrently
     %% dying) anchor surfaces as `{error, noproc}` immediately rather
-    %% than stalling the consumer for `?REPLY_TIMEOUT_MS`. The
-    %% monitor is scoped to this RPC; the anchor process itself owns
-    %% no monitors against the consumer beyond `monitor_node/2`.
+    %% than stalling the consumer for `?REPLY_TIMEOUT_MS`.
+    Ref = make_ref(),
     MRef = erlang:monitor(process, AnchorPid),
+    Msg = case Request of
+        {update, NewActions} -> {update, NewActions, self(), Ref};
+        dismiss -> {dismiss, self(), Ref}
+    end,
     AnchorPid ! Msg,
     receive
-        {anchor_reply, ok} ->
+        {anchor_reply, Ref, ok} ->
             erlang:demonitor(MRef, [flush]),
             ok;
         {'DOWN', MRef, process, AnchorPid, _Reason} ->
@@ -304,21 +341,22 @@ request_reply(AnchorPid, Msg) ->
 %% Cleanup-specific request/reply with a caller-supplied timeout.
 %%
 %% Handles the richer anchor_reply shapes that the cleanup path sends:
-%%   `{anchor_reply, ok}`                     -- all actions completed.
-%%   `{anchor_reply, {error, {action_failures, Fs}}}` -- actions ran but
-%%       one or more failed; forwarded verbatim so the Rust side can
+%%   `{anchor_reply, Ref, ok}`                     -- all actions completed.
+%%   `{anchor_reply, Ref, {error, {action_failures, Fs}}}` -- actions ran
+%%       but one or more failed; forwarded verbatim so the Rust side can
 %%       surface a typed error.
 %%
 %% On receive-timeout the anchor process may still be running actions
 %% on the peer; the caller receives `{error, timeout}`.
-request_reply_cleanup(AnchorPid, Msg, Timeout) ->
+request_reply_cleanup(AnchorPid, Timeout) ->
+    Ref = make_ref(),
     MRef = erlang:monitor(process, AnchorPid),
-    AnchorPid ! Msg,
+    AnchorPid ! {cleanup, self(), Ref},
     receive
-        {anchor_reply, ok} ->
+        {anchor_reply, Ref, ok} ->
             erlang:demonitor(MRef, [flush]),
             ok;
-        {anchor_reply, {error, _} = Err} ->
+        {anchor_reply, Ref, {error, _} = Err} ->
             erlang:demonitor(MRef, [flush]),
             Err;
         {'DOWN', MRef, process, AnchorPid, _Reason} ->
@@ -358,36 +396,26 @@ anchor_loop(LocalNodeName, Actions) ->
             %% where the explicit message is in flight but not yet
             %% enqueued.
             receive
-                {dismiss, From} ->
-                    From ! {anchor_reply, ok};
-                {cleanup, From} ->
-                    Failures = run_actions_collecting(Actions),
-                    Reply = case Failures of
-                        [] -> {anchor_reply, ok};
-                        _  -> {anchor_reply, {error, {action_failures, Failures}}}
-                    end,
-                    From ! Reply
+                {dismiss, From, Ref} ->
+                    From ! {anchor_reply, Ref, ok};
+                {cleanup, From, Ref} ->
+                    From ! cleanup_reply(Ref, run_actions_collecting(Actions))
             after 0 ->
                 %% Fire-and-forget path: run all actions, swallow failures.
                 %% There is no reply recipient -- the anchor exits silently.
                 run_actions(Actions)
             end;
-        {update, NewActions, From} ->
-            From ! {anchor_reply, ok},
+        {update, NewActions, From, Ref} ->
+            From ! {anchor_reply, Ref, ok},
             anchor_loop(LocalNodeName, NewActions);
-        {cleanup, From} ->
+        {cleanup, From, Ref} ->
             %% Synchronous cleanup: collect failures and report them.
             %% Consumers receive `ok` when all actions succeed, or
             %% `{error, {action_failures, Failures}}` when one or more
             %% actions fail. Either way the anchor has run to completion.
-            Failures = run_actions_collecting(Actions),
-            Reply = case Failures of
-                [] -> {anchor_reply, ok};
-                _  -> {anchor_reply, {error, {action_failures, Failures}}}
-            end,
-            From ! Reply;
-        {dismiss, From} ->
-            From ! {anchor_reply, ok};
+            From ! cleanup_reply(Ref, run_actions_collecting(Actions));
+        {dismiss, From, Ref} ->
+            From ! {anchor_reply, Ref, ok};
         _Other ->
             %% Mailbox hygiene: a process that sits in `receive` for
             %% hours should not accumulate stray messages. Anything
@@ -397,16 +425,20 @@ anchor_loop(LocalNodeName, Actions) ->
     end.
 
 %% Run all actions sequentially; return a list of `{Action, Reason}` pairs
-%% for every action that failed. An empty list means all actions completed
-%% without error. The "skip on failure" contract holds: one action
-%% failing does not prevent the rest from running.
+%% for every action that failed, in the actions' configured order. An empty
+%% list means all actions completed without error. The "skip on failure"
+%% contract holds: one action failing does not prevent the rest from running.
 run_actions_collecting(Actions) ->
-    lists:foldl(fun(Action, Acc) ->
+    lists:reverse(lists:foldl(fun(Action, Acc) ->
         case run_one_result(Action) of
             ok         -> Acc;
             {error, R} -> [{Action, R} | Acc]
         end
-    end, [], Actions).
+    end, [], Actions)).
+
+%% Build the synchronous cleanup reply for a completed action run.
+cleanup_reply(Ref, []) -> {anchor_reply, Ref, ok};
+cleanup_reply(Ref, Failures) -> {anchor_reply, Ref, {error, {action_failures, Failures}}}.
 
 %% Fire-and-forget variant used by the `{nodedown, _}` path.
 run_actions(Actions) ->
@@ -461,8 +493,16 @@ run_one_result(Action) ->
             receive {Ref, _} -> ok after 0 -> ok end,
             {error, Reason}
     after ?ACTION_TIMEOUT_MS ->
+        %% `exit(Pid, kill)` is asynchronous: wait (bounded) for the
+        %% worker's termination so its 'DOWN' and any late result message
+        %% are consumed here instead of lingering in this mailbox after
+        %% the fold advances. If the bound lapses on a pathologically
+        %% unscheduled worker, `demonitor/2` with `flush` disposes of the
+        %% 'DOWN' and the drain disposes of the result; the kill signal
+        %% itself always terminates the worker.
         exit(Pid, kill),
-        receive {'DOWN', MRef, process, Pid, _} -> ok after 0 -> ok end,
+        receive {'DOWN', MRef, process, Pid, _} -> ok after ?KILL_DRAIN_TIMEOUT_MS -> ok end,
+        erlang:demonitor(MRef, [flush]),
         receive {Ref, _} -> ok after 0 -> ok end,
         {error, timeout}
     end.
@@ -470,9 +510,14 @@ run_one_result(Action) ->
 %% Form-patch coverage teardown: reload the original `.beam` bytes the Rust
 %% side captured before instrumenting and erase the counter ref. See the
 %% `cover_uncover/2` commentary above for why this is not an OTP-`cover` call.
+%% A rejected reload raises: the teardown did not complete, and the
+%% collector must record the failure rather than report the action as done.
 do_action({cover_uncover, Module, OriginalBin})
         when is_atom(Module), is_binary(OriginalBin) ->
-    cover_uncover(Module, OriginalBin);
+    case cover_uncover(Module, OriginalBin) of
+        ok -> ok;
+        {error, Reason} -> erlang:error(Reason)
+    end;
 %% Native coverage teardown. `code:set_coverage_mode/1` is node-global, so
 %% one action reverts every module.
 %%
