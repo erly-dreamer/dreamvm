@@ -42,6 +42,19 @@ impl TypeParamScope {
         id
     }
 
+    /// Bind `name` to the declaration position `id` when not already
+    /// bound, keeping the body's `Param` ids aligned with declaration
+    /// positions. A duplicate formal reuses its first binding (one
+    /// variable written at several positions); `self.next` stays above
+    /// every assigned id so a later fresh [`Self::bind`] cannot collide.
+    pub(crate) fn bind_at(&mut self, name: &Atom, id: ParamId) {
+        if self.lookup(name).is_some() {
+            return;
+        }
+        self.bindings.push((name.clone(), id));
+        self.next = self.next.max(id.0 + 1);
+    }
+
     /// The [`ParamId`] bound to `name`, or `None` if unbound.
     pub fn lookup(&self, name: &Atom) -> Option<ParamId> {
         self.bindings

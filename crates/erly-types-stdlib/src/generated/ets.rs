@@ -376,7 +376,7 @@ fn build_init_table_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("ets", "table", 0), vec![]),
                 ctx.function(
                     vec![ctx.union(vec![ctx.atom_lit(a("close")), ctx.atom_lit(a("read"))])],
-                    ctx.param(3),
+                    ctx.any(),
                 ),
             ],
             ret: ctx.atom_lit(a("true")),

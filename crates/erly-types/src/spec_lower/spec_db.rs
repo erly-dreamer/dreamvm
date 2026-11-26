@@ -22,7 +22,7 @@
 //! `user_type` -- or `opaque`, if the referenced declaration is
 //! `-opaque` -- over the module's own `TypeRef`, not to `any()`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{ParamId, Type, TypeCtx};
 use erly_symbols::{Atom, FunctionRef, TypeRef};
@@ -87,7 +87,9 @@ pub struct LoweredTypeBody {
     /// Type-parameter arity (the number of `Param`s the body is over).
     pub arity: usize,
     /// The original parameter names, in declaration order (`Param(i)` maps to
-    /// `param_names[i]`). Callers re-emitting type bodies into a new
+    /// `param_names[i]`; a duplicate formal aliases its first
+    /// occurrence's `Param`, so the repeated position itself is a
+    /// hole). Callers re-emitting type bodies into a new
     /// `TypeCtx` (e.g. the stdlib generator) need the original names to
     /// preserve human-readable parameter identifiers.
     pub param_names: Vec<Atom>,
@@ -122,6 +124,14 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
     // builtin.
     let mut local = LocalScope::new(specs.module.clone());
     for (type_ref, decl) in &specs.types {
+        // The key arity and the parameter vector are one declaration
+        // extent: a hand-assembled entry where they disagree would be
+        // indexed here under the key's arity while its body registers
+        // under the parameter count, so references resolve at an arity
+        // the body table does not honour. Skip the split extent.
+        if usize::from(type_ref.arity()) != decl.params.len() {
+            continue;
+        }
         if !is_predefined_builtin_marker(type_ref, decl) {
             local.declare(type_ref, decl.kind == TypeDeclKind::Opaque);
         }
@@ -135,15 +145,36 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
     // body would cause infinite expansion at resolution time).
     let mut type_bodies = Vec::with_capacity(specs.types.len());
     for (type_ref, decl) in &specs.types {
-        if is_predefined_builtin_marker(type_ref, decl) {
-            // Marker: skip body registration and omit from type_bodies.
-            // References to this name/arity fall through to the builtin.
+        // A hand-assembled database can carry declarations keyed to a
+        // foreign module. The local index rejects them
+        // ([`LocalScope::declare`]), so lowering and publishing their
+        // bodies here — replacing bodies under the same key in the
+        // caller's ctx — would let one module's database overwrite
+        // another module's declaration authority. Index, lower, and
+        // publish the same module-owned set, with the key arity
+        // agreeing with the parameter count (the split extent is
+        // skipped above, and again here, so a body can never register
+        // under one arity while its declaration indexes under
+        // another). Markers are skipped too: they have no body to
+        // register (the builtin is intrinsic to the lattice;
+        // registering the self-ref body would cause infinite expansion
+        // at resolution time).
+        if type_ref.module() != &specs.module
+            || usize::from(type_ref.arity()) != decl.params.len()
+            || is_predefined_builtin_marker(type_ref, decl)
+        {
             continue;
         }
         let mut scope = TypeParamScope::new();
         let mut param_names: Vec<Atom> = Vec::with_capacity(decl.params.len());
-        for param in &decl.params {
-            scope.bind(param);
+        // Bind by declaration position so `Param(i)` always means the
+        // `i`-th formal and use-site substitution by applied positional
+        // index stays truthful. A duplicate formal (malformed but
+        // accepted; `erl_lint` warns) reuses its first binding, so one
+        // variable written at several positions resolves to one id and
+        // later distinct formals keep their own positions.
+        for (position, param) in decl.params.iter().enumerate() {
+            scope.bind_at(param, ParamId(position as u32));
             param_names.push(param.clone());
         }
         let body = lower_type_expr_in(ctx, &decl.body, &scope, &local);
@@ -200,8 +231,12 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
 ///     nonempty_maybe_improper_list(ContentType, TerminationType).
 /// ```
 ///
-/// A declaration is a marker when **both** conditions hold:
+/// A declaration is a marker when **all** conditions hold:
 ///
+/// 0. It is not `-opaque`: an opaque self-reference outside `erlang`
+///    keeps its nominal identity (transparent only inside its own
+///    module), so eliding it as a transparent builtin would silently
+///    widen it everywhere.
 /// 1. `name/arity` is a recognised built-in type (same set as
 ///    `lower_builtin` in `lower.rs`; see `is_builtin_type`).
 /// 2. The body is a bare self-reference: a `Call` with no module qualifier,
@@ -214,6 +249,11 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
 fn is_predefined_builtin_marker(type_ref: &TypeRef, decl: &erly_syntax::spec::TypeDecl) -> bool {
     let name = type_ref.name().as_str();
     let arity = decl.params.len();
+
+    // Condition 0: an -opaque self-reference is not a transparent marker.
+    if decl.kind == TypeDeclKind::Opaque {
+        return false;
+    }
 
     // Condition 1: must be a recognised built-in name/arity.
     if !is_builtin_type(name, arity) {
@@ -283,9 +323,18 @@ fn lower_clauses(ctx: &TypeCtx, clauses: &[FunctionType], local: &LocalScope) ->
 /// constraint-free polymorphic specs like `zf` keep their declared
 /// linkage rather than collapsing to the lossy all-`any()` form.
 fn lower_clause(ctx: &TypeCtx, clause: &FunctionType, local: &LocalScope) -> LoweredClause {
+    // Only a canonical `is_subtype(V, B)` pair is a subtype bound;
+    // anything else is not narrowed positionally (see
+    // [`is_subtype_constraint`]).
+    let constraints: Vec<&TypeConstraint> = clause
+        .constraints
+        .iter()
+        .filter(|c| is_subtype_constraint(c))
+        .collect();
+
     // Pass 1a: bind each constrained variable name to a ParamId.
     let mut scope = TypeParamScope::new();
-    for constraint in &clause.constraints {
+    for constraint in &constraints {
         if let Some(name) = constraint_var_name(constraint) {
             scope.bind(name);
         }
@@ -293,7 +342,7 @@ fn lower_clause(ctx: &TypeCtx, clause: &FunctionType, local: &LocalScope) -> Low
     // Pass 1b: pre-bind free vars appearing inside constraint bounds (the
     // lowerer maps an unbound var to `any()`; a bound's free vars must
     // become fresh Params so structure like `[T]` survives).
-    for constraint in &clause.constraints {
+    for constraint in &constraints {
         if let Some(bound) = constraint_bound(constraint) {
             bind_free_vars(bound, &mut scope);
         }
@@ -311,14 +360,37 @@ fn lower_clause(ctx: &TypeCtx, clause: &FunctionType, local: &LocalScope) -> Low
     bind_free_vars(&clause.result, &mut scope);
 
     // Pass 2: lower each bound and record the param -> bound mapping.
+    // Constraint variables whose dependency chains never stabilise
+    // (a bound cycle like `A :: [B], B :: [A]`) are broken the way
+    // OTP's contract solver breaks them: `remove_cycles/1` deletes the
+    // closing edges and `remove_use/2` rewrites the cyclic variable
+    // uses inside bounds to `'_'` (`dialyzer_contracts.erl:720-790`).
+    // The DREAM equivalent widens every unstable variable's `Param`
+    // to `any()` inside each lowered bound, so the *outer constructor*
+    // of a bound survives (`DeepList :: [term() | DeepList]` keeps
+    // `[any()]` instead of collapsing to a bare `Param`) and the
+    // substitution map stays acyclic. A bound whose every cyclic use
+    // carried the whole shape (`A :: B, B :: A`) then widens to the
+    // top type and the variable stays a polymorphic `Param` via the
+    // existing top-bound check below.
+    let unstable = unstable_constraint_vars(&clause.constraints);
+    let unstable_to_any: HashMap<ParamId, Type> = unstable
+        .iter()
+        .filter_map(|name| scope.lookup(name).map(|id| (id, ctx.any())))
+        .collect();
     let mut map: HashMap<ParamId, Type> = HashMap::new();
-    for constraint in &clause.constraints {
+    for constraint in &constraints {
         if let (Some(name), Some(bound)) = (
             constraint_var_name(constraint),
             constraint_bound(constraint),
         ) && let Some(id) = scope.lookup(name)
         {
             let bound_ty = lower_type_expr_in(ctx, bound, &scope, local);
+            let bound_ty = if unstable.contains(name) {
+                crate::substitute_params(ctx, bound_ty, &unstable_to_any)
+            } else {
+                bound_ty
+            };
             // A constraint var bound to the top type (`X :: term()` /
             // `X :: any()`) is a genuine universally-quantified type
             // variable, not an alias for a concrete type. Keep it as its
@@ -363,7 +435,7 @@ fn lower_clause(ctx: &TypeCtx, clause: &FunctionType, local: &LocalScope) -> Low
     // `substitute_params` does one simultaneous replacement; chains
     // (`A :: [B], B :: integer()`) need iteration. Bounded by the number of
     // constraints to avoid spinning on a pathological cycle.
-    let max_iters = clause.constraints.len() + 1;
+    let max_iters = constraints.len() + 1;
     let args = args
         .into_iter()
         .map(|a| substitute_to_fixpoint(ctx, a, &map, max_iters))
@@ -406,6 +478,131 @@ fn constraint_var_name(constraint: &TypeConstraint) -> Option<&Atom> {
 /// `is_subtype(V, Bound)`). The second argument is the bound type.
 fn constraint_bound(constraint: &TypeConstraint) -> Option<&TypeExpr> {
     constraint.args.get(1)
+}
+
+/// Whether a `when` clause entry is a subtype bound in the canonical
+/// shape: the guard name OTP normalises both written forms (`V :: B`
+/// and `is_subtype(V, B)`) to (`erl_parse.yrl:185-189`), exactly two
+/// arguments, the first a variable. Dialyzer rejects unsupported guard
+/// names when solving contracts (`dialyzer_contracts.erl:635-650`);
+/// anything else reaching this lowerer over the public typed API is
+/// not applied as a positional bound — its variable simply stays a
+/// polymorphic `Param`.
+fn is_subtype_constraint(constraint: &TypeConstraint) -> bool {
+    constraint.name.as_str() == "is_subtype"
+        && constraint.args.len() == 2
+        && matches!(constraint.args.first(), Some(TypeExpr::Var { .. }))
+}
+
+/// Collect every type-variable name appearing in `expr`, including
+/// names nested inside composite shapes.
+fn collect_var_names<'a>(expr: &'a TypeExpr, out: &mut Vec<&'a Atom>) {
+    match expr {
+        TypeExpr::Var { name, .. } => out.push(name),
+        TypeExpr::Atom { .. }
+        | TypeExpr::Integer { .. }
+        | TypeExpr::Char { .. }
+        | TypeExpr::BigInteger { .. } => {}
+        TypeExpr::Range { low, high, .. } => {
+            collect_var_names(low, out);
+            collect_var_names(high, out);
+        }
+        TypeExpr::Binary {
+            base_size, unit, ..
+        } => {
+            collect_var_names(base_size, out);
+            collect_var_names(unit, out);
+        }
+        TypeExpr::Union { variants, .. }
+        | TypeExpr::Tuple {
+            elements: variants, ..
+        } => {
+            for v in variants {
+                collect_var_names(v, out);
+            }
+        }
+        TypeExpr::Annotated { body, .. } => collect_var_names(body, out),
+        TypeExpr::Map { entries, .. }
+        | TypeExpr::Record {
+            field_overrides: entries,
+            ..
+        } => {
+            for MapTypeEntry { key, value, .. } in entries {
+                collect_var_names(key, out);
+                collect_var_names(value, out);
+            }
+        }
+        TypeExpr::List { element, .. } => collect_var_names(element, out),
+        TypeExpr::Call { args, .. } => {
+            for a in args {
+                collect_var_names(a, out);
+            }
+        }
+        TypeExpr::Fun { spec, .. } => match spec {
+            FunctionTypeShape::Any => {}
+            FunctionTypeShape::AnyArity { result } => collect_var_names(result, out),
+            FunctionTypeShape::Fixed { args, result } => {
+                for a in args {
+                    collect_var_names(a, out);
+                }
+                collect_var_names(result, out);
+            }
+        },
+    }
+}
+
+/// The constraint variables whose bound chains never stabilise: a
+/// variable that can reach itself through the `is_subtype` bounds of
+/// one clause (directly, or via another constraint's bound). Each of
+/// these variables is kept in the substitution map, but its bound is
+/// lowered first with every unstable `Param` widened to `any()` (see
+/// `lower_clause` pass 2), so the map stays acyclic and the published
+/// [`LoweredClause`] terminates; a bound whose whole shape is the
+/// cyclic use widens to the top type and the variable stays a
+/// polymorphic `Param` via the top-bound check. Acyclic chains
+/// (`A :: [B], B :: integer()`) and variables that merely reference a
+/// cycle (`C :: [A]` with `A` cyclic) keep their full bounds.
+fn unstable_constraint_vars(constraints: &[TypeConstraint]) -> HashSet<Atom> {
+    let mut edges: BTreeMap<&Atom, Vec<&Atom>> = BTreeMap::new();
+    let mut names: Vec<&Atom> = Vec::new();
+    for constraint in constraints {
+        if !is_subtype_constraint(constraint) {
+            continue;
+        }
+        let Some(name) = constraint_var_name(constraint) else {
+            continue;
+        };
+        let Some(bound) = constraint_bound(constraint) else {
+            continue;
+        };
+        let mut mentioned = Vec::new();
+        collect_var_names(bound, &mut mentioned);
+        // A variable may carry several bounds in one clause
+        // (`A :: [A], A :: [B]`); every bound contributes dependency
+        // edges, so an overwriting insert would drop a self-edge.
+        edges.entry(name).or_default().extend(mentioned);
+        names.push(name);
+    }
+    let mut unstable = HashSet::new();
+    for start in &names {
+        let mut frontier: Vec<&Atom> = vec![start];
+        let mut seen: HashSet<&Atom> = HashSet::new();
+        'walk: while let Some(v) = frontier.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if let Some(targets) = edges.get(v) {
+                for t in targets {
+                    if *t == *start {
+                        unstable.insert((*start).clone());
+                        break 'walk;
+                    }
+                    frontier.push(t);
+                }
+            }
+        }
+    }
+    unstable
 }
 
 /// Bind every free type variable appearing in `expr` into `scope`. The
@@ -1237,5 +1434,345 @@ mod tests {
         let fref = FunctionRef::new(module(), Atom::known("handle"), 1);
         let cb = lowered.callbacks.get(&fref).expect("callback present");
         assert_eq!(cb.clauses.len(), 1);
+    }
+
+    // ---- Constraint shape discipline --------------------------------
+
+    /// A constraint carrying an arbitrary guard name (reachable over
+    /// the public typed `FunctionType::constraints` API).
+    fn constraint_named(name: &str, v: &str, bound: TypeExpr) -> TypeConstraint {
+        TypeConstraint {
+            name: Atom::known(name),
+            args: vec![var(v), bound],
+            anno: Anno::default(),
+        }
+    }
+
+    #[test]
+    fn unrecognized_guard_name_is_not_applied_as_a_bound() {
+        // OTP normalises only is_subtype-shaped guards; dialyzer
+        // rejects unsupported names when solving contracts. Applying a
+        // non-is_subtype bound positionally would narrow the variable;
+        // it must stay a plain polymorphic Param instead.
+        let ctx = TypeCtx::new();
+        let db = build(vec![Form::Spec {
+            target: SpecTarget::Local,
+            name: Atom::known("f"),
+            arity: 1,
+            clauses: vec![FunctionType {
+                args: vec![var("X")],
+                result: var("X"),
+                constraints: vec![constraint_named("is_instance", "X", builtin("integer"))],
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        }]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "f", 1).clauses[0];
+        assert_eq!(
+            clause.args[0],
+            ctx.param(0),
+            "X must stay a Param, not be narrowed by an unrecognized guard"
+        );
+        assert!(
+            !is_subtype(&ctx, clause.args[0], ctx.integer()),
+            "the guard's operand must not be applied as a subtype bound"
+        );
+    }
+
+    #[test]
+    fn guard_with_trailing_arguments_is_not_applied_as_a_bound() {
+        // The positional test must also demand the exact two-argument
+        // shape; a trailing operand makes the entry malformed.
+        let ctx = TypeCtx::new();
+        let db = build(vec![Form::Spec {
+            target: SpecTarget::Local,
+            name: Atom::known("g"),
+            arity: 1,
+            clauses: vec![FunctionType {
+                args: vec![var("X")],
+                result: var("X"),
+                constraints: vec![TypeConstraint {
+                    name: Atom::known("is_subtype"),
+                    args: vec![var("X"), builtin("integer"), builtin("atom")],
+                    anno: Anno::default(),
+                }],
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        }]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "g", 1).clauses[0];
+        assert_eq!(clause.args[0], ctx.param(0));
+        assert!(!is_subtype(&ctx, clause.args[0], ctx.integer()));
+    }
+
+    // ---- Bound-chain stability ---------------------------------------
+
+    #[test]
+    fn cyclic_bound_chain_widens_cycle_keeps_outer_lists() {
+        // -spec cyc(A) -> A when A :: [B], B :: [A].
+        // Substituting either raw bound would keep rebuilding a
+        // constructor embedding the other parameter. The cycle is
+        // broken the OTP way (`remove_cycles` + `remove_use`): each
+        // cyclic use widens to any() *inside* the bound, so the outer
+        // list constructor survives as `[any()]` on both sides and the
+        // published clause terminates.
+        let ctx = TypeCtx::new();
+        let db = build(vec![spec_form_when(
+            "cyc",
+            vec![var("A")],
+            var("A"),
+            vec![
+                constraint("A", proper_list(var("B"))),
+                constraint("B", proper_list(var("A"))),
+            ],
+        )]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "cyc", 1).clauses[0];
+        let expected = ctx.proper_list(ctx.any());
+        assert_eq!(
+            clause.args[0], expected,
+            "A keeps its list shape with the cyclic use widened"
+        );
+        assert_eq!(clause.ret, expected, "ret shares A's widened bound");
+    }
+
+    #[test]
+    fn self_referential_bound_keeps_outer_constructor() {
+        // -spec fl(D) -> non_neg_integer() when D :: [term() | D].
+        // (the `lists:flatten/1` shape). The bound survives with the
+        // self-use widened: `[term() | any()]` == `[any()]`, instead of
+        // the whole constructor collapsing to a bare unconstrained
+        // Param.
+        let ctx = TypeCtx::new();
+        let db = build(vec![spec_form_when(
+            "fl",
+            vec![var("DeepList")],
+            builtin("term"),
+            vec![constraint(
+                "DeepList",
+                proper_list(union(vec![builtin("term"), var("DeepList")])),
+            )],
+        )]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "fl", 1).clauses[0];
+        assert_eq!(
+            clause.args[0],
+            ctx.proper_list(ctx.any()),
+            "the outer list constructor must survive the cycle break"
+        );
+    }
+
+    #[test]
+    fn repeated_bounds_intersect_after_cycle_widening() {
+        // -spec rep(A) -> A when A :: [A], A :: [integer()].
+        // The cyclic use in the first bound widens to any(), so the two
+        // bounds narrow to `[any()] /\ [integer()] == [integer()]`; the
+        // variable is resolved, not left unconstrained.
+        let ctx = TypeCtx::new();
+        let db = build(vec![spec_form_when(
+            "rep",
+            vec![var("A")],
+            var("A"),
+            vec![
+                constraint("A", proper_list(var("A"))),
+                constraint("A", proper_list(builtin("integer"))),
+            ],
+        )]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "rep", 1).clauses[0];
+        let expected = ctx.proper_list(ctx.integer());
+        assert_eq!(
+            clause.args[0], expected,
+            "[any()] /\\ [integer()] == [integer()]"
+        );
+        assert_eq!(clause.ret, expected);
+    }
+
+    #[test]
+    fn variable_referencing_a_cycle_resolves_to_widened_cycle_bound() {
+        // -spec mix(C) -> C when C :: [A], A :: [B], B :: [A].
+        // C is not itself cyclic: cyclic uses are broken inside A and B
+        // (`A -> [any()]`, `B -> [any()]`), while C's bound `[A]` retains
+        // its reference to A and resolves via fixpoint substitution to `[[any()]]`.
+        let ctx = TypeCtx::new();
+        let db = build(vec![spec_form_when(
+            "mix",
+            vec![var("C")],
+            var("C"),
+            vec![
+                constraint("C", proper_list(var("A"))),
+                constraint("A", proper_list(var("B"))),
+                constraint("B", proper_list(var("A"))),
+            ],
+        )]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "mix", 1).clauses[0];
+        let expected = ctx.proper_list(ctx.proper_list(ctx.any()));
+        assert_eq!(clause.args[0], expected, "C resolves to [[any()]]");
+        assert_eq!(clause.ret, expected);
+    }
+
+    // ---- Declaration-position alignment ------------------------------
+
+    #[test]
+    fn duplicate_formals_keep_declaration_positions() {
+        // -type t(A, B, B, C) :: {A, B, C}.
+        // -spec d() -> t(integer(), atom(), reference(), pid()).
+        // B is one variable (first occurrence wins); C must resolve to
+        // the FOURTH formal pid(), not steal the third formal's type.
+        let ctx = TypeCtx::new();
+        let body = tuple(vec![var("A"), var("B"), var("C")]);
+        let db = build(vec![
+            type_form(AstTypeKind::Type, "t", &["A", "B", "B", "C"], body),
+            spec_form(
+                "d",
+                vec![],
+                local_call(
+                    "t",
+                    vec![
+                        builtin("integer"),
+                        builtin("atom"),
+                        builtin("reference"),
+                        builtin("pid"),
+                    ],
+                ),
+            ),
+        ]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let ret = only_spec(&lowered, "d", 0).clauses[0].ret;
+        let expected = ctx.tuple(vec![ctx.integer(), ctx.atom_any(), ctx.pid()]);
+        assert!(
+            is_subtype(&ctx, ret, expected) && is_subtype(&ctx, expected, ret),
+            "the third slot must be the fourth formal's pid(), got {ret:?}"
+        );
+    }
+
+    // ---- Module ownership ---------------------------------------------
+
+    #[test]
+    fn opaque_builtin_name_self_ref_keeps_nominal_identity() {
+        // -opaque atom() :: atom().   (outside `erlang`)
+        // An -opaque self-reference is NOT a transparent marker: the
+        // declaration stays declared and registered (opaque), and a
+        // reference lowers to the opaque token, never to the lattice
+        // builtin. The body is the self-reference itself, so even
+        // in-module unfolding yields the opaque again; eliding it as a
+        // marker would instead expose the bare builtin everywhere.
+        let ctx = TypeCtx::new();
+        let db = build(vec![
+            type_form(AstTypeKind::Opaque, "atom", &[], builtin("atom")),
+            spec_form("f", vec![], builtin("atom")),
+        ]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let body = lowered
+            .type_bodies
+            .iter()
+            .find(|b| b.type_ref.name().as_str() == "atom")
+            .expect("the opaque declaration must not be elided as a marker");
+        assert!(body.opaque, "it stays registered as an opaque body");
+
+        let m = module();
+        let aref = TypeRef::new(m.clone(), Atom::known("atom"), 0);
+        let ret = only_spec(&lowered, "f", 0).clauses[0].ret;
+        assert_eq!(
+            ret,
+            ctx.opaque(aref.clone(), Vec::new()),
+            "the reference lowers to the opaque token, not the builtin"
+        );
+        // Nominal in both views: never widened to the transparent builtin.
+        assert!(
+            !is_subtype(&ctx, ret, ctx.atom_any()),
+            "eliding the opaque as a marker would widen it to the builtin"
+        );
+        assert!(
+            !is_subtype_in(&ctx, ret, ctx.atom_any(), Some(&m)),
+            "a self-referential opaque body unfolds to itself, not to the builtin"
+        );
+        // The registration is resolvable for in-module expansion.
+        assert_eq!(ctx.resolve_opaque(&aref, 0), Some(ret));
+    }
+
+    #[test]
+    fn foreign_type_keys_are_not_published_into_the_ctx() {
+        // A hand-assembled database can key a declaration to a foreign
+        // module. The local index rejects it, so lowering must not
+        // publish (or replace) its body either: one module's database
+        // may not overwrite another module's declaration authority.
+        let ctx = TypeCtx::new();
+        let mut db = build(vec![type_form(
+            AstTypeKind::Type,
+            "local",
+            &[],
+            builtin("integer"),
+        )]);
+        let foreign_ref =
+            TypeRef::new(ModuleRef::Erlang(Atom::known("other")), Atom::known("t"), 0);
+        let foreign_decl = erly_syntax::spec::TypeDecl {
+            kind: TypeDeclKind::Type,
+            type_ref: foreign_ref.clone(),
+            params: Vec::new(),
+            body: builtin("atom"),
+            anno: Anno::default(),
+        };
+        db.types.insert(foreign_ref.clone(), foreign_decl);
+
+        let lowered = lower_spec_db(&ctx, &db);
+        assert!(
+            ctx.resolve_user_type_body(&foreign_ref, 0).is_none(),
+            "a foreign-keyed declaration must not register a body"
+        );
+        assert!(
+            lowered
+                .type_bodies
+                .iter()
+                .all(|b| b.type_ref != foreign_ref),
+            "a foreign-keyed declaration is not a local body"
+        );
+        // The module-owned declaration is unaffected.
+        let local_ref = TypeRef::new(module(), Atom::known("local"), 0);
+        assert!(ctx.resolve_user_type_body(&local_ref, 0).is_some());
+    }
+
+    #[test]
+    fn split_key_parameter_arity_is_not_indexed_nor_published() {
+        // A hand-assembled entry keyed m:split/1 with an empty
+        // parameter vector has a split declaration extent: the local
+        // index would take the key's arity 1 while the body registers
+        // under the parameter count 0, so a reference at the other
+        // arity resolves against a body its declaration never indexed.
+        // The entry must be skipped whole.
+        let ctx = TypeCtx::new();
+        let mut db = build(vec![type_form(
+            AstTypeKind::Type,
+            "sound",
+            &[],
+            builtin("integer"),
+        )]);
+        let split_ref = TypeRef::new(module(), Atom::known("split"), 1);
+        let decl = erly_syntax::spec::TypeDecl {
+            kind: TypeDeclKind::Type,
+            type_ref: split_ref.clone(),
+            params: Vec::new(),
+            body: builtin("atom"),
+            anno: Anno::default(),
+        };
+        db.types.insert(split_ref.clone(), decl);
+
+        let lowered = lower_spec_db(&ctx, &db);
+        // No body under either arity.
+        assert!(
+            ctx.resolve_user_type_body(&split_ref, 0).is_none()
+                && ctx.resolve_user_type_body(&split_ref, 1).is_none(),
+            "a split-extent declaration must not register a body at all"
+        );
+        assert!(
+            lowered.type_bodies.iter().all(|b| b.type_ref != split_ref),
+            "a split-extent declaration is not a local body"
+        );
+        // Consistent entries are unaffected.
+        let sound_ref = TypeRef::new(module(), Atom::known("sound"), 0);
+        assert!(ctx.resolve_user_type_body(&sound_ref, 0).is_some());
     }
 }
