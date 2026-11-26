@@ -67,8 +67,10 @@ function name, and the number of parameters is the arity: `HTTPStatus` targets
 `http_status`, and a raw identifier such as `r#type` targets `type`.
 
 Every item inside the module needs `#[import]` or `#[import(process)]`. The
-declarations cannot be async, take `self`, or be generic. Visibility and
-rustdoc comments are preserved.
+declarations cannot be async, take `self`, or be generic. Visibility,
+rustdoc comments, and declaration attributes such as `#[cfg]` and
+`#[deprecated]` are preserved: a `cfg` gates the declaration's registration and
+every generated wrapper for it.
 
 ## Model application results as terms
 
@@ -142,6 +144,11 @@ isolated process or under the caller's own PID:
   borrowed `&str` and `&[u8]` arguments without `'static` bounds); and
 - `pricing::fiber::quote(&mut fiber, sku, qty)` runs under the fiber's PID on
   `Fiber`.
+
+The submodules exist for every declaration, and each route wrapper carries the
+declaration's visibility translated one module deeper: a private declaration
+gets `pub(super)` routes inside the generated module, so no route reaches
+further than the top-level wrapper does.
 
 At startup, `node.verify_beam_module_exports()` checks every linked
 `#[beam_module]` inventory declaration against the loaded `CodeServer` exports,

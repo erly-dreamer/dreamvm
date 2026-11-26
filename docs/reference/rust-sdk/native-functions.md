@@ -100,7 +100,8 @@ Once the crate is linked into the application, Erlang code calls it as
 
 Declare `arity` explicitly. It counts BEAM arguments: the Rust callback takes
 the call context and an argument slice instead of one parameter per BEAM
-argument. `name` defaults to the Rust function name. `bif_module!` supplies the
+argument, and BEAM itself caps arity at 255. `name` defaults to the Rust
+function name. `bif_module!` supplies the
 BEAM module name for the declarations in its crate; `#[bif(module = "...")]`
 names it per function instead. `capability = "..."` records introspection
 metadata (for `dreamvm mcp` and surface catalogs) and does **not** block calls

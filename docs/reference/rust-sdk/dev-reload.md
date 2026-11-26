@@ -71,9 +71,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 1. the Rust type identifier and variant count;
 2. `core::mem::size_of::<T>()` and `core::mem::align_of::<T>()` (for `'static`
-   concrete types); and
+   concrete types);
 3. each field's name, canonical token-normalized type, and byte offset
-   (`core::mem::offset_of!`).
+   (`core::mem::offset_of!`); and
+4. each enum variant's name, declaration index, and explicit discriminant
+   tokens when present — a fieldless enum stores its discriminant value in the
+   bytes a reload reborrows, so a discriminant-only edit quarantines old
+   generations even when size and alignment are unchanged.
 
 Each resource slot in `ColdResourceTable` stores `ResourceLayoutMeta { type_name,
 layout_hash, dylib_gen }` alongside, and strictly separate from, the table's
