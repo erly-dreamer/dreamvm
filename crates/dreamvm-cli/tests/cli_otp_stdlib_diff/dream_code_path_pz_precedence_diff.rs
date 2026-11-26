@@ -1,5 +1,5 @@
 //! Differential test: `-pa`/`-pz` code-path precedence vs the kernel/stdlib
-//! boot ebins, matched byte-for-byte against the `mise`-pinned OTP 29.0.5.
+//! boot ebins, matched byte-for-byte against the `mise`-pinned OTP.
 //!
 //! ## The divergence this locks down
 //!
@@ -24,11 +24,13 @@
 //!
 //! ## Live OTP is the oracle
 //!
-//! Expected output is taken live from the `mise`-pinned OTP 29.0.5; DREAM must
+//! Expected output is taken live from the `mise`-pinned OTP; DREAM must
 //! match byte-for-byte. Skips (does not fail) when the pinned OTP is absent.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+use dreamvm_test::toolchain::PINNED_OTP_VERSION;
 
 #[allow(unused_imports)]
 use crate::support;
@@ -95,7 +97,9 @@ fn dream_erl(flags: &[&str], eval: &str) -> (String, i32) {
 #[test]
 fn pz_dir_does_not_shadow_kernel_global() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: pz_dir_does_not_shadow_kernel_global requires mise OTP 29.0.5");
+        eprintln!(
+            "skip: pz_dir_does_not_shadow_kernel_global requires mise OTP {PINNED_OTP_VERSION}"
+        );
         return;
     };
     let dir = tempfile::tempdir().expect("temp dir");
@@ -123,7 +127,7 @@ fn pz_dir_does_not_shadow_kernel_global() {
     );
     assert_eq!(
         dream, otp,
-        "`dreamvm erl -pz <global-stub>` diverged from OTP 29.0.5: a `-pz` dir must \
+        "`dreamvm erl -pz <global-stub>` diverged from OTP {PINNED_OTP_VERSION}: a `-pz` dir must \
          not shadow the kernel `global` module.\nDREAM:\n{dream}\n--- OTP:\n{otp}"
     );
     assert!(
@@ -140,7 +144,9 @@ fn pz_dir_does_not_shadow_kernel_global() {
 #[test]
 fn pa_dir_shadows_otp_module_matching_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: pa_dir_shadows_otp_module_matching_otp requires mise OTP 29.0.5");
+        eprintln!(
+            "skip: pa_dir_shadows_otp_module_matching_otp requires mise OTP {PINNED_OTP_VERSION}"
+        );
         return;
     };
     let dir = tempfile::tempdir().expect("temp dir");
@@ -166,6 +172,6 @@ fn pa_dir_shadows_otp_module_matching_otp() {
     );
     assert_eq!(
         dream, otp,
-        "`-pa` shadow diverged from OTP 29.0.5.\nDREAM:\n{dream}\n--- OTP:\n{otp}"
+        "`-pa` shadow diverged from OTP {PINNED_OTP_VERSION}.\nDREAM:\n{dream}\n--- OTP:\n{otp}"
     );
 }
