@@ -1378,7 +1378,22 @@ impl CodePath {
     /// the filename is taken verbatim (no extension appended).
     /// Embedded entries use virtual metadata, including directory targets.
     /// An owned miss continues to the next entry without host fallback.
+    ///
+    /// Primary-archive files whose virtual directories are not path entries
+    /// are found afterwards by one sorted scan of the archive's `ebin`
+    /// directories plus a flat-root check. That fallback runs only after the
+    /// whole path missed, so it can never shadow a path entry.
     pub fn where_is_file(&self, filename: &str) -> Option<PathBuf> {
+        // One parsed archive snapshot answers every primary-archive probe in
+        // the walk and the fallback; the central directory is parsed once and
+        // cached on the archive.
+        let primary_path = self.primary_archive.as_ref().map(|a| a.path());
+        let primary_zip = self
+            .primary_archive
+            .as_ref()
+            .and_then(|archive| archive.get_archive().ok());
+        let primary_names: Option<std::collections::HashSet<&str>> =
+            primary_zip.as_ref().map(|zip| zip.file_names().collect());
         for dir in &self.dirs {
             let candidate = dir.join(filename);
             // Case 0: embedded virtual dir. An `.app` resource
@@ -1413,42 +1428,48 @@ impl CodePath {
             {
                 return Some(resolved);
             }
+            // Case 3: primary-archive virtual dir (escript ZIP). Symmetric with
+            // `which`/`resolve_module` Case 3: the dir names a path under the
+            // registered escript, and existence is answered from central-directory
+            // names without opening the entry payload.
+            if let (Some(path), Some(names)) = (primary_path, primary_names.as_ref())
+                && let Ok(suffix) = dir.strip_prefix(path)
+            {
+                let suffix = suffix.to_string_lossy();
+                let entry = if suffix.is_empty() {
+                    filename.to_owned()
+                } else {
+                    format!("{}/{}", suffix.trim_end_matches('/'), filename)
+                };
+                if names.contains(entry.as_str()) {
+                    return Some(path.join(entry));
+                }
+            }
         }
-        // Primary-archive fallback: an escript-packaged app's .app resource
-        // lives at `<archive>/<app>/ebin/<filename>` -- a virtual path inside
-        // the archive zip, not a real filesystem entry. `application:load/1`
-        // calls `where_is_file(AppName ++ ".app")`; without the archive scan
-        // it returns None and the app silently fails to load even though
+        // Primary-archive fallback for files whose virtual directories are not
+        // path entries: an escript-packaged app's .app resource lives at
+        // `<archive>/<app>/ebin/<filename>` -- a virtual path inside the
+        // archive zip, not a real filesystem entry. `application:load/1` calls
+        // `where_is_file(AppName ++ ".app")`; without the archive scan it
+        // returns None and the app silently fails to load even though
         // `resolve_module` for the same prefix resolves correctly.
-        //
-        // Surfaced by a fresh-eyes review of the code-path loader.
-        //
-        // One central-directory parse answers the whole scan. The previous
-        // shape called `enumerate_archive_ebin_dirs` (one parse) and then
-        // `read_entry_from_zip` per candidate ebin dir (one parse each), so a
-        // rebar3 escript with ten ebin dirs paid eleven parses of the same
-        // immutable bytes per `where_is_file` call. Carried as a TODO from the
-        // v4 / v5 fresh-eyes rounds; no cache is needed, only one open.
-        if let Some(archive) = &self.primary_archive {
-            let matched = archive.with_archive(|zip| {
-                let names: std::collections::HashSet<&str> = zip.file_names().collect();
-                for ebin_dir in collect_ebin_dirs_from_names(names.iter().copied()) {
+        if let (Some(zip), Some(names)) = (primary_zip.as_ref(), primary_names.as_ref()) {
+            let path = primary_path.expect("archive present with its zip");
+            let matched = collect_ebin_dirs_from_names(zip.file_names())
+                .into_iter()
+                .find_map(|ebin_dir| {
                     let virtual_path = format!("{ebin_dir}/{filename}");
-                    if names.contains(virtual_path.as_str()) {
-                        return Some(archive.path().join(&virtual_path));
-                    }
-                }
-                // Primary-archive ROOT, the `where_is_file` counterpart of `which`
-                // case 4: `escript:create/2` lays a simple archive out flat, with
-                // no `<app>/ebin/` dir, so `collect_ebin_dirs_from_names` yields
-                // nothing and the loop above never tries the entry. OTP reaches a
-                // root-level entry through `erl_prim_loader`, whose archive split
-                // leaves an empty in-archive prefix.
-                if names.contains(filename) {
-                    return Some(archive.path().join(filename));
-                }
-                None
-            });
+                    names
+                        .contains(virtual_path.as_str())
+                        .then(|| path.join(virtual_path))
+                })
+                .or_else(|| {
+                    // Flat `escript:create/2` archive root: no `<app>/ebin/`
+                    // dir, so the scan above yields nothing. OTP reaches a
+                    // root-level entry through `erl_prim_loader`, whose
+                    // archive split leaves an empty in-archive prefix.
+                    names.contains(filename).then(|| path.join(filename))
+                });
             if let Some(resolved) = matched {
                 return Some(resolved);
             }
@@ -2081,6 +2102,47 @@ mod tests {
         // The filename is taken verbatim -- no .beam extension is appended.
         assert_eq!(path.where_is_file("foo"), None);
         assert_eq!(path.where_is_file("ghost.app"), None);
+    }
+
+    /// OTP's `code:where_is_file/1` walks the active path front-to-back and
+    /// stops at the first entry holding the file (`code.erl` `where_is_file/2`),
+    /// and escript ebin directories live on that path. A primary-archive
+    /// virtual directory is a path entry, so it must compete in path order,
+    /// not after every directory.
+    #[test]
+    fn where_is_file_resolves_primary_archive_entries_in_path_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        fs::create_dir_all(&host).unwrap();
+        fs::write(host.join("app.app"), b"host resource").unwrap();
+
+        let zip = make_zip_with_files(&[
+            ("app/ebin/", b""),
+            ("app/ebin/app.app", b"archive resource"),
+        ]);
+        let archive_path = PathBuf::from("/fake/escript/ordered");
+        let virtual_ebin = archive_path.join("app/ebin");
+
+        // Primary-archive entry first on the path wins over the later host dir.
+        let mut path = CodePath::new();
+        path.set_primary_archive(archive_path.clone(), zip.clone());
+        path.add_pathz(virtual_ebin.clone());
+        path.add_pathz(host.clone());
+        assert_eq!(
+            path.where_is_file("app.app"),
+            Some(virtual_ebin.join("app.app")),
+            "the first path entry holding the file must win"
+        );
+
+        // Control: a host dir earlier on the path still beats the archive.
+        let mut reversed = CodePath::new();
+        reversed.set_primary_archive(archive_path, zip);
+        reversed.add_pathz(host.clone());
+        reversed.add_pathz(virtual_ebin);
+        assert_eq!(
+            reversed.where_is_file("app.app"),
+            Some(host.join("app.app"))
+        );
     }
 
     #[test]
@@ -3161,6 +3223,36 @@ mod tests {
                 fake_beam.to_vec(),
             )),
             "escript preamble must be skipped when reading from primary archive"
+        );
+    }
+
+    #[test]
+    fn where_is_file_uses_central_directory_even_when_entry_cannot_be_opened() {
+        let mut zip_bytes = make_zip_with_files(&[("app/ebin/app.app", b"{application,app,[]}.")]);
+        // Corrupt the local file header signature so `ZipArchive::by_name`
+        // rejects opening the entry while the central directory still lists it.
+        assert_eq!(&zip_bytes[0..4], b"PK\x03\x04");
+        zip_bytes[0..4].copy_from_slice(b"BAD!");
+        {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&zip_bytes)).unwrap();
+            assert!(archive.file_names().any(|n| n == "app/ebin/app.app"));
+            assert!(archive.by_name("app/ebin/app.app").is_err());
+        }
+
+        let archive_path = PathBuf::from("/fake/escript/encrypted");
+        let mut on_path = CodePath::new();
+        on_path.set_primary_archive(archive_path.clone(), zip_bytes.clone());
+        on_path.add_pathz(archive_path.join("app/ebin"));
+        assert_eq!(
+            on_path.where_is_file("app.app"),
+            Some(archive_path.join("app/ebin/app.app")),
+        );
+
+        let mut fallback = CodePath::new();
+        fallback.set_primary_archive(archive_path.clone(), zip_bytes);
+        assert_eq!(
+            fallback.where_is_file("app.app"),
+            Some(archive_path.join("app/ebin/app.app")),
         );
     }
 }
