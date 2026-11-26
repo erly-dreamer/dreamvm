@@ -397,7 +397,9 @@ const BLOCK_HASH_BYTES_PER_ITER: usize = 12;
 #[derive(Debug, Clone, Copy)]
 pub struct SelectedBlockHash {
     total_len: usize,
-    seen: usize,
+    /// Bytes still expected; `None` once a push overran the budget. A
+    /// saturated count can never be mistaken for exact completion.
+    remaining: Option<usize>,
     a: u32,
     b: u32,
     c: u32,
@@ -422,7 +424,7 @@ impl SelectedBlockHash {
     pub const fn new(seed: u32, total_len: usize) -> Self {
         Self {
             total_len,
-            seen: 0,
+            remaining: Some(total_len),
             a: HCONST,
             b: HCONST,
             c: seed,
@@ -432,9 +434,15 @@ impl SelectedBlockHash {
     }
 
     /// Feed a contiguous slice of bytes into the lookup2 state.
+    ///
+    /// Pushing more than the remaining byte budget marks the stream
+    /// over-run; `finish` then refuses instead of matching a saturated
+    /// count against the expected length.
     #[inline]
     pub fn push(&mut self, mut bytes: &[u8]) {
-        self.seen = self.seen.saturating_add(bytes.len());
+        self.remaining = self
+            .remaining
+            .and_then(|remaining| remaining.checked_sub(bytes.len()));
         if self.buffered > 0 {
             let need = BLOCK_HASH_BYTES_PER_ITER - self.buffered;
             if bytes.len() < need {
@@ -480,7 +488,7 @@ impl SelectedBlockHash {
         mut self,
         last_iov_segment_len: Option<usize>,
     ) -> Option<u32> {
-        if self.seen != self.total_len {
+        if self.remaining != Some(0) {
             return None;
         }
         self.c = self.c.wrapping_add(self.total_len as u32);
@@ -948,6 +956,17 @@ where
     }
 }
 
+/// Validate a native record's field count against the `u32` words OTP
+/// folds for it: the definition arity (`count + 3`), the post-field count
+/// (`count + 5`), and the record-frame arity (`count + 1`). A count
+/// outside that domain cannot be hashed faithfully.
+fn hashable_record_field_count(field_count: usize) -> Result<u32, HashError> {
+    u32::try_from(field_count)
+        .ok()
+        .filter(|count| *count <= u32::MAX - 5)
+        .ok_or_else(|| invalid("native-record field count exceeds the hashable arity domain"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hash2_native_record<'a, S>(
     source: &'a S,
@@ -964,43 +983,56 @@ fn hash2_native_record<'a, S>(
 where
     S: TermSource<'a>,
 {
-    let mut definition = hash2_record_definition_prefix(module, name, exported, field_count);
-
-    let mut fields = Vec::with_capacity(field_count);
-    for index in 0..field_count {
-        let field = source
-            .record_field(node, index)
-            .ok_or_else(|| invalid("native-record field missing"))?;
-        hash_atom(&mut definition, field.name);
-        fields.push(field);
-    }
-    *nodes = nodes.saturating_add((field_count + 3) as u32);
-    hash.uint32_hash_2(field_count as u32, definition.hash, HCONST_23);
-
+    // Resolve OTP's value-order requirement before touching field storage:
+    // the ordering refusal takes precedence over per-field projection
+    // errors from a source with inconsistent metadata.
     match value_order {
-        RecordValueOrder::Definition if field_count <= 1 => {
-            for field in fields.into_iter().rev() {
-                stack.push(Hash2Work::Term(field.value));
-            }
-        }
+        RecordValueOrder::AtomTableIndex => {}
+        RecordValueOrder::Definition if field_count <= 1 => {}
         RecordValueOrder::Definition | RecordValueOrder::Unavailable => {
             return Err(HashError::NonPortableNativeRecordOrder { field_count });
         }
-        RecordValueOrder::AtomTableIndex => {
-            let mut ordered = Vec::with_capacity(field_count);
-            for (ordinal, field) in fields.into_iter().enumerate() {
-                let atom_index = field
+    }
+
+    let field_count = hashable_record_field_count(field_count)?;
+    let mut definition = hash2_record_definition_prefix(
+        module,
+        name,
+        exported,
+        // The definition tuple carries the module, name, export flag, and
+        // the field-name tuple: field_count + 3 elements.
+        field_count + 3,
+    );
+
+    // Stage every field once as (atom index, definition ordinal, value);
+    // each field name folds into the definition hash as it arrives.
+    let mut fields = Vec::with_capacity(field_count as usize);
+    for ordinal in 0..field_count as usize {
+        let field = source
+            .record_field(node, ordinal)
+            .ok_or_else(|| invalid("native-record field missing"))?;
+        hash_atom(&mut definition, field.name);
+        let atom_index = if value_order == RecordValueOrder::AtomTableIndex {
+            Some(
+                field
                     .atom_table_index
-                    .ok_or_else(|| invalid("native-record atom-table index missing"))?;
-                ordered.push((atom_index, ordinal, field.value));
-            }
-            // The external decoder admits repeated names. Preserve their
-            // occurrence order instead of treating atom identity as uniqueness.
-            ordered.sort_unstable_by_key(|(atom_index, ordinal, _)| (*atom_index, *ordinal));
-            for (_, _, value) in ordered.into_iter().rev() {
-                stack.push(Hash2Work::Term(value));
-            }
-        }
+                    .ok_or_else(|| invalid("native-record atom-table index missing"))?,
+            )
+        } else {
+            None
+        };
+        fields.push((atom_index, ordinal, field.value));
+    }
+    *nodes = nodes.saturating_add(field_count + 3);
+    hash.uint32_hash_2(field_count, definition.hash, HCONST_23);
+
+    if value_order == RecordValueOrder::AtomTableIndex {
+        // The external decoder admits repeated names. Preserve their
+        // occurrence order instead of treating atom identity as uniqueness.
+        fields.sort_unstable_by_key(|&(atom_index, ordinal, _)| (atom_index, ordinal));
+    }
+    for (_, _, value) in fields.into_iter().rev() {
+        stack.push(Hash2Work::Term(value));
     }
     Ok(())
 }
@@ -1009,10 +1041,10 @@ fn hash2_record_definition_prefix(
     module: &[u8],
     name: &[u8],
     exported: bool,
-    field_count: usize,
+    definition_arity: u32,
 ) -> Hash2Accumulator {
     let mut definition = Hash2Accumulator::new();
-    definition.uint32_hash((field_count + 3) as u32, HCONST_9);
+    definition.uint32_hash(definition_arity, HCONST_9);
     hash_atom(&mut definition, module);
     hash_atom(&mut definition, name);
     hash_atom(&mut definition, if exported { b"true" } else { b"false" });
@@ -1275,9 +1307,10 @@ where
         return Err(HashError::NonPortableNativeRecordOrder { field_count });
     }
     let (module, name, exported) = identity;
-    let mut definition = hash2_record_definition_prefix(module, name, exported, field_count);
-    let mut fields = Vec::with_capacity(field_count);
-    for ordinal in 0..field_count {
+    let field_count = hashable_record_field_count(field_count)?;
+    let mut definition = hash2_record_definition_prefix(module, name, exported, field_count + 3);
+    let mut fields = Vec::with_capacity(field_count as usize);
+    for ordinal in 0..field_count as usize {
         let field = source
             .record_field(node, ordinal)
             .ok_or_else(|| invalid("native-record field missing"))?;
@@ -1292,7 +1325,7 @@ where
         fields.push((atom_index, ordinal, field));
     }
     fields.sort_unstable_by_key(|&(atom_index, ordinal, _)| (atom_index, ordinal));
-    let mut field_order = vec![0; field_count];
+    let mut field_order = vec![0; field_count as usize];
     for (sorted_index, &(_, ordinal, _)) in fields.iter().enumerate() {
         field_order[ordinal] = sorted_index;
     }
@@ -1302,7 +1335,7 @@ where
     for sorted_index in field_order {
         legacy_hash_integer(hash, sorted_index as i64);
     }
-    hash.fold(FUNNY_NUMBER9, field_count as u32);
+    hash.fold(FUNNY_NUMBER9, field_count);
     legacy_hash_integer(hash, i64::from(definition.hash));
     for atom in [module, name, if exported { b"true" } else { b"false" }] {
         hash.fold(FUNNY_NUMBER1, atom_hash(atom));
@@ -1310,8 +1343,8 @@ where
     for (_, _, field) in &fields {
         hash.fold(FUNNY_NUMBER1, atom_hash(field.name));
     }
-    hash.fold(FUNNY_NUMBER9, (field_count + 5) as u32);
-    stack.push(LegacyWork::RecordArity((field_count + 1) as u32));
+    hash.fold(FUNNY_NUMBER9, field_count + 5);
+    stack.push(LegacyWork::RecordArity(field_count + 1));
     stack.extend(
         fields
             .into_iter()
@@ -1561,6 +1594,25 @@ mod tests {
     }
 
     #[test]
+    fn selected_block_hash_tracks_the_remaining_budget_exactly() {
+        // Over-push: the remaining budget goes below zero and finish
+        // refuses, so no digest is fabricated from a clamped count.
+        let mut over = SelectedBlockHash::new(7, 3);
+        over.push(b"abc");
+        assert_eq!(over.remaining, Some(0));
+        over.push(b"d");
+        assert_eq!(over.remaining, None);
+        assert_eq!(over.finish(), None);
+
+        // A declared length of usize::MAX can never complete: the budget
+        // decrements exactly and is never confused with a saturated zero.
+        let mut unreachable = SelectedBlockHash::new(7, usize::MAX);
+        unreachable.push(b"abc");
+        assert_eq!(unreachable.remaining, Some(usize::MAX - 3));
+        assert_eq!(unreachable.finish(), None);
+    }
+
+    #[test]
     fn selected_block_hash_matches_one_shot_across_chunk_boundaries() {
         let payload: Vec<u8> = (0..73u8).map(|i| i.wrapping_mul(37) ^ 0xa5).collect();
         for len in 0..=payload.len() {
@@ -1596,6 +1648,104 @@ mod tests {
                 let _ = (a, b);
                 c
             })
+        );
+    }
+
+    #[test]
+    fn selected_block_hash_refuses_over_push_and_unreachable_totals() {
+        // Pushing past the declared length never yields a digest.
+        let mut over = SelectedBlockHash::new(7, 3);
+        over.push(b"abcd");
+        assert_eq!(over.finish(), None);
+
+        // A declared total that cannot be reached (the maximum count) can
+        // never complete, so no digest is fabricated.
+        let mut unreachable = SelectedBlockHash::new(7, usize::MAX);
+        unreachable.push(b"abc");
+        assert_eq!(unreachable.finish(), None);
+    }
+
+    /// A native record with a field count outside the hashable arity
+    /// domain is refused up front instead of overflowing the definition
+    /// arity fold.
+    struct OversizedRecordSource;
+
+    impl<'a> TermSource<'a> for OversizedRecordSource {
+        type Node = u8;
+
+        fn root(&'a self) -> Self::Node {
+            0
+        }
+
+        fn view(&'a self, node: Self::Node) -> Result<TermView<'a, Self::Node>, HashError> {
+            match node {
+                0 => Ok(TermView::NativeRecord {
+                    module: b"m",
+                    name: b"r",
+                    exported: true,
+                    field_count: usize::MAX,
+                    value_order: RecordValueOrder::AtomTableIndex,
+                }),
+                _ => Ok(TermView::Integer(1)),
+            }
+        }
+
+        fn record_field(&'a self, _node: Self::Node, _index: usize) -> Option<RecordField<'a, u8>> {
+            Some(RecordField {
+                name: b"f",
+                atom_table_index: Some(1),
+                value: 1,
+            })
+        }
+    }
+
+    #[test]
+    fn oversized_record_field_count_is_refused() {
+        assert_eq!(
+            make_hash2(&OversizedRecordSource).map(|outcome| outcome.hash),
+            Err(invalid(
+                "native-record field count exceeds the hashable arity domain"
+            ))
+        );
+    }
+
+    /// A native record whose value order cannot be reconstructed is
+    /// refused before any field projection, so an inconsistent source's
+    /// ordering refusal wins over its projection errors.
+    struct UnavailableOrderSource;
+
+    impl<'a> TermSource<'a> for UnavailableOrderSource {
+        type Node = u8;
+
+        fn root(&'a self) -> Self::Node {
+            0
+        }
+
+        fn view(&'a self, node: Self::Node) -> Result<TermView<'a, Self::Node>, HashError> {
+            match node {
+                0 => Ok(TermView::NativeRecord {
+                    module: b"m",
+                    name: b"r",
+                    exported: true,
+                    field_count: 2,
+                    value_order: RecordValueOrder::Unavailable,
+                }),
+                _ => Ok(TermView::Integer(1)),
+            }
+        }
+
+        // Inconsistent metadata: no field is projectable even though the
+        // record declares two.
+        fn record_field(&'a self, _node: Self::Node, _index: usize) -> Option<RecordField<'a, u8>> {
+            None
+        }
+    }
+
+    #[test]
+    fn unavailable_order_is_refused_before_field_projection() {
+        assert_eq!(
+            make_hash2(&UnavailableOrderSource).map(|outcome| outcome.hash),
+            Err(HashError::NonPortableNativeRecordOrder { field_count: 2 })
         );
     }
 }

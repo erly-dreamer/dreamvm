@@ -8,7 +8,7 @@ use super::{
     FUNNY_NUMBER14, HCONST, HCONST_2, HCONST_3, HCONST_4, HCONST_5, HCONST_6, HCONST_7, HCONST_9,
     HCONST_10, HCONST_11, HCONST_12, HCONST_13, HCONST_14, HCONST_15, HCONST_16, HCONST_19,
     HCONST_23, Hash2Accumulator, HashError, LegacyAccumulator, NIL_DEF, NIL_SEED,
-    SelectedBlockHash, atom_hash, hash_small_integer, invalid,
+    SelectedBlockHash, atom_hash, hash_small_integer, hashable_record_field_count, invalid,
 };
 
 /// One of OTP's two portable term hash algorithms.
@@ -322,6 +322,8 @@ enum Hash2Frame {
     },
     NativeRecord {
         definition: Hash2Accumulator,
+        /// Declared field count, reported verbatim in diagnostics.
+        field_count: usize,
         fields_remaining: usize,
         values_remaining: usize,
         definition_committed: bool,
@@ -548,8 +550,13 @@ impl Hash2Stream {
                 exported,
                 field_count,
             } => {
+                let field_count = hashable_record_field_count(field_count)
+                    .map_err(PortableHashEventRejection::Hash)?
+                    as usize;
                 let mut definition = Hash2Accumulator::new();
-                definition.uint32_hash((field_count + 3) as u32, HCONST_9);
+                // The definition tuple carries the module, name, export
+                // flag, and the field-name tuple: field_count + 3 elements.
+                definition.uint32_hash(field_count as u32 + 3, HCONST_9);
                 hash_atom_stream(&mut definition, module);
                 hash_atom_stream(&mut definition, name);
                 hash_atom_stream(&mut definition, if exported { b"true" } else { b"false" });
@@ -560,6 +567,7 @@ impl Hash2Stream {
                 }
                 self.frames.push(Hash2Frame::NativeRecord {
                     definition,
+                    field_count,
                     fields_remaining: field_count,
                     values_remaining: field_count,
                     definition_committed,
@@ -874,10 +882,18 @@ impl Hash2Stream {
             remaining -= 8;
         }
         if remaining != 0 {
-            if next_seen != state.bit_len || state.tail_value.is_some() {
+            // The partial chunk must land exactly on the declared bit
+            // length. A tail already captured from a complete byte beyond
+            // the masked block extent (bitstrings at or above 2^35 bits
+            // wrap `full_len`) does not conflict with the final chunk: the
+            // digest tail stays that captured byte, matching the direct
+            // path and OTP's masked-extent selection.
+            if next_seen != state.bit_len {
                 return Err(stream_error("partial bitstring chunk was not final"));
             }
-            state.tail_value = Some((bits >> 56) as u8 >> (8 - remaining));
+            if state.tail_value.is_none() {
+                state.tail_value = Some((bits >> 56) as u8 >> (8 - remaining));
+            }
         }
         state.seen_bits = next_seen;
         Ok(())
@@ -939,6 +955,7 @@ impl Hash2Stream {
         atom_table_index: u32,
     ) -> Result<(), PortableHashEventRejection> {
         let Some(Hash2Frame::NativeRecord {
+            field_count,
             fields_remaining: 0,
             values_remaining,
             definition_committed: true,
@@ -951,13 +968,16 @@ impl Hash2Stream {
                 "native-record value order appeared before complete field metadata",
             ));
         };
+        // Diagnostics carry the record's declared field count, not the
+        // remaining work at the rejection point.
+        let declared_field_count = *field_count;
         if *values_remaining == 0 || announced_value_index.is_some() {
             return Err(stream_error("native record supplied an extra value order"));
         }
         if last_value_index.is_some_and(|last| atom_table_index < last) {
             return Err(PortableHashEventRejection::Hash(
                 HashError::NonPortableNativeRecordOrder {
-                    field_count: *values_remaining,
+                    field_count: declared_field_count,
                 },
             ));
         }
@@ -2005,20 +2025,48 @@ mod tests {
         for event in &events[..3] {
             malformed.accept(*event).unwrap();
         }
+        // The first announcement (9) and its value are in order; the
+        // second announcement (2) is out of order one accepted value into
+        // a two-field record. The diagnostic reports the record's declared
+        // field count, not the remaining work at the rejection point.
         malformed
             .accept(PortableHashEvent::NativeRecordValue {
                 atom_table_index: 9,
             })
             .unwrap();
         malformed.accept(PortableHashEvent::Integer(99)).unwrap();
-        assert!(matches!(
-            malformed.accept(PortableHashEvent::NativeRecordValue {
-                atom_table_index: 2,
-            }),
+        let out_of_order = malformed.accept(PortableHashEvent::NativeRecordValue {
+            atom_table_index: 2,
+        });
+        assert_eq!(
+            out_of_order,
             Err(PortableHashEventRejection::Hash(
-                HashError::NonPortableNativeRecordOrder { .. }
+                HashError::NonPortableNativeRecordOrder { field_count: 2 }
             ))
-        ));
+        );
+        // A hash rejection is terminal; later events cannot revive the
+        // stream.
+        assert_eq!(
+            malformed.accept(PortableHashEvent::Integer(1)),
+            Err(PortableHashEventRejection::Terminal)
+        );
+    }
+
+    #[test]
+    fn oversized_streamed_record_field_count_is_refused() {
+        let mut stream = PortableHashStream::new(PortableHashAlgorithm::Hash2);
+        stream.try_reserve_events(1).unwrap();
+        assert_eq!(
+            stream.accept(PortableHashEvent::BeginNativeRecord {
+                module: b"m",
+                name: b"r",
+                exported: true,
+                field_count: usize::MAX,
+            }),
+            Err(PortableHashEventRejection::Hash(invalid(
+                "native-record field count exceeds the hashable arity domain"
+            )))
+        );
     }
     struct RepeatedNativeRecordSource;
 
@@ -2090,5 +2138,68 @@ mod tests {
         }
         events.push(PortableHashEvent::End);
         assert_eq!(run(PortableHashAlgorithm::Hash2, &events, 1), expected);
+    }
+
+    /// At `bit_len = 2^35 + 3` the complete-byte count wraps to zero, so
+    /// the first complete byte beyond the masked extent already carries
+    /// the digest tail. The declared final 3-bit chunk must still
+    /// complete the stream with that masked-extent digest.
+    struct MaskedTailSource;
+
+    impl<'a> TermSource<'a> for MaskedTailSource {
+        type Node = ();
+
+        fn root(&'a self) {}
+
+        fn view(&'a self, (): ()) -> Result<TermView<'a, ()>, HashError> {
+            Ok(TermView::BitString(BitString {
+                bytes: Cow::Borrowed(&[0xb4]),
+                bit_len: 3,
+            }))
+        }
+    }
+
+    #[test]
+    fn masked_extent_bitstream_accepts_the_final_partial_chunk() {
+        let mut stream = PortableHashStream::new(PortableHashAlgorithm::Hash2);
+        stream.try_reserve_events(4).unwrap();
+        stream
+            .accept(PortableHashEvent::BeginBitString {
+                bit_len: (1 << 35) + 3,
+            })
+            .unwrap();
+        // This complete byte lands beyond the wrapped (zero) block extent
+        // and is captured as the digest tail.
+        stream
+            .accept(PortableHashEvent::BitStringChunk {
+                bits: 0xb4 << 56,
+                width: 8,
+            })
+            .unwrap();
+        // Advance the declared position to just before the final chunk
+        // without materialising 2^35 bits of events.
+        let StreamState::Hash2(state) = &mut stream.state else {
+            panic!("hash2 stream state");
+        };
+        let Some(Hash2Frame::BitString(bits)) = state.frames.last_mut() else {
+            panic!("bitstring frame");
+        };
+        assert_eq!(bits.tail_value, Some(0xb4 >> 5));
+        bits.seen_bits = 1 << 35;
+
+        // The declared final partial chunk completes the stream instead of
+        // colliding with the captured tail.
+        stream
+            .accept(PortableHashEvent::BitStringChunk {
+                bits: 0b101 << 61,
+                width: 3,
+            })
+            .unwrap();
+        stream.accept(PortableHashEvent::EndBitString).unwrap();
+        let streamed = stream.finish().unwrap();
+
+        // The digest matches the direct path's masked-extent selection:
+        // block hash over zero bytes, then the tail bits of byte 0xb4.
+        assert_eq!(streamed, make_hash2(&MaskedTailSource).unwrap().hash);
     }
 }
