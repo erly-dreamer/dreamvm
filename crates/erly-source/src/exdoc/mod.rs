@@ -66,8 +66,11 @@
 //!   validating them is a caller concern.
 //! - Expand sigils (`~S"..."`, `~s"..."`) or interpolation (`#{...}`).
 //!   Sigil arguments fall through to [`AttributeBody::Other`].
-//! - Process escape sequences (`\n`, `\"`, ...) inside string literals;
-//!   the raw inner text is surfaced verbatim.
+//! - Process escape sequences (`\n`, `\"`, ...) or interpolation (`#{...}`)
+//!   inside string literals; their raw spelling is surfaced verbatim. Heredoc
+//!   bodies are additionally normalized per Elixir's rule: the opening header
+//!   after `"""` is removed and the closing delimiter's indentation is
+//!   stripped from each line.
 //! - Re-parse `@spec` type signatures into typed shapes. The signature is
 //!   returned as a raw source slice via [`AttributeBody::Other`].
 //! - Correlate `@doc` or `@spec` with the adjacent `def` form.

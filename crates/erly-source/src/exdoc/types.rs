@@ -25,9 +25,12 @@ pub struct DocAttribute {
     pub body: AttributeBody,
     /// Source line of the `@` marker (1-based).
     pub start_line: u32,
-    /// Source line of the last byte of the attribute call (1-based, inclusive).
+    /// Source line of the attribute call's end position (1-based).
     ///
-    /// Equals `start_line` for single-line attributes; greater for heredocs.
+    /// This is the one-based row of the parsed node's exclusive end point,
+    /// which coincides with the last occupied source line for the attribute
+    /// shapes this scanner recognises. Equals `start_line` for single-line
+    /// attributes; greater for heredocs.
     pub end_line: u32,
     /// Byte range of the full `unary_operator` node (from `@` through the last
     /// byte of the argument).
@@ -70,7 +73,11 @@ impl AttributeName {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttributeBody {
     /// String-literal argument: `@doc "text"`, `@moduledoc """heredoc"""`,
-    /// `@typedoc 'charlist'`, `@typedoc '''heredoc'''`.
+    /// `@typedoc '''heredoc'''`.
+    ///
+    /// Charlist arguments (`@typedoc 'charlist'`) are also recognised here as
+    /// a source-tolerance measure, although the Elixir compiler itself only
+    /// admits binaries (or `false`/`nil`) as documentation values.
     ///
     /// Content of the literal with quotation delimiters stripped. Heredocs
     /// have their opening header and leading indentation removed per
@@ -89,8 +96,10 @@ pub enum AttributeBody {
     /// Any other argument: keyword lists, `@spec` type signatures,
     /// complex expressions, sigils, ad-hoc shapes.
     ///
-    /// Carries the raw source slice of the argument expression(s), with
+    /// Carries the raw source slice of the first argument expression, with
     /// leading and trailing whitespace stripped and internal whitespace
-    /// preserved.
+    /// preserved. A keyword-list argument is a single node, so all of its
+    /// pairs fall inside the slice; later positional arguments of a
+    /// multi-argument call are not retained.
     Other(String),
 }
