@@ -1299,6 +1299,27 @@ impl<'a> LowerCtx<'a> {
         Ok(op)
     }
 
+    /// The compact operand for literal-table ordinal `ord`: the cached operand,
+    /// else the ordinal's already-materialized `LitT` root, else a fresh
+    /// materialization of the term when the ordinal has no root.
+    fn intern_lit_chunk(&mut self, ord: u32, fallback: &Term) -> Result<Op16, BeamLoadError> {
+        if let Some(&cached) = self.lit_chunk_cache.get(&ord) {
+            return Ok(cached);
+        }
+        let word = match self.lit_table_roots.get(ord as usize).copied() {
+            Some(w) => w,
+            None => self.materialize_etf_term(fallback)?,
+        };
+        let idx = u16::try_from(self.root_literals.len())
+            .ok()
+            .filter(|&i| i < 0x4000)
+            .ok_or(BeamLoadError::LiteralPoolOverflow)?;
+        self.root_literals.push(word);
+        let op = Op16::literal_idx14(idx);
+        self.lit_chunk_cache.insert(ord, op);
+        Ok(op)
+    }
+
     fn intern_struct_key_tuple_root(&mut self, sorted_key_atoms: &[u32]) -> Option<u32> {
         if sorted_key_atoms.is_empty() || sorted_key_atoms.len() > 32 {
             return None;
@@ -1413,21 +1434,7 @@ impl<'a> LowerCtx<'a> {
             }
             Operand::Literal { index, value } => {
                 let ord = index.get();
-                if let Some(&cached) = self.lit_chunk_cache.get(&ord) {
-                    return Ok(cached);
-                }
-                let word = match self.lit_table_roots.get(ord as usize).copied() {
-                    Some(w) => w,
-                    None => self.materialize_etf_term(value)?,
-                };
-                let idx = u16::try_from(self.root_literals.len())
-                    .ok()
-                    .filter(|&i| i < 0x4000)
-                    .ok_or(BeamLoadError::LiteralPoolOverflow)?;
-                self.root_literals.push(word);
-                let op = Op16::literal_idx14(idx);
-                self.lit_chunk_cache.insert(ord, op);
-                Ok(op)
+                self.intern_lit_chunk(ord, value)
             }
             Operand::Lambda(lam) if lam.num_free == 0 => {
                 let packed = (self.mod_atom as u64) | ((lam.old_index as u64) << 32);
@@ -2662,20 +2669,24 @@ impl<'a> LowerCtx<'a> {
                     });
                 };
                 let mut entries = Vec::with_capacity(items.len() / 2);
+                // Only the association form prepares a pre-sorted literal keys
+                // tuple, so the exact form skips the static-key collection.
+                let is_assoc = op == "put_map_assoc";
                 let mut all_static_keys = Vec::with_capacity(items.len() / 2);
-                let mut static_ok = true;
+                let mut static_ok = is_assoc;
                 for [k_item, v_item] in operand_pairs(items, op)? {
                     let k_op = self.lower_operand_ref(k_item, op)?;
                     let v_op = self.lower_operand_ref(v_item, op)?;
                     let ic_idx = self.maybe_alloc_map_key_ic(k_op);
-                    if let Some(kw) = self.const_word_of_op16(k_op) {
-                        all_static_keys.push(kw);
-                    } else {
-                        static_ok = false;
+                    if is_assoc {
+                        match self.const_word_of_op16(k_op) {
+                            Some(kw) => all_static_keys.push(kw),
+                            None => static_ok = false,
+                        }
                     }
                     entries.push((k_op, v_op.0, ic_idx));
                 }
-                let literal_key_tuple = if op == "put_map_assoc"
+                let literal_key_tuple = if is_assoc
                     && static_ok
                     && !all_static_keys.is_empty()
                     && all_static_keys.len() <= FLATMAP_LITERAL_LIMIT
@@ -3723,22 +3734,18 @@ impl<'a> LowerCtx<'a> {
         a0: Op16,
     ) {
         if fail_pc == NO_FAIL_PC
-            && self.atoms.resolve(mod_atom).as_deref() == Some("erlang")
-            && let Some(fname) = self.atoms.resolve(fun_atom)
+            && self.atoms.with_str(mod_atom, |m| m == "erlang") == Some(true)
+            && let Some(code) = self
+                .atoms
+                .with_str(fun_atom, |f| match f {
+                    "-" => Some(Opcode::BNeg),
+                    "bnot" => Some(Opcode::BBnot),
+                    _ => None,
+                })
+                .flatten()
         {
-            match fname.as_str() {
-                "-" => {
-                    self.insns
-                        .push(Insn::pack_rrr(Opcode::BNeg, live, dst.0, a0.0, 0));
-                    return;
-                }
-                "bnot" => {
-                    self.insns
-                        .push(Insn::pack_rrr(Opcode::BBnot, live, dst.0, a0.0, 0));
-                    return;
-                }
-                _ => {}
-            }
+            self.insns.push(Insn::pack_rrr(code, live, dst.0, a0.0, 0));
+            return;
         }
         let site_idx = self.alloc_bif_site(
             mod_atom,
@@ -3765,27 +3772,27 @@ impl<'a> LowerCtx<'a> {
         a1: Op16,
     ) {
         if fail_pc == NO_FAIL_PC
-            && self.atoms.resolve(mod_atom).as_deref() == Some("erlang")
-            && let Some(fname) = self.atoms.resolve(fun_atom)
+            && self.atoms.with_str(mod_atom, |m| m == "erlang") == Some(true)
+            && let Some(fast_op) = self
+                .atoms
+                .with_str(fun_atom, |f| match f {
+                    "+" => Some(Opcode::BAdd),
+                    "-" => Some(Opcode::BSub),
+                    "*" => Some(Opcode::BMul),
+                    "div" => Some(Opcode::BDiv),
+                    "rem" => Some(Opcode::BRem),
+                    "band" => Some(Opcode::BBand),
+                    "bor" => Some(Opcode::BBor),
+                    "bxor" => Some(Opcode::BBxor),
+                    "bsl" => Some(Opcode::BBsl),
+                    "bsr" => Some(Opcode::BBsr),
+                    _ => None,
+                })
+                .flatten()
         {
-            let fast_op = match fname.as_str() {
-                "+" => Some(Opcode::BAdd),
-                "-" => Some(Opcode::BSub),
-                "*" => Some(Opcode::BMul),
-                "div" => Some(Opcode::BDiv),
-                "rem" => Some(Opcode::BRem),
-                "band" => Some(Opcode::BBand),
-                "bor" => Some(Opcode::BBor),
-                "bxor" => Some(Opcode::BBxor),
-                "bsl" => Some(Opcode::BBsl),
-                "bsr" => Some(Opcode::BBsr),
-                _ => None,
-            };
-            if let Some(code) = fast_op {
-                self.insns
-                    .push(Insn::pack_rrr(code, live, dst.0, a0.0, a1.0));
-                return;
-            }
+            self.insns
+                .push(Insn::pack_rrr(fast_op, live, dst.0, a0.0, a1.0));
+            return;
         }
         let site_idx =
             self.alloc_bif_site(mod_atom, fun_atom, 2, live, dst, fail_pc, [a0, a1, Op16(0)]);
@@ -3970,20 +3977,7 @@ impl<'a> LowerCtx<'a> {
                 let def_op = match field.default {
                     None => None,
                     Some(NativeRecordDefault::Literal { index: ord, term }) => {
-                        let op16 = if let Some(&cached) = self.lit_chunk_cache.get(&ord) {
-                            cached
-                        } else {
-                            let w = self.materialize_etf_term(&term)?;
-                            let idx = u16::try_from(self.root_literals.len())
-                                .ok()
-                                .filter(|&i| i < 0x4000)
-                                .ok_or(BeamLoadError::LiteralPoolOverflow)?;
-                            self.root_literals.push(w);
-                            let op = Op16::literal_idx14(idx);
-                            self.lit_chunk_cache.insert(ord, op);
-                            op
-                        };
-                        Some(op16)
+                        Some(self.intern_lit_chunk(ord, &term)?)
                     }
                     Some(NativeRecordDefault::Inline(term)) => {
                         let w = self.materialize_etf_term(&term)?;
