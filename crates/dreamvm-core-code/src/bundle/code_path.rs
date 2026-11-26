@@ -1874,15 +1874,6 @@ fn remember_first_error(slot: &mut Option<ModuleReadError>, error: ModuleReadErr
     }
 }
 
-/// Locate the start of the ZIP data within a byte slice.
-///
-/// Escript files are self-contained executables: the escript header (shebang
-/// line + Erlang section) appears before the ZIP.  The ZIP local-file header
-/// magic bytes `PK\x03\x04` mark the start of the first ZIP entry, which is
-/// always at or very near the actual ZIP data.  We scan for the first
-/// occurrence of the magic to skip the escript preamble.
-///
-/// Returns `None` only if the magic is not present (non-ZIP input).
 #[cfg(test)]
 mod tests {
     use super::*;

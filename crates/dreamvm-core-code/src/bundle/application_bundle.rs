@@ -750,17 +750,20 @@ mod tests {
         let first = application("probe-tools", "1.0", b"first");
         let second = application("probe", "tools-1.0", b"second");
         let hyphenated = application("my-app", "1.0.0", b"hyphenated");
-        let mut path = crate::CodePath::from_dirs(["/opt/my+app-9.9/ebin".into()]);
+        let mut path = crate::CodePath::new();
         ApplicationBundle::new([first.clone(), second.clone(), hyphenated.clone()])
             .unwrap()
             .install(&mut path);
+        // The generated entries precede the ordinary entry, so a lookup must
+        // actively skip a generated root whose identity it does not match.
+        path.add_pathz("/opt/my+app-9.9/ebin");
         assert_eq!(
             path.get_path(),
             &[
-                "/opt/my+app-9.9/ebin".into(),
                 first.ebin_dir(),
                 second.ebin_dir(),
-                hyphenated.ebin_dir()
+                hyphenated.ebin_dir(),
+                "/opt/my+app-9.9/ebin".into(),
             ]
         );
         // Applications are looked up by the name before the first hyphen.
@@ -774,8 +777,9 @@ mod tests {
             path.priv_dir("my-app")
                 .is_some_and(|dir| dir.starts_with(hyphenated.root()))
         );
-        // The encoded `+` spelling of that root is not an alias: an ordinary
-        // application genuinely named `my+app` keeps its own entry.
+        // The encoded `+` spelling of that root is not an alias: the `my+app`
+        // lookup skips the generated root that spells that way and reaches the
+        // later ordinary entry genuinely named `my+app`.
         assert!(
             path.priv_dir("my+app")
                 .is_some_and(|dir| dir.starts_with("/opt/my+app-9.9"))
