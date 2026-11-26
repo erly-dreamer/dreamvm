@@ -2796,3 +2796,142 @@ mod session_system_info_badrpc {
         assert_eq!(sent_count(&sent), 2);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Session admission gates: budget representability, expired budgets, and
+// once-closed preflights on every blocking drive path
+// ---------------------------------------------------------------------------
+
+mod session_admission_gates {
+    use dreamvm_test_support::otp_harness::mock::MockAdapter;
+    use erly_dist::rpc::{LocalCaller, Rpc};
+    use erly_dist::{DistEvent, NodeDownReason};
+    use erly_etf::Term;
+    use erly_inspect::cluster::{DistMessage, Session, SessionError};
+    use erly_symbols::{Atom, NodeName};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn test_rpc() -> Rpc {
+        let caller =
+            LocalCaller::try_from_raw(NodeName::parse("erly@host").expect("valid node name"), 7)
+                .expect("nonzero literal");
+        Rpc::new(caller, false)
+    }
+
+    fn sent_count(sent: &Arc<Mutex<Vec<DistMessage>>>) -> usize {
+        sent.lock().expect("sent lock").len()
+    }
+
+    /// A timeout whose absolute deadline is unrepresentable on this
+    /// platform (`Instant + Duration` would overflow) must saturate at a
+    /// far-future horizon instead of panicking inside the session.
+    #[test]
+    fn unrepresentable_timeout_saturates_instead_of_panicking() {
+        let mut rpc = test_rpc();
+        let (mut adapter, _sent) = MockAdapter::new(vec![Term::Atom(Atom::known("erly@host"))]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let peer = session
+            .probe(Duration::MAX)
+            .expect("saturated deadline still serves an immediate reply");
+        assert_eq!(peer.as_str(), "erly@host");
+    }
+
+    /// An already-expired budget (zero duration) must refuse admission
+    /// before the wire send on the plain drive path.
+    #[test]
+    fn expired_budget_refuses_admission_before_send() {
+        let mut rpc = test_rpc();
+        let (mut adapter, sent) = MockAdapter::new(vec![]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let err = session
+            .probe(Duration::ZERO)
+            .expect_err("zero budget must not be admitted");
+        assert!(matches!(err, SessionError::Timeout), "got {err:?}");
+        assert_eq!(sent_count(&sent), 0, "expired budget must not send");
+    }
+
+    /// The codec-delegated path (net_kernel/global verbs) shares the same
+    /// admission gates: deadline computed at entry and checked before the
+    /// send.
+    #[test]
+    fn drive_codec_checks_expired_budget_before_send() {
+        let mut rpc = test_rpc();
+        let (mut adapter, sent) = MockAdapter::new(vec![]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let err = session
+            .net_kernel_state(Duration::ZERO)
+            .expect_err("zero budget must not be admitted");
+        assert!(matches!(err, SessionError::Timeout), "got {err:?}");
+        assert_eq!(sent_count(&sent), 0, "expired budget must not send");
+    }
+
+    /// A once-closed connection observed before the call must surface the
+    /// cached `NodeDown` reason on the codec-delegated path without a wire
+    /// send (same preflight as the plain drive path).
+    #[test]
+    fn drive_codec_preflights_cached_close() {
+        let mut rpc = test_rpc();
+        rpc.on_event(DistEvent::Closed {
+            reason: NodeDownReason::ConnectionClosed,
+        });
+        let (mut adapter, sent) = MockAdapter::new(vec![]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let err = session
+            .net_kernel_state(Duration::from_secs(1))
+            .expect_err("closed connection must not be admitted");
+        match err {
+            SessionError::NodeDown {
+                reason: Some(NodeDownReason::ConnectionClosed),
+            } => {}
+            other => panic!("expected NodeDown with cached reason, got {other:?}"),
+        }
+        assert_eq!(sent_count(&sent), 0, "closed preflight must not send");
+    }
+
+    /// The companion probe shares the caller's shared deadline and the
+    /// once-closed preflight: an expired budget or closed connection must
+    /// refuse admission before the probe send.
+    #[test]
+    fn probe_companion_refuses_expired_budget_and_cached_close_before_send() {
+        use erly_inspect::cluster::ets::EtsTableId;
+
+        // Expired shared budget: the probe leg must not send.
+        let mut rpc = test_rpc();
+        let (mut adapter, sent) = MockAdapter::new(vec![]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+        let table = EtsTableId::Name(Atom::known("my_table"));
+        let err = session
+            .ets_first_keys(table, 10, Duration::ZERO)
+            .expect_err("zero budget must not be admitted");
+        assert!(matches!(err, SessionError::Timeout), "got {err:?}");
+        assert_eq!(
+            sent_count(&sent),
+            0,
+            "probe must not send on expired budget"
+        );
+
+        // Cached close: the probe leg must surface NodeDown, not Adapter(_).
+        let mut rpc = test_rpc();
+        rpc.on_event(DistEvent::Closed {
+            reason: NodeDownReason::ConnectionClosed,
+        });
+        let (mut adapter, sent) = MockAdapter::new(vec![]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+        let table = EtsTableId::Name(Atom::known("my_table"));
+        let err = session
+            .ets_first_keys(table, 10, Duration::from_secs(1))
+            .expect_err("closed connection must not be admitted");
+        match err {
+            SessionError::NodeDown {
+                reason: Some(NodeDownReason::ConnectionClosed),
+            } => {}
+            other => panic!("expected NodeDown with cached reason, got {other:?}"),
+        }
+        assert_eq!(sent_count(&sent), 0, "closed preflight must not send");
+    }
+}

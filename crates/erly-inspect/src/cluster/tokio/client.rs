@@ -24,6 +24,17 @@ use crate::cluster::tokio::error::{ClusterTokioClientError, map_session_error};
 /// Default per-call timeout: 5s (matches the blocking sibling).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// `Instant::now() + timeout` with saturation on overflow.
+///
+/// The naive `Instant + Duration` panics when the sum is unrepresentable,
+/// and the caller-supplied timeout has no upper bound (same shape as
+/// `erly_dist::blocking::internal::deadline_after`).
+fn deadline_after(timeout: Duration) -> Instant {
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(60 * 60 * 24 * 365 * 10))
+}
+
 struct Inner<A> {
     adapter: A,
     rpc: Rpc,
@@ -192,6 +203,28 @@ where
         Duration::from_nanos(self.timeout_ns.load(Ordering::Relaxed))
     }
 
+    /// Acquire the inner mutex within the call's remaining budget.
+    ///
+    /// Concurrent callers serialize over the inner mutex, which the active
+    /// call holds through its drive; waiting on that holder is part of the
+    /// caller's budget, so acquisition shares the same absolute deadline as
+    /// the drive itself. `tokio::sync::Mutex::lock` is cancellation-safe:
+    /// a timed-out (dropped) acquire future only releases this caller's
+    /// queue ticket.
+    async fn lock_within(
+        &self,
+        deadline: Instant,
+        call: &'static str,
+    ) -> Result<tokio::sync::MutexGuard<'_, Inner<A>>, ClusterTokioClientError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClusterTokioClientError::RpcTimeout { call });
+        }
+        tokio::time::timeout(remaining, self.inner.lock())
+            .await
+            .map_err(|_| ClusterTokioClientError::RpcTimeout { call })
+    }
+
     // ------------------------------------------------------------------
     // Internal async drive loops
     // ------------------------------------------------------------------
@@ -225,6 +258,13 @@ where
                 call,
                 reason: Some(reason),
             });
+        }
+
+        // Refuse admission on an already-expired budget before the wire
+        // send: a shared deadline (e.g. `ets_first_keys`' probe + call)
+        // must not submit a leg the caller's budget can no longer cover.
+        if Instant::now() >= deadline {
+            return Err(ClusterTokioClientError::RpcTimeout { call });
         }
 
         adapter
@@ -305,8 +345,11 @@ where
             args,
             label,
         } = env;
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        // The call's clock origin is method entry: the deadline is captured
+        // before waiting on the mutex and before registration + submission,
+        // so none of those phases restart the caller's budget.
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, call).await?;
 
         let (pending_id, msg) = inner.rpc.call(module, function, args);
         let Inner { adapter, rpc } = &mut *inner;
@@ -317,6 +360,12 @@ where
                 call,
                 reason: Some(reason),
             });
+        }
+
+        // Refuse admission on an already-expired budget before the wire
+        // send (same gate as `drive_inner`).
+        if Instant::now() >= deadline {
+            return Err(ClusterTokioClientError::RpcTimeout { call });
         }
 
         adapter
@@ -383,8 +432,8 @@ where
     ///
     /// Returns the peer's own node name atom.
     pub async fn probe(&self) -> Result<Atom, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "probe").await?;
         let (pending_id, msg, parser) = system::node(&mut inner.rpc)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "probe"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "probe", deadline).await
@@ -396,8 +445,8 @@ where
 
     /// Call `erlang:processes/0` and return the list of all pids.
     pub async fn process_list(&self) -> Result<Vec<Pid>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "process_list").await?;
         let (pending_id, msg, parser) = process::list(&mut inner.rpc)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "process_list"))?;
         Self::drive_inner(
@@ -420,8 +469,8 @@ where
         pid: Pid,
         keys: process::ProcessInfoKeys,
     ) -> Result<Option<process::ProcessInfo>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "process_info").await?;
         let (pending_id, msg, parser) = process::info(&mut inner.rpc, pid, keys)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "process_info"))?;
         Self::drive_inner(
@@ -439,8 +488,8 @@ where
     pub async fn registered(
         &self,
     ) -> Result<Vec<process::RegisteredEntry>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "registered").await?;
         let (pending_id, msg, parser) = process::registered(&mut inner.rpc)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "registered"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "registered", deadline).await
@@ -451,8 +500,8 @@ where
         &self,
         name: Atom,
     ) -> Result<Option<process::WhereisTarget>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "whereis").await?;
         let (pending_id, msg, parser) = process::whereis(&mut inner.rpc, name)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "whereis"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "whereis", deadline).await
@@ -460,8 +509,8 @@ where
 
     /// Call `erlang:is_process_alive/1` for `pid`.
     pub async fn is_alive(&self, pid: Pid) -> Result<bool, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "is_alive").await?;
         let (pending_id, msg, parser) = process::is_alive(&mut inner.rpc, pid)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "is_alive"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "is_alive", deadline).await
@@ -475,8 +524,8 @@ where
     pub async fn which_applications(
         &self,
     ) -> Result<Vec<app::ApplicationEntry>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "which_applications").await?;
         let (pending_id, msg, parser) = app::which_applications(&mut inner.rpc).map_err(|e| {
             map_session_error(SessionError::<A::Error>::Cluster(e), "which_applications")
         })?;
@@ -495,8 +544,8 @@ where
     pub async fn loaded_applications(
         &self,
     ) -> Result<Vec<app::ApplicationEntry>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "loaded_applications").await?;
         let (pending_id, msg, parser) = app::loaded_applications(&mut inner.rpc).map_err(|e| {
             map_session_error(SessionError::<A::Error>::Cluster(e), "loaded_applications")
         })?;
@@ -516,8 +565,8 @@ where
         &self,
         root: app::SupervisorRef,
     ) -> Result<app::SupervisionTree, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "supervision_tree").await?;
         let (pending_id, msg, parser) =
             app::supervision_tree(&mut inner.rpc, root).map_err(|e| {
                 map_session_error(SessionError::<A::Error>::Cluster(e), "supervision_tree")
@@ -538,8 +587,8 @@ where
         &self,
         app_name: Atom,
     ) -> Result<Option<Pid>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "application_master").await?;
         let (pending_id, msg, parser) =
             app::application_master(&mut inner.rpc, app_name).map_err(|e| {
                 map_session_error(SessionError::<A::Error>::Cluster(e), "application_master")
@@ -560,8 +609,10 @@ where
         &self,
         master: Pid,
     ) -> Result<Option<Pid>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self
+            .lock_within(deadline, "application_master_child")
+            .await?;
         let (pending_id, msg, parser) = app::application_master_child(&mut inner.rpc, master)
             .map_err(|e| {
                 map_session_error(
@@ -585,8 +636,8 @@ where
         &self,
         root: app::SupervisorRef,
     ) -> Result<app::ChildCounts, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "count_children").await?;
         let (pending_id, msg, parser) = app::count_children(&mut inner.rpc, root).map_err(|e| {
             map_session_error(SessionError::<A::Error>::Cluster(e), "count_children")
         })?;
@@ -607,8 +658,8 @@ where
 
     /// Call `code:all_loaded/0`.
     pub async fn code_all_loaded(&self) -> Result<Vec<code::ModuleEntry>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "code_all_loaded").await?;
         let (pending_id, msg, parser) = code::all_loaded(&mut inner.rpc).map_err(|e| {
             map_session_error(SessionError::<A::Error>::Cluster(e), "code_all_loaded")
         })?;
@@ -627,8 +678,8 @@ where
     pub async fn code_module_status_all(
         &self,
     ) -> Result<Vec<(Atom, code::ModuleStatus)>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "code_module_status_all").await?;
         let (pending_id, msg, parser) = code::module_status_all(&mut inner.rpc).map_err(|e| {
             map_session_error(
                 SessionError::<A::Error>::Cluster(e),
@@ -655,8 +706,8 @@ where
         &self,
         module: Atom,
     ) -> Result<Option<code::ModuleSource>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "code_which").await?;
         let (pending_id, msg, parser) = code::which(&mut inner.rpc, module)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "code_which"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "code_which", deadline).await
@@ -668,8 +719,8 @@ where
 
     /// Call `ets:all/0`.
     pub async fn ets_all(&self) -> Result<Vec<ets::EtsTableId>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "ets_all").await?;
         let (pending_id, msg, parser) = ets::all(&mut inner.rpc)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "ets_all"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "ets_all", deadline).await
@@ -683,8 +734,8 @@ where
         table: ets::EtsTableId,
         keys: ets::EtsInfoKeys,
     ) -> Result<Option<ets::EtsInfo>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "ets_info").await?;
         let (pending_id, msg, parser) = ets::info(&mut inner.rpc, table, keys)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "ets_info"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "ets_info", deadline).await
@@ -697,8 +748,8 @@ where
         &self,
         table: ets::EtsTableId,
     ) -> Result<Option<bool>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "ets_fixed").await?;
         let (pending_id, msg, parser) = ets::fixed(&mut inner.rpc, table)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "ets_fixed"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "ets_fixed", deadline).await
@@ -711,8 +762,8 @@ where
         &self,
         table: ets::EtsTableId,
     ) -> Result<Option<ets::EtsFixation>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "ets_fixation").await?;
         let (pending_id, msg, parser) = ets::fixation(&mut inner.rpc, table)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "ets_fixation"))?;
         Self::drive_inner(
@@ -748,8 +799,8 @@ where
         table: ets::EtsTableId,
         max: usize,
     ) -> Result<Vec<Term>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "ets_first_keys").await?;
 
         // Probe companion presence with `code:which(erly_companion)`. A `None`
         // reply (OTP `non_existing`) means the module is absent; surface
@@ -805,8 +856,8 @@ where
         &self,
         key: system::SystemInfoKey,
     ) -> Result<system::SystemInfoValue, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "system_info_one").await?;
         let (pending_id, msg, parser) = system::system_info(&mut inner.rpc, key).map_err(|e| {
             map_session_error(SessionError::<A::Error>::Cluster(e), "system_info_one")
         })?;
@@ -823,8 +874,8 @@ where
 
     /// Call `erlang:memory/0`.
     pub async fn memory(&self) -> Result<system::MemorySnapshot, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "memory").await?;
         let (pending_id, msg, parser) = system::memory(&mut inner.rpc)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "memory"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "memory", deadline).await
@@ -835,8 +886,8 @@ where
         &self,
         key: system::StatisticsKey,
     ) -> Result<system::StatisticsValue, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "statistics").await?;
         let (pending_id, msg, parser) = system::statistics(&mut inner.rpc, key)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "statistics"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "statistics", deadline).await
@@ -844,8 +895,8 @@ where
 
     /// Call `erlang:system_info(schedulers_online)`.
     pub async fn schedulers_online(&self) -> Result<u32, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "schedulers_online").await?;
         let (pending_id, msg, parser) = system::schedulers_online(&mut inner.rpc).map_err(|e| {
             map_session_error(SessionError::<A::Error>::Cluster(e), "schedulers_online")
         })?;
@@ -862,8 +913,8 @@ where
 
     /// Call `erlang:nodes/0`.
     pub async fn nodes(&self) -> Result<Vec<erly_symbols::NodeName>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "nodes").await?;
         let (pending_id, msg, parser) = system::nodes(&mut inner.rpc)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "nodes"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "nodes", deadline).await
@@ -874,8 +925,8 @@ where
         &self,
         filter: system::NodeFilter,
     ) -> Result<Vec<erly_symbols::NodeName>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "nodes_filtered").await?;
         let (pending_id, msg, parser) =
             system::nodes_filtered(&mut inner.rpc, filter).map_err(|e| {
                 map_session_error(SessionError::<A::Error>::Cluster(e), "nodes_filtered")
@@ -900,8 +951,8 @@ where
     pub async fn nodes_connected(
         &self,
     ) -> Result<Vec<erly_symbols::NodeName>, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "nodes_connected").await?;
         let (pending_id, msg, parser) = system::nodes_connected(&mut inner.rpc).map_err(|e| {
             map_session_error(SessionError::<A::Error>::Cluster(e), "nodes_connected")
         })?;
@@ -921,8 +972,8 @@ where
         &self,
         flag: system::SystemFlag,
     ) -> Result<system::SystemFlagPrevious, ClusterTokioClientError> {
-        let deadline = Instant::now() + self.timeout();
-        let mut inner = self.inner.lock().await;
+        let deadline = deadline_after(self.timeout());
+        let mut inner = self.lock_within(deadline, "system_flag").await?;
         let (pending_id, msg, parser) = system::system_flag(&mut inner.rpc, flag)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "system_flag"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "system_flag", deadline).await
@@ -1020,7 +1071,9 @@ fn observe_close_reason(events: &[DistEvent]) -> Option<NodeDownReason> {
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_test_support::otp_harness::mock_async::mock_rpc;
+    use dreamvm_test_support::otp_harness::mock_async::{
+        MockAsyncAdapter, mock_peer_info, mock_rpc,
+    };
 
     use super::*;
 
@@ -1035,5 +1088,83 @@ mod tests {
         }
 
         assert_eq!(rpc.debug_pending_variant(pending_id), None);
+    }
+
+    /// An unrepresentable absolute deadline (`Instant + Duration` overflow)
+    /// saturates at a far-future horizon instead of panicking inside the
+    /// call.
+    ///
+    /// The panic is not reachable through `set_timeout` (the client stores
+    /// nanos in a `u64`, capping the budget below `Instant`'s overflow
+    /// horizon on this platform), so this is a platform-portability guard
+    /// against the `deadline_after` helper, not a red-line regression test.
+    #[tokio::test]
+    async fn unrepresentable_timeout_saturates_instead_of_panicking() {
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![Term::Atom(Atom::known("peer@host"))]);
+        let mut live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        live.set_timeout(Duration::MAX);
+
+        let peer = live.probe().await.expect("saturated deadline still serves");
+        assert_eq!(peer.as_str(), "peer@host");
+    }
+
+    /// An already-expired budget (zero duration) refuses admission before
+    /// the wire send on the async drive path.
+    #[tokio::test]
+    async fn expired_budget_refuses_submission_before_send() {
+        let (adapter, sent) = MockAsyncAdapter::new(vec![]);
+        let mut live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        live.set_timeout(Duration::ZERO);
+
+        let err = live
+            .probe()
+            .await
+            .expect_err("zero budget must not be admitted");
+        assert!(
+            matches!(&err, ClusterTokioClientError::RpcTimeout { call } if *call == "probe"),
+            "got {err:?}"
+        );
+        assert!(
+            sent.lock().expect("sent lock").is_empty(),
+            "expired budget must not send"
+        );
+    }
+
+    /// Waiting on the inner mutex (held by a concurrent call) is part of
+    /// the caller's budget: acquisition bounded by the same deadline gives
+    /// up after it instead of queueing behind the holder.
+    #[tokio::test]
+    async fn lock_wait_shares_call_budget() {
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+        let mut live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        live.set_timeout(Duration::ZERO);
+        let live = std::sync::Arc::new(live);
+
+        // Hold the inner mutex from another task so the probe must queue.
+        let holder = {
+            let live = live.clone();
+            tokio::spawn(async move {
+                let _guard = live.inner.lock().await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(1), live.probe())
+            .await
+            .expect("probe must not wait on the mutex past its own budget")
+            .expect_err("expired budget must not be admitted");
+        assert!(
+            matches!(&err, ClusterTokioClientError::RpcTimeout { call } if *call == "probe"),
+            "got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "probe waited {:?} behind the mutex holder",
+            started.elapsed()
+        );
+
+        holder.abort();
     }
 }

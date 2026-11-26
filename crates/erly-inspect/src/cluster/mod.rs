@@ -188,6 +188,17 @@ use std::time::{Duration, Instant};
 
 pub use crate::deps::erly_rpc::Rpc;
 
+/// `Instant::now() + timeout` with saturation on overflow.
+///
+/// The naive `Instant + Duration` panics when the sum is unrepresentable,
+/// and the caller-supplied timeout has no upper bound (same shape as
+/// `erly_dist::blocking::internal::deadline_after`).
+fn deadline_after(timeout: Duration) -> Instant {
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(60 * 60 * 24 * 365 * 10))
+}
+
 /// Ergonomics layer that collapses the (build, send, poll, parse) dance
 /// into a single method call.
 ///
@@ -227,7 +238,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         parser: ReplyParser<T>,
         timeout: Duration,
     ) -> Result<T, SessionError<A::Error>> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         self.drive_with_deadline(pending_id, msg, parser, deadline)
     }
 
@@ -255,6 +266,13 @@ impl<'a, A: Adapter> Session<'a, A> {
             return Err(SessionError::NodeDown {
                 reason: Some(reason),
             });
+        }
+        // Refuse admission on an already-expired budget before the send:
+        // a shared deadline (e.g. `ets_first_keys`' probe + call) must not
+        // submit a leg the caller's budget can no longer cover.
+        if Instant::now() >= deadline {
+            self.rpc.cancel(pending_id);
+            return Err(SessionError::Timeout);
         }
         // Every terminal error below retires the correlation the `rpc.call`
         // registered (mirroring the once-closed short-circuit and the timeout
@@ -713,7 +731,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         // a fresh deadline per inner call lets the budget approach 2x what
         // the caller passed in. OTP's `rpc:block_call/4` applies a single
         // timeout to the whole operation.
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         self.probe_companion(companion_atom(), deadline)?;
         let (id, msg, parser) =
             ets::first_keys(self.rpc, table, max).map_err(SessionError::Cluster)?;
@@ -833,6 +851,20 @@ impl<'a, A: Adapter> Session<'a, A> {
         // Same correlation-retirement contract as `drive_with_deadline`:
         // every terminal error cancels the just-registered pending entry
         // before returning, because the `Rpc` is caller-owned.
+        // Once-closed preflight and expired-budget admission gate first,
+        // mirroring `drive_with_deadline`: a shared deadline (e.g.
+        // `ets_first_keys`) must not submit the probe leg when the caller's
+        // budget is already spent.
+        if let Some(reason) = self.rpc.close_reason().cloned() {
+            self.rpc.cancel(id);
+            return Err(SessionError::NodeDown {
+                reason: Some(reason),
+            });
+        }
+        if Instant::now() >= deadline {
+            self.rpc.cancel(id);
+            return Err(SessionError::Timeout);
+        }
         if let Err(e) = self.adapter.send(msg) {
             self.rpc.cancel(id);
             return Err(SessionError::Adapter(e));
@@ -938,14 +970,31 @@ impl<'a, A: Adapter> Session<'a, A> {
             args,
             label,
         } = env;
+        // The call's clock origin is method entry: compute the deadline
+        // before registering the correlation, so the time spent in initial
+        // submission comes out of the caller's budget rather than restarting
+        // it (same origin as `drive` / `drive_with_deadline`).
+        let deadline = deadline_after(timeout);
         let (id, msg) = self.rpc.call(module, function, args);
-        // Same correlation-retirement contract as `drive_with_deadline`.
+        // Same correlation-retirement contract as `drive_with_deadline`:
+        // the once-closed preflight and the expired-budget admission gate
+        // both cancel the just-registered entry before returning, because
+        // the `Rpc` is caller-owned.
+        if let Some(reason) = self.rpc.close_reason().cloned() {
+            self.rpc.cancel(id);
+            return Err(SessionError::NodeDown {
+                reason: Some(reason),
+            });
+        }
+        if Instant::now() >= deadline {
+            self.rpc.cancel(id);
+            return Err(SessionError::Timeout);
+        }
         if let Err(e) = self.adapter.send(msg) {
             self.rpc.cancel(id);
             return Err(SessionError::Adapter(e));
         }
 
-        let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
