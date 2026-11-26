@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use dreamvm_core_actor::io_port_driver::{PortDriver, SyncWriteOutcome};
@@ -67,6 +67,7 @@ struct Inner {
     queue: Vec<Option<Message>>,
     start: usize,
     stop: usize,
+    listener: Option<TcpListener>,
     client: Option<TcpStream>,
     closed: bool,
 }
@@ -201,13 +202,28 @@ impl Inner {
 
 struct Shared {
     inner: Mutex<Inner>,
+    stop_cv: Condvar,
     listen_port: u16,
     stopped: AtomicBool,
+    port_released: AtomicBool,
+}
+
+impl Shared {
+    fn release_port_once(&self) {
+        if !self.port_released.swap(true, Ordering::AcqRel) {
+            lock(ports_in_use()).remove(&self.listen_port);
+        }
+    }
 }
 
 /// The `trace_ip_drv` driver instance behind one port.
+///
+/// Dropping the driver shuts down its listener, releases its port reservation,
+/// and joins its background worker thread so failed port registration cannot
+/// leak worker custody.
 pub struct TraceIpDriver {
     shared: Arc<Shared>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// Why `trace_ip_drv` refused to start (`ERL_DRV_ERROR_GENERAL`, `einval` to the caller).
@@ -264,27 +280,61 @@ impl TraceIpDriver {
                 queue: (0..capacity).map(|_| None).collect(),
                 start: 0,
                 stop: 0,
+                listener: Some(listener),
                 client: None,
                 closed: false,
             }),
+            stop_cv: Condvar::new(),
             listen_port,
             stopped: AtomicBool::new(false),
+            port_released: AtomicBool::new(false),
         });
-        let worker = Arc::clone(&shared);
-        std::thread::Builder::new()
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
             .name("trace_ip_drv".to_owned())
-            .spawn(move || serve(&worker, &listener))
+            .spawn(move || serve(&worker_shared))
             .map_err(|_| {
-                lock(ports_in_use()).remove(&listen_port);
+                shared.release_port_once();
                 TraceIpStartError
             })?;
-        Ok(Self { shared })
+        Ok(Self {
+            shared,
+            worker: Mutex::new(Some(worker)),
+        })
     }
 
     /// The TCP port the driver listens on.
     #[must_use]
     pub fn listen_port(&self) -> u16 {
         self.shared.listen_port
+    }
+
+    fn shutdown(&self) {
+        {
+            let mut inner = lock(&self.shared.inner);
+            inner.closed = true;
+            inner.flags = 0;
+            inner.listener.take();
+            if let Some(client) = inner.client.take() {
+                let _ = client.shutdown(Shutdown::Both);
+            }
+            inner.clean_queue();
+        }
+        self.shared.stopped.store(true, Ordering::Release);
+        self.shared.stop_cv.notify_all();
+        self.shared.release_port_once();
+        let handle = lock(&self.worker).take();
+        if let Some(handle) = handle
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for TraceIpDriver {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -295,49 +345,56 @@ fn bind_listener(port: u16) -> std::io::Result<TcpListener> {
 
 /// Accepts the one client (extra connections are accepted and dropped), flushes the
 /// queue as the socket drains, and notices the client closing.
-fn serve(shared: &Shared, listener: &TcpListener) {
+fn serve(shared: &Shared) {
     let mut scratch = [0u8; 128];
     while !shared.stopped.load(Ordering::Acquire) {
+        let mut inner = lock(&shared.inner);
+        if inner.closed {
+            break;
+        }
+        if let Some(listener) = inner.listener.as_ref()
+            && let Ok((stream, _)) = listener.accept()
         {
-            let mut inner = lock(&shared.inner);
-            if inner.closed {
-                break;
-            }
-            if let Ok((stream, _)) = listener.accept() {
-                if inner.client.is_some() {
-                    drop(stream);
-                } else if stream.set_nonblocking(true).is_ok() {
-                    inner.client = Some(stream);
-                    inner.flags &= !FLAG_LISTEN_PORT;
-                    if inner.queue[inner.start].is_some() {
-                        inner.flush();
-                    }
-                }
-            }
             if inner.client.is_some() {
+                drop(stream);
+            } else if stream.set_nonblocking(true).is_ok() {
+                inner.client = Some(stream);
+                inner.flags &= !FLAG_LISTEN_PORT;
                 if inner.queue[inner.start].is_some() {
                     inner.flush();
                 }
-                let closed = match inner.client.as_mut().map(|c| c.read(&mut scratch)) {
-                    Some(Ok(0)) => true,
-                    Some(Err(e))
-                        if !matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        false
-                    }
-                    _ => false,
-                };
-                if closed {
-                    inner.close_client();
-                }
             }
         }
-        std::thread::sleep(POLL_INTERVAL);
+        if inner.client.is_some() {
+            if inner.queue[inner.start].is_some() {
+                inner.flush();
+            }
+            let closed = match inner.client.as_mut().map(|c| c.read(&mut scratch)) {
+                Some(Ok(0)) => true,
+                Some(Err(e))
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    false
+                }
+                _ => false,
+            };
+            if closed {
+                inner.close_client();
+            }
+        }
+        let (inner, _) = shared
+            .stop_cv
+            .wait_timeout_while(inner, POLL_INTERVAL, |i| !i.closed)
+            .unwrap_or_else(PoisonError::into_inner);
+        if inner.closed {
+            break;
+        }
     }
-    lock(ports_in_use()).remove(&shared.listen_port);
+    lock(&shared.inner).listener.take();
+    shared.release_port_once();
 }
 
 impl PortDriver for TraceIpDriver {
@@ -372,14 +429,7 @@ impl PortDriver for TraceIpDriver {
     }
 
     fn close(&self) {
-        let mut inner = lock(&self.shared.inner);
-        inner.closed = true;
-        inner.flags = 0;
-        if let Some(client) = inner.client.take() {
-            let _ = client.shutdown(Shutdown::Both);
-        }
-        inner.clean_queue();
-        self.shared.stopped.store(true, Ordering::Release);
+        self.shutdown();
     }
 }
 
@@ -416,6 +466,63 @@ mod tests {
     }
 
     #[test]
+    fn dropping_unpublished_driver_rolls_back_worker_and_port_reservation() {
+        let driver = TraceIpDriver::start("trace_ip_drv 0 4 2").expect("start");
+        let port = driver.listen_port();
+        let cmd = format!("trace_ip_drv {port} 4 2");
+        assert!(TraceIpDriver::start(&cmd).is_err());
+
+        // Drop without calling `close()`, as happens when port table registration fails.
+        drop(driver);
+
+        // Worker has stopped, listener is closed, and port reservation is free immediately.
+        let restarted = TraceIpDriver::start(&cmd).expect("rebind after drop rollback");
+        assert_eq!(restarted.listen_port(), port);
+        drop(restarted);
+    }
+
+    #[test]
+    fn failed_port_table_registration_rolls_back_trace_ip_driver() {
+        use crate::port::core_port_host::CorePortAtoms;
+        use dreamvm_core_actor::io_port_driver::{
+            DirectoryIoTrapHost, PortConfig, PortDriverKind, PortError, PortTable,
+        };
+        use dreamvm_core_actor::kernel::PidSlotDirectory;
+        use dreamvm_core_word::{AtomTable, RawWord};
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let port_atoms = CorePortAtoms::new(&atoms);
+        // Passing a non-PID owner forces `open_port` to fail before publishing the driver.
+        let table = PortTable::new(1, 1024, port_atoms.noproc, port_atoms.closed);
+        let host = DirectoryIoTrapHost::new(dir, port_atoms.as_port_atom_ids());
+        let driver = TraceIpDriver::start("trace_ip_drv 0 4 2").expect("start");
+        let port = driver.listen_port();
+        let cmd = format!("trace_ip_drv {port} 4 2");
+
+        let err = table
+            .open_port(
+                0,
+                RawWord::small(1),
+                PortDriverKind::Custom(Box::new(driver)),
+                PortConfig::default(),
+                &host,
+            )
+            .unwrap_err();
+        assert_eq!(err, PortError::BadArg);
+
+        // Dropping the rejected driver inside `open_port` must have rolled back the worker.
+        let restarted = TraceIpDriver::start(&cmd).expect("rebind after failed open_port");
+        assert_eq!(restarted.listen_port(), port);
+        drop(restarted);
+    }
+
+    #[test]
     fn queue_overflow_collapses_into_a_drop_frame() {
         let mut inner = Inner {
             flags: FLAG_FILL_ALWAYS | FLAG_LISTEN_PORT,
@@ -423,6 +530,7 @@ mod tests {
             queue: (0..4).map(|_| None).collect(),
             start: 0,
             stop: 0,
+            listener: None,
             client: None,
             closed: false,
         };
