@@ -1,8 +1,7 @@
 //! The typed inet socket-option model and its `Term` codec.
 
 use erly_etf::{
-    BigInt, Sign, Term, describe_term, expect_bool, expect_nonneg_integer, expect_tuple_ref,
-    term_to_i64,
+    BigInt, Sign, Term, describe_term, expect_bool, expect_tuple_ref, term_to_i64,
 };
 use erly_symbols::Atom;
 
@@ -504,15 +503,35 @@ fn decode_bool(option: &'static str, t: &Term) -> Result<bool, InetOptError> {
     expect_bool(t).map_err(|got| InetOptError::BadValue { option, got })
 }
 
-/// Decode a non-negative integer value into `u32`, surfacing an
-/// out-of-range value (beyond `u32::MAX`) as
-/// [`InetOptError::ValueOutOfRange`] rather than truncating.
+/// Classify an integer term, preserving its integer kind through range
+/// checks.
+///
+/// `None` means the term is not an integer at all -- a shape error for the
+/// caller's `BadValue`. Any integer, of any magnitude or sign, keeps the
+/// range classification: values outside `i64` clamp toward `i64::MAX` /
+/// `i64::MIN` for the diagnostic field, matching
+/// [`InetOptError::ValueOutOfRange`]'s documented clamping.
+fn integer_value(t: &Term) -> Option<i64> {
+    match t {
+        Term::SmallInteger(v) => Some(i64::from(*v)),
+        Term::Integer(v) => Some(i64::from(*v)),
+        Term::BigInt(_) => Some(match erly_etf::term_to_i64(t) {
+            Some(v) => v,
+            None => match t {
+                Term::BigInt(b) if b.sign == Sign::Negative => i64::MIN,
+                _ => i64::MAX,
+            },
+        }),
+        _ => None,
+    }
+}
+
+/// Decode an integer term into `u32`, surfacing any out-of-range integer as
+/// [`InetOptError::ValueOutOfRange`] rather than truncating or reporting a
+/// wrong value shape.
 fn decode_u32(option: &'static str, t: &Term) -> Result<u32, InetOptError> {
-    let v = expect_nonneg_integer(t).map_err(|got| InetOptError::BadValue { option, got })?;
-    u32::try_from(v).map_err(|_| InetOptError::ValueOutOfRange {
-        option,
-        value: i64::try_from(v).unwrap_or(i64::MAX),
-    })
+    let v = integer_value(t).ok_or_else(|| InetOptError::BadValue { option, got: describe_term(t) })?;
+    u32::try_from(v).map_err(|_| InetOptError::ValueOutOfRange { option, value: v })
 }
 
 fn decode_active(t: &Term) -> Result<Active, InetOptError> {
@@ -528,7 +547,7 @@ fn decode_active(t: &Term) -> Result<Active, InetOptError> {
         };
     }
     // Integer form: `{active, N}` with N in -32768..=32767.
-    let v = term_to_i64(t).ok_or_else(|| InetOptError::BadValue {
+    let v = integer_value(t).ok_or_else(|| InetOptError::BadValue {
         option: "active",
         got: describe_term(t),
     })?;
@@ -612,13 +631,13 @@ fn decode_send_timeout(t: &Term) -> Result<SendTimeout, InetOptError> {
             got: describe_term(t),
         });
     }
-    let v = expect_nonneg_integer(t).map_err(|got| InetOptError::BadValue {
+    let v = integer_value(t).ok_or_else(|| InetOptError::BadValue {
         option: "send_timeout",
-        got,
+        got: describe_term(t),
     })?;
     let ms = u32::try_from(v).map_err(|_| InetOptError::ValueOutOfRange {
         option: "send_timeout",
-        value: i64::try_from(v).unwrap_or(i64::MAX),
+        value: v,
     })?;
     Ok(SendTimeout::Millis(ms))
 }
@@ -632,13 +651,13 @@ fn decode_linger(t: &Term) -> Result<Linger, InetOptError> {
         option: "linger",
         got,
     })?;
-    let secs = expect_nonneg_integer(&elems[1]).map_err(|got| InetOptError::BadValue {
+    let secs = integer_value(&elems[1]).ok_or_else(|| InetOptError::BadValue {
         option: "linger",
-        got,
+        got: describe_term(&elems[1]),
     })?;
     let seconds = u32::try_from(secs).map_err(|_| InetOptError::ValueOutOfRange {
         option: "linger",
-        value: i64::try_from(secs).unwrap_or(i64::MAX),
+        value: secs,
     })?;
     Ok(Linger { on, seconds })
 }

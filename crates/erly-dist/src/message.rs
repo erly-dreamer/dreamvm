@@ -95,14 +95,42 @@ impl SpawnOptList {
     /// An option sequence whose list had a non-`nil` tail.
     ///
     /// A `Term::Nil` tail is not improper; passing one yields the same
-    /// value as [`SpawnOptList::proper`].
+    /// value as [`SpawnOptList::proper`]. A list-valued tail is not the
+    /// terminal value either: like the wire decoder
+    /// ([`Connection`](crate::Connection)), the constructor follows cons cells
+    /// and decodes their elements into the option sequence, so both paths
+    /// classify the same logical list identically and `improper_tail` only
+    /// ever holds a terminal non-list value.
     pub fn improper(options: Vec<SpawnOption>, tail: Term) -> Self {
-        if matches!(tail, Term::Nil) {
-            return SpawnOptList::proper(options);
+        // Move a non-list tail directly without cloning; for a `Term::List`,
+        // walk cons cells by reference and clone only the final non-`Nil` tail.
+        match tail {
+            Term::Nil => SpawnOptList::proper(options),
+            Term::List { .. } => Self::from_tail_ref(options, &tail),
+            other => SpawnOptList {
+                options,
+                improper_tail: Some(other),
+            },
         }
-        SpawnOptList {
-            options,
-            improper_tail: Some(tail),
+    }
+
+    /// Walk `cur` by reference, appending decoded options from any `Term::List`
+    /// cells and cloning only the final non-`Nil` tail.
+    pub(crate) fn from_tail_ref(mut options: Vec<SpawnOption>, mut cur: &Term) -> Self {
+        loop {
+            match cur {
+                Term::Nil => return SpawnOptList::proper(options),
+                Term::List { elements, tail: next } => {
+                    options.extend(elements.iter().map(decode_one_spawn_opt));
+                    cur = next.as_ref();
+                }
+                other => {
+                    return SpawnOptList {
+                        options,
+                        improper_tail: Some(other.clone()),
+                    };
+                }
+            }
         }
     }
 
@@ -166,6 +194,37 @@ impl From<Vec<SpawnOption>> for SpawnOptList {
     }
 }
 
+/// Decode one wire term into a modelled option, or preserve it verbatim as
+/// [`SpawnOption::Other`].
+///
+/// Mirrors `erts_parse_spawn_opts`' element shapes (`erts/emulator/beam/
+/// erl_process.c:12222`): bare `link` / `monitor` atoms, `{priority, Atom}`,
+/// and the plain-integer `{max_heap_size, N}` form. Everything else --
+/// including modelled keys with unmodelled value shapes -- stays `Other`
+/// for round-trip; decoding an element never fails.
+pub(crate) fn decode_one_spawn_opt(term: &Term) -> SpawnOption {
+    match term {
+        Term::Atom(a) if a.as_bytes() == b"link" => SpawnOption::Link,
+        Term::Atom(a) if a.as_bytes() == b"monitor" => SpawnOption::Monitor,
+        Term::Tuple(elems) if elems.len() == 2 => match (&elems[0], &elems[1]) {
+            (Term::Atom(key), Term::Atom(p)) if key.as_bytes() == b"priority" => {
+                SpawnOption::Priority(p.clone())
+            }
+            (Term::Atom(key), value) if key.as_bytes() == b"max_heap_size" => {
+                // OTP also accepts the map form here (`erts_max_heap_size`,
+                // `erl_gc.c:3794`), which this variant does not model; that
+                // and any other value shape falls through to `Other`.
+                match erly_etf::term_to_u64(value) {
+                    Some(n) => SpawnOption::MaxHeapSize(n),
+                    None => SpawnOption::Other(term.clone()),
+                }
+            }
+            _ => SpawnOption::Other(term.clone()),
+        },
+        _ => SpawnOption::Other(term.clone()),
+    }
+}
+
 /// Flags carried in a `SPAWN_REPLY` / `SPAWN_REPLY_TT` control tuple.
 ///
 /// Bits 0 and 1 are named (`link_setup`, `monitor_setup`) per
@@ -195,8 +254,46 @@ impl SpawnReplyFlags {
     }
 
     /// Encode back to a u64.
+    ///
+    /// The named bits always serialize from the Booleans: `reserved`'s low
+    /// two bits are masked off, so a value built by field construction with
+    /// dirty low bits cannot turn them into `link_setup` / `monitor_setup`
+    /// wire bits. Bits 2+ round-trip unchanged.
     pub fn to_raw(self) -> u64 {
-        self.reserved | (self.link_setup as u64) | ((self.monitor_setup as u64) << 1)
+        (self.reserved & !0x3) | (self.link_setup as u64) | ((self.monitor_setup as u64) << 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_raw_serializes_named_bits_from_the_booleans_only() {
+        let flags = SpawnReplyFlags {
+            link_setup: true,
+            monitor_setup: false,
+            reserved: 0x3,
+        };
+        let raw = flags.to_raw();
+        assert_eq!(raw & 0x1, 1, "the link bit comes from the Boolean");
+        assert_eq!(raw & 0x2, 0, "the monitor bit comes from the Boolean");
+        assert_eq!(raw & !0x3, 0, "dirty reserved low bits must not leak");
+        assert_eq!(
+            SpawnReplyFlags::from_raw(raw).reserved,
+            0,
+            "serialization renormalizes the reserved field"
+        );
+    }
+
+    #[test]
+    fn to_raw_roundtrips_high_reserved_bits() {
+        let flags = SpawnReplyFlags {
+            link_setup: false,
+            monitor_setup: true,
+            reserved: 1 << 40,
+        };
+        assert_eq!(SpawnReplyFlags::from_raw(flags.to_raw()), flags);
     }
 }
 
@@ -495,6 +592,8 @@ pub enum DistMessage {
 
     /// Acknowledge the OTP-23 unlink protocol. Op 36.
     ///
+    /// Like [`DistMessage::UnlinkId`], requires `DFLAG_UNLINK_ID` to be
+    /// negotiated.
     /// Wire shape: `{36, Id, FromPid, ToPid}` (4-tuple).
     /// Reference: `erl_dist_protocol.md` `UNLINK_ID_ACK`.
     UnlinkIdAck {
@@ -639,6 +738,14 @@ impl DistMessage {
             DistMessage::PayloadExit { .. }
             | DistMessage::PayloadExit2 { .. }
             | DistMessage::PayloadMonitorPExit { .. } => Some(DFlag::ExitPayload),
+            // Both OTP-23 unlink operations require the negotiated unlink
+            // sequence capability: the handshake lists `DFLAG_UNLINK_ID`
+            // among its mandatory peer flags, and a connection established
+            // from externally negotiated flags without the bit must refuse
+            // these encodes the same way.
+            DistMessage::UnlinkId { .. } | DistMessage::UnlinkIdAck { .. } => {
+                Some(DFlag::UnlinkId)
+            }
             _ => None,
         }
     }

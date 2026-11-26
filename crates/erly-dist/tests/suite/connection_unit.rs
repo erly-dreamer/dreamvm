@@ -3452,13 +3452,93 @@ fn alias_send_encode_rejected_without_dflag_alias() {
     }
 }
 
+/// UnlinkId encode is rejected when DFLAG_UNLINK_ID is not negotiated.
+///
+/// The handshake lists DFLAG_UNLINK_ID among its mandatory peer flags, but
+/// a connection established from externally negotiated flags can lack it;
+/// op 35 to such a peer is an unrecognized opcode and would tear the
+/// connection down.
+///
+/// Fail-when-reverted: if required_dflag() returns None for UnlinkId,
+/// send() does not return Err here.
+#[test]
+fn unlink_id_encode_rejected_without_dflag_unlink_id() {
+    use erly_dist::DFlag;
+    // DFLAG_UNLINK_ID is handshake-mandatory, so the externally negotiated
+    // constructor is the realistic way a connection can lack it.
+    let mut conn = Connection::establish(DFlags::default().clear(DFlag::UnlinkId), 1, 2);
+    assert!(!conn.negotiated_flags().contains(DFlag::UnlinkId));
+
+    let from = make_pid("a@localhost", 1, 0, 1);
+    let to = make_pid("b@localhost", 2, 0, 1);
+    let msg = DistMessage::UnlinkId {
+        id: 1,
+        from,
+        to,
+    };
+    let result = conn.send(msg);
+    match result {
+        Err(DistError::FeatureNotNegotiated {
+            flag: DFlag::UnlinkId,
+        }) => { /* expected */ }
+        other => panic!("expected FeatureNotNegotiated(UnlinkId); got {other:?}"),
+    }
+}
+
+/// UnlinkIdAck carries the same capability requirement as UnlinkId.
+#[test]
+fn unlink_id_ack_encode_rejected_without_dflag_unlink_id() {
+    use erly_dist::DFlag;
+    let mut conn = Connection::establish(DFlags::default().clear(DFlag::UnlinkId), 1, 2);
+    assert!(!conn.negotiated_flags().contains(DFlag::UnlinkId));
+
+    let from = make_pid("a@localhost", 1, 0, 1);
+    let to = make_pid("b@localhost", 2, 0, 1);
+    let msg = DistMessage::UnlinkIdAck {
+        id: 1,
+        from,
+        to,
+    };
+    let result = conn.send(msg);
+    match result {
+        Err(DistError::FeatureNotNegotiated {
+            flag: DFlag::UnlinkId,
+        }) => { /* expected */ }
+        other => panic!("expected FeatureNotNegotiated(UnlinkId); got {other:?}"),
+    }
+}
+
+/// With DFLAG_UNLINK_ID negotiated, both unlink operations encode normally.
+#[test]
+fn unlink_messages_encode_when_dflag_unlink_id_negotiated() {
+    use erly_dist::DFlag;
+
+    let flags = DFlags::default().set(DFlag::UnlinkId);
+    let mut conn = Connection::establish(flags, 1, 2);
+    assert!(conn.negotiated_flags().contains(DFlag::UnlinkId));
+
+    let from = make_pid("a@localhost", 1, 0, 1);
+    let to = make_pid("b@localhost", 2, 0, 1);
+    conn.send(DistMessage::UnlinkId {
+        id: 1,
+        from: from.clone(),
+        to: to.clone(),
+    })
+    .expect("UnlinkId encodes with the flag negotiated");
+    conn.send(DistMessage::UnlinkIdAck {
+        id: 1,
+        from,
+        to,
+    })
+    .expect("UnlinkIdAck encodes with the flag negotiated");
+}
+
 /// Native-record payloads are rejected when DFLAG_NATIVE_RECORDS is absent.
 ///
 /// OTP has no downgrade shape for `RECORD_EXT`; sending one without the
 /// negotiated capability would hand the peer an unknown ETF tag.
 #[test]
-fn native_record_payload_rejected_without_dflag_native_records() {
-    use erly_dist::DFlag;
+fn native_record_payload_rejected_without_dflag_native_records() {    use erly_dist::DFlag;
     let mut conn = make_connection_without_flag(DFlag::NativeRecords);
     assert!(!conn.negotiated_flags().contains(DFlag::NativeRecords));
 
@@ -3977,6 +4057,44 @@ fn spawn_opts_nil_tail_normalises_to_proper() {
     let opts = SpawnOptList::improper(vec![SpawnOption::Link], Term::Nil);
     assert!(opts.is_proper());
     assert_eq!(opts.options(), Ok(&[SpawnOption::Link][..]));
+}
+
+/// The constructor and the wire decoder classify a list-valued tail the
+/// same way: `[link | [monitor]]` is the proper list `[link, monitor]`,
+/// not a list improper at a nested list term.
+#[test]
+fn spawn_opt_list_constructor_agrees_with_the_wire_decoder_on_list_tails() {
+    let tail = Term::List {
+        elements: vec![Term::Atom(Atom::known("monitor"))],
+        tail: Box::new(Term::Nil),
+    };
+    let opts = SpawnOptList::improper(vec![SpawnOption::Link], tail);
+    assert!(opts.is_proper());
+    assert_eq!(
+        opts.options(),
+        Ok(&[SpawnOption::Link, SpawnOption::Monitor][..])
+    );
+}
+
+/// A tail that ends in a non-list value after nested list cells is one
+/// improper list whose tail is that terminal value, matching the decoder's
+/// cons walk.
+#[test]
+fn spawn_opt_list_constructor_walks_to_the_terminal_tail() {
+    let tail = Term::List {
+        elements: vec![Term::Atom(Atom::known("monitor"))],
+        tail: Box::new(Term::List {
+            elements: vec![Term::Tuple(vec![
+                Term::Atom(Atom::known("priority")),
+                Term::Atom(Atom::known("max")),
+            ])],
+            tail: Box::new(Term::SmallInteger(7)),
+        }),
+    };
+    let opts = SpawnOptList::improper(vec![SpawnOption::Link], tail);
+    assert!(!opts.is_proper());
+    assert_eq!(opts.options(), Err(&Term::SmallInteger(7)));
+    assert_eq!(opts.improper_tail(), Some(&Term::SmallInteger(7)));
 }
 
 /// SpawnReply with malformed Result (neither Pid nor Atom) -> BadFrame.

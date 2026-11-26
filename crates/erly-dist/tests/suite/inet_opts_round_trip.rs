@@ -334,3 +334,99 @@ fn empty_list_encodes_to_nil_and_round_trips() {
     assert_eq!(opts_to_term(&opts), Term::Nil);
     assert_eq!(opts_from_term(&Term::Nil), Ok(opts));
 }
+
+// ---------------------------------------------------------------------------
+// Integer-kind preservation: an integer of any magnitude keeps the range
+// classification; only a non-integer term is a shape error
+// ---------------------------------------------------------------------------
+
+/// A positive bigint whose magnitude exceeds `u64` (SMALL_BIG_EXT shape).
+fn bigint_beyond_u64() -> Term {
+    use erly_etf::{BigInt, Sign};
+    Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0xFF; 9],
+    })
+}
+
+#[test]
+fn buffer_integer_beyond_u64_reports_range_not_shape() {
+    let term = opt_tuple("buffer", bigint_beyond_u64());
+    assert_eq!(
+        InetOpt::from_term(&term),
+        Err(InetOptError::ValueOutOfRange {
+            option: "buffer",
+            value: i64::MAX,
+        })
+    );
+}
+
+#[test]
+fn active_integer_beyond_i64_reports_range_not_shape() {
+    let term = opt_tuple("active", bigint_beyond_u64());
+    assert_eq!(
+        InetOpt::from_term(&term),
+        Err(InetOptError::ValueOutOfRange {
+            option: "active",
+            value: i64::MAX,
+        })
+    );
+}
+
+#[test]
+fn send_timeout_integer_beyond_u64_reports_range_not_shape() {
+    let term = opt_tuple("send_timeout", bigint_beyond_u64());
+    assert_eq!(
+        InetOpt::from_term(&term),
+        Err(InetOptError::ValueOutOfRange {
+            option: "send_timeout",
+            value: i64::MAX,
+        })
+    );
+}
+
+#[test]
+fn linger_seconds_beyond_u32_reports_range_not_shape() {
+    use erly_etf::{BigInt, Sign};
+    let term = opt_tuple(
+        "linger",
+        Term::Tuple(vec![
+            atom("true"),
+            Term::BigInt(BigInt {
+                sign: Sign::Positive,
+                digits: vec![0xFF; 9],
+            }),
+        ]),
+    );
+    assert_eq!(
+        InetOpt::from_term(&term),
+        Err(InetOptError::ValueOutOfRange {
+            option: "linger",
+            value: i64::MAX,
+        })
+    );
+}
+
+#[test]
+fn negative_integer_is_a_range_failure_not_a_shape_failure() {
+    let term = opt_tuple("buffer", Term::Integer(-1));
+    assert_eq!(
+        InetOpt::from_term(&term),
+        Err(InetOptError::ValueOutOfRange {
+            option: "buffer",
+            value: -1,
+        })
+    );
+}
+
+#[test]
+fn non_integer_value_is_still_a_shape_failure() {
+    let term = opt_tuple("buffer", atom("lots"));
+    assert!(matches!(
+        InetOpt::from_term(&term),
+        Err(InetOptError::BadValue {
+            option: "buffer",
+            ..
+        })
+    ));
+}

@@ -2782,46 +2782,7 @@ fn extract_mfa(term: &Term) -> Result<(Atom, Atom, u32), DistError> {
 /// invalid_message` guard is unreachable. Failing the decode here would kill
 /// a connection OTP keeps alive.
 fn decode_spawn_opts(term: &Term) -> SpawnOptList {
-    let mut options = Vec::new();
-    let mut tail = term;
-    loop {
-        match tail {
-            Term::Nil => return SpawnOptList::proper(options),
-            Term::List {
-                elements,
-                tail: next,
-            } => {
-                options.extend(elements.iter().map(decode_one_spawn_opt));
-                tail = next.as_ref();
-            }
-            // OTP follows each cons tail. Only the final non-list value makes
-            // the option list improper; preserve it for the caller's badopt.
-            other => return SpawnOptList::improper(options, other.clone()),
-        }
-    }
-}
-
-fn decode_one_spawn_opt(term: &Term) -> SpawnOption {
-    match term {
-        Term::Atom(a) if a.as_bytes() == b"link" => SpawnOption::Link,
-        Term::Atom(a) if a.as_bytes() == b"monitor" => SpawnOption::Monitor,
-        Term::Tuple(elems) if elems.len() == 2 => match (&elems[0], &elems[1]) {
-            (Term::Atom(key), Term::Atom(p)) if key.as_bytes() == b"priority" => {
-                SpawnOption::Priority(p.clone())
-            }
-            (Term::Atom(key), value) if key.as_bytes() == b"max_heap_size" => {
-                // OTP also accepts the map form here (`erts_max_heap_size`,
-                // `erl_gc.c:3794`), which this variant does not model; that
-                // and any other value shape falls through to `Other`.
-                match extract_u64(value) {
-                    Ok(n) => SpawnOption::MaxHeapSize(n),
-                    Err(_) => SpawnOption::Other(term.clone()),
-                }
-            }
-            _ => SpawnOption::Other(term.clone()),
-        },
-        _ => SpawnOption::Other(term.clone()),
-    }
+    SpawnOptList::from_tail_ref(Vec::new(), term)
 }
 
 /// Encode a `SpawnOptList` back into the ETF term the decoder saw.
