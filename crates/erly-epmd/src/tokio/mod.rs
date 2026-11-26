@@ -45,7 +45,7 @@
 //! ([`NamesResponse`], [`PortResponse`], an [`EpmdRegistration`] handle)
 //! rather than raw bytes.
 //!
-//! If you need blocking I/O, use [`crate::blocking`] (`feature =
+//! If you need blocking I/O, use `erly_epmd::blocking` (`feature =
 //! "blocking"`). If you want to drive the wire shapes yourself over a
 //! custom transport, use the [`crate`] codec directly.
 //!
@@ -70,7 +70,7 @@
 //!
 //! - [`crate`] - the sans-io codec this module drives. Use it directly if
 //!   you own the transport.
-//! - [`crate::blocking`] (`feature = "blocking"`) - blocking sibling with
+//! - `erly_epmd::blocking` (`feature = "blocking"`) - blocking sibling with
 //!   the same transactions over `std::net`.
 //!
 //! ## Runtime stance

@@ -1,5 +1,6 @@
+//! Grain activation, replay and WAL-store recovery through a host.
+
 #![cfg(feature = "grains")]
-#![allow(missing_docs)]
 
 use std::sync::Arc;
 use std::time::Duration;

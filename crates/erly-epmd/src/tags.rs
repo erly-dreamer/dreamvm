@@ -2,7 +2,7 @@
 //!
 //! Single source of truth for the EPMD request and response tag bytes,
 //! shared by the client encoders/decoders and the daemon state machine
-//! ([`crate::host`], which decodes the requests this crate's client
+//! (`erly_epmd::host`, which decodes the requests this crate's client
 //! encodes, and encodes the responses this crate's client decodes).
 //!
 //! Values from `erts/epmd/src/epmd.h:28-38`.
