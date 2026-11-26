@@ -45,7 +45,10 @@ pub mod core_code {
 #[doc(hidden)]
 pub mod resources {
     pub use dreamvm_core_heap::cold_resources::ResourceLayoutMeta;
-    pub use dreamvm_resources::{LayoutHasher, NativeResourceDeclaration};
+    pub use dreamvm_resources::{
+        LayoutHasher, NativeModuleInitDeclaration, NativeNifScheduleDeclaration,
+        NativeResourceDeclaration,
+    };
 }
 
 /// Dev-reload cross-`cdylib` reborrow helper re-exported for `#[rustler::resource_impl]`.

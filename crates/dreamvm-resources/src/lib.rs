@@ -74,8 +74,9 @@ pub use native_panic::{
 };
 #[doc(hidden)]
 pub use native_registration::{
-    MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION, NativeResourceDeclaration,
-    NativeResourceRegistration, NativeResourceRegistrationError,
+    MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION, NativeModuleInitDeclaration,
+    NativeNifScheduleDeclaration, NativeResourceDeclaration, NativeResourceRegistration,
+    NativeResourceRegistrationError,
 };
 #[doc(hidden)]
 pub use nif_resource::{

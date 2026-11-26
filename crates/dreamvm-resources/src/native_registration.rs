@@ -128,6 +128,38 @@ pub struct NativeResourceDeclaration {
 
 inventory::collect!(NativeResourceDeclaration);
 
+/// Link-time module-init compatibility metadata emitted by `rustler::init!`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct NativeModuleInitDeclaration {
+    /// BEAM module bound by `rustler::init!`.
+    pub module: &'static str,
+    /// Linked Rust crate that submitted the declaration.
+    pub native_impl: &'static str,
+    /// Whether `rustler::init!` declared an explicit `load = ...` callback.
+    pub load_callback: bool,
+}
+
+inventory::collect!(NativeModuleInitDeclaration);
+
+/// Link-time NIF scheduling metadata emitted by `#[rustler::nif]`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct NativeNifScheduleDeclaration {
+    /// BEAM module name.
+    pub module: &'static str,
+    /// BEAM function name.
+    pub function: &'static str,
+    /// BEAM arity.
+    pub arity: u32,
+    /// Linked Rust crate that submitted the declaration.
+    pub native_impl: &'static str,
+    /// Declared scheduling class (`"normal"`, `"dirty_cpu"`, or `"dirty_io"`).
+    pub schedule: &'static str,
+}
+
+inventory::collect!(NativeNifScheduleDeclaration);
+
 /// A Rustler resource-registration failure that aborts a load transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeResourceRegistrationError {

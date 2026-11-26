@@ -616,10 +616,10 @@ fn lower_core_nif_call(
         })
         .collect();
     let visibility = &user_fn.vis;
-    let scheduler = match schedule {
-        RustlerSchedule::Normal => quote! { Normal },
-        RustlerSchedule::DirtyCpu => quote! { DirtyCpu },
-        RustlerSchedule::DirtyIo => quote! { DirtyIo },
+    let (scheduler, schedule_str) = match schedule {
+        RustlerSchedule::Normal => (quote! { Normal }, "normal"),
+        RustlerSchedule::DirtyCpu => (quote! { DirtyCpu }, "dirty_cpu"),
+        RustlerSchedule::DirtyIo => (quote! { DirtyIo }, "dirty_io"),
     };
     let arity_u32 = arity as u32;
     Ok(quote! {
@@ -652,6 +652,16 @@ fn lower_core_nif_call(
                 function: #exported_name,
                 arity: #arity_u32,
                 native_impl: env!("CARGO_PKG_NAME"),
+            }
+        }
+        #(#callback_attrs)*
+        ::rustler::__private::inventory::submit! {
+            ::rustler::__private::resources::NativeNifScheduleDeclaration {
+                module: crate::#module_const,
+                function: #exported_name,
+                arity: #arity_u32,
+                native_impl: env!("CARGO_PKG_NAME"),
+                schedule: #schedule_str,
             }
         }
         #(#callback_attrs)*
@@ -947,7 +957,7 @@ pub fn init(input: TokenStream) -> TokenStream {
         load,
     } = parse_macro_input!(input as InitArgs);
     let module_const = syn::Ident::new(MODULE_CONST, proc_macro2::Span::call_site());
-    let (load_thunk, core_load_opt) = match load {
+    let (load_thunk, core_load_opt, has_load_callback) = match load {
         Some(load) => (
             quote! {
                 #[doc(hidden)]
@@ -960,8 +970,9 @@ pub fn init(input: TokenStream) -> TokenStream {
                 }
             },
             quote! { ::core::option::Option::Some(__dream_rustler_core_load) },
+            true,
         ),
-        None => (quote!(), quote! { ::core::option::Option::None }),
+        None => (quote!(), quote! { ::core::option::Option::None }, false),
     };
     quote! {
         #deprecated_function_list_warning
@@ -980,6 +991,14 @@ pub fn init(input: TokenStream) -> TokenStream {
                 module: #module,
                 native_impl: env!("CARGO_PKG_NAME"),
                 load: #core_load_opt,
+            }
+        }
+
+        ::rustler::__private::inventory::submit! {
+            ::rustler::__private::resources::NativeModuleInitDeclaration {
+                module: #module,
+                native_impl: env!("CARGO_PKG_NAME"),
+                load_callback: #has_load_callback,
             }
         }
 

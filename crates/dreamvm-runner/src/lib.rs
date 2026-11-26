@@ -174,6 +174,11 @@ pub(crate) mod release_layout;
 mod result_format;
 #[cfg(feature = "beam-std")]
 mod rustler_compatibility;
+#[cfg(all(test, feature = "beam-std"))]
+rustler::init!(
+    "Elixir.RunnerMacroProbeWithLoad",
+    load = rustler_compatibility::tests::macro_probe_load
+);
 
 #[cfg(feature = "beam-std")]
 pub use core_engine::DevModeHooks;

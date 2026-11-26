@@ -56,6 +56,16 @@ fn rustler_entries() -> Result<Vec<RustlerCostEntry>, String> {
             .into_iter()
             .map(|entry| (entry.native_impl, entry.module))
             .collect();
+    let schedule_by_mfa: BTreeMap<(&'static str, &'static str, &'static str, u32), &'static str> =
+        inventory::iter::<dreamvm_resources::NativeNifScheduleDeclaration>
+            .into_iter()
+            .map(|entry| {
+                (
+                    (entry.native_impl, entry.module, entry.function, entry.arity),
+                    entry.schedule,
+                )
+            })
+            .collect();
 
     let mut raw: Vec<&'static dreamvm_core_bif::CoreBifRegistration> =
         inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
@@ -113,6 +123,10 @@ fn rustler_entries() -> Result<Vec<RustlerCostEntry>, String> {
             reg.origin,
         ))
         .expect("rustler compatibility identity serialization is infallible");
+        let schedule = schedule_by_mfa
+            .get(&(reg.native_impl, reg.module, reg.function, reg.arity))
+            .copied()
+            .unwrap_or("normal");
         entries.push(RustlerCostEntry {
             identity,
             pole,
@@ -126,7 +140,7 @@ fn rustler_entries() -> Result<Vec<RustlerCostEntry>, String> {
             evaluated_shape: "constant",
             evaluated_constant: Some(1),
             cost_origin: "explicit",
-            schedule: "normal",
+            schedule,
             charge_owner: "descriptor",
             disposition: "rustler-report-only",
             disposition_reason: "the compatibility baseline is not author cost evidence",
@@ -250,14 +264,36 @@ pub(crate) fn write_report(json: bool) -> Result<(), String> {
 }
 
 fn collect_report() -> Result<Report, String> {
+    let load_callbacks: BTreeMap<(&'static str, &'static str), bool> =
+        inventory::iter::<dreamvm_resources::NativeModuleInitDeclaration>
+            .into_iter()
+            .map(|entry| ((entry.native_impl, entry.module), entry.load_callback))
+            .collect();
+
     let modules = inventory::iter::<dreamvm_core_code::nif_interception::ModuleNifInterception>
         .into_iter()
         .map(|entry| LinkedModule {
             module: entry.module,
             native_impl: entry.native_impl,
-            load_callback: false,
+            load_callback: load_callbacks
+                .get(&(entry.native_impl, entry.module))
+                .copied()
+                .unwrap_or(false),
             owner_provenance: entry.verified_against.provenance,
             owner_version: entry.verified_against.version,
+        })
+        .collect();
+
+    let resources = inventory::iter::<dreamvm_resources::NativeResourceDeclaration>
+        .into_iter()
+        .map(|entry| LinkedResource {
+            module: entry.module,
+            native_impl: entry.native_impl,
+            registered_name: entry.registration.name(),
+            rust_type: entry.registration.type_name(),
+            custom_destructor: entry.registration.has_custom_destructor(),
+            ordinary_drop: entry.registration.needs_drop(),
+            down_callback: entry.registration.has_down_callback(),
         })
         .collect();
 
@@ -266,7 +302,7 @@ fn collect_report() -> Result<Report, String> {
         dreamvm_resources::build_info(),
         modules,
         rustler_entries()?,
-        Vec::new(),
+        resources,
     )
 }
 
@@ -620,11 +656,14 @@ fn render_human(report: &Report) -> String {
         ));
         for module in &krate.modules {
             lines.push(format!(
-                "  {}: {} NIF(s), {} resource(s), init={}",
+                "  {}: {} NIF(s), {} resource(s), load_callback={}",
                 module.module,
                 module.nifs.len(),
                 module.resources.len(),
-                module.interception.is_some()
+                module
+                    .interception
+                    .as_ref()
+                    .is_some_and(|interception| interception.load_callback)
             ));
             for nif in &module.nifs {
                 let fixed = nif
@@ -674,7 +713,7 @@ fn render_human(report: &Report) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn executable() -> ExecutableSubject {
@@ -708,9 +747,6 @@ mod tests {
         }
     }
 
-    // Exercises `collect_from` projection directly with synthetic `load_callback`
-    // and resource inputs; `collect_report` currently supplies `load_callback: false`
-    // and an empty resource list (`static-inventory-only`).
     #[test]
     fn synthetic_inventory_is_grouped_sorted_and_honest() {
         let build = dreamvm_resources::BuildInfo {
@@ -728,13 +764,22 @@ mod tests {
                 rustler_shim: true,
             }],
         };
-        let modules = vec![LinkedModule {
-            module: "Elixir.Demo.Native",
-            native_impl: "demo-native",
-            load_callback: true,
-            owner_provenance: "demo-native 0.1.0",
-            owner_version: "0.1.0",
-        }];
+        let modules = vec![
+            LinkedModule {
+                module: "Elixir.Demo.Native",
+                native_impl: "demo-native",
+                load_callback: true,
+                owner_provenance: "demo-native 0.1.0",
+                owner_version: "0.1.0",
+            },
+            LinkedModule {
+                module: "Elixir.Demo.NoLoad",
+                native_impl: "demo-native",
+                load_callback: false,
+                owner_provenance: "demo-native 0.1.0",
+                owner_version: "0.1.0",
+            },
+        ];
         let resources = vec![LinkedResource {
             module: "Elixir.Demo.Native",
             native_impl: "demo-native",
@@ -763,12 +808,20 @@ mod tests {
         assert_eq!(krate.native_impl, "demo-native");
         assert!(krate.manifest.as_ref().unwrap().rustler_shim);
         assert!(krate.linked_rustler_surface);
+        assert_eq!(krate.modules.len(), 2);
         assert_eq!(
             krate.modules[0]
                 .interception
                 .as_ref()
                 .map(|interception| interception.load_callback),
             Some(true)
+        );
+        assert_eq!(
+            krate.modules[1]
+                .interception
+                .as_ref()
+                .map(|interception| interception.load_callback),
+            Some(false)
         );
         assert_eq!(krate.modules[0].nifs[0].function, "a");
         assert_eq!(krate.modules[0].nifs[0].disposition, "rustler-report-only");
@@ -783,6 +836,12 @@ mod tests {
         );
 
         let human = render_human(&report);
+        assert!(
+            human.contains("  Elixir.Demo.Native: 2 NIF(s), 1 resource(s), load_callback=true")
+        );
+        assert!(
+            human.contains("  Elixir.Demo.NoLoad: 0 NIF(s), 0 resource(s), load_callback=false")
+        );
         assert!(human.contains(
             "resource Elixir.Demo.Buffer (demo::Buffer) ordinary_drop=true \
              custom_destructor=true down_callback=true"
@@ -852,5 +911,112 @@ mod tests {
                 item.id
             );
         }
+    }
+
+    pub(crate) fn macro_probe_load(_env: rustler::Env<'_>, _info: rustler::Term<'_>) -> bool {
+        true
+    }
+
+    struct MacroProbeResource {
+        _owned: String,
+    }
+
+    #[rustler::resource_impl(name = "Elixir.RunnerMacroProbeWithLoad.Resource")]
+    impl rustler::Resource for MacroProbeResource {
+        fn destructor(self, _env: rustler::Env<'_>) {}
+
+        fn down<'a>(
+            &'a self,
+            _env: rustler::Env<'a>,
+            _pid: rustler::LocalPid,
+            _monitor: rustler::Monitor,
+        ) {
+        }
+    }
+
+    #[rustler::nif]
+    fn normal_op() -> i64 {
+        1
+    }
+
+    #[rustler::nif(schedule = "DirtyCpu")]
+    fn cpu_op(value: i64) -> i64 {
+        value
+    }
+
+    #[rustler::nif(schedule = "DirtyIo")]
+    fn io_op(left: i64, right: i64) -> i64 {
+        left + right
+    }
+
+    mod macro_probe_without_load {
+        rustler::init!("Elixir.RunnerMacroProbeNoLoad");
+    }
+
+    #[test]
+    fn collect_report_reads_linked_schedules_load_callbacks_and_resources() {
+        let report = collect_report().expect("collect linked report");
+        let krate = report
+            .crates
+            .iter()
+            .find(|c| c.native_impl == "dreamvm-runner")
+            .expect("macro probe crate present in linked report");
+        let with_load = krate
+            .modules
+            .iter()
+            .find(|m| m.module == "Elixir.RunnerMacroProbeWithLoad")
+            .expect("module with load callback present");
+        assert_eq!(
+            with_load.interception.as_ref().map(|i| i.load_callback),
+            Some(true)
+        );
+        let schedules: BTreeMap<(&str, u32), &str> = with_load
+            .nifs
+            .iter()
+            .map(|n| ((n.function, n.arity), n.schedule))
+            .collect();
+        assert_eq!(schedules.get(&("normal_op", 0)), Some(&"normal"));
+        assert_eq!(schedules.get(&("cpu_op", 1)), Some(&"dirty_cpu"));
+        assert_eq!(schedules.get(&("io_op", 2)), Some(&"dirty_io"));
+
+        assert_eq!(with_load.resources.len(), 1);
+        let res = &with_load.resources[0];
+        assert_eq!(
+            res.registered_name,
+            "Elixir.RunnerMacroProbeWithLoad.Resource"
+        );
+        assert!(res.rust_type.ends_with("MacroProbeResource"));
+        assert!(res.ordinary_drop);
+        assert!(res.custom_destructor);
+        assert!(res.down_callback);
+
+        let without_load = krate
+            .modules
+            .iter()
+            .find(|m| m.module == "Elixir.RunnerMacroProbeNoLoad")
+            .expect("module without load callback present");
+        assert_eq!(
+            without_load.interception.as_ref().map(|i| i.load_callback),
+            Some(false)
+        );
+        assert!(without_load.nifs.is_empty());
+        assert!(without_load.resources.is_empty());
+
+        let human = render_human(&report);
+        assert!(human.contains(
+            "  Elixir.RunnerMacroProbeWithLoad: 3 NIF(s), 1 resource(s), load_callback=true"
+        ));
+        assert!(human.contains(
+            "  Elixir.RunnerMacroProbeNoLoad: 0 NIF(s), 0 resource(s), load_callback=false"
+        ));
+        assert!(human.contains(
+            "    normal_op/0 [process] schedule=normal cost=1 disposition=rustler-report-only"
+        ));
+        assert!(human.contains(
+            "    cpu_op/1 [process] schedule=dirty_cpu cost=1 disposition=rustler-report-only"
+        ));
+        assert!(human.contains(
+            "    io_op/2 [process] schedule=dirty_io cost=1 disposition=rustler-report-only"
+        ));
     }
 }
