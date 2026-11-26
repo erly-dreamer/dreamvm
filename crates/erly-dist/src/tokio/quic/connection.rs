@@ -106,11 +106,13 @@ pub struct QuicDistStats {
     pub control_epochs_acked: u64,
     /// Whether this connection resumed a cached TLS 1.3 session ticket (`1-RTT`).
     ///
-    /// Initiator connections report the negotiated TLS resumption state;
-    /// acceptor connections always report `false` because Quinn does not
+    /// Initiator connections report the negotiated TLS resumption state,
+    /// inferred from ticket retrievals observed during the handshake.
+    /// Acceptor connections always report `false` because Quinn does not
     /// expose server-side TLS resumption metadata.
     pub session_resumed: bool,
-    /// Whether the initiator transmitted `send_name` in `0-RTT` early data.
+    /// Whether the server accepted the initiator's `send_name` as `0-RTT`
+    /// early data.
     ///
     /// Acceptor connections always report `false` because Quinn does not
     /// expose server-side `0-RTT` acceptance metadata.
@@ -123,7 +125,6 @@ pub struct QuicDistStats {
 enum InboundSignal {
     Event {
         evt: DistEvent,
-        wire_bytes: usize,
     },
     ControlEpochAck(u64),
     PeerGoaway,
@@ -187,17 +188,17 @@ impl TaskRegistry {
 enum BulkSlotEntry {
     Ready {
         lane: u8,
-        outcome: Result<(DistEvent, usize), DistError>,
+        outcome: Result<DistEvent, DistError>,
         reserved_bytes: usize,
     },
     Waiting {
         lane: u8,
-        waiter: oneshot::Sender<Result<(DistEvent, usize), DistError>>,
+        waiter: oneshot::Sender<Result<DistEvent, DistError>>,
     },
 }
 
 enum BulkWaitOutcome {
-    Ready(Result<(DistEvent, usize), DistError>),
+    Ready(Result<DistEvent, DistError>),
     Closed,
     ProtocolViolation(&'static str),
 }
@@ -301,7 +302,7 @@ impl BulkRendezvous {
         &self,
         token: BulkTransferToken,
         lane: u8,
-        outcome: Result<(DistEvent, usize), DistError>,
+        outcome: Result<DistEvent, DistError>,
         mut lease: BulkByteLease,
     ) -> Result<(), &'static str> {
         let reserved_bytes = lease.take();
@@ -554,7 +555,7 @@ pub struct QuicDistConnection {
     bulk_encoder: Connection,
     ctrl_tx: mpsc::UnboundedSender<ControlWriteCmd>,
     inbound_rx: mpsc::Receiver<InboundSignal>,
-    inbound_tx_weak: mpsc::Sender<InboundSignal>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
     metrics: Arc<SharedMetrics>,
     rendezvous: Arc<BulkRendezvous>,
     task_registry: Arc<TaskRegistry>,
@@ -713,7 +714,7 @@ impl QuicDistConnection {
             bulk_encoder,
             ctrl_tx,
             inbound_rx,
-            inbound_tx_weak: inbound_tx,
+            inbound_tx,
             metrics,
             rendezvous,
             task_registry,
@@ -810,7 +811,10 @@ impl QuicDistConnection {
     pub fn rebind_local_socket(&self, socket: std::net::UdpSocket) -> Result<(), QuicDistError> {
         if !self.owns_client_endpoint {
             return Err(QuicDistError::InvalidConfig {
-                reason: "connection shares a listener or QuicClientEndpoint UDP socket; call QuicClientEndpoint::rebind instead",
+                reason: "connection does not own a standalone UDP endpoint: connections dialed \
+                         through a QuicClientEndpoint rebind via QuicClientEndpoint::rebind, and \
+                         listener-accepted connections share the accepting listener's socket, \
+                         which exposes no rebind",
             });
         }
         socket
@@ -829,18 +833,23 @@ impl QuicDistConnection {
 
     /// Whether this connection resumed a cached TLS 1.3 session ticket (`1-RTT`).
     ///
-    /// Initiator connections report the negotiated TLS resumption state;
-    /// acceptor connections always report `false` because Quinn does not
-    /// expose server-side TLS resumption metadata.
+    /// Initiator connections report the negotiated TLS resumption state,
+    /// inferred from ticket retrievals observed during the handshake rather
+    /// than read from TLS internals. Acceptor connections always report
+    /// `false` because Quinn does not expose server-side TLS resumption
+    /// metadata.
     #[must_use]
     pub fn is_session_resumed(&self) -> bool {
         self.session_resumed
     }
 
-    /// Whether the initiator sent `send_name` in `0-RTT` early data.
+    /// Whether the server accepted the initiator's `send_name` as `0-RTT`
+    /// early data.
     ///
-    /// Acceptor connections always report `false` because Quinn does not
-    /// expose server-side `0-RTT` acceptance metadata.
+    /// The early data is always transmitted when `allow_0rtt_handshake` is
+    /// enabled; this records only whether the server accepted it. Acceptor
+    /// connections always report `false` because Quinn does not expose
+    /// server-side `0-RTT` acceptance metadata.
     #[must_use]
     pub fn used_0rtt_handshake(&self) -> bool {
         self.used_0rtt_handshake
@@ -848,6 +857,10 @@ impl QuicDistConnection {
 
     /// Aggregate `AtomCache` hit/miss statistics summed across all active
     /// outbound causal lanes.
+    ///
+    /// Outbound lane encoders only ever encode, so their `inbound_*` counters
+    /// are always zero here: inbound lane workers decode with their own
+    /// per-lane decoders, which this aggregate does not observe.
     #[must_use]
     pub fn atom_cache_stats(&self) -> Option<AtomCacheStats> {
         if !self.negotiated_flags.contains(DFlag::DistHdrAtomCache) {
@@ -875,6 +888,9 @@ impl QuicDistConnection {
     }
 
     /// Snapshot cumulative connection and multi-stream QUIC statistics.
+    ///
+    /// `inner.atom_cache` covers the outbound causal lanes only; see
+    /// [`Self::atom_cache_stats`].
     #[must_use]
     pub fn stats(&self) -> QuicDistStats {
         let active_outbound_lanes = self.outbound_lanes.iter().filter(|s| s.is_some()).count();
@@ -1175,8 +1191,7 @@ impl QuicDistConnection {
         }
         let now = Instant::now();
         match sig {
-            InboundSignal::Event { evt, wire_bytes } => {
-                let _ = wire_bytes;
+            InboundSignal::Event { evt } => {
                 self.last_read_at = now;
                 self.not_responding_at = saturating_deadline(now, self.net_ticktime);
                 self.last_event_at = Some(now);
@@ -1257,7 +1272,7 @@ impl QuicDistConnection {
                 lane as u8,
                 rx,
                 Arc::clone(&self.metrics),
-                self.inbound_tx_weak.clone(),
+                self.inbound_tx.clone(),
             );
             self.task_registry.register(handle.abort_handle());
             self.outbound_lanes[lane] = Some(OutboundLaneSlot { encoder, tx });
@@ -1331,7 +1346,7 @@ impl QuicDistConnection {
                 token,
                 bulk_bytes,
                 Arc::clone(&self.metrics),
-                self.inbound_tx_weak.clone(),
+                self.inbound_tx.clone(),
                 bulk_done_tx,
             );
             self.task_registry.register(bulk_handle.abort_handle());
@@ -1561,7 +1576,6 @@ fn spawn_control_reader_task(
                     let _ = inbound_tx
                         .send(InboundSignal::Event {
                             evt: DistEvent::Tick,
-                            wire_bytes: 4,
                         })
                         .await;
                     continue;
@@ -2012,7 +2026,6 @@ async fn run_inbound_causal_lane(
                 let _ = inbound_tx
                     .send(InboundSignal::Event {
                         evt: DistEvent::BadFrame { source: err },
-                        wire_bytes: 4,
                     })
                     .await;
                 quinn_conn.close(
@@ -2029,20 +2042,18 @@ async fn run_inbound_causal_lane(
 
             if let Some(token) = decode_bulk_ticket_body(body) {
                 consumed += 4 + len;
-                // Pause ONLY this causal lane until its paired ephemeral bulk
-                // stream completes, preserving 100% strict per-pair FIFO while
-                // all other 63 causal lanes run unblocked!
+                // Pause this lane's reader until its paired ephemeral bulk
+                // stream completes: later frames on this lane stay FIFO
+                // behind the bulk payload, while the other lanes' readers
+                // keep running unblocked.
                 match rendezvous.take_or_wait(token, lane_idx).await {
-                    BulkWaitOutcome::Ready(Ok((evt, wire_bytes))) => {
-                        let _ = inbound_tx
-                            .send(InboundSignal::Event { evt, wire_bytes })
-                            .await;
+                    BulkWaitOutcome::Ready(Ok(evt)) => {
+                        let _ = inbound_tx.send(InboundSignal::Event { evt }).await;
                     }
                     BulkWaitOutcome::Ready(Err(err)) => {
                         let _ = inbound_tx
                             .send(InboundSignal::Event {
                                 evt: DistEvent::BadFrame { source: err },
-                                wire_bytes: 0,
                             })
                             .await;
                         quinn_conn
@@ -2071,12 +2082,7 @@ async fn run_inbound_causal_lane(
             consumed += 4 + len;
             for evt in events {
                 let is_bad = matches!(evt, DistEvent::BadFrame { .. });
-                let _ = inbound_tx
-                    .send(InboundSignal::Event {
-                        evt,
-                        wire_bytes: 4 + len,
-                    })
-                    .await;
+                let _ = inbound_tx.send(InboundSignal::Event { evt }).await;
                 if is_bad {
                     quinn_conn.close(quinn::VarInt::from_u32(APP_ERR_PROTOCOL), b"bad dist frame");
                     return;
@@ -2174,7 +2180,6 @@ async fn run_inbound_bulk_stream(
                         cap: MAX_FRAME_LEN,
                     },
                 },
-                wire_bytes: 20,
             })
             .await;
         rendezvous.close_all();
@@ -2337,7 +2342,7 @@ async fn run_inbound_bulk_stream(
             metrics
                 .bulk_transfers_received
                 .fetch_add(1, Ordering::AcqRel);
-            Ok((evt, frame.len()))
+            Ok(evt)
         }
         None => Err(DistError::BadFraming {
             reason: "ephemeral bulk stream carried incomplete distribution frame",
@@ -2420,7 +2425,6 @@ mod connection_unit_tests {
         let (tx, _rx) = mpsc::channel(1);
         tx.try_send(InboundSignal::Event {
             evt: DistEvent::Tick,
-            wire_bytes: 4,
         })
         .expect("fill capacity 1");
 
@@ -2611,7 +2615,7 @@ mod connection_unit_tests {
         let rv = BulkRendezvous::new(4096);
         let tok = BulkTransferToken::new(1, 1);
         let lease = BulkByteLease::new(Arc::clone(&rv));
-        rv.complete(tok, 3, Ok((DistEvent::Tick, 4)), lease)
+        rv.complete(tok, 3, Ok(DistEvent::Tick), lease)
             .expect("store ready");
         assert!(matches!(
             rv.take_or_wait(tok, 5).await,
@@ -2625,10 +2629,7 @@ mod connection_unit_tests {
         let waiter = ::tokio::spawn(async move { rv2_wait.take_or_wait(tok2, 2).await });
         ::tokio::task::yield_now().await;
         let lease2 = BulkByteLease::new(Arc::clone(&rv2));
-        assert!(
-            rv2.complete(tok2, 4, Ok((DistEvent::Tick, 4)), lease2)
-                .is_err()
-        );
+        assert!(rv2.complete(tok2, 4, Ok(DistEvent::Tick), lease2).is_err());
         assert!(matches!(waiter.await.unwrap(), BulkWaitOutcome::Closed));
 
         // Duplicate waiter on same token reports ProtocolViolation.

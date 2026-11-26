@@ -75,25 +75,26 @@ impl QuicClientEndpoint {
         self.endpoint.local_addr()
     }
 
-    /// Cumulative count of TLS 1.3 session tickets stored across currently
-    /// retained peer cache entries.
+    /// Cumulative count of TLS 1.3 session ticket insertions recorded across
+    /// currently retained peer cache entries.
     ///
-    /// Incremented only after insertion into the backing store completes.
-    /// Because this sums per-entry counters across retained entries, evicting
-    /// an older peer entry when the cache reaches capacity removes its
-    /// contribution from the returned total.
+    /// This measures insertion history, not the number of tickets currently
+    /// held: retrieval does not decrement the count, per-entry eviction inside
+    /// the backing rustls cache is not subtracted, and evicting an older peer
+    /// entry when the cache reaches capacity removes its whole contribution
+    /// from the returned total.
     #[must_use]
     pub fn session_tickets_stored(&self) -> u64 {
         self.session_stores.total_tickets_stored()
     }
 
-    /// Cumulative count of TLS 1.3 session tickets stored across currently
-    /// retained cache entries for `peer`.
+    /// Cumulative count of TLS 1.3 session ticket insertions recorded across
+    /// currently retained cache entries for `peer`.
     ///
-    /// Incremented only after insertion into the backing store completes.
-    /// Because this sums per-entry counters across retained entries, evicting
-    /// a cache entry for `peer` removes its contribution from the returned
-    /// total.
+    /// This measures insertion history, not the number of tickets currently
+    /// held: retrieval does not decrement the count, per-entry eviction inside
+    /// the backing rustls cache is not subtracted, and evicting a cache entry
+    /// for `peer` removes its whole contribution from the returned total.
     #[must_use]
     pub fn session_tickets_stored_for(&self, peer: &NodeName) -> u64 {
         self.session_stores.tickets_stored_for(peer)
@@ -178,7 +179,7 @@ pub async fn connect(
 ) -> Result<QuicDistConnection, QuicDistError> {
     options.validate()?;
     let peer_addr = resolve_peer_via_epmd(peer, options).await?;
-    connect_at(peer_addr, local, peer, cookie, options).await
+    connect_at_validated(peer_addr, local, peer, cookie, options).await
 }
 
 /// Establish a standalone outbound multi-stream QUIC distribution connection
@@ -191,6 +192,18 @@ pub async fn connect_at(
     options: &QuicConnectOptions,
 ) -> Result<QuicDistConnection, QuicDistError> {
     options.validate()?;
+    connect_at_validated(peer_addr, local, peer, cookie, options).await
+}
+
+/// Bind the standalone endpoint and connect; `options` are already validated
+/// at the public entry that resolved `peer_addr`.
+async fn connect_at_validated(
+    peer_addr: SocketAddr,
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &QuicConnectOptions,
+) -> Result<QuicDistConnection, QuicDistError> {
     let bind_addr = if peer_addr.is_ipv6() {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
     } else {
@@ -286,10 +299,10 @@ fn sni_hostname(options: &QuicConnectOptions, peer: &NodeName) -> Result<String,
 }
 
 fn validate_server_name(bare: &str, original: &str) -> Result<(), QuicDistError> {
-    rustls::pki_types::ServerName::try_from(bare.to_owned()).map_err(|_| {
-        QuicDistError::InvalidSni {
-            hostname: original.to_owned(),
-        }
+    // Validate the borrowed text; the owned copy is built separately by the
+    // caller for Quinn (`sni_hostname` returns it).
+    rustls::pki_types::ServerName::try_from(bare).map_err(|_| QuicDistError::InvalidSni {
+        hostname: original.to_owned(),
     })?;
     Ok(())
 }
