@@ -23,7 +23,8 @@
 %%   exact_high/1  -- 2^63 + 8 bits, inside u64 but past i64
 %%   exact_wide/1  -- 2^64 + 8 bits, the `u` that needs 9 value bytes
 %%
-%% Compiled with the mise.toml-pinned OTP toolchain and +debug_info:
+%% The committed beam was compiled with OTP 29 (compiler 10.0.3) and
+%% +debug_info:
 %%   erlc +debug_info -o tests/fixtures tests/fixtures/disasm_corpus_wide_u.erl
 %% The resulting disasm_corpus_wide_u.beam is committed.
 -module(disasm_corpus_wide_u).

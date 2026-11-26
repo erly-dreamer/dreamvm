@@ -1,4 +1,4 @@
-//! Real-`.beam` smoke test for erly-beam-disasm.
+//! Real-`.beam` smoke test for erly-beam.
 //!
 //! Compiled fixture: `tests/fixtures/disasm_smoke.erl`. The committed
 //! OTP 28 `.beam` exercises

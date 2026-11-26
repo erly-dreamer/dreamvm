@@ -1,21 +1,22 @@
-%% Differential-oracle corpus (core) for erly-beam-disasm.
+%% Differential-oracle corpus (core) for erly-beam.
 %%
 %% Exercises the operand-shape decisions the oracle must confirm:
 %%   - external calls / bifs / gc_bifs        -> ExtFunc resolution
 %%   - case over atoms/integers               -> select_val (z=1 list)
 %%   - case over tuples                        -> select_tuple_arity (z=1 list)
 %%   - map literal / update / match           -> put_map_assoc / put_map_exact
-%%                                               / get_map_elements / has_map_fields
-%%                                               (trailing z=1 lists)
-%%   - binary construction with a literal      -> bs_create_bin + bs_put_string
-%%                                               / string-table reference
+%%                                               / get_map_elements (trailing
+%%                                               z=1 lists)
+%%   - binary construction with a literal      -> one fused bs_create_bin
+%%                                               carrying the string as an
+%%                                               inline {string,...} operand
 %%   - binary matching                         -> bs_match
 %%   - fun capturing a free var                -> make_fun3 + Lambda resolution
 %%   - calling the fun                         -> call_fun2
 %%   - float literal + float arithmetic        -> z=0 float and/or fp registers
 %%
-%% Committed beam was compiled with OTP 28 and +debug_info so a Line
-%% chunk is present:
+%% Committed beam was compiled with OTP 28 (compiler 9.0.4) and
+%% +debug_info so a Line chunk is present:
 %%   erlc +debug_info -o tests/fixtures tests/fixtures/disasm_corpus_core.erl
 %% The resulting disasm_corpus_core.beam is committed.
 -module(disasm_corpus_core).
@@ -35,7 +36,9 @@
     float_math/2
 ]).
 
-%% External call + a gc_bif (length/1 is a gc_bif) + a bif.
+%% External call + a gc_bif (length/1 is a gc_bif). The trailing
+%% erlang:is_list/1 folds to {atom,true} inside the result tuple, so no
+%% standalone bif survives codegen here.
 ext_calls(L) ->
     N = length(L),
     R = lists:reverse(L),
@@ -76,15 +79,19 @@ make_map(K, V) ->
 update_map(M) ->
     M#{count := 0}.
 
-%% map match + map field access -> has_map_fields / get_map_elements.
+%% map match + map field access -> is_map guard + get_map_elements;
+%% the per-field test folds into get_map_elements' fail label, so no
+%% standalone has_map_fields survives codegen here.
 match_map(M) ->
     case M of
         #{name := Name, id := Id} -> {Name, Id};
         _ -> none
     end.
 
-%% binary construction with a string literal segment -> bs_create_bin
-%% and a bs_put_string / string-table reference.
+%% binary construction with a string literal segment -> one fused
+%% bs_create_bin carrying the string as an inline {string,...} operand;
+%% no separate bs_put_string / string-table reference survives codegen
+%% here.
 build_bin(X, S) when is_integer(X), is_binary(S) ->
     <<X/integer, S/binary, "lit-suffix">>.
 

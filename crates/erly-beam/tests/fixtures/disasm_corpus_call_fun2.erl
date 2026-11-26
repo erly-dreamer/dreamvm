@@ -15,7 +15,8 @@
 %% adder/1 returns a fun whose type the compiler can track back to the
 %% local closure, so the call site in test/2 gets the {f,Lbl} form.
 %%
-%% Compiled with the mise.toml-pinned OTP toolchain and +debug_info:
+%% The committed beam was compiled with OTP 29 (compiler 10.0.1) and
+%% +debug_info:
 %%   erlc +debug_info -o tests/fixtures tests/fixtures/disasm_corpus_call_fun2.erl
 %% The resulting disasm_corpus_call_fun2.beam is committed.
 -module(disasm_corpus_call_fun2).

@@ -9,7 +9,7 @@
 //!   contains both Erlang-style and Gleam-style atoms in its atom table. Also
 //!   uses OTP 28+ long-form AtU8 encoding.
 //!
-//! Local fixtures (`crates/erly-beam-format/tests/fixtures/`):
+//! Local fixtures (`crates/erly-beam/tests/fixtures/`):
 //!
 //! - `elixir_simple.beam`: Elixir module compiled from elixir_simple.ex by
 //!   Elixir 1.19.4 on OTP 28. Exercises the :elixir_erl Dbgi backend and the

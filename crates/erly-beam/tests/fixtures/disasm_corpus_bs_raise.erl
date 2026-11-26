@@ -18,7 +18,8 @@
 %%                        compiler from try-after blocks (v3_core.erl
 %%                        after_block/2, cg_instr(resume,...))
 %%
-%% Compiled with the mise.toml-pinned OTP toolchain and +debug_info:
+%% The committed beam was compiled with OTP 29 (compiler 10.0.1) and
+%% +debug_info:
 %%   erlc +debug_info -o tests/fixtures tests/fixtures/disasm_corpus_bs_raise.erl
 %% The resulting disasm_corpus_bs_raise.beam is committed.
 -module(disasm_corpus_bs_raise).
@@ -44,8 +45,10 @@ skip_utf(_) ->
     <<>>.
 
 %% Exercises the raise opcode (op 108 / beam_disasm.erl:1089-1090).
-%% try-after blocks generate {bif,raise,{f,0},[Class,Reason],{x,0}}
-%% via v3_core after_block/2 -> cg_instr(resume,[A,B],_).
+%% try-after blocks generate {bif,raise,{f,0},[Info,Value],{x,0}} via
+%% v3_core after_block/2: Info carries the raw stacktrace term and Value
+%% the caught exception value, which raise/3 reassembles into
+%% {Class, Reason, Stacktrace} at the resume point.
 with_cleanup(Fun, CleanupFun) ->
     try
         Fun()

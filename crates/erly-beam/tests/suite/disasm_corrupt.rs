@@ -1,4 +1,4 @@
-//! Corrupt-input tests for erly-beam-disasm.
+//! Corrupt-input tests for erly-beam.
 //!
 //! The format-crate trust model says malformed or truncated `Code`
 //! bytes surface as typed [`DisasmError`] variants, never a panic and
@@ -485,7 +485,7 @@ fn funt_body_length_not_multiple_of_24_is_typed_error() {
 
 // --- ChunkDecode ----------------------------------------------------------
 //
-// disassemble decodes four sibling chunks via erly-beam-format and
+// disassemble decodes four sibling chunks via erly-beam and
 // wraps failures as ChunkDecode:
 //   - LitT: beam.literals() returns Err
 //   - ImpT: beam.imports() returns Err
@@ -500,7 +500,7 @@ fn funt_body_length_not_multiple_of_24_is_typed_error() {
 #[test]
 fn corrupt_litt_chunk_surfaces_chunk_decode_error() {
     // A 1-byte LitT payload cannot be a valid compressed literal table;
-    // erly-beam-format's literal decoder will return Err, which
+    // erly-beam's literal decoder will return Err, which
     // disassemble wraps as ChunkDecode { table: "LitT", .. }.
     let bytes = with_named_chunk_payload(CORPUS_CORE, b"LitT", &[0x00]);
     assert!(matches!(
@@ -512,7 +512,7 @@ fn corrupt_litt_chunk_surfaces_chunk_decode_error() {
 #[test]
 fn corrupt_impt_chunk_surfaces_chunk_decode_error() {
     // A 1-byte ImpT payload cannot hold the 4-byte count word, so
-    // erly-beam-format's import decoder returns Err, wrapped as
+    // erly-beam's import decoder returns Err, wrapped as
     // ChunkDecode { table: "ImpT", .. } by `disassemble`.
     let bytes = with_named_chunk_payload(SMOKE, b"ImpT", &[0x00]);
     assert!(matches!(
@@ -526,7 +526,7 @@ fn chunk_decode_preserves_typed_beam_error_source() {
     use std::error::Error;
 
     // A 1-byte ImpT payload cannot hold the 4-byte count word, so
-    // erly-beam-format's index-table decoder returns
+    // erly-beam's index-table decoder returns
     // BeamError::IndexTableMalformed. disassemble wraps it as
     // ChunkDecode with the typed BeamError as the error source; the
     // source chain must survive (not be flattened into a String) so a
@@ -547,7 +547,7 @@ fn chunk_decode_preserves_typed_beam_error_source() {
 #[test]
 fn corrupt_line_chunk_surfaces_chunk_decode_error() {
     // A 1-byte Line payload cannot hold the Line chunk header;
-    // erly-beam-format's line decoder returns Err, wrapped as
+    // erly-beam's line decoder returns Err, wrapped as
     // ChunkDecode { table: "Line", .. } by `disassemble`.
     // The smoke fixture has a Line chunk (OTP 29 default).
     let bytes = with_named_chunk_payload(SMOKE, b"Line", &[0x00]);
@@ -617,7 +617,7 @@ fn source_kv(value: erly_etf::Term) -> erly_etf::Term {
 fn undecodable_cinf_surfaces_chunk_decode_error() {
     // A 1-byte CInf payload is not an ETF blob. OTP's binary_to_term/1
     // raises badarg here; we surface the typed BeamError from
-    // erly-beam-format rather than resolving the module source to "".
+    // erly-beam rather than resolving the module source to "".
     let bytes = with_named_chunk_payload(CORPUS_CORE, b"CInf", &[0x00]);
     assert!(matches!(
         disasm_bytes(&bytes),

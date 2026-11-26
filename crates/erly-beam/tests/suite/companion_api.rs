@@ -3,7 +3,7 @@
 //! These tests exercise the Rust API -- `all()`, `for_otp_major`, struct
 //! fields, and the `COMPANION_PROTOCOL_VSN` constant -- plus BEAM-file
 //! structural validation (chunk layout, `vsn` attribute parse) against
-//! each bundled `.beam`.  `erly-beam-format` is already in
+//! each bundled `.beam`.  `erly-beam` is already in
 //! `[dependencies]` so no additional dep is required.
 
 use erly_beam::ParsedBeam;
@@ -142,11 +142,11 @@ fn for_otp_major_above_range_returns_none() {
 
 // --- BEAM-file structural validation ---
 
-/// Each bundled `.beam` must parse cleanly through `erly-beam-format`
+/// Each bundled `.beam` must parse cleanly through `erly-beam`
 /// and expose an `Attr` chunk whose `vsn` attribute matches the API's
 /// `companion_vsn` field.  This is the integration bridge between the
 /// bundled blobs and the format-crate stack: a blob that `all()` accepts
-/// but that `erly-beam-format` rejects (e.g. due to a corrupt IFF
+/// but that `erly-beam` rejects (e.g. due to a corrupt IFF
 /// header or malformed ETF payload) would go undetected without this
 /// test.
 #[test]

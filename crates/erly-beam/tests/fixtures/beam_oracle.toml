@@ -1,11 +1,15 @@
-# beam_oracle.toml -- committed differential oracle for erly-beam-format
+# beam_oracle.toml -- committed differential oracle for erly-beam
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-beam-format-oracle
+# Hand-maintained alongside its fixtures: each digest_hex entry records
+# beam_lib:chunks/2's structural projection (term_to_binary) of the
+# listed .beam, produced with the OTP version the fixture's recipe names.
+# tests/suite/beam_oracle.rs compares DREAM's decoding of the same
+# fixture against it field by field.
 #
-# OTP release: 29
-# Probe:       crates/xtask/oracles/beam-format/probe.erl
-# Inputs:      crates/xtask/oracles/beam-format/inputs.toml
+# The committed digests pin each fixture's committed bytes, including the
+# historical build metadata the artifacts embed (compile_info source
+# paths); regenerating an entry means recompiling the fixture and
+# replacing both together.
 #
 # Schema:
 #   [[entry]]
