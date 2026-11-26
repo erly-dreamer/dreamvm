@@ -34,6 +34,42 @@ fn member(name: &str, creation: u32, slot: u32) -> RingMember {
 }
 
 #[test]
+fn ring_refreshes_slots_without_changing_incarnation_epoch() {
+    let initial = member("n1@127.0.0.1", 1, 1);
+    let ring = ConsistentHashRing::from_members([initial.clone()]);
+    let relocated = RingMember {
+        node_slot: 2,
+        ..initial.clone()
+    };
+    let (next, departed) = ring.advance_from([relocated.clone()]);
+    assert_eq!(next.ring_view_epoch(), ring.ring_view_epoch());
+    assert_eq!(next.members(), &[relocated]);
+    assert_eq!(departed, [initial]);
+}
+
+#[test]
+fn heartbeat_quorum_uses_only_acks_from_the_initiating_round_and_view() {
+    let first = member("a@localhost", 1, 1);
+    let second = member("b@localhost", 1, 2);
+    let third = member("c@localhost", 1, 3);
+    let voters = [first.node.clone(), second.node.clone(), third.node.clone()];
+    let coordinator = ClusterGrainCoordinator::new(first.clone(), voters.clone(), 1);
+    let peer = ClusterGrainCoordinator::new(second.clone(), voters, 1);
+    coordinator.update_membership([first.clone(), second.clone()], 1);
+    let older = coordinator.build_lease_heartbeat(2);
+    let old_ack = peer.handle_lease_heartbeat(&older).unwrap();
+    let current = coordinator.build_lease_heartbeat(3);
+    let ack = peer.handle_lease_heartbeat(&current).unwrap();
+    assert!(!coordinator.record_lease_acks(&[old_ack], 4));
+    assert!(coordinator.record_lease_acks(std::slice::from_ref(&ack), 4));
+    assert!(!coordinator.record_lease_acks(&[ack], 5));
+    let outstanding = coordinator.build_lease_heartbeat(5);
+    let late_ack = peer.handle_lease_heartbeat(&outstanding).unwrap();
+    coordinator.update_membership([first, second, third], 6);
+    assert!(!coordinator.record_lease_acks(&[late_ack], 7));
+}
+
+#[test]
 fn ring_128_vnodes_and_same_name_restart_advances_epoch_and_invalidates_stale_creation() {
     let n1 = member("n1@127.0.0.1", 1, 1);
     let n2_v1 = member("n2@127.0.0.1", 1, 2);
@@ -286,10 +322,18 @@ fn consistency_minority_lease_ttl_fences_both_volatile_reads_and_writes() {
 
     // Silent blackhole partition where n1 has NOT yet observed `nodedown`, so `live_voters`
     // still looks like 3, EXCEPT no heartbeat acks renewed the lease!
-    // At exact `now_ms == lease_expiry_ms` (`15_000`), BOTH volatile read turns and mutating
-    // turns MUST be rejected with `LeaseExpired` and the zombie entry evicted!
+    // Both activation and turn admission use the shared lease's inclusive TTL.
+    assert_eq!(c1.quorum().check_policy(policy, 15_000), Ok(()));
     assert_eq!(
         c1.check_turn_admission(&key, policy, 1, 15_000),
+        Ok(TurnExecutionMode::Primary)
+    );
+    assert_eq!(
+        c1.quorum().check_policy(policy, 15_001),
+        Err(GrainError::LeaseExpired)
+    );
+    assert_eq!(
+        c1.check_turn_admission(&key, policy, 1, 15_001),
         Err(GrainError::LeaseExpired)
     );
     assert!(

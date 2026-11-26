@@ -3,7 +3,7 @@
 //! Separates **authority** (which node arbitrates single-activation and epochs for a
 //! [`GrainKey`]) from **residence** ([`GrainDirectory`]), and keys every member by its
 //! `(NodeName, creation)` incarnation so a crashed node restarting under the same
-//! `NodeName` with a fresh `creation` strictly advances membership and invalidates stale
+//! `NodeName` with a fresh `creation` advances an admitted view and invalidates stale
 //! directory entries.
 
 #![forbid(unsafe_code)]
@@ -164,41 +164,63 @@ impl ConsistentHashRing {
     }
 
     /// Build the next ring view after a membership change, strictly advancing `ring_view_epoch`
-    /// whenever the canonical `(NodeName, creation)` set changes (including same-name restarts).
+    /// for changes to the canonical `(NodeName, creation)` set. When the epoch is exhausted,
+    /// keep the previous view. Slot changes refresh routing and retire the old directory slots
+    /// at the same epoch.
     #[must_use]
     pub fn advance_from(
         &self,
         next_members: impl IntoIterator<Item = RingMember>,
     ) -> (Self, Vec<RingMember>) {
+        self.try_advance(next_members)
+            .unwrap_or_else(|| (self.clone(), Vec::new()))
+    }
+
+    pub(super) fn try_advance(
+        &self,
+        next_members: impl IntoIterator<Item = RingMember>,
+    ) -> Option<(Self, Vec<RingMember>)> {
         let sorted = normalize_members(next_members);
-        let next_digest = if sorted.is_empty() {
-            0
+        let same_incarnations = sorted.len() == self.members.len()
+            && sorted
+                .iter()
+                .zip(&self.members)
+                .all(|(next, old)| next.node == old.node && next.creation == old.creation);
+        let next_epoch = if same_incarnations {
+            self.ring_view_epoch
         } else {
-            compute_membership_digest(&sorted)
+            self.ring_view_epoch.checked_add(1)?
         };
         let departed: Vec<RingMember> = self
             .members
             .iter()
             .filter(|old| {
-                !sorted
-                    .iter()
-                    .any(|cur| cur.node == old.node && cur.creation == old.creation)
+                sorted
+                    .binary_search_by(|cur| cur.node.cmp(&old.node))
+                    .map_or(true, |idx| &sorted[idx] != *old)
             })
             .cloned()
             .collect();
 
-        if next_digest == self.view_digest
-            && sorted.len() == self.members.len()
-            && departed.is_empty()
-        {
-            return (self.clone(), departed);
+        if same_incarnations {
+            return Some((
+                Self {
+                    members: sorted,
+                    ..self.clone()
+                },
+                departed,
+            ));
         }
 
-        let next_epoch = self.ring_view_epoch.saturating_add(1).max(1);
-        (
+        let next_digest = if sorted.is_empty() {
+            0
+        } else {
+            compute_membership_digest(&sorted)
+        };
+        Some((
             Self::build_sorted(sorted, next_digest, next_epoch),
             departed,
-        )
+        ))
     }
 
     fn build_sorted(sorted: Vec<RingMember>, view_digest: u64, ring_view_epoch: u32) -> Self {
@@ -300,8 +322,7 @@ impl ConsistentHashRing {
         out
     }
 
-    /// Evict cached directory entries belonging to departed or restarted `(node_slot, creation)`
-    /// incarnations while keeping live incarnations untouched.
+    /// Evict cached directory entries for departed, restarted, or reassigned slots.
     pub fn invalidate_departed_in_directory(
         &self,
         departed: &[RingMember],
@@ -312,5 +333,22 @@ impl ConsistentHashRing {
             total += directory.invalidate_node(old.node_slot, Some(old.creation));
         }
         total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_epoch_does_not_publish_another_incarnation_view() {
+        let name = NodeName::parse("grain@localhost").unwrap();
+        let member = RingMember::new(name.clone(), 1, 1);
+        let mut ring = ConsistentHashRing::from_members([member.clone()]);
+        ring.ring_view_epoch = u32::MAX;
+        let (next, departed) = ring.advance_from([RingMember::new(name, 2, 1)]);
+        assert_eq!(next.members(), &[member]);
+        assert_eq!(next.ring_view_epoch(), u32::MAX);
+        assert!(departed.is_empty());
     }
 }

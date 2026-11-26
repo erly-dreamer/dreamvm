@@ -7,7 +7,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
     ActivationSemaphore, ArbiterActivationResult, ArbiterShard, BranchId, BranchMeta, BranchRecord,
@@ -204,11 +203,13 @@ impl TargetHandoffSession {
 #[derive(Debug)]
 pub struct ClusterGrainCoordinator {
     local_member: RingMember,
-    configured_voters: Mutex<HashSet<NodeName>>,
+    configured_voters: HashSet<NodeName>,
     ring: Mutex<ConsistentHashRing>,
+    // Latest send time and, while its round can renew the lease, its local view.
+    // Read and write under the ring lock so a round cannot cross publication.
+    lease_round: Mutex<Option<(u64, Option<u32>)>>,
     directory: Arc<GrainDirectory>,
     quorum: Arc<QuorumLease>,
-    last_lease_renewed_ms: AtomicU64,
     semaphore: Arc<ActivationSemaphore>,
     arbiter: ArbiterShard,
     next_id: AtomicU64,
@@ -265,11 +266,11 @@ impl ClusterGrainCoordinator {
         );
         Self {
             local_member,
-            configured_voters: Mutex::new(voters),
+            configured_voters: voters,
             ring: Mutex::new(initial_ring),
+            lease_round: Mutex::new(None),
             directory,
             quorum,
-            last_lease_renewed_ms: AtomicU64::new(now_ms),
             semaphore,
             arbiter,
             next_id: AtomicU64::new(1),
@@ -314,7 +315,10 @@ impl ClusterGrainCoordinator {
     /// Current `ring_view_epoch`.
     #[must_use]
     pub fn ring_view_epoch(&self) -> u32 {
-        self.arbiter.ring_view_epoch()
+        self.ring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ring_view_epoch()
     }
 
     /// Number of local zombie grains evicted due to lease expiry or stale epochs.
@@ -328,6 +332,8 @@ impl ClusterGrainCoordinator {
     /// Automatically advances `ring_view_epoch` (including when a peer restarts under the same
     /// `NodeName` with a new `creation`), evicts departed/restarted incarnations from the local
     /// `GrainDirectory`, updates voter counts, and renews the quorum lease when majority holds.
+    /// If a changed incarnation set cannot advance the epoch, the previous view stays published
+    /// and loses its quorum.
     pub fn update_membership(
         &self,
         live_members: impl IntoIterator<Item = RingMember>,
@@ -341,46 +347,55 @@ impl ClusterGrainCoordinator {
             members.push(self.local_member.clone());
         }
 
-        let (next_ring, departed) = {
-            let mut ring_guard = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
-            let (next, dep) = ring_guard.advance_from(members);
-            *ring_guard = next.clone();
-            (next, dep)
-        };
-
-        next_ring.invalidate_departed_in_directory(&departed, &self.directory);
-        self.arbiter
-            .set_ring_view_epoch(next_ring.ring_view_epoch());
-
-        let (configured_count, live_voters) = {
-            let voters = self
-                .configured_voters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let configured = u32::try_from(voters.len()).unwrap_or(u32::MAX).max(1);
-            let live = next_ring
-                .members()
-                .iter()
-                .filter(|m| voters.contains(&m.node))
-                .count() as u32;
-            (configured, live)
-        };
-
-        self.quorum.set_voters(configured_count, live_voters);
-        if configured_count <= 1 || live_voters.saturating_mul(2) > configured_count {
-            self.quorum.renew(live_voters, now_ms);
-            self.last_lease_renewed_ms.store(now_ms, Ordering::Release);
+        let mut ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut round = self
+            .lease_round
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, view)) = round.as_mut() {
+            *view = None;
         }
-        next_ring.ring_view_epoch()
+        let configured_count = u32::try_from(self.configured_voters.len()).unwrap_or(u32::MAX);
+        let Some((next_ring, departed)) = ring.try_advance(members) else {
+            self.quorum.set_voters(configured_count, 0);
+            return ring.ring_view_epoch();
+        };
+        let live_voters = next_ring
+            .members()
+            .iter()
+            .filter(|m| self.configured_voters.contains(&m.node))
+            .count() as u32;
+        next_ring.invalidate_departed_in_directory(&departed, &self.directory);
+        if live_voters > configured_count / 2 {
+            self.quorum.renew(live_voters, now_ms);
+        } else {
+            self.quorum.set_voters(configured_count, live_voters);
+        }
+        let epoch = next_ring.ring_view_epoch();
+        self.arbiter.set_ring_view_epoch(epoch);
+        *ring = next_ring;
+        epoch
     }
 
     /// Build a [`LeaseHeartbeatReq`] to send to connected cluster voters at `now_ms`.
+    /// Use increasing send times to start new renewal rounds.
     #[must_use]
     pub fn build_lease_heartbeat(&self, now_ms: u64) -> LeaseHeartbeatReq {
+        let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        let epoch = ring.ring_view_epoch();
+        let mut round = self
+            .lease_round
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if (epoch != u32::MAX || self.quorum.has_quorum())
+            && round.is_none_or(|(sent_at, _)| now_ms > sent_at)
+        {
+            *round = Some((now_ms, Some(epoch)));
+        }
         LeaseHeartbeatReq {
             from_node: self.local_member.node.clone(),
             from_creation: self.local_member.creation,
-            ring_view_epoch: self.ring_view_epoch(),
+            ring_view_epoch: epoch,
             sent_at_ms: now_ms,
         }
     }
@@ -388,12 +403,7 @@ impl ClusterGrainCoordinator {
     /// Respond to an inbound [`LeaseHeartbeatReq`] if `local_member` is a configured voter.
     #[must_use]
     pub fn handle_lease_heartbeat(&self, req: &LeaseHeartbeatReq) -> Option<LeaseHeartbeatAck> {
-        let is_voter = self
-            .configured_voters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&self.local_member.node);
-        if !is_voter {
+        if !self.configured_voters.contains(&self.local_member.node) {
             return None;
         }
         Some(LeaseHeartbeatAck {
@@ -404,54 +414,46 @@ impl ClusterGrainCoordinator {
         })
     }
 
-    /// Record a round-trip [`LeaseHeartbeatAck`] slice from distinct live voters and renew
-    /// the local [`QuorumLease`] at `now_ms` if majority (`(acks + self) * 2 > configured_voters`)
-    /// is confirmed.
+    /// Renew the local [`QuorumLease`] once per heartbeat round at `now_ms`.
+    /// The latest round must still belong to the current local view, and its echoed
+    /// send time and live voter incarnations must establish a distinct majority.
     pub fn record_lease_acks(&self, acks: &[LeaseHeartbeatAck], now_ms: u64) -> bool {
-        let ring = self.current_ring();
-        let voters = self
-            .configured_voters
+        let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut round = self
+            .lease_round
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let configured = u32::try_from(voters.len()).unwrap_or(u32::MAX).max(1);
-        let mut distinct: HashSet<&NodeName> = HashSet::new();
-        if voters.contains(&self.local_member.node) {
-            distinct.insert(&self.local_member.node);
+        let Some((sent_at, Some(epoch))) = *round else {
+            return false;
+        };
+        if epoch != ring.ring_view_epoch() || now_ms < sent_at {
+            return false;
         }
+        let mut distinct: HashSet<&NodeName> = HashSet::new();
+        distinct.insert(&self.local_member.node);
         for ack in acks {
-            if voters.contains(&ack.voter_node)
+            if ack.echoed_sent_at_ms == sent_at
+                && self.configured_voters.contains(&ack.voter_node)
                 && ring.contains_incarnation(&ack.voter_node, ack.voter_creation)
             {
                 distinct.insert(&ack.voter_node);
             }
         }
-        let live_voters = distinct.len() as u32;
-        self.quorum.set_voters(configured, live_voters);
-        if configured <= 1 || live_voters.saturating_mul(2) > configured {
-            self.quorum.renew(live_voters, now_ms);
-            self.last_lease_renewed_ms.store(now_ms, Ordering::Release);
+        if distinct.len() > self.configured_voters.len() / 2 {
+            self.quorum.renew(distinct.len() as u32, now_ms);
+            *round = Some((sent_at, None));
             true
         } else {
             false
         }
     }
 
-    /// Compute the exact timestamp (`ms`) at which the current `Consistency` lease expires.
-    #[must_use]
-    pub fn lease_expiry_ms(&self, lease_ttl: Duration) -> u64 {
-        let ttl_ms = u64::try_from(lease_ttl.as_millis()).unwrap_or(u64::MAX);
-        self.last_lease_renewed_ms
-            .load(Ordering::Acquire)
-            .saturating_add(ttl_ms)
-    }
-
     /// Gate BOTH mutating AND volatile read turns for `key` at `now_ms`.
     ///
     /// # Errors
     ///
-    /// Under `PartitionPolicy::Consistency`, returns [`GrainError::LeaseExpired`] once
-    /// `now_ms >= lease_expiry_ms` or [`GrainError::MinorityPartition`] when majority quorum is
-    /// absent, evicting any local zombie residence immediately.
+    /// Under `PartitionPolicy::Consistency`, uses the shared activation lease and
+    /// evicts any cached residence when the lease rejects the turn.
     pub fn check_turn_admission(
         &self,
         key: &GrainKey,
@@ -459,35 +461,18 @@ impl ClusterGrainCoordinator {
         schema: u32,
         now_ms: u64,
     ) -> Result<TurnExecutionMode, GrainError> {
-        let configured = self
-            .configured_voters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len();
-
-        if configured <= 1 {
+        let _ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.configured_voters.len() <= 1 {
             return Ok(TurnExecutionMode::Primary);
         }
 
         match policy {
-            PartitionPolicy::Consistency { lease_ttl } => {
-                let expiry_ms = self.lease_expiry_ms(lease_ttl);
-                if now_ms >= expiry_ms {
-                    if self.directory.invalidate(key).is_some() {
-                        self.evicted_zombies.fetch_add(1, Ordering::AcqRel);
-                    }
-                    return Err(GrainError::LeaseExpired);
-                }
-                if !self.quorum.has_quorum() {
-                    if self.directory.invalidate(key).is_some() {
-                        self.evicted_zombies.fetch_add(1, Ordering::AcqRel);
-                    }
-                    return Err(GrainError::MinorityPartition);
-                }
+            PartitionPolicy::Consistency { .. } => {
+                self.check_consistency(key, policy, now_ms)?;
                 Ok(TurnExecutionMode::Primary)
             }
             PartitionPolicy::Availability => {
-                if self.quorum.has_quorum() && now_ms < self.lease_expiry_ms(DEFAULT_LEASE_TTL) {
+                if self.quorum.is_lease_valid(DEFAULT_LEASE_TTL, now_ms) {
                     return Ok(TurnExecutionMode::Primary);
                 }
                 let mut branches = self
@@ -515,6 +500,21 @@ impl ClusterGrainCoordinator {
                 Ok(TurnExecutionMode::MinorityBranch(entry.branch_id))
             }
         }
+    }
+
+    fn check_consistency(
+        &self,
+        key: &GrainKey,
+        policy: PartitionPolicy,
+        now_ms: u64,
+    ) -> Result<(), GrainError> {
+        if let Err(error) = self.quorum.check_policy(policy, now_ms) {
+            if self.directory.invalidate(key).is_some() {
+                self.evicted_zombies.fetch_add(1, Ordering::AcqRel);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Clear any cached minority-partition branch state for `key` after partition-heal reconciliation.
@@ -711,12 +711,12 @@ impl ClusterGrainCoordinator {
     where
         F: FnOnce(GrainEpoch) -> RawWord,
     {
+        let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(options.partition, PartitionPolicy::Consistency { .. }) {
-            let _ = self.check_turn_admission(key, options.partition, options.schema, now_ms)?;
+            self.check_consistency(key, options.partition, now_ms)?;
         }
 
-        let ring = self.current_ring();
-        let resolve_residence = |residence: GrainResidence| {
+        let resolve_residence = |ring: &ConsistentHashRing, residence: GrainResidence| {
             let member = ring
                 .members()
                 .iter()
@@ -740,18 +740,20 @@ impl ClusterGrainCoordinator {
             return if adopted_local == proposed {
                 Ok(FailoverResolveOutcome::AdoptedExisting(best.clone()))
             } else {
-                resolve_residence(adopted_local)
+                resolve_residence(&ring, adopted_local)
             };
         }
 
         // A probe-only caller can use a cached local residence but cannot publish a new one.
         let Some(allocate_local_pid) = allocate_local_pid else {
             return resolve_residence(
+                &ring,
                 self.directory
                     .lookup(key)
                     .ok_or(GrainError::GrainNotFound)?,
             );
         };
+        drop(ring);
         let slot = self.local_member.node_slot;
         let creation = self.local_member.creation;
         let activated = self
@@ -760,7 +762,8 @@ impl ClusterGrainCoordinator {
                 (allocate_local_pid(epoch), slot, creation)
             })?;
         if activated.was_existing {
-            resolve_residence(activated.residence)
+            let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+            resolve_residence(&ring, activated.residence)
         } else {
             Ok(FailoverResolveOutcome::ActivatedNew(activated))
         }
