@@ -101,6 +101,15 @@ async fn three_member_mesh_kill_restart_partition_and_heal() {
     .expect("start 3-node cluster");
 
     assert_eq!(cluster.epmd_ownership(), EpmdOwnership::Embedded);
+    #[cfg(target_os = "linux")]
+    assert!(
+        tokio::net::TcpListener::bind((
+            std::net::Ipv4Addr::new(127, 0, 0, 2),
+            cluster.epmd_address().port()
+        ))
+        .await
+        .is_ok()
+    );
     assert_eq!(cluster.member_names().len(), 3);
 
     assert_eq!(
@@ -132,6 +141,14 @@ async fn three_member_mesh_kill_restart_partition_and_heal() {
         cluster.restart(&b).await,
         Err(LocalClusterMemberError::AlreadyRunning { node }) if node == b
     ));
+
+    let unknown = nn("missing@127.0.0.1");
+    assert!(matches!(
+        cluster.partition(std::slice::from_ref(&a), &[b.clone(), unknown.clone()]).await,
+        Err(LocalClusterMemberError::UnknownMember { node }) if node == unknown
+    ));
+    assert!(cluster.severed_links().is_empty());
+    assert!(cluster.node(&a).unwrap().is_connected(&b));
 
     cluster.kill(&b).await.expect("kill b");
     assert!(!cluster.is_member_running(&b));

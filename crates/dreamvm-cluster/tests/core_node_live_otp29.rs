@@ -126,7 +126,7 @@ fn read_u128_bigint(read: &TurnRead<'_, '_>, word: RawWord) -> u128 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn core_node_to_core_node_live_tcp_cluster_roundtrip() {
     let epmd = EpmdLease::start(
-        EpmdStrategy::Embedded,
+        EpmdStrategy::Private,
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
     )
     .await
@@ -160,7 +160,8 @@ async fn core_node_to_core_node_live_tcp_cluster_roundtrip() {
         Arc::clone(&nodes_a),
         Arc::clone(&dir_a),
     )
-    .expect("start node A");
+    .expect("start node A")
+    .with_epmd(epmd.address());
     let node_b = CoreDreamNode::start(
         name_b.clone(),
         "cluster_secret",
@@ -168,7 +169,8 @@ async fn core_node_to_core_node_live_tcp_cluster_roundtrip() {
         Arc::clone(&nodes_b),
         Arc::clone(&dir_b),
     )
-    .expect("start node B");
+    .expect("start node B")
+    .with_epmd(epmd.address());
 
     let rt_a = CoreDistributionRuntime::start_with_epmd(
         node_a,

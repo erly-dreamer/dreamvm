@@ -175,9 +175,9 @@ impl Member {
 
 /// Configuration for an in-process full-mesh [`LocalCluster`].
 ///
-/// The default owns a private embedded EPMD on an OS-assigned loopback port and
-/// a two-worker Tokio runtime. Its [`fmt::Debug`] output redacts the shared
-/// distribution cookie.
+/// The default uses [`EpmdStrategy::Private`] on an OS-assigned loopback port
+/// and owns a two-worker Tokio runtime. Its [`fmt::Debug`] output redacts the
+/// shared distribution cookie.
 #[derive(Clone)]
 pub struct LocalClusterConfig {
     cookie: String,
@@ -217,7 +217,7 @@ impl LocalClusterConfig {
     pub fn new(cookie: impl Into<String>) -> Self {
         Self {
             cookie: cookie.into(),
-            epmd_strategy: EpmdStrategy::Embedded,
+            epmd_strategy: EpmdStrategy::Private,
             epmd_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             tokio_handle: None,
             hub_tier: None,
@@ -710,24 +710,37 @@ impl LocalCluster {
     ) -> Result<(), LocalClusterMemberError> {
         let node_a = self.require_running_arc(a)?;
         let _node_b = self.require_running_arc(b)?;
-        let _ = node_a.disconnect_node(b).await;
-        self.severed.insert(link_key(a, b));
+        self.sever_running(a, &node_a, b).await;
         Ok(())
+    }
+
+    async fn sever_running(&mut self, a: &NodeName, node: &CoreDreamNode, b: &NodeName) {
+        let _ = node.disconnect_node(b).await;
+        self.severed.insert(link_key(a, b));
     }
 
     /// Sever every link crossing between `group_a` and `group_b`.
     ///
     /// # Errors
     ///
-    /// As [`Self::sever`], for the first pair that fails.
+    /// Returns [`LocalClusterMemberError::UnknownMember`] or
+    /// [`LocalClusterMemberError::MemberDown`] before severing any links.
+    /// An empty group produces no cuts. Members of the other group are still checked.
     pub async fn partition(
         &mut self,
         group_a: &[NodeName],
         group_b: &[NodeName],
     ) -> Result<(), LocalClusterMemberError> {
-        for a in group_a {
+        let sources = group_a
+            .iter()
+            .map(|name| self.require_running_arc(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        for name in group_b {
+            self.require_running_arc(name)?;
+        }
+        for (a, node) in group_a.iter().zip(sources) {
             for b in group_b {
-                self.sever(a, b).await?;
+                self.sever_running(a, &node, b).await;
             }
         }
         Ok(())
@@ -1147,7 +1160,68 @@ fn link_key(a: &NodeName, b: &NodeName) -> (NodeName, NodeName) {
 mod tests {
     use std::error::Error;
 
-    use super::{LocalClusterConfig, LocalClusterStartError};
+    use super::*;
+
+    #[test]
+    fn local_cluster_defaults_to_private_epmd_on_loopback() {
+        let cfg = LocalClusterConfig::new("cookie");
+        assert_eq!(cfg.epmd_strategy, EpmdStrategy::Private);
+        assert_eq!(cfg.epmd_address, (Ipv4Addr::LOCALHOST, 0).into());
+    }
+
+    #[tokio::test]
+    async fn partition_rejects_a_down_endpoint_before_recording_any_cuts() {
+        let running = |name: &NodeName| {
+            let atoms = Arc::new(AtomTable::with_bootstrap());
+            let dir = PidSlotDirectory::new(
+                1,
+                atoms.intern("kill"),
+                atoms.intern("killed"),
+                atoms.intern("noproc"),
+            );
+            let node = CoreDreamNode::start(
+                name.clone(),
+                "cookie",
+                atoms,
+                Arc::new(NodeIdentityTable::new()),
+                dir,
+            )
+            .unwrap();
+            MemberState::Running {
+                runtime: CoreDistributionRuntime::outbound_only(Arc::new(node), None),
+            }
+        };
+        let a = NodeName::parse("a@localhost").unwrap();
+        let b = NodeName::parse("b@localhost").unwrap();
+        let down = NodeName::parse("down@localhost").unwrap();
+        let mut cluster = LocalCluster {
+            cookie: "cookie".into(),
+            hub_tier: None,
+            severed: HashSet::new(),
+            epmd: None,
+            runtime_handle: tokio::runtime::Handle::current(),
+            owned_runtime: None,
+            members: [
+                (&a, running(&a)),
+                (&b, running(&b)),
+                (&down, MemberState::Down),
+            ]
+            .into_iter()
+            .map(|(name, state)| Member {
+                name: name.clone(),
+                base_config: LocalClusterNodeConfig::default(),
+                state,
+            })
+            .collect(),
+        };
+        assert!(matches!(cluster.partition(&[a], &[b, down.clone()]).await,
+            Err(LocalClusterMemberError::MemberDown { node }) if node == down));
+        assert!(
+            matches!(cluster.partition(&[], std::slice::from_ref(&down)).await,
+            Err(LocalClusterMemberError::MemberDown { node }) if node == down)
+        );
+        assert!(cluster.severed_links().is_empty());
+    }
 
     fn classify_start_task_error(source: tokio::task::JoinError) -> LocalClusterStartError {
         if source.is_cancelled() {
