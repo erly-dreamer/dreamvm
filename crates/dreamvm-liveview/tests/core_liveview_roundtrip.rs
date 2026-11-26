@@ -24,7 +24,7 @@ use dreamvm::__private::core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, BrandWord, HDR_FLATMAP, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
     TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
-use dreamvm::codec::{Decode, TurnDecoder};
+use dreamvm::codec::{Decode, Encode, TurnDecoder};
 use dreamvm_liveview::lookup_core_liveview_bif;
 use dreamvm_liveview::prelude::*;
 
@@ -1086,4 +1086,574 @@ fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
         rendered,
         vec!["true".to_owned(), long_title, big_init.to_string()]
     );
+}
+
+#[derive(Assigns, Clone, Debug, PartialEq, Eq)]
+struct EmptyAssigns {}
+
+#[derive(LiveEvent)]
+enum StaticEvent {
+    Ping,
+    LimitFail,
+    AllocFail,
+}
+
+static RESUME_INVOCATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(LiveEvent, Encode, Decode, Clone, Debug)]
+enum ProbeReq {
+    Ping,
+}
+impl dreamvm::messaging::Request for ProbeReq {
+    type Reply = ProbeReq;
+}
+struct ProbeHost;
+impl HostProtocol for ProbeHost {
+    type Request = ProbeReq;
+    type Reply = ProbeReq;
+    type Continuation = ProbeReq;
+    const SERVICES: &'static [HostService] = &[HostService::new(
+        "probe_service",
+        std::time::Duration::from_millis(100),
+    )];
+}
+
+struct StaticAndBoundaryView;
+impl LiveView for StaticAndBoundaryView {
+    const NAME: &'static str = "core_static_and_boundary";
+    type Assigns = EmptyAssigns;
+    type Event = StaticEvent;
+    type Info = StaticEvent;
+    type Host = ProbeHost;
+
+    fn template() -> &'static Template<EmptyAssigns> {
+        heex!(EmptyAssigns, "<p>static only</p>")
+    }
+
+    fn mount(
+        _: Payload<'_>,
+        _: Payload<'_>,
+        _: Payload<'_>,
+        _: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
+        Ok(ViewAction::ready(EmptyAssigns {}))
+    }
+
+    fn handle_event(
+        event: StaticEvent,
+        assigns: EmptyAssigns,
+        _: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
+        match event {
+            StaticEvent::Ping => Ok(ViewAction::ready(assigns)),
+            StaticEvent::LimitFail => Err(ViewError::LimitExceeded),
+            StaticEvent::AllocFail => Err(ViewError::AllocationRefused),
+        }
+    }
+
+    fn resume_host(
+        _: ProbeReq,
+        _: Result<ProbeReq, HostError>,
+        _: Option<EmptyAssigns>,
+        _: &ViewCtx<'_>,
+    ) -> Result<ViewReady<EmptyAssigns>, ViewError> {
+        RESUME_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(ViewReady::new(EmptyAssigns {}))
+    }
+}
+register_live_view!(StaticAndBoundaryView);
+
+#[test]
+fn linked_dispatch_validates_resume_mode_static_assigns_unit_payload_and_limit_errors() {
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let self_pid = RawWord::local_pid(0, 1, 21);
+
+    let event_bif = lookup_core_liveview_bif("handle_event", 4).unwrap();
+    let resume_bif = lookup_core_liveview_bif("resume_host", 6).unwrap();
+    let render_bif = lookup_core_liveview_bif("render_dynamics", 3).unwrap();
+    let tpl_bif = lookup_core_liveview_bif("template", 1).unwrap();
+
+    let mut owner = RegionOwner::with_capacity(4096, 64);
+
+    // 1. Linked resume_host validates `allow_reply` boolean BEFORE running `resume_host`.
+    RESUME_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let resume_err = owner
+        .with_bif_ctx(|ctx| {
+            let key_w = alloc_binary_raw(&mut ctx.heap, b"core_static_and_boundary");
+            let cont_w = alloc_flatmap_pairs_raw(
+                &mut ctx.heap,
+                &[(
+                    RawWord::atom(atoms.intern("__dreamvm_value__")),
+                    RawWord::atom(atoms.intern("ping")),
+                )],
+            )
+            .unwrap();
+            let result_w = alloc_flatmap_pairs_raw(
+                &mut ctx.heap,
+                &[(
+                    RawWord::atom(atoms.intern("__dreamvm_value__")),
+                    RawWord::atom(atoms.intern("ping")),
+                )],
+            )
+            .unwrap();
+            let orig_w = RawWord::atom(atoms.intern("nil"));
+            invoke_core_bif(
+                ctx,
+                &atoms,
+                &ets,
+                self_pid,
+                resume_bif,
+                &[
+                    key_w,
+                    cont_w,
+                    result_w,
+                    orig_w,
+                    RawWord::atom(ATOM_TRUE),
+                    RawWord::small(99), // invalid non-boolean allow_reply
+                ],
+            )
+        })
+        .unwrap()
+        .0;
+    assert_eq!(resume_err, Err(BifErr::BadArg));
+    assert_eq!(
+        RESUME_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "resume_host callback must not run when allow_reply is not a boolean"
+    );
+
+    // 2. Static template render_dynamics still rejects non-map assigns.
+    let static_render_bad = owner
+        .with_bif_ctx(|ctx| {
+            let key_w = alloc_binary_raw(&mut ctx.heap, b"core_static_and_boundary");
+            invoke_core_bif(
+                ctx,
+                &atoms,
+                &ets,
+                self_pid,
+                render_bif,
+                &[key_w, RawWord::small(7), RawWord::atom(ATOM_FALSE)],
+            )
+        })
+        .unwrap()
+        .0;
+    assert_eq!(static_render_bad, Err(BifErr::BadArg));
+
+    let static_render_ok = owner
+        .with_bif_ctx(|ctx| {
+            let key_w = alloc_binary_raw(&mut ctx.heap, b"core_static_and_boundary");
+            let empty_map = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
+            invoke_core_bif(
+                ctx,
+                &atoms,
+                &ets,
+                self_pid,
+                render_bif,
+                &[key_w, empty_map, RawWord::atom(ATOM_FALSE)],
+            )
+        })
+        .unwrap()
+        .0;
+    assert_eq!(static_render_ok, Ok(RawWord::nil()));
+
+    // 3. Unit browser event rejects non-map payload, accepts empty map.
+    let unit_bad_payload = owner
+        .with_bif_ctx(|ctx| {
+            let key_w = alloc_binary_raw(&mut ctx.heap, b"core_static_and_boundary");
+            let ev_w = alloc_binary_raw(&mut ctx.heap, b"ping");
+            let empty_map = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
+            invoke_core_bif(
+                ctx,
+                &atoms,
+                &ets,
+                self_pid,
+                event_bif,
+                &[key_w, ev_w, RawWord::small(42), empty_map],
+            )
+        })
+        .unwrap()
+        .0;
+    assert_eq!(unit_bad_payload, Err(BifErr::BadArg));
+
+    // 4. LimitExceeded and AllocationRefused map to BifErr::SystemLimit at linked entries.
+    for ev_name in [b"limit_fail".as_slice(), b"alloc_fail".as_slice()] {
+        let res = owner
+            .with_bif_ctx(|ctx| {
+                let key_w = alloc_binary_raw(&mut ctx.heap, b"core_static_and_boundary");
+                let ev_w = alloc_binary_raw(&mut ctx.heap, ev_name);
+                let empty_map = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
+                invoke_core_bif(
+                    ctx,
+                    &atoms,
+                    &ets,
+                    self_pid,
+                    event_bif,
+                    &[key_w, ev_w, empty_map, empty_map],
+                )
+            })
+            .unwrap()
+            .0;
+        assert_eq!(res, Err(BifErr::SystemLimit));
+    }
+
+    // Oversized view key (> 65_536 bytes) in template/1 also maps to SystemLimit.
+    let huge_key = vec![b'k'; 65_537];
+    let oversized_tpl = owner
+        .with_bif_ctx(|ctx| {
+            let key_w = alloc_binary_raw(&mut ctx.heap, &huge_key);
+            invoke_core_bif(ctx, &atoms, &ets, self_pid, tpl_bif, &[key_w])
+        })
+        .unwrap()
+        .0;
+    assert_eq!(oversized_tpl, Err(BifErr::SystemLimit));
+}
+
+#[derive(Assigns, Debug)]
+struct SingleStrAssign {
+    text: String,
+}
+
+#[derive(LiveEvent)]
+enum SubBinEvent {
+    Check,
+}
+
+struct SubBinView;
+impl LiveView for SubBinView {
+    const NAME: &'static str = "core_sub_bin_view";
+    type Assigns = SingleStrAssign;
+    type Event = SubBinEvent;
+    type Info = SubBinEvent;
+    type Host = NoHost;
+
+    fn template() -> &'static Template<SingleStrAssign> {
+        heex!(SingleStrAssign, "<p>{@text}</p>")
+    }
+
+    fn mount(
+        params: Payload<'_>,
+        session: Payload<'_>,
+        _: Payload<'_>,
+        ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
+        let mode = session.get::<String>("mode", ctx.budget())?;
+        if mode == "oob_key" {
+            let err = params.get::<String>("needle", ctx.budget()).unwrap_err();
+            return Ok(ViewAction::ready(SingleStrAssign {
+                text: err.to_string(),
+            }));
+        }
+        if mode == "rows_cap" {
+            let wide = ProjectionBudget::new(Limits {
+                rows: 2000,
+                ..Limits::default()
+            });
+            let err = params
+                .get::<KeyedRows<SingleStrAssign>>("rows", &wide)
+                .unwrap_err();
+            return Ok(ViewAction::ready(SingleStrAssign {
+                text: err.to_string(),
+            }));
+        }
+        let val = params.get::<String>("shifted_key", ctx.budget())?;
+        Ok(ViewAction::ready(SingleStrAssign { text: val }))
+    }
+
+    fn handle_event(
+        _: SubBinEvent,
+        a: SingleStrAssign,
+        _: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
+        Ok(ViewAction::ready(a))
+    }
+}
+register_live_view!(SubBinView);
+
+fn shift_bytes_right(src: &[u8], shift: u8) -> Vec<u8> {
+    assert!((1..=7).contains(&shift));
+    let mut out = vec![0u8; src.len() + 1];
+    let rshift = 8 - shift;
+    for (i, &b) in src.iter().enumerate() {
+        out[i] |= b >> shift;
+        out[i + 1] |= b << rshift;
+    }
+    out
+}
+
+#[test]
+fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
+    use dreamvm::__private::core_heap::binary::alloc_sub_bin_raw;
+
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let self_pid = RawWord::local_pid(0, 1, 22);
+    let mount_bif = lookup_core_liveview_bif("mount", 5).unwrap();
+
+    // 1. Shifted HDR_SUB_BIN in both HeapBin (<=64B) and RefcBin (>64B),
+    //    for both map key lookup and value extraction, plus TAG_OVERFLOW sub-bin.
+    for (is_refc, spill_overflow) in [(false, false), (true, false), (false, true)] {
+        let mut owner = RegionOwner::with_capacity(4096, 64);
+        let expected_val = if is_refc {
+            "shifted-refc-value-".repeat(5)
+        } else {
+            "shifted-heap-val".to_owned()
+        };
+        let shifted_key_backing = if is_refc {
+            let mut pad = vec![0u8; 64];
+            pad.extend_from_slice(&shift_bytes_right(b"shifted_key", 3));
+            pad
+        } else {
+            shift_bytes_right(b"shifted_key", 3)
+        };
+        let key_byte_off = if is_refc { 64 } else { 0 };
+        let shifted_val_backing = shift_bytes_right(expected_val.as_bytes(), 5);
+
+        let mount_res = owner
+            .with_bif_ctx(|ctx| {
+                let key_w = alloc_binary_raw(&mut ctx.heap, b"core_sub_bin_view");
+                let k_orig = alloc_binary_raw(&mut ctx.heap, &shifted_key_backing);
+                let v_orig = alloc_binary_raw(&mut ctx.heap, &shifted_val_backing);
+                let saved_top = ctx.heap.young_top;
+                if spill_overflow {
+                    ctx.heap.young_top = ctx.heap.young.len();
+                }
+                let k_sub = alloc_sub_bin_raw(&mut ctx.heap, 0, 3, k_orig, key_byte_off, 11)
+                    .expect("shifted key sub_bin");
+                let v_sub = alloc_sub_bin_raw(&mut ctx.heap, 0, 5, v_orig, 0, expected_val.len())
+                    .expect("shifted val sub_bin");
+                if spill_overflow {
+                    ctx.heap.young_top = saved_top;
+                    assert_eq!(k_sub.tag(), dreamvm::__private::core_word::TAG_OVERFLOW);
+                    assert_eq!(v_sub.tag(), dreamvm::__private::core_word::TAG_OVERFLOW);
+                }
+                let params_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[(k_sub, v_sub)]).unwrap();
+                let k_mode = alloc_binary_raw(&mut ctx.heap, b"mode");
+                let v_mode = alloc_binary_raw(&mut ctx.heap, b"shifted");
+                let session_w =
+                    alloc_flatmap_pairs_raw(&mut ctx.heap, &[(k_mode, v_mode)]).unwrap();
+                let connect_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
+                invoke_core_bif(
+                    ctx,
+                    &atoms,
+                    &ets,
+                    self_pid,
+                    mount_bif,
+                    &[
+                        key_w,
+                        params_w,
+                        session_w,
+                        connect_w,
+                        RawWord::atom(ATOM_FALSE),
+                    ],
+                )
+                .expect("shifted sub_bin mount ok")
+            })
+            .unwrap()
+            .0;
+        let tup = read_tuple_elems(&owner, mount_res);
+        let kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, tup[2]);
+        assert_eq!(
+            decode_utf8_from_owner(&owner, kv_value(&kv, "text")),
+            expected_val
+        );
+    }
+
+    // 2. Out-of-bounds aligned HDR_SUB_BIN key must return ProjectionRefused for BOTH
+    //    HDR_REFC_BIN and HDR_HEAP_BIN backings.
+    for backing_len in [8usize, 80usize] {
+        let mut owner = RegionOwner::with_capacity(4096, 64);
+        let backing = vec![b'a'; backing_len];
+        let mount_res = owner
+            .with_bif_ctx(|ctx| {
+                let key_w = alloc_binary_raw(&mut ctx.heap, b"core_sub_bin_view");
+                let orig = alloc_binary_raw(&mut ctx.heap, &backing);
+                // byte_off = backing_len, byte_len = 6 (matches "needle".len()) -> out of bounds!
+                let bad_key = alloc_sub_bin_raw(&mut ctx.heap, 0, 0, orig, backing_len, 6).unwrap();
+                let val_w = alloc_binary_raw(&mut ctx.heap, b"x");
+                let params_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[(bad_key, val_w)]).unwrap();
+                let k_mode = alloc_binary_raw(&mut ctx.heap, b"mode");
+                let v_mode = alloc_binary_raw(&mut ctx.heap, b"oob_key");
+                let session_w =
+                    alloc_flatmap_pairs_raw(&mut ctx.heap, &[(k_mode, v_mode)]).unwrap();
+                let connect_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
+                invoke_core_bif(
+                    ctx,
+                    &atoms,
+                    &ets,
+                    self_pid,
+                    mount_bif,
+                    &[
+                        key_w,
+                        params_w,
+                        session_w,
+                        connect_w,
+                        RawWord::atom(ATOM_FALSE),
+                    ],
+                )
+                .expect("mount returns error name")
+            })
+            .unwrap()
+            .0;
+        let tup = read_tuple_elems(&owner, mount_res);
+        let kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, tup[2]);
+        assert_eq!(
+            decode_utf8_from_owner(&owner, kv_value(&kv, "text")),
+            "ProjectionRefused",
+            "aligned OOB sub_bin key (backing_len={backing_len}) must report ProjectionRefused"
+        );
+    }
+
+    // 3. KeyedRows::read with custom Limits { rows: 2000 } must stop at default cap (1024)
+    //    before visiting a malformed 1026th entry.
+    let mut owner = RegionOwner::with_capacity(32_768, 64);
+    let mount_res = owner
+        .with_bif_ctx(|ctx| {
+            use dreamvm::__private::BifCtxSink;
+            use dreamvm::codec::TermSink;
+            let mut sink = BifCtxSink::new(ctx, &atoms);
+            // Build list: 1025 valid rows followed by a malformed integer at index 1025.
+            let mut list = sink
+                .write_cons(RawWord::small(999), RawWord::nil())
+                .unwrap();
+            let k_text = RawWord::atom(atoms.intern("text"));
+            let v_text = sink.write_binary(b"ok").unwrap();
+            let row_map = sink.write_map_pairs(&[(k_text, v_text)]).unwrap();
+            for i in (0..1025i64).rev() {
+                let row_tup = sink.write_tuple(&[RawWord::small(i), row_map]).unwrap();
+                list = sink.write_cons(row_tup, list).unwrap();
+            }
+            let k_rows = sink.write_binary(b"rows").unwrap();
+            let params_w = sink.write_map_pairs(&[(k_rows, list)]).unwrap();
+            let k_mode = sink.write_binary(b"mode").unwrap();
+            let v_mode = sink.write_binary(b"rows_cap").unwrap();
+            let session_w = sink.write_map_pairs(&[(k_mode, v_mode)]).unwrap();
+            let connect_w = sink.write_map_pairs(&[]).unwrap();
+            let key_w = sink.write_binary(b"core_sub_bin_view").unwrap();
+            invoke_core_bif(
+                ctx,
+                &atoms,
+                &ets,
+                self_pid,
+                mount_bif,
+                &[
+                    key_w,
+                    params_w,
+                    session_w,
+                    connect_w,
+                    RawWord::atom(ATOM_FALSE),
+                ],
+            )
+            .expect("mount returns error name")
+        })
+        .unwrap()
+        .0;
+    let tup = read_tuple_elems(&owner, mount_res);
+    let kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, tup[2]);
+    assert_eq!(
+        decode_utf8_from_owner(&owner, kv_value(&kv, "text")),
+        "LimitExceeded",
+        "KeyedRows::read must stop at 1024 before decoding malformed row 1026"
+    );
+}
+
+#[test]
+fn native_codecs_enforce_row_and_route_limits_before_materialization() {
+    use dreamvm::__private::BifCtxSink;
+    use dreamvm::codec::{DecodeError, TermSink};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DECODED_ROWS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Debug)]
+    struct CountedRow;
+    impl<'a> Decode<'a> for CountedRow {
+        fn decode_beam<'turn>(
+            _: &TurnDecoder<'a, 'turn>,
+            _: BrandWord<'turn>,
+        ) -> Result<Self, DecodeError> {
+            DECODED_ROWS.fetch_add(1, Ordering::SeqCst);
+            Ok(Self)
+        }
+    }
+
+    let atoms = AtomTable::with_bootstrap();
+    let mut owner = RegionOwner::with_capacity(32_768, 64);
+
+    // 1. KeyedRows::decode_beam must stop at 1024 rows instead of decoding all 1100.
+    DECODED_ROWS.store(0, Ordering::SeqCst);
+    let list_raw = owner
+        .with_bif_ctx(|ctx| {
+            let mut sink = BifCtxSink::new(ctx, &atoms);
+            let mut tail = RawWord::nil();
+            for i in (0..1100i64).rev() {
+                let pair = sink
+                    .write_tuple(&[RawWord::small(i), RawWord::small(0)])
+                    .unwrap();
+                tail = sink.write_cons(pair, tail).unwrap();
+            }
+            tail
+        })
+        .unwrap()
+        .0;
+    let read = TurnRead::new(
+        [
+            &owner.young[..owner.young_top],
+            &owner.old[..owner.old_top],
+            &owner.lit,
+            &[],
+        ],
+        &owner.bins,
+    );
+    let scratch = TurnByteScratch::new();
+    let dec = TurnDecoder::new(&read, &atoms, &scratch);
+    let err = KeyedRows::<CountedRow>::decode_beam(&dec, read.brand(list_raw)).unwrap_err();
+    assert!(matches!(err, DecodeError::WrongType { .. }));
+    assert_eq!(
+        DECODED_ROWS.load(Ordering::SeqCst),
+        1024,
+        "KeyedRows::decode_beam must not decode past the 1024-row bound"
+    );
+
+    // 2. InternalRoute::decode_beam must reject oversized (>65_536 B) binaries before UTF-8/String copy.
+    let huge_non_utf8 = vec![0xFFu8; 70_000];
+    let bin_raw = owner
+        .with_bif_ctx(|ctx| alloc_binary_raw(&mut ctx.heap, &huge_non_utf8))
+        .unwrap()
+        .0;
+    let read = TurnRead::new(
+        [
+            &owner.young[..owner.young_top],
+            &owner.old[..owner.old_top],
+            &owner.lit,
+            &[],
+        ],
+        &owner.bins,
+    );
+    let scratch = TurnByteScratch::new();
+    let dec = TurnDecoder::new(&read, &atoms, &scratch);
+    let route_err = InternalRoute::decode_beam(&dec, read.brand(bin_raw)).unwrap_err();
+    assert!(
+        matches!(route_err, DecodeError::WrongType { .. }),
+        "oversized route binary must fail size check before UTF-8 decode, got {route_err:?}"
+    );
+
+    // 3. SVG ViewBox keeps its uncapped geometry contract even past 65,536 whitespace bytes.
+    let padded_vbox = format!("0{}0 1 1", " ".repeat(65_537));
+    let vbox_raw = owner
+        .with_bif_ctx(|ctx| alloc_binary_raw(&mut ctx.heap, padded_vbox.as_bytes()))
+        .unwrap()
+        .0;
+    let read_vb = TurnRead::new(
+        [
+            &owner.young[..owner.young_top],
+            &owner.old[..owner.old_top],
+            &owner.lit,
+            &[],
+        ],
+        &owner.bins,
+    );
+    let dec_vb = TurnDecoder::new(&read_vb, &atoms, &scratch);
+    let decoded_vb = dreamvm_liveview::ViewBox::decode_beam(&dec_vb, read_vb.brand(vbox_raw))
+        .expect("padded ViewBox over 64 KiB must still decode");
+    assert_eq!(decoded_vb.to_string(), "0 0 1 1");
 }

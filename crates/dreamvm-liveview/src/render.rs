@@ -295,8 +295,9 @@ impl<A> KeyedRows<A> {
 impl<A: Assigns> Field for KeyedRows<A> {
     fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
         b.nested(|| {
+            let max_rows = b.row_limit().min(crate::Limits::default().rows);
             let mut rows = Vec::new();
-            v.try_for_each_list(b.row_limit(), |_, row| {
+            v.try_for_each_list(max_rows, |_, row| {
                 b.nodes(1)?; // list cell, independent of logical container depth
                 b.nested(|| {
                     if row.tuple_arity()? != Some(2) {

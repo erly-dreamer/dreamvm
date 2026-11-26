@@ -71,12 +71,12 @@ pub use render::{
 pub use view::*;
 
 use dreamvm::__private::core_bif::CoreBifEnv;
-use dreamvm::__private::core_heap::binary::{ON_HEAP_BIN_LIMIT, read_bits_be_u64};
+use dreamvm::__private::core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm::__private::core_heap::flatmap::{MAX_FLATMAP_ARITY, find_atom_key_fast};
 use dreamvm::__private::core_heap::hamt::{binary_key_hash, immediate_key_hash};
 use dreamvm::__private::core_heap::region::{OffHeapBinTable, TurnRead};
 use dreamvm::__private::core_word::{
-    AtomTable, BrandWord, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLATMAP, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLATMAP, HDR_HAMT_NODE, HDR_HEAP_BIN,
     HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK,
     TAG_TUPLE,
 };
@@ -85,7 +85,8 @@ use dreamvm::prelude::{Atom, atom};
 /// Maximum candidate pairs examined by one synchronous field lookup.
 pub const MAX_MAP_PAIRS: usize = 4096;
 
-/// Callback, conversion or admission failure. Malformed wire input raises `badarg`.
+/// Callback, conversion or admission failure. Malformed wire input raises
+/// `badarg`; budget and allocation refusals raise `system_limit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewError {
     /// No immutable registration has this route key.
@@ -321,62 +322,44 @@ impl<'a> MapValueRef<'a> {
                 let orig = sub[1];
                 let byte_off = sub[2].0 as usize;
                 let byte_len = sub[3].0 as usize;
-                let orig_tail = object_tail_checked(&read, self.overflow, orig, TAG_BOXED)?
-                    .ok_or(ViewError::ProjectionRefused)?;
-                let orig_hdr = orig_tail.first().ok_or(ViewError::ProjectionRefused)?.0;
-                let orig_total = match orig_hdr & HDR_SUBTAG_MASK {
-                    HDR_HEAP_BIN | HDR_REFC_BIN => RawWord::header_payload(orig_hdr),
-                    _ => return Err(ViewError::ProjectionRefused),
-                };
                 let needed_bits = byte_off
                     .checked_mul(8)
                     .and_then(|b| b.checked_add(usize::from(bit_off_rem)))
                     .and_then(|b| b.checked_add(byte_len.checked_mul(8)?))
                     .ok_or(ViewError::ProjectionRefused)?;
-                if needed_bits > orig_total.saturating_mul(8) {
-                    return Err(ViewError::ProjectionRefused);
-                }
+                let root = resolve_root_bin(&read, self.overflow, self.bins, orig, needed_bits)?;
                 if byte_len > max_bytes {
                     return Err(ViewError::LimitExceeded);
                 }
                 if bit_off_rem == 0 {
                     let end = byte_off + byte_len;
-                    match orig_hdr & HDR_SUBTAG_MASK {
-                        HDR_REFC_BIN => {
-                            let bin_id =
-                                orig_tail.get(1).ok_or(ViewError::ProjectionRefused)?.0 as u32;
-                            let full = self
-                                .bins
-                                .get_slice(bin_id, orig_total)
-                                .ok_or(ViewError::ProjectionRefused)?;
+                    match root {
+                        ResolvedRootBin::Slice(full) => {
                             let window = full
                                 .get(byte_off..end)
                                 .ok_or(ViewError::ProjectionRefused)?;
                             Ok(Some(read_fn(window)))
                         }
-                        HDR_HEAP_BIN => {
-                            let data_words = orig_total.div_ceil(8);
-                            let words = orig_tail
-                                .get(1..1 + data_words)
-                                .ok_or(ViewError::ProjectionRefused)?;
-                            lend_heap_bin_window(words, orig_total, byte_off, end, read_fn)
-                                .map(Some)
+                        ResolvedRootBin::HeapWords { words, total } => {
+                            lend_heap_bin_window(words, total, byte_off, end, read_fn).map(Some)
                         }
-                        _ => Err(ViewError::ProjectionRefused),
                     }
                 } else {
-                    if (self.raw.0 & TAG_MASK) != TAG_BOXED {
-                        return Err(ViewError::ProjectionRefused);
+                    if byte_len == 0 {
+                        return Ok(Some(read_fn(&[])));
                     }
                     let mut out = Vec::new();
                     out.try_reserve(byte_len)
                         .map_err(|_| ViewError::AllocationRefused)?;
-                    let bw = BrandWord::from_raw_unchecked_brand(self.raw);
+                    let shift = bit_off_rem;
+                    let rshift = 8 - shift;
+                    let mut prev = root.byte_at(byte_off).ok_or(ViewError::ProjectionRefused)?;
                     for i in 0..byte_len {
-                        let b = read_bits_be_u64(&read, bw, i * 8, 8)
-                            .ok_or(ViewError::ProjectionRefused)?
-                            as u8;
-                        out.push(b);
+                        let next = root
+                            .byte_at(byte_off + i + 1)
+                            .ok_or(ViewError::ProjectionRefused)?;
+                        out.push((prev << shift) | (next >> rshift));
+                        prev = next;
                     }
                     Ok(Some(read_fn(&out)))
                 }
@@ -773,6 +756,70 @@ fn lend_heap_bin_window<R>(
     }
 }
 
+enum ResolvedRootBin<'a> {
+    Slice(&'a [u8]),
+    HeapWords { words: &'a [RawWord], total: usize },
+}
+
+impl ResolvedRootBin<'_> {
+    #[inline(always)]
+    fn byte_at(&self, index: usize) -> Option<u8> {
+        match *self {
+            Self::Slice(slice) => slice.get(index).copied(),
+            Self::HeapWords { words, total } => {
+                if index >= total {
+                    return None;
+                }
+                words
+                    .get(index >> 3)
+                    .map(|w| (w.0 >> ((index & 7) * 8)) as u8)
+            }
+        }
+    }
+}
+
+fn resolve_root_bin<'a>(
+    read: &TurnRead<'a, 'a>,
+    overflow: &'a [RawWord],
+    bins: &'a OffHeapBinTable,
+    orig: RawWord,
+    needed_bits: usize,
+) -> Result<ResolvedRootBin<'a>, ViewError> {
+    let orig_tail = object_tail_checked(read, overflow, orig, TAG_BOXED)?
+        .ok_or(ViewError::ProjectionRefused)?;
+    let orig_hdr = orig_tail.first().ok_or(ViewError::ProjectionRefused)?.0;
+    let orig_total = match orig_hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN | HDR_REFC_BIN => RawWord::header_payload(orig_hdr),
+        _ => return Err(ViewError::ProjectionRefused),
+    };
+    let orig_bits = orig_total
+        .checked_mul(8)
+        .ok_or(ViewError::ProjectionRefused)?;
+    if needed_bits > orig_bits {
+        return Err(ViewError::ProjectionRefused);
+    }
+    match orig_hdr & HDR_SUBTAG_MASK {
+        HDR_REFC_BIN => {
+            let bin_id = orig_tail.get(1).ok_or(ViewError::ProjectionRefused)?.0 as u32;
+            let full = bins
+                .get_slice(bin_id, orig_total)
+                .ok_or(ViewError::ProjectionRefused)?;
+            Ok(ResolvedRootBin::Slice(full))
+        }
+        HDR_HEAP_BIN => {
+            let data_words = orig_total.div_ceil(8);
+            let words = orig_tail
+                .get(1..1 + data_words)
+                .ok_or(ViewError::ProjectionRefused)?;
+            Ok(ResolvedRootBin::HeapWords {
+                words,
+                total: orig_total,
+            })
+        }
+        _ => Err(ViewError::ProjectionRefused),
+    }
+}
+
 /// Compare a BEAM map key against `needle` without allocating when lengths differ.
 fn binary_key_eq<'a>(
     read: &TurnRead<'a, 'a>,
@@ -816,46 +863,41 @@ fn binary_key_eq<'a>(
             }
             let byte_off = sub[2].0 as usize;
             let byte_len = needle.len();
+            let needed_bits = byte_off
+                .checked_mul(8)
+                .and_then(|b| b.checked_add(usize::from(bit_off_rem)))
+                .and_then(|b| b.checked_add(byte_len.checked_mul(8)?))
+                .ok_or(ViewError::ProjectionRefused)?;
+            let root = resolve_root_bin(read, overflow, bins, sub[1], needed_bits)?;
             if bit_off_rem == 0 {
-                let orig_tail = object_tail_checked(read, overflow, sub[1], TAG_BOXED)?
-                    .ok_or(ViewError::ProjectionRefused)?;
-                let orig_hdr = orig_tail.first().ok_or(ViewError::ProjectionRefused)?.0;
-                let end = byte_off
-                    .checked_add(byte_len)
-                    .ok_or(ViewError::ProjectionRefused)?;
-                match orig_hdr & HDR_SUBTAG_MASK {
-                    HDR_REFC_BIN => {
-                        let orig_total = RawWord::header_payload(orig_hdr);
-                        let bin_id = orig_tail.get(1).ok_or(ViewError::ProjectionRefused)?.0 as u32;
-                        let full = bins
-                            .get_slice(bin_id, orig_total)
+                let end = byte_off + byte_len;
+                match root {
+                    ResolvedRootBin::Slice(full) => {
+                        let window = full
+                            .get(byte_off..end)
                             .ok_or(ViewError::ProjectionRefused)?;
-                        Ok(full.get(byte_off..end) == Some(needle))
+                        Ok(window == needle)
                     }
-                    HDR_HEAP_BIN => {
-                        let orig_total = RawWord::header_payload(orig_hdr);
-                        if end > orig_total {
-                            return Err(ViewError::ProjectionRefused);
-                        }
-                        let words = orig_tail
-                            .get(1..1 + orig_total.div_ceil(8))
-                            .ok_or(ViewError::ProjectionRefused)?;
-                        lend_heap_bin_window(words, orig_total, byte_off, end, |s| s == needle)
+                    ResolvedRootBin::HeapWords { words, total } => {
+                        lend_heap_bin_window(words, total, byte_off, end, |s| s == needle)
                     }
-                    _ => Err(ViewError::ProjectionRefused),
                 }
             } else {
-                if (raw.0 & TAG_MASK) != TAG_BOXED {
-                    return Err(ViewError::ProjectionRefused);
+                if needle.is_empty() {
+                    return Ok(true);
                 }
-                let bw = BrandWord::from_raw_unchecked_brand(raw);
+                let shift = bit_off_rem;
+                let rshift = 8 - shift;
+                let mut prev = root.byte_at(byte_off).ok_or(ViewError::ProjectionRefused)?;
                 for (i, &expected) in needle.iter().enumerate() {
-                    let actual = read_bits_be_u64(read, bw, i * 8, 8)
-                        .ok_or(ViewError::ProjectionRefused)?
-                        as u8;
+                    let next = root
+                        .byte_at(byte_off + i + 1)
+                        .ok_or(ViewError::ProjectionRefused)?;
+                    let actual = (prev << shift) | (next >> rshift);
                     if actual != expected {
                         return Ok(false);
                     }
+                    prev = next;
                 }
                 Ok(true)
             }
