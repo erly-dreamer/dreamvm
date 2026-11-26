@@ -51,10 +51,8 @@ pub enum ConnDirective {
 /// connection directive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestOutcome {
-    /// Bytes to write back to the requester. `None` means "no reply":
-    /// OTP's `do_request` `return`s without replying on a refused
-    /// non-local request; we never hit that path because the driver only
-    /// admits local peers, but the `Option` is kept for shape parity.
+    /// Bytes to write back to the requester. `None` directs the driver
+    /// to close without a reply.
     pub reply: Option<Vec<u8>>,
     /// What to do with the connection.
     pub directive: ConnDirective,
@@ -92,6 +90,9 @@ impl<C: CreationClock> EpmdDaemon<C> {
     }
 
     /// Handle a decoded request from connection `conn`.
+    ///
+    /// A directly constructed registration with a name or extra field
+    /// exceeding its 16-bit wire length is closed without a reply.
     pub fn handle(&mut self, conn: ConnId, request: Request) -> RequestOutcome {
         match request {
             Request::Alive2(req) => self.handle_alive2(conn, req),
@@ -124,14 +125,17 @@ impl<C: CreationClock> EpmdDaemon<C> {
         // the registration is dropped without a reply: OTP's daemon is
         // already gone by then (`epmd_srv.c:1036`), and its clients see
         // a closed connection, not a wire refusal.
-        if self.stopping {
+        if self.stopping
+            || name.len() > usize::from(u16::MAX)
+            || extra.len() > usize::from(u16::MAX)
+        {
             return RequestOutcome {
                 reply: None,
                 directive: ConnDirective::Close,
             };
         }
 
-        match self.registry.register(
+        let (result, creation, directive) = match self.registry.register(
             &name,
             port,
             node_type,
@@ -141,22 +145,21 @@ impl<C: CreationClock> EpmdDaemon<C> {
             extra,
             conn,
         ) {
-            RegisterOutcome::Accepted { creation } => RequestOutcome {
-                reply: Some(response::encode_alive2_resp(0, creation, highest_version)),
-                directive: ConnDirective::Keep,
-            },
-            // OTP replies result=1, creation=99 and the one-shot connection
-            // closes (the node never set s->keep). `epmd_srv.c:819-820`.
-            RegisterOutcome::NameInUse => RequestOutcome {
-                reply: Some(response::encode_alive2_resp(1, 99, highest_version)),
-                directive: ConnDirective::Close,
-            },
+            RegisterOutcome::Accepted { creation } => (0, creation, ConnDirective::Keep),
+            RegisterOutcome::NameInUse => (1, 99, ConnDirective::Close),
+        };
+        let reply = response::encode_alive2_resp(result, creation, highest_version)
+            .expect("registry creation and refusal value fit the selected reply version");
+        RequestOutcome {
+            reply: Some(reply),
+            directive,
         }
     }
 
     fn handle_port_please2(&self, name: &str) -> RequestOutcome {
         let reply = match self.registry.lookup(name) {
-            Some(rec) => response::encode_port2_resp_found(rec, name),
+            Some(rec) => response::encode_port2_resp_found(rec, name)
+                .expect("registration bounds both PORT2 field lengths"),
             None => response::encode_port2_resp_not_found(),
         };
         RequestOutcome {

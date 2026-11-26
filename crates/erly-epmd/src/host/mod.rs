@@ -459,11 +459,109 @@ mod tests {
     }
 
     #[test]
+    fn retirement_evicts_oldest_departed_history_at_capacity() {
+        const DEPARTED_CAPACITY: usize = 1000;
+        for by_name in [false, true] {
+            let mut registry = Registry::new(AdvancingClock(1000));
+            let admit = |registry: &mut Registry<AdvancingClock>, name: &str, conn| {
+                registry.register(
+                    name,
+                    1,
+                    NodeType::Normal,
+                    Protocol::TcpIpv4,
+                    6,
+                    6,
+                    Vec::new(),
+                    conn,
+                )
+            };
+            // Admit all names before retirement so admission cannot enforce
+            // the history limit on behalf of either cleanup path.
+            for i in 0..=DEPARTED_CAPACITY {
+                admit(&mut registry, &format!("n{i}"), ConnId(i as u64));
+            }
+            for i in 0..=DEPARTED_CAPACITY {
+                if by_name {
+                    registry.unregister_by_name(&format!("n{i}"));
+                } else {
+                    registry.drop_connection(ConnId(i as u64));
+                }
+            }
+            assert_eq!(
+                admit(&mut registry, "n0", ConnId(0)),
+                RegisterOutcome::Accepted { creation: 2002 },
+            );
+        }
+    }
+
+    #[test]
+    fn typed_daemon_refuses_unrepresentable_registration_fields() {
+        let mut daemon = EpmdDaemon::new(EPMD_PORT, FixedClock(100));
+        let max = usize::from(u16::MAX);
+        for (name, extra) in [
+            ("x".repeat(max + 1), Vec::new()),
+            ("x".to_owned(), vec![0; max + 1]),
+        ] {
+            let conn = ConnId(1);
+            let outcome = daemon.handle(
+                conn,
+                Request::Alive2(Alive2Req {
+                    name: name.clone(),
+                    port: 1234,
+                    node_type: NodeType::Normal,
+                    protocol: Protocol::TcpIpv4,
+                    highest_version: 6,
+                    lowest_version: 6,
+                    extra,
+                }),
+            );
+            assert_eq!(outcome.directive, ConnDirective::Close);
+            assert_eq!(outcome.reply, None);
+            assert!(daemon.registry().lookup(&name).is_none());
+        }
+    }
+
+    #[test]
+    fn public_response_encoders_check_wire_widths() {
+        let max = usize::from(u16::MAX);
+        assert!(encode_alive2_resp(0, u32::from(u16::MAX) + 1, 5).is_err());
+        let legacy = encode_alive2_resp(0, u32::from(u16::MAX), 5).unwrap();
+        assert_eq!(
+            decode_register_response(&legacy).unwrap().creation,
+            u32::from(u16::MAX)
+        );
+        let modern = encode_alive2_resp(0, u32::MAX, 6).unwrap();
+        assert_eq!(
+            decode_register_response(&modern).unwrap().creation,
+            u32::MAX
+        );
+
+        let mut record = NodeRecord {
+            port: 1234,
+            node_type: NodeType::Normal,
+            protocol: Protocol::TcpIpv4,
+            highest_version: 6,
+            lowest_version: 6,
+            extra: vec![0; max],
+            creation: 4,
+            conn: ConnId(1),
+        };
+        let name = "x".repeat(max);
+        let reply = encode_port2_resp_found(&record, &name).unwrap();
+        assert_eq!(reply.len(), 14 + 2 * max);
+        assert!(matches!(
+            encode_port2_resp_found(&record, &"x".repeat(max + 1)),
+            Err(crate::EpmdError::NameLengthExceeded { .. })
+        ));
+        record.extra.push(0);
+        assert!(matches!(
+            encode_port2_resp_found(&record, &name),
+            Err(crate::EpmdError::ExtraLengthExceeded { .. })
+        ));
+    }
+
+    #[test]
     fn creation_history_is_bounded_and_evicts_oldest_departed() {
-        // Mirrors OTP's MAX_UNREG_COUNT (epmd_srv.c:1454-1465): a re-
-        // registration of a name still in the departed FIFO bumps from its
-        // last counter, but once the FIFO is full the oldest departed name's
-        // history is discarded and it re-seeds from the clock.
         let mut registry = Registry::new(AdvancingClock(1000));
 
         // Fill the departed FIFO to capacity: each name registers fresh
@@ -490,7 +588,7 @@ mod tests {
             registry.unregister_by_name(&name);
         }
 
-        // A fresh name evicts the oldest departed entry (n0) to make room.
+        // With the departed history full, retiring newborn evicts n0.
         assert!(matches!(
             registry.register(
                 "newborn",
@@ -504,6 +602,7 @@ mod tests {
             ),
             RegisterOutcome::Accepted { .. }
         ));
+        assert_eq!(registry.unregister_by_name("newborn"), Some(ConnId(1000)));
 
         // n0 was evicted: re-registration re-seeds (the next advancing seed is
         // 2001, so the bumped counter is 2002) rather than bumping from its old
@@ -528,27 +627,23 @@ mod tests {
             "evicted n0 re-seeds instead of bumping from 1001"
         );
 
-        // n999 is still in the FIFO: re-registration bumps from its last
-        // counter (seed 1999 -> 2000 -> bump 2001).
-        let RegisterOutcome::Accepted {
-            creation: n999_creation,
-        } = registry.register(
-            "n999",
-            1,
-            NodeType::Normal,
-            Protocol::TcpIpv4,
-            6,
-            6,
-            Vec::new(),
-            ConnId(1002),
-        )
-        else {
-            panic!("n999 re-register should be accepted");
-        };
-        assert_eq!(
-            n999_creation, 2001,
-            "retained n999 bumps from its last counter 2000"
-        );
+        // Only one departure exceeded capacity. Both surviving names
+        // advance their retained counters when they register again.
+        for (name, creation, conn) in [("n1", 1003, 1002), ("n999", 2001, 1003)] {
+            assert_eq!(
+                registry.register(
+                    name,
+                    1,
+                    NodeType::Normal,
+                    Protocol::TcpIpv4,
+                    6,
+                    6,
+                    Vec::new(),
+                    ConnId(conn),
+                ),
+                RegisterOutcome::Accepted { creation },
+            );
+        }
     }
 
     #[test]
