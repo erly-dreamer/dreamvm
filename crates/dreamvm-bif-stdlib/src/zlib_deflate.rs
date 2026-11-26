@@ -474,8 +474,10 @@ impl RawDeflate {
         DeflateStepStatus::Buffer
     }
 
-    /// Reset the stream to its post-`deflateInit` state.
-    pub(crate) fn reset(&mut self) -> Result<(), ()> {
+    /// Reset the stream, clearing window, checksum, dictionary, and pending
+    /// framing state. Infallible; the current configuration (including any
+    /// `params` level/strategy update) is retained for the reused codec.
+    pub(crate) fn reset(&mut self) {
         self.inner = Deflate::new_with_config(self.config);
         self.window.clear();
         self.checksum = ChecksumState::new(self.framing);
@@ -487,7 +489,6 @@ impl RawDeflate {
         self.pending_trailer_pos = 0;
         self.pending_trailer_len = 0;
         self.finished = false;
-        Ok(())
     }
 
     /// End the stream and report `DataError` if ended before completion.
@@ -524,7 +525,8 @@ pub(crate) fn etf_zlib_compress(input: &[u8], level: u8) -> Option<Vec<u8>> {
             return Some(out);
         }
         if consumed == 0 && produced == 0 && status == Status::BufError && offset == input.len() {
-            // Try finishing again if buffer stalled.
+            // Finish stalled with all input consumed and zero progress: the
+            // stream cannot complete, so report failure instead of looping.
             return None;
         }
     }
@@ -573,6 +575,7 @@ mod tests {
         let mut decoded = vec![0u8; 512];
         let step = decoder.step(&compressed, &mut decoded).unwrap();
         assert_eq!(step.status, InflateStatus::StreamEnd);
+        assert_eq!(step.consumed, compressed.len());
         assert_eq!(&decoded[..step.produced], input.as_slice());
         assert_eq!(encoder.end(), DeflateStepStatus::Ok);
     }

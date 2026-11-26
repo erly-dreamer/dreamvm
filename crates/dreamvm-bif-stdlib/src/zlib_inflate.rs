@@ -178,26 +178,27 @@ impl RawInflate {
     }
 
     /// Restore the stream to its post-init state while preserving `windowBits`.
-    pub(crate) fn reset(&mut self) -> InflateStatus {
+    pub(crate) fn reset(&mut self) {
         self.inner = Inflate::new(self.expect_header, self.window_bits);
         self.history_cap = self.initial_history_cap;
         self.auto_window = self.expect_header && (self.window_bits == 0 || self.window_bits == 32);
         self.hdr_len = 0;
         self.history.clear();
-        InflateStatus::Ok
     }
 
-    /// Copy the current decoder sliding-window history into `output`.
-    pub(crate) fn get_dictionary(
-        &mut self,
-        output: &mut [u8; 32 * 1024],
-    ) -> Result<usize, InflateStatus> {
+    /// Copy up to `output.len()` bytes of the decoder sliding-window history
+    /// (most recent last) into `output`, returning the copied length.
+    pub(crate) fn get_dictionary(&self, output: &mut [u8; 32 * 1024]) -> usize {
         let len = self.history.len().min(output.len());
         output[..len].copy_from_slice(&self.history[self.history.len() - len..]);
-        Ok(len)
+        len
     }
 
-    /// Install the preset dictionary after zlib reports `NeedDictionary`.
+    /// Install the preset dictionary.
+    ///
+    /// Wrapped (zlib/gzip) streams accept it only while the decoder is waiting
+    /// for the dictionary (`NeedDictionary`); raw streams accept it any time
+    /// after init/reset.
     pub(crate) fn set_dictionary(&mut self, bytes: &[u8]) -> InflateStatus {
         if u32::try_from(bytes.len()).is_err() {
             return InflateStatus::StreamError;
@@ -288,6 +289,7 @@ mod tests {
             );
         }
         assert!(finished);
+        assert_eq!(offset, compressed.len());
         assert_eq!(decoded, input);
     }
 
@@ -313,16 +315,16 @@ mod tests {
             let s2 = dec.step(&comp[1..], &mut out[s1.produced..]).expect("rest");
             assert_eq!(s1.produced + s2.produced, payload.len());
             let mut dict = [0u8; 32 * 1024];
-            let dlen = dec.get_dictionary(&mut dict).expect("get_dictionary");
+            let dlen = dec.get_dictionary(&mut dict);
             assert_eq!(dlen, 512, "wbits={wbits}");
             assert_eq!(&dict[..dlen], &payload[payload.len() - 512..]);
 
             // Reset restores the automatic window cap for a subsequent larger stream.
-            assert_eq!(dec.reset(), InflateStatus::Ok);
+            dec.reset();
             let comp15 = etf_zlib_compress(&payload, 6).expect("wbits=15 compress");
             let s3 = dec.step(&comp15, &mut out).expect("wbits=15 inflate");
             assert_eq!(s3.produced, payload.len());
-            let dlen15 = dec.get_dictionary(&mut dict).expect("get_dictionary 15");
+            let dlen15 = dec.get_dictionary(&mut dict);
             assert_eq!(dlen15, payload.len(), "wbits={wbits} after reset");
         }
     }

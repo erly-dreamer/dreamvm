@@ -46,7 +46,7 @@ use crate::re::{
 use crate::time_calendar::{calendar_to_posix, os_system_time_us, us_to_triple};
 use crate::zlib_deflate::{DeflateFlush, DeflateInitError, DeflateStepStatus, RawDeflate};
 use crate::zlib_inflate::{InflateInitError, InflateStatus, RawInflate};
-use crate::zlib_mod::{EosBehavior, ZlibMode};
+use crate::zlib_mod::EosBehavior;
 
 // ============================================================================
 // Shared Helpers
@@ -3312,7 +3312,10 @@ enum PendingInflateOut {
 enum CoreZlibMode {
     Uninit,
     Deflate {
-        mode: ZlibMode,
+        /// Raw framing (negative `windowBits`): the `deflateSetDictionary`
+        /// result adler is seeded from 0 rather than the standard 1 (OTP
+        /// returns 38404390 for `<<"abc">>` raw vs 38600999 wrapped).
+        raw_mode: bool,
         enc: RawDeflate,
         pending_out: Option<PendingDeflateOut>,
     },
@@ -3560,17 +3563,10 @@ fn impl_zlib_deflate_init_nif_6<'call>(
             if method != 8 {
                 return Err(ZlibErr::ErrorName("stream_error"));
             }
-            let mode = if wbits < 0 {
-                ZlibMode::Raw
-            } else if (16..32).contains(&wbits) {
-                ZlibMode::Gzip
-            } else {
-                ZlibMode::Zlib
-            };
             match RawDeflate::new(level, wbits, mem_lvl, strategy) {
                 Ok(enc) => {
                     *st = CoreZlibMode::Deflate {
-                        mode,
+                        raw_mode: wbits < 0,
                         enc,
                         pending_out: None,
                     };
@@ -3834,9 +3830,7 @@ fn impl_zlib_inflate_nif_4<'call>(
                         return Err(ZlibErr::ErrorName("data_error"));
                     }
                     EosBehavior::Reset => {
-                        if dec.reset() != InflateStatus::Ok {
-                            return Err(ZlibErr::ErrorName("stream_error"));
-                        }
+                        dec.reset();
                         *eos = false;
                     }
                     EosBehavior::Cut => queue.clear(),
@@ -4040,7 +4034,8 @@ fn impl_zlib_deflate_reset_nif_1<'call>(
             };
             *pending_out = None;
             r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            enc.reset().map_err(|_| ZlibErr::ErrorName("stream_error"))
+            enc.reset();
+            Ok(())
         })
     }) else {
         return BifRet::err(BifErr::BadArg);
@@ -4072,11 +4067,8 @@ fn impl_zlib_inflate_reset_nif_1<'call>(
             *pending_out = None;
             r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
             *eos = false;
-            if dec.reset() == InflateStatus::Ok {
-                Ok(())
-            } else {
-                Err(ZlibErr::ErrorName("stream_error"))
-            }
+            dec.reset();
+            Ok(())
         })
     }) else {
         return BifRet::err(BifErr::BadArg);
@@ -4099,12 +4091,12 @@ fn impl_zlib_deflate_set_dict_nif_2<'call>(
         env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             let mut st = r.state.lock().unwrap_or_else(|e| e.into_inner());
-            let CoreZlibMode::Deflate { mode, enc, .. } = &mut *st else {
+            let CoreZlibMode::Deflate { raw_mode, enc, .. } = &mut *st else {
                 return Err(ZlibErr::ErrorName("not_initialized"));
             };
             match enc.set_dictionary(&dict) {
                 DeflateStepStatus::Ok => {
-                    let out_adler = if *mode == ZlibMode::Raw {
+                    let out_adler = if *raw_mode {
                         let mut a = Adler32::from_checksum(0);
                         a.write_slice(&dict);
                         a.checksum()
@@ -4178,16 +4170,9 @@ fn impl_zlib_inflate_get_dict_nif_1<'call>(
                 .as_mut_slice()
                 .try_into()
                 .expect("32 KiB inflate dictionary window");
-            match dec.get_dictionary(window) {
-                Ok(len) => {
-                    bytes.truncate(len);
-                    Ok(Ok(bytes))
-                }
-                Err(InflateStatus::MemoryError) => Ok(Err("mem_error")),
-                Err(InflateStatus::DataError) => Err(ZlibErr::ErrorName("data_error")),
-                Err(InflateStatus::StreamError) => Err(ZlibErr::ErrorName("stream_error")),
-                Err(_) => Ok(Err("unknown_error")),
-            }
+            let len = dec.get_dictionary(window);
+            bytes.truncate(len);
+            Ok(Ok(bytes))
         })
     }) else {
         return BifRet::err(BifErr::BadArg);
