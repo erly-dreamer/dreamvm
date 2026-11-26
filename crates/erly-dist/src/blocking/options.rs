@@ -133,7 +133,13 @@ impl ConnectOptions {
 pub struct AcceptOptions {
     /// Options for the EPMD registration.
     pub epmd: erly_epmd::blocking::ConnectOptions,
-    /// Timeout for a single acceptor-side handshake.
+    /// Socket read/write timeout applied to each I/O step of an
+    /// acceptor-side handshake.
+    ///
+    /// The value is installed on the accepted stream and bounds each
+    /// individual handshake read and write; it is not a deadline spanning
+    /// the whole handshake. The accept predicate and `wait_pending_resolver`
+    /// hooks run outside these socket timeouts and own their duration.
     ///
     /// Default: 10 s.
     pub handshake_timeout: Duration,

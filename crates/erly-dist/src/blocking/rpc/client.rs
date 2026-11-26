@@ -155,8 +155,9 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
         &self.peer_info
     }
 
-    /// The per-call RPC timeout (the round-trip deadline each query waits for a
-    /// reply before returning a timeout error). Defaults to
+    /// The per-call RPC timeout: a reply-wait budget checked between driver
+    /// steps, not a whole-operation deadline. It does not cover the initial
+    /// send, and no individual adapter send is capped by it. Defaults to
     /// [`DEFAULT_RPC_TIMEOUT`].
     pub fn rpc_timeout(&self) -> Duration {
         self.rpc_timeout
@@ -281,9 +282,13 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
     }
 
     /// Drive one RPC round-trip with an explicit per-call `timeout`,
-    /// overriding the client default. For calls whose round-trip deadline
+    /// overriding the client default. For calls whose reply deadline
     /// is intrinsic to the operation (a `timer:sleep` leg, a long
     /// `analyze`) rather than the caller's general preference.
+    ///
+    /// The timeout budgets the reply drive and starts after the request has
+    /// been handed to the adapter; it does not cover request construction,
+    /// the initial send, or any adapter callback work.
     pub fn run_rpc_with_timeout(&mut self, env: RpcEnvelope, timeout: Duration) -> Result<Term, E> {
         self.run_rpc_with_timeout_observing_send(env, timeout)
             .map_err(RunRpcError::into_error)

@@ -67,12 +67,24 @@ impl DistListener {
         self.accept_predicate = predicate;
     }
 
-    /// Accept the next incoming connection, blocking indefinitely.
+    /// Accept the next incoming connection, waiting without a practical
+    /// time bound: the arrival deadline is capped at the ~10-year horizon
+    /// `deadline_after` substitutes when the requested duration overflows
+    /// `Instant`'s representable range. The handshake that follows arrival
+    /// has its own per-operation socket timeouts; see
+    /// [`Self::accept_with_timeout`].
     pub fn accept(&mut self) -> Result<DistConnection, DistBlockingError> {
         self.accept_with_timeout(Duration::from_secs(u64::MAX / 2))
     }
 
-    /// Accept the next incoming connection, blocking for at most `timeout`.
+    /// Accept the next incoming connection, waiting at most `timeout` for
+    /// the TCP connection to arrive.
+    ///
+    /// The timeout bounds the arrival wait only. After a connection arrives,
+    /// IP admission, the accept predicate, and the handshake run to
+    /// completion under their own bounds: each handshake read and write is
+    /// covered by [`AcceptOptions::handshake_timeout`], and the caller hooks
+    /// own their duration.
     ///
     /// Returns `Err(Timeout { AcceptHandshakeRead })` if no connection arrives
     /// within the timeout.
@@ -241,12 +253,21 @@ impl DistListenerNoEpmd {
         self.accept_predicate = predicate;
     }
 
-    /// Accept the next incoming connection, blocking indefinitely.
+    /// Accept the next incoming connection, waiting without a practical
+    /// time bound: the arrival deadline is capped at the ~10-year horizon
+    /// `deadline_after` substitutes for durations `Instant` cannot
+    /// represent. The handshake that follows arrival has its own
+    /// per-operation socket timeouts; see [`Self::accept_with_timeout`].
     pub fn accept(&mut self) -> Result<DistConnection, DistBlockingError> {
         self.accept_with_timeout(Duration::from_secs(u64::MAX / 2))
     }
 
-    /// Accept the next incoming connection, blocking for at most `timeout`.
+    /// Accept the next incoming connection, waiting at most `timeout` for
+    /// the TCP connection to arrive.
+    ///
+    /// As in [`DistListener::accept_with_timeout`], the timeout bounds the
+    /// arrival wait only; after arrival the handshake proceeds under
+    /// [`AcceptOptions::handshake_timeout`] per socket operation.
     pub fn accept_with_timeout(
         &mut self,
         timeout: Duration,

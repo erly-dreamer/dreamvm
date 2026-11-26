@@ -45,7 +45,14 @@ where
 /// [`DriveError::Timeout`] once `timeout` is spent. Adapter `send` / `poll`
 /// failures surface as [`DriveError::Adapter`] with the typed error intact.
 ///
-/// `timeout` bounds the whole call. `pending_id` is the slot returned when the
+/// `timeout` is the reply-wait budget: the drive checks the remaining time
+/// between driver steps, so waiting for the reply cannot outlive it.
+/// Individual `adapter.send` calls are not deadline-capped by it -- neither
+/// the automatic-reply sends inside the loop nor the final post-drive drain;
+/// a blocking send past the deadline is bounded only by the adapter. The
+/// budget starts when this function is called and does not cover the
+/// caller's request construction or the initial send that precedes it.
+/// `pending_id` is the slot returned when the
 /// envelope was enqueued on the `Rpc` (e.g. by `Rpc::call`). Callers wrap
 /// this to attach a call label and map [`DriveError`] into their own error
 /// type.
