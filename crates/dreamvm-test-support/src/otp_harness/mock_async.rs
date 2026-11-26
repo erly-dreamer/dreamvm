@@ -2,14 +2,19 @@
 //! [`erly_dist::AsyncAdapter`].
 //!
 //! [`MockAsyncAdapter`] mirrors [`crate::otp_harness::mock::MockAdapter`] but
-//! implements [`erly_dist::AsyncAdapter`] (the tokio-based trait)
-//! instead of the blocking [`erly_dist::blocking::Adapter`]. It is
-//! gated behind the `mock-tokio` feature so crates that only need the
-//! blocking mock don't pull in tokio.
+//! implements [`erly_dist::AsyncAdapter`] -- the runtime-neutral async trait
+//! generated from `LocalAsyncAdapter` by `trait-variant` -- instead of the
+//! blocking [`erly_dist::blocking::Adapter`]. It is gated behind the
+//! `mock-tokio` feature so crates that only need the blocking mock don't pull
+//! in tokio, which this mock uses only for its cooperative yield and test
+//! drivers.
 //!
-//! The async adapter is non-blocking in every mode: `poll()` returns
-//! immediately, matching the blocking mock's posture. Tests that need
-//! real blocking semantics use real connections.
+//! The adapter performs no I/O and never sleeps: `send` and `enqueue` return
+//! without awaiting, while `poll` always awaits one `tokio::task::yield_now`
+//! before dispatching. That gives async callers the same "at least one
+//! scheduler yield per poll" posture the blocking mock gets from the OS
+//! scheduler, without promising anything about which other task runs first.
+//! Tests that need real blocking semantics use real connections.
 //!
 //! See [`crate::otp_harness::mock`] for the alias-extraction and reply-synthesis
 //! helpers shared with the blocking mock; this module reuses them to
@@ -97,14 +102,15 @@ enum Mode {
 
 /// Recording async adapter for unit tests of async RPC drivers and clients.
 ///
-/// Implements [`erly_dist::AsyncAdapter`] (the tokio async trait) with the
-/// same mode semantics as [`crate::otp_harness::mock::MockAdapter`]. All `async fn` methods
-/// are non-blocking (they complete synchronously), matching the blocking mock's
-/// "returns immediately" posture.
+/// Implements [`erly_dist::AsyncAdapter`] with the same mode semantics as
+/// [`crate::otp_harness::mock::MockAdapter`]. No method performs blocking I/O:
+/// `send` and `enqueue` record and return without awaiting, and `poll` always
+/// cooperatively yields once before returning its events (see the module
+/// docs) -- it never promises scheduler ordering beyond that yield.
 ///
 /// `send()` records outgoing [`DistMessage`]s into a shared
 /// `Arc<Mutex<Vec<_>>>`. `poll()` pops one reply from the queue (in `Replies`
-/// mode) or emits lifecycle events (`Closed`, `Tick`), never blocking.
+/// mode) or emits lifecycle events (`Closed`), never performing I/O.
 ///
 /// Use the constructor that matches the scenario under test:
 /// - [`MockAsyncAdapter::new`] -- standard reply queue.
@@ -184,8 +190,12 @@ impl MockAsyncAdapter {
         (adapter, sent)
     }
 
-    /// Build a `MockAsyncAdapter` that replies normally for the first
-    /// `replies.len()` sends, then emits `Closed` on the next `poll`.
+    /// Build a `MockAsyncAdapter` that delivers the scripted `replies` -- at
+    /// most one per `poll`, synthesised as an `AliasSend` once an alias has
+    /// been captured from an outgoing `RegSend` -- until the script is
+    /// exhausted. A `poll` that finds the script exhausted and at least one
+    /// send already recorded emits `Closed`; `send` stays accepted (and
+    /// recorded) until that event, and returns `Err` afterwards.
     pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
@@ -656,16 +666,50 @@ mod tests {
         let (mut adapter, sent) = MockAsyncAdapter::replies_then_drop(vec![reply]);
         let mut rpc = mock_rpc();
 
-        let msg1 = make_named_call(&mut rpc, "server", Term::Atom(atom("req_1")));
-        adapter.send(msg1).await.expect("first send ok");
-        let events1 = adapter.poll().await.expect("first poll");
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
+        adapter.send(msg).await.expect("send ok");
+        let events1 = adapter.poll().await.expect("reply poll");
         assert!(matches!(events1[0], DistEvent::Message(_)));
 
-        let msg2 = make_named_call(&mut rpc, "server", Term::Atom(atom("req_2")));
-        adapter.send(msg2).await.expect("trailing send ok");
-        let events2 = adapter.poll().await.expect("trailing poll");
+        // The script is exhausted and the request is already recorded, so the
+        // next poll closes without any further send.
+        let events2 = adapter.poll().await.expect("closing poll");
+        assert!(matches!(events2[0], DistEvent::Closed { .. }));
+        let events3 = adapter.poll().await.expect("post-close poll");
+        assert!(events3.is_empty(), "the close is emitted exactly once");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn send_after_replies_then_drop_close_is_rejected() {
+        let reply = Term::Atom(atom("ok_reply"));
+        let (mut adapter, sent) = MockAsyncAdapter::replies_then_drop(vec![reply]);
+        let mut rpc = mock_rpc();
+
+        adapter
+            .send(make_named_call(&mut rpc, "server", Term::Atom(atom("req"))))
+            .await
+            .expect("send ok");
+        let events1 = adapter.poll().await.expect("reply poll");
+        assert!(matches!(events1[0], DistEvent::Message(_)));
+        let events2 = adapter.poll().await.expect("closing poll");
         assert!(matches!(events2[0], DistEvent::Closed { .. }));
 
-        assert_eq!(sent.lock().unwrap().len(), 2);
+        assert!(
+            adapter
+                .send(make_named_call(
+                    &mut rpc,
+                    "server",
+                    Term::Atom(atom("late"))
+                ))
+                .await
+                .is_err(),
+            "send after the emitted Closed must be rejected"
+        );
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "a rejected send is not recorded"
+        );
     }
 }
