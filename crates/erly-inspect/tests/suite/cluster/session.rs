@@ -98,6 +98,28 @@ fn adapter_error_on_send_surfaces_as_adapter() {
     );
 }
 
+/// A failed initial send must also retire the correlation `Rpc::call`
+/// registered: the session borrows a caller-owned `Rpc`, so a leaked
+/// awaiting entry would outlive the call and let a late event or shared
+/// cleanup touch stale state.
+#[test]
+fn adapter_error_on_send_retires_the_correlation() {
+    let mut rpc = test_rpc();
+    let (mut adapter, _sent) = MockAdapter::failing();
+    let mut session = Session::new(&mut rpc, &mut adapter);
+
+    let result = session.process_list(Duration::from_secs(1));
+    assert!(
+        matches!(result, Err(SessionError::Adapter(_))),
+        "expected SessionError::Adapter, got {result:?}"
+    );
+    assert_eq!(
+        rpc._test_pending_count(),
+        0,
+        "failed send must cancel the pending correlation"
+    );
+}
+
 /// An empty reply queue means poll never delivers a reply; the deadline
 /// fires and `drive` returns `SessionError::Timeout`.
 #[test]

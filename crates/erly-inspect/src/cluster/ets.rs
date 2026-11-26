@@ -342,7 +342,13 @@ fn parse_info(t: Term, keys: &[EtsInfoKey]) -> Result<Option<EtsInfo>, ReplyPars
     }
 
     let items = expect_list(&t, "ets:info reply")?;
-    // Build a map from key-atom -> value for O(n) lookup.
+    // Build a map from key-atom -> value for O(n) lookup. The first
+    // occurrence wins: OTP's own property lookup selects the first matching
+    // entry (`lib/stdlib/src/proplists.erl:133-151`), and `ets:info/1`
+    // emits each field once, so a repeated key is malformed input and the
+    // first-seen value is the one OTP semantics would return -- instead of
+    // a silent last-value overwrite that could hide an earlier
+    // wrong-typed value from validation.
     let mut prop: std::collections::HashMap<&str, &Term> =
         std::collections::HashMap::with_capacity(items.len());
     for item in items {
@@ -356,7 +362,7 @@ fn parse_info(t: Term, keys: &[EtsInfoKey]) -> Result<Option<EtsInfo>, ReplyPars
                 });
             }
         };
-        prop.insert(key, &elems[1]);
+        prop.entry(key).or_insert(&elems[1]);
     }
 
     let mut info = EtsInfo::default();
@@ -584,6 +590,18 @@ fn parse_fixation(t: Term) -> Result<Option<EtsFixation>, ReplyParseError> {
         let pair = expect_tuple(h, 2, "ets:info fixation holder")?;
         let pid = expect_pid(&pair[0], "ets:info fixation holder pid")?;
         let refcount = expect_nonneg_integer(&pair[1], "ets:info fixation holder refcount")?;
+        if refcount == 0 {
+            // OTP removes a holder from the fixation tree when its counter
+            // reaches zero (explicit release or process-exit cleanup,
+            // `erts/emulator/beam/erl_db.c`), so a zero-bearing holder in a
+            // successful reply contradicts the custody invariant. An empty
+            // holder list stays valid: a fixed table can legitimately have
+            // none (temporary internal fixation).
+            return Err(ReplyParseError::UnexpectedShape {
+                context: "ets:info fixation holder refcount",
+                got: TermDescription::Integer,
+            });
+        }
         holders.push((pid, refcount));
     }
     Ok(Some(EtsFixation::Fixed {
@@ -642,9 +660,16 @@ fn parse_first_keys(mut t: Term) -> Result<Vec<Term>, ReplyParseError> {
             let mut payload = elems.next().expect("tuple arity checked");
             match &tag {
                 Term::Atom(a) if a.as_str() == "ok" => {
+                    // The keys list must be complete before the element
+                    // vector moves: a non-Nil tail is an improper (partial)
+                    // projection, which the declared reply shape excludes.
+                    // `Nil` (the decoded empty list) and an empty proper
+                    // list both yield an empty key set.
                     let keys = match &mut payload {
                         Term::Nil => vec![],
-                        Term::List { elements, .. } => std::mem::take(elements),
+                        Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+                            std::mem::take(elements)
+                        }
                         other => {
                             return Err(ReplyParseError::UnexpectedShape {
                                 context: "erly_companion:ets_first_keys keys list",
@@ -698,5 +723,144 @@ fn usize_to_term(n: usize) -> Term {
             sign: Sign::Positive,
             digits,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pid(n: u32) -> Pid {
+        Pid::new(Atom::from_utf8(b"target@127.0.0.1").unwrap(), n, 0, 1)
+    }
+
+    fn atom_ok() -> Term {
+        Term::Atom(Atom::known("ok"))
+    }
+
+    fn proper(elems: Vec<Term>) -> Term {
+        Term::List {
+            elements: elems,
+            tail: Box::new(Term::Nil),
+        }
+    }
+
+    // ---- parse_info: repeated-key policy ----
+
+    /// OTP's property lookup selects the first matching entry, and
+    /// `ets:info/1` emits each field once; a repeated requested property
+    /// must not silently overwrite the first value.
+    #[test]
+    fn parse_info_repeated_key_takes_first_value() {
+        let proplist = proper(vec![
+            Term::Tuple(vec![Term::Atom(Atom::known("size")), Term::Integer(10)]),
+            Term::Tuple(vec![Term::Atom(Atom::known("size")), Term::Integer(99)]),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("name")),
+                Term::Atom(Atom::known("t")),
+            ]),
+        ]);
+        let info = parse_info(proplist, &[EtsInfoKey::Size, EtsInfoKey::Name])
+            .expect("parse info")
+            .expect("table present");
+        assert_eq!(info.size, Some(10), "first occurrence must win");
+        assert_eq!(info.name, Some(Atom::known("t")));
+    }
+
+    // ---- parse_first_keys: proper-list requirement ----
+
+    /// The keys list must be complete before the element vector moves: an
+    /// improper tail is a partial projection the reply shape excludes.
+    #[test]
+    fn parse_first_keys_rejects_improper_keys_list() {
+        let reply = Term::Tuple(vec![
+            atom_ok(),
+            Term::List {
+                elements: vec![Term::Integer(1)],
+                tail: Box::new(Term::Integer(2)),
+            },
+        ]);
+        assert!(
+            parse_first_keys(reply).is_err(),
+            "improper list must not parse"
+        );
+    }
+
+    /// Both empty-list representations yield an empty key set.
+    #[test]
+    fn parse_first_keys_accepts_both_empty_list_shapes() {
+        let decoded = Term::Tuple(vec![atom_ok(), Term::Nil]);
+        assert_eq!(
+            parse_first_keys(decoded).expect("nil keys"),
+            Vec::<Term>::new()
+        );
+
+        let constructed = Term::Tuple(vec![
+            atom_ok(),
+            Term::List {
+                elements: vec![],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        assert_eq!(
+            parse_first_keys(constructed).expect("constructed empty keys"),
+            Vec::<Term>::new()
+        );
+    }
+
+    // ---- parse_fixation: holder custody invariant ----
+
+    /// OTP removes a holder when its counter reaches zero, so a
+    /// zero-bearing holder contradicts the custody invariant; an empty
+    /// holder list stays valid (temporary internal fixation).
+    #[test]
+    fn parse_fixation_rejects_zero_refcount_holder() {
+        let reply = Term::Tuple(vec![
+            Term::Integer(1000),
+            proper(vec![Term::Tuple(vec![Term::Pid(pid(1)), Term::Integer(0)])]),
+        ]);
+        let result = parse_fixation(reply);
+        assert!(
+            matches!(
+                result,
+                Err(ReplyParseError::UnexpectedShape {
+                    context: "ets:info fixation holder refcount",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn parse_fixation_accepts_positive_refcount_and_empty_holders() {
+        let with_holder = Term::Tuple(vec![
+            Term::Integer(1000),
+            proper(vec![Term::Tuple(vec![Term::Pid(pid(1)), Term::Integer(1)])]),
+        ]);
+        match parse_fixation(with_holder).expect("positive holder parses") {
+            Some(EtsFixation::Fixed { holders, .. }) => {
+                assert_eq!(holders, vec![(pid(1), 1)]);
+            }
+            other => panic!("expected Fixed, got {other:?}"),
+        }
+
+        let empty_holders = Term::Tuple(vec![Term::Integer(1000), proper(vec![])]);
+        match parse_fixation(empty_holders).expect("empty holder list parses") {
+            Some(EtsFixation::Fixed { holders, .. }) => assert!(holders.is_empty()),
+            other => panic!("expected Fixed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_info_reads_owner_pid() {
+        let proplist = proper(vec![Term::Tuple(vec![
+            Term::Atom(Atom::known("owner")),
+            Term::Pid(pid(2)),
+        ])]);
+        let info = parse_info(proplist, &[EtsInfoKey::Owner])
+            .expect("parse info")
+            .expect("table present");
+        assert_eq!(info.owner, Some(pid(2)));
     }
 }

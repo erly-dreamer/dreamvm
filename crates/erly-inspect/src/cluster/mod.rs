@@ -256,7 +256,14 @@ impl<'a, A: Adapter> Session<'a, A> {
                 reason: Some(reason),
             });
         }
-        self.adapter.send(msg).map_err(SessionError::Adapter)?;
+        // Every terminal error below retires the correlation the `rpc.call`
+        // registered (mirroring the once-closed short-circuit and the timeout
+        // branches): the session borrows a caller-owned `Rpc`, so a leaked
+        // awaiting entry would outlive this call.
+        if let Err(e) = self.adapter.send(msg) {
+            self.rpc.cancel(pending_id);
+            return Err(SessionError::Adapter(e));
+        }
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -265,21 +272,36 @@ impl<'a, A: Adapter> Session<'a, A> {
                 return Err(SessionError::Timeout);
             }
 
-            let events = self
-                .adapter
-                .poll(remaining.min(Duration::from_millis(200)))
-                .map_err(SessionError::Adapter)?;
+            let events = match self.adapter.poll(remaining.min(Duration::from_millis(200))) {
+                Ok(events) => events,
+                Err(e) => {
+                    self.rpc.cancel(pending_id);
+                    return Err(SessionError::Adapter(e));
+                }
+            };
 
             let close_reason = observe_close_reason(&events);
             for event in events {
                 self.rpc.on_event(event);
             }
             while let Some(out) = self.rpc.take_outbound() {
-                self.adapter.send(out).map_err(SessionError::Adapter)?;
+                if let Err(e) = self.adapter.send(out) {
+                    self.rpc.cancel(pending_id);
+                    return Err(SessionError::Adapter(e));
+                }
             }
 
             match self.rpc.poll(pending_id) {
                 Status::Ready(mut reply) => {
+                    // An already-delivered reply wins over wall-clock expiry:
+                    // the event batch above can resolve the entry after the
+                    // deadline passed but before this poll. This mirrors
+                    // OTP's `gen:call` receive, which selects the reply arm
+                    // in the same receive that observes the timeout -- a
+                    // reply the remote already delivered is observable data,
+                    // not the race the deadline guards. `probe_companion`
+                    // and `drive_codec` apply the same precedence.
+                    //
                     // Check for {badrpc, Reason} before handing to the parser.
                     if let Some(reason) = parsers::take_badrpc_reason(&mut reply) {
                         return Err(SessionError::BadRpc(reason));
@@ -808,7 +830,13 @@ impl<'a, A: Adapter> Session<'a, A> {
             tail: Box::new(erly_etf::Term::Nil),
         };
         let (id, msg) = self.rpc.call(code, which, args);
-        self.adapter.send(msg).map_err(SessionError::Adapter)?;
+        // Same correlation-retirement contract as `drive_with_deadline`:
+        // every terminal error cancels the just-registered pending entry
+        // before returning, because the `Rpc` is caller-owned.
+        if let Err(e) = self.adapter.send(msg) {
+            self.rpc.cancel(id);
+            return Err(SessionError::Adapter(e));
+        }
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -816,16 +844,22 @@ impl<'a, A: Adapter> Session<'a, A> {
                 self.rpc.cancel(id);
                 return Err(SessionError::Timeout);
             }
-            let events = self
-                .adapter
-                .poll(remaining.min(Duration::from_millis(200)))
-                .map_err(SessionError::Adapter)?;
+            let events = match self.adapter.poll(remaining.min(Duration::from_millis(200))) {
+                Ok(events) => events,
+                Err(e) => {
+                    self.rpc.cancel(id);
+                    return Err(SessionError::Adapter(e));
+                }
+            };
             let close_reason = observe_close_reason(&events);
             for event in events {
                 self.rpc.on_event(event);
             }
             while let Some(out) = self.rpc.take_outbound() {
-                self.adapter.send(out).map_err(SessionError::Adapter)?;
+                if let Err(e) = self.adapter.send(out) {
+                    self.rpc.cancel(id);
+                    return Err(SessionError::Adapter(e));
+                }
             }
             match self.rpc.poll(id) {
                 Status::Ready(mut reply) => {
@@ -905,7 +939,11 @@ impl<'a, A: Adapter> Session<'a, A> {
             label,
         } = env;
         let (id, msg) = self.rpc.call(module, function, args);
-        self.adapter.send(msg).map_err(SessionError::Adapter)?;
+        // Same correlation-retirement contract as `drive_with_deadline`.
+        if let Err(e) = self.adapter.send(msg) {
+            self.rpc.cancel(id);
+            return Err(SessionError::Adapter(e));
+        }
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -914,16 +952,22 @@ impl<'a, A: Adapter> Session<'a, A> {
                 self.rpc.cancel(id);
                 return Err(SessionError::Timeout);
             }
-            let events = self
-                .adapter
-                .poll(remaining.min(Duration::from_millis(200)))
-                .map_err(SessionError::Adapter)?;
+            let events = match self.adapter.poll(remaining.min(Duration::from_millis(200))) {
+                Ok(events) => events,
+                Err(e) => {
+                    self.rpc.cancel(id);
+                    return Err(SessionError::Adapter(e));
+                }
+            };
             let close_reason = observe_close_reason(&events);
             for event in events {
                 self.rpc.on_event(event);
             }
             while let Some(out) = self.rpc.take_outbound() {
-                self.adapter.send(out).map_err(SessionError::Adapter)?;
+                if let Err(e) = self.adapter.send(out) {
+                    self.rpc.cancel(id);
+                    return Err(SessionError::Adapter(e));
+                }
             }
             match self.rpc.poll(id) {
                 Status::Ready(mut reply) => {
