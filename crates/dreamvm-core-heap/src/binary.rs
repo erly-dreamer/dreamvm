@@ -23,8 +23,14 @@ use crate::region::{
 
 pub const ON_HEAP_BIN_LIMIT: usize = 64;
 
-/// Packs `&[u8]` into `RawWord` slots in big-endian network word order using Rust `1.88`
-/// `[u8]::as_chunks::<8>()` (compiles to unaligned `mov` + hardware `bswap`!).
+/// Packs `bytes` into `RawWord` slots in big-endian word order using `[u8]::as_chunks::<8>()`.
+///
+/// Output rules:
+/// - Writes at most `dst.len()` words; if `dst.len() < bytes.len().div_ceil(8)`, trailing input
+///   bytes beyond `dst.len() * 8` are silently truncated.
+/// - If `bytes.len()` is not a multiple of 8 and the final word slot exists in `dst`, its
+///   trailing low bytes are zero-padded.
+/// - Any trailing words in `dst` beyond `bytes.len().div_ceil(8)` are left untouched.
 #[inline(always)]
 pub fn pack_bytes_be_into_slice(dst: &mut [RawWord], bytes: &[u8]) {
     let (chunks, rem) = bytes.as_chunks::<8>();
@@ -40,8 +46,12 @@ pub fn pack_bytes_be_into_slice(dst: &mut [RawWord], bytes: &[u8]) {
     }
 }
 
-/// Zero-copy view for off-heap binaries (`Borrowed`) or stack-unpacked bytes (`Inline`)
-/// for `<= 64B` inline `HeapBin`s — 100% `#![forbid(unsafe_code)]`.
+/// Byte-slice view returned by binary readers (`#![forbid(unsafe_code)]`):
+/// - [`Self::Borrowed`]: zero-copy slice into an off-heap `RefcBin`/`WritableBin`.
+/// - [`Self::Inline`]: stack-unpacked slice of at most [`ON_HEAP_BIN_LIMIT`] (`64`) bytes;
+///   callers constructing `Inline` directly must maintain `usize::from(len) <= ON_HEAP_BIN_LIMIT`.
+/// - [`Self::Owned`]: heap-unpacked bytes for literal `HeapBin` slices exceeding
+///   [`ON_HEAP_BIN_LIMIT`] bytes.
 pub enum BinView<'a> {
     Borrowed(&'a [u8]),
     Inline {
@@ -56,7 +66,10 @@ impl<'a> BinView<'a> {
     pub fn as_slice(&self) -> &[u8] {
         match self {
             Self::Borrowed(s) => s,
-            Self::Inline { buf, len } => &buf[..(*len as usize)],
+            Self::Inline { buf, len } => {
+                debug_assert!(usize::from(*len) <= ON_HEAP_BIN_LIMIT);
+                &buf[..(*len as usize)]
+            }
             Self::Owned(v) => v.as_slice(),
         }
     }
@@ -151,11 +164,17 @@ fn alloc_refc_header(heap: &mut HeapMut<'_>, byte_len: usize, bin_id: u32) -> Ra
     heap.overflow_mut().alloc_refc_bin(byte_len, bin_id)
 }
 
-/// Amortized `O(1)` `bs_append` using Rust `1.88` `let` chains:
+#[inline(always)]
+fn append_target_capacity(new_len: usize) -> usize {
+    new_len.saturating_mul(2).max(128)
+}
+
+/// Amortized `O(1)` `bs_append`:
 /// - When `bin` owns the active `BinBacking::Writable` append frontier (`hdr_byte_len == vec.len()`),
-///   appends `extra` **in-place** without copying existing prefix bytes!
-/// - Otherwise forks into a fresh `OriginAlloc<Binary>`-tracked `WritableBin`, preserving
-///   immutability of earlier snapshots.
+///   appends `extra` **in-place** without copying existing prefix bytes, forecasting any capacity
+///   growth against the active isolate binary quota.
+/// - Otherwise forks into a fresh `OriginAlloc<Binary>`-tracked `WritableBin` after forecasting
+///   the new buffer capacity against the active isolate binary quota, preserving earlier snapshots.
 pub fn bs_append_bytes_raw(
     heap: &mut HeapMut<'_>,
     bin: RawWord,
@@ -168,9 +187,9 @@ pub fn bs_append_bytes_raw(
     {
         let new_len = hdr_byte_len.saturating_add(extra.len());
         if vec.capacity() < new_len {
-            let add_cap = new_len.saturating_sub(vec.len()).max(vec.len());
-            check_offheap_binary_quota(add_cap)?;
-            vec.reserve(add_cap);
+            let target_cap = append_target_capacity(new_len).max(vec.capacity());
+            check_offheap_binary_quota(target_cap.saturating_sub(vec.capacity()))?;
+            vec.reserve_exact(target_cap - vec.len());
         }
         vec.extend_from_slice(extra);
         heap.note_refc_bin_young(extra.len());
@@ -183,8 +202,9 @@ pub fn bs_append_bytes_raw(
     };
     let prefix = prefix_view.as_slice();
     let new_len = prefix.len().saturating_add(extra.len());
-    let mut vec: TrackedBinVec =
-        Vec::with_capacity_in((new_len.saturating_mul(2)).max(128), OriginAlloc::new());
+    let target_cap = append_target_capacity(new_len);
+    check_offheap_binary_quota(target_cap)?;
+    let mut vec: TrackedBinVec = Vec::with_capacity_in(target_cap, OriginAlloc::new());
     vec.extend_from_slice(prefix);
     vec.extend_from_slice(extra);
     let bin_id = heap.bins.alloc_writable(vec);
@@ -192,6 +212,8 @@ pub fn bs_append_bytes_raw(
     Ok(alloc_refc_header(heap, new_len, bin_id))
 }
 
+/// Decodes `(byte_len, bin_id)` only when `raw` itself is a direct `HDR_REFC_BIN` object
+/// (including spilled `TAG_OVERFLOW` headers via `HeapMut::object_tail`), excluding `SubBin` windows.
 fn as_direct_refc_bin(heap: &HeapMut<'_>, raw: RawWord) -> Option<(usize, u32)> {
     let tail = heap.object_tail(raw, TAG_BOXED)?;
     let pair = tail.get(..2)?;
@@ -203,10 +225,15 @@ fn as_direct_refc_bin(heap: &HeapMut<'_>, raw: RawWord) -> Option<(usize, u32)> 
     Some((byte_len, bin_id))
 }
 
-/// Converts a borrowed Rust subslice `subslice: &[u8]` parsed from `backing: &[u8]` into a
-/// 4-word BEAM `SubBin` (`[HDR_SUB_BIN, orig_bin, byte_offset, byte_len]`) using **Rust `1.98`
-/// `[u8]::subslice_range`** — 100% `#![forbid(unsafe_code)]`, zero pointer-cast arithmetic,
-/// zero `panic_bounds_check`!
+/// Converts a borrowed Rust subslice `subslice` of `backing` into a 4-word byte-aligned BEAM
+/// `SubBin` (`[HDR_SUB_BIN, orig_bin, byte_offset, byte_len]`) using `[u8]::subslice_range`.
+///
+/// Caller contract:
+/// - `orig_bin` must be a root `HeapBin` or `RefcBin` (not a `SubBin` window) whose complete
+///   byte range starts at `backing[0]` and covers at least `range.end` bytes; the resulting
+///   `SubBin` stores `range.start` directly as an offset into `orig_bin`.
+/// - To slice a `SubBin` window, pass its underlying root binary with that root's full backing
+///   slice, or use [`sub_binary_slice_raw`].
 #[inline(always)]
 pub fn sub_binary_from_borrowed_subslice(
     heap: &mut HeapMut<'_>,
@@ -217,6 +244,16 @@ pub fn sub_binary_from_borrowed_subslice(
     let Some(range) = backing.subslice_range(subslice) else {
         return Err(HeapErr::BadArg);
     };
+    debug_assert!(
+        heap.object_tail(orig_bin, TAG_BOXED)
+            .and_then(|tail| tail.first())
+            .is_some_and(|hdr| {
+                let subtag = hdr.0 & HDR_SUBTAG_MASK;
+                (subtag == HDR_HEAP_BIN || subtag == HDR_REFC_BIN)
+                    && RawWord::header_payload(hdr.0) >= range.end
+            }),
+        "orig_bin must be a root HeapBin/RefcBin covering backing's subslice range"
+    );
     alloc_sub_bin_raw(
         heap,
         0,
@@ -227,8 +264,12 @@ pub fn sub_binary_from_borrowed_subslice(
     )
 }
 
-/// Returns the underlying buffer pointer address of a `RefcBin`/`WritableBin` for verifying
-/// zero-reallocation in-place `bs_append` and zero-copy `Arc` sharing in tests.
+/// Returns the base allocation address (`as_ptr() as usize`) of the underlying off-heap buffer
+/// for a `RefcBin`/`WritableBin`, recursively following any `HDR_SUB_BIN` to its root `RefcBin`.
+///
+/// The returned address identifies the root backing allocation (not shifted by a `SubBin`'s
+/// byte offset) and is intended for provenance and zero-copy sharing checks. Returns `None` for
+/// inline `HeapBin`s, non-binaries, or missing backing slots.
 pub fn offheap_buffer_ptr(read: &TurnRead<'_, '_>, word: BrandWord<'_>) -> Option<usize> {
     let w = word.raw().0;
     if (w & TAG_MASK) != TAG_BOXED {
@@ -268,7 +309,13 @@ pub fn binary_resource_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<ColdH
     }
 }
 
-/// Allocates a 4-word zero-copy `SubBin` byte window on `Young` with **zero byte copies**.
+/// Allocates a 4-word zero-copy `SubBin` byte window on `Young` (spilling to `OverflowScratch`
+/// when `Young` lacks 4 words or `orig_bin` is `TAG_OVERFLOW`).
+///
+/// Validates that `bin` is a byte-aligned whole-byte binary (`bit_len_rem == 0 && bit_off_rem == 0`)
+/// and that `byte_offset + byte_len <= avail_bytes`. Rejects bitstrings and bit-shifted whole-byte
+/// `SubBin`s with `Err(HeapErr::BadArg)` (use [`binary_part_signed_raw`] or
+/// [`sub_bitstring_slice_raw`] when bit-shifted whole-byte views must be sliced).
 #[inline(always)]
 pub fn sub_binary_slice_raw(
     heap: &mut HeapMut<'_>,
@@ -339,6 +386,9 @@ fn sub_binary_slice_slow(
 }
 
 /// Allocates a 4-word zero-copy `SubBin` bit-level window (`bit_offset`, `bit_len`).
+///
+/// Validates that `bin` is a `HeapBin`, `RefcBin`, or `SubBin` and that
+/// `bit_offset + bit_len <= avail_bits`.
 pub fn sub_bitstring_slice_raw(
     heap: &mut HeapMut<'_>,
     bin: RawWord,
@@ -373,6 +423,14 @@ pub fn sub_bitstring_slice_raw(
     )
 }
 
+/// Low-level unchecked `SubBin` descriptor allocator.
+///
+/// Caller contract:
+/// - `orig_bin` must already be a validated root `HeapBin` or `RefcBin` (never a nested `SubBin`).
+/// - `bit_len_rem < 8`, `bit_off_rem < 8`, and the described bit window must lie within `orig_bin`.
+///
+/// Placement: writes 4 words into `Young` when `orig_bin` is not `TAG_OVERFLOW` and `Young` has
+/// room; otherwise spills into `OverflowScratch`. Currently infallible (always returns `Ok`).
 #[inline(always)]
 pub fn alloc_sub_bin_raw(
     heap: &mut HeapMut<'_>,
@@ -382,6 +440,7 @@ pub fn alloc_sub_bin_raw(
     byte_offset: usize,
     byte_len: usize,
 ) -> Result<RawWord, HeapErr> {
+    debug_assert!(bit_len_rem < 8 && bit_off_rem < 8);
     let top = heap.young_top;
     if (orig_bin.0 & TAG_MASK) != TAG_OVERFLOW
         && let Some(end) = top.checked_add(4)
@@ -399,8 +458,12 @@ pub fn alloc_sub_bin_raw(
         .alloc_sub_bin(bit_len_rem, bit_off_rem, orig_bin, byte_offset, byte_len))
 }
 
-/// Unwraps `(orig_bin, base_bit_offset, avail_bits)` for any `HeapBin`, `RefcBin`, `SubBin`,
-/// or `HDR_MATCH_CTX` (`t_bs_matchable`).
+/// Unwraps descriptor coordinates `(orig_bin, base_bit_offset, avail_bits)` for any `HeapBin`,
+/// `RefcBin`, `SubBin`, or `HDR_MATCH_CTX` (`t_bs_matchable`).
+///
+/// Note: reads descriptor headers only without verifying that `orig_bin`'s backing slice is
+/// readable or covers the window. Callers constructing or copying bytes must validate root
+/// readability before reading payload bytes.
 pub fn unwrap_bit_window_in_heap(
     heap: &HeapMut<'_>,
     raw: RawWord,
@@ -517,7 +580,9 @@ pub fn extract_otp_bitstring_raw(
 }
 
 /// OTP `binary:referenced_byte_size/1` over any bitstring (`HeapBin`, `RefcBin`, `SubBin`, `MatchCtx`):
-/// - For a `RefcBin`-backed window, reports the retained `RefcBin` allocation byte size.
+/// - For a `RefcBin`-backed window, reports the retained `RefcBin` allocation byte size,
+///   requiring both the slot-id word and a live backing entry in `heap.bins` (returning
+///   `Err(HeapErr::BadArg)` on incomplete metadata or missing backing, matching byte readers).
 /// - For an inline `HeapBin`-backed value, reports complete bytes (`bit_len >> 3`, excluding partial tail bits).
 pub fn bitstring_referenced_byte_size_raw(
     heap: &HeapMut<'_>,
@@ -536,9 +601,17 @@ pub fn bitstring_referenced_byte_size_raw(
     match orig_hdr & HDR_SUBTAG_MASK {
         HDR_REFC_BIN => {
             let byte_len = RawWord::header_payload(orig_hdr);
-            Ok(orig_tail.get(1).map_or(byte_len, |id| {
-                heap.bins.referenced_bytes(id.0 as u32, byte_len)
-            }))
+            let bin_id = orig_tail.get(1).ok_or(HeapErr::BadArg)?.0 as u32;
+            let backing = heap
+                .bins
+                .slots
+                .get(bin_id as usize)
+                .and_then(|s| s.backing.as_ref())
+                .ok_or(HeapErr::BadArg)?;
+            Ok(match backing {
+                BinBacking::Shared(shared) => shared.len().max(byte_len),
+                BinBacking::Writable(vec) => vec.capacity().max(byte_len),
+            })
         }
         HDR_HEAP_BIN => Ok(bit_len >> 3),
         _ => Err(HeapErr::BadArg),
@@ -546,7 +619,8 @@ pub fn bitstring_referenced_byte_size_raw(
 }
 
 /// OTP `binary:part/3` signed-length entry point (negative `len` slices `[pos + len .. pos]`),
-/// enforcing whole-byte binary subject (`bit_len % 8 == 0`) and OTP's `<= 64`-byte copy threshold.
+/// accepting any semantic whole-byte binary (`bit_len % 8 == 0`, including bit-shifted `SubBin`s
+/// and `HDR_MATCH_CTX`) and enforcing OTP's `<= 64`-byte copy threshold.
 #[inline(always)]
 pub fn binary_part_signed_raw(
     heap: &mut HeapMut<'_>,
@@ -652,8 +726,14 @@ fn read_byte_aligned_in_heap<'a>(heap: &'a HeapMut<'_>, raw: RawWord) -> Option<
     extract_bytes_from_root_tail(orig_tail, heap.bins, byte_off, byte_len)
 }
 
-/// Reads a zero-copy `BinView::Borrowed` (for `RefcBin`/`WritableBin`/`SubBin` over off-heap)
-/// or stack-unpacked `BinView::Inline` (for `<= 64B` `HeapBin`) inside a `TurnRead` scope.
+/// Reads a byte-aligned whole-byte binary inside a `TurnRead` scope as [`BinView::Borrowed`]
+/// (off-heap `RefcBin`/`WritableBin` or aligned `SubBin` over one), [`BinView::Inline`]
+/// (`<= 64 B` `HeapBin` slice), or [`BinView::Owned`] (`> 64 B` literal `HeapBin` slice).
+///
+/// Alignment contract: requires both whole-byte length (`bit_len_rem == 0`) and byte-aligned
+/// backing offset (`bit_off_rem == 0`). Returns `None` for bitstrings and for bit-shifted
+/// whole-byte `SubBin` views; use [`read_binary_bytes_any_offset`] when bit-shifted whole-byte
+/// binaries must be accepted.
 pub fn read_binary<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
     word: BrandWord<'turn>,
@@ -692,14 +772,21 @@ pub fn read_binary<'a, 'turn>(
     }
 }
 
-/// Copies a binary (a whole number of bytes) out of any window, including one that starts at a
-/// bit offset inside its parent, as ERTS's `erts_get_aligned_binary_bytes` accepts.
+/// Copies a semantic whole-byte binary (`bit_len_rem == 0`) out of any view, including a
+/// `SubBin` starting at a non-zero bit offset inside its root (as ERTS's
+/// `erts_get_aligned_binary_bytes` accepts).
+///
+/// Decodes the root binary once and extracts only the covered byte span, reusing an already-owned
+/// buffer without a second copy when possible.
 pub fn read_binary_bytes_any_offset<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
     word: BrandWord<'turn>,
 ) -> Option<Vec<u8>> {
     if let Some(view) = read_binary(read, word) {
-        return Some(view.as_slice().to_vec());
+        return Some(match view {
+            BinView::Owned(v) => v,
+            other => other.as_slice().to_vec(),
+        });
     }
     let w = word.raw().0;
     if (w & TAG_MASK) != TAG_BOXED {
@@ -712,17 +799,51 @@ pub fn read_binary_bytes_any_offset<'a, 'turn>(
     }
     let sub = tail.get(..4)?;
     let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-    if bit_len_rem != 0 {
+    if bit_len_rem != 0 || bit_off_rem == 0 || bit_off_rem >= 8 {
         return None;
     }
+    let orig = sub[1].0;
+    if (orig & TAG_MASK) != TAG_BOXED {
+        return None;
+    }
+    let orig_tail = read.space_slice(orig).get((orig >> 5) as usize..)?;
+    let byte_off = sub[2].0 as usize;
     let len = sub[3].0 as usize;
-    (0..len)
-        .map(|i| read_bits_be_u64(read, word, i * 8, 8).map(|b| b as u8))
-        .collect::<Option<Vec<u8>>>()
-        .filter(|_| bit_off_rem != 0)
+    if len == 0 {
+        let root_len = validate_root_bin_tail(orig_tail, read.bins())?;
+        let bit_off = byte_off
+            .checked_mul(8)?
+            .checked_add(usize::from(bit_off_rem))?;
+        return (bit_off <= root_len.checked_mul(8)?).then(Vec::new);
+    }
+    let need_bytes = len.checked_add(1)?;
+    let view = extract_bytes_from_root_tail(orig_tail, read.bins(), byte_off, need_bytes)?;
+    let shift = bit_off_rem;
+    let rshift = 8 - shift;
+    match view {
+        BinView::Owned(mut buf) => {
+            for i in 0..len {
+                buf[i] = (buf[i] << shift) | (buf[i + 1] >> rshift);
+            }
+            buf.truncate(len);
+            Some(buf)
+        }
+        other => {
+            let src = other.as_slice();
+            let mut out = Vec::with_capacity(len);
+            for win in src.windows(2) {
+                out.push((win[0] << shift) | (win[1] >> rshift));
+            }
+            Some(out)
+        }
+    }
 }
 
-/// Extracts up to 64 bits big-endian from any binary or bitstring window.
+/// Extracts up to `64` bits big-endian from any binary or bitstring window.
+///
+/// Validates that `word` is a readable `HeapBin`, `RefcBin`, or `SubBin`, `bit_count <= 64`,
+/// and `bit_pos + bit_count <= avail_bits` (including when `bit_count == 0`, which returns
+/// `Some(0)` only for an in-bounds position on a valid readable binary).
 pub fn read_bits_be_u64<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
     word: BrandWord<'turn>,
@@ -731,9 +852,6 @@ pub fn read_bits_be_u64<'a, 'turn>(
 ) -> Option<u64> {
     if bit_count > 64 {
         return None;
-    }
-    if bit_count == 0 {
-        return Some(0);
     }
     let w = word.raw().0;
     if (w & TAG_MASK) != TAG_BOXED {
@@ -744,7 +862,7 @@ pub fn read_bits_be_u64<'a, 'turn>(
     let (orig_tail, base_bit_off, avail_bits) = match hdr & HDR_SUBTAG_MASK {
         HDR_HEAP_BIN | HDR_REFC_BIN => {
             let len = RawWord::header_payload(hdr);
-            (tail, 0usize, len * 8)
+            (tail, 0usize, len.checked_mul(8)?)
         }
         HDR_SUB_BIN => {
             let sub = tail.get(..4)?;
@@ -754,8 +872,12 @@ pub fn read_bits_be_u64<'a, 'turn>(
                 return None;
             }
             let orig_tail = read.space_slice(orig).get((orig >> 5) as usize..)?;
-            let base = (sub[2].0 as usize) * 8 + (bit_off_rem as usize);
-            let total = (sub[3].0 as usize) * 8 + (bit_len_rem as usize);
+            let base = (sub[2].0 as usize)
+                .checked_mul(8)?
+                .checked_add(usize::from(bit_off_rem))?;
+            let total = (sub[3].0 as usize)
+                .checked_mul(8)?
+                .checked_add(usize::from(bit_len_rem))?;
             (orig_tail, base, total)
         }
         _ => return None,
@@ -763,25 +885,44 @@ pub fn read_bits_be_u64<'a, 'turn>(
     if bit_pos.checked_add(bit_count)? > avail_bits {
         return None;
     }
-    let orig_hdr = orig_tail.first()?.0;
-    let root_bytes = match orig_hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN => unpack_heap_bin_tail(orig_tail, 0, RawWord::header_payload(orig_hdr))?,
-        HDR_REFC_BIN => {
-            let root_len = RawWord::header_payload(orig_hdr);
-            let bin_id = orig_tail.get(1)?.0 as u32;
-            BinView::Borrowed(read.bins().get_slice(bin_id, root_len)?)
-        }
-        _ => return None,
-    };
-    let slice = root_bytes.as_slice();
+    let first_bit = base_bit_off.checked_add(bit_pos)?;
+    let end_bit = first_bit.checked_add(bit_count)?;
+    if bit_count == 0 {
+        let root_len = validate_root_bin_tail(orig_tail, read.bins())?;
+        return (first_bit <= root_len.checked_mul(8)?).then_some(0);
+    }
+    let start_byte = first_bit >> 3;
+    let end_byte = end_bit.div_ceil(8);
+    let span =
+        extract_bytes_from_root_tail(orig_tail, read.bins(), start_byte, end_byte - start_byte)?;
+    let slice = span.as_slice();
+    let rel_start = first_bit & 7;
     let mut acc: u64 = 0;
     for i in 0..bit_count {
-        let abs_bit = base_bit_off + bit_pos + i;
-        let byte = *slice.get(abs_bit >> 3)?;
-        let bit = (byte >> (7 - (abs_bit & 7))) & 1;
+        let rel_bit = rel_start + i;
+        let byte = *slice.get(rel_bit >> 3)?;
+        let bit = (byte >> (7 - (rel_bit & 7))) & 1;
         acc = (acc << 1) | (bit as u64);
     }
     Some(acc)
+}
+
+fn validate_root_bin_tail(orig_tail: &[RawWord], bins: &OffHeapBinTable) -> Option<usize> {
+    let hdr = orig_tail.first()?.0;
+    let total = RawWord::header_payload(hdr);
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN => {
+            let data_words = total.div_ceil(8);
+            let _ = orig_tail.get(1..1 + data_words)?;
+            Some(total)
+        }
+        HDR_REFC_BIN => {
+            let bin_id = orig_tail.get(1)?.0 as u32;
+            let _ = bins.get_slice(bin_id, total)?;
+            Some(total)
+        }
+        _ => None,
+    }
 }
 
 fn extract_bytes_from_root_tail<'a>(
@@ -818,30 +959,34 @@ fn unpack_heap_bin_tail<'a>(
     byte_len: usize,
 ) -> Option<BinView<'a>> {
     let total = RawWord::header_payload(orig_tail.first()?.0);
-    if byte_off.checked_add(byte_len)? > total {
+    let end = byte_off.checked_add(byte_len)?;
+    if end > total {
         return None;
     }
     let data_words = total.div_ceil(8);
     let words = orig_tail.get(1..1 + data_words)?;
-    if total <= ON_HEAP_BIN_LIMIT {
-        let mut full = [0u8; ON_HEAP_BIN_LIMIT];
-        for (i, w) in words.iter().enumerate() {
-            let bytes = w.0.to_le_bytes();
-            let dst_start = i * 8;
-            let copy_n = (ON_HEAP_BIN_LIMIT - dst_start).min(8);
-            full[dst_start..dst_start + copy_n].copy_from_slice(&bytes[..copy_n]);
-        }
+    if byte_len <= ON_HEAP_BIN_LIMIT {
         let mut out = [0u8; ON_HEAP_BIN_LIMIT];
-        out[..byte_len].copy_from_slice(full.get(byte_off..byte_off + byte_len)?);
+        if byte_len > 0 {
+            let first_word = byte_off / 8;
+            let slice = words.get(first_word..end.div_ceil(8))?;
+            let mut pos = 0usize;
+            for (i, word) in slice.iter().enumerate() {
+                let base = (first_word + i) * 8;
+                let lo = byte_off.saturating_sub(base);
+                let hi = (end - base).min(8);
+                let chunk = &word.0.to_le_bytes()[lo..hi];
+                out[pos..pos + chunk.len()].copy_from_slice(chunk);
+                pos += chunk.len();
+            }
+        }
         Some(BinView::Inline {
             buf: out,
             len: byte_len as u8,
         })
     } else {
         Some(BinView::Owned(copy_packed_byte_range(
-            words,
-            byte_off,
-            byte_off + byte_len,
+            words, byte_off, end,
         )?))
     }
 }
@@ -867,24 +1012,40 @@ pub(crate) fn copy_packed_byte_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
     use crate::region::RegionOwner;
 
     #[test]
-    fn extract_bitstring_tracks_physical_allocation() {
+    fn extract_bitstring_copies_small_slices_independently_with_exact_payload() {
         let mut owner = RegionOwner::with_capacity(256, 256);
-        let (b, _) = owner
-            .with_heap_mut(|h| alloc_binary_raw(h, &[1, 2, 3, 4]))
+        let payload: Vec<u8> = (0..120u8).collect();
+        let (refc, _) = owner
+            .with_heap_mut(|h| alloc_binary_raw(h, &payload))
             .unwrap();
         let before = owner.allocated_words();
         let (extracted, _) = owner
-            .with_heap_mut(|h| extract_otp_bitstring_raw(h, b, 3, 29))
+            .with_heap_mut(|h| extract_otp_bitstring_raw(h, refc, 3, 29))
             .unwrap();
         let extracted = extracted.unwrap();
         assert!(owner.allocated_words() > before);
-        let (win, _) = owner
-            .with_heap_mut(|h| unwrap_bit_window_in_heap(h, extracted))
+        let ((win, ref_sz), _) = owner
+            .with_heap_mut(|h| {
+                (
+                    unwrap_bit_window_in_heap(h, extracted),
+                    bitstring_referenced_byte_size_raw(h, extracted).unwrap(),
+                )
+            })
             .unwrap();
         assert_eq!(win.map(|(_, _, bit_len)| bit_len), Some(29));
+        // <= 512-bit extraction copies into an independent HeapBin, not retaining the 120 B RefcBin.
+        assert_eq!(ref_sz, 3);
+        let expected = ((u32::from_be_bytes([0, 1, 2, 3]) << 3) >> 3) as u64;
+        owner
+            .with_turn_read(extracted, |read, bw| {
+                assert_eq!(offheap_buffer_ptr(read, bw), None);
+                assert_eq!(read_bits_be_u64(read, bw, 0, 29), Some(expected));
+            })
+            .unwrap();
     }
 
     #[test]
@@ -895,26 +1056,14 @@ mod tests {
             .with_heap_mut(|heap| alloc_binary_raw(heap, &payload))
             .unwrap();
 
-        // Borrow `&[u8]` from `TurnRead`, parse an HTTP-like header subslice `&backing[16..48]`,
-        // then convert that borrowed `&[u8]` back into a 4-word `SubBin` via Rust `1.98`
-        // `[u8]::subslice_range` with zero `unsafe`!
-        let borrowed_backing: Vec<u8> = owner
-            .with_turn_read(refc_raw, |read, bw| {
-                read_binary(read, bw).unwrap().as_slice().to_vec()
-            })
-            .unwrap();
-        let _ = borrowed_backing;
-
         let (sub_raw, _) = owner
             .with_heap_mut(|heap| {
                 let backing = heap.bins.get_slice(0, payload.len()).unwrap().to_owned();
-                // Verify non-subslice slice is rejected cleanly!
                 let unrelated = [1u8, 2, 3];
                 assert_eq!(
                     sub_binary_from_borrowed_subslice(heap, refc_raw, &backing, &unrelated),
                     Err(HeapErr::BadArg)
                 );
-                // Verify true subslice succeeds!
                 let parsed = &backing[16..48];
                 sub_binary_from_borrowed_subslice(heap, refc_raw, &backing, parsed).unwrap()
             })
@@ -922,9 +1071,14 @@ mod tests {
 
         owner
             .with_turn_read(sub_raw, |read, sub_bw| {
+                let refc_bw = read.brand(refc_raw);
                 assert_eq!(
                     read_binary(read, sub_bw).unwrap().as_slice(),
                     &payload[16..48]
+                );
+                assert_eq!(
+                    offheap_buffer_ptr(read, sub_bw),
+                    offheap_buffer_ptr(read, refc_bw)
                 );
             })
             .unwrap();
@@ -952,5 +1106,87 @@ mod tests {
                 assert_ne!(offheap_buffer_ptr(read, bw1), offheap_buffer_ptr(read, bw2));
             })
             .unwrap();
+    }
+
+    #[test]
+    fn bs_append_fork_enforces_offheap_binary_quota_and_preserves_snapshots() {
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_binary_bytes: 200,
+            ..IsolateMemoryQuota::default()
+        });
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        let (b0, b1) = with_isolate_quota(Some(&quota), || {
+            let ((b0, b1), _) = owner
+                .with_heap_mut(|heap| {
+                    let b0 = alloc_writable_bin_raw(heap, b"hello", 128);
+                    let b1 = bs_append_bytes_raw(heap, b0, b" world").unwrap();
+                    // Forking from older snapshot `b0` requires at least 128 B more (total 256 > 200).
+                    assert_eq!(
+                        bs_append_bytes_raw(heap, b0, b"!"),
+                        Err(HeapErr::SystemLimit)
+                    );
+                    (b0, b1)
+                })
+                .unwrap();
+            (b0, b1)
+        });
+        assert_eq!(owner.offheap_bin_count(), 1);
+        owner
+            .with_turn_read(b1, |read, bw1| {
+                let bw0 = read.brand(b0);
+                assert_eq!(read_binary(read, bw0).unwrap().as_slice(), b"hello");
+                assert_eq!(read_binary(read, bw1).unwrap().as_slice(), b"hello world");
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn read_binary_bytes_any_offset_and_zero_width_read_bits_validate_inputs() {
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        let payload: Vec<u8> = (0..100u8).collect();
+        let ((refc, shifted, empty_shifted), _) = owner
+            .with_heap_mut(|heap| {
+                let refc = alloc_binary_raw(heap, &payload);
+                let shifted = sub_bitstring_slice_raw(heap, refc, 3, 24).unwrap();
+                let empty_shifted = sub_bitstring_slice_raw(heap, refc, 3, 0).unwrap();
+                (refc, shifted, empty_shifted)
+            })
+            .unwrap();
+
+        let expected: Vec<u8> = (0..3)
+            .map(|i| (payload[i] << 3) | (payload[i + 1] >> 5))
+            .collect();
+        owner
+            .with_turn_read(shifted, |read, bw| {
+                assert!(read_binary(read, bw).is_none());
+                assert_eq!(read_binary_bytes_any_offset(read, bw), Some(expected));
+                assert_eq!(
+                    read_binary_bytes_any_offset(read, read.brand(empty_shifted)),
+                    Some(Vec::new())
+                );
+                // Zero-width read validates term type and bit bounds.
+                assert_eq!(read_bits_be_u64(read, bw, 0, 0), Some(0));
+                assert_eq!(read_bits_be_u64(read, bw, 24, 0), Some(0));
+                assert_eq!(read_bits_be_u64(read, bw, 25, 0), None);
+                assert_eq!(
+                    read_bits_be_u64(read, read.brand(RawWord::small(7)), 0, 0),
+                    None
+                );
+                assert_eq!(read_bits_be_u64(read, read.brand(refc), 800, 0), Some(0));
+                assert_eq!(read_bits_be_u64(read, read.brand(refc), 801, 0), None);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn referenced_byte_size_rejects_missing_refc_backing() {
+        let mut owner = RegionOwner::with_capacity(64, 64);
+        let (dangling_refc, _) = owner
+            .with_heap_mut(|heap| alloc_refc_header(heap, 80, 99))
+            .unwrap();
+        let (res, _) = owner
+            .with_heap_mut(|heap| bitstring_referenced_byte_size_raw(heap, dangling_refc))
+            .unwrap();
+        assert_eq!(res, Err(HeapErr::BadArg));
     }
 }
