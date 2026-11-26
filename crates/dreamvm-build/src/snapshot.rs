@@ -103,7 +103,11 @@ const ELIXIR_SNAPSHOT_CORE_MODULES: &[&str] = &[
 /// # Errors
 ///
 /// Returns [`SnapshotBuildError`] if any bundled `.beam` fails validation, an `-on_load` hook
-/// opens external I/O or leaves an unserializable `ColdEntry::Resource` live, or compaction fails.
+/// leaves external I/O handles (sockets, ports, files) open at capture time or an
+/// unserializable `ColdEntry::Resource` live, or compaction fails.
+///
+/// A panic in the capture worker thread propagates to the caller via
+/// [`std::panic::resume_unwind`] instead of being converted to [`SnapshotBuildError`].
 pub fn capture_bundle_snapshot(
     bundle: &RuntimeBundle,
 ) -> Result<PrevalidatedBootImage, SnapshotBuildError> {
@@ -116,6 +120,8 @@ pub fn capture_bundle_snapshot(
 /// # Errors
 ///
 /// Returns [`SnapshotBuildError`] if warmup or `capture_snapshot_before_listen` fails.
+/// A panic in the capture worker thread propagates to the caller via
+/// [`std::panic::resume_unwind`] instead of being converted to [`SnapshotBuildError`].
 pub fn capture_bundle_snapshot_with_support(
     bundle: &RuntimeBundle,
     extra_support_modules: &[(&str, &[u8])],

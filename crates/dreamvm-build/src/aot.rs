@@ -70,7 +70,10 @@ pub enum AotBuildError {
 /// One relocatable `.o` object file and its symbol manifest ready to be linked into an assembled binary.
 #[derive(Clone, Debug)]
 pub struct AotObjectArtifact {
-    /// Collision-free ASCII stem (`<sanitized_module>_<sha256_prefix>`, matching `.dreamvm/aot/<stem>.o`).
+    /// Deterministic ASCII stem (`<sanitized_module>_<sha256_prefix>`, matching
+    /// `.dreamvm/aot/<stem>.o`). Sanitization folds every non-alphanumeric name character to `_`
+    /// and only the first 8 SHA-256 bytes are kept, so distinct modules are not guaranteed
+    /// unique stems.
     pub stem: String,
     /// Relocatable ELF/Mach-O/COFF `.o` bytes.
     pub object_bytes: Vec<u8>,

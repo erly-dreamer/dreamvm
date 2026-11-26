@@ -707,7 +707,8 @@ $ dreamvm check --specs --stamp --json path/to/ebin
 ```
 
 `dreamvm check --specs` walks compiled `.beam` artifacts under project build
-directories (or explicit `.beam` paths and `--manifest-path FILE`), validates
+directories (or explicit `.beam` paths and `--manifest-path FILE`), skipping
+`.git`, `.dreamvm`, `target`, and `node_modules` subdirectories, validates
 exported `-spec` / `@spec` annotations and `-behaviour` / `@behaviour`
 callback compatibility across modules, reports structured diagnostics or JSON
 (`--json`), and optionally stamps verified clean `.beam` files with

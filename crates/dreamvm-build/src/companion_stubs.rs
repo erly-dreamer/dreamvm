@@ -190,6 +190,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Temporary companion staging tree. Removal on drop is best-effort: a failed removal
+/// leaves only an unreferenced directory under the system temp dir, and the next pack
+/// allocates a fresh unique name.
 struct StagingTempDir(PathBuf);
 
 impl StagingTempDir {

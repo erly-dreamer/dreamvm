@@ -153,6 +153,12 @@ fn collect_beam_paths_recursive(root: &Path, out: &mut Vec<PathBuf>) -> Result<(
 /// skipping synthesized `dreamvm_companion` stub modules and returning inputs in
 /// deterministic `(module, path)` order.
 ///
+/// Directory roots are walked recursively, skipping `.git`, `.dreamvm`, `target`, and
+/// `node_modules` subdirectories. Nested entries are classified through
+/// `DirEntry::file_type`, so symlinked files and directories are not followed;
+/// an explicitly supplied root is classified through `Path::is_file` / `Path::is_dir`,
+/// which do follow symlinks.
+///
 /// # Errors
 ///
 /// Returns [`SpecBuildError`] when reading or parsing a `.beam` file fails.
