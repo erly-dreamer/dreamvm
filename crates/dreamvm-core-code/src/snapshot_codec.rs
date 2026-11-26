@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Binary encoder and zero-copy `.rodata` decoder for pre-lowered [`CodeModule`]
-//! side-tables and [`crate::CodeServer`] boot snapshots.
+//! Binary metadata codec for pre-lowered [`CodeModule`]s and boot snapshots.
+//!
+//! Generated boot images can borrow instruction and literal words from `.rodata`.
+//! Disk images supply shared backing for those words. Both paths decode and
+//! allocate side tables and inline caches from metadata.
 
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
@@ -232,41 +235,41 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn ext_inline_to_u8(k: ExtCallInlineKind) -> u8 {
-    k as u8
-}
-
 fn u8_to_ext_inline(b: u8) -> Result<ExtCallInlineKind, String> {
     match b {
-        0 => Ok(ExtCallInlineKind::None),
-        1 => Ok(ExtCallInlineKind::ErlangListAppend2),
-        2 => Ok(ExtCallInlineKind::ListsReverse2),
+        n if n == ExtCallInlineKind::None as u8 => Ok(ExtCallInlineKind::None),
+        n if n == ExtCallInlineKind::ErlangListAppend2 as u8 => {
+            Ok(ExtCallInlineKind::ErlangListAppend2)
+        }
+        n if n == ExtCallInlineKind::ListsReverse2 as u8 => Ok(ExtCallInlineKind::ListsReverse2),
         _ => Err(format!("invalid ExtCallInlineKind {b}")),
     }
 }
 
-fn inline_bif_to_u8(k: InlineBifKind) -> u8 {
-    k as u8
-}
-
 fn u8_to_inline_bif(b: u8) -> Result<InlineBifKind, String> {
     match b {
-        0 => Ok(InlineBifKind::None),
-        1 => Ok(InlineBifKind::Self0),
-        2 => Ok(InlineBifKind::Node0),
-        3 => Ok(InlineBifKind::Hd1),
-        4 => Ok(InlineBifKind::Tl1),
-        5 => Ok(InlineBifKind::TupleSize1),
-        6 => Ok(InlineBifKind::MapSize1),
-        7 => Ok(InlineBifKind::ByteSize1),
-        8 => Ok(InlineBifKind::BitSize1),
-        9 => Ok(InlineBifKind::Element2),
+        n if n == InlineBifKind::None as u8 => Ok(InlineBifKind::None),
+        n if n == InlineBifKind::Self0 as u8 => Ok(InlineBifKind::Self0),
+        n if n == InlineBifKind::Node0 as u8 => Ok(InlineBifKind::Node0),
+        n if n == InlineBifKind::Hd1 as u8 => Ok(InlineBifKind::Hd1),
+        n if n == InlineBifKind::Tl1 as u8 => Ok(InlineBifKind::Tl1),
+        n if n == InlineBifKind::TupleSize1 as u8 => Ok(InlineBifKind::TupleSize1),
+        n if n == InlineBifKind::MapSize1 as u8 => Ok(InlineBifKind::MapSize1),
+        n if n == InlineBifKind::ByteSize1 as u8 => Ok(InlineBifKind::ByteSize1),
+        n if n == InlineBifKind::BitSize1 as u8 => Ok(InlineBifKind::BitSize1),
+        n if n == InlineBifKind::Element2 as u8 => Ok(InlineBifKind::Element2),
         _ => Err(format!("invalid InlineBifKind {b}")),
     }
 }
 
-/// Encodes all metadata and side-tables of `m` (excluding `insns`, which are carried
-/// separately so `.rodata` builds embed `AlignedInsns` directly via `CodeSlice::Static`!).
+/// Encodes module metadata and immutable side-table data. The boot image
+/// carries instruction and literal backing separately and recreates mutable
+/// inline caches on restore.
+///
+/// # Panics
+///
+/// Table lengths, the literal block base, map-key atom indices and the
+/// inline-cache count must fit in the snapshot's `u32` fields.
 #[must_use]
 pub fn encode_module_meta(m: &CodeModule) -> Vec<u8> {
     let mut w = Writer::with_capacity(256 + m.functions.len() * 20);
@@ -274,7 +277,10 @@ pub fn encode_module_meta(m: &CodeModule) -> Vec<u8> {
     w.u32(m.name_atom);
     w.u8(m.flags.load(Ordering::Acquire));
     w.opt_u32(m.on_load_entry_pc);
-    w.opt_u32(m.literal_block.map(|b| b as u32));
+    w.opt_u32(
+        m.literal_block
+            .map(|base| u32::try_from(base).expect("literal block base fits in u32")),
+    );
 
     w.len(m.root_literals.len());
     for &rw in &m.root_literals {
@@ -356,7 +362,7 @@ pub fn encode_module_meta(m: &CodeModule) -> Vec<u8> {
     w.len(m.export_ics.len());
     w.len(m.map_key_ics.len());
     for ic in &m.map_key_ics {
-        w.u32(ic.atom_idx as u32);
+        w.u32(u32::try_from(ic.atom_idx).expect("map-key atom index fits in u32"));
     }
     w.len(m.bif_ics.len());
     for bic in &m.bif_ics {
@@ -393,7 +399,7 @@ pub fn encode_module_meta(m: &CodeModule) -> Vec<u8> {
 
     w.len(m.ext_call_inline_kinds.len());
     for &k in &m.ext_call_inline_kinds {
-        w.u8(ext_inline_to_u8(k));
+        w.u8(k as u8);
     }
 
     w.len(m.insn_type_hints.len());
@@ -418,7 +424,7 @@ pub fn encode_module_meta(m: &CodeModule) -> Vec<u8> {
 
     w.len(m.bif_inline_kinds.len());
     for &bk in &m.bif_inline_kinds {
-        w.u8(inline_bif_to_u8(bk));
+        w.u8(bk as u8);
     }
 
     w.len(m.tagged_tuples.len());
@@ -825,7 +831,7 @@ pub fn encode_module_meta(m: &CodeModule) -> Vec<u8> {
     }
 
     w.len(m.func_jit_slots.len());
-    w.u32(m.ic_count as u32);
+    w.u32(u32::try_from(m.ic_count).expect("inline-cache count fits in u32"));
     w.u32(m.x_regs_needed);
     encode_type_table(&mut w, &m.type_table);
     w.buf
@@ -1106,7 +1112,11 @@ fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::ModuleType
     })
 }
 
-/// Decodes a pre-lowered [`CodeModule`] from `meta_bytes` + `insns` + `literal_snapshot`.
+/// Decodes metadata and attaches its pre-lowered instruction and literal backing.
+///
+/// Supply all three inputs from the same boot image. Metadata refers to PCs
+/// in `insns` and to VM-relative coordinates in `literal_pool`. The caller
+/// supplies this association.
 pub fn decode_module_meta(
     insns: CodeSlice<Insn>,
     meta_bytes: &[u8],
@@ -1250,7 +1260,11 @@ pub fn decode_module_meta(
         let fa = r.u32()?;
         let ar = r.u8()?;
         let pc = r.u32()?;
-        exports.insert((fa, ar), pc);
+        if exports.insert((fa, ar), pc).is_some() {
+            return Err(format!(
+                "duplicate export key ({fa}, {ar}) in module snapshot"
+            ));
+        }
     }
 
     let ec_len = r.len()?;
@@ -1815,6 +1829,69 @@ pub fn decode_module_meta(
         ic_count,
         x_regs_needed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_rejects_duplicate_export_keys() {
+        let mut module = CodeModule::new(
+            1,
+            &[Insn::ret(0), Insn::ret(0)],
+            Arc::from([RawWord::nil()]),
+            &[],
+            0,
+        );
+        let fun = 42_u32;
+        module.exports.insert((fun, 0), 0);
+        module.exports.insert((fun, 1), 1);
+        let mut meta = encode_module_meta(&module);
+        let decoded =
+            decode_module_meta(module.insns.clone(), &meta, module.literal_pool.clone()).unwrap();
+        assert_eq!(decoded.exports, module.exports);
+
+        // Change the second record's arity, leaving its function and PC unchanged.
+        let record = [fun.to_le_bytes().as_slice(), &[1], &1_u32.to_le_bytes()].concat();
+        let start = meta
+            .windows(record.len())
+            .position(|w| w == record)
+            .unwrap();
+        meta[start + 4] = 0;
+        assert_eq!(
+            decode_module_meta(module.insns.clone(), &meta, module.literal_pool.clone()).err(),
+            Some("duplicate export key (42, 0) in module snapshot".to_owned())
+        );
+    }
+
+    #[test]
+    fn snapshot_writer_checks_scalar_widths() {
+        if usize::BITS <= u32::BITS {
+            return;
+        }
+        let mut module = CodeModule::new(1, &[Insn::ret(0)], Arc::from([RawWord::nil()]), &[], 0);
+        let too_wide = u32::MAX as u64 + 1;
+        let checks_width = |module: &CodeModule| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_module_meta(module)))
+                .is_err()
+        };
+        module.literal_block = Some(too_wide as usize);
+        let checked_literal = checks_width(&module);
+        module.literal_block = None;
+        module.ic_count = too_wide as usize;
+        let checked_ic_count = checks_width(&module);
+        module.ic_count = 0;
+        module.map_key_ics = alloc_code_vec_with(1, |_| {
+            let mut ic = MapKeyIC::new(0);
+            ic.atom_idx = too_wide;
+            ic
+        });
+        assert_eq!(
+            (checked_literal, checked_ic_count, checks_width(&module)),
+            (true, true, true)
+        );
+    }
 }
 
 /// Exported module slot in a [`CodeServerBootSnapshot`].
