@@ -12446,7 +12446,7 @@ impl SchedulerShard {
                 .as_deref()
                 .and_then(|c| c.causal_token.as_deref().copied());
             let (causal_ingress, causal_hops) = match causal_token {
-                Some(tok) => match self.dir.causal_contexts.get(tok.context_id) {
+                Some(tok) => match self.dir.causal_contexts.get_for_token(&tok) {
                     Some(ctx) => (Some(ctx.ingress_label), ctx.hops),
                     None => (self.atoms.resolve(tok.ingress_tag), Vec::new()),
                 },

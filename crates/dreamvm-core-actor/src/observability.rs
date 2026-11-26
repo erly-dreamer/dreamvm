@@ -388,6 +388,7 @@ pub struct CausalIngressRule {
 /// Bounded per-VM registry of active `CausalToken` contexts and ingress auto-arming rules.
 pub struct CausalContextRegistry {
     next_context_id: AtomicU64,
+    context_id_stride: AtomicU64,
     has_rules: std::sync::atomic::AtomicBool,
     rules: Mutex<Vec<CausalIngressRule>>,
     contexts: Mutex<Vec<CausalContextRecord>>,
@@ -400,17 +401,36 @@ impl Default for CausalContextRegistry {
 }
 
 impl CausalContextRegistry {
+    /// Maximum number of retained context records (bounds record count, not
+    /// caller string byte sizes).
     pub const MAX_RETAINED_CONTEXTS: usize = 256;
+    /// Maximum number of retained hops per context (bounds hop count, not
+    /// caller note byte sizes).
     pub const MAX_HOPS_PER_CONTEXT: usize = 64;
 
     #[must_use]
     pub const fn new() -> Self {
         Self {
             next_context_id: AtomicU64::new(0x9F3A_0000_0000_0001),
+            context_id_stride: AtomicU64::new(1),
             has_rules: std::sync::atomic::AtomicBool::new(false),
             rules: Mutex::new(Vec::new()),
             contexts: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Sets the next context ID and per-mint stride for this registry (used by
+    /// multi-node simulators so distinct node ordinals never collide even across
+    /// arbitrary mint counts).
+    pub fn set_next_context_id(&self, next_id: u64) {
+        self.set_context_id_stream(next_id, 1);
+    }
+
+    /// Configures a deterministic `(start_id, stride)` stream for minted context IDs.
+    pub fn set_context_id_stream(&self, next_id: u64, stride: u64) {
+        self.context_id_stride
+            .store(stride.max(1), Ordering::Relaxed);
+        self.next_context_id.store(next_id, Ordering::Relaxed);
     }
 
     #[inline(always)]
@@ -428,7 +448,8 @@ impl CausalContextRegistry {
         origin_pid: RawWord,
         origin_ts_ns: u64,
     ) -> CausalToken {
-        let cid = self.next_context_id.fetch_add(1, Ordering::Relaxed);
+        let stride = self.context_id_stride.load(Ordering::Relaxed);
+        let cid = self.next_context_id.fetch_add(stride, Ordering::Relaxed);
         let tok = CausalToken::new_ingress(cid, ingress_tag, flags, origin_pid, origin_ts_ns);
         self.register_token(&tok, ingress_label.into());
         tok
@@ -440,7 +461,11 @@ impl CausalContextRegistry {
             .contexts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.iter_mut().find(|c| c.context_id == tok.context_id) {
+        if let Some(existing) = guard.iter_mut().find(|c| {
+            c.context_id == tok.context_id
+                && c.origin_pid == tok.origin_pid
+                && c.origin_ts_ns == tok.origin_ts_ns
+        }) {
             existing.max_serial = existing.max_serial.max(tok.serial);
             if existing.ingress_label.is_empty() && !ingress_label.is_empty() {
                 existing.ingress_label = ingress_label;
@@ -470,11 +495,17 @@ impl CausalContextRegistry {
         ts_ns: u64,
         note: impl Into<String>,
     ) {
+        // Convert caller text before acquiring the lock or mutating retained state.
+        let note = note.into();
         let mut guard = self
             .contexts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(rec) = guard.iter_mut().find(|c| c.context_id == tok.context_id) {
+        if let Some(rec) = guard.iter_mut().find(|c| {
+            c.context_id == tok.context_id
+                && c.origin_pid == tok.origin_pid
+                && c.origin_ts_ns == tok.origin_ts_ns
+        }) {
             rec.max_serial = rec.max_serial.max(tok.serial);
             if rec.hops.len() >= Self::MAX_HOPS_PER_CONTEXT {
                 rec.hops.remove(0);
@@ -484,7 +515,7 @@ impl CausalContextRegistry {
                 from_pid,
                 to_pid,
                 ts_ns,
-                note: note.into(),
+                note,
             });
         } else {
             if guard.len() >= Self::MAX_RETAINED_CONTEXTS {
@@ -503,7 +534,7 @@ impl CausalContextRegistry {
                     from_pid,
                     to_pid,
                     ts_ns,
-                    note: note.into(),
+                    note,
                 }],
             });
         }
@@ -516,6 +547,24 @@ impl CausalContextRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.iter().find(|c| c.context_id == context_id).cloned()
+    }
+
+    /// Looks up the context matching `tok`'s full `(context_id, origin_pid, origin_ts_ns)`
+    /// identity so colliding numeric IDs from distinct origins never cross-attach hops.
+    #[must_use]
+    pub fn get_for_token(&self, tok: &CausalToken) -> Option<CausalContextRecord> {
+        let guard = self
+            .contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .find(|c| {
+                c.context_id == tok.context_id
+                    && c.origin_pid == tok.origin_pid
+                    && c.origin_ts_ns == tok.origin_ts_ns
+            })
+            .cloned()
     }
 
     #[must_use]
@@ -952,18 +1001,25 @@ fn alloc_flight_slots(cap: usize) -> Box<[AtomicFlightSlot]> {
     slots.into_boxed_slice()
 }
 
-/// Wait-free power-of-two `32 B`-slot black-box event ring (`100%` `#![forbid(unsafe_code)]`).
+/// Power-of-two `32 B`-slot black-box event ring (`100%` `#![forbid(unsafe_code)]`).
 ///
 /// Per-scheduler rings (`DEFAULT_SCHED_FLIGHT_RING_SLOTS = 65,536` -> `2 MiB`) use
-/// [`Self::record_local`] with a scheduler-owned `u64` cursor (`0` atomic RMWs, `0` locks,
-/// `0` heap allocations after initialization) and lazy backing-slice materialization so
-/// offline schedulers consume `0 B`.
+/// wait-free single-writer [`Self::record_local`] with a scheduler-owned `u64` cursor
+/// (`0` atomic RMWs, `0` locks, `0` heap allocations after initialization) and lazy
+/// backing-slice materialization so offline schedulers consume `0 B`. Multi-writer
+/// [`Self::record`] / [`Self::record_with_reason`] serialize slot publication via
+/// `shared_write_lock` so wrapped writers never tear payload words.
 pub struct FlightRing {
     slots: OnceLock<Box<[AtomicFlightSlot]>>,
     mask: usize,
     write_seq: AtomicU64,
     first_ts_ns: AtomicU64,
     last_ts_ns: AtomicU64,
+    /// Serializes multi-writer [`Self::record_with_reason`] slot publication so
+    /// wrapped writers never interleave payload stores into the same reusable
+    /// slot. Single-writer [`Self::record_local`] and [`Self::snapshot`] never
+    /// acquire this lock.
+    shared_write_lock: Mutex<()>,
 }
 
 impl Default for FlightRing {
@@ -982,6 +1038,7 @@ impl FlightRing {
             write_seq: AtomicU64::new(1),
             first_ts_ns: AtomicU64::new(0),
             last_ts_ns: AtomicU64::new(0),
+            shared_write_lock: Mutex::new(()),
         }
     }
 
@@ -1041,7 +1098,8 @@ impl FlightRing {
         seq
     }
 
-    /// Multi-writer wait-free O(1) flight event append (`1` `fetch_add` + `4` stores).
+    /// Multi-writer O(1) flight event append serialized by the ring's shared
+    /// write lock (single-writer callers should use [`Self::record_local`]).
     #[inline]
     pub fn record(
         &self,
@@ -1063,7 +1121,8 @@ impl FlightRing {
         )
     }
 
-    /// Multi-writer wait-free O(1) flight event append with explicit [`DescheduleReason`].
+    /// Multi-writer O(1) flight event append with exclusive slot publication
+    /// ownership and explicit [`DescheduleReason`].
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn record_with_reason(
@@ -1076,8 +1135,12 @@ impl FlightRing {
         reductions: u32,
         peer_or_aux: u64,
     ) -> u64 {
-        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
         let slots = self.ensure_slots();
+        let _guard = self
+            .shared_write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
         let packed = (FlightEvent {
             seq,
             actor_pid,
@@ -1787,5 +1850,150 @@ mod tests {
                 (3, 60, 1)
             ]
         );
+    }
+
+    #[test]
+    fn causal_registries_mint_deterministically_and_isolate_colliding_external_origins() {
+        let reg_a = CausalContextRegistry::new();
+        let reg_b = CausalContextRegistry::new();
+        let pid_a = RawWord::local_pid(0, 0, 1);
+        let pid_b = RawWord::local_pid(0, 0, 2);
+        let tok_a = reg_a.mint_context("node_a", 1, 0, pid_a, 100);
+        let tok_b = reg_b.mint_context("node_b", 2, 0, pid_b, 200);
+        // Independent registries start from the same deterministic per-registry counter.
+        assert_eq!(tok_a.context_id, tok_b.context_id);
+
+        // Multi-node namespaces set deterministically never collide.
+        reg_b.set_next_context_id(0x9F3A_0000_0010_0001);
+        let tok_b2 = reg_b.mint_context("node_b_2", 2, 0, pid_b, 201);
+        assert_ne!(tok_a.context_id, tok_b2.context_id);
+
+        // Even with an externally colliding numeric context_id, distinct origins do not merge
+        // and `get_for_token` returns only the matching origin's record and hops.
+        let ext_1 = CausalToken::new_ingress(777, 1, 0, pid_a, 10);
+        let ext_2 = CausalToken::new_ingress(777, 2, 0, pid_b, 20);
+        let reg_c = CausalContextRegistry::new();
+        reg_c.register_token(&ext_1, "origin_1".into());
+        reg_c.register_token(&ext_2, "origin_2".into());
+        reg_c.record_hop(&ext_1, pid_a, pid_b, 11, "hop_origin_1");
+        reg_c.record_hop(&ext_2, pid_b, pid_a, 21, "hop_origin_2");
+        assert_eq!(reg_c.recent().len(), 2);
+
+        let rec_1 = reg_c.get_for_token(&ext_1).expect("origin 1 record");
+        assert_eq!(rec_1.ingress_label, "origin_1");
+        assert_eq!(rec_1.hops.len(), 1);
+        assert_eq!(rec_1.hops[0].note, "hop_origin_1");
+
+        let rec_2 = reg_c.get_for_token(&ext_2).expect("origin 2 record");
+        assert_eq!(rec_2.ingress_label, "origin_2");
+        assert_eq!(rec_2.hops.len(), 1);
+        assert_eq!(rec_2.hops[0].note, "hop_origin_2");
+    }
+
+    #[test]
+    fn record_hop_converts_note_before_mutating_retained_state() {
+        struct PanicNote;
+        impl From<PanicNote> for String {
+            fn from(_: PanicNote) -> Self {
+                panic!("conversion failed")
+            }
+        }
+        let reg = CausalContextRegistry::new();
+        let pid = RawWord::local_pid(0, 0, 1);
+        let mut tok = reg.mint_context("req", 1, 0, pid, 10);
+        tok.serial = 99;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reg.record_hop(&tok, pid, pid, 20, PanicNote);
+        }));
+        assert!(res.is_err());
+        let rec = reg.get(tok.context_id).expect("record preserved");
+        assert_eq!(rec.max_serial, 0);
+        assert!(rec.hops.is_empty());
+    }
+
+    #[test]
+    fn shared_flight_ring_wraparound_publishes_coherent_records() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Barrier};
+        let ring = Arc::new(FlightRing::with_capacity_pow2(16));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers = 24u16;
+        let per_round = 256u64;
+        let rounds = 32u64;
+        let round_start = Arc::new(Barrier::new(usize::from(writers) + 1));
+        let round_end = Arc::new(Barrier::new(usize::from(writers) + 1));
+        let reader = {
+            let ring = Arc::clone(&ring);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut observed = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    for ev in ring.snapshot() {
+                        let tid = ev.sched_id;
+                        assert_eq!(ev.actor_pid, RawWord::local_pid(tid, 0, u32::from(tid) + 1));
+                        assert_eq!(ev.reductions, u32::from(tid) + 100);
+                        assert_eq!(
+                            ev.peer_or_aux,
+                            0xA000_0000_0000_0000_u64 | (u64::from(tid) << 32) | u64::from(tid)
+                        );
+                        observed += 1;
+                    }
+                }
+                observed
+            })
+        };
+        let mut handles = Vec::new();
+        for tid in 0..writers {
+            let ring = Arc::clone(&ring);
+            let round_start = Arc::clone(&round_start);
+            let round_end = Arc::clone(&round_end);
+            handles.push(std::thread::spawn(move || {
+                let pid = RawWord::local_pid(tid, 0, u32::from(tid) + 1);
+                let aux = 0xA000_0000_0000_0000_u64 | (u64::from(tid) << 32) | u64::from(tid);
+                for _ in 0..rounds {
+                    round_start.wait();
+                    for _ in 0..per_round {
+                        ring.record_with_reason(
+                            tid,
+                            pid,
+                            tid as u8,
+                            DescheduleReason::None,
+                            FlightKind::Send,
+                            u32::from(tid) + 100,
+                            aux,
+                        );
+                    }
+                    round_end.wait();
+                }
+            }));
+        }
+        for round in 1..=rounds {
+            round_start.wait();
+            round_end.wait();
+            let snap = ring.snapshot();
+            assert_eq!(snap.len(), 16);
+            let total = u64::from(writers) * per_round * round;
+            let expected_seqs: Vec<u64> = ((total - 15)..=total).collect();
+            let actual_seqs: Vec<u64> = snap.iter().map(|e| e.seq).collect();
+            assert_eq!(
+                actual_seqs, expected_seqs,
+                "round {round}: shared writers must publish the newest 16 contiguous sequences without stale wrap overwrites"
+            );
+            for ev in snap {
+                let tid = ev.sched_id;
+                assert_eq!(ev.actor_pid, RawWord::local_pid(tid, 0, u32::from(tid) + 1));
+                assert_eq!(ev.reductions, u32::from(tid) + 100);
+                assert_eq!(
+                    ev.peer_or_aux,
+                    0xA000_0000_0000_0000_u64 | (u64::from(tid) << 32) | u64::from(tid)
+                );
+            }
+        }
+        for h in handles {
+            h.join().expect("writer finished");
+        }
+        stop.store(true, Ordering::Relaxed);
+        let observed = reader.join().expect("reader finished");
+        assert!(observed > 0, "reader must observe live snapshots");
     }
 }

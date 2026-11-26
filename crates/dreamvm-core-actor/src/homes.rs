@@ -2564,7 +2564,23 @@ mod gen_call_from_tests {
         let mat = det.materialize_into(&mut dst);
         let decoded = decode_from_owner::<(Vec<i64>, Vec<u8>, Vec<u8>)>(&dst, mat)
             .expect("decode compound with inline and shared binaries");
-        assert_eq!(decoded, (vec![1_i64; 10], payload_small, payload_large));
+        assert_eq!(decoded, (vec![1_i64; 10], payload_small.clone(), payload_large.clone()));
+
+        // Direct encode into an undersized RegionOwner must grow Young rather than
+        // returning a dangling overflow root.
+        let mut tiny = RegionOwner::with_capacity(1, 0);
+        let small_w = payload_small.encode_to_owner(&mut tiny);
+        let large_w = payload_large.encode_to_owner(&mut tiny);
+        assert_eq!(small_w.ptr_space(), SPACE_YOUNG);
+        assert_eq!(large_w.ptr_space(), SPACE_YOUNG);
+        assert_eq!(
+            decode_from_owner::<Vec<u8>>(&tiny, small_w),
+            Some(payload_small)
+        );
+        assert_eq!(
+            decode_from_owner::<Vec<u8>>(&tiny, large_w),
+            Some(payload_large)
+        );
     }
 
     #[test]

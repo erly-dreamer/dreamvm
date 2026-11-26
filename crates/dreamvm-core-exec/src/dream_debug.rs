@@ -1191,7 +1191,7 @@ fn get_context_info(
         else {
             return Ok(RawWord::atom(atoms.intern("undefined")));
         };
-        if let Some(rec) = kctx.dir.causal_contexts.get(tok.context_id) {
+        if let Some(rec) = kctx.dir.causal_contexts.get_for_token(&tok) {
             let map = build_context_record_map(env, &rec);
             let serial_k = RawWord::atom(atoms.intern("current_serial"));
             env.saved_words.push(map);

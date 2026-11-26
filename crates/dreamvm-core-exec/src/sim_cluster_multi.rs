@@ -2007,6 +2007,10 @@ impl MultiNodeSimCluster {
                 Arc::clone(&atoms),
             );
             sim.dir.set_local_node_atom(atoms.intern(&full_name));
+            sim.dir.causal_contexts.set_context_id_stream(
+                0x9F3A_0000_0000_0000_u64.wrapping_add(idx as u64 + 1),
+                node_names.len().max(1) as u64,
+            );
 
             let code_view = sim.code_server_view();
             {
