@@ -4,7 +4,7 @@
 //! # `dreamvm-core-word`
 //!
 //! Canonical 64-bit tagged word (`RawWord`), 2-bit `SpaceId` (`Young`, `Old`, `Literal`,
-//! `Detached`), `HeaderWord` (`HeaderSubtag` `0x0..=0xF`, `ERR_SENTINEL_TAG = 0x7D`),
+//! `Detached`), `HeaderWord` (`HeaderSubtag` `0x0`, `0x2..=0xF`, `ERR_SENTINEL_TAG = 0x7D`),
 //! `TAG_FORWARD` (`0b110`), `TAG_OVERFLOW` (`0b111`), invariant `'turn`-branded `BrandWord`,
 //! remote-node `NodeIdentityTable`, and `erly-symbols` identity conversions.
 
@@ -159,7 +159,8 @@ pub const BOOTSTRAP_ATOMS: [&str; 48] = [
     "control",
 ];
 
-/// The id of one of DREAM's bootstrap atoms; fails to compile for any other name.
+/// The id of one of DREAM's bootstrap atoms. Any other name fails constant
+/// evaluation; a dynamic call panics.
 pub const fn static_atom(name: &str) -> u32 {
     let mut i = 0;
     while i < BOOTSTRAP_ATOMS.len() {
@@ -289,6 +290,9 @@ pub enum HeaderSubtag {
 pub struct HeaderWord(pub u64);
 
 impl HeaderWord {
+    /// Packs `subtag`, `flags` and `payload` into one header word. Bits of
+    /// `payload` above 49 are truncated by the shift; runtime callers keep
+    /// payloads within their object layouts.
     #[inline(always)]
     pub const fn new(subtag: HeaderSubtag, flags: u8, payload: u64) -> Self {
         Self((payload << 15) | ((flags as u64) << 7) | ((subtag as u64) << 3) | TAG_HEADER)
@@ -329,6 +333,9 @@ impl RawWord {
     pub const NON_VALUE: Self = Self(NON_VALUE_RAW);
     pub const CATCH_VAL: Self = Self(CATCH_VAL_RAW);
 
+    /// Packs `val` as a `TAG_SMALL` immediate, discarding bits above the 61
+    /// stored ones. Use [`Self::try_from_i64`] when the value may leave
+    /// `[SMALL_MIN, SMALL_MAX]`.
     #[inline(always)]
     pub const fn small(val: i64) -> Self {
         Self(((val as u64) << 3) | TAG_SMALL)
@@ -371,11 +378,14 @@ impl RawWord {
         (self.0 & IMM_BYTE_MASK) == IMM_ATOM_TAG
     }
 
+    /// A local pid on the home scheduler, masking `generation` to its 14 stored bits.
     #[inline(always)]
     pub const fn pid(local_id: u32, generation: u16) -> Self {
         Self::local_pid(0, generation & 0x3FFF, local_id)
     }
 
+    /// Packs a local pid, masking `sched_home` to 10 bits and `generation` to 14
+    /// bits. `local_id` fills the 32 bits above the immediate tag exactly.
     #[inline(always)]
     pub const fn local_pid(sched_home: u16, generation: u16, local_id: u32) -> Self {
         Self(
@@ -425,6 +435,7 @@ impl RawWord {
         ))
     }
 
+    /// Packs a local port, masking `generation` to its 14 stored bits.
     #[inline(always)]
     pub const fn port(local_id: u32, generation: u16) -> Self {
         Self((((generation as u64) & 0x3FFF) << 40) | ((local_id as u64) << 8) | IMM_PORT_TAG)
@@ -503,6 +514,8 @@ impl RawWord {
         matches!(self.0 & TAG_MASK, TAG_CONS | TAG_TUPLE | TAG_BOXED)
     }
 
+    /// Packs a direct pointer, masking `tag` and `space` and truncating
+    /// `word_idx` above the 59 stored bits.
     #[inline(always)]
     pub const fn direct(tag: u64, space: usize, word_idx: usize) -> Self {
         Self(((word_idx as u64) << 5) | (((space & SPACE_MASK) as u64) << 3) | (tag & TAG_MASK))
@@ -524,6 +537,7 @@ impl RawWord {
     }
 
     /// 1-word GC forwarding pointer (`TAG_FORWARD = 0b110`), checkable in 1 insn `(w & 7) == 6`.
+    /// Truncates `dst_word_idx` above the 59 stored bits.
     #[inline(always)]
     pub const fn forward(dst_space: usize, dst_word_idx: usize) -> Self {
         Self(((dst_word_idx as u64) << 5) | (((dst_space & SPACE_MASK) as u64) << 3) | TAG_FORWARD)
@@ -540,6 +554,8 @@ impl RawWord {
         }
     }
 
+    /// Mid-turn spill reference to a saved pointer word, masking `orig_ptr_tag`
+    /// and truncating `overflow_word_idx` above the 58 stored bits.
     #[inline(always)]
     pub const fn overflow_ref(orig_ptr_tag: u64, overflow_word_idx: usize) -> Self {
         Self(((overflow_word_idx as u64) << 6) | ((orig_ptr_tag & TAG_MASK) << 3) | TAG_OVERFLOW)
@@ -742,7 +758,12 @@ impl RawWord {
     }
 }
 
-/// Lifetime-branded word valid within an open `'turn` scope (`TurnRead<'_, 'turn>`).
+/// Lifetime-branded word for an open `'turn` scope (`TurnRead<'_, 'turn>`).
+///
+/// The brand is a cooperating scope marker, not an unforgeable proof:
+/// [`Self::from_raw_unchecked_brand`] brands any word for any lifetime the
+/// caller names, and [`Self::raw`] recovers the unbranded word. `'turn` APIs
+/// rely on callers respecting the scope they opened.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
 pub struct BrandWord<'turn> {
@@ -843,6 +864,11 @@ impl NodeIdentityTable {
         Self::default()
     }
 
+    /// Interns `(node_name, creation)`, returning its stable slot.
+    ///
+    /// The name is stored as given; this table performs no node-name
+    /// validation. Term producers hold validated `erly_symbols::NodeName`
+    /// values and enter through [`crate::erly_bridge::intern_erly_node`].
     pub fn intern(&self, node_name: &str, creation: u32) -> NodeSlot {
         let key = (node_name.to_owned(), creation);
         if let Some(&slot) = self.inner.read().unwrap().index.get(&key) {
@@ -852,6 +878,10 @@ impl NodeIdentityTable {
         if let Some(&slot) = guard.index.get(&key) {
             return NodeSlot(slot);
         }
+        debug_assert!(
+            u32::try_from(guard.entries.len()).is_ok(),
+            "node slot space exhausted"
+        );
         let slot = guard.entries.len() as u32;
         guard.entries.push(key.clone());
         guard.index.insert(key, slot);
@@ -879,6 +909,10 @@ impl NodeIdentityTable {
     }
 
     /// Runs `f` on this VM's distribution entries, by node atom.
+    ///
+    /// `f` holds the entry map's exclusive lock and must not call back into
+    /// this table or block on another lock. The guard is recovered after a
+    /// panic, so mutations `f` made before panicking remain visible.
     pub fn with_dist_entries<R>(&self, f: impl FnOnce(&mut HashMap<u32, DistEntry>) -> R) -> R {
         f(&mut self.dist_entries.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -1027,6 +1061,23 @@ impl AtomTableInner {
         self.dynamic_by_str.insert(owned, id);
         id
     }
+
+    /// `(index capacity, reserved name bytes, used name bytes)` across the
+    /// dynamic containers, including the private dense name view.
+    fn memory_parts(&self) -> (usize, usize, usize) {
+        let tables = self.dynamic_by_id.capacity() * core::mem::size_of::<String>()
+            + self.dynamic_by_str.capacity() * core::mem::size_of::<(String, u32)>()
+            + self.materialized_slice.capacity() * core::mem::size_of::<String>();
+        let names = self
+            .dynamic_by_id
+            .iter()
+            .chain(self.dynamic_by_str.keys())
+            .chain(self.materialized_slice.iter());
+        let (reserved, used) = names.fold((0, 0), |(reserved, used), name| {
+            (reserved + name.capacity(), used + name.len())
+        });
+        (tables, reserved, used)
+    }
 }
 
 impl Default for AtomTable {
@@ -1164,22 +1215,14 @@ impl AtomTable {
             .collect()
     }
 
-    /// Memory owned by the dynamic table, including any private dense name view.
+    /// Memory owned by this table's dynamic delta, including its private dense
+    /// name view. Once materialized, that view also holds copies of the shared
+    /// frozen names, so private bytes can exceed the dynamic names alone.
     /// Shared [`FrozenAtomBase`] storage is excluded.
     #[must_use]
     pub fn delta_memory(&self) -> AtomMemory {
         let inner = self.inner.read().unwrap();
-        let tables = inner.dynamic_by_id.capacity() * core::mem::size_of::<String>()
-            + inner.dynamic_by_str.capacity() * core::mem::size_of::<(String, u32)>()
-            + inner.materialized_slice.capacity() * core::mem::size_of::<String>();
-        let names = inner
-            .dynamic_by_id
-            .iter()
-            .chain(inner.dynamic_by_str.keys())
-            .chain(inner.materialized_slice.iter());
-        let (reserved, used) = names.fold((0, 0), |(reserved, used), name| {
-            (reserved + name.capacity(), used + name.len())
-        });
+        let (tables, reserved, used) = inner.memory_parts();
         AtomMemory {
             allocated: tables + reserved,
             used: tables + used,
@@ -1370,25 +1413,18 @@ impl AtomTable {
 
     /// Bytes behind `erlang:memory(atom)` and `erlang:memory(atom_used)`.
     ///
-    /// Includes the immutable `FrozenAtomBase` backing plus any dynamic `by_id` /
-    /// `by_str` index capacity and string allocations.
+    /// The shared [`FrozenAtomBase`] contributes its serialized byte length to
+    /// `allocated` and an encoded-size estimate bounded by that length to
+    /// `used`. The dynamic delta contributes its index capacity and name
+    /// bytes, including the private dense name view. The base's lazily
+    /// materialized dense view is shared across tables and is not counted.
     #[must_use]
     pub fn memory(&self) -> AtomMemory {
         let base_alloc = self.base.as_bytes().len();
         let base_used =
             (self.base.len() + 1) * 4 + self.base.len() * 8 + self.base.utf8_byte_len() + 24;
         let inner = self.inner.read().unwrap();
-        let tables = inner.dynamic_by_id.capacity() * core::mem::size_of::<String>()
-            + inner.dynamic_by_str.capacity() * core::mem::size_of::<(String, u32)>()
-            + inner.materialized_slice.capacity() * core::mem::size_of::<String>();
-        let names = inner
-            .dynamic_by_id
-            .iter()
-            .chain(inner.dynamic_by_str.keys())
-            .chain(inner.materialized_slice.iter());
-        let (reserved, used) = names.fold((0, 0), |(reserved, used), name| {
-            (reserved + name.capacity(), used + name.len())
-        });
+        let (tables, reserved, used) = inner.memory_parts();
         AtomMemory {
             allocated: base_alloc + tables + reserved,
             used: base_used.min(base_alloc) + tables + used,

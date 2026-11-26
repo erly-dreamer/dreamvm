@@ -97,10 +97,11 @@ pub struct LocalFunEntry {
     pub env_len: usize,
 }
 
-/// The entry of the local fun whose boxed words, from its header, are `words`: a decoded
-/// fun carries its entry, a generation's fun reads it from `funs`, and an atom-keyed one
-/// names its module directly. `None` for an external fun, malformed words, or a
-/// generation `funs` does not record.
+/// The entry of the local fun whose boxed closure words, from its `HDR_CLOSURE` header,
+/// are `words`: a decoded fun carries its entry, a generation's fun reads it from `funs`,
+/// and an atom-keyed one names its module directly. Callers provide a validated closure
+/// object; returns `None` for an external fun, a missing `FunIdentityTable` generation
+/// entry, a non-small wire `old_uniq`, or a slice shorter than the declared environment.
 #[must_use]
 pub fn local_fun_entry(
     words: &[crate::RawWord],

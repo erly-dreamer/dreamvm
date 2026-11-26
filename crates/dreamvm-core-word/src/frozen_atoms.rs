@@ -403,6 +403,10 @@ impl FrozenAtomBase {
     }
 
     /// Validates and copies a serialized `frozen_atoms.bin` slice into an owned `FrozenAtomBase`.
+    ///
+    /// `bytes` is copied before validation, so rejected input costs one
+    /// throwaway allocation. For zero-copy validation of a `'static` buffer
+    /// use [`Self::from_static_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FrozenAtomError> {
         Self::parse_and_validate(FrozenBacking::Owned(bytes.to_vec().into_boxed_slice()))
     }
@@ -656,7 +660,10 @@ impl FrozenAtomBase {
 ///
 /// Mirrors `ParsedBeam::parse_executable` chunk precedence: final chunk occurrence wins,
 /// and modern `AtU8` (both classic `u8`-length and OTP 28+ negative-count varint-length)
-/// supersedes legacy `Atom`.
+/// supersedes legacy `Atom`. Only that precedence is mirrored; the executable parser's
+/// stricter framing (signed declared sizes and printable chunk IDs; both readers accept a
+/// final payload whose implied 4-byte alignment pad extends past the declared form) is not
+/// enforced here.
 pub fn scan_beam_iff_atoms(
     bytes: &[u8],
     out: &mut impl Extend<String>,
