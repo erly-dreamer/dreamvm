@@ -62,7 +62,7 @@ pub enum DistBlockingError {
     },
     /// Applying a mandatory socket option to a distribution socket failed.
     ///
-    /// Both options this covers are load-bearing, so neither is discarded:
+    /// Every option this covers is load-bearing, so none is discarded:
     ///
     /// - `nodelay` is in OTP's forced option set for distribution sockets
     ///   (`inet_tcp_dist.erl:143` for the listener, re-applied per connection
@@ -74,14 +74,20 @@ pub enum DistBlockingError {
     ///   against (see [`BlockingTransport`](crate::blocking::BlockingTransport)). A
     ///   connection whose socket stayed blocking would park the caller's
     ///   thread inside `poll` instead of returning at the requested timeout.
+    /// - `read_timeout` / `write_timeout` install the handshake deadlines the
+    ///   acceptor's frame reads and state-machine loop rely on (see
+    ///   [`is_timeout_error`](crate::blocking::is_timeout_error)'s contract).
+    ///   Without them a peer can hold an acceptor thread indefinitely.
+    /// - `wakeup` allocates the wakeup descriptor pair the driver's `select`
+    ///   loop watches; without it the adapter cannot be constructed.
     ///
     /// This is a per-connection failure: an acceptor that sees it should drop
     /// the connection and keep accepting, which is what OTP's `accept_loop`
     /// does -- `?shutdown2` ends only the spawned `do_accept` process
     /// (`inet_tcp_dist.erl:297-302,339`).
     SocketOption {
-        /// The option that could not be applied: `"nodelay"` or
-        /// `"nonblocking"`.
+        /// The option that could not be applied: `"nodelay"`, `"nonblocking"`,
+        /// `"read_timeout"`, `"write_timeout"`, or `"wakeup"`.
         option: &'static str,
         /// The underlying I/O error.
         source: io::Error,

@@ -18,8 +18,11 @@
 //!   post-drop write returns `EPIPE` instead of raising `SIGPIPE`. The error
 //!   is silently swallowed.
 //!
-//! Either way: no panic, no error surface, no SIGPIPE process death.
+//! Signalling and draining never panic and surface no error: the only
+//! fallible operation is construction, which reports OS descriptor
+//! allocation failures to the caller.
 
+use std::io;
 use std::os::unix::io::{BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
@@ -86,16 +89,17 @@ impl WakeupPipe {
     /// Create a new wakeup descriptor pair.
     ///
     /// Prefers `eventfd(2)` on Linux/Android/FreeBSD; falls back to
-    /// `socketpair(AF_UNIX, SOCK_STREAM)` on other POSIX targets. Panics
-    /// only if the OS refuses to allocate the file descriptor (fd exhaustion).
-    pub fn new() -> Self {
+    /// `socketpair(AF_UNIX, SOCK_STREAM)` on other POSIX targets. Returns the
+    /// OS error when the descriptor cannot be allocated (fd exhaustion) so
+    /// connection construction can surface it as a typed error instead of
+    /// unwinding.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the `io::Error` from `eventfd(2)` / `socketpair(2)` /
+    /// `dup(2)` -- in practice only resource exhaustion (`EMFILE`, `ENFILE`).
+    pub fn new() -> io::Result<Self> {
         platform::create_wakeup_pipe()
-    }
-}
-
-impl Default for WakeupPipe {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -122,6 +126,7 @@ pub fn drain_wakeup(rx: BorrowedFd<'_>) {
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 mod platform {
+    use std::io;
     use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
     use std::sync::Arc;
 
@@ -129,19 +134,16 @@ mod platform {
 
     use super::WakeupPipe;
 
-    pub(super) fn create_wakeup_pipe() -> WakeupPipe {
-        let efd = EventFd::from_flags(EfdFlags::EFD_CLOEXEC)
-            .expect("eventfd allocation failed (fd exhaustion?)");
+    pub(super) fn create_wakeup_pipe() -> io::Result<WakeupPipe> {
+        let efd = EventFd::from_flags(EfdFlags::EFD_CLOEXEC).map_err(io::Error::from)?;
         // EventFd is both read and write side -- there is only one fd.
         // We keep the OwnedFd in rx and share a clone (via Arc) in tx.
         let owned: OwnedFd = efd.into();
-        let tx_fd = owned
-            .try_clone()
-            .expect("eventfd dup failed (fd exhaustion?)");
-        WakeupPipe {
+        let tx_fd = owned.try_clone()?;
+        Ok(WakeupPipe {
             rx: owned,
             tx: Arc::new(tx_fd),
-        }
+        })
     }
 
     pub(super) fn signal_wakeup(tx: &Arc<OwnedFd>) {
@@ -160,6 +162,7 @@ mod platform {
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 mod platform {
+    use std::io;
     use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
     use std::sync::Arc;
 
@@ -169,7 +172,7 @@ mod platform {
 
     use super::WakeupPipe;
 
-    pub(super) fn create_wakeup_pipe() -> WakeupPipe {
+    pub(super) fn create_wakeup_pipe() -> io::Result<WakeupPipe> {
         // Nonblocking, not just close-on-exec: `wake()` runs on arbitrary
         // publisher threads and a blocking send could park one on a full
         // socket buffer. With O_NONBLOCK a full buffer returns EAGAIN, which
@@ -181,12 +184,12 @@ mod platform {
             None,
             SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
         )
-        .expect("socketpair allocation failed (fd exhaustion?)");
+        .map_err(io::Error::from)?;
         // fd0 = read end (watched by the readiness wait in poll); fd1 = write end (shared by wakers).
-        WakeupPipe {
+        Ok(WakeupPipe {
             rx: fd0,
             tx: Arc::new(fd1),
-        }
+        })
     }
 
     pub(super) fn signal_wakeup(tx: &Arc<OwnedFd>) {

@@ -290,9 +290,11 @@ pub enum TlsDistBlockingError {
     /// - `nonblocking` is the mode the shared steady-state driver is written
     ///   against (`crate::blocking::BlockingTransport`). The TCP socket
     ///   under the TLS record layer carries the flag.
+    /// - `wakeup` allocates the wakeup descriptor pair the driver's `select`
+    ///   loop watches; without it the adapter cannot be constructed.
     SocketOption {
-        /// The option that could not be applied: `"nodelay"` or
-        /// `"nonblocking"`.
+        /// The option that could not be applied: `"nodelay"`, `"nonblocking"`,
+        /// or `"wakeup"`.
         option: &'static str,
         /// Underlying I/O error.
         source: std::io::Error,

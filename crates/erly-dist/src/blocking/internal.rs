@@ -51,6 +51,18 @@ const POLL_SLICE_MIN: Duration = Duration::from_millis(1);
 /// the wake and the accept, and a blocking `accept` would then park past the
 /// deadline with no way out. `WouldBlock` sends us back to the wait instead.
 ///
+/// Acceptance at expiry: a connection already in the accept queue when the
+/// call enters is accepted regardless of the deadline (so a zero-budget call
+/// still drains a queued peer), but once the bounded wait reports that the
+/// deadline has passed, no further `accept` is attempted and `TimedOut` is
+/// returned.
+///
+/// If restoring blocking mode fails, that error is returned even when the
+/// accept itself succeeded (the accepted connection is dropped): the caller's
+/// listener outlives this call, and silently handing back a listener stuck in
+/// non-blocking mode would break the untimed [`accept`](TcpListener::accept)
+/// entry point's contract on the next call.
+///
 /// `pub` so the sibling TLS adapter ([`crate::blocking::tls`]) shares one
 /// implementation rather than copying the loop.
 pub fn accept_before_deadline(
@@ -61,29 +73,54 @@ pub fn accept_before_deadline(
     let result = accept_before_deadline_inner(listener, deadline);
     // Restore blocking mode whichever way the accept went: the listener
     // outlives this call and `accept()` (the untimed entry point) expects it.
-    let _ = listener.set_nonblocking(false);
-    result
+    // A failed restore is the more consequential failure -- it persists on the
+    // listener after this call returns -- so it takes precedence over a failed
+    // accept and is reported even at the cost of the accepted connection.
+    listener.set_nonblocking(false).and(result)
 }
 
 fn accept_before_deadline_inner(
     listener: &TcpListener,
     deadline: Instant,
 ) -> io::Result<(TcpStream, SocketAddr)> {
+    accept_before_deadline_loop(
+        deadline,
+        || listener.accept(),
+        |d| wait_readable_until(listener.as_fd(), d),
+    )
+}
+
+fn accept_before_deadline_loop<T>(
+    deadline: Instant,
+    mut try_accept: impl FnMut() -> io::Result<T>,
+    mut wait: impl FnMut(Instant) -> io::Result<bool>,
+) -> io::Result<T> {
     loop {
-        match listener.accept() {
+        match try_accept() {
             Ok(pair) => return Ok(pair),
             // Accept queue empty, or a queued connection was reset between
             // the wake and the accept: fall through to the wait.
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            // A signal landed on the accept itself; retry immediately.
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // A signal landed on the accept itself; stop if the deadline has
+            // already passed instead of retrying past the promised time bound.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                continue;
+            }
             Err(e) => return Err(e),
         }
 
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        wait_readable_until(listener.as_fd(), deadline)?;
+        // The wait's checked return is the expiry verdict: `Ok(false)` means
+        // the deadline passed, so stop here instead of accepting a connection
+        // that arrived after the promised time bound.
+        if !wait(deadline)? {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
     }
 }
 
@@ -151,6 +188,22 @@ pub(crate) fn handshake_write_err(e: io::Error) -> DistBlockingError {
         }
     } else {
         DistBlockingError::Write { source: e }
+    }
+}
+
+/// Map an error from the acceptor's pre-read of the `send_name` frame.
+///
+/// The socket carries the `handshake_timeout` read deadline, so a read
+/// timeout is expected here and must surface as
+/// `Timeout { AcceptHandshakeRead }` rather than a generic `Read` error --
+/// the same distinction the acceptor state machine's read loop makes.
+pub(crate) fn acceptor_pre_read_err(e: io::Error) -> DistBlockingError {
+    if is_timeout_error(&e) {
+        DistBlockingError::Timeout {
+            stage: TimeoutStage::AcceptHandshakeRead,
+        }
+    } else {
+        DistBlockingError::Read { source: e }
     }
 }
 
@@ -644,5 +697,74 @@ mod accept_before_deadline_tests {
             .accept()
             .expect("blocking accept waits for the peer");
         joiner.join().expect("connector thread");
+    }
+
+    /// Once the bounded wait reports expiry (`Ok(false)`), no further `accept`
+    /// is attempted even if a connection arrived right as the deadline passed.
+    ///
+    /// Fail-when-reverted: ignoring `wait`'s `bool` return loops back to
+    /// `try_accept()` and accepts the post-expiry connection.
+    #[test]
+    fn does_not_retry_accept_after_wait_expires() {
+        let mut accept_calls = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let err = accept_before_deadline_loop(
+            deadline,
+            || {
+                accept_calls += 1;
+                if accept_calls == 1 {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                } else {
+                    Ok("late_peer")
+                }
+            },
+            |_d| Ok(false),
+        )
+        .expect_err("expired wait must return TimedOut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            accept_calls, 1,
+            "accept must not be retried after wait reported expiry"
+        );
+    }
+
+    /// An `EINTR` on `accept` past the deadline returns `TimedOut` instead of
+    /// retrying `accept` after the promised time bound.
+    ///
+    /// Fail-when-reverted: unconditional `continue` on `Interrupted` invokes
+    /// `try_accept` a second time and accepts the post-deadline peer.
+    #[test]
+    fn interrupted_accept_past_deadline_returns_timed_out() {
+        let mut accept_calls = 0usize;
+        let past_deadline = Instant::now() - Duration::from_millis(1);
+        let err = accept_before_deadline_loop(
+            past_deadline,
+            || {
+                accept_calls += 1;
+                if accept_calls == 1 {
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                } else {
+                    Ok("post_deadline_peer")
+                }
+            },
+            |_d| panic!("wait must not be entered after expired EINTR"),
+        )
+        .expect_err("EINTR past deadline must return TimedOut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(accept_calls, 1);
+    }
+
+    /// A connection already queued at entry is still accepted under a
+    /// zero/expired budget.
+    #[test]
+    fn accepts_already_queued_peer_even_at_expired_deadline() {
+        let past_deadline = Instant::now() - Duration::from_millis(1);
+        let got = accept_before_deadline_loop(
+            past_deadline,
+            || Ok("queued_peer"),
+            |_d| panic!("wait must not be entered when a peer is already queued"),
+        )
+        .expect("already-queued peer must be accepted");
+        assert_eq!(got, "queued_peer");
     }
 }

@@ -16,8 +16,8 @@ use crate::blocking::driver::BlockingDistState;
 use crate::blocking::error::DistBlockingError;
 use crate::blocking::events::TimeoutStage;
 use crate::blocking::internal::{
-    build_challenge_ack_frame, build_send_challenge_frame, compute_digest, encode_status_frame,
-    handshake_write_err, is_timeout_error, validate_cookie,
+    acceptor_pre_read_err, build_challenge_ack_frame, build_send_challenge_frame, compute_digest,
+    encode_status_frame, handshake_write_err, is_timeout_error, validate_cookie,
 };
 use crate::blocking::options::{AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions};
 use crate::blocking::tick::TickConfig;
@@ -384,21 +384,11 @@ fn run_handshake(
 
     // If the peer pipelined post-handshake bytes, process them now so they
     // are available on the first poll rather than waiting for the next read.
-    //
-    // If any pipelined byte yields a BadFrame event, mirror the steady-state
-    // poll loop (driver.rs): set closed_signaled, push DistConnectionEvent::Closed
-    // to the lifecycle queue, push DistEvent::Closed to the event queue, then
-    // return an error. This prevents the connection from lingering with
-    // Connection::failed=true and no Closed event until the dead-peer timer fires.
-    if !remainder.is_empty()
-        && let Some(conn) = dist_conn.state.connection.as_mut()
-    {
-        for event in conn.feed_bytes(&remainder) {
-            if let crate::DistEvent::BadFrame { source } = event {
-                return Err(dist_conn.state.signal_remainder_close(source));
-            }
-            dist_conn.state.event_queue.push_back(event);
-        }
+    // Routed through the shared remainder owner (`feed_remainder`): a BadFrame
+    // sets `closed_signaled` and enqueues `DistEvent::Closed` the same way the
+    // steady-state poll loop does, and pipelined ticks are counted.
+    if let Err(source) = dist_conn.state.feed_remainder(remainder) {
+        return Err(DistBlockingError::DecodeAfterHandshake { source });
     }
 
     Ok(dist_conn)
@@ -427,23 +417,34 @@ pub(crate) fn run_acceptor_handshake_inner(
             option: "nodelay",
             source,
         })?;
+    // The handshake deadlines are part of connection admission: the frame
+    // reads below and the state-machine loop both rely on the per-syscall
+    // `SO_RCVTIMEO` / `SO_SNDTIMEO` these calls install (see
+    // `is_timeout_error`'s contract), so a failed installation is fatal to
+    // this connection rather than silently leaving the peer reads unbounded.
     stream
         .set_read_timeout(Some(options.handshake_timeout))
-        .ok();
+        .map_err(|source| DistBlockingError::SocketOption {
+            option: "read_timeout",
+            source,
+        })?;
     stream
         .set_write_timeout(Some(options.handshake_timeout))
-        .ok();
+        .map_err(|source| DistBlockingError::SocketOption {
+            option: "write_timeout",
+            source,
+        })?;
 
     // Read the send_name frame: 2-byte length prefix + body.
     let mut len_buf = [0u8; 2];
     stream
         .read_exact(&mut len_buf)
-        .map_err(|source| DistBlockingError::Read { source })?;
+        .map_err(acceptor_pre_read_err)?;
     let frame_len = u16::from_be_bytes(len_buf) as usize;
     let mut frame_body = vec![0u8; frame_len];
     stream
         .read_exact(&mut frame_body)
-        .map_err(|source| DistBlockingError::Read { source })?;
+        .map_err(acceptor_pre_read_err)?;
 
     // Parse peer NodeName for the accept predicate.
     let peer_name_parsed = if frame_body.len() >= 15 && frame_body[0] == b'N' {
@@ -734,18 +735,11 @@ pub(crate) fn run_acceptor_state_machine_inner(
     )?;
 
     // Feed any bytes the peer pipelined after the final challenge_reply frame.
-    // BadFrame events from remainder bytes are routed through the same close path
-    // as the steady-state poll loop (driver.rs) so closed_signaled is set and
-    // DistEvent::Closed is emitted rather than the connection lingering.
-    if !remainder.is_empty()
-        && let Some(conn) = dist_conn.state.connection.as_mut()
-    {
-        for event in conn.feed_bytes(&remainder) {
-            if let crate::DistEvent::BadFrame { source } = event {
-                return Err(dist_conn.state.signal_remainder_close(source));
-            }
-            dist_conn.state.event_queue.push_back(event);
-        }
+    // Routed through the shared remainder owner (`feed_remainder`) so the
+    // tick accounting and the BadFrame close path are identical to the TLS
+    // adapter and the steady-state poll loop (driver.rs).
+    if let Err(source) = dist_conn.state.feed_remainder(remainder) {
+        return Err(DistBlockingError::DecodeAfterHandshake { source });
     }
 
     Ok(dist_conn)
@@ -1059,15 +1053,11 @@ fn run_up_pending_state_machine_inner(
         local.creation(),
     )?;
 
-    if !remainder.is_empty()
-        && let Some(conn) = dist_conn.state.connection.as_mut()
-    {
-        for event in conn.feed_bytes(&remainder) {
-            if let crate::DistEvent::BadFrame { source } = event {
-                return Err(dist_conn.state.signal_remainder_close(source));
-            }
-            dist_conn.state.event_queue.push_back(event);
-        }
+    // Feed any pipelined post-handshake bytes through the shared remainder
+    // owner (`feed_remainder`) for the same tick accounting and BadFrame
+    // close path as the other acceptor variants.
+    if let Err(source) = dist_conn.state.feed_remainder(remainder) {
+        return Err(DistBlockingError::DecodeAfterHandshake { source });
     }
 
     Ok(dist_conn)
@@ -1093,19 +1083,6 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
         return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
     }
 
-    // Send custom status. `status_bytes` is always a small static literal
-    // (`b"ok_simultaneous"`); the propagated `?` is defensive.
-    let status_frame = encode_status_frame(status_bytes)?;
-    stream.write_all(&status_frame).map_err(|e| {
-        if is_timeout_error(&e) {
-            DistBlockingError::Timeout {
-                stage: TimeoutStage::AcceptHandshakeWrite,
-            }
-        } else {
-            DistBlockingError::Write { source: e }
-        }
-    })?;
-
     let peer_flags_bits = if frame_body.len() >= 9 {
         u64::from_be_bytes(frame_body[1..9].try_into().unwrap_or([0u8; 8]))
     } else {
@@ -1126,10 +1103,13 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     let expanded_peer_flags_bits = expand_mandatory_25_flag(peer_flags_bits);
     let negotiated_flags = DFlags::from_bits(local.dflags.bits() & expanded_peer_flags_bits);
 
-    // Validate that the peer advertises all mandatory flags before sending
-    // send_challenge. Mirrors the main acceptor state machine (sans-io
-    // handshake.rs) and OTP's dist_util.erl:222 `check_dflags` which is called
-    // BEFORE send_challenge on the acceptor side (dist.h:80-98 defines the set).
+    // Validate that the peer advertises all mandatory flags BEFORE committing
+    // the positive `ok_simultaneous` status to the wire. Mirrors the main
+    // acceptor state machine (crate::handshake) and OTP's
+    // `dist_util.erl:222` `check_dflags`, which runs before the status-bearing
+    // pending decision (`mark_pending` -> send_challenge) on the acceptor
+    // side (dist.h:80-98 defines the set). A peer that fails admission must
+    // observe `not_allowed`, never a positive status followed by a rejection.
     let missing_mandatory = DFLAG_DIST_MANDATORY & !expanded_peer_flags_bits;
     if missing_mandatory != 0 {
         let status_frame = encode_status_frame(b"not_allowed").expect("static status fits u16");
@@ -1138,6 +1118,19 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
             missing: DFlags::from_bits(missing_mandatory),
         });
     }
+
+    // Send custom status. `status_bytes` is always a small static literal
+    // (`b"ok_simultaneous"`); the propagated `?` is defensive.
+    let status_frame = encode_status_frame(status_bytes)?;
+    stream.write_all(&status_frame).map_err(|e| {
+        if is_timeout_error(&e) {
+            DistBlockingError::Timeout {
+                stage: TimeoutStage::AcceptHandshakeWrite,
+            }
+        } else {
+            DistBlockingError::Write { source: e }
+        }
+    })?;
 
     // Use the canonical challenge generator, matching the main state-machine path.
     let challenge: u32 = gen_challenge();
@@ -1152,7 +1145,7 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     // set are the caller's responsibility per DFlags::default's docs), so
     // local.dflags IS the make_this_flags analogue; send it raw. This matches
     // the non-manual acceptor path, which also sends local.dflags.bits()
-    // verbatim (sans-io handshake.rs continue_acceptor_after_name).
+    // verbatim (crate::handshake continue_acceptor_after_name).
     let challenge_frame = build_send_challenge_frame(
         local.dflags.bits(),
         challenge,
@@ -1169,28 +1162,35 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
         }
     })?;
 
-    // Read challenge_reply.
+    // Read challenge_reply. The socket carries the handshake read deadline,
+    // so a timeout here must surface as `Timeout { AcceptHandshakeRead }`,
+    // the same stage the state-machine acceptor's read loop reports.
     let mut len_buf = [0u8; 2];
     stream
         .read_exact(&mut len_buf)
-        .map_err(|source| DistBlockingError::Read { source })?;
+        .map_err(acceptor_pre_read_err)?;
     let reply_len = u16::from_be_bytes(len_buf) as usize;
     let mut reply_body = vec![0u8; reply_len];
     stream
         .read_exact(&mut reply_body)
-        .map_err(|source| DistBlockingError::Read { source })?;
+        .map_err(acceptor_pre_read_err)?;
 
-    if reply_body.len() < 21 || reply_body[0] != b'r' {
+    // This reader owns the complete declared frame, so the reply must be
+    // exactly OTP's shape: `[r][challenge:4][digest:16]` = 21 bytes. OTP's
+    // `recv_challenge_reply` (`dist_util.erl:987-1010`) matches
+    // `[$r, CB3, CB2, CB1, CB0 | SumB] when length(SumB) =:= 16` -- trailing
+    // bytes inside the declared frame fail the pattern and shut the
+    // connection down, exactly like a digest mismatch's neighbour
+    // `{recv_challenge_reply_failed, Other}`. The shared state-machine
+    // handler applies the same exact extent.
+    if reply_body.len() != 21 || reply_body[0] != b'r' {
         return Err(DistBlockingError::AuthFailed {
             stage: crate::AuthStage::ChallengeReply,
         });
     }
-    let received_digest: [u8; 16] =
-        reply_body[5..21]
-            .try_into()
-            .map_err(|_| DistBlockingError::AuthFailed {
-                stage: crate::AuthStage::ChallengeReply,
-            })?;
+    let received_digest: [u8; 16] = reply_body[5..21]
+        .try_into()
+        .expect("21-byte reply body has a 16-byte digest at [5..21]");
     let expected_digest = compute_digest(cookie, challenge);
     if received_digest != expected_digest {
         return Err(DistBlockingError::AuthFailed {
@@ -1198,7 +1198,11 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
         });
     }
 
-    let initiator_challenge = u32::from_be_bytes(reply_body[1..5].try_into().unwrap_or([0u8; 4]));
+    let initiator_challenge = u32::from_be_bytes(
+        reply_body[1..5]
+            .try_into()
+            .expect("4-byte challenge at [1..5]"),
+    );
 
     let ack_digest = compute_digest(cookie, initiator_challenge);
     let ack_frame = build_challenge_ack_frame(&ack_digest);
@@ -1307,7 +1311,10 @@ pub(crate) fn build_dist_connection(
         local_node_name,
         local_creation,
     );
-    let wakeup = WakeupPipe::new();
+    let wakeup = WakeupPipe::new().map_err(|source| DistBlockingError::SocketOption {
+        option: "wakeup",
+        source,
+    })?;
     Ok(DistConnection {
         socket: Some(socket),
         state,

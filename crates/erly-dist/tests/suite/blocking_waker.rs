@@ -32,7 +32,7 @@ fn wake_interrupts_blocked_readiness_wait() {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use std::os::unix::io::AsFd;
 
-    let pipe = WakeupPipe::new();
+    let pipe = WakeupPipe::new().expect("wakeup pipe allocation");
     let waker = PipeWaker::from_tx(std::sync::Arc::clone(&pipe.tx));
 
     let waker_thread = waker.clone();
@@ -82,7 +82,7 @@ fn wake_interrupts_blocked_readiness_wait() {
 /// `#[test]` harness would catch it and report a failure.
 #[test]
 fn wake_after_adapter_drop_no_panic_no_sigpipe() {
-    let pipe = WakeupPipe::new();
+    let pipe = WakeupPipe::new().expect("wakeup pipe allocation");
     let waker = PipeWaker::from_tx(std::sync::Arc::clone(&pipe.tx));
     let waker_clone = waker.clone();
 

@@ -328,7 +328,10 @@ impl TlsDistConnection {
             .cipher_suite()
             .expect("cipher suite invariant: connection only built after handshake completes");
 
-        let wakeup = WakeupPipe::new();
+        let wakeup = WakeupPipe::new().map_err(|source| TlsDistBlockingError::SocketOption {
+            option: "wakeup",
+            source,
+        })?;
         Ok(TlsDistConnection {
             stream: Some(stream),
             state,

@@ -4720,7 +4720,7 @@ fn error_peer_status_nok() {
 
         // Hold open so the initiator can read the status.
         thread::sleep(Duration::from_millis(200));
-        Vec::new()
+        Vec::<u8>::new()
     });
 
     let opts = ConnectOptions {
@@ -4787,7 +4787,7 @@ fn initiator_accumulates_all_missing_mandatory_flags() {
 
         // Hold open so the initiator reads the whole challenge.
         thread::sleep(Duration::from_millis(200));
-        Vec::new()
+        Vec::<u8>::new()
     });
 
     let opts = ConnectOptions {
@@ -5112,4 +5112,520 @@ fn node_name_to_string_roundtrips_through_atom() {
         let atom: Atom = s.parse().expect("NodeName -> Atom roundtrip");
         assert_eq!(atom.as_str(), s);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Acceptor handshake error shapes and remainder custody
+// ---------------------------------------------------------------------------
+
+/// The acceptor's pre-read of the `send_name` frame runs under the
+/// `handshake_timeout` read deadline, so a peer that connects and then goes
+/// silent must surface as `Timeout { AcceptHandshakeRead }`, the same stage
+/// the acceptor state machine's read loop reports -- not a generic `Read`
+/// error.
+///
+/// Fail-when-reverted: mapping the pre-read through `DistBlockingError::Read`
+/// buries the timeout stage and callers cannot distinguish "peer silent" from
+/// a socket failure.
+#[test]
+fn acceptor_pre_read_timeout_reports_accept_stage() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+
+    // Peer connects but never sends the send_name frame.
+    let _peer = thread::spawn(move || {
+        use std::net::TcpStream;
+        let _stream = TcpStream::connect(listen_addr).expect("connect");
+        thread::sleep(Duration::from_millis(300));
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("silent peer must time out the pre-read");
+
+    assert!(
+        matches!(
+            err,
+            DistBlockingError::Timeout {
+                stage: TimeoutStage::AcceptHandshakeRead
+            }
+        ),
+        "pre-read timeout must carry the AcceptHandshakeRead stage, got: {err}"
+    );
+}
+
+/// A pipelined tick frame the peer sends immediately after the final
+/// handshake frame is counted into `stats().ticks_received` and the
+/// `TickReceived` lifecycle stream by the shared remainder owner
+/// (`feed_remainder`), exactly like a tick decoded in steady state.
+///
+/// Fail-when-reverted: when the plaintext handshake sites drive
+/// `Connection::feed_bytes` directly, the tick event is queued without its
+/// accounting and `ticks_received` stays at zero.
+#[test]
+fn pipelined_tick_in_remainder_counts_as_received() {
+    let (addr, handle) = spawn_harness(|mut stream| {
+        // Handshake steps, but the challenge_ack is withheld so it can be
+        // written in ONE segment together with the pipelined tick while the
+        // initiator is parked in its handshake read. That guarantees the
+        // initiator's single read consumes ack + tick together and the tick
+        // lands in the handshake remainder (rather than racing the first
+        // steady-state poll).
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read len");
+        let frame_len = u16::from_be_bytes(len_buf) as usize;
+        let mut send_name = vec![0u8; frame_len];
+        stream.read_exact(&mut send_name).expect("read frame");
+
+        stream
+            .write_all(&build_status(b"ok"))
+            .expect("write status");
+        stream
+            .write_all(&build_send_challenge(
+                DFlags::default().bits(),
+                HARNESS_CHALLENGE,
+                HARNESS_CREATION,
+                "peer@127.0.0.1",
+            ))
+            .expect("write send_challenge");
+
+        let mut reply_len_buf = [0u8; 2];
+        stream
+            .read_exact(&mut reply_len_buf)
+            .expect("read reply len");
+        let reply_len = u16::from_be_bytes(reply_len_buf) as usize;
+        let mut reply_frame = vec![0u8; reply_len];
+        stream.read_exact(&mut reply_frame).expect("read reply");
+        let initiator_challenge = u32::from_be_bytes([
+            reply_frame[1],
+            reply_frame[2],
+            reply_frame[3],
+            reply_frame[4],
+        ]);
+        let ack_digest = test_digest(COOKIE, initiator_challenge);
+
+        // Pause so the initiator is parked in its read, then deliver
+        // challenge_ack and the tick frame as one segment.
+        thread::sleep(Duration::from_millis(50));
+        let mut tail = build_challenge_ack(&ack_digest);
+        tail.extend_from_slice(&[0u8, 0, 0, 0]); // tick frame
+        stream.write_all(&tail).expect("write ack+tick");
+
+        // Hold the socket open while the acceptor finishes connecting.
+        thread::sleep(Duration::from_millis(300));
+        Vec::<u8>::new()
+    });
+
+    let mut conn = connect_at(
+        addr,
+        &local_identity(),
+        &peer_name(),
+        COOKIE,
+        &fast_tick_opts(addr),
+    )
+    .expect("connect with pipelined tick");
+
+    let stats = conn.stats();
+    assert_eq!(
+        stats.ticks_received, 1,
+        "the remainder tick must be counted; stats: {stats:?}"
+    );
+    let events = conn.lifecycle_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, DistConnectionEvent::TickReceived)),
+        "TickReceived must appear in the lifecycle stream; got: {events:?}"
+    );
+    drop(conn);
+    let _ = handle.join();
+}
+
+/// The manual acceptor validates the peer's mandatory flags BEFORE writing
+/// its positive `ok_simultaneous` status: a flag-deficient peer observes only
+/// `not_allowed`, never a positive status followed by a rejection. Mirrors
+/// OTP, where `check_dflags` runs before the status-bearing pending decision
+/// (`dist_util.erl:222`).
+///
+/// Fail-when-reverted: committing `ok_simultaneous` first makes the harness
+/// read two status frames, and the wire-stage transition is committed before
+/// the local admission decision.
+#[test]
+fn manual_acceptor_rejects_missing_flags_before_positive_status() {
+    use std::net::TcpStream;
+
+    // send_name with flags that omit MANDATORY_25_DIGEST and BigCreation, so
+    // the mandatory admission check genuinely fails (the digest shorthand
+    // would otherwise expand-recover every OTP-25 mandatory bit).
+    let deficient_flags: u64 = DFlags::default()
+        .clear(DFlag::Mandatory25Digest)
+        .clear(DFlag::BigCreation)
+        .bits();
+
+    fn build_send_name(flags: u64, name: &str) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let creation: u32 = 1;
+        let mut body = Vec::new();
+        body.push(b'N');
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(&creation.to_be_bytes());
+        body.extend_from_slice(&name_len.to_be_bytes());
+        body.extend_from_slice(name_bytes);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
+
+    let peer_flags = deficient_flags;
+    let _peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream
+            .write_all(&build_send_name(peer_flags, "initiator@127.0.0.1"))
+            .expect("write send_name");
+
+        // Read whatever status frame(s) the acceptor emits. The admission
+        // check must run first, so exactly one frame arrives: not_allowed.
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read status len");
+        let len = u16::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).expect("read status body");
+        body
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("flag-deficient peer must be refused");
+
+    assert!(
+        matches!(err, DistBlockingError::MissingMandatoryFlags { ref missing } if missing.contains(DFlag::BigCreation)),
+        "expected MissingMandatoryFlags naming the absent bit, got: {err}"
+    );
+
+    let status_body = _peer.join().expect("peer thread");
+    assert_eq!(
+        &status_body, b"snot_allowed",
+        "peer must see exactly one status frame: not_allowed, got {status_body:?}"
+    );
+}
+
+/// The manual acceptor owns the complete declared challenge_reply frame, so
+/// it requires OTP's exact extent `[r][challenge:4][digest:16]` (21 bytes):
+/// trailing bytes inside the declared frame are a rejection, matching OTP's
+/// `recv_challenge_reply` pattern (`dist_util.erl:987-1010`,
+/// `[$r, C3, C2, C1, C0 | SumB] when length(SumB) =:= 16`) and the shared
+/// state-machine handler.
+///
+/// Fail-when-reverted: a minimum-length check accepts a 23-byte reply and
+/// completes the handshake on a frame OTP would shut down.
+#[test]
+fn manual_acceptor_requires_exact_challenge_reply_extent() {
+    use std::net::TcpStream;
+
+    fn build_send_name(flags: u64, name: &str) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let creation: u32 = 1;
+        let mut body = Vec::new();
+        body.push(b'N');
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(&creation.to_be_bytes());
+        body.extend_from_slice(&name_len.to_be_bytes());
+        body.extend_from_slice(name_bytes);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
+
+    let peer_flags = DFlags::default().bits();
+    let _peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream
+            .write_all(&build_send_name(peer_flags, "initiator@127.0.0.1"))
+            .expect("write send_name");
+
+        // Read the status frame and the send_challenge frame.
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read status len");
+        let len = u16::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).expect("read status body");
+        assert_eq!(&body, b"sok_simultaneous", "status must be ok_simultaneous");
+
+        let mut chal_len = [0u8; 2];
+        stream
+            .read_exact(&mut chal_len)
+            .expect("read challenge len");
+        let clen = u16::from_be_bytes(chal_len) as usize;
+        let mut cbuf = vec![0u8; clen];
+        stream.read_exact(&mut cbuf).expect("read challenge body");
+        assert_eq!(cbuf[0], b'N', "expected send_challenge frame");
+        let acceptor_challenge = u32::from_be_bytes([cbuf[9], cbuf[10], cbuf[11], cbuf[12]]);
+
+        // Valid digest, correct 21-byte extent, PLUS two trailing bytes in the
+        // same declared frame.
+        use md5::{Digest as _, Md5};
+        let mut h = Md5::new();
+        h.update(COOKIE.as_bytes());
+        h.update(acceptor_challenge.to_string().as_bytes());
+        let digest: [u8; 16] = h.finalize().into();
+        let mut reply_body = vec![b'r'];
+        reply_body.extend_from_slice(&0x0102_0304u32.to_be_bytes());
+        reply_body.extend_from_slice(&digest);
+        reply_body.extend_from_slice(&[0xAA, 0xBB]);
+        let mut reply_frame = Vec::new();
+        reply_frame.extend_from_slice(&(reply_body.len() as u16).to_be_bytes());
+        reply_frame.extend_from_slice(&reply_body);
+        stream.write_all(&reply_frame).expect("write reply");
+
+        thread::sleep(Duration::from_millis(200));
+        Vec::<u8>::new()
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("trailing bytes in the declared reply frame must be rejected");
+
+    assert!(
+        matches!(
+            err,
+            DistBlockingError::AuthFailed {
+                stage: AuthStage::ChallengeReply
+            }
+        ),
+        "expected AuthFailed at ChallengeReply for oversized reply, got: {err}"
+    );
+    let _ = _peer.join();
+}
+
+/// The manual acceptor's challenge_reply reads run under the handshake read
+/// deadline: a peer that consumes the status + send_challenge and then goes
+/// silent surfaces as `Timeout { AcceptHandshakeRead }`, the same stage the
+/// ordinary acceptor loop reports.
+///
+/// Fail-when-reverted: both reads map every error to `DistBlockingError::Read`
+/// and the timeout stage is lost.
+#[test]
+fn manual_acceptor_reply_timeout_reports_accept_stage() {
+    use std::net::TcpStream;
+
+    fn build_send_name(flags: u64, name: &str) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let creation: u32 = 1;
+        let mut body = Vec::new();
+        body.push(b'N');
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(&creation.to_be_bytes());
+        body.extend_from_slice(&name_len.to_be_bytes());
+        body.extend_from_slice(name_bytes);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
+
+    let peer_flags = DFlags::default().bits();
+    let _peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        stream
+            .write_all(&build_send_name(peer_flags, "initiator@127.0.0.1"))
+            .expect("write send_name");
+        // Consume the status + send_challenge, then go silent before the
+        // challenge_reply.
+        let mut buf = [0u8; 512];
+        let _ = stream.read(&mut buf);
+        thread::sleep(Duration::from_millis(300));
+        Vec::<u8>::new()
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("silent reply stage must time out");
+
+    assert!(
+        matches!(
+            err,
+            DistBlockingError::Timeout {
+                stage: TimeoutStage::AcceptHandshakeRead
+            }
+        ),
+        "manual reply timeout must carry the AcceptHandshakeRead stage, got: {err}"
+    );
+    let _ = _peer.join();
+}
+
+/// `DistListener` (the EPMD-registered acceptor) must accumulate every
+/// `MissingMandatoryFlag` event before returning `MissingMandatoryFlags`,
+/// reporting the complete absent bitmask rather than only the first missing
+/// flag, matching `DistListenerNoEpmd`, the QUIC acceptor, and OTP's
+/// `check_mandatory/3`.
+///
+/// Fail-when-reverted: `DistListener`'s own acceptor dispatch returned on the
+/// first `MissingMandatoryFlag`, so the second absent bit (`V4Nc`) was lost.
+#[test]
+fn dist_listener_accumulates_all_missing_mandatory_flags() {
+    use erly_dist::blocking::bind;
+    use std::net::TcpStream;
+
+    fn build_send_name(flags: u64, name: &str) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let creation: u32 = 1;
+        let mut body = Vec::new();
+        body.push(b'N');
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(&creation.to_be_bytes());
+        body.extend_from_slice(&name_len.to_be_bytes());
+        body.extend_from_slice(name_bytes);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    // Scripted EPMD that accepts the ALIVE2_REQ registration and keeps the
+    // registration socket open until the test drops the listener.
+    let (epmd_listener, epmd_addr) = bind_loopback();
+    let epmd_handle = thread::spawn(move || {
+        epmd_listener.set_nonblocking(false).ok();
+        if let Ok((mut stream, _)) = epmd_listener.accept() {
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+            // ALIVE2_X_RESP: tag=118 ('v'), result=0 (ok), creation=4.
+            let _ = stream.write_all(&[118u8, 0, 0, 0, 0, 4]);
+            // Wait until the listener drops its registration socket.
+            let _ = stream.read(&mut buf);
+        }
+    });
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        epmd: erly_epmd::blocking::ConnectOptions {
+            port: epmd_addr.port(),
+            address: Some(epmd_addr.ip()),
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(2),
+            read_timeout: Duration::from_secs(2),
+            write_timeout: Duration::from_secs(2),
+        },
+        ..Default::default()
+    };
+
+    let mut listener = bind(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+
+    // Strip two mandatory flags not covered by expand_mandatory_25_flag so
+    // both stay absent and must appear in the returned missing mask.
+    let peer_flags = DFlags::default()
+        .clear(DFlag::UnlinkId)
+        .clear(DFlag::V4Nc)
+        .bits();
+    let peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        stream
+            .write_all(&build_send_name(peer_flags, "initiator@127.0.0.1"))
+            .expect("write send_name");
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("peer missing mandatory flags must be rejected");
+
+    drop(listener);
+    let _ = peer.join();
+    let _ = epmd_handle.join();
+
+    let missing = match err {
+        DistBlockingError::MissingMandatoryFlags { missing } => missing,
+        other => panic!("expected MissingMandatoryFlags, got: {other}"),
+    };
+    assert!(
+        missing.contains(DFlag::UnlinkId),
+        "UnlinkId must be in the missing set; got missing={:#x}",
+        missing.bits()
+    );
+    assert!(
+        missing.contains(DFlag::V4Nc),
+        "V4Nc must be in the missing set; got missing={:#x}",
+        missing.bits()
+    );
 }

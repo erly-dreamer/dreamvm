@@ -537,41 +537,23 @@ impl BlockingDistState {
         Ok(self.event_queue.drain(..).collect())
     }
 
-    /// Close-signal helper for post-handshake remainder bytes.
-    ///
-    /// Called by the four handshake-completion sites in `handshake.rs` and
-    /// `listener.rs` when `feed_bytes` on pipelined post-handshake data yields
-    /// a `BadFrame` event.
-    ///
-    /// Unlike `signal_closed_or_err` (which operates on `DriverError` and
-    /// returns `Result<Vec<DistEvent>, DriverError>`), this helper bridges the
-    /// `DistError` boundary: the `source` comes from the `BadFrame` event
-    /// payload, and the returned error is the blocking-adapter's
-    /// `DistBlockingError`. It always sets `closed_signaled` unconditionally
-    /// (the connection is brand-new at this point; the flag cannot already be
-    /// set) and enqueues `DistEvent::Closed { ConnectionClosed }`.
-    pub(crate) fn signal_remainder_close(
-        &mut self,
-        source: crate::DistError,
-    ) -> crate::blocking::error::DistBlockingError {
-        self.closed_signaled = true;
-        self.push_lifecycle(DistConnectionEvent::Closed);
-        self.event_queue.push_back(DistEvent::Closed {
-            reason: NodeDownReason::ConnectionClosed,
-        });
-        crate::blocking::error::DistBlockingError::DecodeAfterHandshake { source }
-    }
-
     /// Feed bytes that the peer pipelined immediately after the final
     /// handshake frame into the freshly-built connection state.
     ///
-    /// Intended for adapter modules (e.g. [`crate::blocking::tls`]) that
-    /// complete the handshake externally and cannot call the `pub(crate)`
-    /// `signal_remainder_close`. On a `BadFrame` event the method returns
-    /// `Err(source)` carrying the decode error; the caller maps it to the
-    /// adapter-specific error type (e.g. `TlsDistBlockingError::DecodeAfterHandshake`).
-    /// All non-error events are queued internally. Returns `Ok(())` when all
-    /// events are accepted cleanly or `remainder` is empty.
+    /// Single remainder owner for every handshake-completion site: adapters
+    /// that complete the handshake externally (e.g. [`crate::blocking::tls`])
+    /// call this instead of driving `Connection::feed_bytes` directly, so the
+    /// tick accounting and the BadFrame close path cannot drift between
+    /// adapters. On a `BadFrame` event the method sets `closed_signaled` (the
+    /// connection is brand-new at this point; the flag cannot already be set),
+    /// enqueues `DistEvent::Closed { ConnectionClosed }` plus a lifecycle
+    /// `Closed`, and returns `Err(source)` carrying the decode error; the
+    /// caller maps it to the adapter-specific error type (e.g.
+    /// `TlsDistBlockingError::DecodeAfterHandshake`). All non-error events are
+    /// queued internally, with ticks counted into `ticks_received` /
+    /// `TickReceived` the same way the steady-state read loop counts them.
+    /// Returns `Ok(())` when all events are accepted cleanly or `remainder`
+    /// is empty.
     pub fn feed_remainder(&mut self, remainder: Vec<u8>) -> Result<(), crate::DistError> {
         if remainder.is_empty() {
             return Ok(());
@@ -1666,7 +1648,7 @@ mod tests {
     /// calls. The rx end is what the driver watches; the tx end is dropped here
     /// because tests that exercise wakeup semantics live in tests/waker.rs.
     fn test_wakeup_pipe() -> crate::blocking::waker::WakeupPipe {
-        crate::blocking::waker::WakeupPipe::new()
+        crate::blocking::waker::WakeupPipe::new().expect("wakeup pipe allocation")
     }
 
     // -----------------------------------------------------------------------
