@@ -1,11 +1,6 @@
-# appup_fixtures.toml -- ETF fixture corpus for erly-appup
+# AppUp ETF fixture corpus.
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-appup-fixtures
-#
-# OTP release: 29
-# Probe:       crates/xtask/oracles/appup/probe.erl
-# Inputs:      crates/xtask/oracles/appup/inputs.toml
+# Retained OTP 29 capture. See appup_README.md for the source inputs.
 #
 # Schema:
 #   [[entry]]

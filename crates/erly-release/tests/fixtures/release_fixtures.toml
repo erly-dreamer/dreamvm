@@ -3,12 +3,8 @@
 # Each [[fixture]] entry describes one committed tarball and its expected structural
 # summary. Tests assert the walker produces values matching these expectations.
 #
-# Fixture tarballs are hand-built via build.rs using the Rust `tar` and `flate2` crates.
-# See tests/fixtures/README.md for the rationale.
-#
-# Regenerate with: cargo xtask gen-release-fixtures
-#   (once the escript-based probe is wired up; until then, build.rs regenerates
-#    on first build if the files are absent)
+# Fixture tarballs were built with the Rust `tar` and `flate2` crates.
+# Keep this index in sync with the committed archives.
 #
 # Schema:
 #   [[fixture]]

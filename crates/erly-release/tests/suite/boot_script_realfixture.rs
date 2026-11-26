@@ -5,8 +5,7 @@
 //! BEAM bootstrap. Round-trip stability (encode->re-parse yields the same
 //! value) is also verified.
 //!
-//! Fixtures are committed binary bytes from OTP `bootstrap/bin/` at the
-//! `mise.toml`-pinned OTP version. Regenerate via `cargo xtask gen-boot-script-fixtures`.
+//! The committed bytes are retained OTP 29 `bootstrap/bin/` fixtures.
 
 use erly_release::boot_script::{Instruction, encode_bytes, parse_bytes};
 
@@ -61,7 +60,7 @@ fn start_boot_parses() {
     assert_eq!(
         script.instructions.len(),
         22,
-        "start.boot has 22 instructions at the pinned OTP version"
+        "retained start.boot has 22 instructions"
     );
 
     // All seven instruction tags must appear.
@@ -101,7 +100,7 @@ fn no_dot_erlang_boot_parses() {
     assert_eq!(
         script.instructions.len(),
         21,
-        "no_dot_erlang.boot has 21 instructions at the pinned OTP version"
+        "retained no_dot_erlang.boot has 21 instructions"
     );
 
     // Still has all seven tags.

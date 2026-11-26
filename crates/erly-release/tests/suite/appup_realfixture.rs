@@ -2,10 +2,7 @@
 //!
 //! Decodes each committed fixture from `tests/fixtures/appup_fixtures.toml`,
 //! calls `from_term`, pretty-prints, re-parses, and asserts structural
-//! equality on both legs. Regenerate the fixtures with:
-//!   cargo xtask gen-appup-fixtures
-//!
-//! Per ADR 0008: the oracle discipline for format and protocol crates.
+//! equality on both legs. The fixture README describes the retained corpus.
 
 use erly_etf::decode_with_prefix;
 use erly_release::appup::{from_term, print_appup};
@@ -38,7 +35,7 @@ fn load_fixtures() -> Vec<FixtureEntry> {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/appup_fixtures.toml"
     ))
-    .expect("fixtures/appup_fixtures.toml must exist; run `cargo xtask gen-appup-fixtures`");
+    .expect("read the committed tests/fixtures/appup_fixtures.toml");
 
     let file: FixtureFile = toml::from_str(&text).expect("valid TOML");
     file.entry
@@ -49,7 +46,7 @@ fn test_all_fixtures_round_trip() {
     let entries = load_fixtures();
     assert!(
         !entries.is_empty(),
-        "fixture file is empty; run `cargo xtask gen-appup-fixtures`"
+        "committed AppUp fixture index is empty"
     );
 
     for entry in &entries {

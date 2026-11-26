@@ -4,12 +4,7 @@
 //! and asserts the structural digest matches the expected values in
 //! `tests/fixtures/release_fixtures.toml`.
 //!
-//! Fixtures are hand-built via build.rs using the Rust `tar` and `flate2`
-//! crates. See `tests/fixtures/README.md` for the rationale.
-//!
-//! Per ADR 0008: the oracle discipline for format and protocol crates applies
-//! via fixture structural-digest assertion rather than encode/decode byte
-//! pinning (tarballs are not serialised by this crate).
+//! The archives were built with the Rust `tar` and `flate2` crates.
 
 use erly_release::{ApplicationStartType, decompress_if_gzip, from_tarball_bytes};
 use serde::Deserialize;

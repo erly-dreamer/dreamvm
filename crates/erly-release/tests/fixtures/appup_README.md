@@ -1,22 +1,15 @@
-# erly-appup test fixtures
-
-ETF fixture corpus for the `erly-appup` real-fixture round-trip tests.
+# AppUp test fixtures
 
 ## Contents
 
-`appup_fixtures.toml` -- TOML oracle file with hex-encoded ETF blobs,
+`appup_fixtures.toml` is a retained OTP 29 corpus with hex-encoded ETF blobs,
 one per `.appup` source file. Each entry is the result of calling OTP's
 `file:consult/1` on the source file and encoding the term with
 `term_to_binary/1`.
 
-## Regeneration
-
-```
-cargo xtask gen-appup-fixtures
-```
-
-Requires OTP (Erlang) on PATH. The toolchain version is pinned in
-`mise.toml` at the workspace root.
+The source inputs are in `crates/xtask/oracles/appup/src/`. To replace an
+entry, consult that source with the pinned OTP and hex-encode the result
+of `term_to_binary/1`.
 
 ## Source files
 
