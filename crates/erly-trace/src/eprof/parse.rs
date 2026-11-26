@@ -9,10 +9,14 @@
 //!   second-to-last = time_us      (integer)
 //!   third-to-last  = pct or "100.00%"  (float with optional %)
 //!   fourth-to-last = calls         (integer)
-//!   everything before those four  = MFA token
+//!   everything before those four  = MFA column
 //!
 //! This tail-anchored approach handles any column width and any
 //! amount of internal padding without needing column position math.
+//! The MFA column itself may span whitespace: io_lib prints atoms
+//! that need quoting in single quotes and preserves their content
+//! (`'my func':'f x'/0` is stock output), so validation happens at
+//! the atom boundaries, not at whitespace tokens.
 
 use erly_symbols::{Atom, Mfa};
 
@@ -116,6 +120,21 @@ fn parse_total<'a>(
 ) -> Result<EprofAnalysis, EprofError> {
     let mut lines = lines.peekable();
     let proc = parse_block(&mut lines, None, None)?;
+
+    // A stock `eprof:analyze(total)` report ends at the Total row
+    // (eprof.erl analyze/4 writes only the block); a later nonblank line
+    // means the input is not the single report this parser decodes.
+    while let Some(&(lineno, line)) = lines.peek() {
+        if line.trim().is_empty() {
+            lines.next();
+            continue;
+        }
+        return Err(EprofError::Malformed {
+            line: lineno,
+            detail: format!("unexpected content after the Total row: {line:?}"),
+        });
+    }
+
     Ok(EprofAnalysis {
         path: None,
         mode: EprofMode::Total,
@@ -150,12 +169,24 @@ where
             detail: format!("expected column header (FUNCTION), got: {header:?}"),
         });
     }
+    // OTP writes the fixed column labels with producer-dependent widths
+    // (eprof.erl print_bp_mfa/4): "FUNCTION" left-aligned, padded to the
+    // MFA column width, the other labels right-justified into the data
+    // columns. Verify the label sequence without pinning widths.
+    for label in ["CALLS", "%", "TIME", "uS / CALLS"] {
+        if !header.contains(label) {
+            return Err(EprofError::Malformed {
+                line: header_lineno,
+                detail: format!("column header is missing the `{label}` label: {header:?}"),
+            });
+        }
+    }
 
     let (separator_lineno, separator) = lines.next().ok_or_else(|| EprofError::Malformed {
         line: header_lineno,
         detail: "block ended after column header; expected top separator".into(),
     })?;
-    if !separator.trim_start().starts_with('-') {
+    if !is_separator_line(separator) {
         return Err(EprofError::Malformed {
             line: separator_lineno,
             detail: format!("expected top separator (---), got: {separator:?}"),
@@ -172,6 +203,12 @@ where
             break;
         }
         if trimmed.starts_with('-') {
+            if !is_separator_line(line) {
+                return Err(EprofError::Malformed {
+                    line: lineno,
+                    detail: format!("expected bottom separator (---), got: {line:?}"),
+                });
+            }
             bottom_separator_line = Some(lineno);
             lines.next();
             break;
@@ -217,6 +254,10 @@ where
 // ---------------------------------------------------------------------------
 
 /// Parse `****** Process <Pid>    -- <pct> % of profiled time *** `
+///
+/// OTP writes the fixed phrase after the percentage
+/// (eprof.erl analyze/4: `"~n****** Process ~w    -- ~s % of profiled
+/// time *** ~n"`); only the pid and the `~.2f` percentage vary.
 fn parse_process_header(lineno: usize, line: &str) -> Result<(EprofPid, f64), EprofError> {
     // Extract the part after "****** Process ".
     let rest =
@@ -244,6 +285,14 @@ fn parse_process_header(lineno: usize, line: &str) -> Result<(EprofPid, f64), Ep
     })?;
     let pct_str = after_sep[..pct_end].trim();
 
+    // The remainder after `%` is OTP's fixed closing phrase.
+    if after_sep[pct_end..].trim() != "% of profiled time ***" {
+        return Err(EprofError::Malformed {
+            line: lineno,
+            detail: format!("process header does not end with `% of profiled time ***`: {line:?}"),
+        });
+    }
+
     let pid = parse_pid(lineno, pid_str)?;
     let pct: f64 = pct_str.parse().map_err(|_| EprofError::InvalidNumber {
         line: lineno,
@@ -257,6 +306,17 @@ fn parse_process_header(lineno: usize, line: &str) -> Result<(EprofPid, f64), Ep
 // ---------------------------------------------------------------------------
 // Row parsers
 // ---------------------------------------------------------------------------
+
+/// A separator row as OTP writes it (eprof.erl print_bp_mfa/4): dash-runs
+/// per column joined by two spaces, the last column bracketed
+/// (`--------  -----  -------  ----  [----------]`). Column widths depend
+/// on the data, so only the character set is checked.
+fn is_separator_line(line: &str) -> bool {
+    line.trim()
+        .chars()
+        .all(|c| c == '-' || c == '[' || c == ']' || c == ' ')
+        && line.trim().contains('-')
+}
 
 /// Parse a data row using a tail-anchored strategy.
 ///
@@ -280,6 +340,15 @@ fn parse_data_row(lineno: usize, line: &str) -> Result<EprofRow, EprofError> {
             detail: format!("data row has no matching `[` for `]` in: {line:?}"),
         })?;
 
+    // Stock rows end the final bracketed column before the newline
+    // (eprof.erl format/2); only padding may follow.
+    if !line[bracket_end + 1..].trim().is_empty() {
+        return Err(EprofError::Malformed {
+            line: lineno,
+            detail: format!("data row has content after the final `]`: {line:?}"),
+        });
+    }
+
     let inner_float = line[bracket_start + 1..bracket_end].trim();
     let us_per_call: f64 = inner_float.parse().map_err(|_| EprofError::InvalidNumber {
         line: lineno,
@@ -297,16 +366,15 @@ fn parse_data_row(lineno: usize, line: &str) -> Result<EprofRow, EprofError> {
         line: lineno,
         detail: format!("data row prefix has fewer than 4 tokens: {prefix:?}"),
     })?;
+    // The MFA column may span several whitespace tokens: io_lib prints
+    // atoms that need quoting in single quotes and preserves their
+    // content, so `'my func':'f x'/0` is stock output. parse_mfa and the
+    // atom boundaries below validate the rest (a bare atom never
+    // contains whitespace, so the numeric tail always peels correctly).
     let (mfa_text, calls_tok) = take_last_token(prefix).ok_or_else(|| EprofError::Malformed {
         line: lineno,
         detail: format!("data row prefix has fewer than 4 tokens: {prefix:?}"),
     })?;
-    if mfa_text.split_whitespace().count() != 1 {
-        return Err(EprofError::InvalidMfa {
-            line: lineno,
-            value: mfa_text.to_string(),
-        });
-    }
 
     // time_us (rightmost of the prefix tokens)
     let time_us: u64 = time_tok.parse().map_err(|_| EprofError::InvalidNumber {
@@ -365,6 +433,15 @@ fn parse_total_row(lineno: usize, line: &str) -> Result<EprofTotalRow, EprofErro
         column: "Total:uS/CALLS",
         value: inner_float.to_string(),
     })?;
+
+    // Stock rows end the final bracketed column before the newline
+    // (eprof.erl format/2); only padding may follow.
+    if !line[bracket_end + 1..].trim().is_empty() {
+        return Err(EprofError::Malformed {
+            line: lineno,
+            detail: format!("Total row has content after the final `]`: {line:?}"),
+        });
+    }
 
     // Prefix tokens: Total: <calls> 100.00% <time_us>
     let prefix = line[..bracket_start].trim_end();
@@ -576,6 +653,13 @@ fn atom_from_str(lineno: usize, raw: &str) -> Result<Atom, EprofError> {
         let unescaped = unescape_atom(inner).map_err(|_| invalid())?;
         Atom::from_utf8(unescaped.as_bytes()).map_err(|_| invalid())
     } else {
+        // io_lib prints atoms that need quoting in single quotes and
+        // preserves their content (io_lib.erl needs_escape/2), so a bare
+        // atom in report text never contains whitespace. Quoted atoms
+        // may; their quotes delimit the token.
+        if raw.chars().any(char::is_whitespace) {
+            return Err(invalid());
+        }
         Atom::from_utf8(raw.as_bytes()).map_err(|_| invalid())
     }
 }

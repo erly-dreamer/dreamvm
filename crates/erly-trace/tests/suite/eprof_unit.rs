@@ -514,25 +514,6 @@ fn malformed_total_row_missing_pct_marker() {
 }
 
 #[test]
-fn invalid_mfa_with_internal_whitespace() {
-    // Real eprof never emits this, but the tail-anchored row split would
-    // otherwise silently merge `'foo bar'` -> `'foobar'`. The parser
-    // surfaces it as InvalidMfa.
-    let text = make_procs_block(
-        "<0.84.0>",
-        "100.00",
-        "module:'foo bar'/0  1  0.00  0  [0.00]\n",
-        1,
-        0,
-    );
-    let err = parse(&text).expect_err("expected InvalidMfa");
-    assert!(
-        matches!(err, EprofError::InvalidMfa { .. }),
-        "expected InvalidMfa, got {err:?}"
-    );
-}
-
-#[test]
 fn invalid_mfa_no_colon() {
     let text = make_procs_block(
         "<0.84.0>",
@@ -716,4 +697,210 @@ fn mfa_to_string() {
         arity: 2,
     };
     assert_eq!(mfa.to_string(), "lists:sum/2");
+}
+
+// ---------------------------------------------------------------------------
+// Quoted atoms with ordinary spaces are stock eprof output
+// ---------------------------------------------------------------------------
+
+#[test]
+fn quoted_atom_mfa_with_spaces_parses() {
+    // io_lib prints atoms that need quoting in single quotes and preserves
+    // their content, so `~w:~tw/~w` emits `'my func':'f x'/0` for such
+    // atoms; confirmed against OTP 29.1.2 eprof output.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "'my func':'f x'/0  100  12.98  486  [4.86]\n",
+        100,
+        486,
+    );
+    let analysis = parse(&text).unwrap();
+    let row = &analysis.processes()[0].rows()[0];
+    assert_eq!(row.mfa.module.as_str(), "my func");
+    assert_eq!(row.mfa.function.as_str(), "f x");
+    assert_eq!(row.mfa.arity, 0);
+    assert_eq!(row.calls, 100);
+    assert_eq!(row.time_us, 486);
+    assert_eq!(row.us_per_call, 4.86);
+}
+
+#[test]
+fn bare_atom_mfa_with_internal_whitespace_is_rejected() {
+    // io_lib never prints a bare atom containing whitespace: atoms that
+    // need quoting are printed quoted. A bare multi-token MFA column is
+    // therefore not stock output.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "my func:f/0  1  0.00  0  [0.00]\n",
+        1,
+        0,
+    );
+    let err = parse(&text).expect_err("bare atoms never contain whitespace");
+    assert!(
+        matches!(err, EprofError::InvalidMfa { .. }),
+        "expected InvalidMfa, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Row and report completeness
+// ---------------------------------------------------------------------------
+
+#[test]
+fn data_row_text_after_bracket_is_rejected() {
+    // Stock rows end the final bracketed column before the newline
+    // (eprof.erl format/2); trailing content is a corrupt row.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "lists:sum/2  10001  12.98  486  [0.05] garbage\n",
+        10001,
+        486,
+    );
+    let err = parse(&text).expect_err("expected Malformed for text after the timing bracket");
+    assert!(matches!(err, EprofError::Malformed { .. }), "got {err:?}");
+}
+
+#[test]
+fn data_row_trailing_whitespace_after_bracket_parses() {
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "lists:sum/2  10001  12.98  486  [0.05]   \n",
+        10001,
+        486,
+    );
+    let analysis = parse(&text).unwrap();
+    assert_eq!(analysis.processes()[0].rows()[0].us_per_call, 0.05);
+}
+
+#[test]
+fn total_row_text_after_bracket_is_rejected() {
+    let text = String::from(
+        "FUNCTION  CALLS        %  TIME  [uS / CALLS]\n\
+         --------  -----  -------  ----  [----------]\n\
+         lists:sum/2  1  0.00  0  [0.00]\n\
+         --------  -----  -------  ----  [----------]\n\
+         Total:  1  100.00%  0  [0.00] junk\n",
+    );
+    let err = parse(&text).expect_err("expected Malformed for text after the Total bracket");
+    assert!(matches!(err, EprofError::Malformed { .. }), "got {err:?}");
+}
+
+#[test]
+fn total_mode_nonblank_suffix_is_rejected() {
+    // A stock `eprof:analyze(total)` report ends at the Total row; a later
+    // nonblank line means the input is not a single total report.
+    let mut text = make_total_block("lists:sum/2  1  0.00  0  [0.00]\n", 1, 0);
+    text.push_str("\n****** Process <0.84.0>    -- 100.00 % of profiled time *** \n");
+    let err = parse(&text).expect_err("expected Malformed for a nonblank suffix");
+    assert!(matches!(err, EprofError::Malformed { .. }), "got {err:?}");
+}
+
+#[test]
+fn total_mode_blank_suffix_parses() {
+    let mut text = make_total_block("lists:sum/2  1  0.00  0  [0.00]\n", 1, 0);
+    text.push_str("\n\n   \n");
+    let analysis = parse(&text).unwrap();
+    assert_eq!(analysis.mode(), EprofMode::Total);
+    assert_eq!(analysis.totals(), (1, 0));
+}
+
+// ---------------------------------------------------------------------------
+// Process header completeness
+// ---------------------------------------------------------------------------
+
+#[test]
+fn process_header_with_unrelated_trailing_text_is_rejected() {
+    // OTP writes the fixed phrase `-- <pct> % of profiled time *** `
+    // (eprof.erl analyze/4); other endings are not stock output.
+    let text = String::from(
+        "\n****** Process <0.84.0>    -- 100.00 % of wall time *** \n\
+         FUNCTION  CALLS        %  TIME  [uS / CALLS]\n\
+         --------  -----  -------  ----  [----------]\n\
+         --------  -----  -------  ----  [----------]\n\
+         Total:  0  100.00%  0  [0.00]\n",
+    );
+    let err = parse(&text).expect_err("expected Malformed for a foreign header phrase");
+    assert!(matches!(err, EprofError::Malformed { .. }), "got {err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Block framing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn separator_line_with_foreign_content_is_rejected() {
+    // OTP separators are dash-runs per column with the bracketed last
+    // column (eprof.erl print_bp_mfa/4); anything else in a separator
+    // position is not stock output.
+    let text = String::from(
+        "\n****** Process <0.84.0>    -- 100.00 % of profiled time *** \n\
+         FUNCTION  CALLS        %  TIME  [uS / CALLS]\n\
+         --------  -----  oops  ----  [----------]\n\
+         lists:sum/2  1  0.00  0  [0.00]\n\
+         --------  -----  -------  ----  [----------]\n\
+         Total:  1  100.00%  0  [0.00]\n",
+    );
+    let err = parse(&text).expect_err("expected Malformed for a foreign separator");
+    assert!(matches!(err, EprofError::Malformed { .. }), "got {err:?}");
+}
+
+#[test]
+fn header_missing_column_labels_is_rejected() {
+    let text = String::from(
+        "\n****** Process <0.84.0>    -- 100.00 % of profiled time *** \n\
+         FUNCTION  SOMETHING\n\
+         --------  -----  -------  ----  [----------]\n\
+         --------  -----  -------  ----  [----------]\n\
+         Total:  0  100.00%  0  [0.00]\n",
+    );
+    let err = parse(&text).expect_err("expected Malformed for foreign column labels");
+    assert!(matches!(err, EprofError::Malformed { .. }), "got {err:?}");
+}
+
+#[test]
+fn wide_columns_with_padded_labels_parse() {
+    // Producer-dependent widths: right-justified labels pad the header
+    // when the data columns are wider (unicode-module fixture shape).
+    let text = String::from(
+        "\n****** Process <0.84.0>    -- 100.00 % of profiled time *** \n\
+         FUNCTION                                              CALLS        %  TIME  [uS / CALLS]\n\
+         ----------------------------------------------------  -----  -------  ----  [----------]\n\
+         'my func':'f x'/0                                       100  100.00  486  [      4.86]\n\
+         ----------------------------------------------------  -----  -------  ----  [----------]\n\
+         Total:                                                  100  100.00%  486  [      4.86]\n",
+    );
+    let analysis = parse(&text).unwrap();
+    assert_eq!(
+        analysis.processes()[0].rows()[0].mfa.function.as_str(),
+        "f x"
+    );
+    assert_eq!(analysis.totals(), (100, 486));
+}
+
+// ---------------------------------------------------------------------------
+// totals: width-safe accumulation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn totals_accumulate_without_overflow_panic() {
+    // Two per-process totals that individually fit but whose sum exceeds
+    // u64::MAX saturate instead of panicking (or wrapping in release).
+    let big = u64::MAX;
+    let total = |calls: u64, time_us: u64| erly_trace::eprof::EprofTotalRow {
+        calls,
+        time_us,
+        us_per_call: 0.0,
+    };
+    let analysis = erly_trace::eprof::EprofAnalysis::new(
+        EprofMode::Procs,
+        vec![
+            erly_trace::eprof::EprofProcess::new(None, None, vec![], total(big, big)),
+            erly_trace::eprof::EprofProcess::new(None, None, vec![], total(big, big)),
+        ],
+    );
+    assert_eq!(analysis.totals(), (big, big));
 }

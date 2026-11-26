@@ -45,12 +45,16 @@ impl EprofAnalysis {
 
     /// Total `(call_count, time_us)` summed across all rows in
     /// all processes.
+    ///
+    /// Both sums saturate at `u64::MAX`: each per-process total is
+    /// independently bounded, so a wide Procs-mode report can carry
+    /// aggregates whose true sum exceeds the field width.
     pub fn totals(&self) -> (u64, u64) {
         let mut calls = 0u64;
         let mut time = 0u64;
         for proc in &self.processes {
-            calls += proc.total.calls;
-            time += proc.total.time_us;
+            calls = calls.saturating_add(proc.total.calls);
+            time = time.saturating_add(proc.total.time_us);
         }
         (calls, time)
     }
