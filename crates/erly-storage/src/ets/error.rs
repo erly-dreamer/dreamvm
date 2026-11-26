@@ -22,7 +22,7 @@ pub enum EtsSnapshotError {
 
     /// disk_log framing layer rejected the bytes.
     #[error("disk_log framing error: {0}")]
-    DiskLog(crate::disk_log::DiskLogError),
+    DiskLog(#[source] crate::disk_log::DiskLogError),
 
     /// ETF decode of an item failed.
     #[error("ETF decode of item {item_index} failed: {source}")]
@@ -51,7 +51,10 @@ pub enum EtsSnapshotError {
     },
 
     /// File-format major version is greater than 1 (newer than this reader
-    /// supports). Matches OTP's `unsupported_file_version` error.
+    /// supports). Matches the `unsupported_file_version` error OTP's default
+    /// `file2tab` restore raises after reading the long `major_version` /
+    /// `minor_version` header keys, which is the lookup this reader mirrors;
+    /// OTP's `verify` mode reads the short `major` / `minor` keys instead.
     #[error("unsupported file version: major={major}, minor={minor}")]
     UnsupportedVersion {
         /// Observed major version.

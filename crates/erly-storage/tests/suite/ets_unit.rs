@@ -12,7 +12,11 @@
 use erly_etf::{Term, encode_with_prefix};
 use erly_symbols::Atom;
 
-use erly_storage::ets::{EtsExtendedInfo, EtsKind, EtsProtection, EtsSnapshotError, parse};
+use erly_storage::ets::{
+    DiskLogError, EtsExtendedInfo, EtsKind, EtsProtection, EtsSnapshotError, parse,
+};
+
+use std::error::Error as _;
 
 // ---------------------------------------------------------------------------
 // Low-level framing helpers
@@ -123,6 +127,24 @@ fn bad_disk_log_magic() {
     assert!(
         matches!(err, EtsSnapshotError::DiskLog(_)),
         "expected DiskLog error, got: {err:?}"
+    );
+}
+
+#[test]
+fn disk_log_error_exposes_its_source() {
+    let mut bytes = FILE_HEADER.to_vec();
+    bytes[0] = 0xff;
+    let err = parse(&bytes).unwrap_err();
+    let EtsSnapshotError::DiskLog(inner) = &err else {
+        panic!("expected DiskLog error, got: {err:?}");
+    };
+    let source = err
+        .source()
+        .and_then(|s| s.downcast_ref::<DiskLogError>())
+        .expect("DiskLog variant must expose its disk_log cause through Error::source");
+    assert!(
+        std::ptr::eq(source, inner),
+        "source must be the wrapped DiskLogError itself"
     );
 }
 
@@ -618,30 +640,22 @@ fn verify_md5_returns_some_false_for_corrupted_body() {
 
     let mut bytes = multi_item_file(&header_term, &[object_term, trailer]);
 
-    // Corrupt one byte inside the object's ETF payload region. The object
-    // frame starts at offset 8 (file header) + frame_term(header).len().
-    // Flip a byte deep enough to not corrupt the frame header magic or size.
+    // Corrupt the small-integer value byte inside the object's ETF payload
+    // (`131 104 2 97 <value> ...`). Flipping it yields another valid
+    // SMALL_INTEGER_EXT, so the payload still decodes and parse succeeds
+    // with a changed object while the stored digest no longer matches the
+    // file bytes.
     let header_frame_len = frame_term(&header_term).len();
     let object_frame_start = 8 + header_frame_len;
-    // Corrupt the last byte of the object's ETF payload (safely inside the
-    // object frame's payload).
-    let corrupt_idx = object_frame_start + 8 + object_etf.len() - 1;
+    let corrupt_idx = object_frame_start + 8 + 4;
     bytes[corrupt_idx] ^= 0xff;
 
-    // The segment might fail to ETF-decode the corrupted object, or it may
-    // decode a different term. Either way, parse may return Ok with a
-    // different object or Err -- we only care about the verify_md5 result
-    // when parse succeeds.
-    if let Ok(snap) = parse(&bytes) {
-        assert_eq!(
-            snap.verify_md5(),
-            Some(false),
-            "corrupted body must verify as Some(false)"
-        );
-    }
-    // If parse returns Err (corrupted ETF), the test passes trivially --
-    // the goal is to ensure verify_md5 returns Some(false) when the bytes
-    // differ from what the digest was computed over.
+    let snap = parse(&bytes).expect("corrupted integer payload still decodes");
+    assert_eq!(
+        snap.verify_md5(),
+        Some(false),
+        "corrupted body must verify as Some(false)"
+    );
 }
 
 #[test]

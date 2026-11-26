@@ -158,9 +158,9 @@ fn extended_info_list(info: &[EtsExtendedInfo]) -> Term {
 /// Build the trailer term `['$end_of_table', [{count,N}] ++ [{md5,Digest}]]`.
 ///
 /// `{count, N}` is present when `object_count` was requested; `{md5, Digest}`
-/// when `md5sum` was requested. The key order (count before md5) matches
-/// OTP's `EndInfo` construction.
-fn trailer_term(header: &EtsHeader, object_count: u64, md5: [u8; 16]) -> Term {
+/// when `md5sum` was requested (signalled by a `Some` digest). The key order
+/// (count before md5) matches OTP's `EndInfo` construction.
+fn trailer_term(header: &EtsHeader, object_count: u64, md5: Option<[u8; 16]>) -> Term {
     let mut info: Vec<Term> = Vec::new();
     if header.extended_info.contains(&EtsExtendedInfo::ObjectCount) {
         info.push(Term::Tuple(vec![
@@ -168,10 +168,10 @@ fn trailer_term(header: &EtsHeader, object_count: u64, md5: [u8; 16]) -> Term {
             u64_term(object_count),
         ]));
     }
-    if header.extended_info.contains(&EtsExtendedInfo::Md5Sum) {
+    if let Some(digest) = md5 {
         info.push(Term::Tuple(vec![
             Term::Atom(atom("md5")),
-            Term::Binary(md5.to_vec()),
+            Term::Binary(digest.to_vec()),
         ]));
     }
     let info_list = Term::List {
@@ -211,9 +211,14 @@ where
     let mut log = HaltLogEncoder::new();
     let mut payload = Vec::new();
 
-    let mut hasher = Md5::new();
+    // The payload digest is only emitted when `md5sum` was requested, so the
+    // hash state is only built (and fed every header/object payload) then.
+    let md5_requested = header.extended_info.contains(&EtsExtendedInfo::Md5Sum);
+    let mut hasher = md5_requested.then(Md5::new);
     encode_payload(&header_term(header), &mut payload);
-    hasher.update(&payload);
+    if let Some(hasher) = hasher.as_mut() {
+        hasher.update(&payload);
+    }
     log.append_item(&payload);
 
     let min_arity = header.keypos as usize;
@@ -239,7 +244,9 @@ where
             }
         }
         encode_payload(&obj, &mut payload);
-        hasher.update(&payload);
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(&payload);
+        }
         log.append_item(&payload);
         object_count += 1;
     }
@@ -247,7 +254,7 @@ where
     // Trailer (only when extended_info is non-empty). The md5 finalises the
     // header+objects digest; the trailer payload is appended unhashed.
     if !header.extended_info.is_empty() {
-        let digest: [u8; 16] = hasher.finalize().into();
+        let digest = hasher.map(|hasher| hasher.finalize().into());
         let trailer = trailer_term(header, object_count, digest);
         encode_payload(&trailer, &mut payload);
         log.append_item(&payload);
