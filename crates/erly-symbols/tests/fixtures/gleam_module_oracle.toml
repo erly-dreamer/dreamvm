@@ -1,11 +1,10 @@
 # gleam_module_oracle.toml -- committed differential oracle for
 # erly_symbols Gleam-module conversions.
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   mise exec -- cargo xtask gen-gleam-module-oracle
-#
-# gleam 1.19.2
-# Inputs:  crates/xtask/oracles/gleam-module/inputs.toml
+# This is a committed capture: no in-tree generator regenerates it.
+# Captured with Gleam 1.19.2, the compiler version pinned in mise.toml.
+# To change a row, re-run a throwaway `gleam build` with the pinned
+# compiler and record what it wrote.
 #
 # Each entry is read back out of what the Gleam compiler wrote for a
 # throwaway project, not computed by us.

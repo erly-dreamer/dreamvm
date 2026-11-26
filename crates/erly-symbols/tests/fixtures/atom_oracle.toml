@@ -1,11 +1,10 @@
 # atom_oracle.toml -- committed differential oracle for erly_symbols::Atom
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-atom-oracle
-#
-# OTP release: 29
-# Probe:       crates/xtask/oracles/atom/probe.erl
-# Inputs:      crates/xtask/oracles/atom/inputs.toml
+# This is a committed capture: no in-tree generator regenerates it.
+# To change a row, drive `binary_to_atom/2` plus `atom_to_binary/2`
+# on a live node from the pinned toolchain (see mise.toml) and record
+# what OTP printed. Every row below was verified against the pinned
+# Erlang/OTP 29.1.2.
 #
 # Schema:
 #   [[entry]]

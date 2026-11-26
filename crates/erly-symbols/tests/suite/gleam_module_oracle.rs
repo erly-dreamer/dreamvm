@@ -5,8 +5,8 @@
 // attribute in the module's own generated `.erl`, the stem it wrote the `.erl`
 // under, how a remote call in another module spells it, and the stem of its
 // `.cache`. All four come out of a real `gleam build`, not out of a Rust
-// reimplementation of the rule -- see `crates/xtask/src/oracle/gleam_module.rs`
-// and ADR 0008.
+// reimplementation of the rule -- see the provenance header in the oracle
+// file and ADR 0008.
 //
 // What each column pins:
 //
@@ -127,9 +127,10 @@ fn encode_matches_the_module_gleam_emitted() {
         // Gleam mangles a module name in two places: `module_erlang_name`,
         // which the `-module` attribute and the `.erl` stem both call, and an
         // inline copy in `CacheFiles::new` for the `.cache` stem. If the two
-        // ever stop agreeing, the rule has forked inside Gleam and one of our
-        // two consumers (erly-symbols, erly-gleam-cache) is following the
-        // wrong one -- so this is the comparison worth making. The
+        // ever stop agreeing, the rule has forked inside Gleam and one of
+        // our two consumers (erly-symbols, and the `.cache` decoder in
+        // erly-syntax's `gleam_cache` module) is following the wrong one
+        // -- so this is the comparison worth making. The
         // `-module`-vs-`.erl`-stem pair is one function read twice and cannot
         // disagree; erlc's requirement that the two match is what it stands
         // for, which is why it is still asserted.
