@@ -584,11 +584,11 @@ fn sample_rejects_foreign_collection_receipt() {
     );
 }
 
-/// A successful analysis must not report success past an unacknowledged
-/// terminal stop: the `eprof:stop/0` error surfaces when the analysis
-/// result was `Ok`.
+/// Once `stop_profiling` and report collection have succeeded, terminal
+/// `eprof:stop/0` teardown of the idle singleton is best-effort and preserves
+/// the collected `EprofAnalysis`.
 #[test]
-fn sample_surfaces_failed_terminal_stop() {
+fn sample_preserves_collected_analysis_on_failed_terminal_stop() {
     let replies = vec![
         Term::Tuple(vec![atom_term("ok"), pid_term()]), // eprof:start
         atom_term("profiling"),                         // start_profiling
@@ -598,26 +598,15 @@ fn sample_surfaces_failed_terminal_stop() {
         atom_term("ok"),                                // analyze -> ok
         read_file_ok_reply(),                           // file:read_file
         atom_term("ok"),                                // file:delete
-        atom_term("bad_stop_reply"),                    // eprof:stop -> UnexpectedReply
+        atom_term("bad_stop_reply"),                    // eprof:stop -> ignored best-effort
     ];
     let (mut live, _) = build_live(replies);
-    let err = live
-        .sample(
-            &EprofScope::Empty,
-            &EprofPattern::ANY,
-            Duration::from_millis(1),
-        )
-        .expect_err("an unacknowledged stop must fail the sample");
-    assert!(
-        matches!(
-            err,
-            EprofClientError::UnexpectedReply {
-                call: "eprof:stop/0",
-                ..
-            }
-        ),
-        "got {err:?}"
-    );
+    live.sample(
+        &EprofScope::Empty,
+        &EprofPattern::ANY,
+        Duration::from_millis(1),
+    )
+    .expect("collected analysis is preserved across best-effort stop failure");
 }
 
 /// A failed analysis result still outranks a failed terminal stop: the

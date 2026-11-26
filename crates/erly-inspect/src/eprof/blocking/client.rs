@@ -619,22 +619,14 @@ impl<A: Adapter> EprofClient<A> {
         // session down and close its output handle (eprof.erl handle_call
         // `stop` -> `{stop, normal, stopped, S}`, terminate closes `fd`).
         //
-        // The terminal acknowledgement is not discarded: a failed analysis
-        // result still outranks the stop error, but a successful analysis
-        // must surface an unacknowledged stop rather than report success
-        // against a server that may still be running.
+        // Process tracing was already stopped in step 5 (`stop_profiling`)
+        // and the temp report was already collected/deleted; stopping the
+        // idle `eprof` singleton here is best-effort so a teardown hiccup
+        // never discards an already-collected analysis.
         if custody == StartCustody::Created || profiling_acquired {
-            let stop_result = self
-                .0
-                .run_rpc(encode_eprof_stop_call())
-                .and_then(extract_stopped_reply);
-            match analysis_result {
-                Err(_) => analysis_result,
-                Ok(analysis) => stop_result.map(|()| analysis),
-            }
-        } else {
-            analysis_result
+            let _ = self.0.run_rpc(encode_eprof_stop_call());
         }
+        analysis_result
     }
 
     /// Steps 2-8 of `sample`, executed after the eprof gen_server is running.

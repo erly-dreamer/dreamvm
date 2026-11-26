@@ -1073,11 +1073,11 @@ async fn sample_rejects_foreign_collection_receipt() {
     );
 }
 
-/// A successful analysis must not report success past an unacknowledged
-/// terminal stop: the `eprof:stop/0` error surfaces when the analysis
-/// result was `Ok`.
+/// Once `stop_profiling` and report collection have succeeded, terminal
+/// `eprof:stop/0` teardown of the idle singleton is best-effort and preserves
+/// the collected `EprofAnalysis`.
 #[tokio::test]
-async fn sample_surfaces_failed_terminal_stop() {
+async fn sample_preserves_collected_analysis_on_failed_terminal_stop() {
     let replies = vec![
         ok_pid_reply(),                 // step 1: eprof:start
         atom_term("profiling"),         // step 2: start_profiling
@@ -1087,27 +1087,16 @@ async fn sample_surfaces_failed_terminal_stop() {
         atom_term("ok"),                // step 6: analyze -> ok
         valid_file_read_reply(),        // file:read_file
         atom_term("ok"),                // file:delete
-        atom_term("bad_stop_reply"),    // step 9: eprof:stop -> UnexpectedReply
+        atom_term("bad_stop_reply"),    // step 9: eprof:stop -> ignored best-effort
     ];
     let live = build_live(replies);
-    let err = live
-        .sample(
-            &EprofScope::Empty,
-            &EprofPattern::ANY,
-            Duration::from_millis(1),
-        )
-        .await
-        .expect_err("an unacknowledged stop must fail the sample");
-    assert!(
-        matches!(
-            err,
-            EprofTokioClientError::UnexpectedReply {
-                call: "eprof:stop/0",
-                ..
-            }
-        ),
-        "got {err:?}"
-    );
+    live.sample(
+        &EprofScope::Empty,
+        &EprofPattern::ANY,
+        Duration::from_millis(1),
+    )
+    .await
+    .expect("collected analysis is preserved across best-effort stop failure");
 }
 
 /// A failed analysis result still outranks a failed terminal stop: the
