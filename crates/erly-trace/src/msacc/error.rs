@@ -7,16 +7,20 @@ pub enum MsaccError {
     #[error("ETF decode failed: {0}")]
     Etf(#[from] erly_etf::DecodeError),
 
-    /// Top-level shape did not match either `msacc_data` or
-    /// `msacc_stats` form.
+    /// A shape did not match the msacc form: wrong container kind, a
+    /// missing required key, an unknown atom, or mixed `msacc_data` /
+    /// `msacc_stats` threads. Applies at the top level and to every
+    /// nested thread map and counter map.
     #[error("invalid msacc shape: {detail}")]
     InvalidShape {
         /// Human-readable description of the shape mismatch.
         detail: String,
     },
 
-    /// A field that should have been a non-negative integer fitting
-    /// the destination type was missing, negative, or out of range.
+    /// A supplied integer field failed conversion: the value is not
+    /// an integer, is negative, or is out of range for the
+    /// destination type. Missing required keys are
+    /// [`MsaccError::InvalidShape`].
     #[error("invalid integer in {field}: {detail}")]
     InvalidInteger {
         /// Symbolic field name (e.g. `"thread.id"`, `"counter.us"`).
@@ -25,8 +29,8 @@ pub enum MsaccError {
         detail: String,
     },
 
-    /// A field that should have been a float was missing or carried
-    /// the wrong term shape.
+    /// A supplied float field carried the wrong term shape. Missing
+    /// required keys are [`MsaccError::InvalidShape`].
     #[error("invalid float in {field}: {detail}")]
     InvalidFloat {
         /// Symbolic field name.

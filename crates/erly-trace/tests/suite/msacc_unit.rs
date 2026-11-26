@@ -708,3 +708,35 @@ fn all_15_state_wire_atoms_decode_to_expected_variants() {
         );
     }
 }
+
+// Shape errors summarize the unexpected term with erly-etf's
+// `describe_term` instead of Debug-dumping it, so a large nested
+// term cannot inflate the diagnostic string.
+#[test]
+fn shape_error_summarizes_term_without_dumping_contents() {
+    // A top-level map (never a valid msacc term) whose nested values
+    // carry distinctive content that must not appear in the detail.
+    let nested = map(vec![
+        (
+            Term::Atom(Atom::known("counters")),
+            Term::List {
+                elements: vec![Term::Binary(vec![0x41; 1024])],
+                tail: Box::new(Term::Nil),
+            },
+        ),
+        (Term::Atom(Atom::known("type")), Term::SmallInteger(7)),
+    ]);
+    let err = erly_trace::msacc::parse_term(nested).unwrap_err();
+    let MsaccError::InvalidShape { detail } = &err else {
+        panic!("expected InvalidShape, got {err:?}");
+    };
+    // The outer shape is summarized (a map with two entries).
+    assert!(
+        detail.contains("map(2)"),
+        "expected shape summary, got: {detail}"
+    );
+    assert!(
+        !detail.contains("counters"),
+        "nested contents leaked into the diagnostic: {detail}"
+    );
+}

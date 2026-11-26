@@ -62,8 +62,9 @@
 //! - [`probe`] - cheap byte-level check for whether a slice looks like
 //!   msacc output. Useful when routing bytes between several erly
 //!   format decoders.
-//! - [`MsaccData`] - the typed result: one [`MsaccThread`] per
-//!   accounted thread.
+//! - [`MsaccData`] - the typed result: one [`MsaccThread`] entry
+//!   per source row (per-thread or a merged type group, following
+//!   the producing selector and its input).
 //! - [`MsaccState`] - the fifteen-state OTP catalogue (`alloc`, `gc`,
 //!   `sleep`, `port`, ...).
 //! - [`MsaccCounter`] - the counter cell, shaped by [`MsaccKind`].

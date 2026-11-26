@@ -47,8 +47,10 @@
 /// the map contents would fail full parse.
 ///
 /// False negatives: a zero-length-but-non-nil list encoded via
-/// `LIST_EXT` with zero length would be incorrectly shaped anyway and
-/// would fail parse.
+/// `LIST_EXT` decodes to its tail term, so with an empty-list tail it
+/// is a valid `[]` that parses as an empty Data report -- but this
+/// probe reads the tail tag where a first element would be and
+/// returns `false`.
 ///
 /// # Never panics
 pub fn probe(bytes: &[u8]) -> bool {

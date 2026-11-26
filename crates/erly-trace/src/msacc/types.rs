@@ -4,9 +4,13 @@
 
 /// A parsed msacc result.
 ///
-/// One [`MsaccThread`] per thread the runtime accounted for. Order
-/// follows the source term (which is the order `msacc:stats/0`
-/// returned).
+/// One [`MsaccThread`] entry per row of the source term.
+/// `msacc:stats/0` produces per-thread rows; `stats(type, _)` merges
+/// rows into type groups; the `realtime` and `runtime` selectors keep
+/// the row granularity of the data they receive, so they can yield
+/// either form. Order follows the source term (which is the order the
+/// producing `msacc:stats` call returned; those wrappers sort their
+/// rows before returning).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MsaccData {
@@ -42,30 +46,29 @@ pub enum MsaccKind {
     /// runtime's native perf counters with
     /// `erlang:convert_time_unit(_, perf_counter, 1000000)`.
     Data,
-    /// `msacc:stats/2` form (the `'$type' => msacc_stats` marker).
-    /// Counter values are percentages, with a per-thread `system`
-    /// field.
+    /// `msacc:stats/2` form (the `'$type' => msacc_stats` marker),
+    /// produced by the `realtime` and `runtime` selectors. Counter
+    /// values are percentages, with a per-row `system` field.
     Stats,
 }
 
-/// One thread's accounting entry.
+/// One thread or type-group accounting entry.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MsaccThread {
     /// Thread category (scheduler, async, ...).
     pub thread_type: MsaccThreadType,
     /// Thread / scheduler identifier. `None` for type-merged entries
-    /// produced by `msacc:stats(type, Data)`, which aggregates threads
-    /// by type and strips the `id` key; `Some(n)` for per-thread
-    /// entries from `msacc:stats/0` and `msacc:stats(realtime/runtime, _)`.
+    /// produced by `msacc:stats(type, Data)` (including `realtime`/`runtime`
+    /// applied to already type-merged input), which aggregates threads
+    /// by type and strips the `id` key; `Some(n)` for per-thread entries.
     pub id: Option<u32>,
-    /// Per-thread system percentage. `Some` only when
+    /// Per-row system percentage. `Some` only when
     /// [`MsaccData::kind`] is [`MsaccKind::Stats`].
     pub system_percent: Option<f64>,
-    /// Per-state counter cells. Order follows the source map's
-    /// iteration order (which is hash-bucket order in OTP, not
-    /// guaranteed lex; callers that want lex order sort
-    /// themselves).
+    /// Per-state counter cells. Order follows the source map's pair
+    /// order (OTP leaves map iteration order unspecified; callers
+    /// that want lex order sort themselves).
     pub counters: Vec<(MsaccState, MsaccCounter)>,
 }
 

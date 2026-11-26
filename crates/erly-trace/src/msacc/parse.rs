@@ -1,6 +1,6 @@
 //! ETF / `Term` parser and shape classifier.
 
-use erly_etf::{Term, term_to_u64};
+use erly_etf::{Term, describe_term, term_to_u64};
 use erly_symbols::Atom;
 
 use crate::msacc::error::MsaccError;
@@ -21,7 +21,7 @@ pub(crate) fn parse_term_inner(mut term: Term) -> Result<MsaccData, MsaccError> 
         }
         other => {
             return Err(MsaccError::InvalidShape {
-                detail: format!("top-level term is not a list: {other:?}"),
+                detail: format!("top-level term is not a list: {}", describe_term(other)),
             });
         }
     };
@@ -60,7 +60,7 @@ fn decode_thread(mut term: Term) -> Result<(MsaccKind, MsaccThread), MsaccError>
         Term::Map(pairs) => std::mem::take(pairs),
         other => {
             return Err(MsaccError::InvalidShape {
-                detail: format!("thread entry is not a map: {other:?}"),
+                detail: format!("thread entry is not a map: {}", describe_term(other)),
             });
         }
     };
@@ -77,7 +77,7 @@ fn decode_thread(mut term: Term) -> Result<(MsaccKind, MsaccThread), MsaccError>
     for (k, v) in pairs {
         let Term::Atom(key_atom) = &k else {
             return Err(MsaccError::InvalidShape {
-                detail: format!("thread map key is not an atom: {k:?}"),
+                detail: format!("thread map key is not an atom: {}", describe_term(&k)),
             });
         };
         match key_atom.as_str() {
@@ -175,7 +175,7 @@ fn decode_counters(
         Term::Map(pairs) => std::mem::take(pairs),
         other => {
             return Err(MsaccError::InvalidShape {
-                detail: format!("counters value is not a map: {other:?}"),
+                detail: format!("counters value is not a map: {}", describe_term(other)),
             });
         }
     };
@@ -184,7 +184,7 @@ fn decode_counters(
     for (k, v) in pairs {
         let Term::Atom(key_atom) = &k else {
             return Err(MsaccError::InvalidShape {
-                detail: format!("counters map key is not an atom: {k:?}"),
+                detail: format!("counters map key is not an atom: {}", describe_term(&k)),
             });
         };
         let state = decode_state(key_atom)?;
@@ -230,15 +230,15 @@ fn decode_data_counter(term: Term) -> Result<MsaccCounter, MsaccError> {
             let us = term_to_u64(&elems[0]).ok_or_else(|| MsaccError::InvalidInteger {
                 field: "counter.us",
                 detail: format!(
-                    "perf_counter tuple: first element not a non-negative integer: {:?}",
-                    elems[0]
+                    "perf_counter tuple: first element not a non-negative integer: {}",
+                    describe_term(&elems[0])
                 ),
             })?;
             let count = term_to_u64(&elems[1]).ok_or_else(|| MsaccError::InvalidInteger {
                 field: "counter.count",
                 detail: format!(
-                    "perf_counter tuple: second element not a non-negative integer: {:?}",
-                    elems[1]
+                    "perf_counter tuple: second element not a non-negative integer: {}",
+                    describe_term(&elems[1])
                 ),
             })?;
             Ok(MsaccCounter::MicrosecondsWithCount { us, count })
@@ -246,7 +246,7 @@ fn decode_data_counter(term: Term) -> Result<MsaccCounter, MsaccError> {
         ref bare => {
             let n = term_to_u64(bare).ok_or_else(|| MsaccError::InvalidInteger {
                 field: "counter.us",
-                detail: format!("not a non-negative integer: {bare:?}"),
+                detail: format!("not a non-negative integer: {}", describe_term(bare)),
             })?;
             Ok(MsaccCounter::Microseconds(n))
         }
@@ -258,7 +258,7 @@ fn decode_stats_counter(mut term: Term) -> Result<MsaccCounter, MsaccError> {
         Term::Map(pairs) => std::mem::take(pairs),
         other => {
             return Err(MsaccError::InvalidShape {
-                detail: format!("stats counter is not a map: {other:?}"),
+                detail: format!("stats counter is not a map: {}", describe_term(other)),
             });
         }
     };
@@ -271,7 +271,10 @@ fn decode_stats_counter(mut term: Term) -> Result<MsaccCounter, MsaccError> {
     for (k, v) in pairs {
         let Term::Atom(key_atom) = &k else {
             return Err(MsaccError::InvalidShape {
-                detail: format!("stats counter map key is not an atom: {k:?}"),
+                detail: format!(
+                    "stats counter map key is not an atom: {}",
+                    describe_term(&k)
+                ),
             });
         };
         match key_atom.as_str() {
@@ -280,7 +283,10 @@ fn decode_stats_counter(mut term: Term) -> Result<MsaccCounter, MsaccError> {
             "cnt" => {
                 cnt = Some(term_to_u64(&v).ok_or_else(|| MsaccError::InvalidInteger {
                     field: "counter.cnt",
-                    detail: format!("cnt value is not a non-negative integer: {v:?}"),
+                    detail: format!(
+                        "cnt value is not a non-negative integer: {}",
+                        describe_term(&v)
+                    ),
                 })?);
             }
             other => {
@@ -311,7 +317,7 @@ fn atom_or_err(term: Term, field: &str) -> Result<Atom, MsaccError> {
     match &term {
         Term::Atom(a) => Ok(a.clone()),
         other => Err(MsaccError::InvalidShape {
-            detail: format!("{field} is not an atom: {other:?}"),
+            detail: format!("{field} is not an atom: {}", describe_term(other)),
         }),
     }
 }
@@ -319,7 +325,7 @@ fn atom_or_err(term: Term, field: &str) -> Result<Atom, MsaccError> {
 fn decode_u32(term: &Term, field: &'static str) -> Result<u32, MsaccError> {
     let n = term_to_u64(term).ok_or_else(|| MsaccError::InvalidInteger {
         field,
-        detail: format!("not a non-negative integer: {term:?}"),
+        detail: format!("not a non-negative integer: {}", describe_term(term)),
     })?;
     u32::try_from(n).map_err(|_| MsaccError::InvalidInteger {
         field,
@@ -336,7 +342,7 @@ fn decode_float(term: &Term, field: &'static str) -> Result<f64, MsaccError> {
         Term::Integer(n) => Ok(f64::from(*n)),
         other => Err(MsaccError::InvalidFloat {
             field,
-            detail: format!("not a float: {other:?}"),
+            detail: format!("not a float: {}", describe_term(other)),
         }),
     }
 }
