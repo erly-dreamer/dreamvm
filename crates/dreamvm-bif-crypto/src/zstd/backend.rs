@@ -141,17 +141,19 @@ pub(crate) enum ParamValue {
     Atom(String),
 }
 
-/// A parameter value read back by `get_*_parameter_nif`, ready for `lib.rs` to
-/// encode as a term (integer, boolean atom, or strategy atom).
+/// A parameter value read back by `get_*_parameter_nif`, ready for
+/// `encode_param_get` (in `zstd/core_bifs.rs`) to encode as a term (integer,
+/// boolean atom, or strategy atom).
 pub(crate) enum ParamGet {
     Int(i64),
     Bool(bool),
     Strategy(&'static str),
 }
 
-/// Why a `set_*_parameter_nif` / `get_*_parameter_nif` call failed, mapped by
-/// `lib.rs` to the precise OTP exception term (`{badarg, {invalid_key, K}}`,
-/// `{badarg, {invalid_value, V}}`, or `{zstd_error, Msg}`).
+/// Why a `set_*_parameter_nif` / `get_*_parameter_nif` call failed, projected
+/// by `raise_param_err` (in `zstd/core_bifs.rs`) to the precise OTP exception
+/// term (`{badarg, {invalid_key, K}}`, `{badarg, {invalid_value, V}}`, or
+/// `{zstd_error, Msg}`).
 #[derive(Debug)]
 pub(crate) enum ParamError {
     InvalidKey,
@@ -575,7 +577,10 @@ impl DecompressCtx {
 
 /// Shared output-buffer loop for both codecs, mirroring `codec_nif` in
 /// `zstd_nif.c`. `step` runs one libzstd `*Stream*` call over the shared
-/// in/out buffers and returns its "bytes still to flush" hint.
+/// in/out buffers. Compression (`compress_stream2`) returns a lower bound on
+/// the output still to flush; decompression (`decompress_stream`) returns a
+/// hint of the input size needed to fill the output buffer. The loop only
+/// reads the value's sign, like the shared output-full branch in `zstd_nif.c`.
 fn run_codec(
     chunk: usize,
     input: &[u8],
@@ -706,11 +711,14 @@ pub(crate) struct FrameHeader {
 /// `zstd:get_frame_header/1` catches to yield `{error, Reason}`, and
 /// `zstd:get_dict_id/1` uses to route frame-vs-dict.
 ///
-/// The one direct `zstd_sys` call in this crate: `zstd_safe` does not wrap
-/// `ZSTD_getFrameHeader`. It reads a header struct out of a byte slice with no
-/// context pointer and no aliasing, so the `unsafe` is a self-contained FFI
-/// read. The crate's `Cargo.toml` downgrades the workspace `unsafe_code =
-/// "forbid"` to `"deny"` for this one function.
+/// The one local FFI function in this crate, making two direct `zstd_sys`
+/// calls: `zstd_safe` does not wrap `ZSTD_getFrameHeader`, and the decode
+/// checks its return with the raw `ZSTD_isError` predicate (`zstd_safe`
+/// invokes the same predicate internally for its own wrappers). It reads a
+/// header struct out of a byte slice with no context pointer and no aliasing,
+/// so the `unsafe` is a self-contained FFI read. The crate's `Cargo.toml`
+/// downgrades the workspace `unsafe_code = "forbid"` to `"deny"`; this
+/// function is its only user.
 #[allow(unsafe_code)]
 pub(crate) fn get_frame_header(src: &[u8]) -> Result<FrameHeader, String> {
     // ZSTD_CONTENTSIZE_UNKNOWN == (0ULL - 1).
