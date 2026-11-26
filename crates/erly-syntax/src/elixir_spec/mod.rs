@@ -37,7 +37,7 @@
 //! `-spec`, `-type`, `-opaque`, and `-callback` produce. The grammar is
 //! shared, so a single parser (in `erly-erl-ast`) handles both. This
 //! crate is the bridge: it takes the raw type-expression terms surfaced
-//! by `erly-elixir-dbgi`, hands each to `erly-erl-ast`, and assembles
+//! by `crate::elixir_dbgi`, hands each to `erly-erl-ast`, and assembles
 //! the results into the same [`crate::spec::SpecDb`] shape `erly-spec`
 //! builds from an Erlang module's abstract code.
 //!
@@ -55,13 +55,13 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-elixir-dbgi` - decodes the `Dbgi` chunk of an Elixir `.beam`
+//! - `crate::elixir_dbgi` - decodes the `Dbgi` chunk of an Elixir `.beam`
 //!   file into the [`crate::elixir_dbgi::ElixirDbgi`] this crate consumes.
 //! - `erly-spec` - owns the output [`crate::spec::SpecDb`] type and builds
 //!   the same shape from an Erlang module's abstract code.
 //! - `erly-erl-ast` - the shared typespec parser (`parse_function_type`,
 //!   `parse_type_expr`) that every type expression is routed through.
-//! - `erly-etf` - the [`erly_etf::Term`] values `erly-elixir-dbgi`
+//! - `erly-etf` - the [`erly_etf::Term`] values `crate::elixir_dbgi`
 //!   surfaces and that this crate inspects.
 //!
 //! ## Runtime stance and limitations

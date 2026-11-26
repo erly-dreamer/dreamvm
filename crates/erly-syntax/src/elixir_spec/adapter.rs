@@ -1,4 +1,4 @@
-//! Core adapter: `erly-elixir-dbgi` -> `crate::spec::SpecDb`.
+//! Core adapter: `crate::elixir_dbgi` -> `crate::spec::SpecDb`.
 //!
 //! Every type expression routes through `erly-erl-ast`'s existing
 //! parser (`parse_function_type` / `parse_type_expr`). No typespec
@@ -6,7 +6,7 @@
 //!
 //! ## Wire shapes (empirically confirmed)
 //!
-//! From `erly-elixir-dbgi`:
+//! From the decoded [`ElixirDbgi`]:
 //!
 //! - `Spec.spec` = the `Exprs` list from `{{Name,Arity}, Exprs}`:
 //!   a proper list of `{type,ANNO,fun|bounded_fun,...}` terms, each
@@ -39,11 +39,21 @@ use crate::elixir_spec::error::ElixirSpecError;
 /// `crate::spec::SpecDb` keyed by `FunctionRef` / `TypeRef` against the
 /// Elixir module's `ModuleRef` (derived from `dbgi.module`).
 ///
+/// When two entries share an identity (a hand-assembled `ElixirDbgi`;
+/// authentic Elixir metadata cannot produce one -- the compiler
+/// rejects duplicate type identities across `type` / `typep` /
+/// `opaque` before emitting translated declarations, and groups spec
+/// and callback overloads under one source signature), the later entry
+/// wins: the maps keep the last declaration, and the exported-type and
+/// optional-callback classifications are taken from the winning entry
+/// rather than accumulated, so a replacement can never leave a stale
+/// classification beside it.
+///
 /// Returns `Err(ElixirSpecError)` on any parse failure or unexpected
 /// shape. Never fabricates `any()`/`nil` for unrecognised forms.
 ///
 /// `SpecDb::optional_callbacks` is populated from `Callback.is_optional`
-/// as set by `erly-elixir-dbgi` via the `:optional_callbacks` attribute
+/// as set by the decoder via the `:optional_callbacks` attribute
 /// cross-reference.
 pub fn parse(dbgi: &ElixirDbgi) -> Result<SpecDb, ElixirSpecError> {
     let module = ModuleRef::from_atom(&dbgi.module);
@@ -52,6 +62,7 @@ pub fn parse(dbgi: &ElixirDbgi) -> Result<SpecDb, ElixirSpecError> {
     let mut types: BTreeMap<TypeRef, TypeDecl> = BTreeMap::new();
     let mut callbacks: BTreeMap<FunctionRef, SpecCallback> = BTreeMap::new();
     let mut exported_types: BTreeSet<TypeRef> = BTreeSet::new();
+    let mut optional_callbacks: BTreeSet<FunctionRef> = BTreeSet::new();
 
     for spec in &dbgi.specs {
         let (fref, spec_entry) = parse_spec(spec, &module)?;
@@ -60,18 +71,23 @@ pub fn parse(dbgi: &ElixirDbgi) -> Result<SpecDb, ElixirSpecError> {
 
     for type_def in &dbgi.types {
         let (type_ref, decl, is_exported) = parse_type_def(type_def, &module)?;
+        // The maps keep the last entry per identity, so the
+        // classification sets must follow the same winner: insert or
+        // remove per entry, never accumulate.
         if is_exported {
             exported_types.insert(type_ref.clone());
+        } else {
+            exported_types.remove(&type_ref);
         }
         types.insert(type_ref, decl);
     }
-
-    let mut optional_callbacks: BTreeSet<FunctionRef> = BTreeSet::new();
 
     for callback in &dbgi.callbacks {
         let (fref, cb_entry) = parse_callback(callback, &module)?;
         if callback.is_optional {
             optional_callbacks.insert(fref.clone());
+        } else {
+            optional_callbacks.remove(&fref);
         }
         callbacks.insert(fref, cb_entry);
     }
@@ -108,6 +124,20 @@ fn parse_spec(
         });
     }
     let arity = u8_arity(spec.arity, "spec")?;
+    // Each decoded fixed clause has a concrete parameter count, and
+    // authentic Elixir derives the header arity from those same
+    // parameters (`elixir_erl.erl` emits the outer arity and the
+    // clause product together). A clause whose count disagrees with
+    // the declared key arity would publish a function key that the
+    // clause bodies do not honour; fail loud instead.
+    for clause in &clauses {
+        if clause.args.len() != usize::from(arity) {
+            return Err(ElixirSpecError::UnexpectedShape {
+                reason: "spec clause parameter count does not match the declared arity",
+                payload: TermDescription::Integer(clause.args.len() as i64),
+            });
+        }
+    }
     let fref = FunctionRef::new(module.clone(), spec.name.clone(), arity);
     let entry = SpecSpec {
         function: fref.clone(),
@@ -133,7 +163,7 @@ fn parse_type_def(
         source: e,
     })?;
 
-    // erly-elixir-dbgi preserves the declaration-order var list from the
+    // The decoder preserves the declaration-order var list from the
     // absform `{Name, Body, [Vars]}` third element. Use it directly: it
     // carries phantom params and annotation-LHS vars verbatim and in
     // declaration order, matching the Erlang path's contract.
@@ -144,6 +174,19 @@ fn parse_type_def(
         TypeVisibility::Typep => TypeDeclKind::Type, // typep uses Kind::Type; exported_types controls visibility
         TypeVisibility::Opaque => TypeDeclKind::Opaque,
     };
+
+    // The key arity and the parameter vector are one declaration
+    // extent: the decoder derives `arity` from `vars.len()`, and the
+    // lowering registers bodies against the parameter count while
+    // callers index by the key. A hand-assembled `TypeDef` where the
+    // two disagree would install the body under one extent and have
+    // references resolve at the other; fail loud at the boundary.
+    if td.arity as usize != td.vars.len() {
+        return Err(ElixirSpecError::UnexpectedShape {
+            reason: "type declaration arity does not match its parameter list",
+            payload: TermDescription::Integer(i64::from(td.arity)),
+        });
+    }
 
     let arity = u8_arity(td.arity, "type")?;
     let type_ref = TypeRef::new(module.clone(), td.name.clone(), arity);
@@ -182,6 +225,18 @@ fn parse_callback(
         });
     }
     let arity = u8_arity(cb.arity, "callback")?;
+    // Same fixed-clause extent check as `parse_spec`: the key arity and
+    // every clause's parameter count are produced together by the
+    // outer Elixir compiler (macrocallbacks include the implicit
+    // caller parameter on both sides).
+    for clause in &clauses {
+        if clause.args.len() != usize::from(arity) {
+            return Err(ElixirSpecError::UnexpectedShape {
+                reason: "callback clause parameter count does not match the declared arity",
+                payload: TermDescription::Integer(clause.args.len() as i64),
+            });
+        }
+    }
     let fref = FunctionRef::new(module.clone(), cb.name.clone(), arity);
     let entry = SpecCallback {
         function: fref.clone(),
@@ -1053,6 +1108,161 @@ mod tests {
         assert!(
             db.optional_callbacks.is_empty(),
             "no optional callbacks expected"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Duplicate-identity replacement: classifications follow the winner
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn duplicate_type_replacement_updates_export_classification() {
+        // Same type identity twice: first exported (@type), then private
+        // (@typep). The winning (last) entry is not exported, so the
+        // exported-type set must be empty -- the positive insert from the
+        // replaced entry may not linger.
+        let body = term_integer_type(anno_int(1));
+        let first = dbgi_typedef("t", &[], TypeVisibility::Type, body.clone());
+        let second = TypeDef {
+            visibility: TypeVisibility::Typep,
+            ..dbgi_typedef("t", &[], TypeVisibility::Type, body)
+        };
+        let dbgi = minimal_dbgi("Elixir.MyMod", vec![]);
+        let dbgi = crate::elixir_dbgi::ElixirDbgi {
+            types: vec![first, second],
+            ..dbgi
+        };
+        let db = parse(&dbgi).expect("parse must succeed");
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
+        let type_ref = TypeRef::new(module, Atom::known("t"), 0);
+        assert!(
+            !db.exported_types.contains(&type_ref),
+            "a replaced exported type must not stay in exported_types, got {:?}",
+            db.exported_types
+        );
+        assert!(
+            db.types.contains_key(&type_ref),
+            "the winner stays registered"
+        );
+    }
+
+    #[test]
+    fn duplicate_type_replacement_gains_export_classification() {
+        // Reverse order: private first, exported last -- the winner must
+        // appear in exported_types.
+        let body = term_integer_type(anno_int(1));
+        let first = dbgi_typedef("t", &[], TypeVisibility::Typep, body.clone());
+        let second = dbgi_typedef("t", &[], TypeVisibility::Type, body);
+        let dbgi = crate::elixir_dbgi::ElixirDbgi {
+            types: vec![first, second],
+            ..minimal_dbgi("Elixir.MyMod", vec![])
+        };
+        let db = parse(&dbgi).expect("parse must succeed");
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
+        let type_ref = TypeRef::new(module, Atom::known("t"), 0);
+        assert!(
+            db.exported_types.contains(&type_ref),
+            "the winning exported entry must be classified, got {:?}",
+            db.exported_types
+        );
+    }
+
+    #[test]
+    fn duplicate_callback_replacement_updates_optional_classification() {
+        // Same callback identity twice: first optional, then required.
+        // optional_callbacks must reflect the winner (not optional).
+        let fun_term = term_fun_type(
+            anno_int(20),
+            vec![term_integer_type(anno_int(20))],
+            term_boolean_type(anno_int(20)),
+        );
+        let first =
+            dbgi_callback_optional("cb", 1, false, true, proper_list(vec![fun_term.clone()]));
+        let second = dbgi_callback_optional("cb", 1, false, false, proper_list(vec![fun_term]));
+        let dbgi = crate::elixir_dbgi::ElixirDbgi {
+            callbacks: vec![first, second],
+            ..minimal_dbgi("Elixir.MyMod", vec![])
+        };
+        let db = parse(&dbgi).expect("parse must succeed");
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
+        let fref = FunctionRef::new(module, Atom::known("cb"), 1);
+        assert!(
+            !db.optional_callbacks.contains(&fref),
+            "a replaced optional callback must not stay optional, got {:?}",
+            db.optional_callbacks
+        );
+        assert!(db.callbacks.contains_key(&fref));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Fixed-clause extent checks
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn spec_clause_arity_mismatch_is_error() {
+        // Key arity 1 but the clause has two parameters: authentic Elixir
+        // derives both from the same arguments, so this shape is malformed
+        // and must fail loud rather than publish a key its clause does not
+        // honour.
+        let fun_term = term_fun_type(
+            anno_int(1),
+            vec![term_integer_type(anno_int(1)), term_atom_type(anno_int(1))],
+            term_atom_type(anno_int(1)),
+        );
+        let spec = dbgi_spec("two_arg", 1, proper_list(vec![fun_term]));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
+        let result = parse_spec(&spec, &module);
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::UnexpectedShape {
+                    reason: "spec clause parameter count does not match the declared arity",
+                    ..
+                })
+            ),
+            "expected the clause-extent error, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn callback_clause_arity_mismatch_is_error() {
+        let fun_term = term_fun_type(anno_int(1), vec![], term_atom_type(anno_int(1)));
+        let cb = dbgi_callback("no_arg", 2, false, proper_list(vec![fun_term]));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyBehaviour"));
+        let result = parse_callback(&cb, &module);
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::UnexpectedShape {
+                    reason: "callback clause parameter count does not match the declared arity",
+                    ..
+                })
+            ),
+            "expected the clause-extent error, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn typedef_arity_extent_mismatch_is_error() {
+        // TypeDef declares arity 2 but carries one var: the decoder derives
+        // arity from vars.len(), so this hand-assembled split would install
+        // the body under one extent and resolve references at the other.
+        let body = term_integer_type(anno_int(1));
+        let td = TypeDef {
+            arity: 2,
+            ..dbgi_typedef("split", &["a"], TypeVisibility::Type, body)
+        };
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
+        let result = parse_type_def(&td, &module);
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::UnexpectedShape {
+                    reason: "type declaration arity does not match its parameter list",
+                    ..
+                })
+            ),
+            "expected the extent error, got {result:?}"
         );
     }
 }
