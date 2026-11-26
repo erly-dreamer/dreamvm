@@ -30,15 +30,25 @@
 //!
 //! # Precision boundary
 //!
-//! Two rules that are easy to get wrong:
+//! Four rules that are easy to get wrong:
 //!
 //! - `[T]` (proper list) is ALWAYS inhabited: `[]` inhabits it even when `T`
 //!   is ill-founded. `[T, ...]` (nonempty) requires at least one `T`, so it is
 //!   inhabited only when `T` is.
 //! - A map is inhabited unless it has at least one *required* (`:=`) entry
-//!   whose value type is uninhabited: a required key with an empty value type
-//!   cannot be filled. Optional (`=>`) entries never block inhabitation.
-//!
+//!   whose key or value type is uninhabited: a required entry needs a key
+//!   from the key type and a value from the value type, and either being
+//!   empty blocks the entry. Optional (`=>`) entries never block inhabitation.
+//! - A record is inhabited unless one of its explicit `#r{f :: T}` field
+//!   overrides narrows `f` to an uninhabited type: the override alone is a
+//!   local fact, independent of the (unindexed) rest of the record
+//!   declaration. `nonempty_improper_list(Content, Tail)` is likewise built
+//!   from its operands: an uninhabited content or terminus empties it.
+//! - A type reference naming the analysed module -- explicitly qualified
+//!   (`m:t()`) or not (`t()`) -- resolves against the module's own
+//!   declarations (`erl_lint` resolves a self-qualifier through the local
+//!   table). Only a genuinely foreign module qualifier is assumed inhabited.
+
 //! # Cycle-witness detail
 //!
 //! The return value reports the uninhabited `TypeRef`s only. The witnessing
@@ -48,7 +58,7 @@
 use std::collections::HashMap;
 
 use crate::erl_ast::{ListKind, MapEntryKind, TypeExpr};
-use erly_symbols::TypeRef;
+use erly_symbols::{Atom, ModuleRef, TypeRef};
 
 use crate::spec::types::SpecDb;
 
@@ -59,29 +69,33 @@ use crate::spec::types::SpecDb;
 /// explicitly-empty alias such as `-type t() :: none().` is also reported.
 ///
 /// The result is sorted for determinism. Only local declarations (those
-/// inside `db.types`) are considered; remote type references are assumed
-/// inhabited (single-module analysis cannot inspect foreign bodies).
+/// inside `db.types`) are considered; references to types owned by a
+/// *different* module are assumed inhabited (single-module analysis cannot
+/// inspect foreign bodies).
 pub fn ill_founded_types(db: &SpecDb) -> Vec<TypeRef> {
-    // Map from TypeRef to current inhabitance belief: `false` = unknown /
-    // not yet known inhabited, `true` = known inhabited.  We start all
-    // local types at `false` and iterate to a least fixpoint.
-    let mut inhabited: HashMap<(&str, u8), bool> = db
-        .types
-        .keys()
-        .map(|tr| ((tr.name().as_str(), tr.arity()), false))
-        .collect();
+    // Map from each declaration's full identity (module, name, arity) to
+    // its current inhabitance belief: `false` = not yet known inhabited,
+    // `true` = known inhabited. Keys keep module identity so caller-
+    // assembled declarations from different modules never alias each
+    // other through a shared name/arity.
+    let mut inhabited: HashMap<TypeRef, bool> =
+        db.types.keys().map(|tr| (tr.clone(), false)).collect();
 
-    // Iterate until stable.
+    // Iterate until stable. Each declaration resolves its references
+    // against its OWN module: unqualified names (and self-qualifiers)
+    // belong to the declaring module's declaration set, so a foreign row
+    // with the same name/arity never answers for it.
     loop {
         let mut changed = false;
         for (tr, decl) in &db.types {
-            let key = (tr.name().as_str(), tr.arity());
-            if inhabited[&key] {
+            if inhabited[tr] {
                 // Already known inhabited; nothing to do.
                 continue;
             }
-            if expr_inhabited(&decl.body, &inhabited) {
-                *inhabited.get_mut(&key).unwrap() = true;
+            let owner = tr.module();
+            let owner_atom = owner.to_atom().ok();
+            if expr_inhabited(&decl.body, owner, owner_atom.as_ref(), &inhabited) {
+                *inhabited.get_mut(tr).unwrap() = true;
                 changed = true;
             }
         }
@@ -94,7 +108,7 @@ pub fn ill_founded_types(db: &SpecDb) -> Vec<TypeRef> {
     let mut result: Vec<TypeRef> = db
         .types
         .keys()
-        .filter(|tr| !inhabited[&(tr.name().as_str(), tr.arity())])
+        .filter(|tr| !inhabited[tr])
         .cloned()
         .collect();
     result.sort();
@@ -103,10 +117,18 @@ pub fn ill_founded_types(db: &SpecDb) -> Vec<TypeRef> {
 
 /// Return `true` iff `expr` is inhabited under the current `known` map.
 ///
-/// `known` maps each local `(name, arity)` to whether it is currently believed
-/// inhabited. Types not in `known` are remote (or built-in aliases not
-/// declared locally) and are conservatively treated as inhabited.
-fn expr_inhabited(expr: &TypeExpr, known: &HashMap<(&str, u8), bool>) -> bool {
+/// `known` maps each local declaration's full [`TypeRef`] to whether it is
+/// currently believed inhabited. `owner` is the module of the declaration
+/// whose body is being analysed: an unqualified reference, or one
+/// explicitly qualified with the owner's own atom, resolves against
+/// `known`; any other module qualifier is foreign and conservatively
+/// inhabited.
+fn expr_inhabited(
+    expr: &TypeExpr,
+    owner: &ModuleRef,
+    owner_atom: Option<&Atom>,
+    known: &HashMap<TypeRef, bool>,
+) -> bool {
     match expr {
         // ------------------------------------------------------------------
         // Type variables: a parameter can always be instantiated to something
@@ -146,17 +168,21 @@ fn expr_inhabited(expr: &TypeExpr, known: &HashMap<(&str, u8), bool>) -> bool {
         // ------------------------------------------------------------------
         // Union: inhabited iff ANY variant is inhabited.
         // ------------------------------------------------------------------
-        TypeExpr::Union { variants, .. } => variants.iter().any(|v| expr_inhabited(v, known)),
+        TypeExpr::Union { variants, .. } => variants
+            .iter()
+            .any(|v| expr_inhabited(v, owner, owner_atom, known)),
 
         // ------------------------------------------------------------------
         // Annotated (`Name :: Type`): inhabited iff the body is.
         // ------------------------------------------------------------------
-        TypeExpr::Annotated { body, .. } => expr_inhabited(body, known),
+        TypeExpr::Annotated { body, .. } => expr_inhabited(body, owner, owner_atom, known),
 
         // ------------------------------------------------------------------
         // Tuple: inhabited iff ALL elements are inhabited.
         // ------------------------------------------------------------------
-        TypeExpr::Tuple { elements, .. } => elements.iter().all(|e| expr_inhabited(e, known)),
+        TypeExpr::Tuple { elements, .. } => elements
+            .iter()
+            .all(|e| expr_inhabited(e, owner, owner_atom, known)),
 
         // ------------------------------------------------------------------
         // List: depends on ListKind.
@@ -167,36 +193,46 @@ fn expr_inhabited(expr: &TypeExpr, known: &HashMap<(&str, u8), bool>) -> bool {
         // Nonempty list `[T, ...]`: needs at least one element of type `T`,
         // so inhabited iff `T` is.
         //
-        // Note: `maybe_improper_list` / `nonempty_improper_list` do NOT come
-        // through here -- `erly-erl-ast` routes them to `TypeExpr::Call`
-        // (preserving the tail type), so they hit the `Call` arm and resolve
-        // via `builtin_inhabited` -> inhabited. That is sound:
-        // `maybe_improper_list` includes the empty list (genuinely inhabited),
-        // and `nonempty_improper_list(none(), _)` is the only imprecise case --
-        // reported inhabited when it is not, a safe false-negative.
+        // Note: the improper-list builtins do NOT come through here --
+        // `erly-erl-ast` routes them to `TypeExpr::Call` (preserving the
+        // tail type), so they hit the `Call` arm.
+        // `maybe_improper_list` includes the empty list (genuinely
+        // inhabited); the two-arity `nonempty_improper_list` and
+        // `nonempty_maybe_improper_list` are checked by their operands in
+        // the `Call` arm.
         // ------------------------------------------------------------------
         TypeExpr::List {
             element, list_kind, ..
         } => match list_kind {
             ListKind::Proper => true,
-            ListKind::Nonempty => expr_inhabited(element, known),
+            ListKind::Nonempty => expr_inhabited(element, owner, owner_atom, known),
         },
 
         // ------------------------------------------------------------------
         // Map: inhabited unless a REQUIRED (`:=`) entry has an uninhabited
-        // value type (you cannot construct a value for that key).  Optional
-        // (`=>`) entries are skippable -- `#{}` always inhabits a map with
-        // only optional entries.
+        // key or value type. A required entry needs a key from the key type
+        // and a value from the value type, so an empty operand on either
+        // side blocks the entry. Optional (`=>`) entries are skippable --
+        // `#{}` always inhabits a map with only optional entries.
         // ------------------------------------------------------------------
-        TypeExpr::Map { entries, .. } => !entries
-            .iter()
-            .any(|e| e.kind == MapEntryKind::Exact && !expr_inhabited(&e.value, known)),
+        TypeExpr::Map { entries, .. } => !entries.iter().any(|e| {
+            e.kind == MapEntryKind::Exact
+                && (!expr_inhabited(&e.key, owner, owner_atom, known)
+                    || !expr_inhabited(&e.value, owner, owner_atom, known))
+        }),
 
         // ------------------------------------------------------------------
-        // Record: conservative -- record tuples always exist (the record
-        // type does not impose a recursive self-reference by construction).
+        // Record: conservatively inhabited apart from its explicit field
+        // overrides. The record declaration's other fields are not indexed
+        // here, but an override (`#r{f :: T}`) is a local fact: an
+        // uninhabited `T` leaves no possible value for `f`, hence none for
+        // the record.
         // ------------------------------------------------------------------
-        TypeExpr::Record { .. } => true,
+        TypeExpr::Record {
+            field_overrides, ..
+        } => field_overrides
+            .iter()
+            .all(|f| expr_inhabited(&f.value, owner, owner_atom, known)),
 
         // ------------------------------------------------------------------
         // Function type: inhabited (function values exist).
@@ -209,31 +245,50 @@ fn expr_inhabited(expr: &TypeExpr, known: &HashMap<(&str, u8), bool>) -> bool {
         TypeExpr::Call {
             module, name, args, ..
         } => {
-            match module {
-                Some(_) => {
-                    // Remote type: single-module analysis cannot inspect the
-                    // body.  Conservative: assume inhabited.
-                    true
-                }
-                None => {
-                    // Could be a builtin or a locally-declared type.
-                    let name_str = name.as_str();
-
-                    // Every key shares the SpecDb's single module, so name and
-                    // arity uniquely identify a local declaration.
-                    let local_match = u8::try_from(args.len())
-                        .ok()
-                        .and_then(|arity| known.get(&(name_str, arity)));
-
-                    if let Some(&inh) = local_match {
-                        // This call refers to a locally-declared type.
-                        inh
-                    } else {
-                        // Not a local type: must be a builtin (or an
-                        // out-of-scope remote that slipped through).
-                        builtin_inhabited(name_str)
+            // A reference naming the analysed module -- unqualified, or
+            // explicitly qualified with the owner's own atom (erl_lint
+            // resolves `m:t()` inside `m` through the local table) --
+            // resolves against the declaration set. Any other qualifier is
+            // a foreign body.
+            let arity = u8::try_from(args.len()).ok();
+            let local = arity.and_then(|arity| match module {
+                None => Some(erly_symbols::TypeRef::new(
+                    owner.clone(),
+                    name.clone(),
+                    arity,
+                )),
+                Some(atom) if owner_atom == Some(atom) => Some(erly_symbols::TypeRef::new(
+                    owner.clone(),
+                    name.clone(),
+                    arity,
+                )),
+                Some(_) => None,
+            });
+            match local.and_then(|tr| known.get(&tr)) {
+                Some(&inhabited) => inhabited,
+                // Not declared here: a qualified reference belongs to a
+                // foreign module we cannot inspect (conservatively
+                // inhabited); an unqualified name must be a builtin.
+                None => match module {
+                    Some(_) => true,
+                    None => {
+                        if matches!(
+                            name.as_str(),
+                            "nonempty_improper_list" | "nonempty_maybe_improper_list"
+                        ) && args.len() == 2
+                        {
+                            // Both map to a nonempty cons cell over their
+                            // operands (`erl_types.erl::from_form` ->
+                            // `t_cons(T1, T2)`, which is `?none` when
+                            // either operand is), so an uninhabited
+                            // content or terminus empties the type.
+                            args.iter()
+                                .all(|a| expr_inhabited(a, owner, owner_atom, known))
+                        } else {
+                            builtin_inhabited(name.as_str(), arity)
+                        }
                     }
-                }
+                },
             }
         }
     }
@@ -241,12 +296,19 @@ fn expr_inhabited(expr: &TypeExpr, known: &HashMap<(&str, u8), bool>) -> bool {
 
 /// Return `true` for builtins that are inhabited, `false` for empty types.
 ///
-/// OTP recognises exactly two empty-type builtins: `none` and `no_return`
-/// (both appear in `erl_internal:is_type/2`). Unknown names (future OTP
-/// builtins, third-party type aliases not declared locally) are
-/// conservatively treated as inhabited.
-fn builtin_inhabited(name: &str) -> bool {
-    !matches!(name, "none" | "no_return")
+/// OTP recognises exactly two empty-type builtins: `none` and `no_return`,
+/// both at arity zero (`erl_internal:is_type/2`). Any other identity --
+/// unknown names, or either name at a nonzero arity -- is conservatively
+/// treated as inhabited.
+fn builtin_inhabited(name: &str, arity: Option<u8>) -> bool {
+    match (name, arity) {
+        // OTP's empty-type builtins exist only at arity zero
+        // (`erl_internal:is_type/2`); `none/1` is not that builtin.
+        ("none" | "no_return", Some(0)) => false,
+        // Any other identity -- unknown names, or either name at a
+        // nonzero arity -- is conservatively inhabited.
+        _ => true,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -256,8 +318,8 @@ fn builtin_inhabited(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::erl_ast::{Anno, MapTypeEntry};
-    use erly_symbols::{Atom, ModuleRef};
+    use crate::erl_ast::{Anno, MapTypeEntry, TypeRecordName};
+    use erly_symbols::{Atom, ModuleRef, TypeRef};
 
     use crate::spec::types::{SpecDb, TypeDecl, TypeDeclKind};
 
@@ -603,6 +665,374 @@ mod tests {
             ill_founded_types(&db),
             vec![],
             "never is not an OTP empty-type builtin; must not be flagged"
+        );
+    }
+    // ------------------------------------------------------------------
+    // Required map entries check both operands
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn map_with_required_entry_of_empty_key_type_is_ill_founded() {
+        // -type t() :: t().
+        // -type m() :: #{none() := integer()}.
+        // A required entry needs a key from the key type; none() has none.
+        let body_t = local_call("t", 0);
+        let body_m = TypeExpr::Map {
+            entries: vec![MapTypeEntry {
+                kind: MapEntryKind::Exact,
+                key: builtin("none"),
+                value: builtin("integer"),
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("t"), body_t), (tref("m"), body_m)]);
+        let result = ill_founded_types(&db);
+        assert!(result.contains(&tref("t")), "t must be flagged");
+        assert!(
+            result.contains(&tref("m")),
+            "m must be flagged (no key can inhabit none())"
+        );
+    }
+
+    #[test]
+    fn map_with_optional_entry_of_empty_key_type_is_well_founded() {
+        // #{none() => integer()} is skippable: #{} inhabits it.
+        let body_m = TypeExpr::Map {
+            entries: vec![MapTypeEntry {
+                kind: MapEntryKind::Assoc,
+                key: builtin("none"),
+                value: builtin("integer"),
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("m"), body_m)]);
+        assert_eq!(ill_founded_types(&db), vec![]);
+    }
+
+    // ------------------------------------------------------------------
+    // Record field overrides are checked locally
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn record_with_override_of_empty_field_type_is_ill_founded() {
+        // -type t() :: t().
+        // -type r() :: #rec{f :: t()}.
+        // The override alone proves no #rec value can exist.
+        let body_t = local_call("t", 0);
+        let body_r = TypeExpr::Record {
+            name: TypeRecordName::local(Atom::known("rec")),
+            field_overrides: vec![MapTypeEntry {
+                kind: MapEntryKind::Assoc,
+                key: TypeExpr::Atom {
+                    value: Atom::known("f"),
+                    anno: Anno::default(),
+                },
+                value: local_call("t", 0),
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("t"), body_t), (tref("r"), body_r)]);
+        let result = ill_founded_types(&db);
+        assert!(result.contains(&tref("t")), "t must be flagged");
+        assert!(
+            result.contains(&tref("r")),
+            "r must be flagged (its override narrows f to t())"
+        );
+    }
+
+    #[test]
+    fn record_with_inhabited_overrides_is_well_founded() {
+        let body_r = TypeExpr::Record {
+            name: TypeRecordName::local(Atom::known("rec")),
+            field_overrides: vec![MapTypeEntry {
+                kind: MapEntryKind::Assoc,
+                key: TypeExpr::Atom {
+                    value: Atom::known("f"),
+                    anno: Anno::default(),
+                },
+                value: builtin("integer"),
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("r"), body_r)]);
+        assert_eq!(ill_founded_types(&db), vec![]);
+    }
+
+    // ------------------------------------------------------------------
+    // nonempty_improper_list checks content and terminus
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn nonempty_improper_list_checks_both_operands() {
+        let improper = |content: TypeExpr, tail: TypeExpr| TypeExpr::Call {
+            module: None,
+            name: Atom::known("nonempty_improper_list"),
+            args: vec![content, tail],
+            anno: Anno::default(),
+        };
+        let body_t = local_call("t", 0);
+        let bad_content = db_with_types(vec![
+            (tref("t"), body_t),
+            (
+                tref("bad"),
+                improper(local_call("t", 0), builtin("integer")),
+            ),
+        ]);
+        let result = ill_founded_types(&bad_content);
+        assert!(
+            result.contains(&tref("bad")),
+            "an empty content empties the improper list"
+        );
+
+        let body_u = local_call("u", 0);
+        let bad_tail = db_with_types(vec![
+            (tref("u"), body_u),
+            (
+                tref("bad"),
+                improper(builtin("integer"), local_call("u", 0)),
+            ),
+        ]);
+        let result = ill_founded_types(&bad_tail);
+        assert!(
+            result.contains(&tref("bad")),
+            "an empty terminus empties the improper list"
+        );
+
+        let good = db_with_types(vec![(
+            tref("good"),
+            improper(builtin("integer"), builtin("atom")),
+        )]);
+        assert_eq!(ill_founded_types(&good), vec![]);
+    }
+
+    // ------------------------------------------------------------------
+    // Same-module qualified references resolve locally
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn qualified_same_module_reference_stays_in_the_fixed_point() {
+        // -type t() :: m:t().   inside module m: still a bare self-cycle.
+        let body = TypeExpr::Call {
+            module: Some(Atom::known("m")),
+            name: Atom::known("t"),
+            args: Vec::new(),
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("t"), body)]);
+        assert_eq!(
+            ill_founded_types(&db),
+            vec![tref("t")],
+            "an explicit self-qualifier must not supply a spurious base case"
+        );
+    }
+
+    #[test]
+    fn qualified_foreign_reference_is_still_conservatively_inhabited() {
+        let body = remote_call("other_mod", "thing");
+        let db = db_with_types(vec![(tref("t"), body)]);
+        assert_eq!(ill_founded_types(&db), vec![]);
+    }
+
+    #[test]
+    fn caller_assembled_modules_do_not_alias_by_name_and_arity() {
+        // Two declarations share the name/arity but not the module: each
+        // resolves against its own owner, so marking the inhabited foreign
+        // row true must not absorb the uninhabited local row.
+        let other = ModuleRef::Erlang(Atom::known("other"));
+        let other_t = TypeRef::new(other.clone(), Atom::known("t"), 0);
+        let mut types = std::collections::BTreeMap::new();
+        for (tr, body) in [
+            (tref("t"), builtin("none")),
+            (
+                other_t.clone(),
+                TypeExpr::Atom {
+                    value: Atom::known("inhabited"),
+                    anno: Anno::default(),
+                },
+            ),
+        ] {
+            types.insert(
+                tr.clone(),
+                TypeDecl {
+                    kind: TypeDeclKind::Type,
+                    type_ref: tr,
+                    params: Vec::new(),
+                    body,
+                    anno: Anno::default(),
+                },
+            );
+        }
+        let db = SpecDb {
+            module: module(),
+            specs: std::collections::BTreeMap::new(),
+            types,
+            callbacks: std::collections::BTreeMap::new(),
+            optional_callbacks: std::collections::BTreeSet::new(),
+            exported_types: std::collections::BTreeSet::new(),
+        };
+        let result = ill_founded_types(&db);
+        assert_eq!(
+            result,
+            vec![tref("t")],
+            "only the local uninhabited row is flagged; the foreign row keeps its own belief"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Empty builtins only exist at arity zero
+    // ------------------------------------------------------------------
+
+    /// `nonempty_maybe_improper_list/2` maps to the same `t_cons`
+    /// construction as `nonempty_improper_list/2` (`erl_types.erl`), so
+    /// an uninhabited content or terminus empties it too. The zero-arity
+    /// form has unconstrained components and stays inhabited.
+    #[test]
+    fn nonempty_maybe_improper_list_checks_both_operands() {
+        let improper = |content: TypeExpr, tail: TypeExpr| TypeExpr::Call {
+            module: None,
+            name: Atom::known("nonempty_maybe_improper_list"),
+            args: vec![content, tail],
+            anno: Anno::default(),
+        };
+        let body_t = local_call("t", 0);
+        let bad_content = db_with_types(vec![
+            (tref("t"), body_t),
+            (
+                tref("bad"),
+                improper(local_call("t", 0), builtin("integer")),
+            ),
+        ]);
+        let result = ill_founded_types(&bad_content);
+        assert!(
+            result.contains(&tref("bad")),
+            "an empty content empties nonempty_maybe_improper_list/2"
+        );
+
+        let body_u = local_call("u", 0);
+        let bad_tail = db_with_types(vec![
+            (tref("u"), body_u),
+            (
+                tref("bad"),
+                improper(builtin("integer"), local_call("u", 0)),
+            ),
+        ]);
+        let result = ill_founded_types(&bad_tail);
+        assert!(
+            result.contains(&tref("bad")),
+            "an empty terminus empties nonempty_maybe_improper_list/2"
+        );
+
+        let good = db_with_types(vec![(
+            tref("good"),
+            improper(builtin("integer"), builtin("atom")),
+        )]);
+        assert_eq!(ill_founded_types(&good), vec![]);
+
+        // The zero-arity builtin has unconstrained components (OTP lowers
+        // it to t_cons(any(), any())), so it is inhabited.
+        let zero_arity = db_with_types(vec![(
+            tref("good"),
+            TypeExpr::Call {
+                module: None,
+                name: Atom::known("nonempty_maybe_improper_list"),
+                args: Vec::new(),
+                anno: Anno::default(),
+            },
+        )]);
+        assert_eq!(ill_founded_types(&zero_arity), vec![]);
+    }
+
+    /// A caller-assembled declaration owned by a different module
+    /// resolves its references against ITS OWN owner, not the database's
+    /// module: an unqualified `t()` and a self-qualified `other:t()` in
+    /// an `other`-owned row must stay flagged even when the `m`-owned
+    /// row of the same name/arity is inhabited.
+    #[test]
+    fn a_foreign_declaration_resolves_against_its_own_module() {
+        let other = ModuleRef::Erlang(Atom::known("other"));
+        let other_t = TypeRef::new(other.clone(), Atom::known("t"), 0);
+        let other_u = TypeRef::new(other.clone(), Atom::known("u"), 0);
+
+        let mut types = std::collections::BTreeMap::new();
+        for (tr, body) in [
+            (
+                tref("t"),
+                TypeExpr::Atom {
+                    value: Atom::known("ok"),
+                    anno: Anno::default(),
+                },
+            ),
+            // (other, t, 0) :: t() -- unqualified self-cycle.
+            (other_t.clone(), local_call("t", 0)),
+            // (other, u, 0) :: other:u() -- qualified self-cycle.
+            (
+                other_u.clone(),
+                TypeExpr::Call {
+                    module: Some(Atom::known("other")),
+                    name: Atom::known("u"),
+                    args: Vec::new(),
+                    anno: Anno::default(),
+                },
+            ),
+        ] {
+            types.insert(
+                tr.clone(),
+                TypeDecl {
+                    kind: TypeDeclKind::Type,
+                    type_ref: tr,
+                    params: Vec::new(),
+                    body,
+                    anno: Anno::default(),
+                },
+            );
+        }
+        let db = SpecDb {
+            module: module(),
+            specs: std::collections::BTreeMap::new(),
+            types,
+            callbacks: std::collections::BTreeMap::new(),
+            optional_callbacks: std::collections::BTreeSet::new(),
+            exported_types: std::collections::BTreeSet::new(),
+        };
+
+        let result = ill_founded_types(&db);
+        assert!(
+            result.contains(&other_t),
+            "the other-owned t() self-cycle must be flagged: {result:?}"
+        );
+        assert!(
+            result.contains(&other_u),
+            "the other-owned other:u() self-cycle must be flagged: {result:?}"
+        );
+        assert!(
+            !result.contains(&tref("t")),
+            "the inhabited m-owned row must stay well-founded: {result:?}"
+        );
+    }
+
+    #[test]
+    fn none_at_nonzero_arity_is_an_unknown_identity_not_empty() {
+        // -type t() :: none(1).
+        // `none` is an OTP builtin only at arity zero; at a nonzero arity
+        // the identity is unknown and conservatively inhabited.
+        let body = TypeExpr::Call {
+            module: None,
+            name: Atom::known("none"),
+            args: vec![TypeExpr::Var {
+                name: Atom::known("_"),
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        };
+        let db = db_with_types(vec![(tref("t"), body)]);
+        assert_eq!(
+            ill_founded_types(&db),
+            vec![],
+            "none/1 is not an OTP empty-type builtin; must not be flagged"
         );
     }
 }
