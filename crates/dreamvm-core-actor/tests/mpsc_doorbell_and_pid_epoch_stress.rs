@@ -601,9 +601,11 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
     assert_eq!(probe.pending_bytes(), 0);
     assert_eq!(probe.connected_owner, owner_pid.0);
 
-    let sync_probe = table.port_command_sync_probe(port, b"fast", 0);
-    assert_eq!(sync_probe.code(), 0);
-    assert_eq!(sync_probe.written(), 4);
+    let fast_cmd = table
+        .port_command(port, owner_pid, Some(b"fast"), 0, 0, &host)
+        .unwrap();
+    assert_eq!(fast_cmd, PortCmdResult::SyncOk);
+    assert_eq!(table.port_info(port).unwrap().pending_output_bytes, 0);
 
     for p in extra_ports {
         table.close_port(p, atoms.normal, &host).unwrap();
@@ -1921,10 +1923,8 @@ fn an_owner_message_close_keeps_a_flushing_driver_until_its_queue_empties() {
         .expect("owner closes its port");
 
     // The port stops taking work but stays listed while its driver writes out;
-    // the driver itself is not stopped yet and the ack still reaches the owner.
-    // OTP sends the ack only at the flush's end (io.c `erts_port_terminate`);
-    // DREAM sends it when the close starts, which the parity-gaps register
-    // records. This pins DREAM's current timing, not OTP's.
+    // the driver itself is not stopped yet and `{Port, closed}` waits until
+    // `finish_close` retires this generation (`io.c:3528-3538`).
     let info = table
         .port_info(port)
         .expect("a closing port answers port_info");
@@ -1932,9 +1932,9 @@ fn an_owner_message_close_keeps_a_flushing_driver_until_its_queue_empties() {
     assert_eq!(info.connected_owner, owner_pid);
     assert!(!sim.closed.load(Ordering::Acquire), "driver still flushing");
 
-    let events = host.take_events();
+    let events_while_flushing = host.take_events();
     assert!(
-        events.iter().any(|e| matches!(
+        !events_while_flushing.iter().any(|e| matches!(
             e,
             LocalPortEvent::PortStatus {
                 target_pid,
@@ -1942,13 +1942,27 @@ fn an_owner_message_close_keeps_a_flushing_driver_until_its_queue_empties() {
                 status_atom,
             } if *target_pid == owner_pid && *port_word == port && *status_atom == atoms.closed
         )),
-        "the owner receives the closed status while the flush is under way (see the parity-gaps register): {events:?}"
+        "closed status must wait until pending output finishes draining: {events_while_flushing:?}"
     );
 
-    // The driver's queue empties: the port stops and the slot is freed.
-    table.finish_close(port);
+    // The driver's queue empties: the port stops, the slot is freed, and now
+    // `{Port, closed}` is delivered to the owner.
+    table.finish_close(port, &host);
     assert!(sim.closed.load(Ordering::Acquire), "driver stopped");
     assert!(table.port_info(port).is_none());
+
+    let events_after_finish = host.take_events();
+    assert!(
+        events_after_finish.iter().any(|e| matches!(
+            e,
+            LocalPortEvent::PortStatus {
+                target_pid,
+                port_word,
+                status_atom,
+            } if *target_pid == owner_pid && *port_word == port && *status_atom == atoms.closed
+        )),
+        "the owner must receive the closed status once finish_close retires the port: {events_after_finish:?}"
+    );
 
     dir.release_pid(owner_pid);
 }

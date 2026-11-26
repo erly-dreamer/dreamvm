@@ -35,6 +35,7 @@ Use this page for two purposes:
 | Default `inet_backend` | Classic `inet` port driver (`tcp_inet` / `udp_inet`) unless overridden | `{kernel, inet_backend} = socket` (`prim_socket`), with `inet` driver retained when explicitly requested | Standard `gen_tcp` / `gen_udp` / `ssl` APIs match; explicit `{inet_backend, inet}` remains supported |
 | `prim_file:file_desc_to_ref/2` and `socket:open/2` (`dup => false`) | Adopts the caller's raw descriptor integer directly | Duplicates the descriptor via `fcntl(F_DUPFD_CLOEXEC, 0)` into a fresh `OwnedFd` sharing the open file description | `-configfd` reads and socket I/O match; `prim_file:get_handle/1` and `socket:getopt(S, {otp, fd})` report the duplicate fd, DREAM's handle stays valid until closed, `socket:open/2` checks `domain`/`type` option fallbacks before surfacing `ebadf` on invalid `Fd` (while returning non-`ebadf` duplication errors immediately) |
 | Headless `io:setopts/2` malformed requests | An improper or non-list `{setopts, Opts}` request crashes the non-tty `group` server (`standard_error` answers `{error, {request, {setopts, Opts}}}` on non-list and crashes on improper list) | The headless `user` server answers `{error, enotsup}` (and `standard_error` answers `{error, {request, {setopts, Opts}}}` on non-list or `{error, enotsup}` on improper list) and keeps serving | Per-device keys, shorthand expansions, value domains, duplicate-option precedence (`user` first-wins, `standard_error` last-wins), `standard_error` `{onlcr, true}` newline translation, atomic all-or-nothing validation, and every `ok`/`{error, enotsup}` reply match pinned OTP; only malformed non-list/improper-list requests degrade cleanly instead of crashing the server |
+| `open_port({fd, In, Out}, Opts)` | Sets or uses host descriptor flags directly on inherited streams | Preserves host `O_NONBLOCK` flags; admits already-`O_NONBLOCK` fds, sockets (`MSG_DONTWAIT`), regular files, and Linux `/proc/self/fd/<N>` private nonblocking reopens | Standard pipes, files, sockets, and PTY slaves work without mutating host flags; wrong-direction fds fail with `ebadf` and unsupported blocking streams (such as a blocking `/dev/ptmx` master fd) are rejected at admission with `einval` |
 
 ## Detailed behavioral contracts and audit boundaries
 
@@ -236,6 +237,17 @@ apply strict scrutiny here.
   caller's original descriptor leaves DREAM's handle open until it is closed.
   For `socket:open(Fd, #{dup => false})`, `socket:info/1` still reports
   `ctype => fromfd` (distinct from `ctype => {fromfd, Fd}` when `dup => true`).
+- **Inherited `{fd, In, Out}` ports (`open_port({fd, In, Out}, Opts)`):**
+  DREAM never mutates `O_NONBLOCK` on an inherited host open file description.
+  At `open_port({fd, ...})` admission, DREAM admits an inherited stream only
+  when the port worker can perform genuinely nonblocking I/O without changing
+  host flags: already-`O_NONBLOCK` descriptors, sockets (via `MSG_DONTWAIT`),
+  regular files, or Linux `/proc/self/fd/<N>` private nonblocking reopens for
+  pipes, FIFOs, and non-`/dev/ptmx` character devices (checking
+  `fcntl(F_GETFL) & O_ACCMODE` first so wrong-direction descriptors fail with
+  `ebadf`). Unsupported blocking streams (such as a blocking `/dev/ptmx` master
+  descriptor without `O_NONBLOCK`) are rejected at admission with `einval`
+  rather than falling back to blocking reads or writes.
 - **Networking backend and `inet:getstat/1,2`:** DREAM defaults
   `{kernel, inet_backend}` to `socket` (`prim_socket`) and retains classic
   `tcp_inet` / `udp_inet` port drivers when `{inet_backend, inet}` is requested

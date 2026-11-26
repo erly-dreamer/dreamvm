@@ -366,6 +366,10 @@ impl IoTrapHost for TraceCollector<'_> {
         self.inner
             .deliver_port_data(target_pid, port_word, format, data);
     }
+    fn deliver_port_message(&self, target_pid: RawWord, port_word: RawWord, payload: DetachedTerm) {
+        self.inner
+            .deliver_port_message(target_pid, port_word, payload);
+    }
     fn deliver_port_down(
         &self,
         watcher_pid: RawWord,

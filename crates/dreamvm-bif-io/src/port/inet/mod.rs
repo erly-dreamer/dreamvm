@@ -1441,7 +1441,7 @@ impl InetPort {
             host.table.set_port_busy(port, false, host.trap.as_ref());
         }
         if cx.finish_close {
-            host.table.finish_close(port);
+            host.table.finish_close(port, host.trap.as_ref());
         }
         if let Some(exit) = cx.exit {
             if exit.unlink_owner && owner.as_pid().is_some() {

@@ -27,7 +27,7 @@ use dreamvm_core_actor::io_port_driver::{
     ActiveMode, DEFAULT_HIGH_WATERMARK, DEFAULT_LOW_WATERMARK, DeferredIoTrapHost,
     DirectoryIoTrapHost, IoTrapHost, PortAtomIds, PortCmdResult, PortConfig as CoreActorPortConfig,
     PortDriver, PortDriverKind, PortError, PortInfo, PortNotice, PortPacketFormat, PortProbeResult,
-    PortSyncProbeResult, PortTable, SyncWriteOutcome, deliver_port_notices,
+    PortTable, SyncWriteOutcome, deliver_port_notices,
 };
 use dreamvm_core_actor::kernel::{
     DetachedTerm, PidSlotDirectory, ProcessSlab, SignalEnvelope, SlabCustody,
@@ -627,22 +627,390 @@ impl CorePortFramer {
 // `#![forbid(unsafe_code)]` Nonblocking OS Spawn `PortDriver`
 // ============================================================================
 
+struct AsyncFdWriteState {
+    pending: Option<Vec<u8>>,
+    writing: bool,
+    pumping: bool,
+    want_wake: bool,
+    flushing: bool,
+    closed: bool,
+    io_failed: Option<u32>,
+}
+
+/// Nonblocking single-slot writer for inherited standard-stream descriptors
+/// (`{fd, _, 1|2}`). Avoids setting `O_NONBLOCK` on the embedding host's shared
+/// `stdout`/`stderr` open file description while delegating queueing and
+/// watermark backpressure to [`PortTable`].
+struct AsyncFdWriter {
+    state: Mutex<AsyncFdWriteState>,
+    cv: std::sync::Condvar,
+    #[cfg(unix)]
+    cancel_tx: Mutex<Option<std::os::fd::OwnedFd>>,
+}
+
+impl AsyncFdWriter {
+    fn new(#[cfg(unix)] cancel_tx: Option<std::os::fd::OwnedFd>) -> Self {
+        Self {
+            state: Mutex::new(AsyncFdWriteState {
+                pending: None,
+                writing: false,
+                pumping: false,
+                want_wake: false,
+                flushing: false,
+                closed: false,
+                io_failed: None,
+            }),
+            cv: std::sync::Condvar::new(),
+            #[cfg(unix)]
+            cancel_tx: Mutex::new(cancel_tx),
+        }
+    }
+
+    fn try_enqueue(&self, data: &[u8]) -> SyncWriteOutcome {
+        let mut st = lock_poisoned(&self.state);
+        if st.closed {
+            return SyncWriteOutcome::Closed(0);
+        }
+        if let Some(reason) = st.io_failed {
+            return SyncWriteOutcome::Closed(reason);
+        }
+        if st.writing || st.pending.is_some() {
+            st.want_wake = true;
+            return SyncWriteOutcome::WouldBlock;
+        }
+        if data.is_empty() {
+            return SyncWriteOutcome::Completed;
+        }
+        st.pending = Some(data.to_vec());
+        self.cv.notify_one();
+        SyncWriteOutcome::Completed
+    }
+
+    fn begin_flush(&self) -> bool {
+        let mut st = lock_poisoned(&self.state);
+        if st.closed || st.io_failed.is_some() {
+            return false;
+        }
+        if st.writing || st.pending.is_some() || st.pumping || st.want_wake {
+            st.flushing = true;
+            st.want_wake = true;
+            self.cv.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close(&self) {
+        {
+            let mut st = lock_poisoned(&self.state);
+            st.closed = true;
+            st.pending = None;
+            self.cv.notify_one();
+        }
+        #[cfg(unix)]
+        if let Some(tx) = lock_poisoned(&self.cancel_tx).take() {
+            let _ = rustix::io::write(&tx, &[1]);
+            drop(tx);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_writable_or_cancelled(
+    file: &std::fs::File,
+    cancel_rx: Option<&std::os::fd::OwnedFd>,
+    writer: &AsyncFdWriter,
+) -> bool {
+    use rustix::event::{PollFd, PollFlags, poll};
+    loop {
+        if lock_poisoned(&writer.state).closed {
+            return false;
+        }
+        if let Some(cancel) = cancel_rx {
+            let mut fds = [
+                PollFd::new(file, PollFlags::OUT),
+                PollFd::new(cancel, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Ok(_) => {
+                    if !fds[1].revents().is_empty() || lock_poisoned(&writer.state).closed {
+                        return false;
+                    }
+                    if !fds[0].revents().is_empty() {
+                        return true;
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return true,
+            }
+        } else {
+            let mut fds = [PollFd::new(file, PollFlags::OUT)];
+            match poll(&mut fds, None) {
+                Ok(_) if !fds[0].revents().is_empty() => return true,
+                Ok(_) => continue,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return true,
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_writable_or_cancelled(_file: &std::fs::File, writer: &AsyncFdWriter) -> bool {
+    if lock_poisoned(&writer.state).closed {
+        return false;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    !lock_poisoned(&writer.state).closed
+}
+
+/// Nonblocking I/O strategy chosen once at `open_port({fd, ...})` admission
+/// without mutating `O_NONBLOCK` on an inherited host open file description.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InheritedIoMode {
+    /// Descriptor is already `O_NONBLOCK`, a private `/proc/self/fd/<N>`
+    /// `O_NONBLOCK` reopen, a regular file, or a broken anonymous pipe whose
+    /// writes fail immediately with `EPIPE`.
+    DirectNonblocking,
+    /// Socket descriptor using per-call `MSG_DONTWAIT` (and `MSG_NOSIGNAL` on
+    /// writes) without setting `O_NONBLOCK` on the shared open file description.
+    SocketDontWait,
+}
+
+/// Writes `chunk` completely without blocking in the kernel on immediate close
+/// or mutating `O_NONBLOCK` on the caller's inherited open file description.
+/// Polls `(fd POLLOUT, cancel_rx POLLIN)` before each nonblocking write attempt
+/// using the strategy chosen at admission. Returns `Ok(true)` on full
+/// completion and `Ok(false)` when immediate close cancels the wait.
+fn write_chunk_cancellable(
+    file: &mut std::fs::File,
+    chunk: &[u8],
+    #[cfg(unix)] cancel_rx: Option<&std::os::fd::OwnedFd>,
+    #[cfg(unix)] mode: InheritedIoMode,
+    writer: &AsyncFdWriter,
+) -> std::io::Result<bool> {
+    let mut offset = 0usize;
+    while offset < chunk.len() {
+        #[cfg(unix)]
+        if !wait_writable_or_cancelled(file, cancel_rx, writer) {
+            return Ok(false);
+        }
+        #[cfg(not(unix))]
+        if lock_poisoned(&writer.state).closed {
+            return Ok(false);
+        }
+
+        #[cfg(unix)]
+        match mode {
+            InheritedIoMode::SocketDontWait => {
+                use rustix::io::Errno;
+                use rustix::net::SendFlags;
+                match rustix::net::send(
+                    &*file,
+                    &chunk[offset..],
+                    SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+                ) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            ErrorKind::WriteZero,
+                            "failed to write whole buffer",
+                        ));
+                    }
+                    Ok(n) => {
+                        offset = offset.saturating_add(n);
+                    }
+                    Err(e) if e == Errno::AGAIN || e == Errno::WOULDBLOCK || e == Errno::INTR => {
+                        continue;
+                    }
+                    Err(e) => return Err(std::io::Error::from(e)),
+                }
+            }
+            InheritedIoMode::DirectNonblocking => match file.write(&chunk[offset..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::WriteZero,
+                        "failed to write whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    offset = offset.saturating_add(n);
+                }
+                Err(err)
+                    if err.kind() == ErrorKind::Interrupted
+                        || err.kind() == ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            },
+        }
+
+        #[cfg(not(unix))]
+        match file.write(&chunk[offset..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => {
+                offset = offset.saturating_add(n);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                if !wait_writable_or_cancelled(file, writer) {
+                    return Ok(false);
+                }
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
+fn io_error_to_errno_atom(err: &std::io::Error, atoms: &AtomTable, fallback: u32) -> u32 {
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error()
+        && let Some(name) = crate::errno::errno_name(code)
+    {
+        return atoms.intern(name);
+    }
+    let _ = (err, atoms);
+    fallback
+}
+
+fn run_async_fd_writer(
+    mut file: std::fs::File,
+    #[cfg(unix)] cancel_rx: Option<std::os::fd::OwnedFd>,
+    #[cfg(unix)] mode: InheritedIoMode,
+    writer: Arc<AsyncFdWriter>,
+    driver: Arc<OsSpawnPortDriver>,
+) {
+    loop {
+        let chunk = {
+            let mut st = lock_poisoned(&writer.state);
+            while st.pending.is_none() && !st.closed {
+                st = writer
+                    .cv
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            let Some(chunk) = st.pending.take() else {
+                return;
+            };
+            st.writing = true;
+            chunk
+        };
+        match write_chunk_cancellable(
+            &mut file,
+            &chunk,
+            #[cfg(unix)]
+            cancel_rx.as_ref(),
+            #[cfg(unix)]
+            mode,
+            &writer,
+        ) {
+            Ok(false) => {
+                lock_poisoned(&writer.state).writing = false;
+                return;
+            }
+            Ok(true) => {
+                let should_pump = {
+                    let mut st = lock_poisoned(&writer.state);
+                    st.writing = false;
+                    let pump = !st.closed && (std::mem::take(&mut st.want_wake) || st.flushing);
+                    if pump {
+                        st.pumping = true;
+                    }
+                    pump
+                };
+                if should_pump {
+                    if let Some(drain) = driver.drain.get()
+                        && let (Some(table), Some(host)) =
+                            (drain.table.upgrade(), drain.host.upgrade())
+                    {
+                        let _ = table.on_io_writable(drain.port, host.as_ref());
+                    }
+                    let finish_now = {
+                        let mut st = lock_poisoned(&writer.state);
+                        st.pumping = false;
+                        st.flushing && !st.closed && st.pending.is_none()
+                    };
+                    if finish_now {
+                        if let Some(drain) = driver.drain.get()
+                            && let (Some(table), Some(host)) =
+                                (drain.table.upgrade(), drain.host.upgrade())
+                        {
+                            table.finish_close(drain.port, host.as_ref());
+                            if let Some(metas) = drain.metas.upgrade() {
+                                retire_meta_in(&table, &metas, drain.port);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                let reason_atom = driver.drain.get().map_or(0, |drain| {
+                    io_error_to_errno_atom(&err, &drain.atom_table, drain.closed_atom)
+                });
+                let (was_closed, was_flushing) = {
+                    let mut st = lock_poisoned(&writer.state);
+                    st.writing = false;
+                    st.io_failed = Some(reason_atom);
+                    (st.closed, st.flushing)
+                };
+                if !was_closed
+                    && let Some(drain) = driver.drain.get()
+                    && let (Some(table), Some(host)) = (drain.table.upgrade(), drain.host.upgrade())
+                {
+                    if was_flushing {
+                        table.finish_close(drain.port, host.as_ref());
+                    } else {
+                        let reason = DetachedTerm::immediate(RawWord::atom(reason_atom));
+                        let _ = table.close_port_now(drain.port, &reason, host.as_ref());
+                    }
+                    if let Some(metas) = drain.metas.upgrade() {
+                        retire_meta_in(&table, &metas, drain.port);
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
 /// Synchronous nonblocking OS child-process [`PortDriver`] (`#![forbid(unsafe_code)]`).
 pub struct OsSpawnPortDriver {
     driver_name: &'static str,
     os_pid: AtomicU32,
     closed: AtomicBool,
+    /// Set as soon as input reading is cancelled (either when flushing close begins
+    /// on a duplex fd port or on immediate close) so the reader loop exits cleanly
+    /// without racing with `PortTable` metadata retention.
+    reader_cancelled: AtomicBool,
     writable: bool,
     ebadf_atom: u32,
     /// Shared with a running [`WriteDrain`] thread while it waits for the pipe.
     stdin: Mutex<Option<Arc<std::fs::File>>>,
-    child: Mutex<Option<Child>>,
-    /// Set once the port is in the table: what the drain thread retries.
+    /// Nonblocking async writer for inherited standard-stream output (`{fd, _, 1|2}`).
+    async_writer: Option<Arc<AsyncFdWriter>>,
+    /// Write end of the reader-loop cancellation pipe; written and dropped on close
+    /// so blocked `poll(2)` readers exit immediately.
+    #[cfg(unix)]
+    cancel_tx: Mutex<Option<std::os::fd::OwnedFd>>,
+    /// Set once the port is reserved: what the drain or async writer thread notifies.
     drain: std::sync::OnceLock<WriteDrain>,
     /// A drain thread is running.
     draining: AtomicBool,
     /// A write would have blocked since the drain thread last retried.
     drain_wanted: AtomicBool,
+    /// Test-only hook simulating background drain thread spawn failure.
+    #[cfg(test)]
+    fail_drain_spawn: AtomicBool,
 }
 
 /// The port an [`OsSpawnPortDriver`] belongs to. When the child's stdin pipe
@@ -654,40 +1022,73 @@ struct WriteDrain {
     port: RawWord,
     table: Weak<PortTable>,
     host: Weak<DirectoryIoTrapHost>,
+    metas: Weak<Mutex<HashMap<u64, PortRuntimeMeta>>>,
+    atom_table: Arc<AtomTable>,
+    closed_atom: u32,
 }
 
 impl OsSpawnPortDriver {
     fn new(
         driver_name: &'static str,
-        os_pid: u32,
         writable: bool,
         ebadf_atom: u32,
-        stdin: Option<std::fs::File>,
-        child: Option<Child>,
+        async_writer: Option<Arc<AsyncFdWriter>>,
+        #[cfg(unix)] cancel_tx: Option<std::os::fd::OwnedFd>,
     ) -> Self {
         Self {
             driver_name,
-            os_pid: AtomicU32::new(os_pid),
+            os_pid: AtomicU32::new(0),
             closed: AtomicBool::new(false),
+            reader_cancelled: AtomicBool::new(false),
             writable,
             ebadf_atom,
-            stdin: Mutex::new(stdin.map(Arc::new)),
-            child: Mutex::new(child),
+            stdin: Mutex::new(None),
+            async_writer,
+            #[cfg(unix)]
+            cancel_tx: Mutex::new(cancel_tx),
             drain: std::sync::OnceLock::new(),
             draining: AtomicBool::new(false),
             drain_wanted: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_drain_spawn: AtomicBool::new(false),
         }
+    }
+
+    fn attach_spawned(&self, os_pid: u32, stdin: Option<std::fs::File>) {
+        self.os_pid.store(os_pid, Ordering::Release);
+        *lock_poisoned(&self.stdin) = stdin.map(Arc::new);
+    }
+
+    fn io_error_atom(&self, err: &std::io::Error) -> u32 {
+        self.drain.get().map_or(0, |drain| {
+            io_error_to_errno_atom(err, &drain.atom_table, drain.closed_atom)
+        })
     }
 
     /// Asks for queued output to be retried once stdin is writable, starting
     /// the drain thread if none is running.
-    fn request_drain(self: &Arc<Self>) {
+    fn request_drain(self: &Arc<Self>) -> std::io::Result<()> {
+        if self.async_writer.is_some() {
+            return Ok(());
+        }
         self.drain_wanted.store(true, Ordering::Release);
         if self.drain.get().is_none() || self.draining.swap(true, Ordering::AcqRel) {
-            return;
+            return Ok(());
+        }
+        #[cfg(test)]
+        if self.fail_drain_spawn.load(Ordering::Acquire) {
+            self.draining.store(false, Ordering::Release);
+            return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
         }
         let driver = Arc::clone(self);
-        std::thread::spawn(move || driver.run_drain());
+        if let Err(err) = std::thread::Builder::new()
+            .name("dreamvm-port-drain".to_owned())
+            .spawn(move || driver.run_drain())
+        {
+            self.draining.store(false, Ordering::Release);
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn run_drain(&self) {
@@ -739,54 +1140,12 @@ impl OsSpawnPortDriver {
         self.os_pid.load(Ordering::Acquire)
     }
 
-    fn take_child(&self) -> Option<Child> {
-        match self.child.lock() {
-            Ok(mut g) => g.take(),
-            Err(p) => p.into_inner().take(),
-        }
-    }
-
-    /// Lets the child outlive its port, as OTP does: the spawn driver's `stop`
-    /// only closes the pipes (`sys_drivers.c`), so the child sees end of input
-    /// and runs on. A reaper thread waits for it so no zombie remains.
-    fn release_to_reaper(&self) {
-        if let Some(mut child) = self.take_child() {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-    }
-
-    fn wait_for_natural_exit(&self) -> Option<ExitStatus> {
-        let mut backoff_ms = 1u64;
-        loop {
-            if self.closed.load(Ordering::Acquire) {
-                self.release_to_reaper();
-                return None;
-            }
-            let polled = {
-                let mut guard = match self.child.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                let child_ref = guard.as_mut()?;
-                match child_ref.try_wait() {
-                    Ok(Some(status)) => {
-                        *guard = None;
-                        Some(Some(status))
-                    }
-                    Ok(None) => None,
-                    Err(_) => {
-                        *guard = None;
-                        Some(None)
-                    }
-                }
-            };
-            if let Some(done) = polled {
-                return done;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
-            backoff_ms = (backoff_ms + 1).min(10);
+    fn signal_reader_cancel(&self) {
+        self.reader_cancelled.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Some(tx) = lock_poisoned(&self.cancel_tx).take() {
+            let _ = rustix::io::write(&tx, &[1]);
+            drop(tx);
         }
     }
 }
@@ -802,6 +1161,9 @@ impl PortDriver for OsSpawnPortDriver {
         }
         if !self.writable {
             return SyncWriteOutcome::Closed(self.ebadf_atom);
+        }
+        if let Some(ref writer) = self.async_writer {
+            return writer.try_enqueue(data);
         }
         let guard = lock_poisoned(&self.stdin);
         let Some(file) = guard.as_deref() else {
@@ -827,8 +1189,22 @@ impl PortDriver for OsSpawnPortDriver {
         Err(dreamvm_core_word::ATOM_BADARG)
     }
 
+    fn flush(&self) -> bool {
+        let flushing = self
+            .async_writer
+            .as_ref()
+            .is_some_and(|writer| writer.begin_flush());
+        if flushing {
+            // Cancel any duplex input reader immediately when close begins rather
+            // than waiting for output drain to finish; `PortRuntimeMeta` stays
+            // live until `finish_close` retires the flushing port.
+            self.signal_reader_cancel();
+        }
+        flushing
+    }
+
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        let first_close = !self.closed.swap(true, Ordering::AcqRel);
         {
             let mut guard = match self.stdin.lock() {
                 Ok(g) => g,
@@ -836,7 +1212,16 @@ impl PortDriver for OsSpawnPortDriver {
             };
             *guard = None;
         }
-        self.release_to_reaper();
+        if let Some(ref writer) = self.async_writer {
+            writer.close();
+        }
+        self.signal_reader_cancel();
+        if first_close
+            && let Some(drain) = self.drain.get()
+            && let (Some(table), Some(metas)) = (drain.table.upgrade(), drain.metas.upgrade())
+        {
+            retire_meta_in(&table, &metas, drain.port);
+        }
     }
 }
 
@@ -853,8 +1238,9 @@ struct PortRuntimeMeta {
     exit_status: bool,
     eof: bool,
     parallelism: bool,
-    extra_input_bytes: u64,
-    extra_input_msgs: u64,
+    /// `false` while the port slot is reserved but not yet published in `PortTable`,
+    /// so concurrent `on_linked_process_exit` sweeps never evict unpublished metadata.
+    published: bool,
 }
 
 /// High-level port host bridging OS subprocesses and built-in drivers directly onto
@@ -885,6 +1271,20 @@ pub struct CorePortHost {
     atom_table: Arc<AtomTable>,
     /// Capability policy governing `open_port/2`.
     policy: std::sync::RwLock<CorePortPolicy>,
+    /// Weak handles to live OS spawn / inherited-fd port drivers so dropping
+    /// `CorePortHost` wakes idle/blocked async fd writers and cancels readers.
+    os_drivers: Mutex<Vec<Weak<OsSpawnPortDriver>>>,
+}
+
+impl Drop for CorePortHost {
+    fn drop(&mut self) {
+        let drivers = std::mem::take(&mut *lock_poisoned(&self.os_drivers));
+        for weak in drivers {
+            if let Some(drv) = weak.upgrade() {
+                drv.close();
+            }
+        }
+    }
 }
 
 impl CorePortHost {
@@ -912,19 +1312,33 @@ impl CorePortHost {
             Arc::clone(atoms),
             code,
         ));
+        let metas: Arc<Mutex<HashMap<u64, PortRuntimeMeta>>> = Arc::new(Mutex::new(HashMap::new()));
+        let metas_on_close = Arc::downgrade(&metas);
+        inet.set_on_close(move |port| {
+            if let Some(metas) = metas_on_close.upgrade() {
+                lock_poisoned(&metas).remove(&port.0);
+            }
+        });
         Self {
             table,
             trap_host,
             atoms: port_atoms,
             max_buffer_bytes: max_buffer_bytes.max(1),
-            metas: Arc::new(Mutex::new(HashMap::new())),
+            metas,
             data: Mutex::new(HashMap::new()),
             ram_files: Mutex::new(HashMap::new()),
             environment: Arc::new(EnvStore::from_host()),
             inet,
             atom_table: Arc::clone(atoms),
             policy: std::sync::RwLock::new(CorePortPolicy::AllowAll),
+            os_drivers: Mutex::new(Vec::new()),
         }
+    }
+
+    fn register_os_driver(&self, drv: &Arc<OsSpawnPortDriver>) {
+        let mut drivers = lock_poisoned(&self.os_drivers);
+        drivers.retain(|w| w.strong_count() > 0);
+        drivers.push(Arc::downgrade(drv));
     }
 
     /// Configures the [`CorePortPolicy`] enforced by [`Self::open_port`].
@@ -967,17 +1381,6 @@ impl CorePortHost {
     #[inline(never)]
     pub fn lookup_probe(&self, port: RawWord) -> PortProbeResult {
         self.table.lookup_probe(port)
-    }
-
-    /// Lock-free `16 B` synchronous `port_command` probe (`0` `sret` spill).
-    #[inline(never)]
-    pub fn port_command_sync_probe(
-        &self,
-        port: RawWord,
-        data: &[u8],
-        flags: u32,
-    ) -> PortSyncProbeResult {
-        self.table.port_command_sync_probe(port, data, flags)
     }
 
     /// Opens a port directly from raw BEAM terms `{spawn | spawn_executable, ...}` and `Opts`.
@@ -1086,6 +1489,11 @@ impl CorePortHost {
         opts: CorePortOpenOpts,
     ) -> Result<RawWord, CorePortErr> {
         if !opts.use_stdio && opts.stderr_to_stdout {
+            return Err(CorePortErr::BadOpt);
+        }
+        if let CorePortFraming::Packet(width) = opts.framing
+            && !matches!(width, 1 | 2 | 4)
+        {
             return Err(CorePortErr::BadOpt);
         }
         if owner_pid.as_pid().is_none() {
@@ -1271,10 +1679,28 @@ impl CorePortHost {
         os_pid: Option<u32>,
         opts: &CorePortOpenOpts,
     ) {
-        let mut g = match self.metas.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        self.record_meta_with_state(port, name_label, os_pid, opts, true);
+    }
+
+    fn record_reserved_meta(
+        &self,
+        port: RawWord,
+        name_label: String,
+        os_pid: Option<u32>,
+        opts: &CorePortOpenOpts,
+    ) {
+        self.record_meta_with_state(port, name_label, os_pid, opts, false);
+    }
+
+    fn record_meta_with_state(
+        &self,
+        port: RawWord,
+        name_label: String,
+        os_pid: Option<u32>,
+        opts: &CorePortOpenOpts,
+        published: bool,
+    ) {
+        let mut g = lock_poisoned(&self.metas);
         g.insert(
             port.0,
             PortRuntimeMeta {
@@ -1285,10 +1711,24 @@ impl CorePortHost {
                 exit_status: opts.exit_status,
                 eof: opts.eof,
                 parallelism: opts.parallelism,
-                extra_input_bytes: 0,
-                extra_input_msgs: 0,
+                published,
             },
         );
+    }
+
+    fn mark_meta_published(&self, port: RawWord) {
+        let mut g = lock_poisoned(&self.metas);
+        if self.table.port_info(port).is_some() {
+            if let Some(meta) = g.get_mut(&port.0) {
+                meta.published = true;
+            }
+        } else {
+            g.remove(&port.0);
+        }
+    }
+
+    fn retire_meta(&self, port: RawWord) {
+        retire_meta_in(&self.table, &self.metas, port);
     }
 
     /// `open_port({fd, In, Out}, Opts)`: a port over the VM's own descriptors, as
@@ -1327,63 +1767,176 @@ impl CorePortHost {
         } else {
             None
         };
+        let name_label = CorePortOpenName::Fd { input, output }.command();
+        self.open_fd_port_with_files(
+            name_label, reader, writer, sched_home, owner_pid, table_cfg, opts,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_fd_port_with_files(
+        &self,
+        name_label: String,
+        reader: Option<std::fs::File>,
+        writer: Option<std::fs::File>,
+        sched_home: u16,
+        owner_pid: RawWord,
+        table_cfg: CoreActorPortConfig,
+        opts: &CorePortOpenOpts,
+    ) -> Result<RawWord, CorePortErr> {
+        #[cfg(unix)]
+        let (reader, reader_mode) = match reader {
+            Some(file) => {
+                let (admitted, mode) = admit_inherited_fd(file, false).map_err(CorePortErr::Io)?;
+                (Some(admitted), mode)
+            }
+            None => (None, InheritedIoMode::DirectNonblocking),
+        };
+        #[cfg(unix)]
+        let (writer, writer_mode) = match writer {
+            Some(file) => {
+                let (admitted, mode) = admit_inherited_fd(file, true).map_err(CorePortErr::Io)?;
+                (Some(admitted), mode)
+            }
+            None => (None, InheritedIoMode::DirectNonblocking),
+        };
+        let reservation = self.table.reserve_port(sched_home, owner_pid)?;
+        let port = reservation.port();
+        #[cfg(unix)]
+        let (cancel_rx, cancel_tx) = if reader.is_some() {
+            let (rx, tx) = make_cancel_pipe().map_err(CorePortErr::Io)?;
+            (Some(rx), Some(tx))
+        } else {
+            (None, None)
+        };
+        #[cfg(unix)]
+        let (write_cancel_rx, write_cancel_tx) = if writer.is_some() {
+            let (rx, tx) = make_cancel_pipe().map_err(CorePortErr::Io)?;
+            (Some(rx), Some(tx))
+        } else {
+            (None, None)
+        };
+        let async_writer = writer.as_ref().map(|_| {
+            Arc::new(AsyncFdWriter::new(
+                #[cfg(unix)]
+                write_cancel_tx,
+            ))
+        });
         let drv = Arc::new(OsSpawnPortDriver::new(
             "fd",
-            0,
             opts.write,
             self.atoms.ebadf,
-            writer,
-            None,
+            async_writer.clone(),
+            #[cfg(unix)]
+            cancel_tx,
         ));
         let drv_handle = Arc::clone(&drv);
-        let port = self.table.open_port(
-            sched_home,
-            owner_pid,
-            PortDriverKind::Custom(Box::new(OsSpawnDriverRef(drv))),
-            table_cfg,
-            self.trap_host.as_ref(),
-        )?;
+        let _ = drv_handle.drain.set(WriteDrain {
+            port,
+            table: Arc::downgrade(&self.table),
+            host: Arc::downgrade(&self.trap_host),
+            metas: Arc::downgrade(&self.metas),
+            atom_table: Arc::clone(&self.atom_table),
+            closed_atom: self.atoms.closed,
+        });
         // There is no child, so no exit status; the port's name is `"In/Out"`.
         let opts = CorePortOpenOpts {
             exit_status: false,
             ..opts.clone()
         };
-        let name_label = CorePortOpenName::Fd { input, output }.command();
-        self.record_meta(port, name_label.clone(), None, &opts);
-        let Some(reader) = reader else {
-            return Ok(port);
+
+        if let (Some(writer_file), Some(aw)) = (writer, async_writer) {
+            let drv_for_writer = Arc::clone(&drv_handle);
+            if let Err(err) = std::thread::Builder::new()
+                .name("dreamvm-fd-writer".to_owned())
+                .spawn(move || {
+                    run_async_fd_writer(
+                        writer_file,
+                        #[cfg(unix)]
+                        write_cancel_rx,
+                        #[cfg(unix)]
+                        writer_mode,
+                        aw,
+                        drv_for_writer,
+                    );
+                })
+            {
+                drv_handle.close();
+                return Err(CorePortErr::Io(err));
+            }
+        }
+
+        let start_tx = if let Some(reader) = reader {
+            let table = Arc::clone(&self.table);
+            let trap_host = Arc::clone(&self.trap_host);
+            let metas = Arc::clone(&self.metas);
+            let atoms = self.atoms;
+            let max_pkt_bytes = self.max_buffer_bytes;
+            let meta = PortRuntimeMeta {
+                name_label: name_label.clone(),
+                os_pid: None,
+                framing: opts.framing,
+                binary_mode: opts.binary_mode,
+                exit_status: false,
+                eof: opts.eof,
+                parallelism: opts.parallelism,
+                published: true,
+            };
+            let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let drv_for_reader = Arc::clone(&drv_handle);
+            if let Err(err) = std::thread::Builder::new()
+                .name("dreamvm-port-reader".to_owned())
+                .spawn(move || {
+                    if start_rx.recv().is_err() {
+                        return;
+                    }
+                    run_os_port_reader_loop(
+                        port,
+                        Some(reader),
+                        None,
+                        #[cfg(unix)]
+                        cancel_rx,
+                        #[cfg(unix)]
+                        reader_mode,
+                        drv_for_reader,
+                        table,
+                        trap_host,
+                        metas,
+                        atoms,
+                        meta,
+                        max_pkt_bytes,
+                    );
+                })
+            {
+                drv_handle.close();
+                return Err(CorePortErr::Io(err));
+            }
+            Some(start_tx)
+        } else {
+            None
         };
-        let table = Arc::clone(&self.table);
-        let trap_host = Arc::clone(&self.trap_host);
-        let metas = Arc::clone(&self.metas);
-        let atoms = self.atoms;
-        let max_pkt_bytes = self.max_buffer_bytes;
-        let meta = PortRuntimeMeta {
-            name_label,
-            os_pid: None,
-            framing: opts.framing,
-            binary_mode: opts.binary_mode,
-            exit_status: false,
-            eof: opts.eof,
-            parallelism: opts.parallelism,
-            extra_input_bytes: 0,
-            extra_input_msgs: 0,
-        };
-        std::thread::spawn(move || {
-            run_os_port_reader_loop(
-                port,
-                owner_pid,
-                Some(reader),
-                drv_handle,
-                table,
-                trap_host,
-                metas,
-                atoms,
-                meta,
-                max_pkt_bytes,
-            );
-        });
-        Ok(port)
+
+        self.record_reserved_meta(port, name_label, None, &opts);
+        match reservation.publish(
+            PortDriverKind::Custom(Box::new(OsSpawnDriverRef(drv))),
+            table_cfg,
+            self.trap_host.as_ref(),
+        ) {
+            Ok(port) => {
+                self.mark_meta_published(port);
+                self.register_os_driver(&drv_handle);
+                if let Some(tx) = start_tx {
+                    let _ = tx.send(());
+                }
+                Ok(port)
+            }
+            Err(err) => {
+                lock_poisoned(&self.metas).remove(&port.0);
+                drv_handle.close();
+                drop(start_tx);
+                Err(err.into())
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1502,57 +2055,78 @@ impl CorePortHost {
             }
         }
 
+        // Reserve unpublished port-table capacity before spawning the OS child
+        // process so `+Q` / `system_limit` rejections never start an orphaned
+        // subprocess and concurrent callers never observe an uninitialized slot.
+        let reservation = self.table.reserve_port(sched_home, owner_pid)?;
+        let port = reservation.port();
+        #[cfg(unix)]
+        let (cancel_rx, cancel_tx) = if opts.read {
+            let (rx, tx) = make_cancel_pipe().map_err(CorePortErr::Io)?;
+            (Some(rx), Some(tx))
+        } else {
+            (None, None)
+        };
+        let drv = Arc::new(OsSpawnPortDriver::new(
+            driver_name,
+            opts.write,
+            self.atoms.ebadf,
+            None,
+            #[cfg(unix)]
+            cancel_tx,
+        ));
+        let drv_handle = Arc::clone(&drv);
+
         let mut child = cmd.spawn().map_err(CorePortErr::Io)?;
         let os_pid = child.id();
 
         let stdin_file = if let Some(f) = custom_stdin {
-            set_nonblocking_fd(&f);
+            if let Err(err) = set_nonblocking_fd(&f) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CorePortErr::Io(err));
+            }
             Some(f)
         } else if let Some(child_stdin) = child.stdin.take() {
             let f = std::fs::File::from(std::os::fd::OwnedFd::from(child_stdin));
-            set_nonblocking_fd(&f);
+            if let Err(err) = set_nonblocking_fd(&f) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CorePortErr::Io(err));
+            }
             Some(f)
         } else {
             None
         };
 
         let stdout_file: Option<std::fs::File> = if let Some(f) = custom_stdout {
+            if let Err(err) = set_nonblocking_fd(&f) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CorePortErr::Io(err));
+            }
+            Some(f)
+        } else if let Some(child_stdout) = child.stdout.take() {
+            let f = std::fs::File::from(std::os::fd::OwnedFd::from(child_stdout));
+            if let Err(err) = set_nonblocking_fd(&f) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CorePortErr::Io(err));
+            }
             Some(f)
         } else {
-            child
-                .stdout
-                .take()
-                .map(|s| std::fs::File::from(std::os::fd::OwnedFd::from(s)))
+            None
         };
 
-        let drv = Arc::new(OsSpawnPortDriver::new(
-            driver_name,
-            os_pid,
-            opts.write,
-            self.atoms.ebadf,
-            stdin_file,
-            Some(child),
-        ));
-        let drv_handle = Arc::clone(&drv);
-        let port = match self.table.open_port(
-            sched_home,
-            owner_pid,
-            PortDriverKind::Custom(Box::new(OsSpawnDriverRef(drv))),
-            table_cfg,
-            self.trap_host.as_ref(),
-        ) {
-            Ok(p) => p,
-            Err(err) => {
-                drv_handle.close();
-                return Err(err.into());
-            }
-        };
+        drv_handle.attach_spawned(os_pid, stdin_file);
         let _ = drv_handle.drain.set(WriteDrain {
             port,
             table: Arc::downgrade(&self.table),
             host: Arc::downgrade(&self.trap_host),
+            metas: Arc::downgrade(&self.metas),
+            atom_table: Arc::clone(&self.atom_table),
+            closed_atom: self.atoms.closed,
         });
-        self.record_meta(port, name_label.clone(), Some(os_pid), opts);
 
         let table = Arc::clone(&self.table);
         let trap_host = Arc::clone(&self.trap_host);
@@ -1560,33 +2134,71 @@ impl CorePortHost {
         let atoms = self.atoms;
         let max_pkt_bytes = self.max_buffer_bytes;
         let meta = PortRuntimeMeta {
-            name_label,
+            name_label: name_label.clone(),
             os_pid: Some(os_pid),
             framing: opts.framing,
             binary_mode: opts.binary_mode,
             exit_status: opts.exit_status,
             eof: opts.eof,
             parallelism: opts.parallelism,
-            extra_input_bytes: 0,
-            extra_input_msgs: 0,
+            published: true,
         };
 
-        std::thread::spawn(move || {
-            run_os_port_reader_loop(
-                port,
-                owner_pid,
-                stdout_file,
-                drv_handle,
-                table,
-                trap_host,
-                metas,
-                atoms,
-                meta,
-                max_pkt_bytes,
-            );
-        });
+        // Hand sole `Child` custody to the OS port worker thread once the port
+        // publishes so `Child::wait()` never runs on a BEAM scheduler thread.
+        let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<Child>(1);
+        let drv_for_reader = Arc::clone(&drv_handle);
+        if let Err(err) = std::thread::Builder::new()
+            .name("dreamvm-port-reader".to_owned())
+            .spawn(move || {
+                let Ok(child) = start_rx.recv() else {
+                    return;
+                };
+                run_os_port_reader_loop(
+                    port,
+                    stdout_file,
+                    Some(child),
+                    #[cfg(unix)]
+                    cancel_rx,
+                    #[cfg(unix)]
+                    InheritedIoMode::DirectNonblocking,
+                    drv_for_reader,
+                    table,
+                    trap_host,
+                    metas,
+                    atoms,
+                    meta,
+                    max_pkt_bytes,
+                );
+            })
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            drv_handle.close();
+            return Err(CorePortErr::Io(err));
+        }
 
-        Ok(port)
+        self.record_reserved_meta(port, name_label, Some(os_pid), opts);
+        match reservation.publish(
+            PortDriverKind::Custom(Box::new(OsSpawnDriverRef(drv))),
+            table_cfg,
+            self.trap_host.as_ref(),
+        ) {
+            Ok(port) => {
+                self.mark_meta_published(port);
+                self.register_os_driver(&drv_handle);
+                let _ = start_tx.send(child);
+                Ok(port)
+            }
+            Err(err) => {
+                lock_poisoned(&self.metas).remove(&port.0);
+                let _ = child.kill();
+                let _ = child.wait();
+                drv_handle.close();
+                drop(start_tx);
+                Err(err.into())
+            }
+        }
     }
 
     /// Synchronous nonblocking `port_command(Port, Data, Flags)` applying `{packet, 1|2|4}`
@@ -1682,9 +2294,7 @@ impl CorePortHost {
                 self.table.exit_port(port, caller_pid, reason, host)
             }
         })?;
-        if let Ok(mut g) = self.metas.lock() {
-            g.remove(&port.0);
-        }
+        self.retire_meta(port);
         Ok(())
     }
 
@@ -1695,9 +2305,7 @@ impl CorePortHost {
     pub fn close_port(&self, port: RawWord, reason_atom: u32) -> Result<(), CorePortErr> {
         self.table
             .close_port(port, reason_atom, self.trap_host.as_ref())?;
-        if let Ok(mut g) = self.metas.lock() {
-            g.remove(&port.0);
-        }
+        self.retire_meta(port);
         Ok(())
     }
 
@@ -1721,9 +2329,7 @@ impl CorePortHost {
             );
             self.table.close_port(port, self.atoms.normal, host)
         })?;
-        if let Ok(mut g) = self.metas.lock() {
-            g.remove(&port.0);
-        }
+        self.retire_meta(port);
         Ok(())
     }
 
@@ -1741,9 +2347,7 @@ impl CorePortHost {
             self.table
                 .port_close_msg(port, caller_pid, self.atoms.normal, self.atoms.closed, host)
         })?;
-        if let Ok(mut g) = self.metas.lock() {
-            g.remove(&port.0);
-        }
+        self.retire_meta(port);
         Ok(())
     }
 
@@ -1820,14 +2424,7 @@ impl CorePortHost {
 
     /// Returns `erlang:port_info/1` snapshot for `port`.
     pub fn port_info(&self, port: RawWord) -> Option<PortInfo> {
-        let mut info = self.table.port_info(port)?;
-        if let Ok(g) = self.metas.lock()
-            && let Some(m) = g.get(&port.0)
-        {
-            info.input_bytes = info.input_bytes.saturating_add(m.extra_input_bytes);
-            info.input_msgs = info.input_msgs.saturating_add(m.extra_input_msgs);
-        }
-        Some(info)
+        self.table.port_info(port)
     }
 
     /// Stores `data` as `port`'s data cell (`erlang:port_set_data/2`).
@@ -1954,7 +2551,7 @@ impl CorePortHost {
         if closed_count > 0
             && let Ok(mut g) = self.metas.lock()
         {
-            g.retain(|&raw, _| self.table.lookup_probe(RawWord(raw)).is_alive());
+            g.retain(|&raw, meta| !meta.published || self.table.port_info(RawWord(raw)).is_some());
         }
         deferred.into_notices()
     }
@@ -1972,7 +2569,7 @@ impl CorePortHost {
         if closed_count > 0
             && let Ok(mut g) = self.metas.lock()
         {
-            g.retain(|&raw, _| self.table.lookup_probe(RawWord(raw)).is_alive());
+            g.retain(|&raw, meta| !meta.published || self.table.port_info(RawWord(raw)).is_some());
         }
         closed_count
     }
@@ -1995,8 +2592,9 @@ impl PortDriver for OsSpawnDriverRef {
         if matches!(
             outcome,
             SyncWriteOutcome::WouldBlock | SyncWriteOutcome::Partial { .. }
-        ) {
-            self.0.request_drain();
+        ) && let Err(err) = self.0.request_drain()
+        {
+            return SyncWriteOutcome::Closed(self.0.io_error_atom(&err));
         }
         outcome
     }
@@ -2009,20 +2607,258 @@ impl PortDriver for OsSpawnDriverRef {
         self.0.call(command, data)
     }
 
+    fn flush(&self) -> bool {
+        self.0.flush()
+    }
+
     fn close(&self) {
         self.0.close();
     }
 }
 
 #[cfg(unix)]
-fn set_nonblocking_fd(file: &std::fs::File) {
-    if let Ok(flags) = rustix::fs::fcntl_getfl(file) {
-        let _ = rustix::fs::fcntl_setfl(file, flags | rustix::fs::OFlags::NONBLOCK);
-    }
+fn make_cancel_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
+        .map_err(std::io::Error::from)
+}
+
+#[cfg(unix)]
+fn set_nonblocking_fd(file: &std::fs::File) -> std::io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(file).map_err(std::io::Error::from)?;
+    rustix::fs::fcntl_setfl(file, flags | rustix::fs::OFlags::NONBLOCK)
+        .map_err(std::io::Error::from)
 }
 
 #[cfg(not(unix))]
-fn set_nonblocking_fd(_file: &std::fs::File) {}
+fn set_nonblocking_fd(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Retires `port`'s runtime metadata only once `port`'s `(local_id, generation)`
+/// is no longer live or flushing in `PortTable` and was published.
+fn retire_meta_in(table: &PortTable, metas: &Mutex<HashMap<u64, PortRuntimeMeta>>, port: RawWord) {
+    if table.port_info(port).is_some() {
+        return;
+    }
+    let mut g = lock_poisoned(metas);
+    if g.get(&port.0).is_some_and(|m| m.published) {
+        g.remove(&port.0);
+    }
+}
+
+/// Blocks until `file` is readable/closed or `cancel_rx` signals cancellation.
+/// Returns `true` when `file` should be read and `false` when cancelled.
+#[cfg(unix)]
+fn wait_readable_or_cancelled(
+    file: &std::fs::File,
+    cancel_rx: &std::os::fd::OwnedFd,
+    cancelled: &AtomicBool,
+) -> bool {
+    use rustix::event::{PollFd, PollFlags, poll};
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut fds = [
+            PollFd::new(file, PollFlags::IN),
+            PollFd::new(cancel_rx, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {
+                if !fds[1].revents().is_empty() || cancelled.load(Ordering::Acquire) {
+                    return false;
+                }
+                let revents = fds[0].revents();
+                if revents.contains(PollFlags::NVAL) {
+                    return false;
+                }
+                if !revents.is_empty() {
+                    return true;
+                }
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn check_fd_access_mode(flags: rustix::fs::OFlags, write: bool) -> std::io::Result<()> {
+    use rustix::fs::OFlags;
+    let accmode = flags & OFlags::ACCMODE;
+    let allowed = if write {
+        accmode == OFlags::WRONLY || accmode == OFlags::RDWR
+    } else {
+        accmode == OFlags::RDONLY || accmode == OFlags::RDWR
+    };
+    #[cfg(target_os = "linux")]
+    let is_path = flags.contains(OFlags::PATH);
+    #[cfg(not(target_os = "linux"))]
+    let is_path = false;
+    if !allowed || is_path {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    Ok(())
+}
+
+/// Reopens a pipe/FIFO or non-`/dev/ptmx` character device via `/proc/self/fd/<N>`
+/// with `O_NONBLOCK | O_CLOEXEC | O_NOCTTY` so the port holds its own kernel open
+/// file description without mutating `O_NONBLOCK` on the caller's inherited fd.
+///
+/// Inspects the original descriptor's `fcntl(F_GETFL) & O_ACCMODE` first and
+/// returns `EBADF` on wrong-direction access so a read-only pipe end can never
+/// be reopened writable (and vice versa).
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn open_private_nonblocking(
+    fd: std::os::fd::BorrowedFd<'_>,
+    write: bool,
+) -> std::io::Result<Option<std::fs::File>> {
+    use rustix::fs::{FileType, Mode, OFlags, fcntl_getfl, fstat, major, minor, open};
+    use std::os::fd::AsRawFd;
+
+    let orig_flags = fcntl_getfl(fd).map_err(std::io::Error::from)?;
+    check_fd_access_mode(orig_flags, write)?;
+
+    let st = fstat(fd).map_err(std::io::Error::from)?;
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::Fifo => {}
+        FileType::CharacterDevice => {
+            // Reopening `/dev/ptmx` (major 5, minor 2) allocates a brand-new PTY
+            // pair instead of referencing the existing master.
+            if (major(st.st_rdev), minor(st.st_rdev)) == (5, 2) {
+                return Ok(None);
+            }
+        }
+        _ => return Ok(None),
+    }
+    let access = if write {
+        OFlags::WRONLY
+    } else {
+        OFlags::RDONLY
+    };
+    let flags = access | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    let owned = match open(path.as_str(), flags, Mode::empty()) {
+        Ok(owned) => owned,
+        Err(_) => return Ok(None),
+    };
+    let new_st = fstat(&owned).map_err(std::io::Error::from)?;
+    if new_st.st_dev != st.st_dev || new_st.st_ino != st.st_ino || new_st.st_rdev != st.st_rdev {
+        return Ok(None);
+    }
+    Ok(Some(std::fs::File::from(owned)))
+}
+
+/// Returns `true` for a Linux anonymous pipe (`PIPEFS_MAGIC`) whose read end is
+/// already closed (`POLLERR`), where writes cannot block and fail immediately
+/// with `EPIPE`.
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn is_broken_anonymous_pipe(file: &std::fs::File) -> bool {
+    const PIPEFS_MAGIC: i64 = 0x5049_5045;
+    let Ok(fs) = rustix::fs::fstatfs(file) else {
+        return false;
+    };
+    if fs.f_type != PIPEFS_MAGIC {
+        return false;
+    }
+    let zero = rustix::event::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let mut fds = [rustix::event::PollFd::new(
+        file,
+        rustix::event::PollFlags::OUT,
+    )];
+    rustix::event::poll(&mut fds, Some(&zero)).is_ok()
+        && fds[0].revents().contains(rustix::event::PollFlags::ERR)
+}
+
+/// Admits an inherited `{fd, ...}` descriptor once at `open_port` time,
+/// selecting a genuinely nonblocking I/O mode without mutating `O_NONBLOCK` on
+/// the host's open file description.
+///
+/// Returns `EBADF` on wrong-direction access and `EINVAL` for unsupported
+/// blocking streams (such as a blocking `/dev/ptmx` master descriptor).
+#[cfg(unix)]
+fn admit_inherited_fd(
+    file: std::fs::File,
+    write: bool,
+) -> std::io::Result<(std::fs::File, InheritedIoMode)> {
+    use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
+    use std::os::fd::AsFd;
+
+    let orig_flags = fcntl_getfl(&file).map_err(std::io::Error::from)?;
+    check_fd_access_mode(orig_flags, write)?;
+
+    let st = fstat(&file).map_err(std::io::Error::from)?;
+    let kind = FileType::from_raw_mode(st.st_mode);
+    if kind == FileType::Socket {
+        return Ok((file, InheritedIoMode::SocketDontWait));
+    }
+    if kind == FileType::RegularFile || orig_flags.contains(OFlags::NONBLOCK) {
+        return Ok((file, InheritedIoMode::DirectNonblocking));
+    }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        if let Some(nb) = open_private_nonblocking(file.as_fd(), write)? {
+            return Ok((nb, InheritedIoMode::DirectNonblocking));
+        }
+        if write && kind == FileType::Fifo && is_broken_anonymous_pipe(&file) {
+            return Ok((file, InheritedIoMode::DirectNonblocking));
+        }
+    }
+
+    Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+#[cfg(unix)]
+fn read_nonblocking_with_mode(
+    file: &mut std::fs::File,
+    mode: InheritedIoMode,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    match mode {
+        InheritedIoMode::DirectNonblocking => file.read(buf),
+        InheritedIoMode::SocketDontWait => {
+            use rustix::io::Errno;
+            match rustix::net::recv(&*file, &mut *buf, rustix::net::RecvFlags::DONTWAIT) {
+                Ok((n, _)) => Ok(n),
+                Err(e) if e == Errno::AGAIN || e == Errno::WOULDBLOCK => {
+                    Err(std::io::Error::from(ErrorKind::WouldBlock))
+                }
+                Err(Errno::INTR) => Err(std::io::Error::from(ErrorKind::Interrupted)),
+                Err(e) => Err(std::io::Error::from(e)),
+            }
+        }
+    }
+}
+
+/// Polls `child` until it exits naturally or `closed` is signaled. When
+/// `closed` becomes true, returns `None` while keeping `child` intact so the
+/// calling OS worker thread can reap it after port teardown.
+fn wait_for_natural_exit(child: &mut Option<Child>, closed: &AtomicBool) -> Option<ExitStatus> {
+    let mut backoff_ms = 1u64;
+    loop {
+        if closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let child_ref = child.as_mut()?;
+        match child_ref.try_wait() {
+            Ok(Some(status)) => {
+                *child = None;
+                return Some(status);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                *child = None;
+                return None;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+        backoff_ms = (backoff_ms + 1).min(10);
+    }
+}
 
 /// Whether `file` became writable (or reports an error) within `timeout`.
 #[cfg(unix)]
@@ -2056,8 +2892,10 @@ fn exit_status_code(status: ExitStatus) -> i32 {
 #[allow(clippy::too_many_arguments)]
 fn run_os_port_reader_loop(
     port: RawWord,
-    initial_owner: RawWord,
     stdout_opt: Option<std::fs::File>,
+    mut child: Option<Child>,
+    #[cfg(unix)] cancel_rx: Option<std::os::fd::OwnedFd>,
+    #[cfg(unix)] reader_mode: InheritedIoMode,
     driver: Arc<OsSpawnPortDriver>,
     table: Arc<PortTable>,
     trap_host: Arc<DirectoryIoTrapHost>,
@@ -2066,168 +2904,135 @@ fn run_os_port_reader_loop(
     meta: PortRuntimeMeta,
     max_packet_bytes: usize,
 ) {
-    let Some(mut stdout) = stdout_opt else {
-        // `[out]`-only port (`opts.read == false`): keep port alive while child runs!
-        let exit_opt = driver.wait_for_natural_exit();
-        if driver.closed.load(Ordering::Acquire) || !table.lookup_probe(port).is_alive() {
-            if let Ok(mut g) = metas.lock() {
-                g.remove(&port.0);
-            }
-            return;
-        }
-        if meta.exit_status {
-            let code = exit_opt.map(exit_status_code).unwrap_or(-1);
-            let owner = current_port_owner(&table, port, initial_owner);
-            deliver_exit_status(&table, &trap_host, owner, port, code, atoms.exit_status);
-        }
-        if table.lookup_probe(port).is_alive() && !meta.eof {
-            let _ = table.close_port(port, atoms.normal, trap_host.as_ref());
-            if let Ok(mut g) = metas.lock() {
-                g.remove(&port.0);
-            }
-        }
-        return;
-    };
+    if let Some(mut stdout) = stdout_opt {
+        let mut framer = CorePortFramer::with_max_packet_bytes(meta.framing, max_packet_bytes);
+        let mut buf = [0u8; 8192];
+        let mut framing_err = false;
 
-    let mut framer = CorePortFramer::with_max_packet_bytes(meta.framing, max_packet_bytes);
-    let mut buf = [0u8; 8192];
-    let mut framing_err = false;
-
-    loop {
-        match stdout.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                trap_host.dir.statistics.record_io_input(n);
-                if driver.closed.load(Ordering::Acquire) {
-                    break;
-                }
-                let Some(chunk) = buf.get(..n) else {
-                    break;
-                };
-                match framer.push_bytes(chunk) {
-                    Ok(items) => {
-                        for item in items {
-                            let owner = current_port_owner(&table, port, initial_owner);
-                            deliver_framed_item(
-                                &table,
-                                &trap_host,
-                                &metas,
-                                owner,
-                                port,
-                                item,
-                                meta.binary_mode,
-                                &atoms,
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        framing_err = true;
+        loop {
+            if driver.reader_cancelled.load(Ordering::Acquire)
+                || driver.closed.load(Ordering::Acquire)
+            {
+                break;
+            }
+            #[cfg(unix)]
+            if let Some(ref cancel) = cancel_rx
+                && !wait_readable_or_cancelled(&stdout, cancel, &driver.reader_cancelled)
+            {
+                break;
+            }
+            #[cfg(unix)]
+            let read_res = read_nonblocking_with_mode(&mut stdout, reader_mode, &mut buf);
+            #[cfg(not(unix))]
+            let read_res = stdout.read(&mut buf);
+            match read_res {
+                Ok(0) => break,
+                Ok(n) => {
+                    trap_host.dir.statistics.record_io_input(n);
+                    if driver.reader_cancelled.load(Ordering::Acquire)
+                        || driver.closed.load(Ordering::Acquire)
+                    {
                         break;
                     }
+                    let Some(chunk) = buf.get(..n) else {
+                        break;
+                    };
+                    match framer.push_bytes(chunk) {
+                        Ok(items) => {
+                            for item in items {
+                                deliver_framed_item(
+                                    &table,
+                                    &trap_host,
+                                    port,
+                                    item,
+                                    meta.binary_mode,
+                                    &atoms,
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            framing_err = true;
+                            break;
+                        }
+                    }
+                }
+                Err(e)
+                    if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        // Close our read end of stdout before closing the port or reaping an
+        // outliving child so the child never stalls writing into an unread pipe.
+        drop(stdout);
+
+        if framing_err {
+            let _ = table.close_port(port, atoms.ebadf, trap_host.as_ref());
+            retire_meta_in(&table, &metas, port);
+        } else if driver.reader_cancelled.load(Ordering::Acquire)
+            || driver.closed.load(Ordering::Acquire)
+            || !table.lookup_probe(port).is_alive()
+        {
+            retire_meta_in(&table, &metas, port);
+        } else {
+            // `driver_report_exit` precedes `driver_failure_eof`, which flushes
+            // the partial line buffer before `eof` or the port's normal exit
+            // (`sys_drivers.c` `port_inp_failure`, `io.c` `driver_failure_term`).
+            if meta.exit_status {
+                let code = wait_for_natural_exit(&mut child, &driver.closed)
+                    .map(exit_status_code)
+                    .unwrap_or(-1);
+                if !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
+                    deliver_exit_status(&table, &trap_host, port, code, atoms.exit_status);
                 }
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
 
-    if framing_err {
-        driver.release_to_reaper();
-        let _ = table.close_port(port, atoms.ebadf, trap_host.as_ref());
-        if let Ok(mut g) = metas.lock() {
-            g.remove(&port.0);
-        }
-        return;
-    }
-
-    if driver.closed.load(Ordering::Acquire) || !table.lookup_probe(port).is_alive() {
-        driver.release_to_reaper();
-        if let Ok(mut g) = metas.lock() {
-            g.remove(&port.0);
-        }
-        return;
-    }
-
-    // `driver_report_exit` precedes `driver_failure_eof`, which flushes the partial line
-    // buffer before `eof` or the port's normal exit (`sys_drivers.c` `port_inp_failure`,
-    // `io.c` `driver_failure_term`).
-    if meta.exit_status {
-        let code = driver
-            .wait_for_natural_exit()
-            .map(exit_status_code)
-            .unwrap_or(-1);
-        if !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
-            let owner = current_port_owner(&table, port, initial_owner);
-            deliver_exit_status(&table, &trap_host, owner, port, code, atoms.exit_status);
-        }
-    }
-
-    for item in framer.flush_eof() {
-        if !table.lookup_probe(port).is_alive() {
-            break;
-        }
-        let owner = current_port_owner(&table, port, initial_owner);
-        deliver_framed_item(
-            &table,
-            &trap_host,
-            &metas,
-            owner,
-            port,
-            item,
-            meta.binary_mode,
-            &atoms,
-        );
-    }
-
-    if !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
-        if meta.eof {
-            let owner = current_port_owner(&table, port, initial_owner);
-            table.trace_send(
-                port,
-                owner,
-                || {
-                    port_trace::tuple_term(&[
-                        port_trace::word(port),
-                        port_trace::word(RawWord::atom(atoms.eof)),
-                    ])
-                },
-                trap_host.as_ref(),
-            );
-            trap_host.deliver_port_status(owner, port, atoms.eof);
-            if !meta.exit_status {
-                let _ = driver.wait_for_natural_exit();
+            for item in framer.flush_eof() {
+                if !table.lookup_probe(port).is_alive() {
+                    break;
+                }
+                deliver_framed_item(&table, &trap_host, port, item, meta.binary_mode, &atoms);
             }
-        } else {
-            // End of output closes a port without `eof` at once, even while the child runs.
-            driver.release_to_reaper();
-            let _ = table.close_port(port, atoms.normal, trap_host.as_ref());
-            if let Ok(mut g) = metas.lock() {
-                g.remove(&port.0);
+
+            if !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
+                if meta.eof {
+                    let _ = table.push_inbound_status(port, atoms.eof, trap_host.as_ref());
+                } else {
+                    // End of output closes a port without `eof` at once, even while
+                    // the child runs; keep metadata if output is still flushing.
+                    let _ = table.close_port(port, atoms.normal, trap_host.as_ref());
+                    retire_meta_in(&table, &metas, port);
+                }
             }
         }
-    }
-}
-
-#[inline]
-fn current_port_owner(table: &PortTable, port: RawWord, fallback: RawWord) -> RawWord {
-    let probe = table.lookup_probe(port);
-    if probe.is_alive() {
-        RawWord(probe.connected_owner)
     } else {
-        fallback
+        // `[out]`-only port (`opts.read == false`): keep port alive while child runs!
+        let exit_opt = wait_for_natural_exit(&mut child, &driver.closed);
+        if driver.closed.load(Ordering::Acquire) || !table.lookup_probe(port).is_alive() {
+            retire_meta_in(&table, &metas, port);
+        } else {
+            if meta.exit_status {
+                let code = exit_opt.map(exit_status_code).unwrap_or(-1);
+                deliver_exit_status(&table, &trap_host, port, code, atoms.exit_status);
+            }
+            if table.lookup_probe(port).is_alive() && !meta.eof {
+                let _ = table.close_port(port, atoms.normal, trap_host.as_ref());
+                retire_meta_in(&table, &metas, port);
+            }
+        }
     }
-}
 
-fn record_extra_input(
-    metas: &Mutex<HashMap<u64, PortRuntimeMeta>>,
-    port: RawWord,
-    byte_len: usize,
-) {
-    if let Ok(mut g) = metas.lock()
-        && let Some(m) = g.get_mut(&port.0)
-    {
-        m.extra_input_bytes = m.extra_input_bytes.saturating_add(byte_len as u64);
-        m.extra_input_msgs = m.extra_input_msgs.saturating_add(1);
+    // Release VM handles before waiting so an outliving child never pins port
+    // table state, then reap the child on this OS worker thread (never on a
+    // BEAM scheduler thread).
+    drop(driver);
+    drop(table);
+    drop(trap_host);
+    drop(metas);
+    if let Some(mut child) = child {
+        let _ = child.wait();
     }
 }
 
@@ -2235,8 +3040,6 @@ fn record_extra_input(
 fn deliver_framed_item(
     table: &PortTable,
     trap_host: &DirectoryIoTrapHost,
-    metas: &Mutex<HashMap<u64, PortRuntimeMeta>>,
-    owner: RawWord,
     port: RawWord,
     item: FramedInboundItem,
     binary_mode: bool,
@@ -2247,22 +3050,11 @@ fn deliver_framed_item(
             if binary_mode {
                 let _ = table.push_inbound_packet(port, &bytes, trap_host);
             } else {
-                record_extra_input(metas, port, bytes.len());
-                deliver_port_data_list(table, trap_host, owner, port, &bytes, atoms.data);
+                deliver_port_data_list(table, trap_host, port, &bytes, atoms.data);
             }
         }
         FramedInboundItem::Line { eol, bytes } => {
-            record_extra_input(metas, port, bytes.len());
-            deliver_port_line_data(
-                table,
-                trap_host,
-                owner,
-                port,
-                eol,
-                &bytes,
-                binary_mode,
-                atoms,
-            );
+            deliver_port_line_data(table, trap_host, port, eol, &bytes, binary_mode, atoms);
         }
     }
 }
@@ -2270,7 +3062,6 @@ fn deliver_framed_item(
 fn deliver_exit_status(
     table: &PortTable,
     trap_host: &DirectoryIoTrapHost,
-    owner: RawWord,
     port: RawWord,
     code: i32,
     exit_status_atom: u32,
@@ -2290,7 +3081,7 @@ fn deliver_exit_status(
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
         custody: SlabCustody::default(),
     });
-    send_from_port(table, trap_host, owner, port, msg);
+    let _ = table.push_inbound_message(port, None, msg, trap_host);
 }
 
 /// Linked-in `ram_file_drv`: runs each `port_command/2` payload as a driver command.
@@ -2405,7 +3196,6 @@ fn deliver_ram_file_reply(
 fn deliver_port_data_list(
     table: &PortTable,
     host: &DirectoryIoTrapHost,
-    owner: RawWord,
     port: RawWord,
     bytes: &[u8],
     data_atom: u32,
@@ -2427,14 +3217,13 @@ fn deliver_port_data_list(
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
         custody: SlabCustody::default(),
     });
-    send_from_port(table, host, owner, port, payload);
+    let _ = table.push_inbound_message(port, Some(bytes.len()), payload, host);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn deliver_port_line_data(
     table: &PortTable,
     host: &DirectoryIoTrapHost,
-    owner: RawWord,
     port: RawWord,
     eol: bool,
     bytes: &[u8],
@@ -2483,26 +3272,7 @@ fn deliver_port_line_data(
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
         custody: SlabCustody::default(),
     });
-    send_from_port(table, host, owner, port, payload);
-}
-
-/// Sends inbound data `payload` from `port` to `owner`, reporting it to the
-/// port's `send` tracers.
-fn send_from_port(
-    table: &PortTable,
-    host: &DirectoryIoTrapHost,
-    owner: RawWord,
-    port: RawWord,
-    payload: DetachedTerm,
-) {
-    table.trace_data(port, owner, || payload.clone(), host);
-    let _ = host.dir.send_signal(
-        owner,
-        SignalEnvelope::Message {
-            from: port,
-            payload,
-        },
-    );
+    let _ = table.push_inbound_message(port, Some(bytes.len()), payload, host);
 }
 
 fn build_byte_list_in_slab(
@@ -2891,4 +3661,1675 @@ fn read_raw_usize(src: &impl RawWordSource, w: RawWord) -> Option<usize> {
         return None;
     }
     usize::try_from(tail.get(1)?.0).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_actor::io_port_driver::PortDriver;
+
+    fn test_host(max_ports: usize) -> (CorePortHost, RawWord, Arc<PidSlotDirectory>) {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let code = Arc::new(dreamvm_core_code::CodeServer::new());
+        let host = CorePortHost::new(
+            Arc::clone(&dir),
+            &atoms,
+            Arc::new(move || Arc::clone(&code)),
+            max_ports,
+            4096,
+        );
+        let (_, owner_pid, _) = dir.reserve_pid_on(0);
+        (host, owner_pid, dir)
+    }
+
+    #[test]
+    fn spawn_command_port_checks_capacity_before_spawning_child() {
+        let (host, owner_pid, _dir) = test_host(1);
+        // Fill the single port slot.
+        let filler = host
+            .open_port(
+                0,
+                owner_pid,
+                CorePortOpenName::RamFile("ram_file_drv".to_owned()),
+                CorePortOpenOpts::default(),
+            )
+            .expect("filler port");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let marker = tmp.path().join("must_not_exist");
+        let cmd = format!("touch '{}'", marker.display());
+        let err = host
+            .open_port(
+                0,
+                owner_pid,
+                CorePortOpenName::Spawn(cmd),
+                CorePortOpenOpts::default(),
+            )
+            .expect_err("table at capacity must fail with SystemLimit");
+        assert!(matches!(err, CorePortErr::SystemLimit));
+        // Wait briefly to confirm no child was spawned in the background.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !marker.exists(),
+            "OS child process must never be spawned when port table is full"
+        );
+        host.close_port(filler, host.atoms.normal)
+            .expect("close filler");
+    }
+
+    #[test]
+    fn failed_spawn_executable_rolls_back_reserved_port_slot() {
+        let (host, owner_pid, _dir) = test_host(1);
+        let err = host
+            .open_port(
+                0,
+                owner_pid,
+                CorePortOpenName::SpawnExecutable("/nonexistent/dreamvm-missing-bin".to_owned()),
+                CorePortOpenOpts::default(),
+            )
+            .expect_err("missing executable must fail");
+        assert!(matches!(err, CorePortErr::Io(_)));
+        assert!(
+            host.live_ports().is_empty(),
+            "reserved port slot must be released on spawn failure"
+        );
+        assert!(
+            lock_poisoned(&host.metas).is_empty(),
+            "metadata must not leak on spawn failure"
+        );
+        // The freed slot must be reusable immediately.
+        let p = host
+            .open_port(
+                0,
+                owner_pid,
+                CorePortOpenName::RamFile("ram_file_drv".to_owned()),
+                CorePortOpenOpts::default(),
+            )
+            .expect("slot reused after rollback");
+        host.close_port(p, host.atoms.normal).expect("close");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_inherited_input_fd_port_cancels_blocked_reader_and_releases_fd() {
+        let (host, owner_pid, _dir) = test_host(8);
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let reader = std::fs::File::from(read_fd);
+        let opts = CorePortOpenOpts {
+            read: true,
+            write: false,
+            ..CorePortOpenOpts::default()
+        };
+        let port = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                Some(reader),
+                None,
+                0,
+                owner_pid,
+                CoreActorPortConfig::default(),
+                &opts,
+            )
+            .expect("open fd port with blocking pipe reader");
+
+        // Give the reader thread a moment to park inside poll(2).
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Closing the port must cancel the reader promptly even though `write_fd` is still open.
+        host.port_close(port, owner_pid, &mut Vec::new())
+            .expect("close fd port");
+
+        // Once the reader exits and drops its read end, polling `write_fd`
+        // without writing any bytes reports `PollFlags::ERR`.
+        let timeout = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 500_000_000,
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            &write_fd,
+            rustix::event::PollFlags::empty(),
+        )];
+        let ready = rustix::event::poll(&mut fds, Some(&timeout)).expect("poll write_fd");
+        assert!(
+            ready > 0 && fds[0].revents().contains(rustix::event::PollFlags::ERR),
+            "closing inherited input fd port must cancel blocked reader and drop read fd (ready={ready}, revents={:?})",
+            fds[0].revents()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_fd_output_port_writes_without_blocking_caller_and_without_mutating_o_nonblock() {
+        let (host, owner_pid, _dir) = test_host(8);
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        // Confirm the pipe starts blocking.
+        let flags_before = rustix::fs::fcntl_getfl(&write_fd).expect("getfl");
+        assert!(!flags_before.contains(rustix::fs::OFlags::NONBLOCK));
+        let dup_write = write_fd.as_fd().try_clone_to_owned().expect("dup");
+        let opts = CorePortOpenOpts {
+            read: false,
+            write: true,
+            ..CorePortOpenOpts::default()
+        };
+        let port = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                None,
+                Some(std::fs::File::from(dup_write)),
+                0,
+                owner_pid,
+                CoreActorPortConfig::default(),
+                &opts,
+            )
+            .expect("open fd output port");
+
+        // Host descriptor must still be blocking (no O_NONBLOCK side effect).
+        let flags_after = rustix::fs::fcntl_getfl(&write_fd).expect("getfl");
+        assert!(!flags_after.contains(rustix::fs::OFlags::NONBLOCK));
+
+        let res = host
+            .port_command(port, owner_pid, Some(b"hello-fd"), 0, &mut Vec::new())
+            .expect("port_command");
+        assert!(matches!(res, PortCmdResult::SyncOk));
+
+        let mut reader = std::fs::File::from(read_fd);
+        let mut buf = [0u8; 8];
+        reader
+            .read_exact(&mut buf)
+            .expect("read from async fd writer");
+        assert_eq!(&buf, b"hello-fd");
+        host.close_port(port, host.atoms.normal).expect("close");
+
+        // Single in-flight slot delegates subsequent writes back to PortTable.
+        let writer = AsyncFdWriter::new(
+            #[cfg(unix)]
+            None,
+        );
+        assert!(matches!(
+            writer.try_enqueue(b"first"),
+            SyncWriteOutcome::Completed
+        ));
+        assert!(matches!(
+            writer.try_enqueue(b"second"),
+            SyncWriteOutcome::WouldBlock
+        ));
+        assert!(lock_poisoned(&writer.state).want_wake);
+    }
+
+    #[test]
+    fn flushing_port_retains_metadata_until_finish_close() {
+        struct FlushingStubDriver;
+        impl PortDriver for FlushingStubDriver {
+            fn driver_name(&self) -> &'static str {
+                "flushing_stub"
+            }
+            fn try_write_now(&self, _data: &[u8]) -> SyncWriteOutcome {
+                SyncWriteOutcome::Completed
+            }
+            fn flush(&self) -> bool {
+                true
+            }
+            fn control(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+                Err(dreamvm_core_word::ATOM_BADARG)
+            }
+            fn call(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+                Err(dreamvm_core_word::ATOM_BADARG)
+            }
+            fn close(&self) {}
+        }
+
+        let (host, owner_pid, _dir) = test_host(8);
+        let opts = CorePortOpenOpts {
+            parallelism: true,
+            ..CorePortOpenOpts::default()
+        };
+        let port = host
+            .table
+            .open_port(
+                0,
+                owner_pid,
+                PortDriverKind::Custom(Box::new(FlushingStubDriver)),
+                CoreActorPortConfig::default(),
+                host.trap_host.as_ref(),
+            )
+            .expect("open stub");
+        host.record_meta(port, "custom_tcp_name".to_owned(), None, &opts);
+
+        // Close transitions into `closing` because `flush()` returned true.
+        host.port_close(port, owner_pid, &mut Vec::new())
+            .expect("initiate flushing close");
+        assert!(host.table.port_info(port).is_some());
+        assert_eq!(
+            host.port_name_and_os_pid(port),
+            Some(("custom_tcp_name".to_owned(), None))
+        );
+        assert!(host.port_parallelism(port));
+
+        // Once finish_close retires the port, port_info becomes None and retire_meta cleans up.
+        host.table.finish_close(port, host.trap_host.as_ref());
+        assert!(host.table.port_info(port).is_none());
+        host.retire_meta(port);
+        assert!(!lock_poisoned(&host.metas).contains_key(&port.0));
+    }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    fn inherited_fd_stolen_readiness_does_not_block_and_cancels_promptly() {
+        // 1. Direct stolen-readiness probe on an empty blocking pipe:
+        //    admission opens a private nonblocking fd whose read returns
+        //    WouldBlock immediately without setting O_NONBLOCK on the caller fd.
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let caller_read = read_fd.as_fd().try_clone_to_owned().expect("dup read");
+        let flags_before = rustix::fs::fcntl_getfl(&caller_read).expect("getfl");
+        assert!(!flags_before.contains(rustix::fs::OFlags::NONBLOCK));
+
+        let (mut admitted_read, mode) =
+            admit_inherited_fd(std::fs::File::from(read_fd), false).expect("admit pipe reader");
+        assert_eq!(mode, InheritedIoMode::DirectNonblocking);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            let res = read_nonblocking_with_mode(&mut admitted_read, mode, &mut buf);
+            let _ = tx.send(res.map_err(|e| e.kind()));
+        });
+        let outcome = rx.recv_timeout(std::time::Duration::from_millis(250));
+        if outcome.is_err() {
+            // Unblock the thread if reading regressed to blocking.
+            let _ = rustix::io::write(&write_fd, b"x");
+        }
+        let res = outcome.expect("admitted pipe read must return WouldBlock promptly, not block");
+        assert_eq!(res, Err(ErrorKind::WouldBlock));
+        probe_thread.join().expect("probe thread joined");
+        let flags_after = rustix::fs::fcntl_getfl(&caller_read).expect("getfl");
+        assert!(!flags_after.contains(rustix::fs::OFlags::NONBLOCK));
+
+        // 2. End-to-end duplicate-pipe competing-reader + cancel test:
+        //    a competing reader steals bytes from a dup'd read fd while the port
+        //    reader races on poll/read, then port_close must still exit promptly.
+        let (host, owner_pid, _dir) = test_host(8);
+        let (r_fd, w_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe2");
+        let competing_r = r_fd.as_fd().try_clone_to_owned().expect("dup read fd");
+        let opts = CorePortOpenOpts {
+            read: true,
+            write: false,
+            ..CorePortOpenOpts::default()
+        };
+        let port = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                Some(std::fs::File::from(r_fd)),
+                None,
+                0,
+                owner_pid,
+                CoreActorPortConfig::default(),
+                &opts,
+            )
+            .expect("open fd port");
+
+        let stop_stealer = Arc::new(AtomicBool::new(false));
+        let stop_stealer_bg = Arc::clone(&stop_stealer);
+        let stealer = std::thread::spawn(move || {
+            let (mut f, stealer_mode) = admit_inherited_fd(std::fs::File::from(competing_r), false)
+                .expect("admit competing reader");
+            let mut b = [0u8; 1];
+            while !stop_stealer_bg.load(Ordering::Acquire) {
+                match read_nonblocking_with_mode(&mut f, stealer_mode, &mut b) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        for _ in 0..64 {
+            let _ = rustix::io::write(&w_fd, b"z");
+            std::thread::yield_now();
+        }
+        stop_stealer.store(true, Ordering::Release);
+        stealer.join().expect("stealer joined");
+
+        host.port_close(port, owner_pid, &mut Vec::new())
+            .expect("close fd port");
+
+        // Once the port reader exits and drops its read end, polling `w_fd`
+        // reports `PollFlags::ERR` without writing any wake byte.
+        let timeout = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 500_000_000,
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            &w_fd,
+            rustix::event::PollFlags::empty(),
+        )];
+        let ready = rustix::event::poll(&mut fds, Some(&timeout)).expect("poll w_fd");
+        assert!(
+            ready > 0 && fds[0].revents().contains(rustix::event::PollFlags::ERR),
+            "port reader must exit promptly after stolen readiness + close (ready={ready}, revents={:?})",
+            fds[0].revents()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_fd_writer_closes_port_with_epipe_on_first_broken_pipe_write() {
+        let (host, owner_pid, dir) = test_host(8);
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        // Drop the read end before the first write so the first write fails with EPIPE.
+        drop(read_fd);
+
+        let opts = CorePortOpenOpts {
+            read: false,
+            write: true,
+            ..CorePortOpenOpts::default()
+        };
+        let port = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                None,
+                Some(std::fs::File::from(write_fd)),
+                0,
+                owner_pid,
+                CoreActorPortConfig::default(),
+                &opts,
+            )
+            .expect("open fd writer port");
+
+        // Send only ONE write; with no second write queued, the port must close with `epipe`.
+        let res = host
+            .port_command(port, owner_pid, Some(b"boom"), 0, &mut Vec::new())
+            .expect("first port_command accepted");
+        assert!(matches!(res, PortCmdResult::SyncOk));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while host.table.port_info(port).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            host.table.port_info(port).is_none(),
+            "broken inherited pipe must close port after first EPIPE write"
+        );
+
+        let epipe_atom = host.atom_table.intern("epipe");
+        let (_, _, slot_idx) = owner_pid.as_pid().expect("owner pid");
+        let slot = dir.shards[0].slot_arc(slot_idx).expect("owner slot");
+        let mut drained = Vec::new_in(OriginAlloc::new());
+        slot.drain_into(&mut drained);
+        let saw_epipe = drained.iter().any(|sig| {
+            matches!(
+                sig,
+                SignalEnvelope::Exit { from, reason, .. }
+                    if *from == port && reason.as_atom() == Some(epipe_atom)
+            )
+        });
+        assert!(
+            saw_epipe,
+            "owner must receive port exit with POSIX `epipe`, got {drained:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_fd_writer_normal_close_drains_accepted_backlog() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let code = Arc::new(dreamvm_core_code::CodeServer::new());
+        let host = CorePortHost::new(
+            Arc::clone(&dir),
+            &atoms,
+            Arc::new(move || Arc::clone(&code)),
+            8,
+            1 << 20,
+        );
+        let (_, owner_pid, _) = dir.reserve_pid_on(0);
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let opts = CorePortOpenOpts {
+            read: false,
+            write: true,
+            ..CorePortOpenOpts::default()
+        };
+        let port = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                None,
+                Some(std::fs::File::from(write_fd)),
+                0,
+                owner_pid,
+                CoreActorPortConfig {
+                    high_watermark: 1 << 20,
+                    low_watermark: 1 << 19,
+                    ..CoreActorPortConfig::default()
+                },
+                &opts,
+            )
+            .expect("open fd writer port");
+
+        // Chunk 1 exceeds the pipe buffer so the writer thread blocks inside `write_all`,
+        // forcing chunk 2 into PortTable's pending_queue while chunk 1 is still in flight.
+        let chunk1 = vec![b'A'; 256 * 1024];
+        let chunk2 = b"TAIL-BACKLOG-CHUNK".to_vec();
+        let expected_len = chunk1.len() + chunk2.len();
+
+        assert!(matches!(
+            host.port_command(port, owner_pid, Some(&chunk1), 0, &mut Vec::new())
+                .expect("chunk1"),
+            PortCmdResult::SyncOk
+        ));
+        // Wait briefly so chunk1 is actively writing in the background writer thread.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(matches!(
+            host.port_command(port, owner_pid, Some(&chunk2), 0, &mut Vec::new())
+                .expect("chunk2"),
+            PortCmdResult::QueuedAsync { .. }
+        ));
+
+        // Normal close must keep both chunk1 and chunk2 eligible to drain!
+        host.port_close(port, owner_pid, &mut Vec::new())
+            .expect("normal close");
+
+        // Now drain the pipe from the reader side and verify every accepted byte arrives.
+        let mut reader = std::fs::File::from(read_fd);
+        let mut received = Vec::with_capacity(expected_len);
+        let mut buf = [0u8; 8192];
+        while received.len() < expected_len {
+            let n = reader.read(&mut buf).expect("read drained bytes");
+            assert!(n > 0, "pipe closed before draining accepted backlog");
+            received.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(&received[..chunk1.len()], chunk1.as_slice());
+        assert_eq!(&received[chunk1.len()..], chunk2.as_slice());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while host.table.port_info(port).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            host.table.port_info(port).is_none(),
+            "flushing inherited writer port must retire once backlog finishes draining"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_drain_thread_spawn_closes_port_instead_of_stranding_busy_queue() {
+        let (host, owner_pid, dir) = test_host(8);
+        let (_read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let write_file = std::fs::File::from(write_fd);
+        set_nonblocking_fd(&write_file).expect("nonblock");
+
+        // Fill the pipe buffer so the next nonblocking write returns WouldBlock.
+        let filler = [0u8; 4096];
+        loop {
+            match (&write_file).write(&filler) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected pipe fill error: {e}"),
+            }
+        }
+
+        let drv = Arc::new(OsSpawnPortDriver::new(
+            "spawn",
+            true,
+            host.atoms.ebadf,
+            None,
+            None,
+        ));
+        drv.fail_drain_spawn.store(true, Ordering::Release);
+        *lock_poisoned(&drv.stdin) = Some(Arc::new(write_file));
+
+        let reservation = host.table.reserve_port(0, owner_pid).expect("reserve");
+        let port = reservation.port();
+        let _ = drv.drain.set(WriteDrain {
+            port,
+            table: Arc::downgrade(&host.table),
+            host: Arc::downgrade(&host.trap_host),
+            metas: Arc::downgrade(&host.metas),
+            atom_table: Arc::clone(&host.atom_table),
+            closed_atom: host.atoms.closed,
+        });
+        let port = reservation
+            .publish(
+                PortDriverKind::Custom(Box::new(OsSpawnDriverRef(Arc::clone(&drv)))),
+                CoreActorPortConfig {
+                    high_watermark: 16,
+                    low_watermark: 8,
+                    ..CoreActorPortConfig::default()
+                },
+                host.trap_host.as_ref(),
+            )
+            .expect("publish");
+
+        // Writing onto the full pipe triggers WouldBlock -> request_drain fails ->
+        // port must close immediately rather than stranding bytes on a busy port.
+        let _ = host.port_command(port, owner_pid, Some(&[b'x'; 64]), 0, &mut Vec::new());
+        assert!(
+            host.table.port_info(port).is_none(),
+            "failed drain thread launch must close the port rather than stranding a busy queue"
+        );
+        let eagain_atom = host.atom_table.intern("eagain");
+        let (_, _, slot_idx) = owner_pid.as_pid().expect("owner pid");
+        let slot = dir.shards[0].slot_arc(slot_idx).expect("owner slot");
+        let mut drained = Vec::new_in(OriginAlloc::new());
+        slot.drain_into(&mut drained);
+        assert!(
+            drained.iter().any(|sig| matches!(
+                sig,
+                SignalEnvelope::Exit { from, reason, .. }
+                    if *from == port && reason.as_atom() == Some(eagain_atom)
+            )),
+            "failed drain spawn must propagate OS errno atom on exit, got {drained:?}"
+        );
+    }
+
+    #[test]
+    fn open_port_rejects_invalid_packet_framing_widths() {
+        let (host, owner_pid, _dir) = test_host(8);
+        for invalid in [0u8, 3, 5, 8, 255] {
+            let opts = CorePortOpenOpts {
+                framing: CorePortFraming::Packet(invalid),
+                ..CorePortOpenOpts::default()
+            };
+            let err = host
+                .open_port(
+                    0,
+                    owner_pid,
+                    CorePortOpenName::RamFile("ram_file_drv".to_owned()),
+                    opts,
+                )
+                .expect_err("invalid packet width must return BadOpt");
+            assert!(
+                matches!(err, CorePortErr::BadOpt),
+                "width {invalid} returned {err:?}"
+            );
+        }
+        assert!(host.live_ports().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_pty_and_socket_stolen_readiness_do_not_block_and_cancel_promptly() {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+        // 1. Direct stolen-readiness probe on an empty blocking Unix stream socket:
+        //    admission chooses `SocketDontWait` (`MSG_DONTWAIT`) and returns
+        //    WouldBlock without setting O_NONBLOCK.
+        let (sock_a, sock_b) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("unix socketpair");
+        assert!(
+            !rustix::fs::fcntl_getfl(&sock_a)
+                .expect("sock getfl")
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+        let (mut sock_file, sock_mode) =
+            admit_inherited_fd(std::fs::File::from(sock_a), false).expect("admit unix socket");
+        assert_eq!(sock_mode, InheritedIoMode::SocketDontWait);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sock_probe = std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            let _ = tx.send(
+                read_nonblocking_with_mode(&mut sock_file, sock_mode, &mut buf)
+                    .map_err(|e| e.kind()),
+            );
+        });
+        let sock_res = rx
+            .recv_timeout(std::time::Duration::from_millis(250))
+            .expect("socket nonblocking read must return WouldBlock promptly");
+        assert_eq!(sock_res, Err(ErrorKind::WouldBlock));
+        sock_probe.join().expect("sock probe joined");
+        drop(sock_b);
+
+        // 2. Real Linux PTY slave stolen-readiness probe + competing-reader cancellation test:
+        //    admission reopens `/dev/pts/N` privately with `O_NONBLOCK` so stolen
+        //    readiness returns `WouldBlock` without blocking or mutating `O_NONBLOCK`.
+        let Ok(master) = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+        else {
+            // Skip PTY portion only if the container disallows /dev/ptmx.
+            return;
+        };
+        grantpt(&master).expect("grantpt");
+        unlockpt(&master).expect("unlockpt");
+        let slave_path = ptsname(&master, Vec::new()).expect("ptsname");
+        let slave_path_str = slave_path.to_str().expect("utf8 slave path");
+        let slave_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(slave_path_str)
+            .expect("open pty slave");
+        let mut termios = rustix::termios::tcgetattr(&slave_file).expect("tcgetattr");
+        termios.make_raw();
+        rustix::termios::tcsetattr(&slave_file, rustix::termios::OptionalActions::Now, &termios)
+            .expect("tcsetattr raw");
+        assert!(
+            !rustix::fs::fcntl_getfl(&slave_file)
+                .expect("pty getfl")
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+
+        // Deterministic stolen-byte check after `poll(2)` reports readiness:
+        // write one byte to master, observe `POLLIN` on the slave, steal the
+        // byte from a duplicate fd, then verify reading the admitted private
+        // nonblocking slave returns `WouldBlock` without mutating `O_NONBLOCK`.
+        rustix::io::write(&master, b"s").expect("write pty byte");
+        let mut poll_fds = [rustix::event::PollFd::new(
+            &slave_file,
+            rustix::event::PollFlags::IN,
+        )];
+        let poll_timeout = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 250_000_000,
+        };
+        assert_eq!(
+            rustix::event::poll(&mut poll_fds, Some(&poll_timeout)).expect("poll pty slave"),
+            1
+        );
+        assert!(poll_fds[0].revents().contains(rustix::event::PollFlags::IN));
+
+        let mut stealer_slave = slave_file.try_clone().expect("dup slave for stealer");
+        let mut stolen = [0u8; 1];
+        assert_eq!(stealer_slave.read(&mut stolen).expect("steal byte"), 1);
+        assert_eq!(&stolen, b"s");
+        drop(stealer_slave);
+
+        let (mut direct_slave, direct_mode) =
+            admit_inherited_fd(slave_file.try_clone().expect("clone slave"), false)
+                .expect("admit pty slave");
+        assert_eq!(direct_mode, InheritedIoMode::DirectNonblocking);
+        let (ptx, prx) = std::sync::mpsc::channel();
+        let pty_probe = std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            let _ = ptx.send(
+                read_nonblocking_with_mode(&mut direct_slave, direct_mode, &mut buf)
+                    .map_err(|e| e.kind()),
+            );
+        });
+        let pty_outcome = prx.recv_timeout(std::time::Duration::from_millis(250));
+        if pty_outcome.is_err() {
+            let _ = rustix::io::write(&master, b"x");
+        }
+        assert_eq!(
+            pty_outcome
+                .expect("PTY admitted read must return WouldBlock promptly after stolen byte"),
+            Err(ErrorKind::WouldBlock)
+        );
+        pty_probe.join().expect("pty probe joined");
+        assert!(
+            !rustix::fs::fcntl_getfl(&slave_file)
+                .expect("pty getfl after")
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+
+        // End-to-end PTY port: verify data read via `FIONREAD > 0` and prompt
+        // reader cancellation on `port_close` without writing any wake byte.
+        let (host, owner_pid, dir) = test_host(8);
+        let opts = CorePortOpenOpts {
+            read: true,
+            write: false,
+            binary_mode: true,
+            ..CorePortOpenOpts::default()
+        };
+        let port = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                Some(slave_file),
+                None,
+                0,
+                owner_pid,
+                CoreActorPortConfig {
+                    active_mode: ActiveMode::True,
+                    ..CoreActorPortConfig::default()
+                },
+                &opts,
+            )
+            .expect("open pty fd port");
+
+        rustix::io::write(&master, b"hi").expect("write pty payload");
+        let (_, _, owner_slot_idx) = owner_pid.as_pid().expect("owner pid");
+        let owner_slot = dir.shards[0].slot_arc(owner_slot_idx).expect("owner slot");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut got_data = false;
+        while !got_data && std::time::Instant::now() < deadline {
+            let mut drained = Vec::new_in(OriginAlloc::new());
+            owner_slot.drain_into(&mut drained);
+            if drained
+                .iter()
+                .any(|sig| matches!(sig, SignalEnvelope::Message { from, .. } if *from == port))
+            {
+                got_data = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(got_data, "PTY port must deliver bytes via FIONREAD path");
+
+        host.port_close(port, owner_pid, &mut Vec::new())
+            .expect("close pty fd port");
+
+        // Once the port reader exits and drops the last slave fd, polling `master`
+        // reports `POLLHUP` without needing any wake byte.
+        let timeout = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 500_000_000,
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            &master,
+            rustix::event::PollFlags::IN,
+        )];
+        let ready = rustix::event::poll(&mut fds, Some(&timeout)).expect("poll pty master");
+        assert!(
+            ready > 0 && fds[0].revents().contains(rustix::event::PollFlags::HUP),
+            "PTY port reader must exit promptly on close (ready={ready}, revents={:?})",
+            fds[0].revents()
+        );
+        drop(master);
+
+        // Verify PTY EOF (`POLLHUP` with `FIONREAD == 0`) exits cleanly instead of spinning.
+        let master2 = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+            .expect("openpt2");
+        grantpt(&master2).expect("grantpt2");
+        unlockpt(&master2).expect("unlockpt2");
+        let slave2_path = ptsname(&master2, Vec::new()).expect("ptsname2");
+        let slave2 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(slave2_path.to_str().expect("utf8 slave2 path"))
+            .expect("open pty slave2");
+        let port2 = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                Some(slave2),
+                None,
+                0,
+                owner_pid,
+                CoreActorPortConfig::default(),
+                &opts,
+            )
+            .expect("open pty2 fd port");
+        drop(master2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while host.table.port_info(port2).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            host.table.port_info(port2).is_none(),
+            "closing PTY master must terminate non-eof port promptly without spinning on FIONREAD==0"
+        );
+
+        // 3. Canonical PTY VEOF (Ctrl-D on empty line) must return Ok(0) and deliver `{Port, eof}`
+        //    instead of spinning on `FIONREAD == 0`, while keeping caller's fd blocking.
+        let master3 = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+            .expect("openpt3");
+        grantpt(&master3).expect("grantpt3");
+        unlockpt(&master3).expect("unlockpt3");
+        let slave3_path = ptsname(&master3, Vec::new()).expect("ptsname3");
+        let slave3 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(slave3_path.to_str().expect("utf8 slave3 path"))
+            .expect("open pty slave3");
+        // Keep a caller reference to verify its open file description never gets O_NONBLOCK.
+        let caller_slave3 = slave3.try_clone().expect("clone caller slave3");
+        assert!(
+            !rustix::fs::fcntl_getfl(&caller_slave3)
+                .expect("caller slave3 getfl before")
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+        let eof_opts = CorePortOpenOpts {
+            read: true,
+            write: false,
+            binary_mode: true,
+            eof: true,
+            ..CorePortOpenOpts::default()
+        };
+        let port3 = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                Some(slave3),
+                None,
+                0,
+                owner_pid,
+                CoreActorPortConfig {
+                    active_mode: ActiveMode::True,
+                    ..CoreActorPortConfig::default()
+                },
+                &eof_opts,
+            )
+            .expect("open canonical pty eof port");
+
+        // Drain any stale signals before sending canonical VEOF (`Ctrl-D` = 0x04).
+        let mut stale = Vec::new_in(OriginAlloc::new());
+        owner_slot.drain_into(&mut stale);
+        rustix::io::write(&master3, &[0x04]).expect("write canonical VEOF");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut saw_eof = false;
+        while !saw_eof && std::time::Instant::now() < deadline {
+            let mut drained = Vec::new_in(OriginAlloc::new());
+            owner_slot.drain_into(&mut drained);
+            if drained.iter().any(|sig| {
+                matches!(
+                    sig,
+                    SignalEnvelope::Message { from, payload }
+                        if *from == port3 && {
+                            let words: &[RawWord] = match payload {
+                                DetachedTerm::InlineWords { len, words, .. } => {
+                                    &words[..usize::from(*len)]
+                                }
+                                DetachedTerm::Slab(slab) => &slab.words,
+                                DetachedTerm::Immediate(_) => &[],
+                            };
+                            words.len() == 3
+                                && words[0] == RawWord::tuple_header(2)
+                                && words[1] == port3
+                                && words[2] == RawWord::atom(host.atoms.eof)
+                        }
+                )
+            }) {
+                saw_eof = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            saw_eof,
+            "canonical PTY Ctrl-D (VEOF) must deliver {{Port, eof}} instead of spinning"
+        );
+        assert!(
+            !rustix::fs::fcntl_getfl(&caller_slave3)
+                .expect("caller slave3 getfl after")
+                .contains(rustix::fs::OFlags::NONBLOCK),
+            "reopening PTY privately must never mutate O_NONBLOCK on caller's descriptor"
+        );
+        host.port_close(port3, owner_pid, &mut Vec::new())
+            .expect("close pty3");
+        drop(caller_slave3);
+        drop(master3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_pipe_writer_cancels_on_immediate_close_and_exits_on_host_drop() {
+        // 1. Full blocking pipe: immediate close (`kill` / `close_port_now`) must
+        //    unblock the writer without mutating caller O_NONBLOCK and close the
+        //    write end (`POLLHUP` observed on read end).
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let code = Arc::new(dreamvm_core_code::CodeServer::new());
+        let host = CorePortHost::new(
+            Arc::clone(&dir),
+            &atoms,
+            Arc::new(move || Arc::clone(&code)),
+            8,
+            1 << 20,
+        );
+        let (_, owner_pid, _) = dir.reserve_pid_on(0);
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let caller_write = write_fd.as_fd().try_clone_to_owned().expect("dup write_fd");
+        assert!(
+            !rustix::fs::fcntl_getfl(&caller_write)
+                .expect("caller write getfl before")
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+        let opts = CorePortOpenOpts {
+            read: false,
+            write: true,
+            ..CorePortOpenOpts::default()
+        };
+        let port = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                None,
+                Some(std::fs::File::from(write_fd)),
+                0,
+                owner_pid,
+                CoreActorPortConfig {
+                    high_watermark: 1 << 20,
+                    low_watermark: 1 << 19,
+                    ..CoreActorPortConfig::default()
+                },
+                &opts,
+            )
+            .expect("open blocking pipe writer port");
+
+        // Drop the caller's duplicate after verifying O_NONBLOCK stayed clear so
+        // the port's writer thread holds the sole write end of the pipe.
+        assert!(
+            !rustix::fs::fcntl_getfl(&caller_write)
+                .expect("caller write getfl after")
+                .contains(rustix::fs::OFlags::NONBLOCK),
+            "private writer reopen must not set O_NONBLOCK on caller's descriptor"
+        );
+        drop(caller_write);
+
+        // Exceed pipe buffer capacity so the writer blocks awaiting POLLOUT.
+        let big = vec![b'W'; 256 * 1024];
+        assert!(matches!(
+            host.port_command(port, owner_pid, Some(&big), 0, &mut Vec::new())
+                .expect("port_command big"),
+            PortCmdResult::SyncOk
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Immediate close (`close_port_now`) must cancel the blocked writer and drop its fd.
+        let killed = DetachedTerm::immediate(RawWord::atom(host.trap_host.dir.atom_killed));
+        host.table
+            .close_port_now(port, &killed, host.trap_host.as_ref())
+            .expect("immediate close");
+
+        let timeout = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 500_000_000,
+        };
+        // Poll with empty interest mask so `poll(2)` wakes only on `POLLHUP`
+        // (write end closed) rather than immediately on the buffered `POLLIN` bytes.
+        let mut fds = [rustix::event::PollFd::new(
+            &read_fd,
+            rustix::event::PollFlags::empty(),
+        )];
+        let ready = rustix::event::poll(&mut fds, Some(&timeout)).expect("poll read_fd");
+        assert!(
+            ready > 0 && fds[0].revents().contains(rustix::event::PollFlags::HUP),
+            "immediate close on full blocking pipe must unblock writer and trigger POLLHUP (ready={ready}, revents={:?})",
+            fds[0].revents()
+        );
+        drop(read_fd);
+        drop(host);
+
+        // 2. Dropping `CorePortHost` with an idle `AsyncFdWriter` parked in `cv.wait`
+        //    must wake the writer so it exits and drops its write fd (`POLLHUP`).
+        let (host2, owner_pid2, _dir2) = test_host(8);
+        let (read_fd2, write_fd2) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe2");
+        let _idle_port = host2
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                None,
+                Some(std::fs::File::from(write_fd2)),
+                0,
+                owner_pid2,
+                CoreActorPortConfig::default(),
+                &opts,
+            )
+            .expect("open idle fd writer port");
+        drop(host2);
+
+        let mut fds2 = [rustix::event::PollFd::new(
+            &read_fd2,
+            rustix::event::PollFlags::IN,
+        )];
+        let ready2 = rustix::event::poll(&mut fds2, Some(&timeout)).expect("poll read_fd2");
+        assert!(
+            ready2 > 0 && fds2[0].revents().contains(rustix::event::PollFlags::HUP),
+            "dropping CorePortHost must wake idle writer and close write fd (ready={ready2}, revents={:?})",
+            fds2[0].revents()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_port_close_returns_without_waiting_and_worker_thread_reaps_child() {
+        let (host, owner_pid, _dir) = test_host(8);
+        let port = host
+            .open_port(
+                0,
+                owner_pid,
+                CorePortOpenName::Spawn("sleep 0.25".to_owned()),
+                CorePortOpenOpts::default(),
+            )
+            .expect("open sleep port");
+        let (_, os_pid_opt) = host
+            .port_name_and_os_pid(port)
+            .expect("live port has os_pid");
+        let raw_pid = os_pid_opt.expect("spawned child os_pid");
+
+        // Closing the port on the caller/scheduler thread must return
+        // immediately without blocking in `Child::wait()` (even while the
+        // child outlives its port).
+        let started = std::time::Instant::now();
+        host.port_close(port, owner_pid, &mut Vec::new())
+            .expect("close spawned port");
+        let close_elapsed = started.elapsed();
+        assert!(
+            close_elapsed < std::time::Duration::from_millis(120),
+            "port_close must not block scheduler in Child::wait(), took {close_elapsed:?}"
+        );
+
+        // Dropping the host must also return promptly while the worker thread
+        // retains sole `Child` custody and reaps it once it exits.
+        let drop_started = std::time::Instant::now();
+        drop(host);
+        assert!(
+            drop_started.elapsed() < std::time::Duration::from_millis(120),
+            "dropping CorePortHost must not block scheduler in Child::wait()"
+        );
+
+        let pid = rustix::process::Pid::from_raw(raw_pid as i32).expect("valid pid");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while rustix::process::test_kill_process(pid).is_ok()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH),
+            "OS port worker thread must reap outliving Child so no zombie remains"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    fn open_private_nonblocking_rejects_wrong_direction_pipe_with_ebadf() {
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+
+        // A read-only pipe end must never be reopened writable, and a
+        // write-only pipe end must never be reopened readable.
+        let err_r_as_w = open_private_nonblocking(read_fd.as_fd(), true)
+            .expect_err("read-only pipe end must reject write reopen");
+        assert_eq!(err_r_as_w.raw_os_error(), Some(libc::EBADF));
+
+        let err_w_as_r = open_private_nonblocking(write_fd.as_fd(), false)
+            .expect_err("write-only pipe end must reject read reopen");
+        assert_eq!(err_w_as_r.raw_os_error(), Some(libc::EBADF));
+
+        // End-to-end `open_fd_port_with_files` admission rejects wrong-direction
+        // descriptors with `EBADF` without leaking a port slot.
+        let (host, owner_pid, _dir) = test_host(8);
+        let write_opts = CorePortOpenOpts {
+            read: false,
+            write: true,
+            ..CorePortOpenOpts::default()
+        };
+        let err = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                None,
+                Some(std::fs::File::from(
+                    read_fd.as_fd().try_clone_to_owned().expect("dup read"),
+                )),
+                0,
+                owner_pid,
+                CoreActorPortConfig::default(),
+                &write_opts,
+            )
+            .expect_err("read-only pipe end passed as writer must fail admission");
+        match err {
+            CorePortErr::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::EBADF)),
+            other => panic!("expected EBADF Io error, got {other:?}"),
+        }
+
+        let read_opts = CorePortOpenOpts {
+            read: true,
+            write: false,
+            ..CorePortOpenOpts::default()
+        };
+        let err = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                Some(std::fs::File::from(
+                    write_fd.as_fd().try_clone_to_owned().expect("dup write"),
+                )),
+                None,
+                0,
+                owner_pid,
+                CoreActorPortConfig::default(),
+                &read_opts,
+            )
+            .expect_err("write-only pipe end passed as reader must fail admission");
+        match err {
+            CorePortErr::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::EBADF)),
+            other => panic!("expected EBADF Io error, got {other:?}"),
+        }
+        assert!(host.live_ports().is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    fn blocking_dev_ptmx_master_is_rejected_at_fd_port_admission_with_einval() {
+        use rustix::pty::{OpenptFlags, openpt};
+
+        let Ok(master) = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+        else {
+            // Skip only if the container disallows opening /dev/ptmx.
+            return;
+        };
+        assert!(
+            !rustix::fs::fcntl_getfl(&master)
+                .expect("ptmx getfl")
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+
+        let (host, owner_pid, _dir) = test_host(8);
+        let read_opts = CorePortOpenOpts {
+            read: true,
+            write: false,
+            ..CorePortOpenOpts::default()
+        };
+        let err = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                Some(std::fs::File::from(
+                    master.as_fd().try_clone_to_owned().expect("dup ptmx"),
+                )),
+                None,
+                0,
+                owner_pid,
+                CoreActorPortConfig::default(),
+                &read_opts,
+            )
+            .expect_err("blocking /dev/ptmx reader must be rejected with EINVAL");
+        match err {
+            CorePortErr::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::EINVAL)),
+            other => panic!("expected EINVAL Io error, got {other:?}"),
+        }
+
+        let write_opts = CorePortOpenOpts {
+            read: false,
+            write: true,
+            ..CorePortOpenOpts::default()
+        };
+        let err = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                None,
+                Some(std::fs::File::from(
+                    master.as_fd().try_clone_to_owned().expect("dup ptmx"),
+                )),
+                0,
+                owner_pid,
+                CoreActorPortConfig::default(),
+                &write_opts,
+            )
+            .expect_err("blocking /dev/ptmx writer must be rejected with EINVAL");
+        match err {
+            CorePortErr::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(libc::EINVAL)),
+            other => panic!("expected EINVAL Io error, got {other:?}"),
+        }
+        assert!(host.live_ports().is_empty());
+
+        // An already-O_NONBLOCK `/dev/ptmx` master does not require mutating host
+        // flags and is admitted cleanly.
+        let nb_master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+            .expect("open second ptmx");
+        let nb_file = std::fs::File::from(nb_master);
+        set_nonblocking_fd(&nb_file).expect("set O_NONBLOCK on second ptmx");
+        let port = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                Some(nb_file),
+                None,
+                0,
+                owner_pid,
+                CoreActorPortConfig::default(),
+                &read_opts,
+            )
+            .expect("already-O_NONBLOCK /dev/ptmx is admitted");
+        host.port_close(port, owner_pid, &mut Vec::new())
+            .expect("close nonblocking ptmx port");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplex_fd_port_input_eof_while_flushing_preserves_metadata_until_retirement() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let code = Arc::new(dreamvm_core_code::CodeServer::new());
+        let host = CorePortHost::new(
+            Arc::clone(&dir),
+            &atoms,
+            Arc::new(move || Arc::clone(&code)),
+            8,
+            1 << 20,
+        );
+        let (_, owner_pid, _) = dir.reserve_pid_on(0);
+        let (_, other_pid, _) = dir.reserve_pid_on(0);
+
+        // 1. An unpublished reservation's metadata must survive an unrelated
+        //    `on_linked_process_exit` sweep until publication succeeds.
+        let other_port = host
+            .open_port(
+                0,
+                other_pid,
+                CorePortOpenName::RamFile("ram_file_drv".to_owned()),
+                CorePortOpenOpts::default(),
+            )
+            .expect("open other port");
+        let reservation = host.table.reserve_port(0, owner_pid).expect("reserve");
+        let reserved_port = reservation.port();
+        host.record_reserved_meta(
+            reserved_port,
+            "0/1".to_owned(),
+            None,
+            &CorePortOpenOpts::default(),
+        );
+        let normal = DetachedTerm::immediate(RawWord::atom(host.atoms.normal));
+        assert_eq!(host.on_linked_process_exit(other_pid, &normal), 1);
+        assert!(host.table.port_info(other_port).is_none());
+        assert!(
+            lock_poisoned(&host.metas).contains_key(&reserved_port.0),
+            "unpublished reservation metadata must not be evicted by unrelated process exit"
+        );
+        let published_port = reservation
+            .publish(
+                PortDriverKind::Custom(Box::new(RamFileDriver {
+                    state: Arc::new(Mutex::new(RamFilePort::new(true))),
+                })),
+                CoreActorPortConfig::default(),
+                host.trap_host.as_ref(),
+            )
+            .expect("publish reserved port");
+        host.mark_meta_published(published_port);
+        assert_eq!(
+            host.port_name_and_os_pid(published_port),
+            Some(("0/1".to_owned(), None))
+        );
+        host.port_close(published_port, owner_pid, &mut Vec::new())
+            .expect("close published port");
+        assert!(!lock_poisoned(&host.metas).contains_key(&published_port.0));
+
+        // 2. Duplex `{fd, 0, 1}` port with `eof: false`: closing input while
+        //    output is blocked/flushing transitions the port to `closing`, and
+        //    `port_name_and_os_pid` must keep reporting `"0/1"` until output
+        //    finishes draining and retires the generation.
+        let (in_read_fd, in_write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("in pipe");
+        let (out_read_fd, out_write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("out pipe");
+        let opts = CorePortOpenOpts {
+            read: true,
+            write: true,
+            eof: false,
+            ..CorePortOpenOpts::default()
+        };
+        let port = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                Some(std::fs::File::from(in_read_fd)),
+                Some(std::fs::File::from(out_write_fd)),
+                0,
+                owner_pid,
+                CoreActorPortConfig {
+                    high_watermark: 1 << 20,
+                    low_watermark: 1 << 19,
+                    ..CoreActorPortConfig::default()
+                },
+                &opts,
+            )
+            .expect("open duplex fd port");
+
+        let chunk1 = vec![b'E'; 256 * 1024];
+        let chunk2 = b"EOF-FLUSH-TAIL".to_vec();
+        assert!(matches!(
+            host.port_command(port, owner_pid, Some(&chunk1), 0, &mut Vec::new())
+                .expect("chunk1"),
+            PortCmdResult::SyncOk
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(matches!(
+            host.port_command(port, owner_pid, Some(&chunk2), 0, &mut Vec::new())
+                .expect("chunk2"),
+            PortCmdResult::QueuedAsync { .. }
+        ));
+
+        // Trigger input EOF while output is still flushing.
+        drop(in_write_fd);
+
+        // Wait until the reader observes EOF and transitions the port from
+        // `alive` (`lookup_probe().is_alive() == true`) into `closing`
+        // (`lookup_probe().is_alive() == false`, `port_info().is_some()`).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while host.table.lookup_probe(port).is_alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !host.table.lookup_probe(port).is_alive(),
+            "input EOF must start port close"
+        );
+        assert!(
+            host.table.port_info(port).is_some(),
+            "flushing duplex port must stay visible in port_info after input EOF"
+        );
+        assert_eq!(
+            host.port_name_and_os_pid(port),
+            Some(("0/1".to_owned(), None)),
+            "port_info(Port, name) must keep reporting \"0/1\" while flushing after input EOF"
+        );
+
+        // Drain the output pipe completely and verify metadata retires with the generation.
+        let mut out_reader = std::fs::File::from(out_read_fd);
+        let expected_len = chunk1.len() + chunk2.len();
+        let mut received = Vec::with_capacity(expected_len);
+        let mut buf = [0u8; 8192];
+        while received.len() < expected_len {
+            let n = out_reader.read(&mut buf).expect("read duplex output");
+            assert!(n > 0, "output pipe closed before draining");
+            received.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(&received[..chunk1.len()], chunk1.as_slice());
+        assert_eq!(&received[chunk1.len()..], chunk2.as_slice());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while (host.table.port_info(port).is_some()
+            || lock_poisoned(&host.metas).contains_key(&port.0))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(host.table.port_info(port).is_none());
+        assert!(!lock_poisoned(&host.metas).contains_key(&port.0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplex_fd_port_close_cancels_input_immediately_retains_meta_and_defers_closed_ack() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let code = Arc::new(dreamvm_core_code::CodeServer::new());
+        let host = CorePortHost::new(
+            Arc::clone(&dir),
+            &atoms,
+            Arc::new(move || Arc::clone(&code)),
+            8,
+            1 << 20,
+        );
+        let (_, owner_pid, owner_slot_idx) = dir.reserve_pid_on(0);
+        let (in_read_fd, in_write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("in pipe");
+        let (out_read_fd, out_write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("out pipe");
+        let opts = CorePortOpenOpts {
+            read: true,
+            write: true,
+            ..CorePortOpenOpts::default()
+        };
+        let port = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                Some(std::fs::File::from(in_read_fd)),
+                Some(std::fs::File::from(out_write_fd)),
+                0,
+                owner_pid,
+                CoreActorPortConfig {
+                    high_watermark: 1 << 20,
+                    low_watermark: 1 << 19,
+                    ..CoreActorPortConfig::default()
+                },
+                &opts,
+            )
+            .expect("open duplex fd port");
+
+        let chunk1 = vec![b'D'; 256 * 1024];
+        let chunk2 = b"DUPLEX-TAIL".to_vec();
+        assert!(matches!(
+            host.port_command(port, owner_pid, Some(&chunk1), 0, &mut Vec::new())
+                .expect("chunk1"),
+            PortCmdResult::SyncOk
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(matches!(
+            host.port_command(port, owner_pid, Some(&chunk2), 0, &mut Vec::new())
+                .expect("chunk2"),
+            PortCmdResult::QueuedAsync { .. }
+        ));
+
+        let owner_slot = dir.shards[0].slot_arc(owner_slot_idx).expect("owner slot");
+        let mut initial = Vec::new_in(OriginAlloc::new());
+        owner_slot.drain_into(&mut initial);
+
+        // Initiate message-close while output is blocked and input is idle.
+        host.port_close_msg(port, owner_pid, &mut Vec::new())
+            .expect("port_close_msg");
+
+        // 1. Input reader must exit immediately without waiting for output drain.
+        let timeout = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 500_000_000,
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            &in_write_fd,
+            rustix::event::PollFlags::empty(),
+        )];
+        let ready = rustix::event::poll(&mut fds, Some(&timeout)).expect("poll in_write_fd");
+        assert!(
+            ready > 0 && fds[0].revents().contains(rustix::event::PollFlags::ERR),
+            "duplex input reader must cancel immediately on close (ready={ready}, revents={:?})",
+            fds[0].revents()
+        );
+
+        // 2. Port metadata must stay live while output continues flushing.
+        assert!(host.table.port_info(port).is_some());
+        assert_eq!(
+            host.port_name_and_os_pid(port),
+            Some(("0/1".to_owned(), None))
+        );
+
+        // 3. `{Port, closed}` must NOT arrive before queued output finishes draining.
+        let is_port_closed_msg = |payload: &DetachedTerm| -> bool {
+            let words: &[RawWord] = match payload {
+                DetachedTerm::InlineWords { len, words, .. } => &words[..usize::from(*len)],
+                DetachedTerm::Slab(slab) => &slab.words,
+                DetachedTerm::Immediate(_) => return false,
+            };
+            words.len() == 3
+                && words[0] == RawWord::tuple_header(2)
+                && words[1] == port
+                && words[2] == RawWord::atom(host.atoms.closed)
+        };
+        let mut while_flushing = Vec::new_in(OriginAlloc::new());
+        owner_slot.drain_into(&mut while_flushing);
+        let saw_closed_early = while_flushing.iter().any(|sig| {
+            matches!(
+                sig,
+                SignalEnvelope::Message { from, payload }
+                    if *from == port && is_port_closed_msg(payload)
+            )
+        });
+        assert!(
+            !saw_closed_early,
+            "{{Port, closed}} must wait until output drains, got {while_flushing:?}"
+        );
+
+        // 4. Drain output pipe and verify every byte arrives, metadata retires, and `{Port, closed}` arrives.
+        let mut out_reader = std::fs::File::from(out_read_fd);
+        let expected_len = chunk1.len() + chunk2.len();
+        let mut received = Vec::with_capacity(expected_len);
+        let mut buf = [0u8; 8192];
+        while received.len() < expected_len {
+            let n = out_reader.read(&mut buf).expect("read duplex output");
+            assert!(n > 0, "output pipe closed before draining");
+            received.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(&received[..chunk1.len()], chunk1.as_slice());
+        assert_eq!(&received[chunk1.len()..], chunk2.as_slice());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while (host.table.port_info(port).is_some()
+            || lock_poisoned(&host.metas).contains_key(&port.0))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(host.table.port_info(port).is_none());
+        assert!(!lock_poisoned(&host.metas).contains_key(&port.0));
+
+        let mut after_drain = Vec::new_in(OriginAlloc::new());
+        owner_slot.drain_into(&mut after_drain);
+        let saw_closed_after = after_drain.iter().any(|sig| {
+            matches!(
+                sig,
+                SignalEnvelope::Message { from, payload }
+                    if *from == port && is_port_closed_msg(payload)
+            )
+        });
+        assert!(
+            saw_closed_after,
+            "owner must receive {{Port, closed}} after output finishes draining, got {after_drain:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_nonblocking_pipe_writer_drains_multi_chunk_payload_across_wouldblock() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let code = Arc::new(dreamvm_core_code::CodeServer::new());
+        let host = CorePortHost::new(
+            Arc::clone(&dir),
+            &atoms,
+            Arc::new(move || Arc::clone(&code)),
+            8,
+            1 << 20,
+        );
+        let (_, owner_pid, owner_slot_idx) = dir.reserve_pid_on(0);
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let write_file = std::fs::File::from(write_fd);
+        // Simulate an already-O_NONBLOCK descriptor inherited from the host.
+        set_nonblocking_fd(&write_file).expect("set O_NONBLOCK");
+
+        let opts = CorePortOpenOpts {
+            read: false,
+            write: true,
+            ..CorePortOpenOpts::default()
+        };
+        let port = host
+            .open_fd_port_with_files(
+                "0/1".to_owned(),
+                None,
+                Some(write_file),
+                0,
+                owner_pid,
+                CoreActorPortConfig {
+                    high_watermark: 1 << 20,
+                    low_watermark: 1 << 19,
+                    ..CoreActorPortConfig::default()
+                },
+                &opts,
+            )
+            .expect("open nonblocking fd writer port");
+
+        let chunk1 = vec![b'N'; 256 * 1024];
+        let chunk2 = vec![b'B'; 96 * 1024];
+        let chunk3 = b"NONBLOCK-FINAL-SUFFIX".to_vec();
+        let expected_len = chunk1.len() + chunk2.len() + chunk3.len();
+
+        assert!(matches!(
+            host.port_command(port, owner_pid, Some(&chunk1), 0, &mut Vec::new())
+                .expect("chunk1"),
+            PortCmdResult::SyncOk
+        ));
+        // Give the background writer thread time to fill the pipe and hit WouldBlock.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            host.table.port_info(port).is_some(),
+            "WouldBlock on inherited O_NONBLOCK pipe must not close the port"
+        );
+        assert!(matches!(
+            host.port_command(port, owner_pid, Some(&chunk2), 0, &mut Vec::new())
+                .expect("chunk2"),
+            PortCmdResult::QueuedAsync { .. }
+        ));
+        assert!(matches!(
+            host.port_command(port, owner_pid, Some(&chunk3), 0, &mut Vec::new())
+                .expect("chunk3"),
+            PortCmdResult::QueuedAsync { .. }
+        ));
+
+        host.port_close_msg(port, owner_pid, &mut Vec::new())
+            .expect("port_close_msg");
+
+        // Drain the pipe and confirm every byte of all three chunks arrives intact.
+        let mut reader = std::fs::File::from(read_fd);
+        let mut received = Vec::with_capacity(expected_len);
+        let mut buf = [0u8; 8192];
+        while received.len() < expected_len {
+            let n = reader.read(&mut buf).expect("read from nonblocking pipe");
+            assert!(
+                n > 0,
+                "pipe closed early after {}/{} bytes",
+                received.len(),
+                expected_len
+            );
+            received.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(&received[..chunk1.len()], chunk1.as_slice());
+        assert_eq!(
+            &received[chunk1.len()..chunk1.len() + chunk2.len()],
+            chunk2.as_slice()
+        );
+        assert_eq!(&received[chunk1.len() + chunk2.len()..], chunk3.as_slice());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while host.table.port_info(port).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(host.table.port_info(port).is_none());
+
+        let owner_slot = dir.shards[0].slot_arc(owner_slot_idx).expect("owner slot");
+        let mut drained = Vec::new_in(OriginAlloc::new());
+        owner_slot.drain_into(&mut drained);
+        assert!(drained.iter().any(|sig| {
+            matches!(
+                sig,
+                SignalEnvelope::Message { from, payload }
+                    if *from == port && {
+                        let words: &[RawWord] = match payload {
+                            DetachedTerm::InlineWords { len, words, .. } => &words[..usize::from(*len)],
+                            DetachedTerm::Slab(slab) => &slab.words,
+                            DetachedTerm::Immediate(_) => &[],
+                        };
+                        words.len() == 3
+                            && words[0] == RawWord::tuple_header(2)
+                            && words[1] == port
+                            && words[2] == RawWord::atom(host.atoms.closed)
+                    }
+            )
+        }));
+    }
 }
