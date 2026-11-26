@@ -14,7 +14,7 @@ use std::fmt;
 use erly_beam::stub_synth::{
     extract_beam_behaviours, extract_optional_callbacks_attr, stamp_spec_verified,
 };
-use erly_beam::{BeamError, CompanionSynthError, DebugInfo, EncodeError, ParsedBeam};
+use erly_beam::{BeamError, CompanionSynthError, DebugInfo, ParsedBeam};
 use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
 use erly_syntax::erl_ast::{
     Form, FunctionType, FunctionTypeShape, MapTypeEntry, TypeExpr, parse_forms,
@@ -126,13 +126,6 @@ pub enum SpecCheckError {
         /// Underlying parser error.
         source: BeamError,
     },
-    /// Failed to re-encode stamped `.beam` chunks.
-    BeamEncode {
-        /// Module name.
-        module: Atom,
-        /// Underlying encode error.
-        source: EncodeError,
-    },
     /// Failed to stamp `-dreamvm_spec_verified` into `Attr`.
     CompanionSynth {
         /// Module name.
@@ -176,9 +169,6 @@ impl fmt::Display for SpecCheckError {
             Self::BeamParse { module, source } => {
                 write!(f, "{}: failed to parse .beam: {source}", module.as_str())
             }
-            Self::BeamEncode { module, source } => {
-                write!(f, "{}: failed to encode .beam: {source}", module.as_str())
-            }
             Self::CompanionSynth { module, source } => {
                 write!(f, "{}: failed to stamp .beam: {source}", module.as_str())
             }
@@ -214,7 +204,18 @@ impl fmt::Display for SpecCheckError {
     }
 }
 
-impl std::error::Error for SpecCheckError {}
+impl std::error::Error for SpecCheckError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BeamParse { source, .. } => Some(source),
+            Self::CompanionSynth { source, .. } => Some(source),
+            Self::ErlangAst { source, .. } => Some(source),
+            Self::SpecBuild { source, .. } => Some(source),
+            Self::ElixirDbgi { source, .. } => Some(source),
+            Self::ElixirSpec { source, .. } => Some(source),
+        }
+    }
+}
 
 struct AnalyzedModule {
     module: Atom,

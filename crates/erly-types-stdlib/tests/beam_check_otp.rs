@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
-use erly_beam::is_spec_verified;
+use erly_beam::{BeamError, is_spec_verified};
 use erly_symbols::Atom;
 use erly_types_stdlib::beam_check::{
     BeamModuleInput, SpecDiagnosticKind, check_beam_modules, verify_and_stamp_modules,
@@ -349,5 +349,21 @@ auth(_Tok) -> ok.
         clean_summary.is_clean(),
         "union-collapsed impl should satisfy overloaded callback: {:?}",
         clean_summary.diagnostics
+    );
+}
+
+#[test]
+fn spec_check_error_exposes_typed_source_chain() {
+    // A non-.beam payload fails parsing; the returned error must expose the
+    // underlying `BeamError` through the standard `Error::source` chain.
+    let err = check_beam_modules(&[BeamModuleInput::new(
+        Atom::known("not_really_a_module"),
+        b"FOR1\x00\x00\x00\x08BEAMgarbage",
+    )])
+    .expect_err("corrupt container must fail");
+    let source = std::error::Error::source(&err).expect("typed cause exposed via source()");
+    assert!(
+        source.downcast_ref::<BeamError>().is_some(),
+        "source chain should reach the underlying BeamError, got: {err}"
     );
 }
