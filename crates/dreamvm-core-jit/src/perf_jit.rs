@@ -3,9 +3,12 @@
 //! Standard `perf-<pid>.map` and Linux `perf inject --jit` (`jitdump`) symbol and
 //! `.beam` `Line`-chunk source-line emission (`#![forbid(unsafe_code)]`).
 //!
-//! Zero runtime overhead when disabled: `JitCompiler` checks a single `OnceLock`
-//! pointer unless `DREAMVM_PERF_MAP` / `DREAMVM_JITDUMP` is enabled in the environment
-//! or a [`PerfJitProfiler`] is explicitly attached to the compiler.
+//! When profiling is disabled, `JitCompiler` checks its optional profiler handle and the
+//! process-global `OnceLock` (`DREAMVM_PERF_MAP` / `DREAMVM_JITDUMP`) and skips all symbol
+//! formatting and I/O. The `jitdump` sink writes the `jitdump` v1 binary stream directly to disk
+//! without creating an executable `mmap` discovery marker on the dump file (preserving
+//! `#![forbid(unsafe_code)]` and W^X). Callers that want a terminal `JIT_CODE_CLOSE` record invoke
+//! [`PerfJitProfiler::write_close`] explicitly.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -92,7 +95,7 @@ pub struct ParsedJitdump {
     pub records: Vec<ParsedJitdumpRecord>,
 }
 
-/// Sink writing `perf-<pid>.map` text ranges and/or Linux `jitdump` records.
+/// Sink writing `perf-<pid>.map` text ranges and/or Linux `jitdump` v1 records.
 pub struct PerfJitProfiler {
     perf_map: Option<BufWriter<File>>,
     jitdump: Option<BufWriter<File>>,
@@ -101,8 +104,44 @@ pub struct PerfJitProfiler {
     next_code_index: u64,
 }
 
+#[cfg(target_os = "linux")]
+fn current_tid(fallback_pid: u32) -> u32 {
+    thread_local! {
+        static CACHED_TID: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
+    CACHED_TID.with(|cell| {
+        let cached = cell.get();
+        if cached != 0 {
+            return cached;
+        }
+        let tid = std::fs::read_link("/proc/thread-self")
+            .ok()
+            .and_then(|target| {
+                target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<u32>().ok())
+            })
+            .filter(|&id| id != 0)
+            .unwrap_or(fallback_pid);
+        cell.set(tid);
+        tid
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+fn current_tid(fallback_pid: u32) -> u32 {
+    fallback_pid
+}
+
 impl PerfJitProfiler {
-    /// Opens a profiler writing to `perf_map_path` and/or `jitdump_path` (`jitheader` written immediately).
+    /// Opens a profiler writing to `perf_map_path` and/or `jitdump_path` (`jitheader` written
+    /// immediately).
+    ///
+    /// This `#![forbid(unsafe_code)]` file-only writer does not `mmap` the dump file for Linux
+    /// `perf record` auto-discovery, and records timestamps as elapsed nanoseconds since profiler
+    /// creation (`0` in `jitheader`).
     pub fn open(
         perf_map_path: Option<&Path>,
         jitdump_path: Option<&Path>,
@@ -153,10 +192,24 @@ impl PerfJitProfiler {
 
     /// Emits `record` to `perf-<pid>.map` and/or `jitdump` (emitting `JIT_CODE_DEBUG_INFO`
     /// immediately before `JIT_CODE_LOAD` as required by `perf inject --jit`).
+    ///
+    /// Returns [`std::io::ErrorKind::InvalidInput`] without writing partial output or advancing
+    /// the binary `code_index` if an encoded `jitdump` record exceeds `u32::MAX` bytes.
     pub fn emit_symbol(&mut self, record: &PerfSymbolRecord) -> std::io::Result<()> {
         if record.code_bytes.is_empty() {
             return Ok(());
         }
+        let dump_sizes = if self.jitdump.is_some() {
+            let debug_size = if record.debug_lines.is_empty() {
+                None
+            } else {
+                Some(encoded_debug_info_size(&record.debug_lines)?)
+            };
+            let load_size = encoded_code_load_size(&record.symbol, record.code_bytes.len())?;
+            Some((debug_size, load_size))
+        } else {
+            None
+        };
         if let Some(map_w) = &mut self.perf_map {
             writeln!(
                 map_w,
@@ -169,16 +222,24 @@ impl PerfJitProfiler {
         }
         let ts = self.now_ns();
         let pid = self.pid;
+        let tid = current_tid(pid);
         let code_index = self.next_code_index;
-        if let Some(dump_w) = &mut self.jitdump {
-            if !record.debug_lines.is_empty() {
-                write_debug_info_record(dump_w, ts, record.code_addr, &record.debug_lines)?;
+        if let (Some(dump_w), Some((debug_size, load_size))) = (&mut self.jitdump, dump_sizes) {
+            if let Some(total_u32) = debug_size {
+                write_debug_info_record(
+                    dump_w,
+                    total_u32,
+                    ts,
+                    record.code_addr,
+                    &record.debug_lines,
+                )?;
             }
             write_code_load_record(
                 dump_w,
+                load_size,
                 ts,
                 pid,
-                pid,
+                tid,
                 code_index,
                 record.code_addr,
                 &record.symbol,
@@ -222,21 +283,63 @@ fn sanitize_cstr_bytes(s: &str) -> &[u8] {
     }
 }
 
-fn write_debug_info_record(
-    w: &mut impl Write,
-    timestamp: u64,
-    code_addr: u64,
-    entries: &[PerfLineEntry],
-) -> std::io::Result<()> {
+fn encoded_debug_info_size(entries: &[PerfLineEntry]) -> std::io::Result<u32> {
     // Prefix (16 B) + code_addr (8 B) + nr_entry (8 B) = 32 B + sum(8 + 4 + 4 + file.len() + 1)
     let mut total_size: usize = 32;
     for e in entries {
         let fname = sanitize_cstr_bytes(&e.file);
-        total_size = total_size.saturating_add(16 + fname.len() + 1);
+        let entry_len = 16usize
+            .checked_add(fname.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "JIT_CODE_DEBUG_INFO record size overflows usize",
+                )
+            })?;
+        total_size = total_size.checked_add(entry_len).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "JIT_CODE_DEBUG_INFO record size overflows usize",
+            )
+        })?;
     }
-    let Ok(total_u32) = u32::try_from(total_size) else {
-        return Ok(());
-    };
+    u32::try_from(total_size).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("JIT_CODE_DEBUG_INFO record size {total_size} exceeds u32::MAX"),
+        )
+    })
+}
+
+fn encoded_code_load_size(symbol: &str, code_len: usize) -> std::io::Result<u32> {
+    // Prefix (16 B) + pid (4) + tid (4) + vma (8) + code_addr (8) + code_size (8) + code_index (8) = 56 B
+    let sym = sanitize_cstr_bytes(symbol);
+    let total_size = 56usize
+        .checked_add(sym.len())
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(code_len))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "JIT_CODE_LOAD record size overflows usize",
+            )
+        })?;
+    u32::try_from(total_size).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("JIT_CODE_LOAD record size {total_size} exceeds u32::MAX"),
+        )
+    })
+}
+
+fn write_debug_info_record(
+    w: &mut impl Write,
+    total_u32: u32,
+    timestamp: u64,
+    code_addr: u64,
+    entries: &[PerfLineEntry],
+) -> std::io::Result<()> {
     w.write_all(&JIT_CODE_DEBUG_INFO.to_le_bytes())?;
     w.write_all(&total_u32.to_le_bytes())?;
     w.write_all(&timestamp.to_le_bytes())?;
@@ -258,6 +361,7 @@ fn write_debug_info_record(
 #[allow(clippy::too_many_arguments)]
 fn write_code_load_record(
     w: &mut impl Write,
+    total_u32: u32,
     timestamp: u64,
     pid: u32,
     tid: u32,
@@ -266,14 +370,7 @@ fn write_code_load_record(
     symbol: &str,
     code_bytes: &[u8],
 ) -> std::io::Result<()> {
-    // Prefix (16 B) + pid (4) + tid (4) + vma (8) + code_addr (8) + code_size (8) + code_index (8) = 56 B
     let sym = sanitize_cstr_bytes(symbol);
-    let total_size = 56usize
-        .saturating_add(sym.len() + 1)
-        .saturating_add(code_bytes.len());
-    let Ok(total_u32) = u32::try_from(total_size) else {
-        return Ok(());
-    };
     w.write_all(&JIT_CODE_LOAD.to_le_bytes())?;
     w.write_all(&total_u32.to_le_bytes())?;
     w.write_all(&timestamp.to_le_bytes())?;
@@ -329,7 +426,8 @@ pub fn global_perf_profiler() -> Option<&'static Mutex<PerfJitProfiler>> {
         .as_ref()
 }
 
-/// Parses a binary `jitdump` stream (`#![forbid(unsafe_code)]`) for conformance verification.
+/// Parses the `jitdump` v1 binary subset emitted by [`PerfJitProfiler`]
+/// (`JIT_CODE_DEBUG_INFO`, `JIT_CODE_LOAD`, and optional header-only terminal `JIT_CODE_CLOSE`).
 pub fn parse_jitdump_bytes(bytes: &[u8]) -> Result<ParsedJitdump, String> {
     if bytes.len() < JITDUMP_HEADER_SIZE as usize {
         return Err(format!(
@@ -363,6 +461,11 @@ pub fn parse_jitdump_bytes(bytes: &[u8]) -> Result<ParsedJitdump, String> {
         return Err(format!("bad jitdump magic {magic:#x}"));
     }
     let version = read_u32(4)?;
+    if version != JITDUMP_VERSION {
+        return Err(format!(
+            "unsupported jitdump version {version} (expected {JITDUMP_VERSION})"
+        ));
+    }
     let hdr_size = read_u32(8)? as usize;
     if hdr_size < JITDUMP_HEADER_SIZE as usize || hdr_size > bytes.len() {
         return Err(format!("invalid header size {hdr_size}"));
@@ -457,6 +560,14 @@ pub fn parse_jitdump_bytes(bytes: &[u8]) -> Result<ParsedJitdump, String> {
                 });
             }
             JIT_CODE_CLOSE => {
+                if rec_size != 16 {
+                    return Err(format!(
+                        "invalid JIT_CODE_CLOSE size {rec_size} (expected 16)"
+                    ));
+                }
+                if rec_end != bytes.len() {
+                    return Err(format!("trailing bytes after JIT_CODE_CLOSE at {rec_end}"));
+                }
                 records.push(ParsedJitdumpRecord::Close);
             }
             other => {
@@ -521,5 +632,90 @@ mod tests {
             err.contains("size mismatch") || err.contains("overflow"),
             "expected overflow-safe code_size rejection, got: {err}"
         );
+    }
+
+    #[test]
+    fn parse_jitdump_rejects_unsupported_version_and_invalid_close() {
+        for bad_ver in [0u32, 2u32] {
+            let mut buf = valid_header();
+            buf[4..8].copy_from_slice(&bad_ver.to_le_bytes());
+            let err = parse_jitdump_bytes(&buf).unwrap_err();
+            assert!(
+                err.contains("unsupported jitdump version"),
+                "expected version rejection for v{bad_ver}, got: {err}"
+            );
+        }
+
+        // Payload-bearing JIT_CODE_CLOSE must be rejected.
+        let mut buf = valid_header();
+        buf.extend_from_slice(&JIT_CODE_CLOSE.to_le_bytes());
+        buf.extend_from_slice(&24u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        let err = parse_jitdump_bytes(&buf).unwrap_err();
+        assert!(
+            err.contains("JIT_CODE_CLOSE size"),
+            "expected payload-bearing Close rejection, got: {err}"
+        );
+
+        // Trailing records after JIT_CODE_CLOSE must be rejected.
+        let mut buf = valid_header();
+        for _ in 0..2 {
+            buf.extend_from_slice(&JIT_CODE_CLOSE.to_le_bytes());
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let err = parse_jitdump_bytes(&buf).unwrap_err();
+        assert!(
+            err.contains("trailing bytes after JIT_CODE_CLOSE"),
+            "expected trailing-record rejection after Close, got: {err}"
+        );
+    }
+
+    #[test]
+    fn encoded_record_size_rejects_u32_overflow() {
+        let err = encoded_code_load_size("beam:m:f/0", usize::MAX).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let over_u32 = (u32::MAX as usize).saturating_sub(10);
+        let err = encoded_code_load_size("beam:m:f/0", over_u32).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn jitdump_records_generating_thread_tid_separately_from_pid() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dump_path = tmp.path().join("jit-tid.dump");
+        let mut profiler = PerfJitProfiler::open(None, Some(&dump_path)).expect("open jitdump");
+
+        let worker_tid = std::thread::spawn(move || {
+            let tid = current_tid(std::process::id());
+            profiler
+                .emit_symbol(&PerfSymbolRecord {
+                    code_addr: 0x4000,
+                    symbol: "beam:worker:f/0".to_owned(),
+                    code_bytes: vec![0x90, 0xC3],
+                    debug_lines: vec![],
+                })
+                .expect("emit_symbol on worker thread");
+            profiler.write_close().expect("write_close");
+            tid
+        })
+        .join()
+        .expect("join worker");
+
+        let bytes = std::fs::read(&dump_path).expect("read jitdump");
+        let parsed = parse_jitdump_bytes(&bytes).expect("parse valid jitdump");
+        match parsed.records.first() {
+            Some(ParsedJitdumpRecord::CodeLoad { pid, tid, .. }) => {
+                assert_eq!(*pid, std::process::id());
+                assert_eq!(*tid, worker_tid);
+                #[cfg(target_os = "linux")]
+                assert_ne!(
+                    *tid, *pid,
+                    "background thread CodeLoad must record worker TID, not process leader PID"
+                );
+            }
+            other => panic!("expected CodeLoad record, got {other:?}"),
+        }
     }
 }
