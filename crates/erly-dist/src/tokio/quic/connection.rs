@@ -106,16 +106,17 @@ pub struct QuicDistStats {
     pub control_epochs_acked: u64,
     /// Whether this connection resumed a cached TLS 1.3 session ticket (`1-RTT`).
     ///
-    /// Initiator connections report the negotiated TLS resumption state,
-    /// inferred from ticket retrievals observed during the handshake.
-    /// Acceptor connections always report `false` because Quinn does not
-    /// expose server-side TLS resumption metadata.
+    /// Initiator connections report an inferred TLS resumption flag based on
+    /// ticket retrievals observed during the handshake rather than reading TLS
+    /// internals directly. Acceptor connections always report `false` because
+    /// Quinn does not expose server-side TLS resumption metadata.
     pub session_resumed: bool,
     /// Whether the server accepted the initiator's `send_name` as `0-RTT`
     /// early data.
     ///
-    /// Acceptor connections always report `false` because Quinn does not
-    /// expose server-side `0-RTT` acceptance metadata.
+    /// Early data is attempted when `allow_0rtt_handshake` is enabled and
+    /// `0-RTT` state is available; acceptor connections always report `false`
+    /// because Quinn does not expose server-side `0-RTT` acceptance metadata.
     pub used_0rtt_handshake: bool,
     /// Current remote UDP socket address observed by QUIC (reflects NAT / port
     /// rebinding).
@@ -833,11 +834,10 @@ impl QuicDistConnection {
 
     /// Whether this connection resumed a cached TLS 1.3 session ticket (`1-RTT`).
     ///
-    /// Initiator connections report the negotiated TLS resumption state,
-    /// inferred from ticket retrievals observed during the handshake rather
-    /// than read from TLS internals. Acceptor connections always report
-    /// `false` because Quinn does not expose server-side TLS resumption
-    /// metadata.
+    /// Initiator connections report an inferred TLS resumption flag based on
+    /// ticket retrievals observed during the handshake rather than reading TLS
+    /// internals directly. Acceptor connections always report `false` because
+    /// Quinn does not expose server-side TLS resumption metadata.
     #[must_use]
     pub fn is_session_resumed(&self) -> bool {
         self.session_resumed
@@ -846,10 +846,10 @@ impl QuicDistConnection {
     /// Whether the server accepted the initiator's `send_name` as `0-RTT`
     /// early data.
     ///
-    /// The early data is always transmitted when `allow_0rtt_handshake` is
-    /// enabled; this records only whether the server accepted it. Acceptor
-    /// connections always report `false` because Quinn does not expose
-    /// server-side `0-RTT` acceptance metadata.
+    /// Early data is attempted when `allow_0rtt_handshake` is enabled and
+    /// `0-RTT` state is available; this records whether early data was sent
+    /// and accepted by the server. Acceptor connections always report `false`
+    /// because Quinn does not expose server-side `0-RTT` acceptance metadata.
     #[must_use]
     pub fn used_0rtt_handshake(&self) -> bool {
         self.used_0rtt_handshake

@@ -9,7 +9,7 @@
 //! | :--- | :--- | :--- |
 //! | **0. Control & Heartbeat** | `1` dedicated bidirectional stream | Runs the `Framing::Packet4` distribution handshake, `0x0000_0000` keepalive ticks, `GOAWAY`, and explicit [`QuicDistConnection::sync_epoch`] barriers. |
 //! | **1. Causal Actor Lanes (`0..L`, default `64`)** | `L` persistent unidirectional streams (`lane = causal_lane_for(&msg, L)`) | Every PID-targeted signal (`SEND`, `SEND_SENDER`, `EXIT*`, `MONITOR_P_EXIT*` including `{RegName, Node}` `'DOWN'`, `LINK`, `UNLINK_ID*`, `GROUP_LEADER`, `SPAWN_REPLY`) hashes `Pid(to)` onto the exact same QUIC stream with its own per-lane `AtomCache`, so UDP packet loss or reordering on one lane causes zero stall and zero `ATOM_CACHE_REF` race on the other `L - 1` lanes. |
-//! | **2. Ephemeral Bulk Streams (`>= 256 KiB`)** | Short-lived unidirectional stream per large payload | Bound back to the originating causal lane by a `16 B` [`BulkTransferToken`] (`22 B` ticket on the causal lane) and reassembled in bounded `<= 64 KiB` chunks under [`DEFAULT_MAX_INFLIGHT_BULK_BYTES`] so same-receiver causal FIFO holds while multi-megabyte transfers never block small RPCs on other lanes. |
+//! | **2. Ephemeral Bulk Streams (`>= 256 KiB`)** | Short-lived unidirectional stream per large payload | Bound back to the selected causal lane by a `16 B` [`BulkTransferToken`] (`22 B` ticket on the causal lane) and reassembled in bounded `<= 64 KiB` chunks under [`DEFAULT_MAX_INFLIGHT_BULK_BYTES`]; every message co-routed onto that lane queues behind the bulk payload in FIFO order, while small RPCs on other lanes keep flowing. |
 //!
 //! ## Quick start
 //!

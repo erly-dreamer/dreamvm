@@ -22,11 +22,13 @@
 //!    indices.
 //! 3. **Stream Class 2 (`StreamClass::EphemeralBulk`)** — Short-lived
 //!    unidirectional QUIC stream opened per `>= bulk_threshold_bytes`
-//!    (default `256 KiB`) payload. Bound back to the sender's causal lane by a
+//!    (default `256 KiB`) payload. Bound back to the selected causal lane by a
 //!    `16 B` [`BulkTransferToken`] ticket frame (`22 B` total on the causal
-//!    lane) so subsequent messages on that same `(SenderKey, TargetKey)` pair
-//!    wait for the bulk payload to land in exact FIFO order while unrelated
-//!    lanes experience zero head-of-line blocking.
+//!    lane). The lane writer emits later frames only behind the ticket, and
+//!    the lane's inbound reader pauses until the bulk payload lands, so every
+//!    message co-routed onto that lane — including different targets hashing
+//!    to it — waits in exact FIFO order while other lanes see no head-of-line
+//!    blocking.
 
 use crate::{AltactTarget, DistMessage, MonitorTarget};
 use erly_etf::Term;

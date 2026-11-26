@@ -119,6 +119,15 @@ pub trait LocalAsyncAdapter {
     /// `EAGAIN`/`WouldBlock`) MUST handle the retry internally and only
     /// surface an error once the connection is genuinely lost. Surfacing a
     /// transient send failure would tear down a healthy connection.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the returned future stops waiting for completion. Subsequent
+    /// progress of a started transfer depends on the adapter: background-writer
+    /// adapters (such as the QUIC connection) continue or fail the transfer on
+    /// the connection independently, while inline stream adapters may leave
+    /// queued bytes requiring a later flush, so callers must not assume the
+    /// write was cancelled.
     async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
 
     /// Encode a distribution message and append it to the outbound buffer

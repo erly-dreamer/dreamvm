@@ -188,9 +188,14 @@ impl QuicTransportTuning {
 pub struct QuicConnectOptions {
     /// Address of the EPMD daemon to query. Default: `127.0.0.1:4369`.
     pub epmd_address: SocketAddr,
-    /// QUIC connect timeout. Default: `10 s`.
+    /// Deadline for each peer-discovery operation: the EPMD port lookup and,
+    /// when the peer's host is a name, the DNS resolution. Direct-address
+    /// entries bypass discovery and never apply it. QUIC establishment and
+    /// the distribution handshake are bounded by [`Self::handshake_timeout`].
+    /// Default: `10 s`.
     pub connect_timeout: Duration,
-    /// TLS + distribution handshake timeout. Default: `10 s`.
+    /// Deadline for the awaited QUIC connection establishment plus the
+    /// TLS 1.3 and distribution handshake. Default: `10 s`.
     pub handshake_timeout: Duration,
     /// How long without inbound frames/ticks before the peer is declared dead.
     /// Default: `60 s`.
