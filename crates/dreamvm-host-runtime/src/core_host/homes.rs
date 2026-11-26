@@ -1090,6 +1090,8 @@ impl HostTimerService {
     }
 }
 
+type StopHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShutdownPhase {
     Running,
@@ -1137,7 +1139,7 @@ pub(crate) struct CoreNodeInner {
     pub(crate) subsystems: Option<Arc<HostBeamSubsystems>>,
     pub(crate) external_native_hooks: std::sync::OnceLock<()>,
     pub(crate) boot_reports: Mutex<Vec<Box<dyn std::any::Any + Send + Sync>>>,
-    pub(crate) on_stop_hooks: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    pub(crate) on_stop_hooks: Mutex<Option<Vec<StopHook>>>,
     shutdown_state: Mutex<ShutdownPhase>,
     shutdown_cvar: Condvar,
     pub(crate) backend: CorePoolBackend,
@@ -1800,7 +1802,7 @@ impl CoreNodeInner {
         };
         publish.outcome = outcome;
 
-        let stop_hooks: Vec<Box<dyn FnOnce() + Send>> = self
+        let stop_hooks: Vec<StopHook> = self
             .on_stop_hooks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4248,8 +4250,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 .schedule(deadline, raw_ctx.self_pid, &self.inner.dir)
                                 .is_err()
                             {
-                                let reason =
-                                    RawWord::atom(self.inner.atoms.intern("system_limit"));
+                                let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
                                 return self.emit_raise_exit_step(raw_ctx.heap, reason);
                             }
                             self.wait_state = StackfulWaitState::Sleeping { deadline };
@@ -5078,27 +5079,36 @@ impl CoreNode {
 
     /// Answers a [`CoreDeferredReply`] from any off-scheduler task or thread,
     /// routing through the caller's one-shot alias when present so timed-out
-    /// callers never receive stale mailbox messages!
+    /// callers never receive stale mailbox messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Box::new((deferred, error)))` when the VM is stopped or
+    /// `reply` fails `BeamEncode`, returning the unconsumed token so the caller
+    /// retains custody.
     pub fn reply_deferred<R: NifBeamEncode>(
         &self,
         deferred: CoreDeferredReply,
         reply: &R,
-    ) -> Result<(), SendError> {
+    ) -> Result<(), Box<(CoreDeferredReply, SendError)>> {
         if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(SendError::VmStopped);
+            return Err(Box::new((deferred, SendError::VmStopped)));
         }
         let mut temp = RegionOwner::with_capacity(16, 8);
-        let reply_w = self
-            .inner
-            .encode_on(reply, &mut temp)
-            .map_err(SendError::Encode)?;
+        let reply_w = match self.inner.encode_on(reply, &mut temp) {
+            Ok(w) => w,
+            Err(err) => return Err(Box::new((deferred, SendError::Encode(err)))),
+        };
         let det = deferred.from.reply_term(&mut temp, reply_w);
         match deferred.from.reply_route() {
             Some(GenReplyRoute::Alias(ref_id)) => {
                 let _ = self.inner.dir.send_alias_reply(RawWord::nil(), ref_id, det);
                 Ok(())
             }
-            Some(GenReplyRoute::Pid(pid)) => self.inner.send_detached(pid, det),
+            Some(GenReplyRoute::Pid(pid)) => self
+                .inner
+                .send_detached(pid, det)
+                .map_err(|err| Box::new((deferred, err))),
             None => Ok(()),
         }
     }
@@ -6056,8 +6066,33 @@ impl CoreNode {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(CoreSpawnError::ProcessLimitReached)?;
+        struct PidRollbackGuard<'a> {
+            dir: &'a PidSlotDirectory,
+            pid: RawWord,
+            armed: bool,
+        }
+        impl Drop for PidRollbackGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.dir.release_pid(self.pid);
+                }
+            }
+        }
+        let mut pid_guard = PidRollbackGuard {
+            dir: &self.inner.dir,
+            pid: raw_pid,
+            armed: true,
+        };
         let cohort = self.inner.atoms.intern("dreamvm_native_service");
         let (origin_slot, account) = self.inner.lease_native_account(raw_pid, cohort);
+        let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
+        // Armed before `run_init` so any pre-publication rejection, name collision,
+        // or unwind retires the PID-keyed resource lease along with the PID slot.
+        let owner_guard = OwnerDownOnDrop {
+            owners: Arc::clone(&self.inner.owners),
+            pid: cpid,
+            _account: account,
+        };
         let mut adapter = {
             let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
             CoreTypedServiceAdapter::new(state, Arc::clone(&self.inner))
@@ -6067,19 +6102,16 @@ impl CoreNode {
             adapter.run_init(raw_pid)
         };
         if let Err(reason) = init_res {
-            self.inner.dir.release_pid(raw_pid);
             return Err(CoreSpawnError::InitFailed(reason));
         }
 
         if let Some(reg_name) = name {
             let name_atom = self.inner.atoms.intern(reg_name);
             if !self.inner.dir.register_name(name_atom, raw_pid) {
-                self.inner.dir.release_pid(raw_pid);
                 return Err(CoreSpawnError::NameRegistrationFailed(reg_name.to_owned()));
             }
         }
 
-        let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
         struct GuardedSvc {
             // `_guard` MUST precede `inner` so `OwnerDownOnDrop` fires while `inner`'s
             // `CoreResource` handles are still alive!
@@ -6143,11 +6175,7 @@ impl CoreNode {
 
         let svc_box: Box<dyn ServiceHomeObj> = Box::new(GuardedSvc {
             inner: Box::new(adapter),
-            _guard: OwnerDownOnDrop {
-                owners: Arc::clone(&self.inner.owners),
-                pid: cpid,
-                _account: account,
-            },
+            _guard: owner_guard,
         });
 
         if let Some(slot) = self.inner.dir.slot_for_pid(raw_pid) {
@@ -6172,6 +6200,7 @@ impl CoreNode {
             trace: Vec::new(),
             seq_token: None,
         });
+        pid_guard.armed = false;
 
         Ok(CoreProcessHandle {
             raw_pid,
@@ -9051,6 +9080,10 @@ mod tty_tests {
 #[cfg(test)]
 mod custody_unit_tests {
     use super::*;
+    use crate::core_host::gen_server::{
+        CoreCallReply, CoreCastAction, CoreServiceCtx, CoreServiceInitCtx,
+    };
+    use dreamvm_core_actor::GenCallFrom;
     use dreamvm_nif::core_codec::encode_to_detached_slab;
 
     #[test]
@@ -9083,8 +9116,7 @@ mod custody_unit_tests {
         let ids = tref.ids();
         let wrong_creation =
             ErlRef::new(local_node.clone(), 99, &[ids[0], ids[1], ids[2]]).unwrap();
-        let wrong_high_word =
-            ErlRef::new(local_node.clone(), 7, &[ids[0], ids[1], 1]).unwrap();
+        let wrong_high_word = ErlRef::new(local_node.clone(), 7, &[ids[0], ids[1], 1]).unwrap();
         let equal_short = ErlRef::new(local_node, 7, &[ids[0], ids[1]]).unwrap();
 
         assert_eq!(svc.read_timer(&wrong_creation).unwrap(), None);
@@ -9602,11 +9634,8 @@ mod custody_unit_tests {
         let caller = vm
             .node()
             .spawn_process(CoreProcessSpec::thread(move |ctx| {
-                let enc_err = ctx.call::<FailEncode, i64>(
-                    target_pid,
-                    &FailEncode,
-                    Duration::from_secs(1),
-                );
+                let enc_err =
+                    ctx.call::<FailEncode, i64>(target_pid, &FailEncode, Duration::from_secs(1));
                 assert!(matches!(enc_err, Err(CallError::Encode(_))));
                 let ok_reply = ctx
                     .call::<i64, i64>(target_pid, &1_i64, Duration::from_secs(2))
@@ -9784,9 +9813,10 @@ mod custody_unit_tests {
 
     #[test]
     fn wait_error_distinguishes_worker_spawn_and_panic_from_vm_stopped() {
-        let spawn_err = WaitError::from_spawn_blocking(crate::oneshot::SpawnBlockingError::SpawnFailed(
-            std::io::Error::new(std::io::ErrorKind::WouldBlock, "EAGAIN"),
-        ));
+        let spawn_err =
+            WaitError::from_spawn_blocking(crate::oneshot::SpawnBlockingError::SpawnFailed(
+                std::io::Error::new(std::io::ErrorKind::WouldBlock, "EAGAIN"),
+            ));
         assert!(matches!(
             spawn_err,
             WaitError::WorkerSpawn(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
@@ -9885,6 +9915,398 @@ mod custody_unit_tests {
 
         drop(receipt);
         let _ = child.exit("kill");
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn birth_monitor_unpolled_observer_drop_closes_and_wakes_waiters() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = Arc::clone(&vm.node().inner);
+        let state = Arc::new(BirthMonitorSharedState {
+            state: Mutex::new(BirthMonitorOutcomeState {
+                outcome: None,
+                closed: false,
+                #[cfg(not(feature = "tokio"))]
+                next_waiter_id: 0,
+                #[cfg(not(feature = "tokio"))]
+                wakers: Vec::new(),
+            }),
+            cvar: std::sync::Condvar::new(),
+            #[cfg(feature = "tokio")]
+            notify: tokio::sync::Notify::new(),
+        });
+        let obs_pid = RawWord::local_pid(0, 999, 0);
+        let mon_ref = alloc_kernel_ref_id();
+        let observer = make_birth_observer_home(
+            obs_pid,
+            mon_ref,
+            0,
+            dreamvm_alloc::NativeAccount::none(),
+            Arc::clone(&state),
+            Arc::clone(&inner),
+        );
+
+        #[cfg(not(feature = "tokio"))]
+        let woke = {
+            use std::sync::atomic::AtomicUsize;
+            struct CountWake(AtomicUsize);
+            impl std::task::Wake for CountWake {
+                fn wake(self: Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+            let waker = core::task::Waker::from(Arc::clone(&counter));
+            state.state.lock().unwrap().wakers.push((0, waker));
+            counter
+        };
+
+        let waiter_state = Arc::clone(&state);
+        let waiter_inner = Arc::clone(&inner);
+        let waiter = std::thread::spawn(move || {
+            wait_birth_monitor_blocking(
+                &waiter_state,
+                &waiter_inner,
+                Some(Duration::from_secs(5)),
+                None,
+            )
+        });
+
+        // Drop the observer without ever polling it.
+        drop(observer);
+
+        assert!(
+            state.state.lock().unwrap().closed,
+            "dropping an unpolled birth observer must mark the receipt closed"
+        );
+        #[cfg(not(feature = "tokio"))]
+        assert!(
+            woke.0.load(Ordering::SeqCst) >= 1,
+            "dropping an unpolled birth observer must wake registered async waiters"
+        );
+        let wait_res = waiter.join().unwrap();
+        assert!(
+            matches!(wait_res, Err(WaitError::VmStopped)),
+            "pending blocking waiter must observe VmStopped when unpolled observer drops, got {wait_res:?}"
+        );
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn encode_nif_on_owner_rolls_back_heap_accounting_on_error() {
+        struct RollbackProbeRes;
+        impl dreamvm_resources::NifResource for RollbackProbeRes {
+            const RESOURCE_NAME: &'static str = "custody_rollback_probe_res";
+            fn live_count() -> &'static std::sync::atomic::AtomicUsize {
+                static COUNT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                &COUNT
+            }
+        }
+
+        struct FailAfterAlloc(Vec<u8>, dreamvm_nif::Resource<RollbackProbeRes>);
+        impl NifBeamEncode for FailAfterAlloc {
+            fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
+                &self,
+                sink: &mut S,
+            ) -> Result<RawWord, CoreEncodeError> {
+                let _ = self.0.as_slice().encode_beam(sink)?;
+                let _ = self.1.encode_beam(sink)?;
+                Err(CoreEncodeError::SystemLimit)
+            }
+        }
+
+        let atoms = AtomTable::with_bootstrap();
+        let resources = SharedColdResourceTable::new();
+        let mut owner = RegionOwner::with_capacity(64, 8);
+        owner.bin_vheap_limit = 16;
+        let before_top = owner.young_top;
+        let before_vheap = owner.bin_vheap_young;
+        let before_gc = owner.needs_gc;
+        let before_bins = owner.offheap_bin_count();
+        let before_cold = owner.cold.len();
+        let res = encode_nif_on_owner(
+            &FailAfterAlloc(vec![7u8; 256], dreamvm_nif::Resource::new(RollbackProbeRes)),
+            &mut owner,
+            &atoms,
+            Some(&resources),
+            None,
+        );
+        assert!(matches!(res, Err(CoreEncodeError::SystemLimit)));
+        assert_eq!(owner.young_top, before_top);
+        assert_eq!(owner.bin_vheap_young, before_vheap);
+        assert_eq!(owner.needs_gc, before_gc);
+        assert_eq!(
+            owner.offheap_bin_count(),
+            before_bins,
+            "failed encode must roll back off-heap refc binary slots"
+        );
+        assert_eq!(
+            owner.cold.len(),
+            before_cold,
+            "failed encode must roll back cold resource custody entries"
+        );
+    }
+
+    #[test]
+    fn spawn_service_rolls_back_pid_and_resource_lease_on_init_error_and_unwind() {
+        struct InitOutcomeSvc {
+            should_panic: bool,
+            captured: Arc<Mutex<Option<CoreResourceOwner>>>,
+        }
+        impl CoreTypedService for InitOutcomeSvc {
+            type CallReq = i64;
+            type CallReply = i64;
+            type CastMsg = i64;
+
+            fn init(&mut self, ctx: &mut CoreServiceInitCtx<'_>) -> Result<(), String> {
+                *self.captured.lock().unwrap() = Some(ctx.resource_owner().clone());
+                if self.should_panic {
+                    panic!("service init unwind");
+                }
+                Err("bad_init".to_owned())
+            }
+
+            fn handle_call(
+                &mut self,
+                _from: GenCallFrom,
+                req: i64,
+                _ctx: &mut CoreServiceCtx<'_>,
+            ) -> CoreCallReply<i64> {
+                CoreCallReply::Reply(req)
+            }
+        }
+
+        struct DummyOwned;
+        impl dreamvm_resources::NifResource for DummyOwned {
+            const RESOURCE_NAME: &'static str = "custody_dummy_owned";
+            fn live_count() -> &'static std::sync::atomic::AtomicUsize {
+                static COUNT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                &COUNT
+            }
+        }
+        impl dreamvm_resources::core_resource::CoreOnOwnerDown for DummyOwned {
+            fn on_owner_down(&self, _owner: ErlPid) {}
+        }
+
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let before_count = vm.node().inner.dir.process_count();
+
+        let cap_err = Arc::new(Mutex::new(None));
+        let err = vm
+            .node()
+            .spawn_service(
+                InitOutcomeSvc {
+                    should_panic: false,
+                    captured: Arc::clone(&cap_err),
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, CoreSpawnError::InitFailed(ref s) if s == "bad_init"));
+        assert!(
+            dreamvm_resources::core_resource::CoreResource::new_owned(
+                DummyOwned,
+                cap_err.lock().unwrap().as_ref().unwrap(),
+            )
+            .is_err(),
+            "resource lease must be retired when service init returns Err"
+        );
+        assert_eq!(vm.node().inner.dir.process_count(), before_count);
+
+        let cap_panic = Arc::new(Mutex::new(None));
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = vm.node().spawn_service(
+                InitOutcomeSvc {
+                    should_panic: true,
+                    captured: Arc::clone(&cap_panic),
+                },
+                None,
+            );
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            dreamvm_resources::core_resource::CoreResource::new_owned(
+                DummyOwned,
+                cap_panic.lock().unwrap().as_ref().unwrap(),
+            )
+            .is_err(),
+            "resource lease must be retired when service init unwinds"
+        );
+        assert_eq!(
+            vm.node().inner.dir.process_count(),
+            before_count,
+            "PID reservation must be released when service init unwinds"
+        );
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn core_typed_service_reply_encode_error_deferred_retry_and_info_vm_context() {
+        struct ConditionalReply(Option<i64>);
+        impl NifBeamEncode for ConditionalReply {
+            fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
+                &self,
+                sink: &mut S,
+            ) -> Result<RawWord, CoreEncodeError> {
+                match self.0 {
+                    Some(v) => v.encode_beam(sink),
+                    None => Err(CoreEncodeError::SystemLimit),
+                }
+            }
+        }
+
+        struct CustodySvc {
+            info_tx: std::sync::mpsc::Sender<OwnedTerm>,
+            defer_tx: std::sync::mpsc::Sender<CoreDeferredReply>,
+        }
+        impl CoreTypedService for CustodySvc {
+            type CallReq = i64;
+            type CallReply = ConditionalReply;
+            type CastMsg = i64;
+
+            fn handle_call(
+                &mut self,
+                from: GenCallFrom,
+                req: i64,
+                ctx: &mut CoreServiceCtx<'_>,
+            ) -> CoreCallReply<ConditionalReply> {
+                match req {
+                    1 => CoreCallReply::Reply(ConditionalReply(None)),
+                    2 => CoreCallReply::Stop {
+                        reason: "normal".to_owned(),
+                        reply: Some(ConditionalReply(None)),
+                    },
+                    3 => {
+                        let tok = ctx.defer(from);
+                        let (tok, err) = *ctx
+                            .reply_deferred(tok, &ConditionalReply(None))
+                            .expect_err("encode failure must return unconsumed deferred token");
+                        assert!(matches!(err, CoreEncodeError::SystemLimit));
+                        ctx.reply_deferred(tok, &ConditionalReply(Some(333)))
+                            .expect("retry with valid reply succeeds");
+                        CoreCallReply::Defer
+                    }
+                    _ => {
+                        let _ = self.defer_tx.send(ctx.defer(from));
+                        CoreCallReply::Defer
+                    }
+                }
+            }
+
+            fn handle_info(
+                &mut self,
+                msg: RawWord,
+                ctx: &mut CoreServiceCtx<'_>,
+            ) -> CoreCastAction {
+                if let Ok(owned) = ctx.decode_info::<OwnedTerm>(msg) {
+                    let _ = self.info_tx.send(owned);
+                }
+                CoreCastAction::Continue
+            }
+        }
+
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(2)).unwrap();
+        let node = vm.node().clone();
+
+        // 1. Reply encode error in CoreCallReply::Reply exits service with {reply_encode_error, _}.
+        let (itx, _irx) = std::sync::mpsc::channel();
+        let (dtx, _drx) = std::sync::mpsc::channel();
+        let svc1 = node
+            .spawn_service(
+                CustodySvc {
+                    info_tx: itx,
+                    defer_tx: dtx,
+                },
+                None,
+            )
+            .unwrap();
+        let err1 = node
+            .call_blocking::<i64, i64>(&svc1, &1, Duration::from_secs(2))
+            .unwrap_err();
+        match err1 {
+            CallError::ServerDown(reason) => {
+                let (tag, _msg) = reason.decode::<(Atom, String)>().unwrap();
+                assert_eq!(tag, Atom::known("reply_encode_error"));
+            }
+            other => panic!("expected ServerDown(reply_encode_error), got {other:?}"),
+        }
+
+        // 2. Reply encode error in CoreCallReply::Stop with reply exits {reply_encode_error, _}.
+        let (itx, _irx) = std::sync::mpsc::channel();
+        let (dtx, _drx) = std::sync::mpsc::channel();
+        let svc2 = node
+            .spawn_service(
+                CustodySvc {
+                    info_tx: itx,
+                    defer_tx: dtx,
+                },
+                None,
+            )
+            .unwrap();
+        let err2 = node
+            .call_blocking::<i64, i64>(&svc2, &2, Duration::from_secs(2))
+            .unwrap_err();
+        match err2 {
+            CallError::ServerDown(reason) => {
+                let (tag, _msg) = reason.decode::<(Atom, String)>().unwrap();
+                assert_eq!(tag, Atom::known("reply_encode_error"));
+            }
+            other => panic!("expected ServerDown(reply_encode_error), got {other:?}"),
+        }
+
+        // 3. In-turn deferred reply retry + off-scheduler deferred reply retry + decode_info VM context.
+        let (itx, irx) = std::sync::mpsc::channel();
+        let (dtx, drx) = std::sync::mpsc::channel();
+        let svc3 = node
+            .spawn_service(
+                CustodySvc {
+                    info_tx: itx,
+                    defer_tx: dtx,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            node.call_blocking::<i64, i64>(&svc3, &3, Duration::from_secs(2))
+                .unwrap(),
+            333
+        );
+        let svc3_clone = svc3.clone();
+        let node_clone = node.clone();
+        let call_thread = std::thread::spawn(move || {
+            node_clone.call_blocking::<i64, i64>(&svc3_clone, &4, Duration::from_secs(2))
+        });
+        let tok = drx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (tok, err) = *node
+            .reply_deferred(tok, &ConditionalReply(None))
+            .expect_err("off-scheduler encode failure returns unconsumed token");
+        assert!(matches!(
+            err,
+            SendError::Encode(CoreEncodeError::SystemLimit)
+        ));
+        node.reply_deferred(tok, &444_i64)
+            .expect("off-scheduler retry succeeds");
+        assert_eq!(call_thread.join().unwrap().unwrap(), 444);
+
+        struct InfoProbeRes(u64);
+        impl dreamvm_resources::NifResource for InfoProbeRes {
+            const RESOURCE_NAME: &'static str = "svc_info_resource_custody_check";
+            fn live_count() -> &'static std::sync::atomic::AtomicUsize {
+                static COUNT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                &COUNT
+            }
+        }
+
+        let probe_res = dreamvm_nif::Resource::new(InfoProbeRes(90210));
+        node.send(&svc3, &probe_res).unwrap();
+        let retained = irx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let decoded = retained
+            .decode::<dreamvm_nif::Resource<InfoProbeRes>>()
+            .expect("decode_info must preserve the VM SharedColdResourceTable");
+        assert_eq!(decoded.with_value(|v| v.0).unwrap(), 90210);
         let _ = vm.stop();
     }
 }

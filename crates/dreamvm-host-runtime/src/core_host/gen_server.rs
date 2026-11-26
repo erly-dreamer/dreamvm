@@ -45,6 +45,7 @@ pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
     node: Option<LocalNode<'_>>,
 ) -> Result<RawWord, CoreEncodeError> {
     let from = owner.young_top;
+    let mark = owner.young_mark();
     let mut err: Option<CoreEncodeError> = None;
     let out = owner.with_heap_mut(|h: &mut HeapMut<'_>| {
         let mut sink = HeapMutSink::new(h, atoms);
@@ -65,9 +66,13 @@ pub(crate) fn encode_nif_on_owner<T: NifBeamEncode>(
         }
     });
     if let Some(e) = err {
+        owner.rewind_young(mark);
         return Err(e);
     }
-    let (mut word, overflow) = out.ok_or(CoreEncodeError::SystemLimit)?;
+    let Some((mut word, overflow)) = out else {
+        owner.rewind_young(mark);
+        return Err(CoreEncodeError::SystemLimit);
+    };
     if let Some(ov) = overflow {
         owner.absorb_overflow(ov, from, core::slice::from_mut(&mut word));
     }
@@ -247,9 +252,7 @@ pub enum CoreCastAction {
 pub struct CoreServiceCtx<'a> {
     self_pid: RawWord,
     resource_owner: &'a CoreResourceOwner,
-    atoms: &'a AtomTable,
-    resources: &'a SharedColdResourceTable,
-    node: LocalNode<'a>,
+    inner: &'a CoreNodeInner,
     pub(crate) heap: &'a mut RegionOwner,
     outbound: &'a mut Vec<(RawWord, DetachedTerm)>,
     alias_outbound: &'a mut Vec<(u64, DetachedTerm)>,
@@ -286,13 +289,27 @@ impl<'a> CoreServiceCtx<'a> {
         CoreDeferredReply::new(from)
     }
 
-    /// Answers a previously deferred `$gen_call` directly from the service actor.
+    /// Encodes `reply` and stages a deferred `$gen_call` response on this turn's
+    /// outbound queue.
+    ///
+    /// Returning `Ok(())` acknowledges encoding and turn-local staging; the
+    /// scheduler delivers staged replies after the callback returns. If the
+    /// caller has neither a local PID nor a local reply-alias route, staging is
+    /// a no-op (unlike OTP's `gen:reply/2`, which also routes remote PIDs).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Box::new((deferred, error)))` if `reply` fails `BeamEncode`,
+    /// returning the unconsumed [`CoreDeferredReply`] so the caller may retry or drop it.
     pub fn reply_deferred<R: NifBeamEncode>(
         &mut self,
         deferred: CoreDeferredReply,
         reply: &R,
-    ) -> Result<(), CoreEncodeError> {
-        self.send_gen_reply(&deferred.from, reply)
+    ) -> Result<(), Box<(CoreDeferredReply, CoreEncodeError)>> {
+        if let Err(err) = self.send_gen_reply(&deferred.from, reply) {
+            return Err(Box::new((deferred, err)));
+        }
+        Ok(())
     }
 
     pub(crate) fn send_gen_reply<R: NifBeamEncode>(
@@ -300,47 +317,35 @@ impl<'a> CoreServiceCtx<'a> {
         from: &GenCallFrom,
         reply: &R,
     ) -> Result<(), CoreEncodeError> {
-        let reply_w = encode_nif_on_owner(
-            reply,
-            self.heap,
-            self.atoms,
-            Some(self.resources),
-            Some(self.node),
-        )?;
+        let reply_w = self.inner.encode_on(reply, self.heap)?;
         from.push_reply(self.heap, reply_w, self.outbound, self.alias_outbound);
         Ok(())
     }
 
-    /// Sends a `BeamEncode` message to `target_pid`.
+    /// Encodes, detaches, and stages a `BeamEncode` message to `target_pid` in
+    /// this turn's outbound list.
+    ///
+    /// Returning `Ok(())` acknowledges construction and turn-local staging; the
+    /// scheduler delivers staged messages after the callback returns.
     pub fn send<M: NifBeamEncode>(
         &mut self,
         target_pid: RawWord,
         msg: &M,
     ) -> Result<(), CoreEncodeError> {
-        let w = encode_nif_on_owner(
-            msg,
-            self.heap,
-            self.atoms,
-            Some(self.resources),
-            Some(self.node),
-        )?;
+        let w = self.inner.encode_on(msg, self.heap)?;
         let det = DetachedTerm::from_owner(self.heap, w);
         self.outbound.push((target_pid, det));
         Ok(())
     }
 
-    /// Decodes an arbitrary info `RawWord` from the service's heap.
+    /// Decodes an arbitrary info `RawWord` from the service's heap, preserving
+    /// the VM's atom, resource, and node tables for retained terms such as
+    /// [`OwnedTerm`](dreamvm_nif::core_codec::OwnedTerm).
     pub fn decode_info<T>(&self, word: RawWord) -> Result<T, CoreDecodeError>
     where
         T: for<'turn> NifBeamDecode<'turn>,
     {
-        decode_nif_on_owner(
-            self.heap,
-            word,
-            self.atoms,
-            Some(self.resources),
-            Some(self.node),
-        )
+        self.inner.decode_on(self.heap, word)
     }
 
     /// Schedules a same-pid `.beam` `M:F(Args)` call via `SuspendedContinuation`!
@@ -353,13 +358,7 @@ impl<'a> CoreServiceCtx<'a> {
     ) -> Result<(), CoreEncodeError> {
         let mut raw_args = Vec::with_capacity(args.len());
         for a in args {
-            raw_args.push(encode_nif_on_owner(
-                a,
-                self.heap,
-                self.atoms,
-                Some(self.resources),
-                Some(self.node),
-            )?);
+            raw_args.push(self.inner.encode_on(a, self.heap)?);
         }
         *self.pending_apply = Some((
             mod_name.to_owned(),
@@ -406,6 +405,12 @@ pub trait CoreTypedService: Send + 'static {
     }
 
     /// Handles an out-of-band info message.
+    ///
+    /// `msg` is a turn-local `RawWord` valid only for the duration of this
+    /// callback; call [`CoreServiceCtx::decode_info`] to decode or retain it as
+    /// an [`OwnedTerm`](dreamvm_nif::core_codec::OwnedTerm). The adapter also
+    /// routes messages here when a `$gen_call` or `$gen_cast` envelope has an
+    /// unrecognized shape or fails to decode as `Self::CallReq` / `Self::CastMsg`.
     fn handle_info(&mut self, msg: RawWord, ctx: &mut CoreServiceCtx<'_>) -> CoreCastAction {
         let _ = (msg, ctx);
         CoreCastAction::Continue
@@ -467,6 +472,36 @@ fn terminate_caught<S: CoreTypedService>(
     catch_unwind(AssertUnwindSafe(|| state.terminate(reason))).map(|()| atoms.intern(reason))
 }
 
+enum ServiceStopReason {
+    Atom(u32),
+    Panic(Box<dyn std::any::Any + Send>),
+    ReplyEncodeError(CoreEncodeError),
+}
+
+fn reply_encode_exit_reason(
+    heap: &mut RegionOwner,
+    atoms: &AtomTable,
+    err: &CoreEncodeError,
+) -> DetachedTerm {
+    let tag = RawWord::atom(atoms.intern("reply_encode_error"));
+    let msg_bytes = err.to_string().into_bytes();
+    let from = heap.young_top;
+    let (mut bin_w, overflow) = heap
+        .with_heap_mut(|h| dreamvm_core_heap::binary::alloc_binary_raw(h, &msg_bytes))
+        .unwrap_or((RawWord::nil(), None));
+    if let Some(ov) = overflow {
+        heap.absorb_overflow(ov, from, core::slice::from_mut(&mut bin_w));
+    }
+    heap.reserve_young(3);
+    let idx = heap.young_top;
+    heap.young[idx] = RawWord::tuple_header(2);
+    heap.young[idx + 1] = tag;
+    heap.young[idx + 2] = bin_w;
+    heap.young_top = idx + 3;
+    let tup = RawWord::direct(TAG_TUPLE, dreamvm_core_word::SPACE_YOUNG, idx);
+    DetachedTerm::from_owner(heap, tup)
+}
+
 impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
     fn step_message(
         &mut self,
@@ -509,6 +544,7 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
                 if arity == 3
                     && tag_atom == Some(atom_gen_call)
                     && let Some(from_bw) = read.tuple_element_1based(bw, 2)
+                    && read.tuple_arity(from_bw) == Some(2)
                     && let Some(client_bw) = read.tuple_element_1based(from_bw, 1)
                     && let Some(tag_bw) = read.tuple_element_1based(from_bw, 2)
                     && let Some(req_bw) = read.tuple_element_1based(bw, 3)
@@ -536,9 +572,7 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         let mut ctx = CoreServiceCtx {
             self_pid,
             resource_owner: owner_ref,
-            atoms: &self.inner.atoms,
-            resources: &self.inner.resources,
-            node: self.inner.local_node(),
+            inner: &self.inner,
             heap: &mut *heap,
             outbound,
             alias_outbound,
@@ -550,42 +584,60 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         // process with `{rust_panic, Message}`. A panicking `terminate` still
         // replies first, as gen_server's `after reply(From, Reply)` does.
         let atoms = &self.inner.atoms;
-        let stop = match parsed {
+        let stop: Option<ServiceStopReason> = match parsed {
             Parsed::Call(client, tag, req) => {
                 let from = GenCallFrom::detach(ctx.heap, client, tag);
                 match self.state.handle_call(from.clone(), req, &mut ctx) {
-                    CoreCallReply::Reply(rep) => {
-                        let _ = ctx.send_gen_reply(&from, &rep);
-                        None
-                    }
+                    CoreCallReply::Reply(rep) => match ctx.send_gen_reply(&from, &rep) {
+                        Ok(()) => None,
+                        Err(err) => {
+                            match terminate_caught(&mut self.state, atoms, "reply_encode_error") {
+                                Ok(_) => Some(ServiceStopReason::ReplyEncodeError(err)),
+                                Err(payload) => Some(ServiceStopReason::Panic(payload)),
+                            }
+                        }
+                    },
                     CoreCallReply::Defer => None,
                     CoreCallReply::Stop { reason, reply } => {
                         let stopped = terminate_caught(&mut self.state, atoms, &reason);
-                        if let Some(rep) = reply {
-                            let _ = ctx.send_gen_reply(&from, &rep);
-                        }
-                        Some(stopped)
+                        let reply_err = reply
+                            .as_ref()
+                            .and_then(|rep| ctx.send_gen_reply(&from, rep).err());
+                        Some(match (stopped, reply_err) {
+                            (Err(payload), _) => ServiceStopReason::Panic(payload),
+                            (Ok(_), Some(err)) => ServiceStopReason::ReplyEncodeError(err),
+                            (Ok(reason_atom), None) => ServiceStopReason::Atom(reason_atom),
+                        })
                     }
                 }
             }
             Parsed::Cast(cmsg) => match self.state.handle_cast(cmsg, &mut ctx) {
                 CoreCastAction::Continue => None,
                 CoreCastAction::Stop { reason } => {
-                    Some(terminate_caught(&mut self.state, atoms, &reason))
+                    Some(match terminate_caught(&mut self.state, atoms, &reason) {
+                        Ok(atom) => ServiceStopReason::Atom(atom),
+                        Err(payload) => ServiceStopReason::Panic(payload),
+                    })
                 }
             },
             Parsed::Info => match self.state.handle_info(msg, &mut ctx) {
                 CoreCastAction::Continue => None,
                 CoreCastAction::Stop { reason } => {
-                    Some(terminate_caught(&mut self.state, atoms, &reason))
+                    Some(match terminate_caught(&mut self.state, atoms, &reason) {
+                        Ok(atom) => ServiceStopReason::Atom(atom),
+                        Err(payload) => ServiceStopReason::Panic(payload),
+                    })
                 }
             },
         };
 
         match stop {
-            Some(Ok(reason_atom)) => ServiceTurnStep::stop_atom(reason_atom),
-            Some(Err(payload)) => ServiceTurnStep::Stop {
+            Some(ServiceStopReason::Atom(reason_atom)) => ServiceTurnStep::stop_atom(reason_atom),
+            Some(ServiceStopReason::Panic(payload)) => ServiceTurnStep::Stop {
                 reason: rust_panic_exit_reason(heap, atoms, &*payload),
+            },
+            Some(ServiceStopReason::ReplyEncodeError(err)) => ServiceTurnStep::Stop {
+                reason: reply_encode_exit_reason(heap, atoms, &err),
             },
             None => match pending_apply {
                 Some((mod_name, fun_name, args, catch_exceptions)) => ServiceTurnStep::ApplyBeam {
@@ -616,9 +668,7 @@ impl<S: CoreTypedService> ServiceHomeObj for CoreTypedServiceAdapter<S> {
         let mut ctx = CoreServiceCtx {
             self_pid,
             resource_owner: owner_ref,
-            atoms: &self.inner.atoms,
-            resources: &self.inner.resources,
-            node: self.inner.local_node(),
+            inner: &self.inner,
             heap,
             outbound,
             alias_outbound,

@@ -153,12 +153,21 @@ fn fiber_apply_eval_and_imports_preserve_in_body_undef_origin() {
     let (tx, rx) = mpsc::channel();
     vm.node()
         .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-            let eval_inside = fiber.eval::<OwnedTerm, OwnedTerm>("undef_inside", "call", &[], TIMEOUT);
-            let apply_inside = fiber.apply_caught::<OwnedTerm, OwnedTerm>("undef_inside", "call", &[]);
-            let eval_missing =
-                fiber.eval::<OwnedTerm, OwnedTerm>("dream_no_such_fiber_mod", "missing", &[], TIMEOUT);
-            let apply_missing =
-                fiber.apply_caught::<OwnedTerm, OwnedTerm>("dream_no_such_fiber_mod", "missing", &[]);
+            let eval_inside =
+                fiber.eval::<OwnedTerm, OwnedTerm>("undef_inside", "call", &[], TIMEOUT);
+            let apply_inside =
+                fiber.apply_caught::<OwnedTerm, OwnedTerm>("undef_inside", "call", &[]);
+            let eval_missing = fiber.eval::<OwnedTerm, OwnedTerm>(
+                "dream_no_such_fiber_mod",
+                "missing",
+                &[],
+                TIMEOUT,
+            );
+            let apply_missing = fiber.apply_caught::<OwnedTerm, OwnedTerm>(
+                "dream_no_such_fiber_mod",
+                "missing",
+                &[],
+            );
             let imp_eval_inside =
                 fiber.invoke_import_fiber(&UNDEF_INSIDE_REG, ImportArgPack::empty(), TIMEOUT);
             let imp_proc_inside =

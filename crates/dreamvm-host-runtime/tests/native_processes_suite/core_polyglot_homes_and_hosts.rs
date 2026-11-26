@@ -964,31 +964,83 @@ impl CoreTypedService for FragileCoreService {
 fn core_typed_service_panics_exit_with_rust_panic_message() {
     for vm in boot_native_and_default_vms(|| CoreVmConfig::new().schedulers(2)) {
         let node = vm.node().clone();
-        let call = |req: i64| {
-            let svc = node
-                .spawn_service(FragileCoreService, None)
-                .expect("spawn fragile core service");
-            node.call_blocking::<i64, i64>(
-                CoreDest::RawPid(svc.raw_pid()),
-                &req,
-                Duration::from_secs(5),
-            )
-        };
-        let outcomes = (call(1), call(2), call(3));
         let panic_reason = |result: Result<i64, CallError>| match result {
             Err(CallError::ServerDown(reason)) => reason
                 .decode::<(Atom, String)>()
                 .expect("{rust_panic, Message}"),
             other => panic!("expected ServerDown, got {other:?}"),
         };
-        let (call_panic, reply_through_panic, stop_through_panic) = outcomes;
+
+        let svc1 = node
+            .spawn_service(FragileCoreService, None)
+            .expect("spawn fragile core service 1");
+        let call_panic = node.call_blocking::<i64, i64>(
+            CoreDest::RawPid(svc1.raw_pid()),
+            &1,
+            Duration::from_secs(5),
+        );
         assert_eq!(
             panic_reason(call_panic),
             (Atom::known("rust_panic"), "core call panicked".to_owned())
         );
+
+        // Observe BOTH the surviving reply AND the terminate panic exit reason
+        // on the exact same service instance from one ordered caller so monitor
+        // admission strictly precedes the `$gen_call` request.
+        let svc2 = node
+            .spawn_service(FragileCoreService, None)
+            .expect("spawn fragile core service 2");
+        let svc2_pid = svc2.pid();
+        let (result_tx, result_rx) = mpsc::channel();
+        let _caller = node
+            .spawn_process(CoreProcessSpec::stackful_fiber(
+                dreamvm_host_runtime::DEFAULT_STACK_BYTES,
+                move |fiber| {
+                    let mon = fiber.monitor(&svc2_pid).expect("monitor svc2");
+                    let reply = fiber
+                        .call_raw::<i64, i64>(svc2_pid, 2, Duration::from_secs(5))
+                        .expect("the reply survives a panicking terminate");
+                    let down = loop {
+                        match fiber
+                            .recv_timeout::<dreamvm_nif::core_codec::OwnedTerm>(
+                                Duration::from_secs(5),
+                            )
+                            .expect("receive DOWN for svc2")
+                        {
+                            dreamvm_host_runtime::Delivery::Down { mref, reason, .. }
+                                if mref == *mon.reference() =>
+                            {
+                                break reason;
+                            }
+                            _ => {}
+                        }
+                    };
+                    let _ = result_tx.send((reply, down));
+                    Ok(())
+                },
+            ))
+            .expect("spawn ordered caller");
+        let (reply_through_panic, svc2_exit) = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ordered caller completes");
+        assert_eq!(reply_through_panic, 7);
         assert_eq!(
-            reply_through_panic.expect("the reply survives a panicking terminate"),
-            7
+            svc2_exit
+                .decode::<(Atom, String)>()
+                .expect("{rust_panic, Message}"),
+            (
+                Atom::known("rust_panic"),
+                "core terminate panicked".to_owned()
+            )
+        );
+
+        let svc3 = node
+            .spawn_service(FragileCoreService, None)
+            .expect("spawn fragile core service 3");
+        let stop_through_panic = node.call_blocking::<i64, i64>(
+            CoreDest::RawPid(svc3.raw_pid()),
+            &3,
+            Duration::from_secs(5),
         );
         assert_eq!(
             panic_reason(stop_through_panic),
