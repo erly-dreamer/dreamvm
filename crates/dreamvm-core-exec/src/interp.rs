@@ -2310,7 +2310,11 @@ pub fn run_turn_with_kernel_osr_tracked(
                 }
                 match emit_beam_send(env, kctx.as_deref_mut(), dst_pid, msg) {
                     Ok(copy_reductions) => {
-                        env.regs[0] = msg;
+                        // A collecting send trace inside the send may have
+                        // relocated the message: the collector rewrote the
+                        // register window, so the result reads reg1, not the
+                        // pre-call local copy.
+                        env.regs[0] = env.regs[1];
                         reds = reds.saturating_sub(copy_reductions).saturating_sub(1);
                         if crate::beam_ops::records_calls(env) {
                             crate::beam_ops::save_call(env, dreamvm_core_actor::SavedCall::Send);

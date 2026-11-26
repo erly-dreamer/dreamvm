@@ -450,7 +450,7 @@ fn send_local_message(
     msg: RawWord,
     priority: bool,
 ) -> u32 {
-    let seq_token = crate::trace_ops::on_send(env, kctx, to, target, msg);
+    let (seq_token, target, msg) = crate::trace_ops::on_send(env, kctx, to, target, msg);
     let to_self = target == env.self_pid;
     if !to_self && !kctx.dir.is_alive(target) {
         return 0;
@@ -640,7 +640,7 @@ fn send_to_port_or_badsig(
         return PortSend::Done;
     };
     // `do_send`'s `port_common` traces a live port by its id, before the command.
-    let _ = crate::trace_ops::on_send(env, kctx, port, port, msg);
+    let (_, _, msg) = crate::trace_ops::on_send(env, kctx, port, port, msg);
     let decoded = env
         .heap
         .with_turn_read(msg, |read, bw| {
@@ -797,7 +797,7 @@ pub fn emit_beam_send_with_opts(
         if (ref_id & ALIAS_REF_FLAG) == 0 {
             return Ok(SentMessage::uncharged("ok"));
         }
-        let seq_token = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
+        let (seq_token, _, msg) = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
         let prio = priority && (ref_id & ALIAS_PRIORITY_FLAG) != 0;
         let self_slot = env.self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
         let to_self = dreamvm_core_actor::unpack_alias_ref_id(ref_id)
@@ -888,10 +888,7 @@ pub fn emit_beam_send_with_opts(
             return Ok(SentMessage::uncharged("ok"));
         }
         let before = SendTraceMark::take(env, kctx);
-        if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0 {
-            crate::trace_ops::emit_send_trace(env, kctx, dst, msg);
-        }
-        let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
+        let (seq_token, dst, msg) = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
         if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
             if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0 {
                 let hop = crate::provenance::prepare_causal_hop(
@@ -924,13 +921,8 @@ pub fn emit_beam_send_with_opts(
     }
     if let Some(ext_kind) = external_id_kind_of(env.heap, dst) {
         let before = SendTraceMark::take(env, kctx);
-        if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0
-            && ext_kind != dreamvm_core_heap::etf_wire::EXT_KIND_PORT
-        {
-            crate::trace_ops::emit_send_trace(env, kctx, dst, msg);
-        }
         if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_PID {
-            let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
+            let (seq_token, dst, msg) = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
             if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                 if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0 {
                     let hop = crate::provenance::prepare_causal_hop(
@@ -961,7 +953,7 @@ pub fn emit_beam_send_with_opts(
             return Ok(SentMessage::uncharged("ok"));
         }
         if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_REF {
-            let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
+            let (seq_token, dst, msg) = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
             if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                 let sent = subs.dist_send_remote_alias(
                     env.self_pid,
@@ -2917,7 +2909,11 @@ pub fn try_eval_kernel_bif<'code>(
                         };
                         RawWord::atom(a_id)
                     } else {
-                        msg
+                        // A collecting send trace inside the send may have
+                        // relocated the message: the collector rewrote the
+                        // register window, so the result reads reg1, not the
+                        // pre-call local copy.
+                        env.regs[1]
                     }))
                 }
                 Err(ERR_PORT_BUSY_PARK) => Some(Err(Err(park_on_busy_port(env, pc, *reds)))),

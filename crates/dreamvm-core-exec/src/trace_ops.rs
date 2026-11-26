@@ -1778,22 +1778,30 @@ fn build_seq_trace_event_detached(
     DetachedTerm::from_owner(owner, outer_tup)
 }
 
-/// Advances the sender's Lamport clock on `!` / `erlang:send`, emits `{seq_trace, ..., {send, ...}}`
-/// when `SEQ_SEND` is set, and returns the `DetachedSeqTraceToken` to attach to the message.
-/// Reports a message send to the process's `send` tracer and prepares its
-/// sequential trace token. `to` is the destination as written (a registered name
-/// stays an atom, as `trace_send` reports it); `dst_word` is the resolved receiver.
+/// Reports a message send to the process's `send` tracer, reloads the rooted
+/// `(dst_word, msg_word)` operands across any collecting trace work, prepares
+/// the sequential trace token, and returns `(seq_token, dst_word, msg_word)`
+/// with relocated coordinates. `to` is the destination as written (a registered
+/// name stays an atom, as `trace_send` reports it); `dst_word` is the resolved
+/// receiver.
 pub fn on_send(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     to: RawWord,
-    dst_word: RawWord,
-    msg_word: RawWord,
-) -> Option<DetachedSeqTraceToken> {
+    mut dst_word: RawWord,
+    mut msg_word: RawWord,
+) -> (Option<DetachedSeqTraceToken>, RawWord, RawWord) {
     if (*kctx.gates & gate_bits::TRACE_SEND_RECV) != 0 {
+        let base = env.saved_words.len();
+        env.saved_words.push(dst_word);
+        env.saved_words.push(msg_word);
         emit_send_trace(env, kctx, to, msg_word);
+        dst_word = env.saved_words[base];
+        msg_word = env.saved_words[base + 1];
+        env.saved_words.truncate(base);
     }
-    prepare_seq_send(env, kctx, dst_word, msg_word)
+    let seq_token = prepare_seq_send(env, kctx, dst_word, msg_word);
+    (seq_token, dst_word, msg_word)
 }
 
 /// `trace_send` (`erl_trace.c`): `{trace, Pid, send, Msg, To}`, or
