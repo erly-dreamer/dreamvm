@@ -858,7 +858,9 @@ fn synthetic_ets_optional_fields_round_trip() {
         .iter()
         .find(|t| t.table_id == Some("#Ref<0.0.0.42>"))
         .expect("synthetic ETS table round-trips");
-    assert_eq!(encoded.owner.as_ref().map(|p| p.id()), Some(0));
+    // Absence of an owner survives the round trip (the tag-only `=ets`
+    // heading), instead of coming back as a fabricated `<0.0.0>` pid.
+    assert_eq!(encoded.owner, None);
     assert_eq!(encoded.table_type, "ordered_set");
     assert_eq!(encoded.protection, "private");
     assert_eq!(encoded.buckets, Some(3));

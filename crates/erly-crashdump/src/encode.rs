@@ -101,7 +101,8 @@ pub use crate::CrashDump;
 ///
 /// Sections are emitted in OTP's canonical order: header, memory,
 /// per-process (`=proc:<Pid>`), per-port (`=port:<Id>`),
-/// per-ETS-table (`=ets:<Pid>`), per-scheduler (`=scheduler:<N>`),
+/// per-ETS-table (`=ets:<Pid>`, or a tag-only `=ets` for a synthetic
+/// model whose owner is absent), per-scheduler (`=scheduler:<N>`),
 /// distribution (`=node` / `=visible_node` / `=hidden_node` /
 /// `=not_connected` / `=no_distribution`), loaded modules
 /// (`=loaded_modules` + `=mod:<Name>`), and atoms (`=atoms`), then
@@ -430,17 +431,23 @@ fn encode_port(out: &mut String, port: &PortEntry<'_>, channels: &HashMap<&str, 
 /// `Write Concurrency:` (5654), `Read Concurrency:` (5655); hash-table
 /// stats per erl_db_hash.c (`Buckets:`, `Chain Length *:`, `Fixed:`).
 ///
+/// A table with no recorded owner is emitted as a tag-only `=ets`
+/// heading. OTP always prints a real owner pid (`erl_db.c` prints
+/// `tb->common.owner`), and Observer indexes ETS tables by the
+/// `=ets:<Pid>` section tag, so real VM dumps always populate
+/// `owner: Some(pid)`. The id-less heading never occurs in OTP
+/// output; it is only this encoder's lossless round-trip
+/// representation for synthetic or truncated models whose
+/// `owner: None` would otherwise come back from the reader as a
+/// fabricated pid.
+///
 /// The reader stores ETS memory as `Words * 8`; we emit `Words:` by
 /// dividing back so the round-trip recovers `memory_bytes`.
 fn encode_ets(out: &mut String, table: &EtsTableEntry<'_>) {
-    out.push_str("=ets:");
+    out.push_str("=ets");
     if let Some(owner) = &table.owner {
+        out.push(':');
         write_pid(out, owner);
-    } else {
-        // erl_db.c:5669 always prints the owner pid in the section tag;
-        // a table with no recorded owner falls back to the canonical
-        // local sentinel so the section still parses.
-        out.push_str("<0.0.0>");
     }
     out.push('\n');
     if let Some(id) = &table.table_id {
