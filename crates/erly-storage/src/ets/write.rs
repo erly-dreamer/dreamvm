@@ -20,7 +20,7 @@
 //!    when `md5sum` was requested.
 //!
 //! Each item's on-disk payload is `term_to_binary(Item)` (ETF with the
-//! `131` version byte), framed by `erly_disk_log` exactly as the read side
+//! `131` version byte), framed by [`crate::disk_log`] exactly as the read side
 //! decodes it.
 //!
 //! # The md5 trailer
@@ -46,7 +46,6 @@
 //! [`write_snapshot`] is the thin `std::fs` whole-file wrapper, mirroring
 //! the [`crate::ets::parse`] (sans-io) / [`crate::ets::open`] (`std::fs`) split.
 
-use std::io;
 use std::path::Path;
 
 use crate::disk_log::HaltLogEncoder;
@@ -54,7 +53,45 @@ use erly_etf::{Term, encode_term};
 use erly_symbols::Atom;
 use md5::{Digest as _, Md5};
 
+use crate::ets::error::EtsSnapshotError;
 use crate::ets::types::{EtsExtendedInfo, EtsHeader, EtsKind, EtsProtection};
+
+const CANONICAL_HEADER_KEYS: [&str; 9] = [
+    "name",
+    "type",
+    "protection",
+    "named_table",
+    "keypos",
+    "size",
+    "major_version",
+    "minor_version",
+    "extended_info",
+];
+
+fn validate_header(header: &EtsHeader) -> Result<(), EtsSnapshotError> {
+    if header.major_version > 1 {
+        return Err(EtsSnapshotError::UnsupportedVersion {
+            major: header.major_version,
+            minor: header.minor_version,
+        });
+    }
+    if header.keypos == 0 {
+        return Err(EtsSnapshotError::InvalidHeader {
+            detail: "header keypos must be >= 1".to_string(),
+        });
+    }
+    for (k, _) in &header.extras {
+        if CANONICAL_HEADER_KEYS.contains(&k.as_str()) {
+            return Err(EtsSnapshotError::InvalidHeader {
+                detail: format!(
+                    "canonical header key `{}` belongs in EtsHeader fields, not extras",
+                    k.as_str()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
 
 /// Build the header tuple term from an [`EtsHeader`].
 ///
@@ -67,7 +104,7 @@ fn header_term(header: &EtsHeader) -> Term {
     let pair = |k: &str, v: Term| -> Term { Term::Tuple(vec![Term::Atom(atom(k)), v]) };
 
     // Runtime / structural keys first, mirroring the start of an
-    // `ets:info/1` proplist that DREAM produces for a freshly created table.
+    // `ets:info/1` proplist that OTP produces for a table.
     pairs.push(pair("name", Term::Atom(header.name.clone())));
     pairs.push(pair("type", Term::Atom(atom(kind_str(header.kind)))));
     pairs.push(pair(
@@ -149,18 +186,28 @@ fn trailer_term(header: &EtsHeader, object_count: u64, md5: [u8; 16]) -> Term {
 
 /// Encode a complete ETS snapshot to halt-log bytes (sans-io).
 ///
-/// `objects` yields the stored object terms in file order. The returned
-/// bytes round-trip through [`crate::ets::parse`].
+/// `objects` yields the stored object tuples in file order. The returned
+/// bytes round-trip through [`crate::ets::parse`] and load into OTP
+/// `ets:file2tab/1,2`.
 ///
 /// The trailer is emitted when `header.extended_info` is non-empty, matching
 /// OTP (an empty `EndInfo` writes no trailer). When `object_count` is in
 /// `extended_info`, the count recorded is the actual number of objects
 /// written; when `md5sum` is in `extended_info`, the digest covers the
 /// header plus every object's ETF bytes.
-pub fn encode_snapshot<I>(header: &EtsHeader, objects: I) -> Vec<u8>
+///
+/// # Errors
+///
+/// Returns [`EtsSnapshotError::UnsupportedVersion`] if `header.major_version > 1`,
+/// [`EtsSnapshotError::InvalidHeader`] if `header.keypos == 0` or `header.extras`
+/// contains a canonical header key, and [`EtsSnapshotError::InvalidObject`] if
+/// any item in `objects` is not a tuple of arity at least `header.keypos`.
+pub fn encode_snapshot<I>(header: &EtsHeader, objects: I) -> Result<Vec<u8>, EtsSnapshotError>
 where
     I: IntoIterator<Item = Term>,
 {
+    validate_header(header)?;
+
     let mut log = HaltLogEncoder::new();
     let mut payload = Vec::new();
 
@@ -169,8 +216,28 @@ where
     hasher.update(&payload);
     log.append_item(&payload);
 
+    let min_arity = header.keypos as usize;
     let mut object_count: u64 = 0;
-    for obj in objects {
+    for (index, obj) in objects.into_iter().enumerate() {
+        match &obj {
+            Term::Tuple(fields) if fields.len() >= min_arity => {}
+            Term::Tuple(fields) => {
+                return Err(EtsSnapshotError::InvalidObject {
+                    index,
+                    detail: format!(
+                        "tuple arity {} is less than keypos {}",
+                        fields.len(),
+                        header.keypos
+                    ),
+                });
+            }
+            _ => {
+                return Err(EtsSnapshotError::InvalidObject {
+                    index,
+                    detail: "ETS object must be a tuple".to_string(),
+                });
+            }
+        }
         encode_payload(&obj, &mut payload);
         hasher.update(&payload);
         log.append_item(&payload);
@@ -186,7 +253,7 @@ where
         log.append_item(&payload);
     }
 
-    log.finish()
+    Ok(log.finish())
 }
 
 /// Encode one standalone ETF payload into reusable storage.
@@ -202,13 +269,22 @@ fn encode_payload(term: &Term, out: &mut Vec<u8>) {
 /// Thin I/O wrapper over [`encode_snapshot`]; the framing is identical. Any
 /// pre-existing file at `path` is truncated and replaced, matching the
 /// `{repair, truncate}` mode `ets:tab2file` opens its log with.
-pub fn write_snapshot<P, I>(path: P, header: &EtsHeader, objects: I) -> io::Result<()>
+///
+/// # Errors
+///
+/// Propagates validation errors from [`encode_snapshot`] and wraps any
+/// filesystem write failure in [`EtsSnapshotError::Io`].
+pub fn write_snapshot<P, I>(path: P, header: &EtsHeader, objects: I) -> Result<(), EtsSnapshotError>
 where
     P: AsRef<Path>,
     I: IntoIterator<Item = Term>,
 {
-    let bytes = encode_snapshot(header, objects);
-    std::fs::write(path, bytes)
+    let path = path.as_ref();
+    let bytes = encode_snapshot(header, objects)?;
+    std::fs::write(path, bytes).map_err(|source| EtsSnapshotError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Intern an atom from a `&str`. The names here are all valid ASCII ETS /

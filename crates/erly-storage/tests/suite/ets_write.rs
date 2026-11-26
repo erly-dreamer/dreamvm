@@ -21,7 +21,8 @@ use std::path::PathBuf;
 
 use erly_etf::Term;
 use erly_storage::ets::{
-    EtsExtendedInfo, EtsHeader, EtsKind, EtsProtection, encode_snapshot, open, parse,
+    EtsExtendedInfo, EtsHeader, EtsKind, EtsProtection, EtsSnapshotError, encode_snapshot, open,
+    parse,
 };
 use erly_symbols::Atom;
 
@@ -55,7 +56,7 @@ fn round_trip_no_trailer() {
     let header = header_no_trailer("set_typical_table", EtsKind::Set);
     let objects = vec![obj(1, "alpha"), obj(2, "beta"), obj(3, "gamma")];
 
-    let bytes = encode_snapshot(&header, objects.clone());
+    let bytes = encode_snapshot(&header, objects.clone()).expect("encodes");
     let snap = parse(&bytes).expect("written snapshot parses");
 
     assert_eq!(snap.header().name.as_str(), "set_typical_table");
@@ -75,7 +76,7 @@ fn round_trip_with_count_and_md5_trailer() {
     header.extended_info = vec![EtsExtendedInfo::ObjectCount, EtsExtendedInfo::Md5Sum];
 
     let objects = vec![obj(1, "alpha"), obj(2, "beta"), obj(3, "gamma")];
-    let bytes = encode_snapshot(&header, objects.clone());
+    let bytes = encode_snapshot(&header, objects.clone()).expect("encodes");
     let snap = parse(&bytes).expect("written snapshot parses");
 
     assert_eq!(snap.objects(), objects.as_slice());
@@ -99,7 +100,7 @@ fn count_only_trailer_has_no_md5() {
     header.extended_info = vec![EtsExtendedInfo::ObjectCount];
     let objects = vec![obj(1, "a")];
 
-    let bytes = encode_snapshot(&header, objects);
+    let bytes = encode_snapshot(&header, objects).expect("encodes");
     let snap = parse(&bytes).unwrap();
     let trailer = snap.trailer().expect("trailer present");
     assert_eq!(trailer.object_count, Some(1));
@@ -113,7 +114,7 @@ fn count_only_trailer_has_no_md5() {
 #[test]
 fn empty_table_round_trips() {
     let header = header_no_trailer("empty_set_table", EtsKind::Set);
-    let bytes = encode_snapshot(&header, Vec::<Term>::new());
+    let bytes = encode_snapshot(&header, Vec::<Term>::new()).expect("encodes");
     let snap = parse(&bytes).unwrap();
     assert_eq!(snap.objects().len(), 0);
     assert!(snap.trailer().is_none());
@@ -139,7 +140,8 @@ fn reencode_cbeam_fixtures_round_trips() {
         let path = fixtures_dir().join(fixture).join("snapshot.ets");
         let orig = open(&path).unwrap_or_else(|e| panic!("opening {fixture}: {e}"));
 
-        let bytes = encode_snapshot(orig.header(), orig.objects().iter().cloned());
+        let bytes =
+            encode_snapshot(orig.header(), orig.objects().iter().cloned()).expect("encodes");
         let re = parse(&bytes).unwrap_or_else(|e| panic!("reparse {fixture}: {e}"));
 
         assert_eq!(re.header(), orig.header(), "{fixture}: header preserved");
@@ -166,4 +168,58 @@ fn reencode_cbeam_fixtures_round_trips() {
             assert!(re.verify_count(), "{fixture}: re-encoded count must verify");
         }
     }
+}
+
+#[test]
+fn encode_snapshot_rejects_unsupported_major_version() {
+    let mut header = header_no_trailer("future_table", EtsKind::Set);
+    header.major_version = 2;
+    let err = encode_snapshot(&header, Vec::<Term>::new()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EtsSnapshotError::UnsupportedVersion { major: 2, minor: 0 }
+        ),
+        "expected UnsupportedVersion, got: {err:?}"
+    );
+}
+
+#[test]
+fn encode_snapshot_rejects_canonical_keys_in_extras() {
+    let mut header = header_no_trailer("dup_extras", EtsKind::Set);
+    header
+        .extras
+        .push((atom("name"), Term::Atom(atom("override"))));
+    let err = encode_snapshot(&header, Vec::<Term>::new()).unwrap_err();
+    assert!(
+        matches!(err, EtsSnapshotError::InvalidHeader { .. }),
+        "expected InvalidHeader for canonical key in extras, got: {err:?}"
+    );
+}
+
+#[test]
+fn encode_snapshot_rejects_zero_keypos_and_invalid_objects() {
+    let mut zero_kp = header_no_trailer("bad_kp", EtsKind::Set);
+    zero_kp.keypos = 0;
+    let err = encode_snapshot(&zero_kp, Vec::<Term>::new()).unwrap_err();
+    assert!(
+        matches!(err, EtsSnapshotError::InvalidHeader { .. }),
+        "expected InvalidHeader for keypos=0, got: {err:?}"
+    );
+
+    let mut header = header_no_trailer("needs_arity_2", EtsKind::Set);
+    header.keypos = 2;
+
+    let err = encode_snapshot(&header, vec![Term::SmallInteger(42)]).unwrap_err();
+    assert!(
+        matches!(err, EtsSnapshotError::InvalidObject { index: 0, .. }),
+        "expected InvalidObject for non-tuple object, got: {err:?}"
+    );
+
+    let short_tuple = Term::Tuple(vec![Term::SmallInteger(1)]);
+    let err = encode_snapshot(&header, vec![obj(1, "ok"), short_tuple]).unwrap_err();
+    assert!(
+        matches!(err, EtsSnapshotError::InvalidObject { index: 1, .. }),
+        "expected InvalidObject for short tuple at index 1, got: {err:?}"
+    );
 }

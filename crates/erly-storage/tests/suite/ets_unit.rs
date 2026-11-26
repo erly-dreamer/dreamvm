@@ -682,3 +682,147 @@ fn verify_md5_returns_some_false_for_wrong_stored_digest() {
         "wrong stored digest must verify as Some(false)"
     );
 }
+
+#[test]
+fn trailing_entry_after_trailer_is_rejected() {
+    let mut header = minimal_header_term();
+    if let Term::Tuple(v) = &mut header {
+        v.pop();
+        v.push(kv(
+            "extended_info",
+            Term::List {
+                elements: vec![atom("object_count")],
+                tail: Box::new(Term::Nil),
+            },
+        ));
+    }
+    let row = Term::Tuple(vec![Term::SmallInteger(1), atom("alpha")]);
+    let trailer = end_of_table_trailer(vec![Term::Tuple(vec![
+        atom("count"),
+        Term::SmallInteger(1),
+    ])]);
+    let trailing_row = Term::Tuple(vec![Term::SmallInteger(2), atom("extra")]);
+    let bytes = multi_item_file(&header, &[row, trailer, trailing_row]);
+    let err = parse(&bytes).unwrap_err();
+    assert!(
+        matches!(err, EtsSnapshotError::InvalidTrailer { .. }),
+        "expected InvalidTrailer for trailing entry after trailer, got: {err:?}"
+    );
+}
+
+#[test]
+fn trailing_bytes_after_trailer_are_rejected() {
+    let header = Term::Tuple(vec![
+        kv("name", atom("t")),
+        kv("type", atom("set")),
+        kv("protection", atom("protected")),
+        kv("named_table", atom("true")),
+        kv("keypos", Term::SmallInteger(1)),
+        kv("size", Term::SmallInteger(0)),
+        kv("major_version", Term::SmallInteger(1)),
+        kv("minor_version", Term::SmallInteger(0)),
+        kv(
+            "extended_info",
+            Term::List {
+                elements: vec![atom("object_count")],
+                tail: Box::new(Term::Nil),
+            },
+        ),
+    ]);
+    let trailer = end_of_table_trailer(vec![Term::Tuple(vec![
+        atom("count"),
+        Term::SmallInteger(0),
+    ])]);
+    let mut bytes = multi_item_file(&header, &[trailer]);
+    bytes.extend_from_slice(&[0xff, 0x00, 0xaa]);
+    let err = parse(&bytes).unwrap_err();
+    assert!(
+        matches!(err, EtsSnapshotError::InvalidTrailer { .. }),
+        "expected InvalidTrailer for trailing bytes after trailer, got: {err:?}"
+    );
+}
+
+#[test]
+fn trailer_missing_declared_extended_info_fields_is_rejected() {
+    let header = Term::Tuple(vec![
+        kv("name", atom("t")),
+        kv("type", atom("set")),
+        kv("protection", atom("protected")),
+        kv("named_table", atom("true")),
+        kv("keypos", Term::SmallInteger(1)),
+        kv("size", Term::SmallInteger(0)),
+        kv("major_version", Term::SmallInteger(1)),
+        kv("minor_version", Term::SmallInteger(0)),
+        kv(
+            "extended_info",
+            Term::List {
+                elements: vec![atom("object_count"), atom("md5sum")],
+                tail: Box::new(Term::Nil),
+            },
+        ),
+    ]);
+    let only_count = end_of_table_trailer(vec![Term::Tuple(vec![
+        atom("count"),
+        Term::SmallInteger(0),
+    ])]);
+    let bytes = multi_item_file(&header, &[only_count]);
+    let err = parse(&bytes).unwrap_err();
+    assert!(
+        matches!(err, EtsSnapshotError::InvalidTrailer { .. }),
+        "expected InvalidTrailer when md5 is missing, got: {err:?}"
+    );
+
+    let only_md5 = end_of_table_trailer(vec![Term::Tuple(vec![
+        atom("md5"),
+        Term::Binary(vec![0u8; 16]),
+    ])]);
+    let bytes = multi_item_file(&header, &[only_md5]);
+    let err = parse(&bytes).unwrap_err();
+    assert!(
+        matches!(err, EtsSnapshotError::InvalidTrailer { .. }),
+        "expected InvalidTrailer when count is missing, got: {err:?}"
+    );
+}
+
+#[test]
+fn duplicate_canonical_header_or_trailer_keys_are_rejected() {
+    let dup_header = Term::Tuple(vec![
+        kv("name", atom("first")),
+        kv("name", atom("second")),
+        kv("type", atom("set")),
+        kv("protection", atom("protected")),
+        kv("named_table", atom("true")),
+        kv("keypos", Term::SmallInteger(1)),
+        kv("size", Term::SmallInteger(0)),
+    ]);
+    let err = parse(&single_item_file(&dup_header)).unwrap_err();
+    assert!(
+        matches!(err, EtsSnapshotError::InvalidHeader { .. }),
+        "expected InvalidHeader on duplicate header key, got: {err:?}"
+    );
+
+    let header = Term::Tuple(vec![
+        kv("name", atom("t")),
+        kv("type", atom("set")),
+        kv("protection", atom("protected")),
+        kv("named_table", atom("true")),
+        kv("keypos", Term::SmallInteger(1)),
+        kv("size", Term::SmallInteger(0)),
+        kv(
+            "extended_info",
+            Term::List {
+                elements: vec![atom("object_count")],
+                tail: Box::new(Term::Nil),
+            },
+        ),
+    ]);
+    let dup_trailer = end_of_table_trailer(vec![
+        Term::Tuple(vec![atom("count"), Term::SmallInteger(0)]),
+        Term::Tuple(vec![atom("count"), Term::SmallInteger(99)]),
+    ]);
+    let err = parse(&multi_item_file(&header, &[dup_trailer])).unwrap_err();
+    assert!(
+        matches!(err, EtsSnapshotError::InvalidTrailer { .. }),
+        "expected InvalidTrailer on duplicate trailer key, got: {err:?}"
+    );
+}

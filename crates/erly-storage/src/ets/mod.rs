@@ -6,7 +6,7 @@
 //! `extended_info` is non-empty at write time) is a trailer carrying an
 //! object count and/or an MD5 digest of the item payloads.
 //!
-//! This crate composes [`crate::disk_log::parse_segment`] for outer framing
+//! This module composes [`crate::disk_log::parse_segment`] for outer framing
 //! and decodes the ETS-specific item shapes on top. The write path
 //! ([`encode_snapshot`], [`write_snapshot`]) is the inverse of the read
 //! path ([`parse`], [`open`]): bytes produced by [`encode_snapshot`]
@@ -37,7 +37,7 @@
 //!     Term::Tuple(vec![Term::Atom(Atom::known("bob")), Term::SmallInteger(2)]),
 //! ];
 //!
-//! let bytes = encode_snapshot(&header, objects);
+//! let bytes = encode_snapshot(&header, objects).unwrap();
 //! let snapshot = parse(&bytes).unwrap();
 //! assert_eq!(snapshot.header().name.as_str(), "users");
 //! assert_eq!(snapshot.objects().len(), 2);
@@ -71,7 +71,7 @@
 //!   ...). Unknown header keys are collected in [`EtsHeader::extras`].
 //! - [`EtsSnapshotError`] - typed errors for every failure mode.
 //!
-//! ## Related crates
+//! ## Related modules and crates
 //!
 //! - [`crate::disk_log`] - the `disk_log` halt-log framing layer that wraps
 //!   each item's ETF payload.
@@ -86,7 +86,7 @@
 //! no threads. [`open`] and [`write_snapshot`] are thin `std::fs` wrappers
 //! over the sans-io core.
 //!
-//! The reader rejects files whose major version is greater than 1 (the
+//! Both reader and writer reject major versions greater than 1 (the
 //! only version OTP has shipped since STDLIB 1.5.1) with a typed
 //! [`EtsSnapshotError::UnsupportedVersion`]. MD5 verification uses the
 //! `md-5` crate.
@@ -97,8 +97,8 @@ mod probe;
 mod types;
 mod write;
 
-// The foreign vocabulary this crate hands back: `EtsSnapshot::objects`
-// yields `Term`s, `EtsHeader::name` is an `Atom`, and the error enum
+// Re-exports of the foreign types surfaced by this module: `EtsSnapshot::objects`
+// yields `Term`s, `EtsHeader::name` is an `Atom`, and `EtsSnapshotError`
 // carries the disk-log and ETF failures underneath it.
 pub use crate::disk_log::DiskLogError;
 pub use erly_etf::{DecodeError, Term};

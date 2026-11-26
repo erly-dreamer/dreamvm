@@ -75,7 +75,7 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
     item_ranges.push(header_range);
 
     // item_index tracks the item number across the whole file (header = 0).
-    for (raw_idx, result) in iter {
+    while let Some((raw_idx, result)) = iter.next() {
         let item_index = raw_idx; // raw_idx already skips 0 (the header)
         let entry = match result {
             Ok(e) => e,
@@ -87,9 +87,30 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
         // the permissive "last entry is $end_of_table even without
         // extended_info" case.
         if is_end_of_table(&entry.term) {
+            let trailer_end = entry.payload_offset as usize + entry.payload_size as usize;
             // Trailer is excluded from item_ranges (not part of MD5 input).
-            trailer = Some(decode_trailer(entry.term)?);
-            // Consume remaining entries (should be none, but be defensive).
+            let decoded = decode_trailer(entry.term)?;
+            // Reject any further frames or unframed trailing bytes after the
+            // terminal '$end_of_table' trailer.
+            if let Some((next_idx, next_res)) = iter.next() {
+                match next_res {
+                    Ok(_) => {
+                        return Err(EtsSnapshotError::InvalidTrailer {
+                            detail: "unexpected entry after '$end_of_table' trailer".to_string(),
+                        });
+                    }
+                    Err(e) => return Err(map_entry_error(e, next_idx)),
+                }
+            }
+            if trailer_end != bytes.len() {
+                return Err(EtsSnapshotError::InvalidTrailer {
+                    detail: format!(
+                        "unexpected {} trailing byte(s) after '$end_of_table' trailer",
+                        bytes.len() - trailer_end
+                    ),
+                });
+            }
+            trailer = Some(decoded);
             break;
         } else {
             item_ranges.push((entry.payload_offset, entry.payload_size));
@@ -97,11 +118,33 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
         }
     }
 
-    // Step 5: require a trailer when extended_info is non-empty.
+    // Step 5: require a trailer when extended_info is non-empty, and verify
+    // that the trailer carries every field promised by `extended_info`.
     if expects_trailer && trailer.is_none() {
         return Err(EtsSnapshotError::MissingTrailer {
             extended_info: header.extended_info.clone(),
         });
+    }
+    if let Some(ref tr) = trailer {
+        for flag in &header.extended_info {
+            match flag {
+                EtsExtendedInfo::ObjectCount if tr.object_count.is_none() => {
+                    return Err(EtsSnapshotError::InvalidTrailer {
+                        detail: "header declared `object_count` in `extended_info` \
+                                 but trailer omitted `{count, N}`"
+                            .to_string(),
+                    });
+                }
+                EtsExtendedInfo::Md5Sum if tr.md5.is_none() => {
+                    return Err(EtsSnapshotError::InvalidTrailer {
+                        detail: "header declared `md5sum` in `extended_info` \
+                                 but trailer omitted `{md5, Digest}`"
+                            .to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
     }
 
     let computed_md5 = trailer
@@ -210,12 +253,22 @@ fn decode_trailer(mut term: Term) -> Result<EtsTrailer, EtsSnapshotError> {
     for (key, val) in info_pairs {
         match key.as_str() {
             "count" => {
+                if object_count.is_some() {
+                    return Err(EtsSnapshotError::InvalidTrailer {
+                        detail: "duplicate trailer key `count`".to_string(),
+                    });
+                }
                 let n = term_to_u64(&val).ok_or_else(|| EtsSnapshotError::InvalidTrailer {
                     detail: format!("trailer {{count, N}}: N is not an integer: {val:?}"),
                 })?;
                 object_count = Some(n);
             }
             "md5" => {
+                if md5.is_some() {
+                    return Err(EtsSnapshotError::InvalidTrailer {
+                        detail: "duplicate trailer key `md5`".to_string(),
+                    });
+                }
                 let bytes = match &val {
                     Term::Binary(b) => b,
                     other => {
@@ -343,33 +396,42 @@ fn decode_header(mut term: Term) -> Result<EtsHeader, EtsSnapshotError> {
 
         match key_atom.as_str() {
             "name" => {
+                reject_duplicate(&name, "name")?;
                 name = Some(atom_from_term(v_term, "name")?);
             }
             "type" => {
+                reject_duplicate(&kind, "type")?;
                 kind = Some(decode_kind(v_term)?);
             }
             "protection" => {
+                reject_duplicate(&protection, "protection")?;
                 protection = Some(decode_protection(v_term)?);
             }
             "named_table" => {
+                reject_duplicate(&named_table, "named_table")?;
                 named_table = Some(bool_from_term(v_term, "named_table")?);
             }
             "keypos" => {
+                reject_duplicate(&keypos, "keypos")?;
                 keypos = Some(u32_from_term(v_term, "keypos")?);
             }
             "size" => {
+                reject_duplicate(&size, "size")?;
                 let n = term_to_u64(&v_term).ok_or_else(|| EtsSnapshotError::InvalidHeader {
                     detail: format!("header key `size` value is not an integer: {v_term:?}"),
                 })?;
                 size = Some(n);
             }
             "major_version" => {
+                reject_duplicate(&major_version, "major_version")?;
                 major_version = Some(u32_from_term(v_term, "major_version")?);
             }
             "minor_version" => {
+                reject_duplicate(&minor_version, "minor_version")?;
                 minor_version = Some(u32_from_term(v_term, "minor_version")?);
             }
             "extended_info" => {
+                reject_duplicate(&extended_info, "extended_info")?;
                 extended_info = Some(decode_extended_info(v_term)?);
             }
             _ => {
@@ -404,6 +466,15 @@ fn decode_header(mut term: Term) -> Result<EtsHeader, EtsSnapshotError> {
         extended_info,
         extras,
     })
+}
+
+fn reject_duplicate<T>(slot: &Option<T>, key: &str) -> Result<(), EtsSnapshotError> {
+    if slot.is_some() {
+        return Err(EtsSnapshotError::InvalidHeader {
+            detail: format!("duplicate header key `{key}`"),
+        });
+    }
+    Ok(())
 }
 
 /// Extract an `Atom` from a `Term::Atom`, or return `InvalidHeader`.

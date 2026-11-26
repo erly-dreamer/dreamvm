@@ -6,7 +6,8 @@ use thiserror::Error;
 
 use crate::ets::types::EtsExtendedInfo;
 
-/// Errors returned by [`crate::ets::open`] and [`crate::ets::parse`].
+/// Errors returned by [`crate::ets::open`], [`crate::ets::parse`],
+/// [`crate::ets::encode_snapshot`], and [`crate::ets::write_snapshot`].
 #[derive(Debug, Error)]
 pub enum EtsSnapshotError {
     /// Filesystem read failed.
@@ -72,6 +73,16 @@ pub enum EtsSnapshotError {
     MissingTrailer {
         /// The `extended_info` value that required a trailer.
         extended_info: Vec<EtsExtendedInfo>,
+    },
+
+    /// Object supplied to [`crate::ets::encode_snapshot`] does not satisfy
+    /// ETS table object preconditions (must be a tuple with arity `>= keypos`).
+    #[error("invalid object at index {index}: {detail}")]
+    InvalidObject {
+        /// Zero-based index of the invalid object.
+        index: usize,
+        /// Human-readable description of what was wrong.
+        detail: String,
     },
 }
 

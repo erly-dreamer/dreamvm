@@ -57,7 +57,7 @@ mod ets_gold {
         header.size = 3;
         header.extended_info = vec![EtsExtendedInfo::ObjectCount, EtsExtendedInfo::Md5Sum];
         let objects = vec![obj(1, "alpha"), obj(2, "beta"), obj(3, "gamma")];
-        let bytes = encode_snapshot(&header, objects);
+        let bytes = encode_snapshot(&header, objects).expect("valid snapshot");
 
         let tmp = std::env::temp_dir().join(format!("erly_gold_{}.ets", std::process::id()));
         std::fs::write(&tmp, &bytes).expect("write temp .ets");
