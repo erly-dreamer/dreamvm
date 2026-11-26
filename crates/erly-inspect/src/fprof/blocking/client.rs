@@ -253,8 +253,11 @@ impl<A: Adapter> FprofClient<A> {
     /// usual multi-scheduler node the wallclock default (`cpu_time =
     /// false`) is what you want. See `fprof.erl`'s `cpu_time` option note.
     ///
-    /// Returns `Ok(())` when fprof acknowledges the start. Any error
-    /// reply from fprof (e.g. `{error, Reason}`) surfaces as
+    /// Returns `Ok(())` when fprof acknowledges the start. An ordinary
+    /// peer rejection (`{error, Reason}`, e.g. `{error, already_tracing}`)
+    /// surfaces as [`FprofClientError::OperationFailed`] carrying the
+    /// reason; `{'EXIT', _, Reason}` surfaces as `ServerDown` and
+    /// `{badrpc, _}` as `BadRpc`. Only an unmatched reply shape is
     /// [`FprofClientError::UnexpectedReply`].
     ///
     /// Reference: `fprof.erl` `trace/1` (line 896), option `start`,
@@ -342,9 +345,11 @@ impl<A: Adapter> FprofClient<A> {
     /// filesystem**. This method does not transfer the file; retrieval
     /// is the operator's concern (NFS, scp, etc.).
     ///
-    /// The remote BEAM blocks for `duration` during the sleep step; the
-    /// per-call RPC timeout for that step is `FPROF_RPC_TIMEOUT +
-    /// duration` so the deadline is not exhausted by the window itself.
+    /// The sleep step runs `timer:sleep/1` in a remote `rex` worker
+    /// process: only that process suspends for `duration` while the rest
+    /// of the node keeps running and accumulating trace. The per-call
+    /// RPC timeout for that leg is `FPROF_RPC_TIMEOUT + duration` so the
+    /// deadline is not exhausted by the window itself.
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
     /// [`FprofClientError::InvalidWindow`] without sending any RPC.
@@ -370,10 +375,13 @@ impl<A: Adapter> FprofClient<A> {
     ///   `trace_stop` itself fails, that error is dropped and the
     ///   original step-1 error is what the caller sees.
     ///
-    /// If `trace_start` succeeds and an error occurs in the sleep, stop,
-    /// or profile step, `trace_stop` is attempted before the error is
-    /// returned. If both the leg error and the cleanup `trace_stop`
-    /// fail, the leg error is returned.
+    /// After a successful `trace_start` there is exactly one more
+    /// `trace_stop`, attempted after the sleep result. A sleep failure
+    /// (transport or `{badrpc, _}`) is returned with the stop attempt's
+    /// outcome ignored. A failed stop surfaces directly: it is itself a
+    /// leg, not a cleanup. The profile step runs only after the stop
+    /// acknowledgement decodes, so a profile error follows a completed
+    /// stop; no further stop attempt is made at that point.
     ///
     /// [`run_rpc`]: erly_dist::blocking::rpc::BlockingClient::run_rpc
     ///
@@ -440,7 +448,8 @@ impl<A: Adapter> FprofClient<A> {
             sample_sleep_timeout(duration),
         );
 
-        // Step 3: stop -- always attempted so tracing is cleared.
+        // Step 3: stop -- always attempted; its acknowledgement gates the
+        // profile step.
         let stop_result = self.0.run_rpc(encode_trace_stop_call());
 
         // If sleep failed at the transport, stop failure is secondary.
@@ -456,8 +465,9 @@ impl<A: Adapter> FprofClient<A> {
         // envelope: rpc:call/4 wraps a remote crash (node going down
         // mid-window, system_limit) this way. Without this check an
         // `Ok({badrpc, _})` sleep failure would be treated as a valid
-        // measurement window. stop has already been attempted above, so
-        // tracing is cleared; surface the badrpc rather than proceeding.
+        // measurement window. stop has already been attempted above and
+        // its outcome is not observed here; surface the badrpc rather
+        // than proceeding.
         if let Some(reason) = take_badrpc_reason(&mut sleep_reply) {
             let _ = stop_result; // stop was attempted; ignore its outcome
             return Err(FprofClientError::BadRpc {

@@ -336,9 +336,13 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     ///   defensively before the step-1 error is returned. If cleanup also
     ///   fails, the original step-1 error is what the caller sees.
     ///
-    /// If `trace_start` succeeds and the sleep, stop, or profile step fails,
-    /// `trace_stop` is attempted before returning that leg error. If both the
-    /// leg error and cleanup fail, the leg error is returned.
+    /// After a successful `trace_start` there is exactly one more
+    /// `trace_stop`, attempted after the sleep result. A sleep failure
+    /// (transport or `{badrpc, _}`) is returned with the stop attempt's
+    /// outcome ignored. A failed stop surfaces directly: it is itself a
+    /// leg, not a cleanup. The profile step runs only after the stop
+    /// acknowledgement decodes, so a profile error follows a completed
+    /// stop; no further stop attempt is made at that point.
     // erly-no-badrpc-check: multi-leg lifecycle, not a single reply decoder.
     // Each RPC leg checks badrpc -- start/stop/profile via expect_ok, the sleep
     // leg via is_badrpc inside the Ok(sleep_reply) arm before any term-match.
@@ -405,8 +409,9 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
         // envelope: rpc:call/4 wraps a remote crash (node going down
         // mid-window, system_limit) this way. Without this check an
         // `Ok({badrpc, _})` sleep failure would be treated as a valid
-        // measurement window. stop has already been attempted above, so
-        // tracing is cleared; surface the badrpc rather than proceeding.
+        // measurement window. stop has already been attempted above and
+        // its outcome is not observed here; surface the badrpc rather
+        // than proceeding.
         if let Some(reason) = take_badrpc_reason(&mut sleep_reply) {
             let _ = stop_result;
             return Err(FprofTokioClientError::BadRpc {
