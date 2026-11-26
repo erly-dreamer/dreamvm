@@ -582,3 +582,236 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
         assert_eq!(desc.byte_len, 13);
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn core_file_otp29_file_desc_to_ref_and_handle_access_parity() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+
+    let otp = OtpInstallation::discover().expect("discover OTP installation");
+    otp.require_pinned_version().expect("pinned OTP");
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. OTP 29.1.2 oracle: invalid descriptor adoption and 4-way handle access.
+    for mode_label in ["000", "200", "400", "600"] {
+        std::fs::write(dir.path().join(format!("otp_{mode_label}.bin")), b"x").unwrap();
+    }
+    let otp_stdout = run_erl_eval(
+        &otp,
+        &format!(
+            concat!(
+                "Neg = prim_file:file_desc_to_ref(-1, [read]), ",
+                "Bad = prim_file:file_desc_to_ref(99999, [read]), ",
+                "Acc = lists:map(fun({{Label, Mode}}) -> ",
+                "  P = \"{}/otp_\" ++ Label ++ \".bin\", ",
+                "  {{ok, Fd}} = file:open(P, [read, write, raw]), ",
+                "  ok = file:change_mode(P, Mode), ",
+                "  {{ok, Info}} = file:read_file_info(Fd), ",
+                "  ok = file:change_mode(P, 8#600), ",
+                "  ok = file:close(Fd), ",
+                "  element(4, Info) ",
+                "end, [{{\"000\", 8#000}}, {{\"200\", 8#200}}, {{\"400\", 8#400}}, {{\"600\", 8#600}}]), ",
+                "io:format(\"~p|~p|~p~n\", [Neg, Bad, Acc]), halt()."
+            ),
+            dir.path().display()
+        ),
+    );
+    assert_eq!(
+        otp_stdout.trim(),
+        "{error,ebadf}|{error,ebadf}|[none,write,read,read_write]"
+    );
+
+    // 2. DREAM registered BIFs: `prim_file:file_desc_to_ref_nif/1` and
+    //    `prim_file:read_handle_info_nif/1` match OTP 29.1.2.
+    let reg = Arc::new(CoreFileRegistry::new());
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(4096, 512);
+    let atom_error = RawWord::atom(atoms.intern("error"));
+    let atom_ebadf = RawWord::atom(atoms.intern("ebadf"));
+
+    with_core_file_registry(Arc::clone(&reg), || {
+        // Negative descriptor -> {error, ebadf}
+        let neg = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "file_desc_to_ref_nif",
+            1,
+            |_| vec![RawWord::small(-1)],
+        );
+        assert_eq!(owner.young[neg.ptr_index() + 1], atom_error);
+        assert_eq!(owner.young[neg.ptr_index() + 2], atom_ebadf);
+
+        // Closed descriptor -> {error, ebadf}
+        let closed_fd = {
+            let tmp = tempfile::tempfile().expect("tempfile");
+            tmp.as_raw_fd()
+        };
+        let bad = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "file_desc_to_ref_nif",
+            1,
+            |_| vec![RawWord::small(i64::from(closed_fd))],
+        );
+        assert_eq!(owner.young[bad.ptr_index() + 1], atom_error);
+        assert_eq!(owner.young[bad.ptr_index() + 2], atom_ebadf);
+
+        // Non-integer argument -> badarg
+        let badarg = call_file_ret(
+            &mut owner,
+            &atoms,
+            &ets,
+            RawWord::NIL,
+            ("prim_file", "file_desc_to_ref_nif", 1),
+            |_| vec![RawWord::atom(ATOM_OK)],
+        );
+        assert_eq!(badarg.into_result().unwrap_err(), BifErr::BadArg);
+
+        // Valid open descriptor: duplicates via F_DUPFD_CLOEXEC, reads payload,
+        // closes cleanly, and leaves caller's OwnedFd open.
+        let mut orig = tempfile::tempfile().expect("tempfile");
+        orig.write_all(b"adopted-via-bif").expect("write");
+        orig.seek(SeekFrom::Start(0)).expect("rewind");
+
+        let ok_adopt = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "file_desc_to_ref_nif",
+            1,
+            |_| vec![RawWord::small(i64::from(orig.as_raw_fd()))],
+        );
+        assert_eq!(
+            owner.young[ok_adopt.ptr_index() + 1],
+            RawWord::atom(ATOM_OK)
+        );
+        let adopted_handle = owner.young[ok_adopt.ptr_index() + 2];
+
+        let read_res = call_file(&mut owner, &atoms, &ets, "prim_file", "read_nif", 2, |_| {
+            vec![adopted_handle, RawWord::small(64)]
+        });
+        assert_eq!(
+            owner.young[read_res.ptr_index() + 1],
+            RawWord::atom(ATOM_OK)
+        );
+        let bin_w = owner.young[read_res.ptr_index() + 2];
+        let read = TurnRead::new([&owner.young, &owner.old, &owner.lit, &[]], &owner.bins);
+        assert_eq!(
+            read_binary(&read, read.brand(bin_w)).unwrap().as_slice(),
+            b"adopted-via-bif"
+        );
+
+        let closed = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "close_nif",
+            1,
+            |_| vec![adopted_handle],
+        );
+        assert_eq!(closed, RawWord::atom(ATOM_OK));
+
+        // Caller's original OwnedFd remains valid after closing the adopted handle.
+        orig.seek(SeekFrom::Start(0)).expect("rewind original");
+        let mut orig_text = String::new();
+        orig.read_to_string(&mut orig_text)
+            .expect("original fd stays valid");
+        assert_eq!(orig_text, "adopted-via-bif");
+
+        // 4-way `prim_file:read_handle_info_nif/1` access parity against OTP 29.1.2.
+        for (mode, expected_atom) in [
+            (0o000i64, "none"),
+            (0o200, "write"),
+            (0o400, "read"),
+            (0o600, "read_write"),
+        ] {
+            let path = dir.path().join(format!("dream_{mode:o}.bin"));
+            let mut native = path.as_os_str().as_bytes().to_vec();
+            native.push(0);
+
+            let open_res = call_file(
+                &mut owner,
+                &atoms,
+                &ets,
+                "prim_file",
+                "open_nif",
+                2,
+                |ctx| {
+                    let p = alloc_binary_raw(&mut ctx.heap, &native);
+                    let modes = alloc_atom_list(ctx, &atoms, &["read", "write", "binary"]);
+                    vec![p, modes]
+                },
+            );
+            assert_eq!(
+                owner.young[open_res.ptr_index() + 1],
+                RawWord::atom(ATOM_OK)
+            );
+            let handle = owner.young[open_res.ptr_index() + 2];
+
+            let chmod_res = call_file(
+                &mut owner,
+                &atoms,
+                &ets,
+                "prim_file",
+                "set_permissions_nif",
+                2,
+                |ctx| {
+                    let p = alloc_binary_raw(&mut ctx.heap, &native);
+                    vec![p, RawWord::small(mode)]
+                },
+            );
+            assert_eq!(chmod_res, RawWord::atom(ATOM_OK));
+
+            let info_w = call_file(
+                &mut owner,
+                &atoms,
+                &ets,
+                "prim_file",
+                "read_handle_info_nif",
+                1,
+                |_| vec![handle],
+            );
+            // `#file_info{}` 14-tuple: [header, 'file_info', size, type, access, ...]
+            let access_w = owner.young[info_w.ptr_index() + 4];
+            assert_eq!(
+                access_w,
+                RawWord::atom(atoms.intern(expected_atom)),
+                "mode 0o{mode:o} handle access must be {expected_atom}"
+            );
+
+            let restore = call_file(
+                &mut owner,
+                &atoms,
+                &ets,
+                "prim_file",
+                "set_permissions_nif",
+                2,
+                |ctx| {
+                    let p = alloc_binary_raw(&mut ctx.heap, &native);
+                    vec![p, RawWord::small(0o600)]
+                },
+            );
+            assert_eq!(restore, RawWord::atom(ATOM_OK));
+
+            let close_res = call_file(
+                &mut owner,
+                &atoms,
+                &ets,
+                "prim_file",
+                "close_nif",
+                1,
+                |_| vec![handle],
+            );
+            assert_eq!(close_res, RawWord::atom(ATOM_OK));
+        }
+    });
+}

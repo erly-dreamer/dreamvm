@@ -40,7 +40,7 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, PosixError> {
 /// using `efile_getpathinfo` (stat, not lstat).
 pub fn read_file_info(path: &Path, time_format: FileTimeFormat) -> Result<FileInfo, PosixError> {
     let meta = std::fs::metadata(path).map_err(|e| io_error_to_posix(&e))?;
-    metadata_to_file_info(&meta, time_format)
+    Ok(metadata_to_file_info(&meta, time_format))
 }
 
 /// Read metadata from an open file handle, rendering times per `time_format`.
@@ -57,7 +57,7 @@ pub fn read_handle_info(
     time_format: FileTimeFormat,
 ) -> Result<FileInfo, PosixError> {
     let meta = file.metadata().map_err(|e| io_error_to_posix(&e))?;
-    metadata_to_file_info(&meta, time_format)
+    Ok(metadata_to_file_info(&meta, time_format))
 }
 
 /// Lstat `path` (does not follow symlinks), rendering times per `time_format`.
@@ -68,7 +68,7 @@ pub fn read_handle_info(
 /// using `efile_getpathinfo` with lstat flag.
 pub fn read_link_info(path: &Path, time_format: FileTimeFormat) -> Result<FileInfo, PosixError> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| io_error_to_posix(&e))?;
-    metadata_to_file_info(&meta, time_format)
+    Ok(metadata_to_file_info(&meta, time_format))
 }
 
 /// Read the raw bytes of the target path of a symbolic link at `path`.
@@ -305,74 +305,63 @@ pub fn make_link(existing: &Path, new: &Path) -> Result<(), PosixError> {
 ///   [`FileTime::Calendar`] -- the `{{Y,M,D},{H,Mi,S}}` broken-down time
 ///   `adjust_times` / `from_posix_seconds` produce on the client side.
 ///
-/// OTP performs the calendar conversion in `prim_file:adjust_times/2` (the
-/// `from_posix_seconds` helpers call `erlang:posixtime_to_universaltime` and
-/// `universaltime_to_localtime`). Because erly impersonates the whole
-/// `file_server` round-trip (the calendar conversion never reaches a real OTP
-/// client), the conversion happens here, mirroring OTP's mechanism via the OS
-/// `gmtime_r` / `localtime_r` -- DST-correct and timezone-aware.
-///
-/// Access is approximated from `permissions().readonly()` as a v0.1
-/// simplification of OTP's mode-based access derivation (`prim_file_nif.c`
-/// derives access from `st_mode` bits). A `readonly` flag means `Access::Read`;
-/// otherwise `Access::ReadWrite`. The write-only case (`Access::Write`) and
-/// `Access::None` are not observable via `permissions().readonly()` on Rust's
-/// stable API.
-fn metadata_to_file_info(
-    meta: &std::fs::Metadata,
-    time_format: FileTimeFormat,
-) -> Result<FileInfo, PosixError> {
+/// On Unix, access is derived from `st_mode`, `st_uid`, and `st_gid` against
+/// the process's effective UID/GID (matching OTP's `efile_read_handle_info` in
+/// `erts/emulator/nifs/unix/unix_prim_file.c`), timestamps read `st_atime`,
+/// `st_mtime`, and `st_ctime` directly, and `links`, `major_device`,
+/// `minor_device` (`st_rdev`), and `inode` narrow to `u32` (matching OTP's
+/// `Uint32` fields in `erts/emulator/nifs/common/prim_file_nif.h`).
+fn metadata_to_file_info(meta: &std::fs::Metadata, time_format: FileTimeFormat) -> FileInfo {
     let size = meta.len();
     let file_type = classify_file_type(meta);
-    let access = if meta.permissions().readonly() {
-        Access::Read
-    } else {
-        Access::ReadWrite
-    };
-    let mtime = system_time_to_posix(meta.modified().ok())
-        .map(|s| posix_to_file_time(clamp_to_otp_filetime(s), time_format))
-        .unwrap_or(FileTime::Posix { seconds: 0 });
-    let atime = system_time_to_posix(meta.accessed().ok())
-        .map(|s| posix_to_file_time(clamp_to_otp_filetime(s), time_format))
-        .unwrap_or(FileTime::Posix { seconds: 0 });
 
-    // ctime (last status-change): Unix-specific via MetadataExt::ctime().
-    // Windows "creation time" is not modelled here.
     #[cfg(unix)]
-    let ctime = {
+    let (access, atime, mtime, ctime, mode, links, major_device, minor_device, inode, uid, gid) = {
         use std::os::unix::fs::MetadataExt;
-        posix_to_file_time(clamp_to_otp_filetime(meta.ctime()), time_format)
-    };
-    #[cfg(not(unix))]
-    let ctime = FileTime::Posix { seconds: 0 };
-
-    // Unix-specific fields.
-    #[cfg(unix)]
-    let (mode, links, major_device, minor_device, inode, uid, gid) = {
-        use std::os::unix::fs::MetadataExt;
-        let links = links_from_nlink(meta.nlink())?;
+        let access = unix_mode_access(meta.mode(), meta.uid(), meta.gid());
+        let atime = posix_to_file_time(clamp_to_otp_filetime(meta.atime()), time_format);
+        let mtime = posix_to_file_time(clamp_to_otp_filetime(meta.mtime()), time_format);
+        let ctime = posix_to_file_time(clamp_to_otp_filetime(meta.ctime()), time_format);
         (
+            access,
+            atime,
+            mtime,
+            ctime,
             meta.mode(),
-            links,
-            // major_device = st_dev (the device the file resides on).
-            // minor_device is left 0: it is only meaningful for character/block
-            // device files (file.hrl: "Only valid for character devices on
-            // Unix"), which the boot path never touches. A faithful split for
-            // device nodes would use st_rdev (`meta.rdev()`) -- deferred until a
-            // caller serves them; verify the exact prim_file mapping against
-            // OTP source before relying on it.
-            meta.dev(),
-            0u64,
-            meta.ino(),
+            otp_u32_field(meta.nlink()),
+            u64::from(otp_u32_field(meta.dev())),
+            u64::from(otp_u32_field(meta.rdev())),
+            u64::from(otp_u32_field(meta.ino())),
             meta.uid(),
             meta.gid(),
         )
     };
     #[cfg(not(unix))]
-    let (mode, links, major_device, minor_device, inode, uid, gid) =
-        (0u32, 1u32, 0u64, 0u64, 0u64, 0u32, 0u32);
+    let (access, atime, mtime, ctime, mode, links, major_device, minor_device, inode, uid, gid) = {
+        let access = if meta.permissions().readonly() {
+            Access::Read
+        } else {
+            Access::ReadWrite
+        };
+        let atime = optional_time_to_file_time(meta.accessed().ok(), time_format);
+        let mtime = optional_time_to_file_time(meta.modified().ok(), time_format);
+        let ctime = posix_to_file_time(0, time_format);
+        (
+            access,
+            atime,
+            mtime,
+            ctime,
+            0u32,
+            1u32,
+            0u64,
+            0u64,
+            0u64,
+            0u32,
+            0u32,
+        )
+    };
 
-    Ok(FileInfo {
+    FileInfo {
         size: Some(size),
         file_type: Some(file_type),
         access: Some(access),
@@ -386,7 +375,46 @@ fn metadata_to_file_info(
         inode: Some(inode),
         uid: Some(uid),
         gid: Some(gid),
-    })
+    }
+}
+
+/// Derive OTP's four-way handle [`Access`] from Unix `st_mode`, `st_uid`, and
+/// `st_gid` against the process's effective UID/GID, matching
+/// `efile_read_handle_info` in `erts/emulator/nifs/unix/unix_prim_file.c`.
+#[cfg(unix)]
+pub(crate) fn unix_mode_access(mode: u32, uid: u32, gid: u32) -> Access {
+    let (read_bit, write_bit) = if uid == rustix::process::geteuid().as_raw() {
+        (0o400, 0o200)
+    } else if gid == rustix::process::getegid().as_raw() {
+        (0o040, 0o020)
+    } else {
+        (0o004, 0o002)
+    };
+    match (mode & read_bit != 0, mode & write_bit != 0) {
+        (true, true) => Access::ReadWrite,
+        (true, false) => Access::Read,
+        (false, true) => Access::Write,
+        (false, false) => Access::None,
+    }
+}
+
+/// Narrow a Unix metadata counter or identifier (`st_nlink`, `st_dev`,
+/// `st_rdev`, `st_ino`) to OTP's `Uint32` field width in `prim_file_nif.h`.
+#[cfg(unix)]
+pub(crate) const fn otp_u32_field(value: u64) -> u32 {
+    value as u32
+}
+
+/// Format an optional [`std::time::SystemTime`] in the requested
+/// [`FileTimeFormat`], preserving the requested representation when the
+/// timestamp is unavailable (substituting POSIX epoch `0`).
+#[cfg(any(not(unix), test))]
+fn optional_time_to_file_time(
+    t: Option<std::time::SystemTime>,
+    time_format: FileTimeFormat,
+) -> FileTime {
+    let secs = system_time_to_posix(t).unwrap_or(0);
+    posix_to_file_time(clamp_to_otp_filetime(secs), time_format)
 }
 
 /// Classify the `FileType` from `Metadata`.
@@ -418,24 +446,18 @@ fn classify_file_type(meta: &std::fs::Metadata) -> FileType {
     FileType::Other
 }
 
-#[cfg(unix)]
-fn links_from_nlink(nlink: u64) -> Result<u32, PosixError> {
-    u32::try_from(nlink).map_err(|_| PosixError::Eoverflow)
-}
-
-/// Convert a `SystemTime` to POSIX seconds (i64).
-///
-/// Returns `None` only when `t` is `None` (i.e. the `SystemTime` field was
-/// unavailable). Returns `Some(negative)` for pre-epoch times (the
-/// `SystemTimeError::duration()` gives the duration before the epoch, which
-/// is negated). Never returns `None` solely because the time is pre-epoch.
+/// Convert a `SystemTime` to POSIX seconds (`i64`), flooring sub-second
+/// fractions toward negative infinity so pre-epoch timestamps match Unix
+/// `struct timespec` (`tv_sec`, non-negative `tv_nsec`).
+#[cfg(any(not(unix), test))]
 fn system_time_to_posix(t: Option<std::time::SystemTime>) -> Option<i64> {
     let t = t?;
     match t.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => Some(d.as_secs() as i64),
+        Ok(d) => Some(i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
         Err(e) => {
-            // Pre-epoch: duration before UNIX_EPOCH.
-            Some(-(e.duration().as_secs() as i64))
+            let d = e.duration();
+            let total = d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0));
+            Some(i64::try_from(total).map_or(i64::MIN, |n| -n))
         }
     }
 }
@@ -617,11 +639,125 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn links_from_nlink_rejects_u32_overflow() {
-        assert_eq!(links_from_nlink(u64::from(u32::MAX)).unwrap(), u32::MAX);
+    fn otp_u32_field_narrows_like_otp_uint32() {
+        assert_eq!(otp_u32_field(u64::from(u32::MAX)), u32::MAX);
+        assert_eq!(otp_u32_field(u64::from(u32::MAX) + 1), 0);
+        assert_eq!(otp_u32_field((1u64 << 32) | 42), 42);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_handle_info_reports_four_access_outcomes_from_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (mode, expected) in [
+            (0o000, Access::None),
+            (0o200, Access::Write),
+            (0o400, Access::Read),
+            (0o600, Access::ReadWrite),
+        ] {
+            let path = dir.path().join(format!("mode_{mode:o}"));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("open");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            let info = read_handle_info(&file, FileTimeFormat::Posix).expect("handle info");
+            assert_eq!(
+                info.access.as_ref(),
+                Some(&expected),
+                "mode 0o{mode:o} must map to {expected:?}"
+            );
+            // Restore owner permissions so tempdir cleanup succeeds.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_info_populates_minor_device_from_rdev() {
+        use std::os::unix::fs::MetadataExt;
+
+        let null_path = Path::new("/dev/null");
+        if let Ok(meta) = std::fs::metadata(null_path) {
+            let info = read_file_info(null_path, FileTimeFormat::Posix).expect("/dev/null info");
+            assert_eq!(info.minor_device, Some(u64::from(meta.rdev() as u32)));
+            assert_ne!(info.minor_device, Some(0));
+            assert_eq!(info.major_device, Some(u64::from(meta.dev() as u32)));
+            assert_eq!(info.inode, Some(u64::from(meta.ino() as u32)));
+        }
+    }
+
+    #[test]
+    fn system_time_to_posix_floors_pre_epoch_fractions() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        // -0.5s before epoch -> st_mtime = -1 (tv_nsec = 500_000_000), not 0.
         assert_eq!(
-            links_from_nlink(u64::from(u32::MAX) + 1).unwrap_err(),
-            PosixError::Eoverflow
+            system_time_to_posix(Some(UNIX_EPOCH - Duration::from_millis(500))),
+            Some(-1)
+        );
+        // Exact -1.0s before epoch -> -1.
+        assert_eq!(
+            system_time_to_posix(Some(UNIX_EPOCH - Duration::from_secs(1))),
+            Some(-1)
+        );
+        // -1.2s before epoch -> -2.
+        assert_eq!(
+            system_time_to_posix(Some(UNIX_EPOCH - Duration::from_millis(1200))),
+            Some(-2)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_info_preserves_pre_epoch_fractional_unix_seconds() {
+        use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("negfrac");
+        std::fs::write(&path, b"x").expect("write");
+        let ts = Timestamps {
+            last_access: Timespec {
+                tv_sec: -1,
+                tv_nsec: 500_000_000,
+            },
+            last_modification: Timespec {
+                tv_sec: -1,
+                tv_nsec: 500_000_000,
+            },
+        };
+        if utimensat(CWD, &path, &ts, AtFlags::empty()).is_ok() {
+            let info = read_file_info(&path, FileTimeFormat::Posix).expect("info");
+            assert_eq!(info.atime, Some(FileTime::Posix { seconds: -1 }));
+            assert_eq!(info.mtime, Some(FileTime::Posix { seconds: -1 }));
+        }
+    }
+
+    #[test]
+    fn missing_timestamp_honors_requested_calendar_format() {
+        assert_eq!(
+            optional_time_to_file_time(None, FileTimeFormat::Universal),
+            FileTime::Calendar {
+                year: 1970,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0,
+            }
+        );
+        assert!(matches!(
+            optional_time_to_file_time(None, FileTimeFormat::Local),
+            FileTime::Calendar { .. }
+        ));
+        assert_eq!(
+            optional_time_to_file_time(None, FileTimeFormat::Posix),
+            FileTime::Posix { seconds: 0 }
         );
     }
 
