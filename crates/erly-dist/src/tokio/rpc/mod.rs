@@ -106,10 +106,15 @@
 //! Tokio. [`AsyncClient::spawn`] runs the drive loop on a tokio task; the
 //! loop is one `select!` over adapter [`AsyncAdapter::poll`] and the
 //! command channel. All public async methods are cancellation-safe:
-//! dropping the future leaves the driver's waker map and [`Rpc`] state
-//! consistent. A cancellation mid-call does not retract the in-flight
-//! request from the peer; the outstanding entry is reclaimed locally and
-//! a late peer reply is discarded.
+//! dropping an [`AsyncClient`] call future leaves the driver's waker map and
+//! [`Rpc`] state consistent and sends a best-effort [`DriverCmd::Cancel`] to
+//! reclaim the pending correlation promptly. A cancellation mid-call does not
+//! retract an already-admitted request from the peer; any late peer reply is
+//! discarded. Direct [`AsyncRpcDriver`] callers using the default
+//! [`ProactiveCancel::OnDispatch`] policy that drop raw reply receivers
+//! without calling [`AsyncRpcDriver::cancel`] reclaim entries when a matching
+//! outcome arrives, when a deferred request is retried, or on disconnect (use
+//! [`ProactiveCancel::EveryNthStep`] for periodic sweeps).
 
 mod client;
 mod driver;

@@ -7,10 +7,11 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use crate::rpc::{ErpcOptions, PendingId, Rpc, SpawnNotNegotiated, Status};
 use crate::{AsyncAdapter, DistEvent, DistMessage, EnqueueError};
-use ::tokio::sync::{mpsc, oneshot};
+use ::tokio::sync::{Notify, mpsc, oneshot};
 use erly_etf::Term;
 use erly_symbols::Atom;
 
@@ -59,11 +60,18 @@ impl Default for DriverConfig {
     }
 }
 
+/// Bounded poll wait while deferred outbound requests are waiting for adapter
+/// buffer space, so retry progress does not stall behind a quiet peer's full
+/// `net_ticktime` poll window.
+const DEFERRED_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// When the driver proactively cleans up pending wakers whose receiver dropped.
 pub enum ProactiveCancel {
-    /// Check `waker.is_closed()` only when the waker would be fired (on reply
-    /// dispatch). O(1) per dispatch; tombstones linger on `Rpc` until cancel
-    /// or shutdown for never-replied cancelled calls.
+    /// Check `waker.is_closed()` when an outcome is dispatched (or when a
+    /// deferred request is retried). O(1) per dispatch; for direct
+    /// [`AsyncRpcDriver`] callers that drop raw oneshot receivers without
+    /// calling [`AsyncRpcDriver::cancel`], never-replied entries linger until
+    /// disconnect or shutdown.
     OnDispatch,
     /// Sweep every Nth `step()` call. O(pending) per sweep.
     EveryNthStep(NonZeroUsize),
@@ -253,6 +261,10 @@ pub struct AsyncRpcDriver<A: AsyncAdapter> {
     /// on its reply oneshot until its own timeout fires, and a timed out
     /// caller cancels, releasing its deferred entry.
     deferred_outbound: std::collections::VecDeque<(Option<PendingId>, DistMessage)>,
+    /// Persistent retry deadline for [`Self::deferred_outbound`] preserved
+    /// across `tokio::select!` command turns so rapid commands cannot reset
+    /// the retry timer and starve deferred admission on a quiet peer.
+    deferred_retry_deadline: Option<::tokio::time::Instant>,
 }
 
 impl<A: AsyncAdapter> AsyncRpcDriver<A> {
@@ -271,7 +283,27 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
             config,
             step_count: 0,
             deferred_outbound: std::collections::VecDeque::new(),
+            deferred_retry_deadline: None,
         }
+    }
+
+    fn sync_deferred_retry_deadline(&mut self) {
+        if self.deferred_outbound.is_empty() || self.config.max_outbound_per_step == 0 {
+            self.deferred_retry_deadline = None;
+        } else if self.deferred_retry_deadline.is_none() {
+            self.deferred_retry_deadline =
+                Some(::tokio::time::Instant::now() + DEFERRED_RETRY_INTERVAL);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waker_count(&self) -> usize {
+        self.wakers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rpc_pending_count(&self) -> usize {
+        self.rpc._test_pending_count()
     }
 
     /// Cancel a pending call: drop the waker, call `Rpc::cancel(id)`, and
@@ -292,6 +324,7 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         self.rpc.cancel(pending_id);
         self.deferred_outbound
             .retain(|(id, _)| *id != Some(pending_id));
+        self.sync_deferred_retry_deadline();
     }
 
     /// Queue one outbound message and push whatever the socket will take.
@@ -315,6 +348,33 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// own `gen:call` deadline is what eventually gives up.
     ///
     /// Only a fatal adapter error is an `Err`.
+    fn drain_deferred(&mut self, max: usize) -> Result<usize, A::Error> {
+        let mut admitted = 0;
+        while admitted < max {
+            let Some((id, msg)) = self.deferred_outbound.pop_front() else {
+                break;
+            };
+            if let Some(pending_id) = id
+                && self.wakers.get(&pending_id).is_none_or(|tx| tx.is_closed())
+            {
+                // The caller that owns this request dropped its future while
+                // the request sat deferred: retire the correlation and skip
+                // the message instead of shipping it.
+                self.cancel(pending_id);
+                continue;
+            }
+            match self.adapter.enqueue(msg) {
+                Ok(()) => admitted += 1,
+                Err(EnqueueError::BufferFull { msg, .. }) => {
+                    self.deferred_outbound.push_front((id, *msg));
+                    break;
+                }
+                Err(EnqueueError::Fatal(e)) => return Err(e),
+            }
+        }
+        Ok(admitted)
+    }
+
     fn write_out(
         &mut self,
         pending_id: Option<PendingId>,
@@ -333,7 +393,17 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
                 Err(EnqueueError::Fatal(e)) => return Err(e),
             }
         }
-        self.adapter.try_flush()?;
+        let flushed = self.adapter.try_flush()?;
+        if flushed > 0
+            && !self.deferred_outbound.is_empty()
+            && self.config.max_outbound_per_step > 0
+        {
+            let admitted = self.drain_deferred(self.config.max_outbound_per_step)?;
+            if admitted > 0 {
+                self.adapter.try_flush()?;
+            }
+        }
+        self.sync_deferred_retry_deadline();
         Ok(())
     }
 
@@ -513,12 +583,27 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
             self.sweep_cancelled_wakers();
         }
 
-        // 1. Poll the adapter for inbound events.
-        let events = match self.adapter.poll().await {
-            Ok(evs) => evs,
-            Err(e) => {
-                self.close_and_drain_wakers();
-                return StepResult::AdapterError(Box::new(e));
+        // 1. Poll the adapter for inbound events. When deferred outbound work
+        // is waiting for buffer space, bound the poll wait with the persistent
+        // deadline so retry progress does not stall behind a quiet peer's full
+        // `net_ticktime` window or reset across `select!` command turns.
+        self.sync_deferred_retry_deadline();
+        let events = if let Some(deadline) = self.deferred_retry_deadline {
+            match ::tokio::time::timeout_at(deadline, self.adapter.poll()).await {
+                Ok(Ok(evs)) => evs,
+                Ok(Err(e)) => {
+                    self.close_and_drain_wakers();
+                    return StepResult::AdapterError(Box::new(e));
+                }
+                Err(_elapsed) => Vec::new(),
+            }
+        } else {
+            match self.adapter.poll().await {
+                Ok(evs) => evs,
+                Err(e) => {
+                    self.close_and_drain_wakers();
+                    return StepResult::AdapterError(Box::new(e));
+                }
             }
         };
 
@@ -561,38 +646,24 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         // are NOT queued there -- they go straight to the wire in
         // [`issue_call`](Self::issue_call) so the caller's timeout starts
         // only after the request is sent.
-        let mut sent = 0;
-        while sent < self.config.max_outbound_per_step {
-            // Re-offer deferred work first; stop on the first message the
-            // buffer still will not take (it goes back to the front of the
-            // queue, preserving order).
-            if let Some((id, msg)) = self.deferred_outbound.pop_front() {
-                if let Some(pending_id) = id
-                    && self.wakers.get(&pending_id).is_none_or(|tx| tx.is_closed())
-                {
-                    // The caller that owns this request dropped its future
-                    // while the request sat deferred: no reply future
-                    // remains, so retire the correlation and skip the
-                    // message instead of shipping it. Retirement consumes no
-                    // per-step budget; the loop moves on to the next entry.
-                    self.cancel(pending_id);
-                    continue;
-                }
-                match self.adapter.enqueue(msg) {
-                    Ok(()) => {
-                        sent += 1;
-                        continue;
-                    }
-                    Err(EnqueueError::BufferFull { msg, .. }) => {
-                        self.deferred_outbound.push_front((id, *msg));
-                        break;
-                    }
-                    Err(EnqueueError::Fatal(e)) => {
-                        self.close_and_drain_wakers();
-                        return StepResult::AdapterError(Box::new(e));
-                    }
-                }
+        // Reclaim any newly writable socket buffer space BEFORE re-offering
+        // deferred messages so freed capacity is used in this same step.
+        if !self.deferred_outbound.is_empty()
+            && self.config.max_outbound_per_step > 0
+            && let Err(e) = self.adapter.try_flush()
+        {
+            self.close_and_drain_wakers();
+            return StepResult::AdapterError(Box::new(e));
+        }
+
+        let mut sent = match self.drain_deferred(self.config.max_outbound_per_step) {
+            Ok(admitted) => admitted,
+            Err(e) => {
+                self.close_and_drain_wakers();
+                return StepResult::AdapterError(Box::new(e));
             }
+        };
+        while sent < self.config.max_outbound_per_step && self.deferred_outbound.is_empty() {
             // Deferred queue empty: take an auto-reply from the `Rpc`.
             // Held, not dropped, on refusal: `take_outbound` hands the
             // message over with no way to put it back, and an auto-reply is
@@ -622,6 +693,12 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
             self.close_and_drain_wakers();
             return StepResult::AdapterError(Box::new(e));
         }
+
+        // Advance the retry deadline after completing an outbound drain attempt
+        // so any remaining deferred requests wait a fresh interval instead of
+        // spinning on an already-expired deadline.
+        self.deferred_retry_deadline = None;
+        self.sync_deferred_retry_deadline();
 
         StepResult::Continue
     }
@@ -677,6 +754,8 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     // the close still wins (OTP `gen:call` selects the reply arm before the
     // `noconnection` DOWN).
     fn drain_wakers_closed(&mut self, reason: ClosedReason) {
+        self.deferred_outbound.clear();
+        self.deferred_retry_deadline = None;
         for (id, tx) in self.wakers.drain() {
             let outcome = match self.rpc.poll(id) {
                 Status::Ready(reply) => CallOutcome::Reply(Status::Ready(reply)),
@@ -692,7 +771,12 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     // collecting the ids first: the map is walked once instead of twice and
     // the sweep no longer allocates on the step path it runs from.
     fn sweep_cancelled_wakers(&mut self) {
-        let Self { wakers, rpc, .. } = self;
+        let Self {
+            wakers,
+            rpc,
+            deferred_outbound,
+            ..
+        } = self;
         wakers.retain(|id, tx| {
             if tx.is_closed() {
                 rpc.cancel(*id);
@@ -701,12 +785,22 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
                 true
             }
         });
+        deferred_outbound
+            .retain(|(id, _)| id.is_none_or(|pending_id| wakers.contains_key(&pending_id)));
+        self.sync_deferred_retry_deadline();
     }
 }
 
 // ---------------------------------------------------------------------------
 // Shared drive loop
 // ---------------------------------------------------------------------------
+
+async fn wait_cancel_overflow(notify: Option<&Notify>) {
+    match notify {
+        Some(notify) => notify.notified().await,
+        None => std::future::pending().await,
+    }
+}
 
 /// The canonical driver loop.
 ///
@@ -722,9 +816,27 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
 /// events (e.g. a standalone [`AsyncClient`](crate::tokio::rpc::AsyncClient) that only
 /// cares about per-call oneshot results).
 pub async fn drive_loop<A: AsyncAdapter>(
+    driver: AsyncRpcDriver<A>,
+    cmd_rx: mpsc::Receiver<DriverCmd>,
+    events_tx: Option<mpsc::Sender<DriverEvent>>,
+) {
+    drive_loop_with_cancel_overflow(driver, cmd_rx, events_tx, None).await;
+}
+
+pub(crate) async fn drive_loop_with_cancel_overflow<A: AsyncAdapter>(
     mut driver: AsyncRpcDriver<A>,
+    cmd_rx: mpsc::Receiver<DriverCmd>,
+    events_tx: Option<mpsc::Sender<DriverEvent>>,
+    cancel_overflow: Option<Arc<Notify>>,
+) {
+    drive_loop_mut(&mut driver, cmd_rx, events_tx, cancel_overflow).await;
+}
+
+pub(crate) async fn drive_loop_mut<A: AsyncAdapter>(
+    driver: &mut AsyncRpcDriver<A>,
     mut cmd_rx: mpsc::Receiver<DriverCmd>,
     events_tx: Option<mpsc::Sender<DriverEvent>>,
+    cancel_overflow: Option<Arc<Notify>>,
 ) {
     // `try_send`, not an await: a host that has stopped draining `events_tx`
     // would otherwise hold the driver task open indefinitely at the one point
@@ -739,15 +851,20 @@ pub async fn drive_loop<A: AsyncAdapter>(
     };
 
     loop {
-        // No `biased;`: command intake and `step()` are polled in random
-        // order each iteration. A biased select drained `cmd_rx` first, so a
-        // sustained command stream could starve `step()` and delay inbound
-        // processing -- notably the `MONITOR_P_EXIT/noproc` auto-replies a
-        // peer waits on (a monitor against our synthesised `self_pid`), which
-        // would hang that peer. Fairness has no command-priority invariant to
-        // violate: `Shutdown` still drains wakers and returns, and `step()`
-        // parks rather than busy-looping when the adapter has no events.
+        // No `biased;`: command intake, overflow cancel sweeps, and `step()`
+        // are polled in random order each iteration. A biased select drained
+        // `cmd_rx` first, so a sustained command stream could starve `step()`
+        // and delay inbound processing -- notably the `MONITOR_P_EXIT/noproc`
+        // auto-replies a peer waits on (a monitor against our synthesised
+        // `self_pid`), which would hang that peer. Fairness has no
+        // command-priority invariant to violate: `Shutdown` still drains wakers
+        // and returns, and `step()` parks rather than busy-looping when the
+        // adapter has no events.
         ::tokio::select! {
+            _ = wait_cancel_overflow(cancel_overflow.as_deref()) => {
+                driver.sweep_cancelled_wakers();
+            }
+
             cmd = cmd_rx.recv() => {
                 match cmd {
                     None | Some(DriverCmd::Shutdown) => {
@@ -898,3 +1015,93 @@ pub async fn drive_loop<A: AsyncAdapter>(
 }
 
 // ClosedReason conversions are defined in error.rs.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DFlags;
+    use crate::rpc::LocalCaller;
+    use erly_symbols::NodeName;
+
+    #[derive(Debug)]
+    struct DummyErr;
+    impl std::fmt::Display for DummyErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("dummy")
+        }
+    }
+    impl std::error::Error for DummyErr {}
+
+    struct FullAfterOneAdapter {
+        accepted: usize,
+    }
+
+    impl AsyncAdapter for FullAfterOneAdapter {
+        type Error = DummyErr;
+
+        async fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+            if self.accepted > 0 {
+                return Err(EnqueueError::BufferFull {
+                    msg: Box::new(msg),
+                    pending_bytes: self.accepted,
+                });
+            }
+            self.accepted += 1;
+            Ok(())
+        }
+
+        fn try_flush(&mut self) -> Result<usize, Self::Error> {
+            Ok(0)
+        }
+
+        fn pending_write_bytes(&self) -> usize {
+            self.accepted
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+            std::future::pending().await
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
+    #[::tokio::test]
+    async fn sweep_cancelled_wakers_retains_only_live_and_uncorrelated_deferred_outbound() {
+        let local =
+            LocalCaller::try_from_raw(NodeName::parse("erly@127.0.0.1").unwrap(), 1).unwrap();
+        let mut driver =
+            AsyncRpcDriver::new(FullAfterOneAdapter { accepted: 0 }, Rpc::new(local, false));
+
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        let (tx3, _rx3) = oneshot::channel();
+        let _ = driver
+            .issue_call(Atom::known("m1"), Atom::known("f"), Term::Nil, tx1)
+            .await;
+        let _ = driver
+            .issue_call(Atom::known("m2"), Atom::known("f"), Term::Nil, tx2)
+            .await;
+        let _ = driver
+            .issue_call(Atom::known("m3"), Atom::known("f"), Term::Nil, tx3)
+            .await;
+        let _ = driver
+            .issue_cast(Atom::known("cast"), Atom::known("f"), Term::Nil)
+            .await;
+
+        assert_eq!(driver.pending_outbound(), (1, 3));
+
+        // Drop only call 2's receiver and run the sweep directly.
+        drop(rx2);
+        driver.sweep_cancelled_wakers();
+
+        // Call 2 is purged immediately; live call 3 and the uncorrelated cast stay.
+        assert_eq!(driver.pending_outbound(), (1, 2));
+        assert_eq!(driver.wakers.len(), 2);
+    }
+}

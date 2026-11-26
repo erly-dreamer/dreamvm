@@ -1115,3 +1115,306 @@ async fn async_rpc_client_drives_borrowed_query_call_with_default_error() {
     assert_eq!(client.call_stateless(&query).await.unwrap(), atom("pong"));
     assert!(client.shutdown().await.clean);
 }
+
+/// Terminal `step()` exits (`Closed` and `AdapterError`) clear unadmitted
+/// deferred requests so manual callers do not observe leaked entries via
+/// `pending_outbound()`.
+#[tokio::test]
+async fn terminal_step_clears_deferred_outbound_queue() {
+    use dreamvm_test_support::otp_harness::mock_async::MockAsyncError;
+    use erly_dist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError};
+
+    struct ClosingFullAdapter {
+        queued: Vec<DistMessage>,
+        close_on_poll: bool,
+    }
+
+    impl AsyncAdapter for ClosingFullAdapter {
+        type Error = MockAsyncError;
+
+        async fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+            if !self.queued.is_empty() {
+                return Err(EnqueueError::BufferFull {
+                    msg: Box::new(msg),
+                    pending_bytes: self.queued.len(),
+                });
+            }
+            self.queued.push(msg);
+            Ok(())
+        }
+
+        fn try_flush(&mut self) -> Result<usize, Self::Error> {
+            Ok(0)
+        }
+
+        fn pending_write_bytes(&self) -> usize {
+            self.queued.len()
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+            if self.close_on_poll {
+                Ok(vec![DistEvent::Closed {
+                    reason: erly_dist::NodeDownReason::ConnectionClosed,
+                }])
+            } else {
+                Err(MockAsyncError("boom"))
+            }
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
+    for close_on_poll in [true, false] {
+        let adapter = ClosingFullAdapter {
+            queued: Vec::new(),
+            close_on_poll,
+        };
+        let mut driver = AsyncRpcDriver::new(adapter, mock_rpc());
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        let _ = driver
+            .issue_call(atom("m"), atom("f"), Term::Nil, tx1)
+            .await;
+        let _ = driver
+            .issue_call(atom("m"), atom("f"), Term::Nil, tx2)
+            .await;
+        assert_eq!(driver.pending_outbound().1, 1);
+
+        let step = driver.step().await;
+        assert!(
+            matches!(
+                step,
+                StepResult::Closed { .. } | StepResult::AdapterError(_)
+            ),
+            "expected terminal step, got {step:?}"
+        );
+        assert_eq!(
+            driver.pending_outbound().1,
+            0,
+            "terminal step must clear deferred_outbound"
+        );
+    }
+}
+
+/// Deferred messages retry promptly when `try_flush` frees adapter buffer
+/// space even while `poll()` has no inbound events arriving.
+#[tokio::test]
+async fn deferred_outbound_retries_without_waiting_for_inbound_poll_event() {
+    use dreamvm_test_support::otp_harness::mock_async::MockAsyncError;
+    use erly_dist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlushFreesSpaceAdapter {
+        queued: Vec<DistMessage>,
+        writable: Arc<AtomicBool>,
+    }
+
+    impl AsyncAdapter for FlushFreesSpaceAdapter {
+        type Error = MockAsyncError;
+
+        async fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+            if !self.queued.is_empty() {
+                return Err(EnqueueError::BufferFull {
+                    msg: Box::new(msg),
+                    pending_bytes: self.queued.len(),
+                });
+            }
+            self.queued.push(msg);
+            Ok(())
+        }
+
+        fn try_flush(&mut self) -> Result<usize, Self::Error> {
+            if self.writable.load(Ordering::Acquire) && !self.queued.is_empty() {
+                let n = self.queued.len();
+                self.queued.clear();
+                return Ok(n);
+            }
+            Ok(0)
+        }
+
+        fn pending_write_bytes(&self) -> usize {
+            self.queued.len()
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+            // Simulate a quiet connection whose poll would otherwise block for
+            // the full net_ticktime window.
+            std::future::pending().await
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
+    let writable = Arc::new(AtomicBool::new(false));
+    let adapter = FlushFreesSpaceAdapter {
+        queued: Vec::new(),
+        writable: Arc::clone(&writable),
+    };
+    let mut driver = AsyncRpcDriver::new(adapter, mock_rpc());
+
+    let (tx1, _rx1) = oneshot::channel();
+    let (tx2, _rx2) = oneshot::channel();
+    let _ = driver
+        .issue_call(atom("m"), atom("f"), Term::Nil, tx1)
+        .await;
+    let _ = driver
+        .issue_call(atom("m"), atom("f"), Term::Nil, tx2)
+        .await;
+    assert_eq!(driver.pending_outbound(), (1, 1));
+
+    // Socket becomes writable without any inbound poll event arriving.
+    writable.store(true, Ordering::Release);
+    let step = tokio::time::timeout(Duration::from_millis(250), driver.step())
+        .await
+        .expect("step must wake and retry deferred outbound without waiting for inbound poll");
+    assert!(matches!(step, StepResult::Continue), "{step:?}");
+    assert_eq!(
+        driver.pending_outbound(),
+        (0, 0),
+        "try_flush + deferred retry must admit and flush the waiting message"
+    );
+}
+
+/// Rapid `Cancel` commands arriving faster than the 10 ms deferred-retry
+/// interval must not reset the retry deadline and starve deferred admission on
+/// a quiet peer.
+#[tokio::test(start_paused = true)]
+async fn rapid_cancel_commands_do_not_starve_deferred_outbound_retry() {
+    use dreamvm_test_support::otp_harness::mock_async::MockAsyncError;
+    use erly_dist::{AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingFlushAdapter {
+        queued: Vec<DistMessage>,
+        writable: Arc<AtomicBool>,
+        flushed: Arc<AtomicUsize>,
+    }
+
+    impl AsyncAdapter for CountingFlushAdapter {
+        type Error = MockAsyncError;
+
+        async fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+            if !self.queued.is_empty() {
+                return Err(EnqueueError::BufferFull {
+                    msg: Box::new(msg),
+                    pending_bytes: self.queued.len(),
+                });
+            }
+            self.queued.push(msg);
+            Ok(())
+        }
+
+        fn try_flush(&mut self) -> Result<usize, Self::Error> {
+            if self.writable.load(Ordering::Acquire) && !self.queued.is_empty() {
+                let n = self.queued.len();
+                self.queued.clear();
+                self.flushed.fetch_add(n, Ordering::AcqRel);
+                return Ok(n);
+            }
+            Ok(0)
+        }
+
+        fn pending_write_bytes(&self) -> usize {
+            self.queued.len()
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+            std::future::pending().await
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
+    let writable = Arc::new(AtomicBool::new(false));
+    let flushed = Arc::new(AtomicUsize::new(0));
+    let adapter = CountingFlushAdapter {
+        queued: Vec::new(),
+        writable: Arc::clone(&writable),
+        flushed: Arc::clone(&flushed),
+    };
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let task = tokio::spawn(drive_loop(
+        AsyncRpcDriver::new(adapter, mock_rpc()),
+        cmd_rx,
+        None,
+    ));
+
+    // Issue call 1 (admitted) and call 2 (deferred while writable = false).
+    let (id_tx1, id_rx1) = oneshot::channel();
+    let (reply_tx1, _reply_rx1) = oneshot::channel();
+    cmd_tx
+        .send(DriverCmd::IssueCall {
+            module: atom("m"),
+            function: atom("f1"),
+            args: Term::Nil,
+            reply_tx: reply_tx1,
+            id_tx: id_tx1,
+        })
+        .await
+        .expect("send call 1");
+    let _id1 = id_rx1.await.expect("call 1 id");
+
+    let (id_tx2, id_rx2) = oneshot::channel();
+    let (reply_tx2, _reply_rx2) = oneshot::channel();
+    cmd_tx
+        .send(DriverCmd::IssueCall {
+            module: atom("m"),
+            function: atom("f2"),
+            args: Term::Nil,
+            reply_tx: reply_tx2,
+            id_tx: id_tx2,
+        })
+        .await
+        .expect("send call 2");
+    let _id2 = id_rx2.await.expect("call 2 id");
+    assert_eq!(flushed.load(Ordering::Acquire), 0);
+
+    // Make the adapter writable and hammer the driver with unrelated Cancel
+    // commands every 2 ms (well below the 10 ms retry interval).
+    writable.store(true, Ordering::Release);
+    let mut scratch = mock_rpc();
+    let (unknown_id, _) = scratch.call(atom("noop"), atom("f"), Term::Nil);
+
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        cmd_tx
+            .send(DriverCmd::Cancel {
+                pending_id: unknown_id,
+            })
+            .await
+            .expect("send cancel");
+        tokio::task::yield_now().await;
+        if flushed.load(Ordering::Acquire) >= 2 {
+            break;
+        }
+    }
+
+    assert_eq!(
+        flushed.load(Ordering::Acquire),
+        2,
+        "persistent deferred-retry deadline must fire despite rapid Cancel commands"
+    );
+
+    cmd_tx.send(DriverCmd::Shutdown).await.expect("shutdown");
+    task.await.expect("driver exits cleanly");
+}
