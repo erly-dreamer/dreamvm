@@ -4,9 +4,7 @@ use dreamvm_test_support::otp_harness::mock::{atom_term, charlist, mock_rpc, ok_
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};
 use erly_beam::companion::COMPANION_PROTOCOL_VSN;
 use erly_etf::Term;
-use erly_inspect::anchor::tokio::{
-    AnchorTokioClientError, AsyncAnchorClient, CompanionError, OrphanState,
-};
+use erly_inspect::anchor::tokio::{AnchorTokioClientError, AsyncAnchorClient, CompanionError};
 use erly_symbols::{Atom, NodeName, Pid};
 
 const TIMEOUT: Duration = Duration::from_millis(500);
@@ -307,38 +305,3 @@ async fn install_node_down_pre_install_surfaces_error() {
 // ---------------------------------------------------------------------------
 // OrphanedInstall -- Unknown (RpcTimeout-derived via replies_then_drop)
 // ---------------------------------------------------------------------------
-
-/// Mid-install: system_info + version succeed, then the connection drops
-/// before install_anchor reply arrives. Surfaces
-/// `OrphanedInstall { DisconnectFired }`.
-///
-/// Both `NodeDown` and `DriverGone` are mapped to `OrphanedInstall
-/// { DisconnectFired }` in `install`: the channel is gone regardless of
-/// whether the driver task saw the Close event before or after the
-/// install_anchor IssueCall command arrived.
-#[tokio::test]
-async fn install_disconnect_after_install_rpc_is_orphaned() {
-    let replies = vec![
-        charlist("27"),
-        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
-        // After these 2 replies, the adapter will close on the next poll.
-    ];
-    let (adapter, _sent) = MockAsyncAdapter::replies_then_drop(replies);
-    let mut client = AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
-    let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
-
-    let err = client
-        .install(local_node, vec![], TIMEOUT)
-        .await
-        .expect_err("expected OrphanedInstall(DisconnectFired)");
-
-    assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::OrphanedInstall {
-                last_known_state: OrphanState::DisconnectFired
-            }
-        ),
-        "expected OrphanedInstall(DisconnectFired), got {err:?}"
-    );
-}

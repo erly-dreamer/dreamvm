@@ -110,9 +110,13 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     ///      surfaces.
     /// 4. Call `erly_companion:install_anchor/2`; return handle.
     ///
-    /// If step 4's reply fails mid-flight (adapter closed, timeout),
-    /// returns [`AnchorError::OrphanedInstall`] -- the peer-side process
-    /// is alive and will run cleanup on disconnect.
+    /// If step 4's reply is lost mid-flight -- the connection closes, the
+    /// deadline expires, or the adapter fails locally -- returns
+    /// [`AnchorError::OrphanedInstall`]. `DisconnectFired` is reserved for
+    /// an observed connection close; a local adapter failure surfaces
+    /// `Unknown` instead, because it establishes neither delivery nor the
+    /// peer's observation of a disconnect. Neither variant claims that the
+    /// peer accepted the install and spawned the anchor process.
     // erly-no-badrpc-check: the `match initial_probe` arm here matches on
     // ProbeOutcome (a local enum), not on a raw RPC reply Term.  Every
     // drive_pending result is immediately passed to a same-file decode helper
@@ -133,7 +137,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             atom("system_info"),
             args_system_info_otp_release(),
         );
-        send_msg(adapter, msg)?;
+        send_msg(rpc, adapter, pending_id, msg)?;
         let release_reply = drive_pending(
             adapter,
             rpc,
@@ -179,7 +183,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
                     atom("load_binary"),
                     args_load_binary(companion_beam.bytes),
                 );
-                send_msg(adapter, msg)?;
+                send_msg(rpc, adapter, pending_id, msg)?;
                 let load_reply =
                     drive_pending(adapter, rpc, pending_id, timeout, "code:load_binary")?;
                 decode_load_binary(load_reply)?;
@@ -225,7 +229,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             atom("install_anchor"),
             args_install_anchor(&local_node, actions),
         );
-        send_msg(adapter, msg)?;
+        send_msg(rpc, adapter, pending_id, msg)?;
 
         // Drive the pending with orphan-aware error handling.
         let anchor_pid = drive_install_pending(adapter, rpc, pending_id, timeout)?;
@@ -240,6 +244,16 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     }
 
     /// Replace the cleanup action list on the live anchor.
+    ///
+    /// On success the tracked action count is the acknowledged list size.
+    /// On a failure after the request was sent (timeout, transport, or
+    /// decode error) the peer may hold either the old or the new list, so
+    /// the tracked count is raised to the larger of the two: a later
+    /// [`cleanup_now`](Self::cleanup_now) then budgets for whichever list
+    /// the peer actually holds. A peer-side rejection (e.g.
+    /// [`CompanionError::InvalidAction`]) leaves the old list in place;
+    /// the raised count only makes the cleanup floor longer, never
+    /// shorter.
     pub fn update(
         &mut self,
         actions: Vec<CleanupAction>,
@@ -251,16 +265,20 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             atom("update_anchor"),
             args_update_anchor(&self.anchor_pid, actions),
         );
-        send_msg(self.adapter, msg)?;
-        let reply = drive_pending(
+        send_msg(self.rpc, self.adapter, pending_id, msg)?;
+        let result = drive_pending(
             self.adapter,
             self.rpc,
             pending_id,
             timeout,
             "erly_companion:update_anchor",
-        )?;
-        decode_update_anchor(reply)?;
-        // Update the tracked count only after the peer acknowledges the new list.
+        )
+        .and_then(decode_update_anchor);
+        if let Err(e) = result {
+            self.action_count = self.action_count.max(new_count);
+            return Err(e);
+        }
+        // The peer acknowledged the new list.
         self.action_count = new_count;
         Ok(())
     }
@@ -272,7 +290,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             atom("ping_anchor"),
             args_ping_anchor(&self.anchor_pid),
         );
-        send_msg(self.adapter, msg)?;
+        send_msg(self.rpc, self.adapter, pending_id, msg)?;
         let reply = drive_pending(
             self.adapter,
             self.rpc,
@@ -287,6 +305,14 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     ///
     /// Consumes `self`; the synchronous reply confirms the actions
     /// completed (or surfaces the typed error).
+    ///
+    /// Local preflight failures ([`AnchorError::CleanupTimeoutTooShort`] and
+    /// [`AnchorError::ActionCountOverflow`]) are raised before any RPC is
+    /// created, but they still consume the handle: nothing was sent to the
+    /// peer, and the peer-side anchor stays alive until the connection
+    /// drops, at which point it runs its actions on `{nodedown, _}`. Size
+    /// `timeout` with [`min_cleanup_timeout`]`(action_count)` before
+    /// calling.
     ///
     /// On success (`Ok(())`) all actions ran. On
     /// [`CompanionError::CleanupFailed`] the peer ran all actions but one or
@@ -309,7 +335,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
         let (pending_id, msg) = self
             .rpc
             .call(atom("erly_companion"), atom("cleanup_anchor"), args);
-        send_msg(self.adapter, msg)?;
+        send_msg(self.rpc, self.adapter, pending_id, msg)?;
         let start = Instant::now();
         let reply = drive_pending(
             self.adapter,
@@ -343,7 +369,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             atom("dismiss_anchor"),
             args_dismiss_anchor(&anchor_pid),
         );
-        send_msg(self.adapter, msg)?;
+        send_msg(self.rpc, self.adapter, pending_id, msg)?;
         let reply = drive_pending(
             self.adapter,
             self.rpc,
@@ -382,8 +408,23 @@ fn atom(s: &str) -> erly_symbols::Atom {
     erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom fits OTP cap")
 }
 
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), AnchorError<A::Error>> {
-    adapter.send(msg).map_err(AnchorError::Adapter)
+fn send_msg<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    pending_id: PendingId,
+    msg: DistMessage,
+) -> Result<(), AnchorError<A::Error>> {
+    if let Err(e) = adapter.send(msg) {
+        // `Rpc::call` already inserted the pending entry and its alias-index
+        // entry; a rejected send would otherwise leave them awaiting in the
+        // caller-owned `Rpc` after this method returns. Cancel -- matching
+        // the timeout path and the generic blocking client's initial-send
+        // disposition -- so the correlation is retired before the error
+        // surfaces.
+        rpc.cancel(pending_id);
+        return Err(AnchorError::Adapter(e));
+    }
+    Ok(())
 }
 
 /// Drive a pending RPC to completion within `timeout`.
@@ -421,6 +462,14 @@ fn drive_pending<A: Adapter>(
 /// receive times out, return
 /// `OrphanedInstall { last_known_state: Unknown }`.
 ///
+/// A local adapter failure (poll or outbound-send error) returns
+/// `OrphanedInstall { last_known_state: Unknown }` rather than
+/// `DisconnectFired`: the transport broke on our side, which establishes
+/// neither that the peer delivered the install request nor that the peer
+/// observed a disconnect. Every terminal adapter-error return cancels the
+/// pending correlation first, so the caller-owned `Rpc` holds no awaiting
+/// entry after the method returns.
+///
 /// The disconnect and timeout paths are separate match arms rather than a
 /// single `|`-joined arm with a guard, so a real adapter error is not
 /// swallowed alongside the timeout path.
@@ -438,7 +487,12 @@ fn drive_install_pending<A: Adapter>(
     pending_id: PendingId,
     timeout: Duration,
 ) -> Result<Pid, AnchorError<A::Error>> {
-    let deadline = Instant::now() + timeout;
+    // Saturate instead of panicking: `Instant + Duration` panics when the
+    // sum is unrepresentable, and the caller-supplied timeout has no upper
+    // bound (same shape as `erly_dist::blocking::internal::deadline_after`).
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(60 * 60 * 24 * 365 * 10));
     loop {
         let now = Instant::now();
         let remaining = deadline.saturating_duration_since(now);
@@ -452,9 +506,9 @@ fn drive_install_pending<A: Adapter>(
         let events = match adapter.poll(remaining.min(Duration::from_millis(200))) {
             Ok(evs) => evs,
             Err(_e) => {
-                // Adapter error during install -- treat as disconnect fired.
+                rpc.cancel(pending_id);
                 return Err(AnchorError::OrphanedInstall {
-                    last_known_state: OrphanState::DisconnectFired,
+                    last_known_state: OrphanState::Unknown,
                 });
             }
         };
@@ -469,12 +523,13 @@ fn drive_install_pending<A: Adapter>(
         }
         // Drain auto-replies (e.g. MONITOR_P_EXIT { noproc } for peer
         // monitors against our synthesised self_pid; see Rpc::on_event).
-        // On adapter-send failure during install we treat it the same as
-        // an adapter poll failure above: disconnect fired.
+        // A send failure here is a local transport break: cancel the
+        // correlation and surface the unknown-orphan state.
         while let Some(out) = rpc.take_outbound() {
             if adapter.send(out).is_err() {
+                rpc.cancel(pending_id);
                 return Err(AnchorError::OrphanedInstall {
-                    last_known_state: OrphanState::DisconnectFired,
+                    last_known_state: OrphanState::Unknown,
                 });
             }
         }
@@ -536,9 +591,12 @@ fn finalize_install_on_deadline<A: Adapter>(
     let events = match adapter.poll(Duration::ZERO) {
         Ok(evs) => evs,
         Err(_e) => {
-            // Adapter error during the final drain -- treat as disconnect fired.
+            // Adapter error during the final drain: the transport broke on
+            // our side, which establishes neither delivery nor the peer's
+            // observation of a disconnect. Cancel and surface Unknown.
+            rpc.cancel(pending_id);
             return Err(AnchorError::OrphanedInstall {
-                last_known_state: OrphanState::DisconnectFired,
+                last_known_state: OrphanState::Unknown,
             });
         }
     };
@@ -550,11 +608,12 @@ fn finalize_install_on_deadline<A: Adapter>(
         rpc.on_event(ev);
     }
     // Drain auto-replies generated by the final event batch. A send failure
-    // here is the same disconnect signal as the in-loop drain.
+    // here is the same local transport break as the in-loop drain.
     while let Some(out) = rpc.take_outbound() {
         if adapter.send(out).is_err() {
+            rpc.cancel(pending_id);
             return Err(AnchorError::OrphanedInstall {
-                last_known_state: OrphanState::DisconnectFired,
+                last_known_state: OrphanState::Unknown,
             });
         }
     }
@@ -614,7 +673,7 @@ fn probe_companion_version<A: Adapter>(
     timeout: Duration,
 ) -> Result<ProbeOutcome, AnchorError<A::Error>> {
     let (pending_id, msg) = rpc.call(atom("erly_companion"), atom("version"), args_version());
-    send_msg(adapter, msg)?;
+    send_msg(rpc, adapter, pending_id, msg)?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "erly_companion:version")?;
     match decode_version::<A::Error>(reply) {
         Ok(peer_vsn) => Ok(ProbeOutcome::Loaded { peer_vsn }),

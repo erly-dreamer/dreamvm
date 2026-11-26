@@ -78,11 +78,16 @@ pub enum AnchorTokioClientError {
         term: TermDescription,
     },
 
-    /// The companion accepted `install_anchor` and spawned the peer-side
-    /// process, but the reply path failed before the Rust side observed
-    /// `{ok, AnchorPid}`. The peer-side anchor is alive (or has already run
-    /// its cleanup on disconnect) and is untracked from the Rust side.
-    #[error("install completed on peer but reply was lost; orphan state: {last_known_state:?}")]
+    /// The `install_anchor` reply was lost mid-flight (the channel closed
+    /// or the deadline expired). Whether the peer accepted the request and
+    /// spawned the anchor process is not established from the Rust side;
+    /// if it did, the peer-side process monitors the distribution channel
+    /// and runs the registered actions when the channel goes down.
+    /// [`OrphanState`] records what was actually observed.
+    #[error(
+        "install reply lost; peer-side anchor state unknown to this client; \
+         orphan state: {last_known_state:?}"
+    )]
     OrphanedInstall {
         /// What the Rust side last knew about the orphaned peer-side anchor.
         last_known_state: OrphanState,

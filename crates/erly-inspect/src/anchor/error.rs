@@ -138,14 +138,17 @@ pub enum AnchorError<E: std::error::Error + 'static> {
         term: TermDescription,
     },
 
-    /// The companion accepted `install_anchor` and spawned the
-    /// peer-side process, but the reply path failed before the Rust
-    /// side observed `{ok, AnchorPid}`. The peer-side anchor is alive
-    /// (or has already run its cleanup on disconnect) and is untracked
-    /// from the Rust side. The peer-side process monitors the
-    /// distribution channel and runs the registered actions when it
-    /// goes down.
-    #[error("install completed on peer but reply was lost; orphan state: {last_known_state:?}")]
+    /// The `install_anchor` reply was lost mid-flight (the connection
+    /// closed, the deadline expired, or the adapter failed locally).
+    /// Whether the peer accepted the request and spawned the anchor
+    /// process is not established from the Rust side; if it did, the
+    /// peer-side process monitors the distribution channel and runs the
+    /// registered actions when the channel goes down. [`OrphanState`]
+    /// records what was actually observed.
+    #[error(
+        "install reply lost; peer-side anchor state unknown to this client; \
+         orphan state: {last_known_state:?}"
+    )]
     OrphanedInstall {
         /// What the Rust side knows about the peer-side process state.
         last_known_state: OrphanState,
@@ -193,20 +196,23 @@ impl<E: std::error::Error + 'static> From<SpawnNotNegotiated> for AnchorError<E>
 // OrphanState
 // ---------------------------------------------------------------------------
 
-/// What the Rust side last knew about the orphaned peer-side anchor
-/// process when `install` failed mid-flight.
+/// What the Rust side observed when the `install_anchor` reply was lost
+/// mid-flight. Neither state establishes that the peer accepted the
+/// request and spawned the anchor process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrphanState {
     /// The underlying connection was observed to drop before the reply
-    /// timeout fired. The peer-side anchor's `{nodedown, _}` has fired
-    /// (or is about to); the registered actions have run (or are
-    /// running).
+    /// arrived. Whether the peer spawned the anchor process is not
+    /// established from the Rust side; if it did, the spawned process
+    /// observed the same disconnect, and its registered actions have run
+    /// (or are running).
     DisconnectFired,
 
-    /// The reply receive timed out with no signal from the connection.
-    /// The peer-side anchor may still be alive and monitoring
-    /// `LocalNode`; it will run cleanup whenever the connection
-    /// eventually drops.
+    /// The reply receive timed out with no signal from the connection (or
+    /// the adapter failed locally during the install drive). The peer-side
+    /// anchor may or may not have been spawned; if it was, it is still
+    /// alive and monitoring `LocalNode`, and it will run cleanup whenever
+    /// the connection eventually drops.
     Unknown,
 }
 

@@ -11,13 +11,16 @@
 //! ```no_run
 //! use std::time::Duration;
 //!
-//! use erly_inspect::anchor::{Anchor, CleanupAction};
+//! use erly_inspect::anchor::{Anchor, CleanupAction, min_cleanup_timeout};
 //! use erly_dist::rpc::Rpc;
 //! use erly_symbols::{Atom, NodeName};
 //!
 //! # fn example(rpc: &mut Rpc, adapter: &mut erly_dist::blocking::DistConnection) {
 //! let local_node = NodeName::parse("tool@127.0.0.1").unwrap();
 //! let actions = vec![CleanupAction::DeleteEtsTable(Atom::known("my_table"))];
+//! // cleanup_now's timeout must cover the companion's per-action reply
+//! // window; min_cleanup_timeout derives that floor from the action count.
+//! let cleanup_budget = min_cleanup_timeout(actions.len());
 //!
 //! let anchor = Anchor::install(
 //!     rpc,
@@ -30,7 +33,7 @@
 //!
 //! // Run cleanup explicitly when done. If you drop the handle instead,
 //! // the peer-side process runs the actions when it sees {nodedown, _}.
-//! anchor.cleanup_now(Duration::from_secs(5)).expect("cleanup");
+//! anchor.cleanup_now(cleanup_budget).expect("cleanup");
 //! # }
 //! ```
 //!

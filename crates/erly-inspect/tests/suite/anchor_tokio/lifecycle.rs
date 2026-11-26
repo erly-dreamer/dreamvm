@@ -7,9 +7,7 @@ use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_
 use erly_beam::companion::COMPANION_PROTOCOL_VSN;
 use erly_dist::DistMessage;
 use erly_etf::Term;
-use erly_inspect::anchor::tokio::{
-    AnchorTokioClientError, AsyncAnchorClient, CleanupAction, OrphanState,
-};
+use erly_inspect::anchor::tokio::{AnchorTokioClientError, AsyncAnchorClient, CleanupAction};
 use erly_symbols::{Atom, NodeName, Pid};
 
 const TIMEOUT: Duration = Duration::from_millis(500);
@@ -397,19 +395,20 @@ async fn install_adapter_error_surfaces_as_node_down_not_adapter() {
     );
 }
 
-/// Mid-install driver panic surfaces as `OrphanedInstall { DisconnectFired }`.
+/// Mid-install driver panic surfaces as `DriverGone`, not an orphan claim.
 ///
 /// Scenario: system_info + version replies arrive normally; before the
 /// `install_anchor` reply can be polled, the underlying adapter's `poll()`
 /// panics. The panic aborts the AsyncClient driver task, causing the install
-/// RPC's reply oneshot to surface as `DriveError::DriverGone` -- which the
-/// anchor-tokio install mid-zone projects to
-/// `OrphanedInstall { DisconnectFired }` alongside the `NodeDown` path. This
-/// covers the `DriverGone` arm of that projection (see `install` in
-/// client.rs), parallel to `install_node_down_mid_install_is_orphaned_disconnect_fired`
-/// for the `NodeDown` arm.
+/// RPC's reply oneshot to surface as `DriveError::DriverGone`.
+///
+/// `DriverGone` is deliberately NOT projected to `OrphanedInstall`: the
+/// client cannot tell a driver that died before issuing the request from
+/// one that died after, so claiming a spawned orphan would fabricate peer
+/// state. The error propagates unchanged and the caller retries on a
+/// fresh client.
 #[tokio::test]
-async fn install_driver_gone_mid_install_is_orphaned_disconnect_fired() {
+async fn install_driver_panic_mid_install_surfaces_driver_gone() {
     // The "already loaded" install path issues 3 RPCs:
     //   1. erlang:system_info(otp_release)
     //   2. erly_companion:version
@@ -427,48 +426,11 @@ async fn install_driver_gone_mid_install_is_orphaned_disconnect_fired() {
     let err = client
         .install(local_node, vec![], TIMEOUT)
         .await
-        .expect_err("expected OrphanedInstall");
+        .expect_err("expected DriverGone");
 
     assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::OrphanedInstall {
-                last_known_state: OrphanState::DisconnectFired
-            }
-        ),
-        "expected OrphanedInstall(DisconnectFired) from DriverGone-mid-install, got {err:?}"
-    );
-}
-
-/// Mid-install NodeDown surfaces as `OrphanedInstall { DisconnectFired }`.
-///
-/// Scenario: system_info + version replies arrive, load is skipped, but the
-/// connection drops before the `install_anchor` reply arrives.
-#[tokio::test]
-async fn install_node_down_mid_install_is_orphaned_disconnect_fired() {
-    // Replies: system_info ok, version ok (already loaded), then close.
-    // `replies_then_drop` serves N replies then emits Closed.
-    let replies = vec![
-        charlist("27"),
-        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
-    ];
-    let (adapter, _sent) = MockAsyncAdapter::replies_then_drop(replies);
-    let mut client = AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
-    let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
-
-    let err = client
-        .install(local_node, vec![], TIMEOUT)
-        .await
-        .expect_err("expected OrphanedInstall");
-
-    assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::OrphanedInstall {
-                last_known_state: OrphanState::DisconnectFired
-            }
-        ),
-        "expected OrphanedInstall(DisconnectFired), got {err:?}"
+        matches!(err, AnchorTokioClientError::DriverGone { .. }),
+        "expected DriverGone from driver panic mid-install, got {err:?}"
     );
 }
 

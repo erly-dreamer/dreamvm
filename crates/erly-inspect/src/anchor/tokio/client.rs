@@ -20,8 +20,10 @@
 //! a separate `run_rpc_with_timeout` call for the `install_anchor` RPC and
 //! maps `NodeDown` to
 //! [`AnchorTokioClientError::OrphanedInstall { DisconnectFired }`] and
-//! `RpcTimeout` to `OrphanedInstall { Unknown }`. All other install steps
-//! are clean-failure (no peer-side state was created).
+//! `RpcTimeout` to `OrphanedInstall { Unknown }`. `DriverGone` propagates
+//! unchanged: the request may never have entered the driver task, so no
+//! orphan is claimed. All other install steps are clean-failure (no
+//! peer-side state was created).
 
 use std::time::Duration;
 
@@ -194,9 +196,19 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     ///      re-probe surfaces [`CompanionError::CompanionNotLoaded`].
     /// 4. Call `erly_companion:install_anchor/2`; store the returned pid.
     ///
-    /// If step 4's reply fails mid-flight (adapter closed, timeout), returns
-    /// [`AnchorTokioClientError::OrphanedInstall`]: the peer-side process is
-    /// alive and will run cleanup on disconnect.
+    /// If step 4's reply is lost mid-flight -- the channel closes or the
+    /// deadline expires -- returns
+    /// [`AnchorTokioClientError::OrphanedInstall`]: the request was issued,
+    /// so the peer-side process is alive (or already ran its cleanup on
+    /// disconnect) and is untracked from this client. `DriverGone`
+    /// propagates unchanged instead: the request may never have entered
+    /// the driver, so no orphan is claimed.
+    ///
+    /// Calling `install` again after a successful install replaces the
+    /// tracked pid and action count without retiring the previous lease:
+    /// the earlier peer-side anchor process stays alive with its
+    /// registered actions (it still runs them on disconnect) but is no
+    /// longer reachable from this client. Use one client per anchor.
     pub async fn install(
         &mut self,
         local_node: NodeName,
@@ -288,16 +300,11 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
 
         let reply = match install_result {
             Ok(term) => term,
-            // Channel closed before the reply arrived: the peer spawned the
-            // anchor process but we never got the pid. DisconnectFired.
+            // The driver observed the channel close while the issued call
+            // was in flight. DisconnectFired: if the peer did spawn the
+            // anchor, it observed the same disconnect and its actions have
+            // run (or are running).
             Err(AnchorTokioClientError::NodeDown { .. }) => {
-                return Err(AnchorTokioClientError::OrphanedInstall {
-                    last_known_state: OrphanState::DisconnectFired,
-                });
-            }
-            // Driver task exited before serving the call: same semantic as
-            // NodeDown -- the channel is gone. DisconnectFired.
-            Err(AnchorTokioClientError::DriverGone { .. }) => {
                 return Err(AnchorTokioClientError::OrphanedInstall {
                     last_known_state: OrphanState::DisconnectFired,
                 });
@@ -314,9 +321,15 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
             // surfacing here as `NodeDown`. So adapter failures mid-install
             // are already covered by the `NodeDown` arm above, exactly as
             // they are in the blocking sibling (which maps `Adapter` errors
-            // from the manual poll loop to `OrphanedInstall { DisconnectFired }`
-            // at `anchor.rs` lines 448-452 and 462-465). No explicit `Adapter`
-            // arm is needed here; the semantics are equivalent.
+            // from the manual poll loop to `OrphanedInstall { Unknown }`).
+            // No explicit `Adapter` arm is needed here.
+            //
+            // `DriverGone` deliberately propagates unchanged. It fires when
+            // the command never enters the driver task (channel send fails)
+            // or the driver dies before forwarding the pending id, and the
+            // client cannot tell those apart: the request may never have
+            // been issued, so claiming a spawned orphan would fabricate
+            // peer state. Retry on a fresh client.
             Err(e) => return Err(e),
         };
 
@@ -330,6 +343,13 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     ///
     /// Requires a prior successful [`install`](Self::install) call.
     ///
+    /// On a failure after the request was sent the peer may hold either
+    /// the old or the new action list, so the tracked count is raised to
+    /// the larger of the two; a later [`cleanup_now`](Self::cleanup_now)
+    /// then budgets for whichever list the peer actually holds. A
+    /// peer-side rejection leaves the old list in place; the raised count
+    /// only makes the cleanup floor longer, never shorter.
+    ///
     /// # Panics
     ///
     /// Panics if called before `install` (no anchor pid available). Call
@@ -342,12 +362,16 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
         let new_count = actions.len();
         let anchor_pid = self.require_anchor_pid("update");
         let args = args_update_anchor(&anchor_pid, actions);
-        let reply = self
+        let result = self
             .inner
             .run_rpc_with_timeout(make_update_anchor_env(args), timeout)
-            .await?;
-        decode_update_anchor(reply)?;
-        // Update tracked count only after the peer acknowledges the new list.
+            .await
+            .and_then(decode_update_anchor);
+        if let Err(e) = result {
+            self.action_count = self.action_count.max(new_count);
+            return Err(e);
+        }
+        // The peer acknowledged the new list.
         self.action_count = new_count;
         Ok(())
     }
@@ -375,6 +399,16 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     /// (or surfaces the typed error).
     ///
     /// `timeout` must be at least [`min_cleanup_timeout`]`(action_count)`.
+    ///
+    /// Local preflight failures ([`AnchorTokioClientError::CleanupTimeoutTooShort`]
+    /// and [`AnchorTokioClientError::ActionCountOverflow`]) are raised before
+    /// any RPC is created, but they still consume the client: nothing was
+    /// sent to the peer, the driver task shuts down with the dropped
+    /// client, and the resulting channel close fires the peer-side
+    /// anchor's `{nodedown, _}` -- the actions run via disconnect. A caller
+    /// that wants to retry with a corrected timeout re-connects and
+    /// re-installs (the pid is available via [`anchor_pid`](Self::anchor_pid)
+    /// before the call).
     ///
     /// # Panics
     ///

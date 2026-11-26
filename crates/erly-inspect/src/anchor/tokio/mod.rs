@@ -91,11 +91,18 @@
 //! ## Runtime stance and limitations
 //!
 //! Tokio. The client drives a background task per connection. All public
-//! async methods are safe to drop mid-`.await`: cancellation leaves client
-//! state consistent. The bundled companion must match the peer's OTP major
-//! version; [`AsyncAnchorClient::install`] surfaces a typed error if no
-//! matching `.beam` is available (see `erly-companion-beams` for the
-//! supported range).
+//! async methods are safe to drop mid-`.await` in the sense that no Rust
+//! state is left half-written -- but an `install` dropped after the driver
+//! admitted its command may still complete on the peer: the driver issues
+//! the request independently, and the client publishes the returned pid
+//! only when the future runs to completion. The client therefore keeps
+//! its previous lease state while the peer may hold an untracked anchor.
+//! Treat a dropped `install` as an install whose outcome is unknown
+//! (reconnect or tear the client down, which closes the channel and fires
+//! the peer's cleanup-on-disconnect). The bundled companion must match
+//! the peer's OTP major version; [`AsyncAnchorClient::install`] surfaces a
+//! typed error if no matching `.beam` is available (see
+//! `erly-companion-beams` for the supported range).
 mod client;
 mod decoding;
 mod error;

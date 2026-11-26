@@ -10,7 +10,9 @@ use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use erly_beam::companion::COMPANION_PROTOCOL_VSN;
-use erly_inspect::anchor::{Anchor, AnchorError, CleanupAction, CompanionError, OrphanState};
+use erly_inspect::anchor::{
+    Anchor, AnchorError, CleanupAction, CompanionError, OrphanState, min_cleanup_timeout,
+};
 
 const TIMEOUT: Duration = Duration::from_millis(100);
 /// `cleanup_now` rejects timeouts shorter than `min_cleanup_timeout`; for
@@ -695,7 +697,9 @@ fn spawn_not_negotiated_converts_into_anchor_error() {
 /// on the next read attempt (socket reset, TLS decode failure, ...).
 /// `drive_install_pending` at `anchor.rs::drive_install_pending` should
 /// observe the `adapter.poll()` Err arm and surface
-/// `OrphanedInstall { last_known_state: DisconnectFired }`.
+/// `OrphanedInstall { last_known_state: Unknown }`: a local transport
+/// break establishes neither delivery nor the peer's observation of a
+/// disconnect, so `DisconnectFired` would fabricate peer state.
 struct PollErrAfter {
     inner: MockAdapter,
     polls_until_err: u32,
@@ -730,11 +734,12 @@ impl Adapter for PollErrAfter {
 /// drives the adapter to return `Err` from `poll()` during the
 /// install_anchor reply wait. `drive_install_pending`'s
 /// `match adapter.poll(...) { Err(_e) => ... }` arm must surface
-/// `OrphanedInstall { last_known_state: DisconnectFired }` -- the peer
-/// is presumed to have accepted the install RPC before the channel
-/// died.
+/// `OrphanedInstall { last_known_state: Unknown }` -- a local adapter
+/// failure does not establish that the peer accepted the install RPC or
+/// observed a disconnect. The pending correlation must also be cancelled
+/// before the error surfaces.
 #[test]
-fn mid_install_adapter_poll_error_surfaces_orphaned_install_disconnect_fired() {
+fn mid_install_adapter_poll_error_surfaces_orphaned_install_unknown() {
     // Inner mock supplies replies for the first two RPCs (system_info,
     // version) so install reaches the install_anchor step. The third
     // reply is omitted; before drive_install_pending can read it, the
@@ -752,19 +757,154 @@ fn mid_install_adapter_poll_error_surfaces_orphaned_install_disconnect_fired() {
     };
     let mut rpc = mock_rpc();
 
-    let result = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
+    // Bind the error only, ending install's mutable borrow of `rpc` before
+    // the pending-count assertion below.
+    let err = match Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT) {
+        Err(e) => e,
+        Ok(_) => panic!("expected install to fail on adapter poll error"),
+    };
     assert!(
         matches!(
-            result,
-            Err(AnchorError::OrphanedInstall {
-                last_known_state: OrphanState::DisconnectFired,
+            err,
+            AnchorError::OrphanedInstall {
+                last_known_state: OrphanState::Unknown,
                 ..
-            })
+            }
         ),
-        "expected OrphanedInstall::DisconnectFired from adapter poll-error mid-install, \
-         got {:?}",
-        result.as_ref().err()
+        "expected OrphanedInstall::Unknown from adapter poll-error mid-install, got {err:?}"
     );
+    // The terminal adapter-error return must not leave the install
+    // correlation awaiting in the caller-owned Rpc.
+    assert_eq!(
+        rpc._test_pending_count(),
+        0,
+        "adapter-error install exit must cancel the pending correlation"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Initial-send failure retires the correlation
+// ---------------------------------------------------------------------------
+
+/// Test adapter whose first N sends fail before delegating to the inner
+/// adapter. Models a transport that rejects the write (broken pipe on a
+/// dead socket) while the `Rpc` has already registered the call.
+struct SendFailFirst {
+    inner: MockAdapter,
+    fail_sends: u32,
+}
+
+impl Adapter for SendFailFirst {
+    type Error = MockError;
+    type Waker = MockWaker;
+
+    fn waker(&self) -> MockWaker {
+        self.inner.waker()
+    }
+
+    fn negotiated_flags(&self) -> erly_dist::DFlags {
+        self.inner.negotiated_flags()
+    }
+
+    fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
+        if self.fail_sends > 0 {
+            self.fail_sends -= 1;
+            return Err(MockError("simulated adapter send failure"));
+        }
+        self.inner.send(msg)
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
+        self.inner.poll(timeout)
+    }
+}
+
+/// A failed initial send must surface `AnchorError::Adapter` and cancel
+/// the correlation `Rpc::call` just registered, leaving the caller-owned
+/// `Rpc` with no awaiting entry (matching the generic blocking client's
+/// initial-send disposition).
+#[test]
+fn install_initial_send_failure_surfaces_adapter_and_cancels_correlation() {
+    let replies = vec![
+        charlist("27"),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(make_pid())),
+    ];
+    let (inner, _sent) = MockAdapter::new(replies);
+    let mut adapter = SendFailFirst {
+        inner,
+        fail_sends: 1, // the first system_info send fails
+    };
+    let mut rpc = mock_rpc();
+
+    // Bind the error only, ending install's mutable borrow of `rpc` before
+    // the pending-count assertion below.
+    let err = match Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT) {
+        Err(e) => e,
+        Ok(_) => panic!("expected install to fail on adapter send error"),
+    };
+    assert!(
+        matches!(err, AnchorError::Adapter(_)),
+        "expected AnchorError::Adapter from failed initial send, got {err:?}"
+    );
+    assert_eq!(
+        rpc._test_pending_count(),
+        0,
+        "failed initial send must cancel the pending correlation"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Unacknowledged update raises the tracked count
+// ---------------------------------------------------------------------------
+
+/// An `update` whose reply is lost leaves the peer holding either the old
+/// or the new action list. The tracked count must rise to the larger of
+/// the two so a later `cleanup_now` cannot accept a timeout below the
+/// floor for the uncertain list.
+#[test]
+fn failed_update_raises_tracked_count_to_the_larger_list() {
+    let replies = vec![
+        charlist("27"),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(make_pid())),
+        // update_anchor reply withheld -> drive times out.
+    ];
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let mut anchor =
+        Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT).expect("install");
+
+    let actions = vec![CleanupAction::StopTracer, CleanupAction::StopTracer];
+    assert!(
+        matches!(
+            anchor.update(actions, TIMEOUT),
+            Err(AnchorError::Timeout { .. })
+        ),
+        "expected Timeout from withheld update reply"
+    );
+
+    // A 2 s budget sits between the old floor (min_cleanup_timeout(0) == 1 s)
+    // and the new floor (min_cleanup_timeout(2) == 11 s). The uncertain
+    // tracked count must reject it rather than under-cover the list the
+    // peer may hold.
+    let result = anchor.cleanup_now(Duration::from_secs(2));
+    match result.unwrap_err() {
+        AnchorError::CleanupTimeoutTooShort {
+            action_count,
+            minimum,
+            ..
+        } => {
+            assert_eq!(
+                action_count, 2,
+                "tracked count must reflect the larger list"
+            );
+            assert_eq!(minimum, min_cleanup_timeout(2));
+        }
+        other => panic!("expected CleanupTimeoutTooShort, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
