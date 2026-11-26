@@ -736,8 +736,14 @@ run(_) -> ok.
         .iter()
         .map(|m| (m.module.as_str(), m.spec_verified))
         .collect();
-    assert_eq!(by_module["mixed_beh"], true, "provider has evidence");
-    assert_eq!(by_module["mixed_impl"], false, "impl was stripped");
+    assert!(
+        by_module["mixed_beh"],
+        "provider has evidence and should be stamped"
+    );
+    assert!(
+        !by_module["mixed_impl"],
+        "impl was stripped and must not be stamped"
+    );
 }
 
 #[test]
@@ -1143,4 +1149,136 @@ v(_) -> error.
         "a zero-arity alias past any depth must keep its identity: {:?}",
         summary.diagnostics
     );
+}
+
+#[test]
+fn exported_otp_stdlib_types_resolve_with_their_provider_outside_the_batch() {
+    let dir = TempDirGuard::new("otp_remote");
+    // Every identity below is declared and exported by OTP 29.1.2 modules
+    // that are not part of the checked batch: erlang:dynamic/0 and
+    // erlang:record/0 (intrinsic self-referential markers), the exported
+    // opaques erlang:prepared_code/0, erlang:dist_handle/0,
+    // maps:iterator/2, binary:cp/0, erl_anno:anno/0,
+    // ets:compiled_match_spec/0, qlc:query_handle/0, and the transparent
+    // dets:tab_name/0.
+    let beam = compile_erlang(
+        &dir.0,
+        "otp_remote_types.erl",
+        r#"
+-module(otp_remote_types).
+-export([covers/1]).
+-spec covers(
+    erlang:dynamic() | erlang:record() | erlang:prepared_code() | erlang:dist_handle()
+  | maps:iterator(term(), term()) | binary:cp() | erl_anno:anno()
+  | ets:compiled_match_spec() | qlc:query_handle() | dets:tab_name()
+) -> ok.
+covers(_) -> ok.
+"#,
+    );
+    let control = compile_erlang(
+        &dir.0,
+        "still_unresolved.erl",
+        r#"
+-module(still_unresolved).
+-export([h/1]).
+-spec h(no_such_mod:no_type()) -> ok.
+h(X) -> X.
+"#,
+    );
+
+    let summary = check_beam_modules(&[
+        BeamModuleInput::new(Atom::known("otp_remote_types"), &beam),
+        BeamModuleInput::new(Atom::known("still_unresolved"), &control),
+    ])
+    .expect("check exported OTP stdlib remote types");
+    let unresolved: Vec<&str> = summary
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == SpecDiagnosticKind::UnresolvedRemoteType)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        unresolved.iter().all(|m| m.contains("no_such_mod")),
+        "exported OTP stdlib types must resolve with their provider outside \
+         the batch, unexpected diagnostics: {unresolved:?}"
+    );
+    assert!(
+        !unresolved.is_empty(),
+        "the unknown control reference must stay unresolved"
+    );
+}
+
+#[test]
+fn corpus_opaque_and_external_exported_types_resolve_outside_the_batch() {
+    let dir = TempDirGuard::new("otp_more_remote");
+    // Exported `-opaque`s of covered corpus modules (verified against the
+    // pinned OTP 29.1.2 sources).
+    let corpus = compile_erlang(
+        &dir.0,
+        "otp_more_types.erl",
+        r#"
+-module(otp_more_types).
+-export([covers/1]).
+-spec covers(
+    code:prepared_code() | erlang:nif_resource() | erlang:processes_iter_ref()
+  | gb_sets:iter(term()) | gb_trees:iter(term(), term())
+  | gen_event:request_id() | gen_event:request_id_collection()
+  | gen_server:reply_tag() | gen_server:request_id() | gen_server:request_id_collection()
+  | gen_statem:reply_tag() | gen_statem:request_id() | gen_statem:request_id_collection()
+  | io_lib:continuation() | rand:exro928_state() | rand:exrop_state()
+  | rand:exs1024_state() | rand:exs64_state() | rand:exsplus_state()
+  | sys:dbg_opt() | timer:tref()
+) -> ok.
+covers(_) -> ok.
+"#,
+    );
+    // Exported types of OTP providers outside the corpus that generated
+    // signatures reference.
+    let external = compile_erlang(
+        &dir.0,
+        "otp_external_types.erl",
+        r#"
+-module(otp_external_types).
+-export([covers/1]).
+-spec covers(
+    erl_eval:binding_struct() | erl_parse:abstract_expr() | erl_parse:abstract_form()
+  | erl_parse:error_info() | erl_scan:error_info() | erl_scan:options()
+  | erl_scan:tokens_result() | gen_sctp:assoc_id() | gen_sctp:option()
+  | gen_sctp:option_name() | gen_sctp:option_value() | gen_tcp:option()
+  | gen_tcp:option_name() | gen_tcp:pktoptions_value() | gen_udp:option()
+  | gen_udp:option_name() | logger_handler:config() | logger_handler:id()
+  | logger_handler:olp_config() | socket:sockaddr() | socket:sockaddr_in6()
+  | socket:socket() | zstd:compress_parameters() | zstd:decompress_parameters()
+) -> ok.
+covers(_) -> ok.
+"#,
+    );
+    let control = compile_erlang(
+        &dir.0,
+        "still_unresolved_too.erl",
+        r#"
+-module(still_unresolved_too).
+-export([h/1]).
+-spec h(socket:no_such_sock_type()) -> ok.
+h(X) -> X.
+"#,
+    );
+
+    let summary = check_beam_modules(&[
+        BeamModuleInput::new(Atom::known("otp_more_types"), &corpus),
+        BeamModuleInput::new(Atom::known("otp_external_types"), &external),
+        BeamModuleInput::new(Atom::known("still_unresolved_too"), &control),
+    ])
+    .expect("check corpus opaque and external exported types");
+    let unresolved: Vec<&str> = summary
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == SpecDiagnosticKind::UnresolvedRemoteType)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        unresolved.iter().all(|m| m.contains("no_such_sock_type")),
+        "every listed identity must resolve outside the batch: {unresolved:?}"
+    );
+    assert!(!unresolved.is_empty(), "the control must stay unresolved");
 }

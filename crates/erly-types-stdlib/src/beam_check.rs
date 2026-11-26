@@ -1138,6 +1138,13 @@ fn check_remote_types_in_expr(
     }
 }
 
+/// Identities OTP declares and exports that the registry cannot answer from
+/// a stored body: exported `-opaque`s of the covered corpus modules (their
+/// representations stay nominal outside the defining module), intrinsic
+/// self-referential markers (`erlang:dynamic/0`, `erlang:record/0`), and
+/// exported types of OTP providers outside the corpus that generated
+/// signatures reference. Exported identity, not a stored body, is what a
+/// remote reference must resolve against.
 fn is_known_otp_stdlib_type(module: &str, name: &str, arity: usize) -> bool {
     matches!(
         (module, name, arity),
@@ -1176,7 +1183,13 @@ fn is_known_otp_stdlib_type(module: &str, name: &str, arity: usize) -> bool {
                 | "byte"
                 | "char"
                 | "node"
-                | "timeout",
+                | "timeout"
+                | "dynamic"
+                | "record"
+                | "prepared_code"
+                | "dist_handle"
+                | "nif_resource"
+                | "processes_iter_ref",
             0,
         ) | ("erlang", "list" | "nonempty_list", 1)
             | (
@@ -1192,10 +1205,58 @@ fn is_known_otp_stdlib_type(module: &str, name: &str, arity: usize) -> bool {
             | ("orddict", "orddict", 0 | 2)
             | ("ordsets", "ordset", 1)
             | ("array", "array", 0 | 1)
-            | ("ets", "table" | "tid", 0)
-            | ("rand", "state", 0)
+            | ("ets", "table" | "tid" | "compiled_match_spec", 0)
+            | ("maps", "iterator", 2)
+            | ("binary", "cp", 0)
+            | ("erl_anno", "anno", 0)
+            | ("qlc", "query_handle", 0)
+            | ("dets", "tab_name", 0)
+            | (
+                "rand",
+                "state"
+                    | "exro928_state"
+                    | "exrop_state"
+                    | "exs1024_state"
+                    | "exs64_state"
+                    | "exsplus_state",
+                0,
+            )
             | ("re", "mp", 0)
             | ("unicode", "chardata" | "charlist" | "latin1_chardata", 0)
+            | ("code", "prepared_code", 0)
+            | ("gb_sets", "iter", 1)
+            | ("gb_trees", "iter", 2)
+            | ("gen_event", "request_id" | "request_id_collection", 0)
+            | (
+                "gen_server",
+                "reply_tag" | "request_id" | "request_id_collection",
+                0,
+            )
+            | (
+                "gen_statem",
+                "reply_tag" | "request_id" | "request_id_collection",
+                0,
+            )
+            | ("io_lib", "continuation", 0)
+            | ("sys", "dbg_opt", 0)
+            | ("timer", "tref", 0)
+            | ("erl_eval", "binding_struct", 0)
+            | (
+                "erl_parse",
+                "abstract_expr" | "abstract_form" | "error_info",
+                0
+            )
+            | ("erl_scan", "error_info" | "options" | "tokens_result", 0)
+            | (
+                "gen_sctp",
+                "assoc_id" | "option" | "option_name" | "option_value",
+                0,
+            )
+            | ("gen_tcp", "option" | "option_name" | "pktoptions_value", 0)
+            | ("gen_udp", "option" | "option_name", 0)
+            | ("logger_handler", "config" | "id" | "olp_config", 0)
+            | ("socket", "sockaddr" | "sockaddr_in6" | "socket", 0)
+            | ("zstd", "compress_parameters" | "decompress_parameters", 0)
             | ("Elixir.String", "t", 0)
             | ("Elixir.Enum", "t", 0 | 1)
             | ("Elixir.GenServer", "on_start" | "from" | "server", 0)
