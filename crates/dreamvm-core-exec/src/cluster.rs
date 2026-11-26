@@ -16584,6 +16584,9 @@ fn detached_list(args: &[DetachedTerm], code_server: &CodeServer) -> DetachedTer
 /// and those billed past the slice.
 fn bill_between_turns(actor: &mut Actor, budget: u32) -> (u32, u64) {
     let collections = core::mem::take(&mut actor.exec.gc_reductions);
+    // Collection work above the slice lands in overdraft with the literal
+    // copies instead of disappearing with the taken counter.
+    let collection_over = collections.saturating_sub(budget);
     let left = budget.saturating_sub(collections);
     let copies = actor
         .exec
@@ -16592,7 +16595,7 @@ fn bill_between_turns(actor: &mut Actor, budget: u32) -> (u32, u64) {
         .map_or(0, |cold| core::mem::take(&mut cold.literal_copy_reds));
     (
         left.saturating_sub(copies),
-        u64::from(copies.saturating_sub(left)),
+        u64::from(collection_over) + u64::from(copies.saturating_sub(left)),
     )
 }
 
@@ -17044,21 +17047,17 @@ mod spawn_thread_refusal_tests {
     #[test]
     fn refused_thread_spawn_leaves_no_exit_result_watch() {
         let atoms = Arc::new(AtomTable::with_bootstrap());
-        let pool = MultiSchedulerPool::new(
-            1,
-            Arc::new(CodeServer::new()),
-            Arc::clone(&atoms),
-            4000,
-        );
+        let pool =
+            MultiSchedulerPool::new(1, Arc::new(CodeServer::new()), Arc::clone(&atoms), 4000);
         let tier = ThreadTierPool::new(1);
-        let _held = tier.try_acquire().expect("hold the tier pool's only permit");
+        let _held = tier
+            .try_acquire()
+            .expect("hold the tier pool's only permit");
 
         let watched_before = pool.results.lock().unwrap().watched.len();
-        let refusal = pool.spawn_thread(
-            &tier,
-            Duration::ZERO,
-            |_tctx: &mut ThreadCtx| Ok(DetachedTerm::immediate(RawWord::nil())),
-        );
+        let refusal = pool.spawn_thread(&tier, Duration::ZERO, |_tctx: &mut ThreadCtx| {
+            Ok(DetachedTerm::immediate(RawWord::nil()))
+        });
         assert!(
             matches!(refusal, Err(SpawnRefusal::ThreadPoolExhausted)),
             "an exhausted tier pool must refuse the spawn"

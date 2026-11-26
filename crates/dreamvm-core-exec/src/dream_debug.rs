@@ -676,11 +676,15 @@ fn thaw_lease(
     };
     let suspender = lease_suspender_word(lease.lease_id);
     for target in lease.frozen_pids {
-        // Also arm single-step skip if resuming from a CoW breakpoint hit.
-        let _ = kctx.dir.send_signal(
+        // Release through the same buffered event list as the freeze
+        // admission: a thaw inside the freeze's turn then reaches the target
+        // after its Monitor, and the demonitor never releases a suspension
+        // that is still only buffered.
+        kctx.events.push(KernelTurnEvent::TargetRequest {
             target,
-            SignalEnvelope::Suspend(SuspendSignal::Demonitor { suspender }),
-        );
+            signal: SignalEnvelope::Suspend(SuspendSignal::Demonitor { suspender }),
+            dead_reply: None,
+        });
     }
     Ok(RawWord::atom(ATOM_OK))
 }
