@@ -224,6 +224,17 @@ fn ensure_releases_creates_empty_then_is_idempotent() {
     assert!(!created_again, "second ensure must not overwrite");
 }
 
+#[cfg(unix)]
+#[test]
+fn ensure_does_not_follow_an_existing_dangling_symlink() {
+    let dir = ScratchDir::new("ensure-symlink");
+    let path = dir.path().join("RELEASES");
+    let absent = dir.path().join("absent");
+    std::os::unix::fs::symlink(&absent, &path).unwrap();
+    assert!(!ensure_releases(&path).unwrap());
+    assert!(!absent.exists());
+}
+
 #[test]
 fn atomic_write_commits_and_leaves_no_temp_files() {
     let dir = ScratchDir::new("atomic");
@@ -262,19 +273,14 @@ fn atomic_write_over_existing_replaces_content() {
 }
 
 #[test]
-fn atomic_write_overwrites_a_stale_change_file() {
-    // The local primitive does not pre-copy RELEASES into RELEASES.change the
-    // way OTP's multi-master write_releases_m/3 does. That elision is only
-    // sound because the staging write is create-or-truncate: whatever a
-    // previous crashed run left in .change must not survive into the commit.
+fn atomic_write_preserves_files_it_does_not_own() {
     let dir = ScratchDir::new("atomic-stale-change");
     write_releases_atomic(dir.path(), &expected_entries()).expect("first atomic write");
 
-    std::fs::write(
-        dir.path().join("RELEASES.change"),
-        b"%% leftover from a crashed run\ngarbage.\n",
-    )
-    .expect("plant a stale .change");
+    let other_paths = ["RELEASES.change", "RELEASES.backup"].map(|name| dir.path().join(name));
+    for path in &other_paths {
+        std::fs::write(path, b"another writer's data").unwrap();
+    }
 
     let collapsed = vec![expected_entries().remove(0)];
     write_releases_atomic(dir.path(), &collapsed).expect("second atomic write");
@@ -284,33 +290,54 @@ fn atomic_write_overwrites_a_stale_change_file() {
         collapsed,
         "stale .change bytes must not survive the commit"
     );
-    assert!(!dir.path().join("RELEASES.backup").exists());
-    assert!(!dir.path().join("RELEASES.change").exists());
+    for path in &other_paths {
+        assert_eq!(std::fs::read(path).unwrap(), b"another writer's data");
+    }
 }
 
 #[test]
-fn atomic_write_staging_failure_leaves_releases_intact() {
-    // Force the staging write to fail by making RELEASES.change a directory.
-    // The original RELEASES is never truncated in place, so it must survive
-    // unchanged, and the backup must be cleaned up.
-    let dir = ScratchDir::new("atomic-staging-fail");
-    let entries = expected_entries();
-    write_releases_atomic(dir.path(), &entries).expect("first atomic write");
+fn failed_atomic_commit_removes_only_its_staging_file() {
+    let dir = ScratchDir::new("atomic-commit-fail");
+    let destination = dir.path().join("RELEASES");
+    std::fs::create_dir(&destination).unwrap();
+    let owned_by_other = destination.join("keep");
+    std::fs::write(&owned_by_other, b"original").unwrap();
+    let other_paths = ["RELEASES.backup", "RELEASES.change"].map(|name| dir.path().join(name));
+    for path in &other_paths {
+        std::fs::write(path, b"another writer's data").unwrap();
+    }
 
-    std::fs::create_dir(dir.path().join("RELEASES.change")).expect("block the staging path");
+    write_releases_atomic(dir.path(), &expected_entries()).unwrap_err();
 
-    let collapsed = vec![expected_entries().remove(0)];
-    write_releases_atomic(dir.path(), &collapsed).expect_err("staging must fail");
+    assert_eq!(std::fs::read(&owned_by_other).unwrap(), b"original");
+    for path in &other_paths {
+        assert_eq!(std::fs::read(path).unwrap(), b"another writer's data");
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+}
 
-    assert_eq!(
-        read_releases(&dir.path().join("RELEASES")).unwrap(),
-        entries,
-        "a failed staging write must leave RELEASES untouched"
-    );
-    assert!(
-        !dir.path().join("RELEASES.backup").exists(),
-        "backup must be cleaned up after a staging failure"
-    );
-
-    std::fs::remove_dir(dir.path().join("RELEASES.change")).expect("unblock");
+#[test]
+fn concurrent_registry_writers_publish_whole_registries() {
+    let dir = ScratchDir::new("atomic-concurrent");
+    let full = expected_entries();
+    let collapsed = &full[..1];
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for n in 0..8 {
+            let entries = if n % 2 == 0 {
+                full.as_slice()
+            } else {
+                collapsed
+            };
+            let dir = dir.path();
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                write_releases_atomic(dir, entries).unwrap();
+            });
+        }
+    });
+    let entries = read_releases(&dir.path().join("RELEASES")).unwrap();
+    assert!(entries == full || entries == collapsed);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

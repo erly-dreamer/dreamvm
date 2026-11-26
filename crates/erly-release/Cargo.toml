@@ -23,6 +23,7 @@ erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev" }
 erly-etf = { path = "../erly-etf", version = "0.1.0-dev", features = ["consult"] }
 erly-beam = { path = "../erly-beam", version = "0.1.0-dev" }
 thiserror = { workspace = true }
+tempfile = "3"
 # Pure-Rust zlib-rs backend when `tarball` is enabled.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 tar = { workspace = true, optional = true }
@@ -34,7 +35,6 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 tar = { workspace = true }
-tempfile = "3"
 toml = { workspace = true }
 
 [lints]

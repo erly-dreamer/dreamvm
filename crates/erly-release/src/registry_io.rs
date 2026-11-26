@@ -1,44 +1,14 @@
-//! The `RELEASES` registry file: thin `std::fs` edge.
+//! Filesystem access for the `RELEASES` registry.
 //!
-//! This is the filesystem half of the `RELEASES` registry support. The
-//! sans-io core ([`crate::registry`]) turns bytes into typed
-//! [`ReleaseEntry`](crate::ReleaseEntry) values and back; this module reads
-//! and writes the file at a path.
-//!
-//! The edge is deliberately thin: it does `std::fs::read` / `write` /
-//! `rename` / `remove_file` and defers all parsing and encoding to the
-//! core, so the caller owns the byte source and the decode logic stays
-//! runtime-neutral.
-//!
-//! ## Atomic write
-//!
-//! OTP's `release_handler` has two write paths. The single-node path
-//! ([`write_releases`]) is `do_write_release/3`: open, format, close --
-//! a plain truncating overwrite. The master-node path
-//! ([`write_releases_atomic`]) is `write_releases_m/3`
-//! (`release_handler.erl:2620`), which performs a backup-and-rename dance so a
-//! crash mid-write never leaves a truncated `RELEASES`:
-//!
-//! ```text
-//!   1. Save "RELEASES.backup".
-//!   2. Save "RELEASES.change" (copy of current RELEASES).
-//!   3. Write the new content into "RELEASES.change".
-//!   4. Rename "RELEASES.change" -> "RELEASES".
-//!   5. Remove "RELEASES.backup".
-//! ```
-//!
-//! OTP runs steps 1-5 across every master node; the cross-node fan-out is
-//! `release_handler`'s responsibility. The reusable host-side primitive is
-//! the *local* atomic sequence for one node, which is what
-//! [`write_releases_atomic`] implements. The local primitive elides OTP's
-//! step 2 (copying the current `RELEASES` into `.change` before overwriting
-//! it): `std::fs::write` opens with create-or-truncate, so a pre-existing
-//! `.change` is overwritten before any reader can observe it and adds
-//! nothing. Only the `.backup` copy is load-bearing: it is the rollback
-//! source restored if the rename fails. The rename in step 4 is the atomic
-//! commit on POSIX.
+//! Registry contents are parsed and rendered by [`crate::registry`].
+//! [`write_releases_atomic`] replaces the registry from a private staging file
+//! in the destination directory. [`ensure_releases`] publishes an empty
+//! registry from a private staging file only when the destination is absent.
 
+use std::io::{ErrorKind, Write as _};
 use std::path::Path;
+
+use tempfile::{Builder, NamedTempFile};
 
 use crate::error::ReleaseError;
 use crate::registry::{ReleaseEntry, parse_releases, print_releases};
@@ -72,53 +42,38 @@ pub fn write_releases(path: &Path, entries: &[ReleaseEntry]) -> Result<(), Relea
     std::fs::write(path, content.as_bytes()).map_err(|source| ReleaseError::Io { source })
 }
 
-/// Ensure a `RELEASES` file exists at `path`, creating an empty one if not.
+/// Create an empty `RELEASES` registry if `path` is absent.
 ///
-/// Mirrors `do_ensure_RELEASES/1` (`release_handler.erl:2755`), which writes
-/// the literal `"[]. "` for a missing file. An empty registry parses back to an
-/// empty entry list.
-///
-/// Returns `true` if a new empty file was created, `false` if one already
-/// existed.
+/// Publish OTP's empty registry contents, `"[]. "`, atomically. Returns `true`
+/// when this call creates the file and `false` when a directory entry already
+/// occupies `path`, including a symlink or a file created by a concurrent call.
 ///
 /// # Errors
 ///
-/// [`ReleaseError::Io`] for any I/O error other than the file being absent.
+/// [`ReleaseError::Io`] if checking the path, staging the file, or publishing
+/// it fails for a reason other than an existing destination.
 pub fn ensure_releases(path: &Path) -> Result<bool, ReleaseError> {
-    match std::fs::metadata(path) {
-        Ok(_) => Ok(false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Byte-identical to do_ensure_RELEASES/1's `do_write_file(RelFile, "[]. ")`.
-            std::fs::write(path, b"[]. ").map_err(|source| ReleaseError::Io { source })?;
-            Ok(true)
-        }
-        Err(source) => Err(ReleaseError::Io { source }),
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(source) => return Err(ReleaseError::Io { source }),
+    }
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match stage(dir, b"[]. ")?.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(ReleaseError::Io { source: e.error }),
     }
 }
 
 /// Atomically write `entries` to the `RELEASES` file in `dir`.
 ///
-/// Reproduces the local steps of `release_handler:write_releases_m/3`
-/// (`release_handler.erl:2620`) for a single node:
-///
-/// 1. If `RELEASES` exists, copy it to `RELEASES.backup` (the rollback
-///    source).
-/// 2. Write the new content to `RELEASES.change` (created fresh).
-/// 3. Rename `RELEASES.change` -> `RELEASES` (the atomic commit on POSIX).
-/// 4. Remove `RELEASES.backup` (best effort -- failure here is non-fatal, as
-///    in OTP, since the commit has already happened).
-///
-/// OTP's literal `write_releases_m/3` also copies the current `RELEASES` to
-/// `.change` before writing it (step 2 of the 5-step dance). The local
-/// primitive does not: that copy is immediately overwritten and is never the
-/// rollback source (the `.backup` is). See the module-level "Atomic write"
-/// note for the full rationale.
-///
-/// If any step *before* the rename fails, the original `RELEASES` is left
-/// untouched (we never truncate it in place) and the temporary files are
-/// cleaned up best-effort. If the rename itself fails, we attempt to restore
-/// from the backup, matching OTP's `takewhile(... root_dir_relative_rename_file,
-/// [Backup, RelFile])` recovery.
+/// Each call writes a private file in `dir` and atomically replaces
+/// `RELEASES` only after the complete contents have been staged. A failed
+/// write or rename leaves the prior registry in place.
 ///
 /// `dir` is the directory holding `RELEASES` (`$ROOT/releases`).
 ///
@@ -126,62 +81,25 @@ pub fn ensure_releases(path: &Path) -> Result<bool, ReleaseError> {
 ///
 /// [`ReleaseError::Io`] if the new content cannot be staged or committed.
 pub fn write_releases_atomic(dir: &Path, entries: &[ReleaseEntry]) -> Result<(), ReleaseError> {
-    let rel_file = dir.join("RELEASES");
-    let backup = dir.join("RELEASES.backup");
-    let change = dir.join("RELEASES.change");
-
-    let had_existing = rel_file.exists();
-
-    // Step 1: back up the current RELEASES (if any) to .backup. This is the
-    // sole rollback source. We do NOT also copy into .change: std::fs::write
-    // below opens with create-or-truncate, so a pre-existing .change would be
-    // overwritten before any reader could observe it (its copied bytes are
-    // never consumed). OTP's multi-master write_releases_m/3 keeps the extra
-    // copy; the local primitive does not need it.
-    if had_existing {
-        // A failed copy can still leave a partial `.backup` behind. It is
-        // never read outside this call, but every other error path here
-        // cleans up after itself; this one should too.
-        copy_file(&rel_file, &backup).inspect_err(|_| cleanup(&[&backup]))?;
-    }
-
-    // Step 2: write the new content into .change (created fresh).
     let content = print_releases(entries);
-    if let Err(source) = std::fs::write(&change, content.as_bytes()) {
-        // Staging failed; the original RELEASES is untouched. Clean up.
-        cleanup(&[&backup, &change]);
-        return Err(ReleaseError::Io { source });
-    }
-
-    // Step 3: atomic commit.
-    if let Err(source) = std::fs::rename(&change, &rel_file) {
-        // Commit failed. Try to restore the original from the backup, then
-        // surface the error. (If there was no existing file, there is nothing
-        // to restore -- the rename failure is the only signal.)
-        if had_existing {
-            let _ = std::fs::rename(&backup, &rel_file);
-        }
-        cleanup(&[&backup, &change]);
-        return Err(ReleaseError::Io { source });
-    }
-
-    // Step 4: remove the backup. Best effort -- the commit already happened.
-    cleanup(&[&backup, &change]);
+    stage(dir, content.as_bytes())?
+        .persist(dir.join("RELEASES"))
+        .map_err(|e| ReleaseError::Io { source: e.error })?;
     Ok(())
 }
 
-fn copy_file(from: &Path, to: &Path) -> Result<(), ReleaseError> {
-    std::fs::copy(from, to)
-        .map(|_| ())
-        .map_err(|source| ReleaseError::Io { source })
-}
-
-/// Best-effort removal of temporary files. Errors are intentionally ignored:
-/// these run on cleanup / recovery paths where a leftover temp file is a
-/// cosmetic wart, not a correctness fault (OTP's `remove_files(... allowed to
-/// fail)` has the same stance for the backup-removal step).
-fn cleanup(paths: &[&Path]) {
-    for p in paths {
-        let _ = std::fs::remove_file(p);
+fn stage(dir: &Path, content: &[u8]) -> Result<NamedTempFile, ReleaseError> {
+    let mut builder = Builder::new();
+    builder.prefix(".releases-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
+    let mut file = builder
+        .tempfile_in(dir)
+        .map_err(|source| ReleaseError::Io { source })?;
+    file.write_all(content)
+        .map_err(|source| ReleaseError::Io { source })?;
+    Ok(file)
 }
