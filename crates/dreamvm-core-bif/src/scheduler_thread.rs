@@ -68,7 +68,7 @@ impl Drop for SchedulerThreadGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
+    use std::sync::mpsc;
 
     #[test]
     fn unmanaged_nested_and_restored_contexts_are_exact() {
@@ -108,25 +108,29 @@ mod tests {
             assert!(is_scheduler_thread());
         });
 
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let child = {
-            let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
-            std::thread::spawn(move || {
-                assert!(!is_scheduler_thread());
-                with_scheduler_thread(|| {
-                    entered.wait();
-                    assert!(is_scheduler_thread());
-                    release.wait();
-                });
-                assert!(!is_scheduler_thread());
-            })
-        };
-        entered.wait();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let child = std::thread::spawn(move || {
+            let before = is_scheduler_thread();
+            let during = with_scheduler_thread(|| {
+                let _ = entered_tx.send(());
+                let inside = is_scheduler_thread();
+                let _ = release_rx.recv();
+                inside
+            });
+            let after = is_scheduler_thread();
+            (before, during, after)
+        });
+        assert!(
+            entered_rx.recv().is_ok(),
+            "worker exited before entering scheduler context"
+        );
         assert!(!is_scheduler_thread());
-        release.wait();
-        child.join().expect("concurrent query");
+        let _ = release_tx.send(());
+        let (before, during, after) = child.join().expect("concurrent query");
+        assert!(!before);
+        assert!(during);
+        assert!(!after);
         assert!(!is_scheduler_thread());
     }
 }

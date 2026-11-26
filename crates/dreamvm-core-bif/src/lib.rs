@@ -54,8 +54,8 @@ use dreamvm_core_heap::flatmap::{
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::{HeapErr, HeapMut, OffHeapBinTable, OverflowScratch, RegionOwner};
 use dreamvm_core_word::{
-    ERR_SENTINEL_TAG, HDR_HEAP_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_LITERAL, SPACE_OLD,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    ERR_SENTINEL_TAG, HDR_HEAP_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN,
+    SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 /// Lifetime-branded value handle valid only within an active `'call` BIF scope.
@@ -80,8 +80,16 @@ impl<'call> BifVal<'call> {
         self.raw
     }
 
+    /// Packs a 61-bit signed small integer (`SMALL_MIN..=SMALL_MAX`).
+    ///
+    /// Callers with arbitrary `i64` values must use `RawWord::try_from_i64` or
+    /// `dreamvm_core_heap::bigint::from_i64`.
     #[inline(always)]
     pub const fn small(val: i64) -> Self {
+        debug_assert!(
+            val >= SMALL_MIN && val <= SMALL_MAX,
+            "BifVal::small requires value in SMALL_MIN..=SMALL_MAX"
+        );
         Self::from_raw_unchecked_call(RawWord::small(val))
     }
 
@@ -899,7 +907,13 @@ mod tests {
         let mask: u32 = 0x37FA_213D;
         let payload: Vec<u8> = (0..45u8).map(|i| i.wrapping_mul(11) ^ 0xA5).collect();
 
-        let ((unmasked_bin, ok_pair), ov) = owner
+        let expected_masked: Vec<u8> = payload
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ mask.to_be_bytes()[i & 3])
+            .collect();
+
+        let ((slice_neg_raw, masked_raw, ok_pair), ov) = owner
             .with_bif_ctx(|ctx| {
                 let p_bin = ctx.binary(&payload);
                 assert_eq!(
@@ -945,19 +959,64 @@ mod tests {
                         .as_atom(),
                     Some(ATOM_OK)
                 );
-                (unmasked.raw(), ok_t.raw())
+                assert_eq!(
+                    bif_element(ctx, BifVal::small(2), ok_t)
+                        .into_result()
+                        .unwrap(),
+                    unmasked
+                );
+                (slice_neg.raw(), masked.raw(), ok_t.raw())
             })
             .unwrap();
         assert!(ov.is_none());
-        let _ = ok_pair;
 
         owner
-            .with_turn_read(unmasked_bin, |read, bw| {
+            .with_turn_read(slice_neg_raw, |read, bw| {
+                assert_eq!(read_binary(read, bw).unwrap().as_slice(), &payload[15..20]);
+            })
+            .unwrap();
+        owner
+            .with_turn_read(masked_raw, |read, bw| {
                 assert_eq!(
                     read_binary(read, bw).unwrap().as_slice(),
+                    expected_masked.as_slice()
+                );
+            })
+            .unwrap();
+        owner
+            .with_turn_read(ok_pair, |read, tw| {
+                assert_eq!(read.tuple_arity(tw), Some(2));
+                assert_eq!(
+                    read.tuple_element_1based(tw, 1)
+                        .and_then(|w| w.raw().as_atom()),
+                    Some(ATOM_OK)
+                );
+                let payload_elem = read.tuple_element_1based(tw, 2).expect("tuple element 2");
+                assert_eq!(
+                    read_binary(read, payload_elem).unwrap().as_slice(),
                     payload.as_slice()
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn bif_val_small_bounds_roundtrip() {
+        assert_eq!(BifVal::small(SMALL_MIN).as_small(), Some(SMALL_MIN));
+        assert_eq!(BifVal::small(SMALL_MAX).as_small(), Some(SMALL_MAX));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "SMALL_MIN..=SMALL_MAX")]
+    fn bif_val_small_rejects_above_max_in_debug() {
+        let _ = BifVal::small(SMALL_MAX + 1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "SMALL_MIN..=SMALL_MAX")]
+    fn bif_val_small_rejects_below_min_in_debug() {
+        let _ = BifVal::small(SMALL_MIN - 1);
     }
 }

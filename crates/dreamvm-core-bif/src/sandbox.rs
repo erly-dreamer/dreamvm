@@ -627,7 +627,8 @@ fn required_surface_for_erlang_mfa(function: &str, arity: u8) -> SandboxSurface 
         ) => SandboxSurface::PureScript,
 
         // Pure exceptions, fun meta, and Seam-4/Seam-5 runtime-enforced reflection/apply.
-        ("throw" | "yield" | "bump_reductions" | "fun_to_list" | "fun_info_mfa", 1)
+        ("yield", 0)
+        | ("throw" | "bump_reductions" | "fun_to_list" | "fun_info_mfa", 1)
         | ("error", 1..=3)
         | ("exit", 1)
         | ("nif_error", 1 | 2)
@@ -884,16 +885,43 @@ mod tests {
     }
 
     #[test]
+    fn erlang_yield_surface_matches_canonical_arity_zero() {
+        assert_eq!(
+            required_surface_for_mfa("erlang", "yield", 0),
+            SandboxSurface::PureScript
+        );
+        assert_eq!(
+            required_surface_for_mfa("erlang", "yield", 1),
+            SandboxSurface::TrustedNode
+        );
+    }
+
+    #[test]
     fn sandbox_policy_rejects_cooperative_with_fuel_below_trusted_node() {
-        let p = SandboxPolicy::pure_script().with_max_fuel(Some(10_000));
+        // Policy max_fuel alone rejects cooperative slicing below TrustedNode.
+        let with_policy_fuel = SandboxPolicy::pure_script().with_max_fuel(Some(10_000));
         assert!(matches!(
-            p.validate_preemption(true, true),
+            with_policy_fuel.validate_preemption(true, false),
             Err(SandboxPolicyError::CooperativeUnsupportedWithFuel {
                 surface: SandboxSurface::PureScript,
                 max_fuel: Some(10_000),
             })
         ));
-        assert!(p.validate_preemption(false, true).is_ok());
+        assert!(with_policy_fuel.validate_preemption(false, false).is_ok());
+
+        // Caller-supplied explicit fuel alone rejects cooperative slicing below TrustedNode.
+        let no_policy_fuel = SandboxPolicy::pure_script().with_max_fuel(None);
+        assert!(matches!(
+            no_policy_fuel.validate_preemption(true, true),
+            Err(SandboxPolicyError::CooperativeUnsupportedWithFuel {
+                surface: SandboxSurface::PureScript,
+                max_fuel: None,
+            })
+        ));
+        assert!(no_policy_fuel.validate_preemption(false, true).is_ok());
+        assert!(no_policy_fuel.validate_preemption(true, false).is_ok());
+
+        // TrustedNode permits cooperative slicing with finite fuel.
         assert!(
             SandboxPolicy::trusted_node()
                 .validate_preemption(true, true)

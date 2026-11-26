@@ -18,9 +18,9 @@
 //! [`DIST_ENTRY_REF_FLAG`] and the node's atom id, so the same node always
 //! yields the same reference, as it does in OTP.
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
-use dreamvm_core_word::{AtomTable, DistEntry};
+use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 
 /// Marks a local-reference id as naming a distribution entry. The low 32 bits
 /// hold the node's atom id. Ordinary reference ids stay far below this bit.
@@ -36,15 +36,6 @@ pub struct DhandleEntry {
     pub node_atom: u32,
     /// The handle's connection id is the entry's current one.
     pub current: bool,
-}
-
-/// Runs `f` on the entries of the VM `atoms` belongs to, which its node table
-/// holds. A VM without a node table keeps no entries between calls.
-fn with_vm<R>(atoms: &AtomTable, f: impl FnOnce(&mut HashMap<u32, DistEntry>) -> R) -> R {
-    match atoms.node_table() {
-        Some(nodes) => nodes.with_dist_entries(f),
-        None => f(&mut HashMap::new()),
-    }
 }
 
 /// OTP's `is_node_name`: `name@host`, each side non-empty, the name made of
@@ -76,8 +67,21 @@ fn node_of_ref(ref_id: u64) -> Option<u32> {
 /// Starts (or joins) a connection attempt to `node_atom`, returning the handle's
 /// connection id and reference id. An entry that is already pending keeps its
 /// connection id.
+///
+/// If `atoms` does not yet have a [`NodeIdentityTable`] attached, a fresh table
+/// is lazily attached so the pending entry is retained for subsequent
+/// [`resolve_dhandle`] and [`abort_pending`] calls.
 pub fn new_connection(atoms: &AtomTable, node_atom: u32) -> (u32, u64) {
-    with_vm(atoms, |vm| {
+    let nodes = match atoms.node_table() {
+        Some(nodes) => nodes,
+        None => {
+            atoms.attach_node_table(Arc::new(NodeIdentityTable::new()));
+            atoms
+                .node_table()
+                .expect("node table attached immediately above")
+        }
+    };
+    nodes.with_dist_entries(|vm| {
         let entry = vm.entry(node_atom).or_default();
         if !entry.pending {
             entry.conn_id = (entry.conn_id + 1) & CONN_ID_MASK;
@@ -91,7 +95,8 @@ pub fn new_connection(atoms: &AtomTable, node_atom: u32) -> (u32, u64) {
 #[must_use]
 pub fn resolve_dhandle(atoms: &AtomTable, conn_id: u32, ref_id: u64) -> Option<DhandleEntry> {
     let node_atom = node_of_ref(ref_id)?;
-    with_vm(atoms, |vm| {
+    let nodes = atoms.node_table()?;
+    nodes.with_dist_entries(|vm| {
         vm.get(&node_atom).map(|entry| DhandleEntry {
             node_atom,
             current: entry.conn_id == conn_id,
@@ -109,7 +114,10 @@ pub fn abort_pending(atoms: &AtomTable, node_atom: u32, conn_id: u32, ref_id: u6
     if resolved.node_atom != node_atom {
         return false;
     }
-    with_vm(atoms, |vm| {
+    let Some(nodes) = atoms.node_table() else {
+        return false;
+    };
+    nodes.with_dist_entries(|vm| {
         if let Some(entry) = vm.get_mut(&node_atom)
             && entry.conn_id == conn_id
         {
@@ -198,5 +206,33 @@ mod tests {
         let later = vm_atoms();
         let node = later.intern("a@nowhere");
         assert_eq!(new_connection(&later, node).0, 1);
+    }
+
+    #[test]
+    fn unattached_atom_table_resolves_nothing_and_cannot_abort() {
+        let atoms = AtomTable::with_bootstrap();
+        let node = atoms.intern("a@nowhere");
+        assert!(resolve_dhandle(&atoms, 1, entry_ref_id(node)).is_none());
+        assert!(!abort_pending(&atoms, node, 1, entry_ref_id(node)));
+    }
+
+    #[test]
+    fn new_connection_lazily_attaches_node_table_and_retains_entry() {
+        let atoms = AtomTable::with_bootstrap();
+        let node = atoms.intern("a@nowhere");
+        let (conn_id, ref_id) = new_connection(&atoms, node);
+        assert_eq!(new_connection(&atoms, node), (conn_id, ref_id));
+        let resolved = resolve_dhandle(&atoms, conn_id, ref_id).expect("entry retained");
+        assert_eq!(
+            resolved,
+            DhandleEntry {
+                node_atom: node,
+                current: true,
+            }
+        );
+        assert!(abort_pending(&atoms, node, conn_id, ref_id));
+        let (next_conn, next_ref) = new_connection(&atoms, node);
+        assert_eq!(next_ref, ref_id);
+        assert_eq!(next_conn, conn_id + 1);
     }
 }
