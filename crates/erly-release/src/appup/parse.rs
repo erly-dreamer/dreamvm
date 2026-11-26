@@ -70,20 +70,22 @@ pub fn from_term(term: Term) -> Result<Appup, AppupError> {
 
 /// Parse a term as an Erlang `string()` (charlist).
 ///
-/// OTP's appup version fields are `string()` per the appup documentation;
-/// `file:consult` always emits them as a proper list of character codes.
-/// `systools_rc.erl` `check_lib_vsn/1` guards `is_list(LibVsn)` and
-/// throws `{error, {bad_lib_vsn, ...}}` for anything else, so a binary
-/// is not a valid version term.
+/// Shared decoder for every version slot in an appup file. OTP's appup
+/// documentation types each call site's slot as `string()`: the top-level
+/// current version (`Vsn`), the exact-string arm of an `UpFromVsn` /
+/// `DownToVsn` selector, and the library version of `load_object_code`.
+/// The selector slots additionally allow a `binary()` -- that arm is the
+/// regex form handled by [`parse_version_match`] and never reaches this
+/// decoder.
 ///
 /// Version strings are treated as UTF-8 (semver-style version strings
 /// are ASCII). Returns `None` if the term cannot be decoded as a string.
 fn parse_version_string(term: &Term) -> Option<Version> {
     // `erly_etf::decode_string` is the workspace's charlist decoder. It also
-    // accepts `Term::Binary`, which a version slot must not: a binary version
-    // is an appup regex (`VersionMatch::Regex`), handled by the caller, and
-    // accepting it here would coerce one shape into another at the format
-    // boundary. Reject it explicitly before delegating.
+    // accepts `Term::Binary`, which no version slot may take: a binary
+    // selector is an appup regex (`VersionMatch::Regex`), handled by the
+    // caller, and accepting it here would coerce one shape into another at
+    // the format boundary. Reject it explicitly before delegating.
     if matches!(term, Term::Binary(_)) {
         return None;
     }
@@ -109,7 +111,7 @@ fn parse_version_match(mut term: Term, side: VersionSide) -> Result<VersionMatch
         .ok_or_else(|| AppupError::MalformedVersionMatch {
             side,
             detail: format!(
-                "expected a string() (charlist) or binary(), found {:?}",
+                "expected a string() (charlist) or binary(), found {}",
                 term_type_name(&term)
             ),
         })
@@ -346,7 +348,7 @@ fn parse_update(elems: Vec<Term>) -> Result<Instruction, AppupError> {
                     field: "arg3",
                     detail: format!(
                         "3-tuple third element must be `supervisor`, a Change term, or a list; \
-                         found {:?}",
+                         found {}",
                         term_type_name(&third)
                     ),
                 })
@@ -583,7 +585,7 @@ fn parse_application_start_type(term: &Term) -> Result<ApplicationStartType, App
     let a = as_atom(term).ok_or_else(|| AppupError::BadInstructionField {
         tag: "add_application",
         field: "type",
-        detail: format!("expected atom, found {:?}", term_type_name(term)),
+        detail: format!("expected atom, found {}", term_type_name(term)),
     })?;
     match a.as_str() {
         "permanent" => Ok(ApplicationStartType::Permanent),
@@ -660,7 +662,7 @@ fn parse_load_object_code(elems: &[Term]) -> Result<Instruction, AppupError> {
     let application = as_atom(&inner[0]).ok_or_else(|| AppupError::BadInstructionField {
         tag: "load_object_code",
         field: "application",
-        detail: format!("expected atom, found {:?}", term_type_name(&inner[0])),
+        detail: format!("expected atom, found {}", term_type_name(&inner[0])),
     })?;
     let vsn = parse_version_string(&inner[1]).ok_or_else(|| AppupError::BadInstructionField {
         tag: "load_object_code",
@@ -703,7 +705,7 @@ fn parse_load_low(elems: &[Term]) -> Result<Instruction, AppupError> {
     let module = as_atom(&inner[0]).ok_or_else(|| AppupError::BadInstructionField {
         tag: "load",
         field: "module",
-        detail: format!("expected atom, found {:?}", term_type_name(&inner[0])),
+        detail: format!("expected atom, found {}", term_type_name(&inner[0])),
     })?;
     let pre_purge = parse_purge_kind(&inner[1], "load", "pre_purge")?;
     let post_purge = parse_purge_kind(&inner[2], "load", "post_purge")?;
@@ -742,7 +744,7 @@ fn parse_remove_low(elems: &[Term]) -> Result<Instruction, AppupError> {
     let module = as_atom(&inner[0]).ok_or_else(|| AppupError::BadInstructionField {
         tag: "remove",
         field: "module",
-        detail: format!("expected atom, found {:?}", term_type_name(&inner[0])),
+        detail: format!("expected atom, found {}", term_type_name(&inner[0])),
     })?;
     let pre_purge = parse_purge_kind(&inner[1], "remove", "pre_purge")?;
     let post_purge = parse_purge_kind(&inner[2], "remove", "post_purge")?;
@@ -841,7 +843,7 @@ fn parse_suspend_target(term: &Term) -> Result<SuspendTarget, AppupError> {
             let module = as_atom(&inner[0]).ok_or_else(|| AppupError::BadInstructionField {
                 tag: "suspend",
                 field: "module",
-                detail: format!("expected atom, found {:?}", term_type_name(&inner[0])),
+                detail: format!("expected atom, found {}", term_type_name(&inner[0])),
             })?;
             let timeout = parse_suspend_timeout(&inner[1], "suspend", "timeout")?;
             Ok(SuspendTarget::WithTimeout { module, timeout })
@@ -850,7 +852,7 @@ fn parse_suspend_target(term: &Term) -> Result<SuspendTarget, AppupError> {
             tag: "suspend",
             field: "target",
             detail: format!(
-                "expected atom or {{Mod, Timeout}}, found {:?}",
+                "expected atom or {{Mod, Timeout}}, found {}",
                 term_type_name(other)
             ),
         }),
@@ -887,7 +889,7 @@ fn parse_code_change_mode(term: &Term) -> Result<CodeChangeMode, AppupError> {
     let a = as_atom(term).ok_or_else(|| AppupError::BadInstructionField {
         tag: "code_change",
         field: "mode",
-        detail: format!("expected `up` or `down`, found {:?}", term_type_name(term)),
+        detail: format!("expected `up` or `down`, found {}", term_type_name(term)),
     })?;
     match a.as_str() {
         "up" => Ok(CodeChangeMode::Up),
@@ -930,7 +932,7 @@ fn parse_code_change_targets(term: Term) -> Result<Vec<(Atom, Term)>, AppupError
             let module = as_atom(&module_term).ok_or_else(|| AppupError::BadInstructionField {
                 tag: "code_change",
                 field: "module",
-                detail: format!("expected atom, found {:?}", term_type_name(&module_term)),
+                detail: format!("expected atom, found {}", term_type_name(&module_term)),
             })?;
             Ok((module, extra))
         })
@@ -972,7 +974,7 @@ fn parse_sync_nodes_source(mut term: Term) -> Result<SyncNodesSource, AppupError
                 tag: "sync_nodes",
                 field: "nodes",
                 detail: format!(
-                    "expected [Node] or {{M, F, A}}, found {:?}",
+                    "expected [Node] or {{M, F, A}}, found {}",
                     term_type_name(other)
                 ),
             });
@@ -986,12 +988,12 @@ fn parse_sync_nodes_source(mut term: Term) -> Result<SyncNodesSource, AppupError
     let module = as_atom(&module_term).ok_or_else(|| AppupError::BadInstructionField {
         tag: "sync_nodes",
         field: "mfa_module",
-        detail: format!("expected atom, found {:?}", term_type_name(&module_term)),
+        detail: format!("expected atom, found {}", term_type_name(&module_term)),
     })?;
     let function = as_atom(&function_term).ok_or_else(|| AppupError::BadInstructionField {
         tag: "sync_nodes",
         field: "mfa_function",
-        detail: format!("expected atom, found {:?}", term_type_name(&function_term)),
+        detail: format!("expected atom, found {}", term_type_name(&function_term)),
     })?;
     let args = erly_etf::into_list(args_term).map_err(|_| AppupError::BadInstructionField {
         tag: "sync_nodes",
@@ -1039,12 +1041,12 @@ fn parse_apply(elems: Vec<Term>) -> Result<Instruction, AppupError> {
     let module = as_atom(&module_term).ok_or_else(|| AppupError::BadInstructionField {
         tag: "apply",
         field: "module",
-        detail: format!("expected atom, found {:?}", term_type_name(&module_term)),
+        detail: format!("expected atom, found {}", term_type_name(&module_term)),
     })?;
     let function = as_atom(&function_term).ok_or_else(|| AppupError::BadInstructionField {
         tag: "apply",
         field: "function",
-        detail: format!("expected atom, found {:?}", term_type_name(&function_term)),
+        detail: format!("expected atom, found {}", term_type_name(&function_term)),
     })?;
     let args = erly_etf::into_list(args_term).map_err(|_| AppupError::BadInstructionField {
         tag: "apply",
@@ -1089,7 +1091,7 @@ fn parse_change(mut term: Term, tag: &'static str) -> Result<Change, AppupError>
                 tag,
                 field: "change",
                 detail: format!(
-                    "expected `soft` or {{advanced, Extra}}, found {:?}",
+                    "expected `soft` or {{advanced, Extra}}, found {}",
                     term_type_name(other)
                 ),
             });
@@ -1119,7 +1121,7 @@ fn parse_purge_kind(
     let a = as_atom(term).ok_or_else(|| AppupError::BadInstructionField {
         tag,
         field,
-        detail: format!("expected atom, found {:?}", term_type_name(term)),
+        detail: format!("expected atom, found {}", term_type_name(term)),
     })?;
     match a.as_str() {
         "brutal_purge" => Ok(PurgeKind::BrutalPurge),
@@ -1136,7 +1138,7 @@ fn parse_mod_type(term: &Term, tag: &'static str) -> Result<ModType, AppupError>
     let a = as_atom(term).ok_or_else(|| AppupError::BadInstructionField {
         tag,
         field: "mod_type",
-        detail: format!("expected atom, found {:?}", term_type_name(term)),
+        detail: format!("expected atom, found {}", term_type_name(term)),
     })?;
     match a.as_str() {
         "dynamic" => Ok(ModType::Dynamic),
@@ -1183,7 +1185,10 @@ pub(crate) fn parse_suspend_timeout(
                 detail: format!("timeout must be > 0, got {n}"),
             }),
         Term::BigInt(big) => {
-            // Per Open Q3 in the scope doc: reject bignums that overflow u64.
+            // Bignums are never truncated: negative and over-wide values get
+            // their own typed field errors, and past those guards the shared
+            // bounded projection `erly_etf::bigint_to_u64` (digits are
+            // little-endian base-256; u64 is 8 bytes) always yields a value.
             if big.sign == Sign::Negative {
                 return Err(AppupError::BadInstructionField {
                     tag,
@@ -1191,7 +1196,6 @@ pub(crate) fn parse_suspend_timeout(
                     detail: "timeout must be > 0 (negative bignum)".to_string(),
                 });
             }
-            // digits are little-endian base-256; u64 is 8 bytes
             if big.digits.len() > 8 {
                 return Err(AppupError::BadInstructionField {
                     tag,
@@ -1199,10 +1203,7 @@ pub(crate) fn parse_suspend_timeout(
                     detail: "timeout bignum overflows u64".to_string(),
                 });
             }
-            let mut val: u64 = 0;
-            for (i, &b) in big.digits.iter().enumerate() {
-                val |= (b as u64) << (8 * i);
-            }
+            let val = erly_etf::bigint_to_u64(big).expect("non-negative bignum within 8 digits");
             std::num::NonZeroU64::new(val)
                 .map(SuspendTimeout::Millis)
                 .ok_or_else(|| AppupError::BadInstructionField {
@@ -1215,7 +1216,7 @@ pub(crate) fn parse_suspend_timeout(
             tag,
             field,
             detail: format!(
-                "expected `default`, `infinity`, or integer > 0; found {:?}",
+                "expected `default`, `infinity`, or integer > 0; found {}",
                 term_type_name(other)
             ),
         }),
@@ -1271,7 +1272,7 @@ fn require_atom(
     as_atom(&elems[idx]).ok_or_else(|| AppupError::BadInstructionField {
         tag,
         field,
-        detail: format!("expected atom, found {:?}", term_type_name(&elems[idx])),
+        detail: format!("expected atom, found {}", term_type_name(&elems[idx])),
     })
 }
 
@@ -1296,7 +1297,7 @@ fn parse_atom_list(
                     as_atom(e).ok_or_else(|| AppupError::BadInstructionField {
                         tag,
                         field,
-                        detail: format!("list element must be atom, found {:?}", term_type_name(e)),
+                        detail: format!("list element must be atom, found {}", term_type_name(e)),
                     })
                 })
                 .collect()
@@ -1304,7 +1305,7 @@ fn parse_atom_list(
         other => Err(AppupError::BadInstructionField {
             tag,
             field,
-            detail: format!("expected list, found {:?}", term_type_name(other)),
+            detail: format!("expected list, found {}", term_type_name(other)),
         }),
     }
 }

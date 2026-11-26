@@ -72,8 +72,11 @@ pub struct App {
     /// start-time dependencies.
     pub included_applications: Vec<Atom>,
 
-    /// Legacy `maxP` process limit. OTP retains the property for compatibility.
-    /// `None` means the descriptor omits it and OTP defaults to `infinity`.
+    /// Deprecated `maxP` process limit. OTP's application documentation marks
+    /// the property "Deprecated - is ignored": it is retained in the
+    /// descriptor shape for compatibility, and no limit is derived from the
+    /// value. This parser keeps it as descriptor metadata (serialized back
+    /// on print). `None` means the descriptor omits it.
     pub max_p: Option<MaxLimit>,
 
     /// `maxT` run time limit in milliseconds.

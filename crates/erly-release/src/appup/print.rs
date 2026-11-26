@@ -616,13 +616,13 @@ fn push_term_list_inner(out: &mut String, terms: &[Term]) {
 }
 
 // ---------------------------------------------------------------------------
-// Generic Term printer (for `Extra` values and Apply args)
+// Number formatting helper
 //
-// Only covers the shapes that realistically appear in appup terms:
-// atoms, integers, lists, tuples, binaries. We do not need a full ETF
-// printer here -- just enough for round-trip equality. Map key ordering
-// through ETF is non-deterministic so maps are out of scope (see scope
-// doc Open Q4).
+// Generic term payloads (`Extra` values, `Apply` args, `code_change`
+// extras) are rendered by the shared `crate::source_text::push_term`,
+// which covers every consult-printable shape: atoms, numbers, lists,
+// tuples, maps, binaries -- and marks runtime-only values as invalid
+// syntax.
 // ---------------------------------------------------------------------------
 
 /// Append `value`'s `Display` rendering directly to `out`.

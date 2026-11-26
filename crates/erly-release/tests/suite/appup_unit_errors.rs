@@ -167,6 +167,32 @@ fn test_malformed_version_match_down_side() {
     );
 }
 
+/// The version-match error names the offending term's type as a bare
+/// label. `term_type_name` returns a discriminant label, not a value, so
+/// quoting it (Debug formatting) would present a type name as though it
+/// were the offending term.
+#[test]
+fn test_version_match_error_labels_the_type_unquoted() {
+    let err = from_term(tuple(vec![
+        charlist("1.0"),
+        proper_list(vec![tuple(vec![Term::Integer(99), Term::Nil])]),
+        Term::Nil,
+    ]))
+    .unwrap_err();
+    match &err {
+        AppupError::MalformedVersionMatch {
+            side: VersionSide::Up,
+            detail,
+        } => {
+            assert_eq!(
+                detail, "expected a string() (charlist) or binary(), found integer",
+                "type label must be unquoted, got: {detail:?}"
+            );
+        }
+        other => panic!("expected MalformedVersionMatch Up, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // UnknownInstructionTag
 // ---------------------------------------------------------------------------
@@ -321,9 +347,9 @@ fn test_bad_timeout_zero() {
 
 #[test]
 fn test_bad_timeout_bignum_overflow() {
-    // 9-byte little-endian bignum is well past u64::MAX. Per Open Q3
-    // in the scope doc, this surfaces as BadInstructionField rather
-    // than truncating or panicking.
+    // 9-byte little-endian bignum is well past u64::MAX. Bignums that
+    // overflow u64 surface as BadInstructionField rather than truncating
+    // or panicking.
     let big_timeout = Term::BigInt(erly_etf::BigInt {
         sign: erly_etf::Sign::Positive,
         digits: vec![0xFF; 9],
