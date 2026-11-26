@@ -1,7 +1,7 @@
 //! Inline generational `BigInt` (`HDR_BIG_INT`: `0` `ColdSlot`s) with mandatory OTP
 //! canonical `Small` (`i61`) normalization, base-`2^64` arithmetic, Erlang truncated
-//! `div`/`rem`, infinite sign-extended two's-complement bitwise ops, and exact IEEE-754
-//! `f64` conversion.
+//! `div`/`rem`, infinite sign-extended two's-complement bitwise ops, correctly rounded
+//! IEEE-754 `f64` conversion, and exact `BigInt <-> f64` comparison.
 
 use core::cmp::Ordering;
 use core::hint::cold_path;
@@ -1533,7 +1533,8 @@ pub fn bigint_bxor(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<Raw
 
 /// Erlang bitwise NOT (`bnot a == -(a + 1)`).
 /// Because `Small` (`[-(1<<60), (1<<60)-1]`) is symmetric around `-1/2`, `bnot` on `Small`
-/// never overflows and computes in 1 instruction `a.0 ^ !TAG_MASK`.
+/// never overflows and is one XOR of the raw word (`a.0 ^ !TAG_MASK`); how the backend
+/// schedules that XOR is up to codegen.
 #[inline(always)]
 pub fn bigint_bnot(heap: &mut HeapMut<'_>, a: RawWord) -> Result<RawWord, HeapErr> {
     if (a.0 & TAG_MASK) == 0 {
@@ -1771,10 +1772,13 @@ fn shift_right_u64_limbs(sa: IntSource<'_>, shift: u64) -> ShiftOut {
 }
 
 // ============================================================================
-// Exact IEEE-754 `f64` Conversion & Lossless `BigInt <-> f64` Comparison
+// Correctly Rounded IEEE-754 `f64` Conversion & Exact `BigInt <-> f64` Comparison
 // ============================================================================
 
-/// Extracts a 64-bit window of bits `[shift .. shift + 53]` right-aligned at bit 0 from `limbs`.
+/// Reads the 64-bit window of `limbs` starting at bit `shift`, right-aligned at bit 0.
+/// The `f64` conversion masks the result to its low 53 bits, while the `BigInt <-> f64`
+/// comparison compares the whole window against the float mantissa and relies on the
+/// window's bits above the magnitude's top being zero (canonical limbs guarantee that).
 #[inline]
 fn extract_53_bits(limb_at: impl Fn(usize) -> u64, limb_len: usize, shift: usize) -> u64 {
     let word_idx = shift / 64;
@@ -1866,8 +1870,10 @@ fn limbs_to_f64(is_neg: bool, limbs: &[RawWord]) -> Option<f64> {
     int_source_to_f64_inner(is_neg, limbs.len(), |i| limbs.get(i).map_or(0, |w| w.0))
 }
 
-/// Converts a `Small` or `HDR_BIG_INT` to `f64`, returning `None` if not an integer
-/// or if `|value|` overflows `f64::MAX` (OTP `badarith`).
+/// Converts a `Small` or `HDR_BIG_INT` to `f64`, rounded to nearest-even like OTP's
+/// `big_to_double`; returns `None` if the word is not an integer or if rounding
+/// overflows past `f64::MAX`. The exception for `None` is the caller's choice
+/// (`erlang:float/1` raises `badarg`).
 pub fn bigint_to_f64<'a, 'turn>(read: &TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<f64> {
     if let Some(v) = word.as_small() {
         return Some(v as f64);
@@ -1876,7 +1882,8 @@ pub fn bigint_to_f64<'a, 'turn>(read: &TurnRead<'a, 'turn>, word: BrandWord<'tur
     limbs_to_f64(view.is_negative, view.raw_limbs)
 }
 
-/// Converts a `Small` or `HDR_BIG_INT` in `HeapMut` to `f64` (`None` on `> f64::MAX` overflow).
+/// Converts a `Small` or `HDR_BIG_INT` in `HeapMut` to `f64` (round-to-nearest-even;
+/// `None` when rounding overflows `f64::MAX`).
 pub fn bigint_to_f64_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Result<Option<f64>, HeapErr> {
     match read_int_in_heap(heap, raw)? {
         IntSource::Small { neg, mag } => {
@@ -2074,6 +2081,12 @@ impl OwnedBigInt {
         Self::normalized(sign == num_bigint::Sign::Minus, limbs)
     }
 
+    /// Copies the integer at `w` into a detached [`OwnedBigInt`]. Unlike the checked
+    /// in-heap views, which require the canonical nonzero-top-limb form the heap
+    /// publishers emit, detached admission normalizes any limb shape on intake — a
+    /// nonempty magnitude's most-significant zero limbs are trimmed and `-0` becomes
+    /// `0` — while a zero-limb header is rejected; both readers admit the same
+    /// integers.
     pub(crate) fn from_compare_source<'a, S: crate::compare::CompareSource<'a>>(
         src: S,
         w: RawWord,
@@ -2330,7 +2343,9 @@ mod p10_mul_tests {
                         };
                         let la = make_limbs(na, 0x9E37_79B9_7F4A_7C15);
                         let lb = make_limbs(nb, 0xBF58_476D_1CE4_E5B9);
-                        for (neg_a, neg_b) in [(false, false), (true, false), (true, true)] {
+                        for (neg_a, neg_b) in
+                            [(false, false), (false, true), (true, false), (true, true)]
+                        {
                             let wa = from_sign_and_limbs(heap, neg_a, &la);
                             let wb = from_sign_and_limbs(heap, neg_b, &lb);
                             let got = bigint_mul(heap, wa, wb).unwrap();
