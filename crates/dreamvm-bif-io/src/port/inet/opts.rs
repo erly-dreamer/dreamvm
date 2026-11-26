@@ -593,7 +593,9 @@ fn set_tail(desc: &mut Desc, old_active: ActiveMode, old_htype: i32) -> SetTail 
         if active == ActiveMode::Passive && !stream {
             desc.timer = None;
         }
-        desc.sock_select(super::SEL_READ, active.is_active());
+        if !desc.ignored {
+            desc.sock_select(super::SEL_READ, active.is_active());
+        }
     }
     if stream && active.is_active() {
         if old_active == ActiveMode::Passive {

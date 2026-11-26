@@ -76,7 +76,7 @@ impl Harness {
             .collect()
     }
 
-    fn render(&self, msg: &DetachedTerm) -> String {
+    pub(super) fn render(&self, msg: &DetachedTerm) -> String {
         match msg {
             DetachedTerm::Immediate(word) => self.word(*word, &[], &[]),
             DetachedTerm::Slab(slab) => self.word(slab.root, &slab.words, &slab.shared_bins),

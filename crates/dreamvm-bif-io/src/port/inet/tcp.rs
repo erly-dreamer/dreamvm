@@ -197,8 +197,24 @@ enum Sent {
 }
 
 impl Desc {
-    pub(super) fn tcp_ctl(&mut self, cx: &mut Ctx<'_>, cmd: u32, data: &[u8]) -> Vec<u8> {
-        match cmd {
+    #[cfg(test)]
+    pub(super) fn tcp_ctl(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        cmd: u32,
+        data: &[u8],
+    ) -> Result<Vec<u8>, u32> {
+        self.tcp_ctl_with_sendfile(cx, cmd, data, None)
+    }
+
+    pub(super) fn tcp_ctl_with_sendfile(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        cmd: u32,
+        data: &[u8],
+        pre_resolved_sendfile: Option<Option<dreamvm_resources::SendfileSource>>,
+    ) -> Result<Vec<u8>, u32> {
+        let out = match cmd {
             req::OPEN => self.open(data),
             req::CLOSE => {
                 self.tcp_close_check(cx);
@@ -211,7 +227,7 @@ impl Desc {
             req::TCP_RECV => self.recv_request(cx, data),
             req::TCP_UNRECV => {
                 if !self.is_connected() {
-                    return error("enotconn");
+                    return Ok(error("enotconn"));
                 }
                 self.input.unrecv(data);
                 if self.opts.is_active() {
@@ -220,9 +236,10 @@ impl Desc {
                 ok(&[])
             }
             req::TCP_SHUTDOWN => self.shutdown(cx, data),
-            req::TCP_SENDFILE => self.sendfile_request(cx, data),
-            _ => self.inet_ctl(cx, cmd, data),
-        }
+            req::TCP_SENDFILE => self.sendfile_request(cx, data, pre_resolved_sendfile),
+            _ => return self.inet_ctl(cx, cmd, data),
+        };
+        Ok(out)
     }
 
     fn listen(&mut self, data: &[u8]) -> Vec<u8> {
@@ -368,22 +385,17 @@ impl Desc {
                 first.deadline = self.timer.take().map(|t| t.max(soon));
                 self.accepts.push_back(first);
             }
-            let id = self.queue_accept(caller, tmo);
+            let id = self.next_id();
+            self.accepts.push_back(AsyncOp {
+                id,
+                caller,
+                deadline: deadline_after(tmo),
+                len: 0,
+            });
             cx.monitor(caller);
             self.state = STATE_MULTI_ACCEPTING;
             ok(&id.to_be_bytes())
         }
-    }
-
-    fn queue_accept(&mut self, caller: RawWord, tmo: u32) -> u16 {
-        let id = self.next_id();
-        self.accepts.push_back(AsyncOp {
-            id,
-            caller,
-            deadline: deadline_after(tmo),
-            len: 0,
-        });
-        id
     }
 
     /// Opens the port for an accepted connection, owned by and linked to `owner`
@@ -437,7 +449,7 @@ impl Desc {
             deadline: None,
             len: n,
         });
-        let delivered = if self.ignored.is_some() {
+        let delivered = if self.ignored {
             Some(0)
         } else {
             self.tcp_recv(cx)
@@ -452,9 +464,8 @@ impl Desc {
                 cx.async_error(op, cx.atoms().timeout);
             } else {
                 op.deadline = deadline_after(tmo);
-                match self.ignored.as_mut() {
-                    Some(ignored) => ignored.read = true,
-                    None => self.sock_select(SEL_READ, true),
+                if !self.ignored {
+                    self.sock_select(SEL_READ, true);
                 }
             }
         }
@@ -494,7 +505,12 @@ impl Desc {
     /// `FileHandle` either a `4`-byte native descriptor of this OS process or a
     /// `12`-byte immutable archive handle token. The port retains its own
     /// duplicate or shared slice and reports `{sendfile, S, Result}`.
-    fn sendfile_request(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
+    fn sendfile_request(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        data: &[u8],
+        pre_resolved_sendfile: Option<Option<dreamvm_resources::SendfileSource>>,
+    ) -> Vec<u8> {
         let Some(handle_len) = data.len().checked_sub(16) else {
             return error("einval");
         };
@@ -519,6 +535,11 @@ impl Desc {
                 Ok(file) => dreamvm_resources::SendfileSource::OsFd(file),
                 Err(e) => return errno_reply(e),
             }
+        } else if let Some(resolved) = pre_resolved_sendfile {
+            match resolved {
+                Some(src) => src,
+                None => return error("ebadf"),
+            }
         } else if let Some(id) = dreamvm_resources::decode_immutable_sendfile_handle(handle_bytes) {
             match cx.host.dup_sendfile_handle(id) {
                 Some(src) => src,
@@ -534,7 +555,7 @@ impl Desc {
             length,
             sent: 0,
         });
-        if self.tcp_sendfile(cx) && self.sendfile.is_some() {
+        if !self.ignored && self.tcp_sendfile(cx) && self.sendfile.is_some() {
             self.sock_select(SEL_WRITE, true);
         }
         ok(&[])
@@ -559,7 +580,7 @@ impl Desc {
         }
         match tail {
             SetTail::Recv => {
-                if self.tcp_recv(cx).is_some() && self.opts.is_active() {
+                if self.tcp_recv(cx).is_some() && self.opts.is_active() && !self.ignored {
                     self.sock_select(SEL_READ, true);
                 }
             }
@@ -631,11 +652,17 @@ impl Desc {
                 cx.async_error(op, cx.atoms().timeout);
             }
             if self.accepts.iter().any(|op| expired(op.deadline)) {
-                let (gone, kept) = std::mem::take(&mut self.accepts)
-                    .into_iter()
-                    .partition(|op| expired(op.deadline));
-                self.accepts = kept;
+                let mut gone = Vec::new();
+                self.accepts.retain(|op| {
+                    if expired(op.deadline) {
+                        gone.push(*op);
+                        false
+                    } else {
+                        true
+                    }
+                });
                 for op in gone {
+                    cx.demonitor(op.caller);
                     cx.async_error(op, cx.atoms().timeout);
                 }
                 if self.accepts.is_empty() {
@@ -656,6 +683,7 @@ impl Desc {
             self.sock_select(SEL_READ, false);
             self.state = STATE_LISTENING;
             if let Some(op) = self.op.take() {
+                cx.demonitor(op.caller);
                 cx.async_error(op, cx.atoms().timeout);
             }
         }
@@ -728,6 +756,7 @@ impl Desc {
                 } else {
                     self.accepts.pop_front();
                 }
+                cx.demonitor(op.caller);
                 match result {
                     Ok(conn) => match self.spawn_accepted(cx, conn, op.caller) {
                         Some(port) => cx.async_ok(op, Term::Word(port)),
@@ -752,7 +781,7 @@ impl Desc {
     /// failed (OTP's `-1`).
     fn tcp_recv(&mut self, cx: &mut Ctx<'_>) -> Option<usize> {
         let delivered = self.tcp_deliver(cx)?;
-        if delivered > 0 || !self.is_connected() || !self.wants_input() || self.ignored.is_some() {
+        if delivered > 0 || !self.is_connected() || !self.wants_input() || self.ignored {
             return Some(delivered);
         }
         let Some(fd) = self.socket.clone() else {
@@ -795,7 +824,7 @@ impl Desc {
     }
 
     /// Whether anyone takes delivered packets now.
-    fn wants_input(&self) -> bool {
+    pub(super) fn wants_input(&self) -> bool {
         self.opts.is_active() || self.op.is_some()
     }
 
@@ -859,9 +888,13 @@ impl Desc {
                 }
             };
             self.http_state = packet.http_state(self.http_state);
-            let parsed = packet
-                .parsed
-                .map(|value| packet_term(cx, self.input.data(), value));
+            let parsed = if self.opts.deliver_port() {
+                None
+            } else {
+                packet
+                    .parsed
+                    .map(|value| packet_term(cx, self.input.data(), value))
+            };
             self.input.consume(packet.len);
             self.stats.input(packet.len);
             self.reply_data(cx, packet.body, parsed);
@@ -961,6 +994,9 @@ impl Desc {
         self.stats.output(len + header.len());
         let mut bytes = header;
         bytes.extend_from_slice(payload);
+        // Matching OTP `inet_drv.c` (`tcp_sendv`): the high-watermark busy
+        // check applies only when output (or a sendfile) is already queued; an
+        // initial write into an empty queue enqueues without tripping busy.
         if self.output_len > 0 || self.sendfile.is_some() {
             self.enqueue(bytes);
             if self.output_len >= self.opts.high {
@@ -980,8 +1016,7 @@ impl Desc {
         if bytes.is_empty() {
             return Sent::Ok;
         }
-        if let Some(ignored) = self.ignored.as_mut() {
-            ignored.write = true;
+        if self.ignored {
             self.enqueue(bytes);
             return Sent::Ok;
         }
@@ -1215,7 +1250,7 @@ impl Desc {
         cx.tagged(cx.atom("sendfile"), vec![Term::Tuple(status)]);
     }
 
-    fn unbusy(&mut self, cx: &mut Ctx<'_>) {
+    pub(super) fn unbusy(&mut self, cx: &mut Ctx<'_>) {
         self.busy = false;
         self.state &= !F_BUSY;
         self.send_deadline = None;
@@ -1229,14 +1264,14 @@ impl Desc {
             cx.inet_reply_error(caller, cx.atoms().timeout);
         }
         if self.opts.send_timeout_close {
+            let exit_port = self.opts.is_active() && self.opts.exit_on_close();
             if self.opts.is_active() {
                 self.tcp_closed_message(cx);
-                if self.opts.exit_on_close() {
-                    cx.exit_port(cx.atoms().normal);
-                    return;
-                }
             }
             self.tcp_desc_close();
+            if exit_port {
+                cx.exit_port(cx.atoms().normal);
+            }
         }
     }
 
@@ -1357,16 +1392,22 @@ impl Desc {
 
     /// `tcp_close_check`: pending accepts, a connect or a receive get
     /// `{error, closed}`. A descriptor in any other state keeps its operation
-    /// unanswered.
+    /// unanswered while still cancelling any armed timer (`inet_drv.c:11173-11202`).
     pub(super) fn tcp_close_check(&mut self, cx: &mut Ctx<'_>) {
         let closed = cx.atoms().closed;
+        self.timer = None;
+        self.send_deadline = None;
+        if let Some(op) = self.op.as_mut() {
+            op.deadline = None;
+        }
         if self.state & F_ACC != 0 {
             self.sock_select(SEL_READ, false);
             self.state = STATE_LISTENING;
             for op in std::mem::take(&mut self.accepts) {
                 cx.async_error(op, closed);
             }
-        } else if !matches!(self.state, STATE_CONNECTING | STATE_CONNECTED) {
+            cx.demonitor_port();
+        } else if self.state != STATE_CONNECTING && self.state != STATE_CONNECTED {
             return;
         }
         if let Some(op) = self.op.take() {
@@ -1384,7 +1425,7 @@ impl Desc {
 
 /// `tcp_sendfile_aborted`: `{sendfile, S, {error, Reason}}`. As in OTP, the
 /// transfer itself stays in place until it completes or the port stops.
-fn sendfile_aborted(cx: &mut Ctx<'_>, err: Errno) {
+pub(super) fn sendfile_aborted(cx: &mut Ctx<'_>, err: Errno) {
     let reason = match err {
         Errno::CONNRESET | Errno::NOTCONN | Errno::PIPE => cx.atoms().closed,
         err => cx.errno_atom(err),
@@ -1524,7 +1565,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::port::inet::Ignored;
     use crate::port::inet::testing::{CALLER, Harness, command, connected};
 
     const OK_REPLY: &str = "Caller ! {inet_reply,Port,ok,7}";
@@ -1975,7 +2015,7 @@ mod tests {
     /// watermarks at 10 and 4 bytes.
     fn queueing() -> (Desc, OwnedFd) {
         let (mut desc, peer) = connected();
-        desc.ignored = Some(Ignored::default());
+        desc.ignored = true;
         desc.opts.high = 10;
         desc.opts.low = 4;
         (desc, peer)
@@ -2057,11 +2097,12 @@ mod tests {
         desc.opts.send_timeout_close = true;
         desc.opts.active = super::super::opts::ActiveMode::Once;
         time_out(&mut desc, &mut cx);
+        assert_eq!(desc.state, STATE_CLOSED);
+        assert!(cx.exit.as_ref().is_some_and(|exit| exit.unlink_owner));
         assert_eq!(
             harness.take_messages(&mut cx),
             [OK_REPLY, TIMEOUT_REPLY, "owner ! {tcp_closed,Port}"]
         );
-        assert!(cx.exit.as_ref().is_some_and(|exit| exit.unlink_owner));
 
         // With exit_on_close false the port stays, its socket closed.
         let mut cx = harness.ctx();
@@ -2070,7 +2111,10 @@ mod tests {
         desc.opts.active = super::super::opts::ActiveMode::Once;
         desc.opts.exit_on_close = false;
         time_out(&mut desc, &mut cx);
-        assert_eq!(harness.take_messages(&mut cx).len(), 3);
+        assert_eq!(
+            harness.take_messages(&mut cx),
+            [OK_REPLY, TIMEOUT_REPLY, "owner ! {tcp_closed,Port}"]
+        );
         assert!(cx.exit.is_none());
         assert_eq!(desc.state, STATE_CLOSED);
     }
@@ -2140,10 +2184,135 @@ mod tests {
         desc.state = STATE_CONNECTED;
         // `inet_get_address`: no NUL ends the path, so all 108 bytes are it.
         let reply = [&[REP_OK, 5, 108][..], &peer_path].concat();
-        assert_eq!(desc.tcp_ctl(&mut cx, req::PEER, &[]), reply);
-        assert_eq!(desc.tcp_ctl(&mut cx, req::GETPADDRS, &[0; 4]), reply);
+        assert_eq!(desc.tcp_ctl(&mut cx, req::PEER, &[]), Ok(reply.clone()));
+        assert_eq!(desc.tcp_ctl(&mut cx, req::GETPADDRS, &[0; 4]), Ok(reply));
         let name = [&[REP_OK, 5, listen_path.len() as u8][..], &listen_path].concat();
-        assert_eq!(desc.tcp_ctl(&mut cx, req::NAME, &[]), name);
+        assert_eq!(desc.tcp_ctl(&mut cx, req::NAME, &[]), Ok(name));
         assert!(harness.take_messages(&mut cx).is_empty());
+    }
+
+    #[test]
+    fn accept_watches_retire_on_timeout_and_close() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let dir = crate::port::inet::testing::LocalDir::new("tcp-accept-watch");
+        let listener = crate::port::inet::testing::bound_local(
+            rustix::net::SocketType::STREAM,
+            &dir.path("l"),
+        );
+        rustix::net::listen(&listener, 4).expect("listen");
+        rustix::io::ioctl_fionbio(&listener, true).expect("nonblock");
+
+        let mut desc = Desc::new(InetProto::Tcp);
+        desc.socket = Some(Arc::new(listener));
+        desc.family = Some(crate::port::inet::addr::Family::Local);
+        desc.state = STATE_LISTENING;
+
+        // First accept enters STATE_ACCEPTING and installs a watch with count 1.
+        assert_eq!(desc.accept(&mut cx, &50u32.to_be_bytes()).len(), 3);
+        {
+            let m = harness.host.monitors.lock().unwrap();
+            assert_eq!(m.by_pid[&CALLER.0][&cx.port.0], 1);
+            assert_eq!(m.by_port[&cx.port.0][&CALLER.0], 1);
+        }
+
+        // Expiring the single accept retires the watch.
+        let past = Instant::now() + Duration::from_secs(1);
+        desc.tcp_timeouts(&mut cx, past);
+        assert_eq!(
+            harness.take_messages(&mut cx),
+            ["Caller ! {inet_async,Port,0,{error,timeout}}"]
+        );
+        {
+            let m = harness.host.monitors.lock().unwrap();
+            assert!(m.by_pid.is_empty());
+            assert!(m.by_port.is_empty());
+        }
+
+        // Same caller queuing two accepts ref-counts to 2; expiring one drops to 1
+        // while preserving the watch for the caller's remaining accept.
+        let other = RawWord::pid(12, 0);
+        assert_eq!(desc.accept(&mut cx, &50u32.to_be_bytes()).len(), 3);
+        assert_eq!(desc.accept(&mut cx, &u32::MAX.to_be_bytes()).len(), 3);
+        cx.caller = other;
+        assert_eq!(desc.accept(&mut cx, &u32::MAX.to_be_bytes()).len(), 3);
+        {
+            let m = harness.host.monitors.lock().unwrap();
+            assert_eq!(m.by_pid[&CALLER.0][&cx.port.0], 2);
+            assert_eq!(m.by_pid[&other.0][&cx.port.0], 1);
+        }
+        desc.tcp_timeouts(&mut cx, Instant::now() + Duration::from_secs(1));
+        assert_eq!(desc.accepts.len(), 2);
+        {
+            let m = harness.host.monitors.lock().unwrap();
+            assert_eq!(m.by_pid[&CALLER.0][&cx.port.0], 1);
+            assert_eq!(m.by_port[&cx.port.0][&CALLER.0], 1);
+            assert_eq!(m.by_pid[&other.0][&cx.port.0], 1);
+        }
+
+        // Closing the listener notifies all remaining waiters and clears all watches.
+        desc.tcp_close_check(&mut cx);
+        let msgs = harness.take_messages(&mut cx);
+        assert_eq!(
+            msgs.iter().filter(|m| m.contains("{error,closed}")).count(),
+            2
+        );
+        let m = harness.host.monitors.lock().unwrap();
+        assert!(m.by_pid.is_empty());
+        assert!(m.by_port.is_empty());
+    }
+
+    #[test]
+    fn busy_direct_close_leaves_pending_recv_unanswered_and_cancels_timer() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, _peer) = connected();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        desc.state = STATE_CONNECTED | F_BUSY;
+        desc.busy = true;
+        desc.timer = Some(deadline);
+        desc.send_deadline = Some(deadline);
+        desc.op = Some(AsyncOp {
+            id: 42,
+            caller: CALLER,
+            deadline: Some(deadline),
+            len: 0,
+        });
+
+        desc.tcp_close_check(&mut cx);
+        assert!(desc.op.is_some());
+        assert!(
+            desc.op.unwrap().deadline.is_none(),
+            "busy direct CLOSE must cancel the pending recv deadline"
+        );
+        assert!(desc.timer.is_none());
+        assert!(desc.send_deadline.is_none());
+        assert!(desc.earliest_deadline().is_none());
+        assert!(harness.take_messages(&mut cx).is_empty());
+
+        // Reconnecting before the old deadline must not fire a stale recv timeout.
+        desc.state = STATE_CONNECTED;
+        desc.busy = false;
+        desc.tcp_timeouts(&mut cx, deadline + Duration::from_millis(1));
+        assert!(harness.take_messages(&mut cx).is_empty());
+    }
+
+    #[test]
+    fn deliver_port_http_packet_frames_and_delivers_port_data_tuple() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, _peer) = connected();
+        desc.opts.htype = PB_HTTP;
+        desc.opts.deliver_port = true;
+        desc.opts.active = super::super::opts::ActiveMode::True;
+        desc.input_cap = desc.opts.bufsz;
+        desc.input.unrecv(b"GET / HTTP/1.1\r\n");
+
+        assert_eq!(desc.tcp_deliver(&mut cx), Some(1));
+        assert!(desc.http_state, "http_state must advance to header mode");
+        assert!(desc.input.is_empty());
+        let msgs = harness.take_messages(&mut cx);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].starts_with("owner ! {Port,{data,"));
     }
 }

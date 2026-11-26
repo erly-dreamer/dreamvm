@@ -15,8 +15,13 @@ use super::{
 };
 
 impl Desc {
-    pub(super) fn udp_ctl(&mut self, cx: &mut Ctx<'_>, cmd: u32, data: &[u8]) -> Vec<u8> {
-        match cmd {
+    pub(super) fn udp_ctl(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        cmd: u32,
+        data: &[u8],
+    ) -> Result<Vec<u8>, u32> {
+        let out = match cmd {
             req::OPEN => self.open(data),
             req::CLOSE => {
                 self.close_socket();
@@ -24,8 +29,9 @@ impl Desc {
             }
             req::CONNECT => self.udp_connect(data),
             req::PACKET_RECV => self.udp_recv_request(cx, data),
-            _ => self.inet_ctl(cx, cmd, data),
-        }
+            _ => return self.inet_ctl(cx, cmd, data),
+        };
+        Ok(out)
     }
 
     /// Connect is synchronous for datagrams; empty data dissolves the association.
@@ -376,9 +382,15 @@ mod tests {
         let ours = dir.path("u");
         let source = dir.full_path(b's');
         let mut desc = Desc::new(InetProto::Udp);
-        assert_eq!(desc.udp_ctl(&mut cx, req::OPEN, &[5, 2, 0]), [REP_OK]);
+        assert_eq!(
+            desc.udp_ctl(&mut cx, req::OPEN, &[5, 2, 0]),
+            Ok(vec![REP_OK])
+        );
         let bind = [&[5, ours.len() as u8][..], &ours].concat();
-        assert_eq!(desc.udp_ctl(&mut cx, req::BIND, &bind), [REP_OK, 0, 0]);
+        assert_eq!(
+            desc.udp_ctl(&mut cx, req::BIND, &bind),
+            Ok(vec![REP_OK, 0, 0])
+        );
         let peer = bound_local(SocketType::DGRAM, &source);
         let ours = SocketAddrUnix::new(ours.as_slice()).expect("our address");
         let send = || {
@@ -387,7 +399,9 @@ mod tests {
 
         // A passive receive replies with the address as the driver encodes it.
         send();
-        let request = desc.udp_ctl(&mut cx, req::PACKET_RECV, &[0, 0, 0x03, 0xe8, 0, 0, 0, 0]);
+        let request = desc
+            .udp_ctl(&mut cx, req::PACKET_RECV, &[0, 0, 0x03, 0xe8, 0, 0, 0, 0])
+            .unwrap();
         assert_eq!(request, [REP_OK, 0, 0]);
         let head: Vec<String> = [&[5, 108][..], &source, b"hi"]
             .concat()
