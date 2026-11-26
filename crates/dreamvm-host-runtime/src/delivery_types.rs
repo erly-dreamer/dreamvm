@@ -176,6 +176,15 @@ pub enum ProcessEffectError {
     /// The timer reference was not created by this VM.
     #[error("timer {0:?} does not belong to this VM")]
     ForeignTimer(ErlRef),
+    /// The target handle belongs to a different VM instance.
+    #[error("process {pid} belongs to a different VM")]
+    ForeignProcessHandle {
+        /// The foreign process's PID.
+        pid: ErlPid,
+    },
+    /// The host could not start the timer worker thread.
+    #[error("timer worker thread failed to start: {0}")]
+    TimerWorkerSpawn(String),
     /// The timer message or exit reason could not be encoded.
     #[error("encode error: {0}")]
     Encode(#[source] CoreEncodeError),
@@ -270,6 +279,17 @@ pub enum FiberDest {
     Pid(ErlPid),
     /// Locally registered process name.
     Named(String),
+    /// VM-bound local PID carrying its owning VM's identity token so a foreign
+    /// handle is rejected instead of colliding with a local PID slot.
+    #[doc(hidden)]
+    VmPid {
+        /// Immediate local `RawWord` PID in the owning VM.
+        raw_pid: RawWord,
+        /// Canonical `erly_symbols::Pid` of the target process.
+        pid: ErlPid,
+        /// Owning VM identity token validated by the host driver.
+        vm_id: u64,
+    },
 }
 
 impl From<RawWord> for FiberDest {
@@ -705,6 +725,15 @@ pub enum FiberSendError {
         /// The pid.
         pid: ErlPid,
     },
+    /// The target handle belongs to a different VM instance.
+    #[error("process {pid} belongs to a different VM")]
+    ForeignProcessHandle {
+        /// The foreign process's PID.
+        pid: ErlPid,
+    },
+    /// The host could not start the timer worker thread.
+    #[error("timer worker thread failed to start: {0}")]
+    TimerWorkerSpawn(String),
     /// Outgoing term failed `BeamEncode`.
     #[error("encode error: {0}")]
     Encode(CoreEncodeError),
@@ -719,6 +748,12 @@ pub enum FiberCallError {
     /// Process attempted to `$gen_call` its own PID (`calling_self`).
     #[error("process attempted to gen_call itself (calling_self)")]
     CallingSelf,
+    /// The target handle belongs to a different VM instance.
+    #[error("process {pid} belongs to a different VM")]
+    ForeignProcessHandle {
+        /// The foreign process's PID.
+        pid: ErlPid,
+    },
     /// The server was gone or exited before replying: `noproc`, or its exit reason.
     #[error("server is down: {0:?}")]
     ServerDown(OwnedTerm),
@@ -738,6 +773,10 @@ impl std::fmt::Debug for FiberCallError {
         match self {
             Self::VmStopped => f.write_str("VmStopped"),
             Self::CallingSelf => f.write_str("CallingSelf"),
+            Self::ForeignProcessHandle { pid } => f
+                .debug_struct("ForeignProcessHandle")
+                .field("pid", pid)
+                .finish(),
             Self::ServerDown(reason) => f.debug_tuple("ServerDown").field(reason).finish(),
             Self::Timeout => f.write_str("Timeout"),
             Self::Encode(e) => f.debug_tuple("Encode").field(e).finish(),
@@ -923,12 +962,16 @@ fn materialize_slab_into_owner(
     slab: &DetachedTermSlab,
 ) -> Option<RawWord> {
     loop {
-        let mark = owner.young_mark();
+        let saved_top = owner.young_top;
+        let saved_vheap = owner.bin_vheap_young;
+        let saved_gc = owner.needs_gc;
         let out = owner.with_heap_mut(|h| slab.copy_into_heap(h).ok())?;
         match out {
             (Some(w), None) => return Some(w),
             (_, Some(ov)) => {
-                owner.rewind_young(mark);
+                owner.young_top = saved_top;
+                owner.bin_vheap_young = saved_vheap;
+                owner.needs_gc = saved_gc;
                 owner.grow_young(ov.words.len() + 64);
             }
             (None, None) => return None,
@@ -1020,7 +1063,7 @@ where
     let atom_alias = atoms.lookup("alias");
     let atom_signal = atoms.lookup(SIGNAL_TAG);
 
-    let mut temp = RegionOwner::with_capacity(slab.words.len().saturating_add(16).max(32), 8);
+    let mut temp = RegionOwner::with_capacity(32, 8);
     let Some(root_raw) = materialize_slab_into_owner(&mut temp, &slab) else {
         return Delivery::Foreign(wrap_owned(slab));
     };

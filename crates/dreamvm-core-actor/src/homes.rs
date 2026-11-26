@@ -21,8 +21,8 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::Wake;
 use std::time::{Duration, Instant};
 
@@ -2118,11 +2118,42 @@ pub enum ThreadOutboundEffect {
 /// A same-pid apply's result: the return value, or a caught `(Class, Reason)`.
 pub type ApplyOutcome = Result<DetachedTerm, (RawWord, DetachedTerm)>;
 
-/// What the scheduler hands its thread: mailbox messages and apply outcomes.
+/// Extracts the local monitor reference ID if `msg` is a 5-tuple
+/// `{'DOWN', LocalRef(mon_ref), _, _, _}`.
+fn extract_down_monitor_ref(msg: &DetachedTerm) -> Option<u64> {
+    let DetachedTerm::Slab(slab) = msg else {
+        return None;
+    };
+    let root = slab.root;
+    if root.tag() != TAG_TUPLE || root.ptr_space() != dreamvm_core_word::SPACE_DETACHED {
+        return None;
+    }
+    let idx = root.ptr_index();
+    let hdr = slab.words.get(idx)?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 5 {
+        return None;
+    }
+    if slab.words.get(idx + 1)?.as_atom() != Some(dreamvm_core_word::ATOM_DOWN) {
+        return None;
+    }
+    let ref_w = *slab.words.get(idx + 2)?;
+    if ref_w.tag() != TAG_BOXED || ref_w.ptr_space() != dreamvm_core_word::SPACE_DETACHED {
+        return None;
+    }
+    let ri = ref_w.ptr_index();
+    ((slab.words.get(ri)?.0 & HDR_SUBTAG_MASK) == dreamvm_core_word::HDR_LOCAL_REF)
+        .then(|| slab.words.get(ri + 1).map(|w| w.0))
+        .flatten()
+}
+
+/// What the scheduler hands its thread: mailbox messages, apply outcomes, and
+/// private monitor references retired by the thread that must be dropped at the
+/// bridge if a racing `'DOWN'` arrives before `Demonitor` runs.
 #[derive(Default)]
 struct ThreadInbox {
     messages: VecDeque<DetachedTerm>,
     apply_outcome: Option<ApplyOutcome>,
+    retired_monitors: HashSet<u64>,
 }
 
 pub struct ThreadBridge {
@@ -2151,18 +2182,79 @@ impl ThreadBridge {
     }
 
     pub fn push_to_thread(&self, msg: DetachedTerm) {
-        self.to_thread.lock().unwrap().messages.push_back(msg);
+        let mut g = self
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !g.retired_monitors.is_empty()
+            && let Some(mon_ref) = extract_down_monitor_ref(&msg)
+            && g.retired_monitors.remove(&mon_ref)
+        {
+            return;
+        }
+        g.messages.push_back(msg);
         self.to_thread_cvar.notify_one();
+    }
+
+    /// Marks `mon_ref` as retired before submitting `ProcessEffect::Demonitor`,
+    /// so any racing `'DOWN'` for `mon_ref` is dropped at the bridge or on
+    /// receive rather than reaching the thread or a same-PID BEAM apply.
+    pub fn retire_monitor(&self, mon_ref: u64) {
+        self.to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retired_monitors
+            .insert(mon_ref);
+    }
+
+    /// Reclaims `mon_ref` once the scheduler processes `ProcessEffect::Demonitor`.
+    ///
+    /// When `removed_active` is `true`, the monitor was still active and removed
+    /// before firing so no `'DOWN'` ever entered `to_thread`. When `false`, any
+    /// racing `'DOWN'` that already reached `to_thread` is removed before
+    /// discarding the retired record.
+    pub fn finish_demonitor(&self, mon_ref: u64, removed_active: bool) {
+        let mut g = self
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !g.retired_monitors.remove(&mon_ref) {
+            return;
+        }
+        if !removed_active
+            && let Some(pos) = g
+                .messages
+                .iter()
+                .position(|m| extract_down_monitor_ref(m) == Some(mon_ref))
+        {
+            g.messages.remove(pos);
+        }
+    }
+
+    /// Number of retired private monitor references still awaiting reclamation.
+    #[must_use]
+    pub fn retired_monitor_count(&self) -> usize {
+        self.to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retired_monitors
+            .len()
     }
 
     /// Completes the thread's pending [`ThreadCtx::apply_beam`].
     pub fn push_apply_outcome(&self, outcome: ApplyOutcome) {
-        self.to_thread.lock().unwrap().apply_outcome = Some(outcome);
+        self.to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply_outcome = Some(outcome);
         self.to_thread_cvar.notify_all();
     }
 
     pub fn push_from_thread(&self, eff: ThreadOutboundEffect) {
-        self.from_thread.lock().unwrap().push_back(eff);
+        self.from_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(eff);
     }
 
     /// Publishes the actor's end to a thread waiting on this bridge. The flag
@@ -2171,19 +2263,43 @@ impl ThreadBridge {
     /// the old predicate cannot miss the notification between its check and
     /// its wait.
     pub fn notify_actor_terminated(&self) {
-        let inbox = self.to_thread.lock().unwrap();
+        let inbox = self
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.actor_killed.store(true, Ordering::Release);
         drop(inbox);
         self.to_thread_cvar.notify_all();
     }
 
     pub fn drain_from_thread(&self) -> Vec<ThreadOutboundEffect> {
-        self.from_thread.lock().unwrap().drain(..).collect()
+        self.from_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect()
     }
 
-    /// Takes back the messages handed to the thread that it has not received.
+    /// Takes back the messages handed to the thread that it has not received,
+    /// dropping any retired private `'DOWN'` messages still sitting in the inbox.
     pub fn take_messages(&self) -> Vec<DetachedTerm> {
-        self.to_thread.lock().unwrap().messages.drain(..).collect()
+        let mut g = self
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if g.retired_monitors.is_empty() {
+            return g.messages.drain(..).collect();
+        }
+        let mut out = Vec::with_capacity(g.messages.len());
+        while let Some(msg) = g.messages.pop_front() {
+            if let Some(mon_ref) = extract_down_monitor_ref(&msg)
+                && g.retired_monitors.remove(&mon_ref)
+            {
+                continue;
+            }
+            out.push(msg);
+        }
+        out
     }
 }
 
@@ -2263,15 +2379,41 @@ impl ThreadCtx {
         monitor_ref
     }
 
+    /// Retires a private call monitor at the bridge and submits its
+    /// `ProcessEffect::Demonitor` to the scheduler.
+    pub fn retire_monitor(&self, target: RawWord, monitor_ref: u64) {
+        self.bridge.retire_monitor(monitor_ref);
+        self.effect(ProcessEffect::Demonitor {
+            target,
+            monitor_ref,
+        });
+    }
+
+    /// Number of retired private monitor references awaiting bridge reclamation.
+    #[must_use]
+    pub fn retired_monitor_count(&self) -> usize {
+        self.bridge.retired_monitor_count()
+    }
+
     /// Waits up to `timeout` for the next inbound message, returning `None` if
     /// the deadline expires or the actor terminates. An unrepresentable
     /// far-future `timeout` (`Instant::now().checked_add(timeout).is_none()`)
     /// waits until a message arrives or the actor terminates without panicking.
     pub fn recv_timeout(&self, timeout: Duration) -> Option<DetachedTerm> {
         let deadline = Instant::now().checked_add(timeout);
-        let mut g = self.bridge.to_thread.lock().unwrap();
+        let mut g = self
+            .bridge
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(msg) = g.messages.pop_front() {
+                if !g.retired_monitors.is_empty()
+                    && let Some(mon_ref) = extract_down_monitor_ref(&msg)
+                    && g.retired_monitors.remove(&mon_ref)
+                {
+                    continue;
+                }
                 return Some(msg);
             }
             if self.bridge.actor_killed.load(Ordering::Acquire) {
@@ -2283,9 +2425,17 @@ impl ThreadCtx {
                     if rem.is_zero() {
                         return None;
                     }
-                    self.bridge.to_thread_cvar.wait_timeout(g, rem).unwrap().0
+                    self.bridge
+                        .to_thread_cvar
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
                 }
-                None => self.bridge.to_thread_cvar.wait(g).unwrap(),
+                None => self
+                    .bridge
+                    .to_thread_cvar
+                    .wait(g)
+                    .unwrap_or_else(PoisonError::into_inner),
             };
         }
     }

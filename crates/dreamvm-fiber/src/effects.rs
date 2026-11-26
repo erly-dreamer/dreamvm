@@ -68,6 +68,15 @@ pub enum ProcessEffectError {
     /// The timer reference was not created by this VM.
     #[error("timer {0:?} does not belong to this VM")]
     ForeignTimer(Ref),
+    /// The target handle belongs to a different VM instance.
+    #[error("process {pid} belongs to a different VM")]
+    ForeignProcessHandle {
+        /// The foreign process's PID.
+        pid: Pid,
+    },
+    /// The host could not start the timer worker thread.
+    #[error("timer worker thread failed to start: {0}")]
+    TimerWorkerSpawn(String),
     /// The timer message or exit reason could not be encoded.
     #[error("encode error: {0}")]
     Encode(#[source] CoreEncodeError),

@@ -386,3 +386,57 @@ fn every_host_process_home_and_eval_runner_answers_descriptive_initial_call() {
     let _ = Delivery::Info(());
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn eval_bounded_charges_autoload_on_load_against_budget() {
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let erlc = otp.executable("erlc").expect("pinned erlc");
+    let apps = tempfile::tempdir().expect("tempdir for autoload app");
+    let ebin = apps.path().join("heavy_onload-0/ebin");
+    std::fs::create_dir_all(&ebin).expect("create ebin");
+    let erl_path = ebin.join("heavy_onload_probe.erl");
+    std::fs::write(
+        &erl_path,
+        "-module(heavy_onload_probe).\n\
+         -on_load(init/0).\n\
+         -export([val/0]).\n\
+         init() ->\n\
+             burn(5000),\n\
+             ok.\n\
+         burn(0) -> ok;\n\
+         burn(N) -> burn(N - 1).\n\
+         val() -> 42.\n",
+    )
+    .expect("write erl source");
+    let compile = std::process::Command::new(&erlc)
+        .arg("-o")
+        .arg(&ebin)
+        .arg(&erl_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run erlc");
+    assert!(
+        compile.status.success(),
+        "erlc failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(apps.path()),
+    )
+    .expect("VM boots");
+    let budget = EntryBudget {
+        max_reductions: 100,
+        max_idle: Duration::from_secs(1),
+    };
+    let res: Result<i64, BoundedEvalError> =
+        vm.node()
+            .eval_bounded_blocking("heavy_onload_probe", "val", &[] as &[i64], budget);
+    assert!(
+        matches!(res, Err(BoundedEvalError::ReductionLimit { used }) if used > 100),
+        "autoloading a 5000-call -on_load module under a 100-reduction budget must report ReductionLimit, got {res:?}"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

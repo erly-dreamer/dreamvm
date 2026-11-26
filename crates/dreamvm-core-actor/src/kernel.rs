@@ -6075,10 +6075,15 @@ pub fn fold_signal_into_actor(
             }
             // OTP converts an incoming `MONITOR_DOWN` signal into a mailbox message only
             // while its origin monitor is still registered on the observer
-            // (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c). BEAM processes
-            // register every outbound monitor in `outbound_monitors`, so checking ownership
-            // here drops late/duplicate DOWNs even if `flushed_monitors` evicted older keys.
-            if actor.hot.home_tag == crate::HomeTag::Beam && !owned {
+            // (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c). BEAM and ThreadHome
+            // processes register every outbound monitor in `outbound_monitors`, so checking
+            // ownership here drops late/duplicate DOWNs even if `flushed_monitors` evicted
+            // older keys.
+            if matches!(
+                actor.hot.home_tag,
+                crate::HomeTag::Beam | crate::HomeTag::RustThread
+            ) && !owned
+            {
                 return SignalFoldResult::KeepRunning { woke: false };
             }
             let reason_word = reason.materialize_into(&mut actor.exec.heap);

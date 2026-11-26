@@ -1004,7 +1004,21 @@ fn drive_home_turn(
                         events.push(LocalTurnEvent::AliasSend { alias_ref, payload });
                     }
                     ThreadOutboundEffect::Effect(effect) => {
+                        let demonitor_ref = match effect {
+                            ProcessEffect::Demonitor { monitor_ref, .. } => Some(monitor_ref),
+                            _ => None,
+                        };
+                        let had_outbound = demonitor_ref.is_some_and(|mon_ref| {
+                            actor.exec.cold_suspended.as_ref().is_some_and(|cold| {
+                                cold.outbound_monitors
+                                    .iter()
+                                    .any(|m| m.monitor_ref == mon_ref)
+                            })
+                        });
                         effect.record(&mut actor.exec.links, &mut actor.exec.cold_suspended);
+                        if let Some(mon_ref) = demonitor_ref {
+                            th.bridge.finish_demonitor(mon_ref, had_outbound);
+                        }
                         events.push(LocalTurnEvent::Effect(effect));
                     }
                     // This pool runs no BEAM code, so nothing can be applied, and

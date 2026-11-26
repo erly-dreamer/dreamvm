@@ -3,7 +3,7 @@
 %% `start_native_child/6` and `halt_vm/1`, are native BIFs that
 %% `native_children` registers.
 -module('__dreamvm_host').
--export([set_trap_exit/1, raise_exit/1, stop_service/5]).
+-export([set_trap_exit/1, raise_exit/1, stop_service/5, apply_caught/3, ensure_exported/3]).
 
 -include_lib("kernel/include/logger.hrl").
 
@@ -14,6 +14,52 @@ set_trap_exit(Enabled) ->
 %% Exits the calling process with `Reason`.
 raise_exit(Reason) ->
     exit(Reason).
+
+%% Resolves whether `Mod:Fun/Arity` exists as a built-in or exported function,
+%% autoloading `Mod` via `code:ensure_loaded/1` when needed. Arities beyond
+%% BEAM's 255-argument function limit pass through to dispatch so `apply/3`
+%% surfaces `error:system_limit` or `error:undef` directly.
+ensure_exported(_Mod, _Fun, Arity) when is_integer(Arity), Arity > 255 ->
+    true;
+ensure_exported(Mod, Fun, Arity) ->
+    erlang:is_builtin(Mod, Fun, Arity)
+        orelse erlang:function_exported(Mod, Fun, Arity)
+        orelse erlang:function_exported(Mod, '$handle_undefined_function', 2)
+        orelse ((try code:ensure_loaded(Mod) =:= {module, Mod}
+                 catch _:_ -> false end)
+                andalso (erlang:function_exported(Mod, Fun, Arity)
+                         orelse erlang:function_exported(Mod, '$handle_undefined_function', 2))).
+
+%% Runs `erlang:apply(Mod, Fun, Args)` inside the caller's process,
+%% distinguishing initial target resolution failure (`{undef_target}`) from an
+%% in-body `error:undef` (including autoloaded modules that delete themselves
+%% before raising `undef`). Arities beyond 255 dispatch directly into
+%% `erlang:apply/3` so `error:system_limit` is preserved.
+apply_caught(Mod, Fun, Args) ->
+    Arity = length(Args),
+    case Arity > 255 of
+        true ->
+            try
+                {ok, erlang:apply(Mod, Fun, Args)}
+            catch
+                Class:Reason ->
+                    {caught, Class, Reason}
+            end;
+        false ->
+            DefaultHandler =
+                element(2, erlang:process_info(self(), error_handler)) =:= error_handler,
+            case DefaultHandler andalso not ensure_exported(Mod, Fun, Arity) of
+                true ->
+                    {undef_target};
+                false ->
+                    try
+                        {ok, erlang:apply(Mod, Fun, Args)}
+                    catch
+                        Class:Reason ->
+                            {caught, Class, Reason}
+                    end
+            end
+    end.
 
 %% Ends a Rust service that stopped with `Reason` as `gen_server:terminate/10`
 %% ends a gen_server once its `terminate` callback has run: unless `Reason` is

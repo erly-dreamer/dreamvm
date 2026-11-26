@@ -46,6 +46,17 @@ pub enum FiberDest {
     Pid(ErlPid),
     /// Locally registered process name.
     Named(String),
+    /// VM-bound local PID carrying its owning VM's identity token so a foreign
+    /// handle is rejected instead of colliding with a local PID slot.
+    #[doc(hidden)]
+    VmPid {
+        /// Immediate local `RawWord` PID in the owning VM.
+        raw_pid: RawWord,
+        /// Canonical `erly_symbols::Pid` of the target process.
+        pid: ErlPid,
+        /// Owning VM identity token validated by the host driver.
+        vm_id: u64,
+    },
 }
 
 impl From<RawWord> for FiberDest {
@@ -527,6 +538,15 @@ pub enum FiberSendError {
         /// The pid.
         pid: ErlPid,
     },
+    /// The target handle belongs to a different VM instance.
+    #[error("process {pid} belongs to a different VM")]
+    ForeignProcessHandle {
+        /// The foreign process's PID.
+        pid: ErlPid,
+    },
+    /// The host could not start the timer worker thread.
+    #[error("timer worker thread failed to start: {0}")]
+    TimerWorkerSpawn(String),
     /// Outgoing term failed `BeamEncode`.
     #[error("encode error: {0}")]
     Encode(CoreEncodeError),
@@ -547,6 +567,12 @@ pub enum FiberCallError {
     /// Fiber attempted to `$gen_call` its own PID (`calling_self`).
     #[error("process attempted to gen_call itself (calling_self)")]
     CallingSelf,
+    /// The target handle belongs to a different VM instance.
+    #[error("process {pid} belongs to a different VM")]
+    ForeignProcessHandle {
+        /// The foreign process's PID.
+        pid: ErlPid,
+    },
     /// The server was gone or exited before replying: `noproc`, or its exit reason.
     #[error("server is down: {0:?}")]
     ServerDown(OwnedTerm),
@@ -566,6 +592,10 @@ impl std::fmt::Debug for FiberCallError {
         match self {
             Self::VmStopped => f.write_str("VmStopped"),
             Self::CallingSelf => f.write_str("CallingSelf"),
+            Self::ForeignProcessHandle { pid } => f
+                .debug_struct("ForeignProcessHandle")
+                .field("pid", pid)
+                .finish(),
             Self::ServerDown(reason) => f.debug_tuple("ServerDown").field(reason).finish(),
             Self::Timeout => f.write_str("Timeout"),
             Self::Encode(e) => f.debug_tuple("Encode").field(e).finish(),
@@ -1925,7 +1955,17 @@ impl<'y> Fiber<'y> {
         let payload = self.encode_slab(msg).map_err(ProcessEffectError::Encode)?;
         timers
             .arm_timer(dest, delay, payload, wrap_timeout_tuple)
-            .map_err(|_| ProcessEffectError::VmStopped)
+            .map_err(|err| match err {
+                FiberSendError::VmStopped | FiberSendError::NoProc => ProcessEffectError::VmStopped,
+                FiberSendError::RemoteUnsupported { pid } => {
+                    ProcessEffectError::RemoteUnsupported { pid }
+                }
+                FiberSendError::ForeignProcessHandle { pid } => {
+                    ProcessEffectError::ForeignProcessHandle { pid }
+                }
+                FiberSendError::TimerWorkerSpawn(msg) => ProcessEffectError::TimerWorkerSpawn(msg),
+                FiberSendError::Encode(err) => ProcessEffectError::Encode(err),
+            })
     }
 
     /// The VM's timers, when `timer` is one of them.

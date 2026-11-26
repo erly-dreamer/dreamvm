@@ -3157,21 +3157,30 @@ fn reply_message(heap: &mut RegionOwner, tag: RawWord, reply: RawWord) -> Detach
 impl<S: TypedGenServer> TypedGenServerHome<S> {
     /// Arms the receive timeout: its tick arrives after `after` unless a
     /// message comes first and cancels it.
-    fn arm_timeout(&mut self, after: Duration) {
+    fn arm_timeout(&mut self, after: Duration) -> Result<(), String> {
         self.timeout_after = Some(after);
         self.timeout_generation = self.timeout_generation.wrapping_add(1).max(1);
         let inner = &self.node.core.inner;
-        if let Ok(tick) = dreamvm_nif::core_codec::encode_to_detached_slab(
-            &(Atom::known(TYPED_TIMEOUT_TICK), self.timeout_generation),
+        let tick_term = (Atom::known(TYPED_TIMEOUT_TICK), self.timeout_generation);
+        let tick = dreamvm_nif::core_codec::encode_to_detached_slab(
+            &tick_term,
             Arc::clone(&inner.atoms),
             None,
+        )
+        .map_err(|err| err.to_string())?;
+        match inner.timers.arm_for_host(
+            crate::fiber_types::FiberDest::RawPid(self.raw_pid),
+            after,
+            tick,
+            false,
         ) {
-            let _ = inner.timers.arm_for_host(
-                crate::fiber_types::FiberDest::RawPid(self.raw_pid),
-                after,
-                tick,
-                false,
-            );
+            Ok(_) => Ok(()),
+            Err(crate::core_host::homes::HostTimerError::Stopped)
+                if inner.stopped.load(Ordering::Acquire) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
         }
     }
 
@@ -3204,8 +3213,12 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                     let _ = from.reply_detached_in_turn(self.raw_pid, reply_det, &mut self.sent);
                     if !self.suspended
                         && let Some(after) = self.timeout_after
+                        && let Err(msg) = self.arm_timeout(after)
                     {
-                        self.arm_timeout(after);
+                        return self.sys_terminate(&EtfTerm::Tuple(vec![
+                            atom("timer_worker_spawn"),
+                            EtfTerm::Binary(msg.into_bytes()),
+                        ]));
                     }
                     return ServiceTurnStep::YieldMore;
                 }
@@ -3239,8 +3252,12 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         // `system_continue` re-enters the loop with the same timeout.
         if !self.suspended
             && let Some(after) = self.timeout_after
+            && let Err(msg) = self.arm_timeout(after)
         {
-            self.arm_timeout(after);
+            return self.sys_terminate(&EtfTerm::Tuple(vec![
+                atom("timer_worker_spawn"),
+                EtfTerm::Binary(msg.into_bytes()),
+            ]));
         }
         ServiceTurnStep::YieldMore
     }
@@ -3816,6 +3833,21 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                     }
                 }
             };
+        let stop_reason_opt = match stop_reason_opt {
+            Some(reason) => Some(reason),
+            None => match arm_timeout {
+                Some(after) => match self.arm_timeout(after) {
+                    Ok(()) => None,
+                    Err(msg) => Some(
+                        OwnedTerm::encode(&(Atom::known("timer_worker_spawn"), msg))
+                            .unwrap_or_else(|_| {
+                                OwnedTerm::from_atom(Atom::known("timer_worker_spawn"))
+                            }),
+                    ),
+                },
+                None => None,
+            },
+        };
         if let Some(reason) = stop_reason_opt {
             let mut ctx = ServiceContext {
                 raw_pid: self_pid,
@@ -3864,9 +3896,6 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         } else {
             send_reply(&mut self.sent, reply_out);
             self.park(service, hibernate);
-            if let Some(after) = arm_timeout {
-                self.arm_timeout(after);
-            }
             ServiceTurnStep::YieldMore
         }
     }
@@ -7159,13 +7188,21 @@ impl From<ProcessHandle> for CoreDest {
 
 impl From<&ProcessHandle> for Dest {
     fn from(h: &ProcessHandle) -> Self {
-        Self::RawPid(h.core.raw_pid())
+        Self::VmPid {
+            raw_pid: h.core.raw_pid(),
+            pid: h.core.pid(),
+            vm_id: h.node.core.inner.vm_id,
+        }
     }
 }
 
 impl From<ProcessHandle> for Dest {
     fn from(h: ProcessHandle) -> Self {
-        Self::RawPid(h.core.raw_pid())
+        Self::VmPid {
+            raw_pid: h.core.raw_pid(),
+            pid: h.core.pid(),
+            vm_id: h.node.core.inner.vm_id,
+        }
     }
 }
 
@@ -10726,13 +10763,23 @@ impl Vm {
         }
         self._child_cleanup.take();
         if let Some(status) = self.node.core.inner.halted() {
-            drop(self.core.take());
+            if let Some(core) = self.core.take() {
+                if graceful {
+                    let _ = core.stop();
+                } else {
+                    drop(core);
+                }
+            } else if graceful {
+                let _ = self.node.core.inner.shutdown(None, true);
+            }
             return ShutdownOutcome::Halted { status };
         }
         if let Some(core) = self.core.take() {
             if graceful {
                 let out = core.stop();
-                if sup_timed_out {
+                if let Some(status) = self.node.core.inner.halted() {
+                    ShutdownOutcome::Halted { status }
+                } else if sup_timed_out {
                     ShutdownOutcome::TimedOut
                 } else {
                     out

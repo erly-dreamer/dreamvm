@@ -352,3 +352,401 @@ fn fiber_and_eval_attribute_body_undef_after_self_delete_as_caught() {
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
+    use dreamvm_host_runtime::{BoundedEvalError, EntryBudget, FiberApplyError, ProcessSpec};
+    use dreamvm_nif::imports::{
+        BeamImportRegistration, FiberImportHost, FiberProcessImportHost, ImportArgPack, ImportError,
+    };
+    use std::sync::mpsc;
+
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let erlc = otp.executable("erlc").expect("pinned erlc");
+    let apps = tempfile::tempdir().expect("tempdir for autoload ebin");
+    let ebin = apps.path().join("autoload_self_del-0/ebin");
+    std::fs::create_dir_all(&ebin).expect("create ebin");
+
+    let stage_mod = |mod_name: &str| {
+        let erl_path = ebin.join(format!("{mod_name}.erl"));
+        std::fs::write(
+            &erl_path,
+            format!(
+                "-module({mod_name}).\n\
+                 -export([call/0]).\n\
+                 call() ->\n\
+                     erlang:delete_module(?MODULE),\n\
+                     erlang:error(undef).\n"
+            ),
+        )
+        .expect("write erl source");
+        let compile = std::process::Command::new(&erlc)
+            .arg("-o")
+            .arg(&ebin)
+            .arg(&erl_path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run erlc");
+        assert!(
+            compile.status.success(),
+            "erlc failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+    };
+
+    stage_mod("auto_sd_eval");
+    stage_mod("auto_sd_bounded");
+    stage_mod("auto_sd_fiber_eval");
+    stage_mod("auto_sd_fiber_apply");
+    stage_mod("auto_sd_imp_eval");
+    stage_mod("auto_sd_imp_proc");
+
+    // Stage only on the library code path (NEVER preloaded via with_beam_bytes).
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(apps.path()),
+    )
+    .expect("VM boots");
+    let node = vm.node();
+
+    // 1. Direct host eval on first-call autoloaded self-deleting module.
+    let eval_res = node.eval_blocking::<OwnedTerm, OwnedTerm>("auto_sd_eval", "call", &[], TIMEOUT);
+    assert!(
+        matches!(&eval_res, Err(EvalError::Raised { class, reason })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
+        "autoloaded self-deleting node eval must surface Raised error:undef, got {eval_res:?}"
+    );
+
+    // 2. Bounded host eval on first-call autoloaded self-deleting module.
+    let bounded_res = node.eval_bounded_blocking::<OwnedTerm, OwnedTerm>(
+        "auto_sd_bounded",
+        "call",
+        &[],
+        EntryBudget {
+            max_reductions: 100_000,
+            max_idle: TIMEOUT,
+        },
+    );
+    assert!(
+        matches!(&bounded_res, Err(BoundedEvalError::Eval(EvalError::Raised { class, reason }))
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
+        "autoloaded self-deleting bounded eval must surface Raised error:undef, got {bounded_res:?}"
+    );
+
+    // 3. Direct built-in `erlang:error(undef)` must also remain Raised, never Undef.
+    let direct_bif = node.eval_blocking::<_, OwnedTerm>(
+        "erlang",
+        "error",
+        &[OwnedTerm::from_atom(atom("undef"))],
+        TIMEOUT,
+    );
+    assert!(
+        matches!(&direct_bif, Err(EvalError::Raised { class, reason })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
+        "erlang:error(undef) must stay Raised, got {direct_bif:?}"
+    );
+
+    static IMP_EVAL_REG: BeamImportRegistration = BeamImportRegistration {
+        module: "auto_sd_imp_eval",
+        function: "call",
+        arity: 0,
+    };
+    static IMP_PROC_REG: BeamImportRegistration = BeamImportRegistration {
+        module: "auto_sd_imp_proc",
+        function: "call",
+        arity: 0,
+    };
+
+    // 4. All Fiber apply/eval/import paths on first-call autoloaded self-deleting modules.
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let f_eval = fiber.eval::<OwnedTerm, OwnedTerm>("auto_sd_fiber_eval", "call", &[], TIMEOUT);
+        let f_apply =
+            fiber.apply_caught::<OwnedTerm, OwnedTerm>("auto_sd_fiber_apply", "call", &[]);
+        let f_imp_eval = fiber.invoke_import_fiber(&IMP_EVAL_REG, ImportArgPack::empty(), TIMEOUT);
+        let f_imp_proc = fiber.invoke_process_import(&IMP_PROC_REG, ImportArgPack::empty());
+        let f_direct_bif = fiber.apply_caught::<_, OwnedTerm>(
+            "erlang",
+            "error",
+            &[OwnedTerm::from_atom(atom("undef"))],
+        );
+        let _ = tx.send((f_eval, f_apply, f_imp_eval, f_imp_proc, f_direct_bif));
+        Ok(())
+    }))
+    .expect("fiber starts");
+
+    let (f_eval, f_apply, f_imp_eval, f_imp_proc, f_direct_bif) =
+        rx.recv_timeout(TIMEOUT).expect("fiber reports");
+    assert!(
+        matches!(&f_eval, Err(FiberApplyError::Caught { class, reason })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
+        "autoloaded self-deleting fiber.eval must surface Caught error:undef, got {f_eval:?}"
+    );
+    assert!(
+        matches!(&f_apply, Err(FiberApplyError::Caught { class, reason })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
+        "autoloaded self-deleting fiber.apply_caught must surface Caught error:undef, got {f_apply:?}"
+    );
+    assert!(
+        matches!(&f_imp_eval, Err(ImportError::Raised(ex))
+            if ex.class.as_str() == "error" && ex.reason.as_atom() == Some(atom("undef"))),
+        "autoloaded self-deleting invoke_import_fiber must surface Raised, got {f_imp_eval:?}"
+    );
+    assert!(
+        matches!(&f_imp_proc, Err(ImportError::Raised(ex))
+            if ex.class.as_str() == "error" && ex.reason.as_atom() == Some(atom("undef"))),
+        "autoloaded self-deleting invoke_process_import must surface Raised, got {f_imp_proc:?}"
+    );
+    assert!(
+        matches!(&f_direct_bif, Err(FiberApplyError::Caught { class, reason })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
+        "fiber.apply_caught(erlang, error, [undef]) must stay Caught, got {f_direct_bif:?}"
+    );
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
+    use dreamvm_host_runtime::{BoundedEvalError, EntryBudget, FiberApplyError, ProcessSpec};
+    use dreamvm_nif::imports::{
+        BeamImportRegistration, FiberImportHost, FiberProcessImportHost, ImportArgPack, ImportError,
+    };
+    use std::sync::mpsc;
+
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let erlc = otp.executable("erlc").expect("pinned erlc");
+    let src_dir = tempfile::tempdir().expect("tempdir for erl source");
+    let erl_path = src_dir.path().join("spoofed_undef_probe.erl");
+    std::fs::write(
+        &erl_path,
+        "-module(spoofed_undef_probe).\n\
+         -export([f/0, set_bt_depth/1]).\n\
+         f() ->\n\
+             erlang:raise(error, undef, [{?MODULE, f, [], []}]).\n\
+         set_bt_depth(N) ->\n\
+             erlang:system_flag(backtrace_depth, N).\n",
+    )
+    .expect("write erl source");
+    let compile = std::process::Command::new(&erlc)
+        .arg("-o")
+        .arg(src_dir.path())
+        .arg(&erl_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run erlc");
+    assert!(
+        compile.status.success(),
+        "erlc failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let beam_bytes =
+        std::fs::read(src_dir.path().join("spoofed_undef_probe.beam")).expect("read beam");
+
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(beam_bytes),
+    )
+    .expect("VM boots");
+    let node = vm.node();
+
+    // 1. Spoofed `erlang:raise(error, undef, [{?MODULE, f, [], []}])` from an
+    //    existing exported function must always classify as Raised/Caught, never Undef.
+    let eval_spoof =
+        node.eval_blocking::<OwnedTerm, OwnedTerm>("spoofed_undef_probe", "f", &[], TIMEOUT);
+    assert!(
+        matches!(&eval_spoof, Err(EvalError::Raised { class, reason })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
+        "spoofed undef stacktrace in eval_blocking must stay Raised, got {eval_spoof:?}"
+    );
+    let bounded_spoof = node.eval_bounded_blocking::<OwnedTerm, OwnedTerm>(
+        "spoofed_undef_probe",
+        "f",
+        &[],
+        EntryBudget {
+            max_reductions: 100_000,
+            max_idle: TIMEOUT,
+        },
+    );
+    assert!(
+        matches!(&bounded_spoof, Err(BoundedEvalError::Eval(EvalError::Raised { class, reason }))
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
+        "spoofed undef stacktrace in eval_bounded_blocking must stay Raised, got {bounded_spoof:?}"
+    );
+
+    // 2. Clamp `backtrace_depth` to 1 and verify missing targets still classify as Undef.
+    let _prev: i64 = node
+        .eval_blocking(
+            "spoofed_undef_probe",
+            "set_bt_depth",
+            &[OwnedTerm::from_i64(1)],
+            TIMEOUT,
+        )
+        .expect("set backtrace_depth = 1");
+
+    let eval_missing = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+        "dream_missing_bt1_mod",
+        "missing",
+        &[],
+        TIMEOUT,
+    );
+    assert!(
+        matches!(&eval_missing, Err(EvalError::Undef { module, function, arity: 0 })
+            if module == "dream_missing_bt1_mod" && function == "missing"),
+        "missing target with backtrace_depth = 1 in eval_blocking must report Undef, got {eval_missing:?}"
+    );
+    let bounded_missing = node.eval_bounded_blocking::<OwnedTerm, OwnedTerm>(
+        "dream_missing_bt1_mod",
+        "missing",
+        &[],
+        EntryBudget {
+            max_reductions: 100_000,
+            max_idle: TIMEOUT,
+        },
+    );
+    assert!(
+        matches!(&bounded_missing, Err(BoundedEvalError::Eval(EvalError::Undef { module, function, arity: 0 }))
+            if module == "dream_missing_bt1_mod" && function == "missing"),
+        "missing target with backtrace_depth = 1 in eval_bounded_blocking must report Undef, got {bounded_missing:?}"
+    );
+
+    static SPOOF_REG: BeamImportRegistration = BeamImportRegistration {
+        module: "spoofed_undef_probe",
+        function: "f",
+        arity: 0,
+    };
+    static MISSING_BT1_REG: BeamImportRegistration = BeamImportRegistration {
+        module: "dream_missing_bt1_mod",
+        function: "missing",
+        arity: 0,
+    };
+
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let f_eval_spoof =
+            fiber.eval::<OwnedTerm, OwnedTerm>("spoofed_undef_probe", "f", &[], TIMEOUT);
+        let f_apply_spoof =
+            fiber.apply_caught::<OwnedTerm, OwnedTerm>("spoofed_undef_probe", "f", &[]);
+        let f_imp_eval_spoof =
+            fiber.invoke_import_fiber(&SPOOF_REG, ImportArgPack::empty(), TIMEOUT);
+        let f_imp_proc_spoof = fiber.invoke_process_import(&SPOOF_REG, ImportArgPack::empty());
+        let f_eval_missing =
+            fiber.eval::<OwnedTerm, OwnedTerm>("dream_missing_bt1_mod", "missing", &[], TIMEOUT);
+        let f_apply_missing =
+            fiber.apply_caught::<OwnedTerm, OwnedTerm>("dream_missing_bt1_mod", "missing", &[]);
+        let f_imp_eval_missing =
+            fiber.invoke_import_fiber(&MISSING_BT1_REG, ImportArgPack::empty(), TIMEOUT);
+        let f_imp_proc_missing =
+            fiber.invoke_process_import(&MISSING_BT1_REG, ImportArgPack::empty());
+        let _ = tx.send((
+            f_eval_spoof,
+            f_apply_spoof,
+            f_imp_eval_spoof,
+            f_imp_proc_spoof,
+            f_eval_missing,
+            f_apply_missing,
+            f_imp_eval_missing,
+            f_imp_proc_missing,
+        ));
+        Ok(())
+    }))
+    .expect("fiber starts");
+
+    let (
+        f_eval_spoof,
+        f_apply_spoof,
+        f_imp_eval_spoof,
+        f_imp_proc_spoof,
+        f_eval_missing,
+        f_apply_missing,
+        f_imp_eval_missing,
+        f_imp_proc_missing,
+    ) = rx.recv_timeout(TIMEOUT).expect("fiber reports");
+
+    assert!(
+        matches!(&f_eval_spoof, Err(FiberApplyError::Caught { class, reason })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
+        "spoofed undef in fiber.eval must stay Caught, got {f_eval_spoof:?}"
+    );
+    assert!(
+        matches!(&f_apply_spoof, Err(FiberApplyError::Caught { class, reason })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
+        "spoofed undef in fiber.apply_caught must stay Caught, got {f_apply_spoof:?}"
+    );
+    assert!(
+        matches!(&f_imp_eval_spoof, Err(ImportError::Raised(ex))
+            if ex.class.as_str() == "error" && ex.reason.as_atom() == Some(atom("undef"))),
+        "spoofed undef in invoke_import_fiber must stay Raised, got {f_imp_eval_spoof:?}"
+    );
+    assert!(
+        matches!(&f_imp_proc_spoof, Err(ImportError::Raised(ex))
+            if ex.class.as_str() == "error" && ex.reason.as_atom() == Some(atom("undef"))),
+        "spoofed undef in invoke_process_import must stay Raised, got {f_imp_proc_spoof:?}"
+    );
+    assert!(
+        matches!(&f_eval_missing, Err(FiberApplyError::Undef { module, function, arity: 0 })
+            if module == "dream_missing_bt1_mod" && function == "missing"),
+        "missing target with backtrace_depth = 1 in fiber.eval must report Undef, got {f_eval_missing:?}"
+    );
+    assert!(
+        matches!(&f_apply_missing, Err(FiberApplyError::Undef { module, function, arity: 0 })
+            if module == "dream_missing_bt1_mod" && function == "missing"),
+        "missing target with backtrace_depth = 1 in fiber.apply_caught must report Undef, got {f_apply_missing:?}"
+    );
+    assert!(
+        matches!(&f_imp_eval_missing, Err(ImportError::Undef { module, function, arity: 0 })
+            if module == "dream_missing_bt1_mod" && function == "missing"),
+        "missing target with backtrace_depth = 1 in invoke_import_fiber must report Undef, got {f_imp_eval_missing:?}"
+    );
+    assert!(
+        matches!(&f_imp_proc_missing, Err(ImportError::Undef { module, function, arity: 0 })
+            if module == "dream_missing_bt1_mod" && function == "missing"),
+        "missing target with backtrace_depth = 1 in invoke_process_import must report Undef, got {f_imp_proc_missing:?}"
+    );
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn over_arity_fiber_apply_caught_and_eval_preserve_system_limit() {
+    use dreamvm_host_runtime::{FiberApplyError, ProcessSpec};
+    use std::sync::mpsc;
+
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let vm =
+        Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib"))).expect("VM boots");
+    let node = vm.node();
+    let long_args = vec![0_i64; 1024];
+
+    let node_res = node.eval_blocking::<i64, OwnedTerm>("erlang", "abs", &long_args, TIMEOUT);
+    assert!(
+        matches!(&node_res, Err(EvalError::Raised { class, reason })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("system_limit"))),
+        "1024-arg eval_blocking must report error:system_limit, got {node_res:?}"
+    );
+
+    let (tx, rx) = mpsc::channel();
+    let fiber_args = long_args.clone();
+    node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let caught = fiber.apply_caught::<i64, OwnedTerm>("erlang", "abs", &fiber_args);
+        let evaled = fiber.eval::<i64, OwnedTerm>("erlang", "abs", &fiber_args, TIMEOUT);
+        let _ = tx.send((caught, evaled));
+        Ok(())
+    }))
+    .expect("fiber starts");
+
+    let (caught, evaled) = rx.recv_timeout(TIMEOUT).expect("fiber reports");
+    assert!(
+        matches!(&caught, Err(FiberApplyError::Caught { class, reason })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("system_limit"))),
+        "1024-arg fiber.apply_caught must report Caught(error, system_limit), got {caught:?}"
+    );
+    assert!(
+        matches!(&evaled, Err(FiberApplyError::Caught { class, reason })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("system_limit"))),
+        "1024-arg fiber.eval must report Caught(error, system_limit), got {evaled:?}"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

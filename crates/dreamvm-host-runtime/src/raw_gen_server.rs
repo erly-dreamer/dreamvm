@@ -586,6 +586,20 @@ impl Context<'_> {
                 }
                 FiberDest::RawPid(handle.raw_pid())
             }
+            CoreDest::VmPid {
+                vm_id,
+                raw_pid,
+                pid,
+            } => {
+                if vm_id != inner.vm_id {
+                    return Err(EffectError::RemoteUnsupported);
+                }
+                FiberDest::VmPid {
+                    raw_pid,
+                    pid,
+                    vm_id,
+                }
+            }
             CoreDest::RawPid(raw) => FiberDest::RawPid(raw),
         };
         let payload = term_to_slab(&inner, message)?;
@@ -599,6 +613,9 @@ impl Context<'_> {
             )
             .map_err(|err| match err {
                 crate::core_host::homes::HostTimerError::Stopped => EffectError::VmStopped,
+                crate::core_host::homes::HostTimerError::ForeignHandle(_) => {
+                    EffectError::RemoteUnsupported
+                }
                 crate::core_host::homes::HostTimerError::WorkerSpawn(io) => {
                     EffectError::TimerWorkerSpawn(io.to_string())
                 }
@@ -997,8 +1014,13 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         if home.init_continue.is_some() {
             // OTP runs the continue before any message; wake the process for it.
             home.send_internal(&EtfTerm::Atom(Atom::known(CONTINUE_TICK)));
-        } else if let Timeout::After { after_ms } = init_timeout {
-            home.arm_timeout(after_ms);
+        } else if let Timeout::After { after_ms } = init_timeout
+            && let Err(msg) = home.arm_timeout(after_ms)
+        {
+            let reason = Self::timer_worker_spawn_reason(&msg);
+            return Err(crate::sdk::SpawnError::InitFailed {
+                reason: owned_term(&node.core.inner, &reason),
+            });
         }
         home.arm_hibernate_check();
         Ok(home)
@@ -1014,7 +1036,14 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         }
     }
 
-    fn arm_timeout(&mut self, after_ms: u64) {
+    fn timer_worker_spawn_reason(msg: &str) -> EtfTerm {
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("timer_worker_spawn")),
+            EtfTerm::Binary(msg.as_bytes().to_vec()),
+        ])
+    }
+
+    fn arm_timeout(&mut self, after_ms: u64) -> Result<(), String> {
         self.timeout_generation = alloc_kernel_ref_id();
         self.timeout_ms = Some(after_ms);
         let tick = EtfTerm::Tuple(vec![
@@ -1022,13 +1051,20 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             integer_term(self.timeout_generation),
         ]);
         let inner = &self.node.core.inner;
-        if let Ok(payload) = term_to_slab(inner, &tick) {
-            let _ = inner.timers.arm_for_host(
-                FiberDest::RawPid(self.raw_pid),
-                Duration::from_millis(after_ms),
-                payload,
-                false,
-            );
+        let payload = term_to_slab(inner, &tick).map_err(|err| err.to_string())?;
+        match inner.timers.arm_for_host(
+            FiberDest::RawPid(self.raw_pid),
+            Duration::from_millis(after_ms),
+            payload,
+            false,
+        ) {
+            Ok(_) => Ok(()),
+            Err(crate::core_host::homes::HostTimerError::Stopped)
+                if inner.stopped.load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
         }
     }
 
@@ -1111,12 +1147,17 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
     }
 
     fn after_callback(&mut self, state: G::State, after_ms: Option<u64>) -> ServiceTurnStep {
-        self.slot = Slot::Active(state);
         self.last_activity = Instant::now();
         match after_ms {
-            Some(after_ms) => self.arm_timeout(after_ms),
+            Some(after_ms) => {
+                if let Err(msg) = self.arm_timeout(after_ms) {
+                    let reason = Self::timer_worker_spawn_reason(&msg);
+                    return self.stop(&reason, state);
+                }
+            }
             None => self.cancel_timeout(),
         }
+        self.slot = Slot::Active(state);
         ServiceTurnStep::YieldMore
     }
 
@@ -1293,11 +1334,14 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             }
             _ => {}
         }
-        self.slot = Slot::Active(state);
         // `system_continue` re-enters the loop with the same timeout.
-        if let Some(after_ms) = self.timeout_ms {
-            self.arm_timeout(after_ms);
+        if let Some(after_ms) = self.timeout_ms
+            && let Err(msg) = self.arm_timeout(after_ms)
+        {
+            let reason = Self::timer_worker_spawn_reason(&msg);
+            return self.stop(&reason, state);
         }
+        self.slot = Slot::Active(state);
         ServiceTurnStep::YieldMore
     }
 

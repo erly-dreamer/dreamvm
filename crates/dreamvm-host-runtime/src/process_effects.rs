@@ -286,9 +286,23 @@ pub(crate) fn arm_timer<H: EffectHost, M: BeamEncode>(
         }
         CoreDest::Handle(handle) => {
             if !Arc::ptr_eq(&handle.node.inner, inner) {
-                return Err(ProcessEffectError::RemoteUnsupported { pid: handle.pid() });
+                return Err(ProcessEffectError::ForeignProcessHandle { pid: handle.pid() });
             }
             FiberDest::RawPid(handle.raw_pid())
+        }
+        CoreDest::VmPid {
+            vm_id,
+            raw_pid,
+            pid,
+        } => {
+            if vm_id != inner.vm_id {
+                return Err(ProcessEffectError::ForeignProcessHandle { pid });
+            }
+            FiberDest::VmPid {
+                raw_pid,
+                pid,
+                vm_id,
+            }
         }
         CoreDest::RawPid(raw) => FiberDest::RawPid(raw),
     };
@@ -301,9 +315,8 @@ pub(crate) fn arm_timer<H: EffectHost, M: BeamEncode>(
         .arm_for_host(dest, delay, slab, wrap_timeout_tuple)
         .map_err(|err| match err {
             HostTimerError::Stopped => ProcessEffectError::VmStopped,
-            HostTimerError::WorkerSpawn(_) => {
-                ProcessEffectError::Encode(dreamvm_nif::core_codec::CoreEncodeError::SystemLimit)
-            }
+            HostTimerError::ForeignHandle(pid) => ProcessEffectError::ForeignProcessHandle { pid },
+            HostTimerError::WorkerSpawn(io) => ProcessEffectError::TimerWorkerSpawn(io.to_string()),
         })
 }
 
