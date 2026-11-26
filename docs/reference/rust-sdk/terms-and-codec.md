@@ -49,8 +49,8 @@ as `None`; derived `#[derive(Encode)]` map structs always omit `None` keys
 (`map.field`) raises `KeyError` when a key is omitted, so Elixir consumers
 should read optional fields via `Map.get(map, :field)` or `map[:field]`, or the
 Rust side must use a custom `Encode` implementation or an explicit enum/atom
-field to emit an explicit `:nil` entry. Extra atom-keyed fields are
-ignored. A non-atom key is rejected because derived field names are atoms. A
+field to emit an explicit `:nil` entry. Derived decoding looks up only the
+declared atom keys, so extra entries are ignored whatever their key type is. A
 derive also rejects two fields that resolve to the same map key, so a rename
 cannot silently overwrite another field.
 
