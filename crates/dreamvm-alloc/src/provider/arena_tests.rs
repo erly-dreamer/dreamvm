@@ -10,18 +10,37 @@ use std::{
 };
 
 fn run_child(case: &str, test: &str, malloc_conf: &str) {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env("DREAMVM_ALLOC_TEST_CHILD", case)
         .env("_RJEM_MALLOC_CONF", malloc_conf)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
+    // A hung child must not wedge the parent's wait. The bound stays below
+    // nextest's 180-second cap so the child is killed, and its transcript
+    // reported, before the runner terminates the test.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let status = loop {
+        match child.try_wait().expect("child status is readable") {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                child.kill().expect("the child is still running");
+                break child.wait().expect("the killed child exits");
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    let output = child
+        .wait_with_output()
+        .expect("child output is collectable");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stdout.contains("allocator child finished"),
+        status.success() && stdout.contains("allocator child finished"),
         "allocator child exited with {}\n{stdout}\n{stderr}",
-        output.status
+        status
     );
 }
 
@@ -296,8 +315,28 @@ fn a_dropped_vm_with_live_blocks_keeps_its_origin_until_they_are_freed() {
         placed: slot,
     };
     assert_eq!(account::live_bytes(slot), 100);
+    // Hold a second block in the retired origin until after the final
+    // observation below: once the handed-off block is freed, the slot can
+    // be leased again, and another test's allocation would race the read.
+    // The origin accepts the new charge though its VM is long gone.
+    let keeper_layout = Layout::from_size_align(60, 8).unwrap();
+    let keeper = {
+        let _origin = crate::enter_origin_slot(slot);
+        unsafe { GLOBAL.alloc(keeper_layout) }
+    };
+    assert_eq!(arena::origin_of(keeper.addr()), slot);
     std::thread::spawn(move || release(handoff)).join().unwrap();
-    assert_eq!(account::live_bytes(slot), 0);
+    assert_eq!(
+        account::live_bytes(slot),
+        60,
+        "the cross-thread free released exactly the handed-off block"
+    );
+    release(Block {
+        pointer: keeper,
+        layout: keeper_layout,
+        slot,
+        placed: slot,
+    });
     drop(others);
 }
 

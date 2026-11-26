@@ -135,6 +135,7 @@ fn tracked_block_stays_charged_to_its_account_when_resized_elsewhere() {
     let account = Account::new();
     let layout = Layout::from_size_align(37, 64).unwrap();
     let pointer = with_account(&account, || unsafe { allocator.alloc(layout) });
+    assert!(!pointer.is_null());
     unsafe { pointer.write_bytes(0x5a, layout.size()) };
 
     let foreign = Account::new();
@@ -173,6 +174,7 @@ fn refused_allocations_and_resizes_leave_everything_as_it_was() {
     allocator.inner.refuse.store(false, Ordering::Relaxed);
 
     let pointer = with_account(&account, || unsafe { allocator.alloc(layout) });
+    assert!(!pointer.is_null());
     unsafe { pointer.write_bytes(0x5a, layout.size()) };
     // The backend refuses the replacement.
     allocator.inner.refuse.store(true, Ordering::Relaxed);
@@ -204,6 +206,7 @@ fn refused_resize_keeps_its_charge_even_when_the_index_cannot_grow() {
     let account = Account::new();
     let layout = Layout::from_size_align(37, 64).unwrap();
     let pointer = with_account(&account, || unsafe { allocator.alloc(layout) });
+    assert!(!pointer.is_null());
 
     allocator.inner.refuse.store(true, Ordering::Relaxed);
     // A refused resize keeps the existing entry without reserving space.
@@ -216,13 +219,26 @@ fn refused_resize_keeps_its_charge_even_when_the_index_cannot_grow() {
         "the unchanged block is still charged"
     );
 
+    // A backend-refused resize never reaches `admit`, so the injected fault
+    // is still armed. The next admission consumes it: the charge stays at
+    // 37 because the block it obtained was freed without being handed out.
+    assert!(with_account(&account, || unsafe { allocator.alloc(layout) }).is_null());
+    assert_eq!(
+        account.live_bytes(),
+        37,
+        "the refused admission left no charge"
+    );
+
     unsafe { allocator.dealloc(pointer, layout) };
     assert_eq!(account.live_bytes(), 0);
     assert!(allocator.inner.balanced());
 }
 
 #[test]
-fn shared_value_stays_charged_to_its_creator_across_threads_and_owner_drop() {
+fn shared_value_stays_charged_to_its_creator_across_threads_and_arc_drops() {
+    // The creator account stays leased for the whole test: a retired slot
+    // returns to the pool the moment its last block is freed, and these
+    // reads by slot id must not race another test's new lease.
     let account = Account::new();
     let slot = account.slot();
     let backing = with_account(&account, || Arc::new([7_u8; 37]));
@@ -312,6 +328,9 @@ static NOT_INSTALLED: Allocator<System> = Allocator::system();
 
 #[test]
 fn only_the_installed_instance_can_be_confirmed() {
+    // OBSERVED is already set here, so the negative control fails the
+    // identity check. The first-observation evidence path, with no published
+    // singleton, is covered by tests/origin_allocator_uninstalled.rs.
     GLOBAL.observe_global().unwrap();
     GLOBAL.observe_global().expect("confirming again succeeds");
     assert!(matches!(
