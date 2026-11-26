@@ -109,28 +109,21 @@ impl OsMonitorState {
         let mut state = self.config_state();
         let starting = !state.running;
         state.values = config;
-        state.running = true;
-        drop(state);
         if starting {
+            // The sampler epoch resets before the running publication, so a
+            // reader that observes the running state never computes a delta
+            // across the restart boundary.
             self.reset_cpu_samples();
         }
-    }
-
-    /// Cache settings used by OTP's pre-start getter fallback.
-    ///
-    /// Setters remain no-ops while this state is not running, matching
-    /// `os_mon:call/3`'s dummy-service behavior.
-    pub fn cache_stopped_config(&self, config: OsMonitorConfig) {
-        let mut state = self.config_state();
-        state.values = config;
-        state.running = false;
+        state.running = true;
     }
 
     /// Mark the service stopped. A later getter refreshes values from the
     /// application environment before returning them.
     pub fn stop_config(&self) {
-        self.config_state().running = false;
+        let mut state = self.config_state();
         self.reset_cpu_samples();
+        state.running = false;
     }
 
     /// Generation of the active `cpu_sup` sampling service.

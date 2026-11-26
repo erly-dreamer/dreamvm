@@ -50,7 +50,7 @@
 //! running a VM that does not own the process's signals.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 #[cfg(unix)]
@@ -173,24 +173,6 @@ pub enum Disposition {
     Handle,
 }
 
-impl Disposition {
-    const fn to_u8(self) -> u8 {
-        match self {
-            Self::Default => 0,
-            Self::Ignore => 1,
-            Self::Handle => 2,
-        }
-    }
-
-    const fn from_u8(raw: u8) -> Self {
-        match raw {
-            1 => Self::Ignore,
-            2 => Self::Handle,
-            _ => Self::Default,
-        }
-    }
-}
-
 /// Why [`claim`] failed.
 #[derive(Debug)]
 pub enum ClaimError {
@@ -241,52 +223,76 @@ impl std::error::Error for SetError {}
 type Deliver = Arc<dyn Fn(OsSignal) + Send + Sync>;
 type Observer = Arc<dyn Fn(OsSignal, Disposition) + Send + Sync>;
 
+/// Runs a signal callback inside a contained panic boundary and disposes of
+/// any caught panic payload without allowing a panicking payload destructor to
+/// escape and terminate the dispatcher.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn invoke_isolated(f: impl FnOnce()) {
+    let _caught = crate::CaughtDispatch::new();
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        && let Err(secondary) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)))
+        && let Err(tertiary) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(secondary)))
+    {
+        std::mem::forget(tertiary);
+    }
+}
+
 struct TrapEntry {
     id: u64,
     signal: OsSignal,
     observer: Observer,
 }
 
+struct SignalState {
+    dispositions: [Disposition; SIGNAL_COUNT],
+    traps: Vec<TrapEntry>,
+}
+
 struct Owner {
     deliver: Deliver,
-    dispositions: [AtomicU8; SIGNAL_COUNT],
-    traps: Mutex<Vec<TrapEntry>>,
+    state: Mutex<SignalState>,
 }
 
 impl Owner {
     fn disposition(&self, signal: OsSignal) -> Disposition {
-        Disposition::from_u8(self.dispositions[signal.index()].load(Ordering::Acquire))
-    }
-
-    fn trapped(&self, signal: OsSignal) -> bool {
-        self.traps
+        self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|trap| trap.signal == signal)
+            .dispositions[signal.index()]
     }
 
     /// Whether the signal should run its default action right now.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn takes_default(&self, signal: OsSignal) -> bool {
-        self.disposition(signal) == Disposition::Default && !self.trapped(signal)
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.dispositions[signal.index()] == Disposition::Default
+            && !state.traps.iter().any(|trap| trap.signal == signal)
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     fn dispatch(&self, signal: OsSignal) {
-        let disposition = self.disposition(signal);
+        // Snapshot disposition and observer membership together under one lock
+        // so a trap installed during delivery cannot observe an older
+        // disposition, then run each callback outside all locks and inside its
+        // own panic boundary.
+        let (disposition, observers) = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let disposition = state.dispositions[signal.index()];
+            let observers: Vec<Observer> = state
+                .traps
+                .iter()
+                .filter(|trap| trap.signal == signal)
+                .map(|trap| Arc::clone(&trap.observer))
+                .collect();
+            (disposition, observers)
+        };
         if disposition == Disposition::Handle {
-            (self.deliver)(signal);
+            invoke_isolated(|| (self.deliver)(signal));
         }
-        let observers: Vec<Observer> = self
-            .traps
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|trap| trap.signal == signal)
-            .map(|trap| Arc::clone(&trap.observer))
-            .collect();
         for observer in observers {
-            observer(signal, disposition);
+            invoke_isolated(move || observer(signal, disposition));
         }
     }
 }
@@ -294,6 +300,7 @@ impl Owner {
 /// The current owner, if any. Dispatcher and claim both go through it.
 static OWNER: Mutex<Weak<Owner>> = Mutex::new(Weak::new());
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn current_owner() -> Option<Arc<Owner>> {
     OWNER
         .lock()
@@ -322,8 +329,10 @@ pub fn claim(
     }
     let owner = Arc::new(Owner {
         deliver: Arc::new(deliver),
-        dispositions: std::array::from_fn(|_| AtomicU8::new(Disposition::Default.to_u8())),
-        traps: Mutex::new(Vec::new()),
+        state: Mutex::new(SignalState {
+            dispositions: [Disposition::Default; SIGNAL_COUNT],
+            traps: Vec::new(),
+        }),
     });
     *slot = Arc::downgrade(&owner);
     Ok(OsSignalOwner { owner })
@@ -393,9 +402,10 @@ impl OsSignalOwner {
         let observer: Observer = Arc::new(observer);
         apply(&self.owner, signal, |owner| {
             owner
-                .traps
+                .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .traps
                 .push(TrapEntry {
                     id,
                     signal,
@@ -432,6 +442,10 @@ impl Drop for OsSignalOwner {
 }
 
 /// Changes the owner's state for `signal` and makes the OS handler agree.
+///
+/// The `OWNER` slot stays locked from the claim check through the OS update,
+/// so an owner whose claim was released concurrently cannot publish a
+/// disposition or install a handler past its own teardown.
 fn apply(
     owner: &Arc<Owner>,
     signal: OsSignal,
@@ -442,10 +456,22 @@ fn apply(
     }
     #[cfg(unix)]
     {
-        unix::update(signal, || {
-            change(owner);
-            owner.takes_default(signal)
-        })
+        let slot = OWNER.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = if !slot
+            .upgrade()
+            .is_some_and(|current| Arc::ptr_eq(&current, owner))
+        {
+            Err(SetError::NotOwner)
+        } else {
+            unix::update(signal, || {
+                change(owner);
+                owner.takes_default(signal)
+            })
+        };
+        // Release `OWNER` before returning so `change` (and any captured
+        // observer state on a failed `trap`) drops outside the lock.
+        drop(slot);
+        result
     }
     #[cfg(not(unix))]
     {
@@ -468,13 +494,17 @@ impl Drop for SignalTrap {
             return;
         };
         let id = self.id;
+        // Extract the removed trap entry under `OWNER`/`state` and drop its
+        // observer closure only after `apply` releases every lock, so a trap
+        // destructor calling `claim` or mutating signals cannot deadlock.
+        let mut removed = None;
         let _ = apply(&owner, self.signal, |owner| {
-            owner
-                .traps
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|trap| trap.id != id);
+            let mut state = owner.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(pos) = state.traps.iter().position(|trap| trap.id == id) {
+                removed = Some(state.traps.remove(pos));
+            }
         });
+        drop(removed);
     }
 }
 
@@ -535,7 +565,11 @@ fn set_disposition_of(
     disposition: Disposition,
 ) -> Result<(), SetError> {
     apply(owner, signal, |owner| {
-        owner.dispositions[signal.index()].store(disposition.to_u8(), Ordering::Release);
+        owner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dispositions[signal.index()] = disposition;
     })
 }
 

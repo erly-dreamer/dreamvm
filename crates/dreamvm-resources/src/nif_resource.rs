@@ -43,6 +43,13 @@ pub trait NifResource: Send + Sync + 'static {
 
     /// Host-process-wide counter of destructors for this resource type that panicked
     /// inside `Drop` and were contained by `catch_unwind`.
+    ///
+    /// The default implementation shares one process-wide static across every
+    /// type that does not override it, so the reported number is a combined
+    /// aggregate, not a per-type count. `#[resource]` and `#[derive(Resource)]`
+    /// generate a per-type static; hand-written implementations that want a
+    /// per-type count must override this with their own static and register it
+    /// via `ResourceLeakedInfo`.
     fn leaked_destructors() -> &'static AtomicUsize {
         static FALLBACK_LEAKED: AtomicUsize = AtomicUsize::new(0);
         &FALLBACK_LEAKED
@@ -207,9 +214,9 @@ type LiveCountFn = fn() -> usize;
 #[derive(Default)]
 struct DevResourceLayoutTable {
     by_rust_type: HashMap<&'static str, ResourceLayoutMeta>,
-    by_label: HashMap<&'static str, ResourceLayoutMeta>,
+    by_label: HashMap<&'static str, (&'static str, ResourceLayoutMeta)>,
     reborrowers: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
-    dynamic_counts: Vec<(&'static str, LiveCountFn)>,
+    dynamic_counts: HashMap<(&'static str, u32), (&'static str, LiveCountFn)>,
     loaded_crates: HashMap<String, LoadedDevCrateInfo>,
     dynamic_imports: Vec<(String, String, u32)>,
 }
@@ -287,18 +294,47 @@ pub fn register_dev_resource_layout_shaped(
     let mut table = DEV_RESOURCE_LAYOUTS
         .write()
         .unwrap_or_else(PoisonError::into_inner);
-    table.by_rust_type.insert(rust_type_name, meta);
-    table.by_label.insert(resource_label, meta);
-    if let Some(live) = live_fn {
-        if let Some(slot) = table
-            .dynamic_counts
-            .iter_mut()
-            .find(|(n, _)| *n == resource_label)
-        {
-            slot.1 = live;
-        } else {
-            table.dynamic_counts.push((resource_label, live));
+    let previous = table.by_rust_type.insert(rust_type_name, meta);
+    // When a Rust type renames its label, only displace its prior label row if
+    // this Rust type was the recorded owner; if another Rust type still owns
+    // that label, transfer the label row to it instead of deleting it.
+    if let Some(old) = previous
+        && old.type_name != resource_label
+        && table
+            .by_label
+            .get(old.type_name)
+            .is_some_and(|&(owner, _)| owner == rust_type_name)
+    {
+        let replacement = table
+            .by_rust_type
+            .iter()
+            .filter(|&(&other_ty, other_meta)| {
+                other_ty != rust_type_name && other_meta.type_name == old.type_name
+            })
+            .max_by_key(|&(&other_ty, other_meta)| (other_meta.dylib_gen, other_ty))
+            .map(|(&other_ty, &other_meta)| (other_ty, other_meta));
+        match replacement {
+            Some(owner_entry) => {
+                table.by_label.insert(old.type_name, owner_entry);
+            }
+            None => {
+                table.by_label.remove(old.type_name);
+            }
         }
+    }
+    table
+        .by_label
+        .insert(resource_label, (rust_type_name, meta));
+    if let Some(live) = live_fn {
+        // Key live-count callbacks by `(rust_type_name, dylib_gen)` so updating
+        // a registration for the same type and generation replaces its prior
+        // callback while distinct types and retained generations sharing a
+        // label still aggregate.
+        table
+            .dynamic_counts
+            .insert((rust_type_name, dylib_gen), (resource_label, live));
+    } else if let Some(existing) = table.dynamic_counts.get_mut(&(rust_type_name, dylib_gen)) {
+        existing.0 = resource_label;
     }
     HAS_DEV_RESOURCE_LAYOUTS.store(true, Ordering::Release);
 }
@@ -331,7 +367,7 @@ pub fn dev_resource_layouts_snapshot() -> Vec<ResourceLayoutMeta> {
         .unwrap_or_else(PoisonError::into_inner)
         .by_label
         .values()
-        .copied()
+        .map(|&(_, meta)| meta)
         .collect();
     out.sort_by_key(|m| m.type_name);
     out
@@ -403,6 +439,21 @@ pub struct ResourceLeakedInfo {
 
 inventory::collect!(ResourceLeakedInfo);
 
+/// Snapshots the registered dynamic live-count callbacks without holding the
+/// registry lock, so the supplied callbacks are invoked free of it.
+fn dynamic_live_counts() -> Vec<(&'static str, LiveCountFn)> {
+    if !HAS_DEV_RESOURCE_LAYOUTS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    DEV_RESOURCE_LAYOUTS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .dynamic_counts
+        .values()
+        .copied()
+        .collect()
+}
+
 /// Read a host-process-wide snapshot of every registered resource label and its
 /// combined live count, sorted by name. Backs `dreamvm:resource_info/0`.
 #[must_use]
@@ -412,14 +463,9 @@ pub fn resource_info_all() -> Vec<(&'static str, usize)> {
         let count = counts.entry(resource_type.name).or_insert(0usize);
         *count = count.saturating_add((resource_type.live)());
     }
-    if HAS_DEV_RESOURCE_LAYOUTS.load(Ordering::Acquire) {
-        let table = DEV_RESOURCE_LAYOUTS
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        for &(name, live) in &table.dynamic_counts {
-            let count = counts.entry(name).or_insert(0usize);
-            *count = count.saturating_add(live());
-        }
+    for &(name, live) in &dynamic_live_counts() {
+        let count = counts.entry(name).or_insert(0usize);
+        *count = count.saturating_add(live());
     }
     counts.into_iter().collect()
 }
@@ -436,15 +482,10 @@ pub fn resource_info_one(name: &str) -> Option<usize> {
             count = count.saturating_add((resource_type.live)());
         }
     }
-    if HAS_DEV_RESOURCE_LAYOUTS.load(Ordering::Acquire) {
-        let table = DEV_RESOURCE_LAYOUTS
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        for &(dyn_name, live) in &table.dynamic_counts {
-            if dyn_name == name {
-                found = true;
-                count = count.saturating_add(live());
-            }
+    for &(dyn_name, live) in &dynamic_live_counts() {
+        if dyn_name == name {
+            found = true;
+            count = count.saturating_add(live());
         }
     }
     found.then_some(count)
@@ -463,14 +504,9 @@ pub fn resource_detailed_info_all() -> Vec<(&'static str, usize, usize)> {
         let entry = map.entry(rl.name).or_insert((0, 0));
         entry.1 = entry.1.saturating_add((rl.leaked)());
     }
-    if HAS_DEV_RESOURCE_LAYOUTS.load(Ordering::Acquire) {
-        let table = DEV_RESOURCE_LAYOUTS
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        for &(dyn_name, live) in &table.dynamic_counts {
-            let entry = map.entry(dyn_name).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(live());
-        }
+    for &(dyn_name, live) in &dynamic_live_counts() {
+        let entry = map.entry(dyn_name).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(live());
     }
     map.into_iter()
         .map(|(name, (live, leaked))| (name, live, leaked))
@@ -495,15 +531,10 @@ pub fn resource_detailed_info_one(name: &str) -> Option<(usize, usize)> {
             leaked = leaked.saturating_add((rl.leaked)());
         }
     }
-    if HAS_DEV_RESOURCE_LAYOUTS.load(Ordering::Acquire) {
-        let table = DEV_RESOURCE_LAYOUTS
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        for &(dyn_name, dyn_live) in &table.dynamic_counts {
-            if dyn_name == name {
-                found = true;
-                live = live.saturating_add(dyn_live());
-            }
+    for &(dyn_name, dyn_live) in &dynamic_live_counts() {
+        if dyn_name == name {
+            found = true;
+            live = live.saturating_add(dyn_live());
         }
     }
     found.then_some((live, leaked))
@@ -515,4 +546,115 @@ pub fn resource_detailed_info_one(name: &str) -> Option<(usize, usize)> {
 #[inline]
 pub fn load_count(c: &AtomicUsize) -> usize {
     c.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Registration keys are `&'static str`, so each test leaks its own unique
+    /// names; the registry is process-wide and nextest runs tests in separate
+    /// processes.
+    fn unique(name: &str) -> &'static str {
+        Box::leak(name.to_owned().into_boxed_str())
+    }
+
+    #[test]
+    fn label_rename_displaces_the_stale_label_row() {
+        let rust_type = unique("nif_resource_tests::Renamed");
+        let old_label = unique("renamed_resource_v1");
+        let new_label = unique("renamed_resource_v2");
+
+        register_dev_resource_layout_shaped(rust_type, old_label, 11, 1, 0, 0, None);
+        register_dev_resource_layout_shaped(rust_type, new_label, 12, 2, 0, 0, None);
+
+        assert_eq!(
+            dev_resource_layout_for_rust_type(rust_type)
+                .expect("typed lookup survives the rename")
+                .type_name,
+            new_label
+        );
+        let snapshot = dev_resource_layouts_snapshot();
+        assert!(
+            snapshot.iter().all(|meta| meta.type_name != old_label),
+            "the prior label row must not outlive the rename"
+        );
+        assert!(snapshot.iter().any(|meta| meta.type_name == new_label));
+    }
+
+    #[test]
+    fn shared_label_survives_when_another_rust_type_with_identical_metadata_renames() {
+        let shared = unique("shared_identical_meta_label");
+        let renamed_a = unique("renamed_identical_a");
+        let renamed_b = unique("renamed_identical_b");
+        let rust_a = unique("nif_resource_tests::IdenticalA");
+        let rust_b = unique("nif_resource_tests::IdenticalB");
+
+        // Both Rust types publish identical metadata under the same label.
+        register_dev_resource_layout_shaped(rust_a, shared, 42, 1, 16, 8, None);
+        register_dev_resource_layout_shaped(rust_b, shared, 42, 1, 16, 8, None);
+
+        // Renaming the earlier type must not remove the label still owned by `rust_b`.
+        register_dev_resource_layout_shaped(rust_a, renamed_a, 99, 2, 16, 8, None);
+        let snapshot = dev_resource_layouts_snapshot();
+        assert!(
+            snapshot.iter().any(|meta| meta.type_name == shared),
+            "shared label must remain while another Rust type still owns it"
+        );
+        assert!(snapshot.iter().any(|meta| meta.type_name == renamed_a));
+
+        // Re-register `rust_a` under `shared`, then rename `rust_b` (the current
+        // recorded label owner): ownership must transfer back to `rust_a`.
+        register_dev_resource_layout_shaped(rust_a, shared, 42, 1, 16, 8, None);
+        register_dev_resource_layout_shaped(rust_b, shared, 42, 1, 16, 8, None);
+        register_dev_resource_layout_shaped(rust_b, renamed_b, 100, 2, 16, 8, None);
+        let snapshot = dev_resource_layouts_snapshot();
+        assert!(
+            snapshot.iter().any(|meta| meta.type_name == shared),
+            "renaming the recorded owner must keep the label alive for remaining owners"
+        );
+
+        // Once the last owner renames away, the stale label row is removed.
+        register_dev_resource_layout_shaped(rust_a, renamed_a, 101, 3, 16, 8, None);
+        let snapshot = dev_resource_layouts_snapshot();
+        assert!(
+            snapshot.iter().all(|meta| meta.type_name != shared),
+            "label row must be removed once no Rust type owns it"
+        );
+    }
+
+    #[test]
+    fn shared_label_dynamic_counts_aggregate_and_replace_by_type_and_generation() {
+        static COUNTER_A: AtomicUsize = AtomicUsize::new(3);
+        static COUNTER_B: AtomicUsize = AtomicUsize::new(5);
+        fn read_a() -> usize {
+            load_count(&COUNTER_A)
+        }
+        fn read_b() -> usize {
+            load_count(&COUNTER_B)
+        }
+
+        let label = unique("shared_label_counts");
+        let rust_a = unique("nif_resource_tests::SharedA");
+        let rust_b = unique("nif_resource_tests::SharedB");
+        register_dev_resource_layout_shaped(rust_a, label, 1, 1, 0, 0, Some(read_a));
+        assert_eq!(resource_info_one(label), Some(3));
+
+        // Updating the same Rust type and generation with a new count callback
+        // replaces the prior callback instead of summing both.
+        register_dev_resource_layout_shaped(rust_a, label, 1, 1, 0, 0, Some(read_b));
+        assert_eq!(resource_info_one(label), Some(5));
+        assert_eq!(resource_detailed_info_one(label), Some((5, 0)));
+
+        // Distinct Rust types and distinct generations sharing a label still aggregate.
+        register_dev_resource_layout_shaped(rust_b, label, 2, 1, 0, 0, Some(read_a));
+        assert_eq!(resource_info_one(label), Some(8));
+        assert_eq!(
+            resource_detailed_info_one(label),
+            Some((8, 0)),
+            "detailed readers aggregate the same callbacks"
+        );
+        register_dev_resource_layout_shaped(rust_a, label, 1, 2, 0, 0, Some(read_a));
+        assert_eq!(resource_info_one(label), Some(11));
+    }
 }

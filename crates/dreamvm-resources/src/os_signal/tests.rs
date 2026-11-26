@@ -69,6 +69,166 @@ fn set_signal_needs_a_bound_owner() {
 }
 
 #[cfg(unix)]
+#[test]
+fn dispatch_snapshots_disposition_and_traps_atomically() {
+    use std::sync::mpsc;
+
+    let _serial = serial();
+    let (late_tx, late_rx) = mpsc::channel();
+    let late_tx = Arc::new(Mutex::new(late_tx));
+    let late_trap_slot: Arc<Mutex<Option<SignalTrap>>> = Arc::new(Mutex::new(None));
+    let owner_cell: Arc<Mutex<Option<Weak<OsSignalOwner>>>> = Arc::new(Mutex::new(None));
+
+    let owner_cell_deliver = Arc::clone(&owner_cell);
+    let late_trap_deliver = Arc::clone(&late_trap_slot);
+    let late_tx_deliver = Arc::clone(&late_tx);
+    let owner = Arc::new(
+        claim(move |signal| {
+            // Mid-delivery, switch from Handle to Ignore and install a new trap
+            // through the public API. The newly installed trap must not be
+            // invoked with the pre-change `Handle` disposition.
+            if let Some(live_owner) = owner_cell_deliver
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .and_then(Weak::upgrade)
+            {
+                let _ = live_owner.set_disposition(signal, Disposition::Ignore);
+                let tx = Arc::clone(&late_tx_deliver);
+                if let Ok(trap) = live_owner.trap(signal, move |sig, disp| {
+                    let _ = tx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .send((sig, disp));
+                }) {
+                    *late_trap_deliver
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(trap);
+                }
+            }
+        })
+        .expect("claim"),
+    );
+    *owner_cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&owner));
+    owner
+        .set_disposition(OsSignal::Usr1, Disposition::Handle)
+        .expect("handle");
+
+    owner.owner.dispatch(OsSignal::Usr1);
+    assert!(
+        late_rx.try_recv().is_err(),
+        "a trap installed mid-delivery must not observe the earlier disposition"
+    );
+
+    // On a subsequent dispatch, the trap observes the current `Ignore` disposition.
+    owner.owner.dispatch(OsSignal::Usr1);
+    assert_eq!(
+        late_rx.try_recv(),
+        Ok((OsSignal::Usr1, Disposition::Ignore))
+    );
+
+    late_trap_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    owner
+        .set_disposition(OsSignal::Usr1, Disposition::Ignore)
+        .expect("ignore");
+}
+
+#[cfg(unix)]
+#[test]
+fn dispatch_isolates_delivery_and_each_observer_including_panicking_payload_drop() {
+    use std::sync::mpsc;
+
+    struct InnerPayload;
+    impl Drop for InnerPayload {
+        fn drop(&mut self) {
+            panic!("inner observer panic payload boom");
+        }
+    }
+    struct OuterPayload;
+    impl Drop for OuterPayload {
+        fn drop(&mut self) {
+            std::panic::panic_any(InnerPayload);
+        }
+    }
+
+    let _serial = serial();
+    let owner = claim(|_| {
+        std::panic::panic_any(OuterPayload);
+    })
+    .expect("claim");
+    owner
+        .set_disposition(OsSignal::Usr1, Disposition::Handle)
+        .expect("handle");
+
+    let _trap_panic = owner
+        .trap(OsSignal::Usr1, |_, _| {
+            std::panic::panic_any(OuterPayload);
+        })
+        .expect("panicking trap");
+
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let seen_tx = Mutex::new(seen_tx);
+    let _trap_ok = owner
+        .trap(OsSignal::Usr1, move |sig, disp| {
+            let _ = seen_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send((sig, disp));
+        })
+        .expect("healthy trap");
+
+    owner.owner.dispatch(OsSignal::Usr1);
+    assert_eq!(
+        seen_rx.try_recv(),
+        Ok((OsSignal::Usr1, Disposition::Handle)),
+        "a delivery or observer panic (even with panicking payload Drop) must not skip later observers"
+    );
+    owner
+        .set_disposition(OsSignal::Usr1, Disposition::Ignore)
+        .expect("ignore");
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_trap_whose_destructor_calls_claim_does_not_deadlock() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _serial = serial();
+    let owner = claim(|_| {}).expect("claim");
+    let (done_tx, done_rx) = mpsc::channel();
+
+    struct CallsClaimOnDrop(mpsc::Sender<bool>);
+    impl Drop for CallsClaimOnDrop {
+        fn drop(&mut self) {
+            let already_owned = matches!(claim(|_| {}), Err(ClaimError::AlreadyOwned));
+            let _ = self.0.send(already_owned);
+        }
+    }
+
+    let guard = CallsClaimOnDrop(done_tx);
+    let trap = owner
+        .trap(OsSignal::Usr1, move |_, _| {
+            let _ = &guard;
+        })
+        .expect("trap");
+
+    let handle = std::thread::spawn(move || drop(trap));
+    let already_owned = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("trap destructor calling claim must not deadlock under OWNER");
+    handle.join().expect("drop thread joined");
+    assert!(already_owned);
+
+    owner
+        .set_disposition(OsSignal::Usr1, Disposition::Ignore)
+        .expect("ignore");
+}
+
+#[cfg(unix)]
 mod unix_delivery {
     use std::sync::mpsc;
     use std::time::Duration;
@@ -132,6 +292,62 @@ mod unix_delivery {
         // owner's drop restoring defaults only if nothing raises it again.
         owner
             .set_disposition(OsSignal::Usr1, Disposition::Ignore)
+            .expect("ignore");
+    }
+
+    #[test]
+    fn dispatcher_survives_a_panicking_delivery_callback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BombPayload;
+        impl Drop for BombPayload {
+            fn drop(&mut self) {
+                panic!("payload drop boom");
+            }
+        }
+
+        let _serial = serial();
+        let (delivered, deliveries) = mpsc::channel();
+        let delivered = Mutex::new(delivered);
+        let first = AtomicBool::new(true);
+        let owner = claim(move |signal| {
+            if signal == OsSignal::Usr2 && first.swap(false, Ordering::SeqCst) {
+                std::panic::panic_any(BombPayload);
+            }
+            let _ = delivered.lock().unwrap().send(signal);
+        })
+        .expect("claim");
+        owner
+            .set_disposition(OsSignal::Usr2, Disposition::Handle)
+            .expect("handle");
+
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let observed_tx = Mutex::new(observed_tx);
+        let _trap = owner
+            .trap(OsSignal::Usr2, move |signal, disposition| {
+                let _ = observed_tx.lock().unwrap().send((signal, disposition));
+            })
+            .expect("trap");
+
+        // The first delivery unwinds inside the dispatcher thread (with a
+        // panicking payload Drop): the trap observer must still run for that
+        // signal event, and the loop must survive to dispatch later signals.
+        signal_hook::low_level::raise(signal_hook::consts::SIGUSR2).expect("raise");
+        assert_eq!(
+            observed_rx.recv_timeout(WAIT),
+            Ok((OsSignal::Usr2, Disposition::Handle)),
+            "observer must still run when the delivery callback panics"
+        );
+        signal_hook::low_level::raise(signal_hook::consts::SIGUSR2).expect("raise");
+        assert_eq!(
+            deliveries.recv_timeout(WAIT),
+            Ok(OsSignal::Usr2),
+            "the delivery loop must survive a contained callback panic"
+        );
+        // Leave SIGUSR2 caught but dropped so nothing later in the process can
+        // take its (terminating) default action.
+        owner
+            .set_disposition(OsSignal::Usr2, Disposition::Ignore)
             .expect("ignore");
     }
 

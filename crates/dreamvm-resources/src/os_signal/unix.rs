@@ -75,7 +75,11 @@ pub(crate) fn start_dispatcher() -> std::io::Result<()> {
                     .into_iter()
                     .find(|signal| self::number(*signal) == Some(number));
                 if let (Some(signal), Some(owner)) = (signal, super::current_owner()) {
-                    owner.dispatch(signal);
+                    // Each delivery and observer callback runs inside its own
+                    // panic boundary in `Owner::dispatch`; wrapping the outer
+                    // call also contains any panicking destructor if `owner` is
+                    // the final `Arc` dropped on the dispatcher thread.
+                    super::invoke_isolated(move || owner.dispatch(signal));
                 }
             }
         })?;

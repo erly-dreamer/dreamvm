@@ -14,6 +14,7 @@
 //!   for a panic that is about to be contained.
 
 use std::cell::Cell;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 /// Hard cap on the byte length of a `{rust_panic, Msg}` message.
@@ -152,19 +153,28 @@ thread_local! {
 /// daemon panic hook that a panic on this thread is being isolated and must not
 /// trigger the real-crash path. The counter is decremented in `Drop`, which
 /// runs even when the guarded region unwinds, so the flag is self-healing.
+///
+/// The guard is deliberately `!Send`: the depth counter is thread-local, so a
+/// live marker must always enter and retire on the same thread.
 #[derive(Debug)]
 pub struct CaughtDispatch {
     // Private field forces construction through `new` (which increments the
     // depth); a bare literal would decrement in `Drop` without a matching
     // increment.
     _private: (),
+    // Raw pointer keeps the guard `!Send` (and `!Sync`) without affecting its
+    // size or layout.
+    _thread: PhantomData<*const ()>,
 }
 
 impl CaughtDispatch {
     /// Enter a caught-dispatch region on the current thread.
     pub fn new() -> Self {
         CAUGHT_DEPTH.with(|d| d.set(d.get() + 1));
-        Self { _private: () }
+        Self {
+            _private: (),
+            _thread: PhantomData,
+        }
     }
 }
 
