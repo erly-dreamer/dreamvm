@@ -4179,7 +4179,9 @@ fn count_bs_match_commands(items: &[Operand]) -> Result<usize, BeamLoadError> {
             "ensure_at_least" => 3,
             "ensure_exactly" | "skip" => 2,
             "integer" | "binary" => 6,
-            "=:=" | "get_tail" | "utf8" | "utf16" | "utf32" => 4,
+            // One admission rule with the lowering pass: selectors it refuses
+            // (the standalone UTF operations) are refused here too.
+            "=:=" | "get_tail" => 4,
             _ => {
                 return Err(BeamLoadError::MalformedOperand {
                     op: "bs_match",
@@ -4604,6 +4606,42 @@ mod tests {
             ctx.bif_sites[0].live, 255,
             "live 257 saturates to the field maximum instead of wrapping to 1"
         );
+    }
+
+    #[test]
+    fn bs_match_sizing_and_lowering_admit_the_same_selectors() {
+        let atoms = AtomTable::with_bootstrap();
+        let labels = HashMap::from([(1, 8)]);
+        for sel in ["utf8", "utf16", "utf32"] {
+            // The sizing pass refuses the standalone UTF selectors exactly
+            // like the lowering pass, instead of accepting a shape no
+            // instruction can lower.
+            let counted = count_bs_match_commands(&[Operand::Atom(Some(
+                erly_symbols::Atom::from_utf8(sel.as_bytes()).unwrap(),
+            ))]);
+            assert!(
+                matches!(&counted,
+                    Err(BeamLoadError::MalformedOperand { detail, .. })
+                        if *detail == "unknown bs_match command selector"
+                ),
+                "sizing pass must refuse {sel} like the lowering pass: {counted:?}"
+            );
+            let mut ctx = LowerCtx::new(0, &atoms, &labels);
+            let lowered = ctx.lower_bs_match_list(
+                NO_FAIL_PC,
+                Op16::x_reg(0),
+                &[Operand::Atom(Some(
+                    erly_symbols::Atom::from_utf8(sel.as_bytes()).unwrap(),
+                ))],
+            );
+            assert!(
+                matches!(lowered,
+                    Err(BeamLoadError::MalformedOperand { detail, .. })
+                        if detail == "unsupported bs_match command"
+                ),
+                "lowering pass must refuse {sel}: {lowered:?}"
+            );
+        }
     }
 
     #[test]
