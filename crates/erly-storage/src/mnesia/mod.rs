@@ -40,7 +40,8 @@
 //! - [`open`] - read a whole mnesia directory from disk, parse its
 //!   schema, and return an [`MnesiaDirectory`] for per-table access.
 //! - [`MnesiaDirectory::read_table`] - read one table's contents,
-//!   shape-determined by its storage type ([`TableView`]).
+//!   choosing the reader by the member files the directory holds and
+//!   falling back to the schema's storage class ([`TableView`]).
 //! - [`Schema`] / [`Cstruct`] - typed schema metadata for every
 //!   table, including storage layout, keypos, attributes, and
 //!   indexes. Use [`Cstruct::storage_for_node`] for heterogeneous

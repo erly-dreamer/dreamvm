@@ -43,6 +43,21 @@ impl MnesiaDirectory {
     /// Read the contents of one table by name. Reads the
     /// underlying file(s) on demand.
     ///
+    /// The reader is chosen by the *member format* found in this
+    /// directory when one exists: `<tab>.DCD` / `<tab>.DCL` select the
+    /// disc-copies reader and `<tab>.DAT` selects the disc-only reader,
+    /// because a mnesia data directory holds only the files its owning
+    /// node's replica classes produce. This matters in heterogeneous
+    /// clusters, where the schema's dominant storage class
+    /// ([`Cstruct::storage`]) is a global first-non-empty priority that
+    /// can disagree with the local placement (OTP picks the owning
+    /// node's class before opening table storage,
+    /// `mnesia_loader.erl:52-69,130-163`). When no member file for the
+    /// table exists on disk, this offline reader has no owning-node
+    /// identity to consult, so it falls back to `cstruct.storage`; a
+    /// caller that *does* know the node identity should prefer
+    /// [`Cstruct::storage_for_node`] for the node-local classification.
+    ///
     /// # Errors
     ///
     /// Returns [`MnesiaError::UnknownTable`] when `name` is not in
@@ -59,6 +74,18 @@ impl MnesiaDirectory {
             .schema
             .get(name)
             .ok_or_else(|| MnesiaError::UnknownTable { name: name.clone() })?;
+        // Member-format authority: probe what this directory actually
+        // holds before consulting the schema's dominant class. Presence
+        // is checked without reading the file so a disc table whose DCD
+        // has not been dumped yet still falls through to the schema.
+        if self.root.join(format!("{}.DCD", cstruct.name)).exists()
+            || self.root.join(format!("{}.DCL", cstruct.name)).exists()
+        {
+            return self.read_disc_copies(cstruct);
+        }
+        if self.root.join(format!("{}.DAT", cstruct.name)).exists() {
+            return self.read_disc_only(cstruct);
+        }
         match &cstruct.storage {
             Storage::RamCopies { .. } => Ok(TableView::RamCopies),
             Storage::DiscCopies { .. } => self.read_disc_copies(cstruct),
@@ -87,6 +114,28 @@ impl MnesiaDirectory {
         let dcl_path = self.root.join(format!("{}.DCL", cstruct.name));
         let (ops, dcl_recovery) = match read_optional_file(&dcl_path) {
             Ok(Some(bytes)) => match parse_dcl_for(&bytes, &cstruct.name) {
+                // Each op carries the table identity OTP replays by
+                // (`add_recs`, `mnesia_log.erl:1002-1024`). This file is
+                // `<owner>.DCL` for one specific table, so an op naming
+                // another table cannot be attributed by the fold and is
+                // withheld as a typed diagnostic instead of being folded
+                // into the wrong table.
+                Ok(ops) if ops.iter().any(|op| op.tab() != &cstruct.name) => {
+                    let foreign: Vec<String> = ops
+                        .iter()
+                        .filter(|op| op.tab() != &cstruct.name)
+                        .map(|op| format!("`{}`", op.tab()))
+                        .collect();
+                    let err = MnesiaError::DclOpShape {
+                        table: cstruct.name.clone(),
+                        detail: format!(
+                            "op targets {}, not the owning table `{}`",
+                            foreign.join(", "),
+                            cstruct.name
+                        ),
+                    };
+                    (Vec::new(), Some(Box::new(err)))
+                }
                 Ok(ops) => (ops, None),
                 Err(err) => (Vec::new(), Some(Box::new(err))),
             },
@@ -152,11 +201,15 @@ pub enum TableView {
         /// Best-effort DCL recovery, mirroring OTP's `dcd2ets/2`
         /// (`mnesia_log.erl:942-994`): the DCD snapshot loads
         /// independently of the DCL redo log, so a DCL that fails to
-        /// read does not discard the DCD `records`. When the DCL read
-        /// or parse failed, the DCD records are still returned and the
-        /// DCL error is surfaced here rather than swallowed; `ops` is
-        /// then empty. `None` means the DCL read cleanly (or was
-        /// absent, which OTP treats as zero ops at
+        /// read does not discard the DCD `records`. When the DCL read,
+        /// parse, or owner check failed, the DCD records are still
+        /// returned and the DCL error is surfaced here rather than
+        /// swallowed; `ops` is then empty. The owner check withholds
+        /// ops whose embedded table atom names a different table than
+        /// the `<tab>.DCL` being read, since the per-table fold cannot
+        /// attribute them (OTP replays by the op's own table identity,
+        /// `mnesia_log.erl:1002-1024`). `None` means the DCL read
+        /// cleanly (or was absent, which OTP treats as zero ops at
         /// `mnesia_log.erl:992-993`).
         dcl_recovery: Option<Box<MnesiaError>>,
     },

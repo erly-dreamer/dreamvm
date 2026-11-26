@@ -29,10 +29,11 @@ pub struct Cstruct {
     pub table_type: TableType,
     /// Table-level *dominant* storage class (first non-empty list in
     /// OTP's `cs_to_storage_type/2` priority order). A lossy
-    /// convenience for the common homogeneous case and the basis for
-    /// picking the on-disk reader; for heterogeneous clusters use
-    /// [`Cstruct::storage_for_node`], which reads the full
-    /// [`StorageLayout`].
+    /// convenience for the common homogeneous case; the offline
+    /// directory reader additionally probes which member files the
+    /// directory actually holds before consulting this class, and for
+    /// heterogeneous clusters use [`Cstruct::storage_for_node`], which
+    /// reads the full [`StorageLayout`].
     pub storage: Storage,
     /// Every per-class node list, retained verbatim. Drives
     /// [`Cstruct::storage_for_node`].

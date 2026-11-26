@@ -114,6 +114,45 @@ fn dcd_bad_kind_surfaces_error() {
     }
 }
 
+#[test]
+fn dcd_header_with_truncated_arity_is_rejected() {
+    // OTP recognises a current header via `is_record(LogH, log_header)`
+    // (mnesia_log.erl:965-969), which demands the exact 6-slot arity.
+    // A 3-tuple carrying only tag/kind/version must be rejected, not
+    // accepted for its first three informative slots.
+    let short = Term::Tuple(vec![
+        small_atom("log_header"),
+        small_atom("dcd_log"),
+        erlang_string("1.0"),
+    ]);
+    let bytes = disk_log_bytes(&[short]);
+    let err = parse_dcd(&bytes).unwrap_err();
+    assert!(
+        matches!(err, MnesiaError::DcdBadHeader { .. }),
+        "truncated header must be a typed bad-header error, got {err:?}"
+    );
+}
+
+#[test]
+fn dcd_header_with_extra_elements_is_rejected() {
+    // A 7-slot tuple is not a `#log_header{}` record either.
+    let long = Term::Tuple(vec![
+        small_atom("log_header"),
+        small_atom("dcd_log"),
+        erlang_string("1.0"),
+        erlang_string("4.25"),
+        small_atom("nonode@nohost"),
+        Term::Tuple(vec![integer(0), integer(0), integer(0)]),
+        small_atom("extra"),
+    ]);
+    let bytes = disk_log_bytes(&[long]);
+    let err = parse_dcd(&bytes).unwrap_err();
+    assert!(
+        matches!(err, MnesiaError::DcdBadHeader { .. }),
+        "over-long header must be a typed bad-header error, got {err:?}"
+    );
+}
+
 // ----- DCL ----------------------------------------------------------
 
 #[test]
@@ -193,7 +232,34 @@ fn dcl_unknown_op_surfaces_error() {
 fn dcl_bad_kind_surfaces_error() {
     let bytes = disk_log_bytes(&[log_header("dcd_log", "1.0")]);
     let err = parse_dcl(&bytes).unwrap_err();
-    assert!(matches!(err, MnesiaError::DclBadHeader { .. }));
+    assert!(
+        matches!(err, MnesiaError::DclBadHeader { .. }),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn dcl_mid_file_header_is_skipped() {
+    // OTP's replay walker accepts a complete current `#log_header{}`
+    // anywhere in the op stream and skips it while retaining the
+    // surrounding operations (`add_recs`, mnesia_log.erl:1025-1029).
+    let op = |k: i32| {
+        Term::Tuple(vec![
+            Term::Tuple(vec![small_atom("t"), integer(k)]),
+            Term::Tuple(vec![small_atom("t"), integer(k), integer(k * 10)]),
+            small_atom("write"),
+        ])
+    };
+    let bytes = disk_log_bytes(&[
+        log_header("dcl_log", "1.0"),
+        op(1),
+        log_header("dcl_log", "1.0"),
+        op(2),
+    ]);
+    let ops = parse_dcl(&bytes).expect("mid-file header must not fail the walk");
+    assert_eq!(ops.len(), 2, "both surrounding ops must be retained");
+    assert!(matches!(&ops[0], DclOp::Write { .. }));
+    assert!(matches!(&ops[1], DclOp::Write { .. }));
 }
 
 #[test]
@@ -405,6 +471,92 @@ fn read_table_unknown_returns_typed_error() {
     let nope: Atom = "no_such_table".parse().unwrap();
     let err = dir.read_table(&nope).unwrap_err();
     assert!(matches!(err, MnesiaError::UnknownTable { .. }));
+}
+
+// An op naming another table cannot be attributed by the per-table
+// fold: OTP replays each op by its own embedded table identity
+// (`add_recs`, mnesia_log.erl:1002-1024), so folding it into the
+// `<tab>.DCL` owner would misattribute the record. The op vector is
+// withheld as a typed diagnostic; the DCD snapshot survives.
+#[test]
+fn read_disc_copies_foreign_table_op_is_withheld_as_diagnostic() {
+    let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mnesia/disc-copies-typical");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for entry in std::fs::read_dir(&src).expect("read fixture dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        std::fs::copy(entry.path(), tmp.path().join(&name)).expect("copy fixture file");
+    }
+    let foreign_op = Term::Tuple(vec![
+        Term::Tuple(vec![small_atom("other_table"), integer(1)]),
+        Term::Tuple(vec![small_atom("other_table"), integer(1), integer(100)]),
+        small_atom("write"),
+    ]);
+    std::fs::write(
+        tmp.path().join("accounts.DCL"),
+        disk_log_bytes(&[log_header("dcl_log", "1.0"), foreign_op]),
+    )
+    .expect("write accounts.DCL with a foreign-table op");
+
+    let dir = erly_storage::mnesia::open(tmp.path()).expect("opens copied dir");
+    let accounts: Atom = "accounts".parse().unwrap();
+    let view = dir.read_table(&accounts).expect("read_table succeeds");
+    match view {
+        TableView::DiscCopies {
+            records,
+            ops,
+            dcl_recovery,
+            ..
+        } => {
+            assert!(
+                !records.is_empty(),
+                "DCD records must survive a foreign-table op"
+            );
+            assert!(ops.is_empty(), "unattributable ops must be withheld");
+            let err = dcl_recovery.expect("owner mismatch must surface a typed diagnostic");
+            assert!(
+                matches!(&*err, MnesiaError::DclOpShape { .. }),
+                "expected DclOpShape, got {err:?}"
+            );
+        }
+        other => panic!("expected DiscCopies, got {other:?}"),
+    }
+}
+
+// The directory reader picks the parser by the member files the
+// directory actually holds, not by the schema's global dominant class:
+// a node-local directory holding only `<tab>.DAT` (a disc-only replica
+// in a cluster where another node holds the disc replica) must have its
+// DAT read, not reported as an empty disc-copies view.
+#[test]
+fn read_table_reads_member_dat_even_when_schema_class_prefers_disc() {
+    let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mnesia/disc-copies-typical");
+    let dat_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mnesia/disc-only-typical/blobs.DAT");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for entry in std::fs::read_dir(&src).expect("read fixture dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        std::fs::copy(entry.path(), tmp.path().join(&name)).expect("copy fixture file");
+    }
+    std::fs::remove_file(tmp.path().join("accounts.DCD")).expect("remove DCD");
+    std::fs::remove_file(tmp.path().join("accounts.DCL")).expect("remove DCL");
+    std::fs::copy(&dat_src, tmp.path().join("accounts.DAT")).expect("place member DAT");
+
+    let dir = erly_storage::mnesia::open(tmp.path()).expect("opens copied dir");
+    let accounts: Atom = "accounts".parse().unwrap();
+    let view = dir.read_table(&accounts).expect("read_table succeeds");
+    match view {
+        TableView::DiscOnlyCopies { objects } => {
+            assert!(
+                !objects.is_empty(),
+                "the local DAT member file must be read instead of an empty disc view"
+            );
+        }
+        other => panic!("expected DiscOnlyCopies, got {other:?}"),
+    }
 }
 
 // ----- directory state: staging suffix classification ---------------

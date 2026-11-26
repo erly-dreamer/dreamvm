@@ -73,16 +73,15 @@ pub(crate) fn validate_log_header(
 ) -> Result<(), (Option<Atom>, Option<String>)> {
     // mnesia's `#log_header{}` (mnesia.hrl:114) declares 5 fields
     // (log_kind, log_version, mnesia_version, node, now), so the
-    // record-as-tuple has 6 slots (record tag + 5 fields). We need
-    // only the first three (tag, kind, version) to validate; the
-    // remaining slots are informational. Accepting `>= 3` tolerates
-    // hypothetical older OTP revisions that recorded fewer fields,
-    // without rejecting the modern 6-slot shape.
+    // record-as-tuple has 6 slots (record tag + 5 fields). OTP
+    // recognises a current header with `is_record(LogH, log_header)`
+    // (`mnesia_log.erl:965-969,1025-1029`), which demands the exact
+    // 6-slot arity, so shorter or longer tuples are rejected here too.
     let fields = match term {
         Term::Tuple(fields) => fields,
         _ => return Err((None, None)),
     };
-    if fields.len() < 3 {
+    if fields.len() != 6 {
         return Err((None, None));
     }
     match &fields[0] {

@@ -51,6 +51,23 @@ pub enum DclOp {
     },
 }
 
+impl DclOp {
+    /// The table atom embedded in this op, as written on disk.
+    ///
+    /// OTP's replay dispatches on this identity (`add_recs`,
+    /// `mnesia_log.erl:1002-1024`); a table-bound reader uses it to
+    /// reconcile each op against the directory owner.
+    pub(crate) fn tab(&self) -> &Atom {
+        match self {
+            DclOp::Write { tab, .. }
+            | DclOp::Delete { tab, .. }
+            | DclOp::DeleteObject { tab, .. }
+            | DclOp::UpdateCounter { tab, .. }
+            | DclOp::ClearTable { tab } => tab,
+        }
+    }
+}
+
 /// Parse a `<tab>.DCL` byte slice. Returns the typed op stream
 /// in on-disk order.
 ///
@@ -98,6 +115,14 @@ pub(crate) fn parse_dcl_for(bytes: &[u8], table: &Atom) -> Result<Vec<DclOp>, Mn
             table: table.clone(),
             source,
         })?;
+        // OTP's replay walker accepts a complete current `#log_header{}`
+        // record anywhere in the op stream and skips it while retaining
+        // the surrounding operations (`add_recs`,
+        // `mnesia_log.erl:1025-1029`). Mirror that: a valid header is
+        // replay metadata, not an op; anything else must decode as an op.
+        if validate_log_header(&entry.term, "dcl_log", DCL_LOG_VERSION).is_ok() {
+            continue;
+        }
         let op = decode_op(entry.term, table)?;
         ops.push(op);
     }
