@@ -9,46 +9,32 @@
 //! ready-made drive loops over DREAM's process homes; a custom-substrate
 //! caller drives this module directly.
 //!
-//! ## Quick start
+//! ## Driving one mailbox event
 //!
-//! The model is generic over [`crate::substrate::NodeSubstrate`]. You
-//! construct the process against your concrete substrate and drive it from
-//! your event loop.
+//! Implement [`GenServer`], then pass a drive closure to [`spawn_genserver`].
+//! The closure receives the mailbox, the initial state, the pid, and the
+//! initial timeout. Use your substrate's receive operation to get a
+//! [`SubstrateEvent`] and run this step on the resulting event.
 //!
-//! ```ignore
-//! use erly_etf::Term;
-//! use dreamvm_core_actor::genserver::{
-//!     dispatch_event, apply_outcome, spawn_genserver, GenServer, CallReply,
-//!     CastReply, InfoReply, TimeoutTimer,
-//! };
-//! use erly_symbols::Atom;
-//!
-//! // 1. Implement the callback trait.
-//! struct Counter { count: u64 }
-//! impl GenServer for Counter {
-//!     type State = u64;
-//!     fn init(_args: Term) -> Result<u64, Term> { Ok(0) }
-//!     fn handle_call(state: u64, env: crate::substrate::GenCallEnvelope)
-//!         -> CallReply<u64> {
-//!         CallReply::Reply { reply_term: Term::Integer(state as i32), state }
-//!     }
-//!     fn handle_cast(state: u64, msg: Term) -> CastReply<u64> {
-//!         CastReply::Continue { state: state + 1 }
-//!     }
-//!     fn handle_info(state: u64, msg: Term) -> InfoReply<u64> {
-//!         InfoReply::Continue { state }
-//!     }
-//! }
-//!
-//! // 2. Spawn it under a name, then drive the loop yourself.
-//! let mut timer = TimeoutTimer::new();
-//! spawn_genserver::<Counter, _>(
-//!     &mut substrate, Atom::known("counter"), Term::Nil,
-//!     |mailbox, state, pid, init_timeout| {
-//!         // your drive loop: recv event, dispatch_event, apply_outcome
-//!     },
-//! )?;
 //! ```
+//! use dreamvm_core_actor::genserver::{
+//!     ApplyResult, GenServer, NodeSubstrate, SubstrateEvent, apply_outcome, dispatch_event,
+//! };
+//!
+//! fn step<G: GenServer, S: NodeSubstrate>(
+//!     substrate: &mut S,
+//!     event: SubstrateEvent,
+//!     state: G::State,
+//! ) -> ApplyResult<G::State> {
+//!     let outcome = dispatch_event::<G>(event, state);
+//!     apply_outcome(substrate, outcome)
+//! }
+//! ```
+//!
+//! Before receiving, run any startup continuation or arm the initial timeout
+//! as described by [`spawn_genserver`]. Match the [`ApplyResult`] after each
+//! event to carry forward state, arm a timeout, hibernate, or terminate. The
+//! driver also handles timer events via [`TimeoutTimer::intercept`].
 //!
 //! Use this module directly only with a custom substrate. For DREAM's
 //! shipped process homes, prefer `dreamvm-host-runtime` (`dreamvm::process`),
@@ -76,10 +62,8 @@
 //! reply application depend on no specific runtime. The
 //! [`NodeSubstrate`] trait supplies the
 //! primitives the model needs (spawn a named pid, deliver to a mailbox,
-//! reply to a `gen_call`, arm and cancel timers). The blocking and tokio
-//! crates provide concrete substrates; a bring-your-own-runtime caller
-//! implements the trait and gets the full model with no porting of the
-//! dispatch logic.
+//! reply to a `gen_call`, arm and cancel timers). A custom runtime implements
+//! the substrate and drives the loop using these helpers.
 //!
 //! ## Main entry points
 //!
@@ -98,8 +82,8 @@
 //! - [`apply_outcome`] - perform the reply I/O an [`Outcome`] carries and
 //!   report whether the loop continues.
 //! - [`Outcome`] / [`ApplyResult`] - the dispatch product and apply result.
-//! - [`dispatch_continue`] - the `handle_continue` step (runs before the
-//!   next mailbox message when a callback returned `{continue, ...}`).
+//! - [`dispatch_continue`] - run a startup continuation or its next step
+//!   before receiving the next mailbox message.
 //! - [`Timeout`] / [`TimeoutTimer`] - the receive-timeout leg, threaded
 //!   through the substrate timer ops.
 //! - [`GenServerError`] - typed errors from [`spawn_genserver`], generic
@@ -110,7 +94,7 @@
 //! - [`crate::substrate`] - the [`NodeSubstrate`] runtime abstraction this
 //!   model is generic over.
 //! - `dreamvm-host-runtime` (`dreamvm::process`) - blocking, async, and
-//!   scheduler-fiber `GenServer` drivers over DREAM's process homes.
+//!   scheduler-fiber GenServer support over DREAM's process homes.
 //!
 //! ## Runtime stance and limitations
 //!

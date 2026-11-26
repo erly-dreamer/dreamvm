@@ -13,10 +13,9 @@
 //! - [`apply_outcome`] - perform the reply I/O an [`Outcome`] carries and
 //!   report whether the loop continues.
 //!
-//! The dispatch is factored into [`classify`] (the routing decision) and the
-//! `outcome_from_*` mappers (the reply-to-outcome translation). Factoring the
-//! shared routing out keeps the sync and async siblings on the same path: a
-//! bug fix or new reply variant changes one place.
+//! [`classify`] routes events and the `outcome_from_*` helpers translate replies
+//! for custom substrate drivers. DREAM's raw host driver shares callback and
+//! protocol types and applies the replies in its own loop.
 
 use crate::substrate::{
     GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnOptions, SubstrateEvent, SystemMessage,
@@ -30,30 +29,11 @@ use crate::genserver::callback::{
 use crate::genserver::error::GenServerError;
 use crate::genserver::timeout::Timeout;
 
-fn gen_cast_atom() -> Atom {
-    Atom::known("$gen_cast")
-}
-
-/// Attempt to decode a `{'$gen_cast', Msg}` envelope.
-fn try_decode_cast(term: &Term) -> Option<Term> {
-    let els = match term {
-        Term::Tuple(e) if e.len() == 2 => e,
-        _ => return None,
-    };
-    match &els[0] {
-        Term::Atom(a) if a == &gen_cast_atom() => {}
-        _ => return None,
-    }
-    Some(els[1].clone())
-}
-
 /// The routing decision: which callback an event drives and with what argument.
 ///
-/// [`classify`] performs the `{'$gen_cast', _}` / `'$gen_call'` / `sys:`
-/// detection, builds the synthesised info-message terms (`{'EXIT',From,Reason}`,
-/// the canonical `{'DOWN',Ref,process,Object,Reason}`, `{nodeup,Node}`,
-/// `{nodedown,Node}`), and returns the result as a `Dispatch` variant. Pure;
-/// no I/O, no callback invocation.
+/// [`classify`] routes typed call, cast, and system events and recognizes a raw
+/// `{'$gen_cast', Msg}` message. It projects exit, process monitor and node
+/// notifications into info terms, including the two-element `{nodedown, Node}`.
 pub enum Dispatch {
     /// An inbound `gen_server:call` request.
     Call(GenCallEnvelope),
@@ -82,15 +62,15 @@ pub fn classify(event: SubstrateEvent) -> Dispatch {
     match event {
         SubstrateEvent::GenCall { envelope } => Dispatch::Call(envelope),
 
-        // Substrate now pre-strips `'$gen_cast'` into a typed `Cast` event.
         SubstrateEvent::Cast { msg } => Dispatch::Cast(msg),
 
-        SubstrateEvent::Message(term) => {
-            // Defensive fallback: a `Message({'$gen_cast', _})` that bypassed
-            // the substrate's strip (e.g. a foreign substrate that does not
-            // pre-decode) still routes to the cast callback.
-            if let Some(inner) = try_decode_cast(&term) {
-                Dispatch::Cast(inner)
+        SubstrateEvent::Message(mut term) => {
+            // Custom substrates may deliver casts as ordinary message terms.
+            if let Term::Tuple(els) = &mut term
+                && matches!(els.as_slice(), [Term::Atom(tag), _] if tag.as_str() == "$gen_cast")
+                && let Some(payload) = els.pop()
+            {
+                Dispatch::Cast(payload)
             } else {
                 Dispatch::Info(term)
             }
@@ -126,9 +106,7 @@ pub fn classify(event: SubstrateEvent) -> Dispatch {
             // `{'DOWN', MonitorRef, Type, Object, Reason}` per
             // `erlang.erl:4546-4560`. `target` is the typed `MonitorDownTarget`
             // (`Pid` for pid monitors, `Name { name, node }` for named
-            // monitors); `to_term()` renders it to the wire `Object`. Type is
-            // always `process` at v0.1 (port / time_offset monitors are not
-            // yet wired through).
+            // monitors); `to_term()` renders it to the wire `Object`.
             let msg = Term::Tuple(vec![
                 Term::Atom(Atom::known("DOWN")),
                 Term::Reference(ref_),
@@ -140,11 +118,9 @@ pub fn classify(event: SubstrateEvent) -> Dispatch {
         }
 
         SubstrateEvent::NodeUp(node_name) => {
-            let name_atom =
-                Atom::from_utf8(node_name.as_str().as_bytes()).expect("node name is valid UTF-8");
             let msg = Term::Tuple(vec![
                 Term::Atom(Atom::known("nodeup")),
-                Term::Atom(name_atom),
+                Term::Atom(node_name.into()),
             ]);
             Dispatch::Info(msg)
         }
@@ -154,11 +130,9 @@ pub fn classify(event: SubstrateEvent) -> Dispatch {
             // nodedown notification. The `reason` field is intentionally
             // discarded here: standard OTP receivers pattern-match on the
             // two-tuple and do not see the reason at this level.
-            let name_atom =
-                Atom::from_utf8(node.as_str().as_bytes()).expect("node name is valid UTF-8");
             let msg = Term::Tuple(vec![
                 Term::Atom(Atom::known("nodedown")),
-                Term::Atom(name_atom),
+                Term::Atom(node.into()),
             ]);
             Dispatch::Info(msg)
         }
@@ -207,20 +181,12 @@ pub fn outcome_from_call_reply<St>(
             reply_term,
             state,
         },
-        CallReply::Defer { envelope: _, state } => {
-            // Caller holds the envelope; the driver does not reply.
-            Outcome::Continue(state)
-        }
+        // Deferred-reply callbacks hold their own reply route.
+        CallReply::Defer { state, .. } => Outcome::Continue(state),
         CallReply::DeferTimeout {
-            envelope: _,
-            state,
-            after_ms,
-        } => {
-            // Caller holds the envelope; the driver does not reply, but arms
-            // the requested receive-timeout.
-            Outcome::ContinueTimeout { state, after_ms }
-        }
-        CallReply::DeferHibernate { envelope: _, state } => Outcome::Hibernate(state),
+            state, after_ms, ..
+        } => Outcome::ContinueTimeout { state, after_ms },
+        CallReply::DeferHibernate { state, .. } => Outcome::Hibernate(state),
         CallReply::Stop {
             reply_term,
             reason,
@@ -295,10 +261,8 @@ pub fn outcome_from_sys_reply<St>(
 
 /// Map one driver-fed [`SubstrateEvent`] through the [`GenServer`] callbacks.
 ///
-/// The substrate-neutral heart of the gen_server model: it performs **no** I/O
-/// and touches no substrate. It returns an [`Outcome`] the driver applies via
-/// [`apply_outcome`]. A custom drive loop calls this exactly as
-/// a concrete drive loop does.
+/// The helper invokes the application callback, which can have side effects,
+/// and returns an [`Outcome`] for the driver to apply with [`apply_outcome`].
 pub fn dispatch_event<G: GenServer>(event: SubstrateEvent, state: G::State) -> Outcome<G::State> {
     match classify(event) {
         Dispatch::Call(env) => {
@@ -365,12 +329,7 @@ pub enum ContinueApply<S> {
 
 /// Map a [`ContinueReply`] into a [`ContinueApply`] verdict.
 ///
-/// The pure continue-reply-to-verdict translation, factored out of
-/// [`dispatch_continue`] so async drive loops reuse
-/// the exact mapping after awaiting their own `handle_continue` future -- the same
-/// shared-routing discipline as the `outcome_from_*` mappers keep the sync and
-/// async continue paths on one classification. Pure: no I/O, no callback
-/// invocation.
+/// Translates a reply value without invoking a callback or calling the substrate.
 pub fn continue_apply_from_reply<S>(reply: ContinueReply<S>) -> ContinueApply<S> {
     match reply {
         ContinueReply::NoReply { state } => ContinueApply::Done { state },
@@ -386,12 +345,9 @@ pub fn continue_apply_from_reply<S>(reply: ContinueReply<S>) -> ContinueApply<S>
 /// Dispatch one continue instruction through [`GenServer::handle_continue`] and
 /// classify the result into a [`ContinueApply`].
 ///
-/// The continue-path counterpart of [`dispatch_event`] + [`apply_outcome`]
-/// folded into one: `handle_continue` produces no reply, so no substrate I/O is
-/// needed and the whole step is pure. A drive loop calls this after
-/// [`GenServer::init_continue`] returns `Some`, or after a callback requested a
-/// continue, and loops on [`ContinueApply::Chain`] before returning to the
-/// mailbox. Pure: performs no I/O, touches no substrate.
+/// The callback can have side effects. This wrapper makes no substrate calls
+/// of its own. A drive loop calls it when [`GenServer::init_continue`] returns
+/// `Some` and loops on [`ContinueApply::Chain`] before waiting for mail.
 pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueApply<G::State> {
     continue_apply_from_reply(G::handle_continue(state, cont))
 }
@@ -418,8 +374,10 @@ pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueA
 ///    so init is kept synchronous.
 /// 3. Compute the init receive-timeout via [`GenServer::init_timeout`] (OTP's
 ///    `{ok, State, Timeout}`) and hand `(mailbox, state, pid, init_timeout)` to
-///    `thread_fn` for the caller to drive. A convenience driver arms
-///    `init_timeout` before its first mailbox wait.
+///    `thread_fn` for the caller to drive. The custom driver calls
+///    [`GenServer::init_continue`] on the received state. If it returns `Some`,
+///    the continue chain determines the next action. If it returns `None`,
+///    the driver uses the supplied `init_timeout` for the first mailbox wait.
 ///
 /// **`init` return shape:** `Result<State, Term>` collapses OTP's five init
 /// shapes into two: `Ok(State)` (= `{ok, State}`, no init-time action) and
@@ -585,20 +543,8 @@ pub enum Outcome<S> {
 /// (`Continue`) or run [`GenServer::terminate`] and exit (`Stop` /
 /// `StopWithReply`).
 ///
-/// The `StopWithReply` variant carries the deferred reply: the drive loop is
-/// responsible for calling `G::terminate` FIRST and then sending the reply via
-/// [`NodeSubstrate::reply_gen_call`]. This matches OTP's guaranteed ordering in
-/// `gen_server.erl:2511-2516`:
-///
-/// ```erlang
-/// try terminate(Reason, NName, From, Msg, Mod, State, Debug)
-/// after reply(From, Reply, Debug, SName)
-/// end
-/// ```
-///
-/// `apply_outcome` intentionally does NOT send the reply for
-/// `Outcome::StopWithReply`; it defers that to the drive loop so both the
-/// sync and async drive loops inherit the correct terminate-before-reply order.
+/// [`Self::StopWithReply`] leaves termination and the pending reply to the
+/// drive loop.
 pub enum ApplyResult<S> {
     /// The loop continues with this state.
     Continue(S),
@@ -629,12 +575,10 @@ pub enum ApplyResult<S> {
     },
     /// The loop stops and must send a deferred reply after terminate.
     ///
-    /// Drive loop contract:
-    /// 1. Call `G::terminate(reason, state)`.
-    /// 2. Call `substrate.reply_gen_call(&envelope, reply_term)`.
-    ///
-    /// This ordering mirrors OTP's `try terminate(...) after reply(...) end`
-    /// (gen_server.erl:2511-2516).
+    /// Invoke `G::terminate(reason, state)`, then attempt
+    /// `substrate.reply_gen_call(&envelope, reply_term)` even if terminate
+    /// unwinds. OTP attempts the reply in an `after` clause in `gen_server.erl`.
+    /// The driver owns reporting any reply failure during shutdown.
     ///
     /// `envelope` is boxed to keep the variant size comparable to `Stop`
     /// (`GenCallEnvelope` is large; the boxing indirection is negligible since
@@ -659,11 +603,9 @@ pub enum ApplyResult<S> {
 /// otherwise it is a pure state passthrough. Returns [`ApplyResult`] so the
 /// driver knows whether to continue or run `terminate` and stop.
 ///
-/// Reply sends are fire-and-forget: a disconnected peer is not fatal, matching
-/// OTP `gen:reply`'s best-effort `!`.
-///
-/// Generic over the state type `St` (not over a callback trait), so both the
-/// sync and async runtimes call it directly.
+/// Immediate replies are best-effort. The helper discards all errors returned
+/// by the substrate for those sends. The driver owns the reply attempt for
+/// [`ApplyResult::StopWithReply`].
 pub fn apply_outcome<St, S: NodeSubstrate>(
     substrate: &mut S,
     outcome: Outcome<St>,

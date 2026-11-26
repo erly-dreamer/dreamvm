@@ -44,28 +44,25 @@ pub enum CallReply<S> {
         /// The next state.
         state: S,
     },
-    /// Defer the reply: hand off the `GenCallEnvelope` to a worker thread
-    /// (or anywhere), reply later via `Node::reply_gen_call`, and continue
-    /// with the new state.
+    /// Continue with the new state and let the callback arrange a later reply.
     ///
-    /// This mirrors OTP's `{reply, Reply, State}` / `{noreply, State}` split:
-    /// use `Defer` when the reply requires work that should not block the
-    /// gen_server's drive loop.
+    /// Retain a copy of the envelope in server state or hand it to the work
+    /// that will reply. The driver discards the returned envelope. Reply via
+    /// [`NodeSubstrate::reply_gen_call`](crate::substrate::NodeSubstrate::reply_gen_call)
+    /// according to the substrate's threading rules, using its owner's thread
+    /// when the substrate is single-threaded.
     Defer {
-        /// The envelope to reply to later. Call `Node::reply_gen_call` with
-        /// this envelope from any thread.
+        /// Returned envelope, discarded by the driver.
         envelope: GenCallEnvelope,
         /// The next state.
         state: S,
     },
     /// Defer the reply and arm a receive-timeout.
     ///
-    /// OTP's `{noreply, State, Timeout}` returned from `handle_call`
-    /// (gen_server.erl:148): reply later (the caller holds the envelope) and
-    /// deliver the atom `timeout` to [`GenServer::handle_info`] after `after_ms`
-    /// ms if no other message arrives first.
+    /// Retain the reply route as for [`Self::Defer`]. The receive-timeout
+    /// delivers `timeout` to [`GenServer::handle_info`] if the wait expires.
     DeferTimeout {
-        /// The envelope to reply to later, from any thread.
+        /// Returned envelope, discarded by the driver.
         envelope: GenCallEnvelope,
         /// The next state.
         state: S,
@@ -74,16 +71,15 @@ pub enum CallReply<S> {
     },
     /// Defer the reply, then hibernate while waiting for the next message.
     ///
-    /// This is OTP's `{noreply, State, hibernate}` action returned from
-    /// `handle_call`. The callback retains `envelope` for a later reply.
+    /// Retain the reply route as for [`Self::Defer`].
     DeferHibernate {
-        /// The envelope to reply to later, from any thread.
+        /// Returned envelope, discarded by the driver.
         envelope: GenCallEnvelope,
         /// The next state.
         state: S,
     },
-    /// Stop the server after replying. The drive loop exits after sending the
-    /// reply; [`GenServer::terminate`] is called with `reason`.
+    /// Stop the server and reply. The drive loop calls [`GenServer::terminate`]
+    /// with `reason`, then attempts the reply before exiting.
     Stop {
         /// The term to send back to the caller.
         reply_term: Term,
@@ -94,13 +90,8 @@ pub enum CallReply<S> {
     },
     /// Stop the server without replying to the caller.
     ///
-    /// The caller hangs waiting for a reply until its timeout fires. Use this
-    /// when the server must stop but the design intends no reply to be sent,
-    /// for example when the call itself triggered an unrecoverable error and
-    /// the caller is expected to handle the timeout.
-    ///
-    /// OTP reference: `gen_server.erl:2561-2562`. `{ok, {stop, Reason, NState}}`
-    /// terminates without sending a reply.
+    /// The driver calls [`GenServer::terminate`] with `reason`. The caller's
+    /// monitor and timeout contract determines how it observes the stop.
     StopNoReply {
         /// The exit reason, delivered to [`GenServer::terminate`].
         reason: Term,
@@ -212,16 +203,9 @@ pub enum SysReply<S> {
 
 /// The reply returned by [`GenServer::handle_continue`].
 ///
-/// OTP's `handle_continue/2` (added in OTP 21, `-callback handle_continue/2`
-/// at `gen_server.erl:439-442`) is
-/// invoked *immediately after* a callback returns `{..., {continue, Continue}}`,
-/// before the process handles its next mailbox message. Its return shapes are
-/// the `noreply` family of `handle_cast` / `handle_info` **plus** the ability to
-/// chain a further `{continue, Continue}` (a continue may itself continue, via
-/// the `{noreply, NewState, Action}` return at `gen_server.erl:441`). There is
-/// no `reply` shape: a continue never answers a
-/// caller directly (a deferred `gen_server:call` is answered later via the held
-/// envelope).
+/// A continue can chain another instruction, stop the server, or return to
+/// the mailbox with an optional receive-timeout or hibernation. Deferred
+/// call replies use a retained envelope through the substrate.
 pub enum ContinueReply<S> {
     /// Continue with the new state; return to the mailbox
     /// (OTP `{noreply, State}`).
@@ -279,40 +263,30 @@ pub enum ContinueReply<S> {
 ///
 /// # Error handling
 ///
-/// Callbacks are not `Result`-returning: a callback that needs to surface an
-/// error should encode it in the state and/or stop the server with a reason
-/// term. Panics inside a callback are propagated to the drive loop, which
-/// unwinds the thread (the pid's mailbox becomes dead-letter; peer-side links
-/// fire a DOWN/EXIT with reason `killed`). For graceful error handling, use
-/// `Stop` variants.
+/// `init` returns an error term on startup failure. For a graceful stop during
+/// a turn, return a `Stop` action carrying the reason term. The runtime driver
+/// owns callback execution, unwind handling, and process exit notifications.
 pub trait GenServer: Send + 'static {
     /// Per-callback state type.
     type State: Send + 'static;
 
-    /// Initialise the server state from `args`. Called once before the drive
-    /// loop starts on the worker thread.
+    /// Initialise the server state from `args` before the mailbox loop starts.
     ///
-    /// Return `Ok(state)` to start the loop or `Err(reason)` to abort before
-    /// the loop starts (the pid is unregistered and the thread exits).
+    /// Return `Ok(state)` to start the loop or `Err(reason)` to abort startup.
+    /// [`spawn_genserver`](crate::genserver::spawn_genserver) calls this on its
+    /// caller's thread and tears down the named process on failure.
     fn init(args: Term) -> Result<Self::State, Term>
     where
         Self: Sized;
 
-    /// The receive-timeout to arm immediately after a successful [`init`](Self::init),
-    /// OTP's `init` return `{ok, State, Timeout}` (gen_server.erl:2240-2247).
+    /// The initial receive-timeout for startup that goes straight to the
+    /// mailbox. This corresponds to OTP's `{ok, State, Timeout}` init result.
     ///
     /// Default: [`Timeout::Infinity`], the `{ok, State}` shape with no init-time
     /// timer. Override to arm a timeout from `init`; the initialised `state` is
     /// passed so the deadline can derive from it (the common case: a poll
     /// interval or deadline the server just computed lives in its state).
     ///
-    /// This is split from [`init`](Self::init) rather than folded into its
-    /// return so the overwhelmingly common no-timeout `init` stays
-    /// `Result<State, Term>`, the same "keep the common path clean, opt into
-    /// the timeout surface" shape as the `…Timeout` reply variants. A timeout
-    /// that depends on a value computed in `init` but neither stored in `state`
-    /// nor derivable from `args` is the one shape this cannot express; no
-    /// caller needs that today.
     fn init_timeout(_state: &Self::State) -> Timeout
     where
         Self: Sized,
@@ -324,21 +298,14 @@ pub trait GenServer: Send + 'static {
     /// [`init`](Self::init), OTP's `init` return `{ok, State, {continue,
     /// Continue}}` (`gen_server.erl:2247`).
     ///
-    /// This is the **init-returns-fast** contract: `init` computes only what is
-    /// needed to establish identity + register the name, returns quickly, and
-    /// any heavy start-up work (opening connections, loading tables) runs in
-    /// [`handle_continue`](Self::handle_continue) *after* the pid is live and
-    /// callable, so a supervisor's synchronous start is not blocked on the
-    /// heavy work, and the process can already answer `sys:get_state` while it
-    /// warms up.
+    /// A driver can acknowledge startup once `init` succeeds and run expensive
+    /// startup work in [`handle_continue`](Self::handle_continue). Mailbox
+    /// requests, including `sys:get_state`, wait until the continue chain settles.
     ///
-    /// Default: `None`, the `{ok, State}` shape with no init-time continue. Split
-    /// from [`init`](Self::init) rather than folded into its return for the same
-    /// reason as [`init_timeout`](Self::init_timeout): the common no-continue
-    /// `init` stays `Result<State, Term>`. If a continue *and* a timeout are
-    /// both returned by init, OTP dispatches the continue first (the timeout is
-    /// not armed until the continue chain settles); a drive loop honours that by
-    /// running the continue before arming [`init_timeout`](Self::init_timeout).
+    /// A returned `Some` selects the continue as the startup action. The
+    /// continue chain's final action determines the first mailbox wait and any
+    /// timeout. The default `None` leaves the initial wait to
+    /// [`init_timeout`](Self::init_timeout).
     fn init_continue(_state: &Self::State) -> Option<Term>
     where
         Self: Sized,
@@ -349,9 +316,8 @@ pub trait GenServer: Send + 'static {
     /// Handle a continue instruction (OTP's `handle_continue/2`, OTP 21+,
     /// `gen_server.erl:1160-1179`).
     ///
-    /// Invoked when [`init_continue`](Self::init_continue) returned `Some`, or a
-    /// callback returned a `{continue, Continue}` shape, or a previous
-    /// `handle_continue` chained a [`ContinueReply::Continue`]. It runs before
+    /// Invoked when [`init_continue`](Self::init_continue) returns `Some` or a
+    /// previous `handle_continue` returns [`ContinueReply::Continue`]. It runs before
     /// the process handles its next mailbox message, so a `gen_server:call` that
     /// arrives during start-up waits in the mailbox until the continue chain
     /// settles, matching OTP's ordering.

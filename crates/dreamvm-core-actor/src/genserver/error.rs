@@ -4,21 +4,18 @@ use thiserror::Error;
 
 /// Errors returned by [`spawn_genserver`][crate::genserver::spawn_genserver].
 ///
-/// Generic over the substrate's error `E` (`NodeSubstrate::Error`): the
-/// blocking caller (`S = Node`) gets `GenServerError<NodeError>`; a custom
-/// substrate gets `GenServerError<its own error>`. The typed substrate error is
-/// preserved as the source, not stringified.
+/// `E` is the substrate's error type. Include [`std::error::Error::source`]
+/// in diagnostics for a substrate failure, or match [`Self::InitFailed`] to
+/// report the initialization callback's reason term.
 #[derive(Debug, Error)]
 pub enum GenServerError<E> {
     /// The substrate rejected the pid allocation or name registration.
-    #[error("substrate error")]
+    #[error("failed to allocate or register the GenServer process")]
     Substrate(#[source] E),
     /// `GenServer::init` returned `Err(reason)`.
     ///
-    /// The `reason` field is the term returned by `init`. It is not
-    /// `Display`-formatted in the error message to avoid pulling in a term
-    /// formatter; use `{reason:?}` when logging.
-    #[error("init failed (reason term in field)")]
+    /// Use `{reason:?}` to include the callback's term in a diagnostic.
+    #[error("GenServer initialization callback failed")]
     InitFailed {
         /// The reason term returned by `init`.
         reason: erly_etf::Term,
