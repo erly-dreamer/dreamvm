@@ -708,6 +708,9 @@ mod tests {
         }
     }
 
+    // Exercises `collect_from` projection directly with synthetic `load_callback`
+    // and resource inputs; `collect_report` currently supplies `load_callback: false`
+    // and an empty resource list (`static-inventory-only`).
     #[test]
     fn synthetic_inventory_is_grouped_sorted_and_honest() {
         let build = dreamvm_resources::BuildInfo {
@@ -760,6 +763,13 @@ mod tests {
         assert_eq!(krate.native_impl, "demo-native");
         assert!(krate.manifest.as_ref().unwrap().rustler_shim);
         assert!(krate.linked_rustler_surface);
+        assert_eq!(
+            krate.modules[0]
+                .interception
+                .as_ref()
+                .map(|interception| interception.load_callback),
+            Some(true)
+        );
         assert_eq!(krate.modules[0].nifs[0].function, "a");
         assert_eq!(krate.modules[0].nifs[0].disposition, "rustler-report-only");
         assert_eq!(krate.modules[0].nifs[0].evaluated_constant, Some(1));
