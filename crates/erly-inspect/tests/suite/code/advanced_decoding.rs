@@ -231,11 +231,9 @@ fn debug_info_distinguishes_none_lines_and_errors() {
 
 #[test]
 fn md5_and_chunk_decode_binary_undefined_and_errors() {
+    // Shared optional-binary contract: `undefined` maps to `None`, a
+    // non-binary reply and a badrpc envelope are typed errors.
     for parser in [parse_module_md5_reply, parse_get_chunk_reply] {
-        assert_eq!(
-            parser(Term::Binary(vec![1, 2, 3])).unwrap(),
-            Some(vec![1, 2, 3])
-        );
         assert_eq!(parser(atom("undefined")).unwrap(), None);
         assert!(matches!(
             parser(atom("wrong")),
@@ -246,4 +244,22 @@ fn md5_and_chunk_decode_binary_undefined_and_errors() {
             Err(CodeError::BadRpc { .. })
         ));
     }
+
+    // `code:module_md5/1` returns the BEAM checksum field: fixed 16-byte
+    // extent (`CHECKSUM_SIZE`), any other width is a typed error.
+    let digest: Vec<u8> = (0..16).collect();
+    assert_eq!(
+        parse_module_md5_reply(Term::Binary(digest)).unwrap(),
+        Some((0..16).collect::<Vec<u8>>())
+    );
+    assert!(matches!(
+        parse_module_md5_reply(Term::Binary(vec![1, 2, 3])),
+        Err(CodeError::WrongValueType { key: "md5", .. })
+    ));
+
+    // `code:get_chunk/2` extracts a named chunk: variable-size.
+    assert_eq!(
+        parse_get_chunk_reply(Term::Binary(vec![1, 2, 3])).unwrap(),
+        Some(vec![1, 2, 3])
+    );
 }

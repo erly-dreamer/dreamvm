@@ -90,7 +90,9 @@ pub fn parse_all_loaded_reply(mut term: Term) -> Result<Vec<ModuleEntry>, CodeEr
     }
     let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => std::mem::take(elements),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         _ => {
             return Err(CodeError::UnexpectedReply {
                 call,
@@ -392,8 +394,24 @@ pub fn parse_get_debug_info_reply(mut term: Term) -> Result<DebugInfo, CodeError
 }
 
 /// Parse `code:module_md5/1`.
+///
+/// The digest is the BEAM file's checksum field, always 16 bytes
+/// (`CHECKSUM_SIZE` in `erts/emulator/beam/beam_file.h`); any other width is
+/// a typed error. Named chunk extraction (`code:get_chunk/2`) is
+/// variable-size and keeps [`parse_get_chunk_reply`].
 pub fn parse_module_md5_reply(term: Term) -> Result<Option<Vec<u8>>, CodeError> {
-    parse_optional_binary(term, "code:module_md5")
+    let call = "code:module_md5";
+    parse_optional_binary(term, call)?.map_or(Ok(None), |bytes| {
+        if bytes.len() == 16 {
+            Ok(Some(bytes))
+        } else {
+            Err(CodeError::WrongValueType {
+                key: "md5",
+                call,
+                got: erly_etf::TermDescription::Binary { bytes: bytes.len() },
+            })
+        }
+    })
 }
 
 /// Parse `code:get_chunk/2`.
@@ -500,7 +518,9 @@ pub fn parse_get_path_reply(mut term: Term) -> Result<Vec<String>, CodeError> {
     }
     let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => std::mem::take(elements),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         _ => {
             return Err(CodeError::UnexpectedReply {
                 call,
@@ -941,7 +961,9 @@ pub fn parse_ensure_modules_loaded_reply(
             }
             let elements = match &mut fields[1] {
                 Term::Nil => Vec::new(),
-                Term::List { elements, .. } => std::mem::take(elements),
+                Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+                    std::mem::take(elements)
+                }
                 other => {
                     return Err(CodeError::WrongValueType {
                         key: "errors",
@@ -1193,7 +1215,9 @@ fn decode_module_status_pair_list(
 ) -> Result<Vec<(erly_symbols::Atom, ModuleStatus)>, CodeError> {
     let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => std::mem::take(elements),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         _ => {
             return Err(CodeError::UnexpectedReply {
                 call,
@@ -1261,10 +1285,16 @@ fn decode_module_status_atom(term: Term, call: &'static str) -> Result<ModuleSta
 /// Decode a `loaded_filename()` term: path string, `preloaded`, or
 /// `cover_compiled`. Returns a typed `CodeError` on any other shape.
 ///
-/// OTP returns `file:filename()` which over dist is a charlist (list of
-/// codepoint integers). Binaries do not appear on this wire path per the
-/// OTP source (`code_server.erl` stores `{Mod, File}` where `File` comes
-/// from `Filename :: file:filename() = string()`).
+/// Per the OTP source, the code-server module table stores the label the
+/// module was loaded under. The documented `loaded_filename()` type is a
+/// `file:filename()` charlist (a proper list of Unicode codepoint integers
+/// on this wire path) plus the two sentinel atoms `preloaded` and
+/// `cover_compiled`; the decoder accepts exactly that family. OTP's
+/// `load_binary/3` guard is wider than that type (any atom or any integer
+/// list passes, per `modp`/`int_list` and the `XXX Filename is also an
+/// atom()` note in `code.erl`), so a label stored outside the documented
+/// family surfaces here as a typed `WrongValueType` rather than being
+/// silently reinterpreted as path text.
 fn decode_loaded_filename(term: Term, call: &'static str) -> Result<ModuleSource, CodeError> {
     match &term {
         Term::Atom(a) if a.as_str() == "preloaded" => Ok(ModuleSource::Preloaded),
@@ -2066,5 +2096,86 @@ mod tests {
             panic!("expected BadRpc");
         };
         assert_eq!(*got, reason);
+    }
+
+    /// Build an improper list: `elems` followed by a non-Nil tail.
+    fn improper_list(elems: Vec<Term>) -> Term {
+        Term::List {
+            elements: elems,
+            tail: Box::new(atom_term("tail")),
+        }
+    }
+
+    /// An improper outer list tail is a typed error, not a silently
+    /// truncated inventory: the decoder validates the reply's full extent
+    /// before projecting entries.
+    #[test]
+    fn all_loaded_improper_tail_is_unexpected_reply() {
+        let reply = improper_list(vec![tuple2(
+            atom_term("my_mod"),
+            charlist("/lib/my_mod.beam"),
+        )]);
+        let result = parse_all_loaded_reply(reply);
+        assert!(
+            matches!(result, Err(CodeError::UnexpectedReply { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn get_path_improper_tail_is_unexpected_reply() {
+        let result = parse_get_path_reply(improper_list(vec![charlist("/usr/lib/erlang/lib")]));
+        assert!(
+            matches!(result, Err(CodeError::UnexpectedReply { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn module_status_all_improper_tail_is_unexpected_reply() {
+        let reply = improper_list(vec![tuple2(atom_term("my_mod"), atom_term("loaded"))]);
+        let result = parse_module_status_all_reply(reply);
+        assert!(
+            matches!(result, Err(CodeError::UnexpectedReply { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// The nested failure list of `{error, [{Module, What}]}` is validated
+    /// to its full extent before its pairs are projected.
+    #[test]
+    fn ensure_modules_loaded_improper_failure_tail_is_wrong_value_type() {
+        let failure = improper_list(vec![tuple2(atom_term("nope"), atom_term("nofile"))]);
+        let reply = tuple2(atom_term("error"), failure);
+        let result = parse_ensure_modules_loaded_reply(reply);
+        assert!(
+            matches!(result, Err(CodeError::WrongValueType { key: "errors", .. })),
+            "{result:?}"
+        );
+    }
+
+    /// `code:module_md5/1` returns the BEAM checksum field, always 16
+    /// bytes; any other width is a typed error. Named chunk extraction
+    /// stays variable-size.
+    #[test]
+    fn module_md5_fixed_extent_enforced() {
+        let digest: Vec<Term> = (0..16).map(small_int).collect();
+        let full = Term::Binary(
+            digest
+                .iter()
+                .map(|t| match t {
+                    Term::SmallInteger(n) => *n,
+                    _ => unreachable!("built from small_int"),
+                })
+                .collect(),
+        );
+        assert_eq!(parse_module_md5_reply(full).unwrap().unwrap().len(), 16);
+
+        let short = Term::Binary(vec![1, 2, 3]);
+        let result = parse_module_md5_reply(short);
+        assert!(
+            matches!(result, Err(CodeError::WrongValueType { key: "md5", .. })),
+            "{result:?}"
+        );
     }
 }
