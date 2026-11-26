@@ -38,6 +38,9 @@
 #     select_body_list_bare_tuple_element_raises_badarg
 # - All `expected_exception` entries (the otp_expr harness is value-only)
 
+# `otp_version` tracks the most recent driven refresh; `generated_at` records
+# the original generation time and is preserved verbatim across refreshes
+# (the regenerator updates only the version stamp).
 [provenance]
 otp_version = "29.1.2"
 generated_at = "2026-05-29T00:00:00Z"
