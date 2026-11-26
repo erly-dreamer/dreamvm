@@ -145,12 +145,17 @@ fn drop_does_not_send_any_envelope() {
     assert_eq!(messages.len(), 0, "Drop must not send any envelope");
 }
 
-/// A decode error leaves the connection usable.
+/// A peer RPC error reply leaves the connection usable.
+///
+/// This fixture covers the `{badrpc, _}` branch specifically: the remote
+/// side crashed or the node is going down (`{badrpc, nodedown}` is the
+/// canonical OTP shape). A malformed status *shape* (which surfaces as
+/// `UnexpectedReply` before the status decoder) is covered by the
+/// reply_unwrapping fixtures; recovery from that branch is the tokio
+/// lifecycle fixture's case.
 #[test]
-fn decode_error_connection_remains_usable() {
+fn badrpc_reply_connection_remains_usable() {
     // First reply: a badrpc envelope -- triggers BadRpc for get_status.
-    // (A real badrpc arrives when the remote side crashes or the node is
-    // going down; `{badrpc, nodedown}` is the canonical OTP shape.)
     let bad = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
     // Second reply: a valid bare state term for get_state.
     let good = atom_term("idle_state");

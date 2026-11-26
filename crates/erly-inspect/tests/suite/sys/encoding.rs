@@ -11,11 +11,14 @@ use erly_inspect::sys::{
 };
 use erly_symbols::{Atom, Pid};
 
+/// Expose the argument elements of a proper list. An improper tail must
+/// fail the helper (and therefore the test) rather than present the head
+/// elements as a well-formed argument list.
 fn extract_list_elements(t: &Term) -> &[Term] {
     match t {
-        Term::List { elements, .. } => elements.as_slice(),
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.as_slice(),
         Term::Nil => &[],
-        _ => panic!("expected list, got {t:?}"),
+        _ => panic!("expected proper list, got {t:?}"),
     }
 }
 
@@ -151,7 +154,11 @@ fn log_flag_on_last_above_i32_max_encodes_bigint_not_panic() {
             assert_eq!(fields[0], atom_term("true"));
             match &fields[1] {
                 Term::BigInt(b) => {
-                    // u32::MAX little-endian = [0xFF, 0xFF, 0xFF, 0xFF].
+                    // u32::MAX positive little-endian =
+                    // [0xFF, 0xFF, 0xFF, 0xFF]; the sign must be compared
+                    // too -- the same digits with the negative sign would
+                    // denote -4294967295, not the supplied positive value.
+                    assert_eq!(b.sign, erly_etf::Sign::Positive);
                     assert_eq!(b.digits, vec![0xFF, 0xFF, 0xFF, 0xFF]);
                 }
                 other => panic!("expected BigInt for u32::MAX, got {other:?}"),
@@ -224,9 +231,19 @@ fn trace_timeout_covers_zero_and_large_milliseconds() {
         if value == i32::MAX as u64 {
             assert_eq!(timeout, &Term::Integer(i32::MAX));
         } else {
-            assert!(
-                matches!(timeout, Term::BigInt(bigint) if bigint.sign == erly_etf::Sign::Positive)
-            );
+            // Compare the full value: sign and little-endian digits (high
+            // zero bytes trimmed). i32::MAX + 1 = 0x80000000; u64::MAX is
+            // eight 0xFF bytes. The same positive carrier for both inputs
+            // would satisfy a sign-only assertion.
+            let Term::BigInt(bigint) = timeout else {
+                panic!("expected BigInt for {value}, got {timeout:?}");
+            };
+            assert_eq!(bigint.sign, erly_etf::Sign::Positive);
+            let mut expected = value.to_le_bytes().to_vec();
+            while expected.last() == Some(&0) {
+                expected.pop();
+            }
+            assert_eq!(bigint.digits, expected, "digits for {value}");
         }
     }
 }

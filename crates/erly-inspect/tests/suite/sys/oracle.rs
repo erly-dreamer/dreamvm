@@ -30,9 +30,75 @@ struct Entry {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The frozen capture's scenario roster: one row per label. The reader
+/// asserts every label is present exactly once so a truncated fixture (or
+/// a repeated row) fails the oracle instead of silently shrinking
+/// coverage to the remaining rows.
+const EXPECTED_SCENARIOS: &[&str] = &[
+    "get_status named local gen_server",
+    "trace enables event printing",
+    "trace timeout form disables event printing",
+    "get_log extracts recorded events from debug structure",
+    "get_status pid-targeted gen_server",
+    "get_status suspended gen_server",
+    "get_status explicit finite timeout",
+    "get_state returns callback state atom",
+    "get_state preserves badrpc-shaped callback state",
+    "get_state explicit infinite timeout",
+    "suspend returns ok",
+    "resume returns ok after suspend",
+    "no_debug returns ok after log_on",
+    "terminate with normal reason returns ok",
+    "change_code on suspended gen_server returns ok",
+    "change_code explicit finite timeout returns ok",
+];
+
+/// Every dispatch label the reader understands; each must appear in the
+/// fixture at least once.
+const EXPECTED_DISPATCH_LABELS: &[&str] = &[
+    "get_status",
+    "get_status_pid",
+    "get_status_timeout",
+    "get_state",
+    "get_state_timeout",
+    "trace",
+    "trace_timeout",
+    "get_log",
+    "suspend",
+    "resume",
+    "no_debug",
+    "terminate",
+    "change_code",
+    "change_code_timeout",
+];
+
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
     assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
+
+    // The capture must cover the complete frozen roster exactly once, and
+    // every dispatch label must be exercised.
+    let mut seen = std::collections::HashSet::new();
+    for entry in &parsed.entry {
+        let inserted = seen.insert(entry.description.as_str());
+        assert!(
+            inserted,
+            "duplicate oracle scenario description: {:?}",
+            entry.description
+        );
+    }
+    for expected in EXPECTED_SCENARIOS {
+        assert!(
+            seen.contains(*expected),
+            "oracle roster is missing scenario {expected:?}"
+        );
+    }
+    for label in EXPECTED_DISPATCH_LABELS {
+        assert!(
+            parsed.entry.iter().any(|entry| &entry.bif == label),
+            "oracle roster has no row for dispatch label {label:?}"
+        );
+    }
     parsed.entry
 }
 

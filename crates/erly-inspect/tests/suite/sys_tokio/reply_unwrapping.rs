@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_symbols::Pid;
 
@@ -75,10 +76,31 @@ fn time_term() -> Term {
     Term::Tuple(vec![date, time])
 }
 
+/// Distinct current time (start_time is one hour and one second earlier):
+/// swapped outputs or reuse of one input for both slots must fail the
+/// fixture.
+fn current_time_term() -> Term {
+    time_term()
+}
+
+fn start_time_term() -> Term {
+    let date = Term::Tuple(vec![
+        Term::Integer(2024_i32),
+        Term::SmallInteger(1_u8),
+        Term::SmallInteger(15_u8),
+    ]);
+    let time = Term::Tuple(vec![
+        Term::SmallInteger(8_u8),
+        Term::SmallInteger(0_u8),
+        Term::SmallInteger(1_u8),
+    ]);
+    Term::Tuple(vec![date, time])
+}
+
 fn full_stats_proplist() -> Term {
     proper_list(vec![
-        Term::Tuple(vec![atom_term("start_time"), time_term()]),
-        Term::Tuple(vec![atom_term("current_time"), time_term()]),
+        Term::Tuple(vec![atom_term("start_time"), start_time_term()]),
+        Term::Tuple(vec![atom_term("current_time"), current_time_term()]),
         Term::Tuple(vec![atom_term("reductions"), Term::SmallInteger(50_u8)]),
         Term::Tuple(vec![atom_term("messages_in"), Term::SmallInteger(5_u8)]),
         Term::Tuple(vec![atom_term("messages_out"), Term::SmallInteger(3_u8)]),
@@ -202,6 +224,113 @@ async fn trace_and_get_log_surface_reply_errors() {
     ));
 }
 
+/// Extract `(function, args)` from a recorded `RegSend` call envelope,
+/// requiring a proper argument list.
+fn recorded_call(msg: &DistMessage) -> (String, Vec<Term>) {
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    let args = if matches!(&request[3], Term::Nil) {
+        Vec::new()
+    } else {
+        let Term::List { elements, tail } = &request[3] else {
+            panic!("args are a list, got {:?}", request[3]);
+        };
+        assert!(
+            matches!(tail.as_ref(), Term::Nil),
+            "args list must be proper, got tail {tail:?}"
+        );
+        elements.clone()
+    };
+    (f.as_str().to_owned(), args)
+}
+
+/// Every timed wrapper transmits the finite timer it was given: the sweep
+/// asserts the operation, the full argument arity, and the final 500 ms
+/// timer per call (the mock's reply selection alone cannot distinguish
+/// them).
+#[tokio::test]
+async fn timeout_sweep_transmits_operation_arity_and_timer() {
+    let mut replies = vec![status_reply("callback"), atom_term("state")];
+    replies.extend(std::iter::repeat_with(|| atom_term("ok")).take(8));
+    let (live, sent) = {
+        let (adapter, sent) = MockAsyncAdapter::new(replies);
+        let live = SysTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        (live, sent)
+    };
+    let timeout = SysTimeout::Millis(500);
+    live.get_status_with_timeout(atom_term("s"), timeout)
+        .await
+        .expect("get_status");
+    live.get_state_with_timeout(atom_term("s"), timeout)
+        .await
+        .expect("get_state");
+    live.log_with_timeout(atom_term("s"), LogFlag::Off, timeout)
+        .await
+        .expect("log");
+    live.statistics_with_timeout(atom_term("s"), StatisticsFlag::Off, timeout)
+        .await
+        .expect("statistics");
+    live.suspend_with_timeout(atom_term("s"), timeout)
+        .await
+        .expect("suspend");
+    live.resume_with_timeout(atom_term("s"), timeout)
+        .await
+        .expect("resume");
+    live.terminate_with_timeout(atom_term("s"), atom_term("shutdown"), timeout)
+        .await
+        .expect("terminate");
+    live.no_debug_with_timeout(atom_term("s"), timeout)
+        .await
+        .expect("no_debug");
+    live.change_code_with_timeout(
+        atom_term("s"),
+        erly_symbols::Atom::known("callback"),
+        atom_term("old"),
+        atom_term("extra"),
+        timeout,
+    )
+    .await
+    .expect("change_code");
+    live.remove_with_timeout(atom_term("s"), atom_term("debug_id"), timeout)
+        .await
+        .expect("remove");
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 10, "ten timed wrappers");
+    let expected: &[(&str, usize)] = &[
+        ("get_status", 2),
+        ("get_state", 2),
+        ("log", 3),
+        ("statistics", 3),
+        ("suspend", 2),
+        ("resume", 2),
+        ("terminate", 3),
+        ("no_debug", 2),
+        ("change_code", 5),
+        ("remove", 3),
+    ];
+    for (msg, (fname, arity)) in messages.iter().zip(expected) {
+        let (f, args) = recorded_call(msg);
+        assert_eq!(&f, fname, "operation order");
+        assert_eq!(args.len(), *arity, "{fname} arity");
+        assert_eq!(
+            args.last().expect("non-empty args"),
+            &Term::Integer(500),
+            "{fname} must transmit the configured finite timer"
+        );
+    }
+}
+
 #[tokio::test]
 async fn timeout_methods_drive_all_supported_operations() {
     let live = build_live(vec![
@@ -301,7 +430,18 @@ async fn statistics_stats_variant_decodes_correctly() {
         .statistics(atom_term("code_server"), StatisticsFlag::Get)
         .await
         .expect("statistics");
-    let expected_dt = DateTime {
+    // Each time slot must decode to its own value: OTP's sys uses the
+    // saved sample for start_time and a fresh local-time query for
+    // current_time, so a swapped or shared slot is a defect.
+    let start_dt = DateTime {
+        year: 2024,
+        month: 1,
+        day: 15,
+        hour: 8,
+        minute: 0,
+        second: 1,
+    };
+    let current_dt = DateTime {
         year: 2024,
         month: 1,
         day: 15,
@@ -314,8 +454,8 @@ async fn statistics_stats_variant_decodes_correctly() {
             assert_eq!(s.reductions, 50);
             assert_eq!(s.messages_in, 5);
             assert_eq!(s.messages_out, 3);
-            assert_eq!(s.start_time, expected_dt, "start_time mismatch");
-            assert_eq!(s.current_time, expected_dt, "current_time mismatch");
+            assert_eq!(s.start_time, start_dt, "start_time mismatch");
+            assert_eq!(s.current_time, current_dt, "current_time mismatch");
         }
         other => panic!("expected Stats, got {other:?}"),
     }

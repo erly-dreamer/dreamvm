@@ -53,26 +53,41 @@ fn stat_pair(key: &str, val: u8) -> Term {
     Term::Tuple(vec![atom_term(key), Term::SmallInteger(val)])
 }
 
-fn time_term() -> Term {
-    // {{2024, 1, 15}, {10, 30, 0}}
+fn time_term_at(hour: u8, minute: u8, second: u8) -> Term {
+    // {{2024, 1, 15}, {H, M, S}}
     let date = Term::Tuple(vec![
         Term::Integer(2024_i32),
         Term::SmallInteger(1_u8),
         Term::SmallInteger(15_u8),
     ]);
     let time = Term::Tuple(vec![
-        Term::SmallInteger(10_u8),
-        Term::SmallInteger(30_u8),
-        Term::SmallInteger(0_u8),
+        Term::SmallInteger(hour),
+        Term::SmallInteger(minute),
+        Term::SmallInteger(second),
     ]);
     Term::Tuple(vec![date, time])
 }
 
-/// Build a complete statistics proplist reply.
+fn time_term() -> Term {
+    time_term_at(10, 30, 0)
+}
+
+/// Distinct start and current times: swapped outputs or reuse of one
+/// input for both slots must fail the fixture.
+fn start_time_term() -> Term {
+    time_term_at(8, 0, 1)
+}
+
+fn current_time_term() -> Term {
+    time_term_at(10, 30, 0)
+}
+
+/// Build a complete statistics proplist reply with distinct start and
+/// current times.
 fn full_stats_reply() -> Term {
     proper_list(vec![
-        Term::Tuple(vec![atom_term("start_time"), time_term()]),
-        Term::Tuple(vec![atom_term("current_time"), time_term()]),
+        Term::Tuple(vec![atom_term("start_time"), start_time_term()]),
+        Term::Tuple(vec![atom_term("current_time"), current_time_term()]),
         stat_pair("reductions", 100),
         stat_pair("messages_in", 10),
         stat_pair("messages_out", 5),
@@ -448,8 +463,18 @@ fn log_get_with_multiple_events_returns_vec() {
     ]);
     let reply = Term::Tuple(vec![atom_term("ok"), events]);
     let result = parse_log_reply(reply, LOG).expect("log");
+    // Compare the full vector: reversal or substitution preserving the
+    // count must fail.
+    let expected = vec![
+        Term::Tuple(vec![atom_term("in"), atom_term("some_msg")]),
+        Term::Tuple(vec![
+            atom_term("out"),
+            atom_term("reply"),
+            atom_term("from"),
+        ]),
+    ];
     match result {
-        LogReply::Events(evs) => assert_eq!(evs.len(), 2),
+        LogReply::Events(evs) => assert_eq!(evs, expected),
         other => panic!("expected Events([_, _]), got {other:?}"),
     }
 }
@@ -590,18 +615,33 @@ fn statistics_get_full_proplist_returns_stats() {
             assert_eq!(s.reductions, 100);
             assert_eq!(s.messages_in, 10);
             assert_eq!(s.messages_out, 5);
-            // start_time and current_time are now typed DateTime;
-            // time_term() encodes {{2024,1,15},{10,30,0}}.
-            let expected = DateTime {
-                year: 2024,
-                month: 1,
-                day: 15,
-                hour: 10,
-                minute: 30,
-                second: 0,
-            };
-            assert_eq!(s.start_time, expected);
-            assert_eq!(s.current_time, expected);
+            // Each time slot must decode to its own value: OTP's sys uses
+            // the saved sample for start_time and a fresh local-time query
+            // for current_time, so a swapped or shared slot is a defect.
+            assert_eq!(
+                s.start_time,
+                DateTime {
+                    year: 2024,
+                    month: 1,
+                    day: 15,
+                    hour: 8,
+                    minute: 0,
+                    second: 1
+                },
+                "start_time"
+            );
+            assert_eq!(
+                s.current_time,
+                DateTime {
+                    year: 2024,
+                    month: 1,
+                    day: 15,
+                    hour: 10,
+                    minute: 30,
+                    second: 0
+                },
+                "current_time"
+            );
         }
         other => panic!("expected Stats, got {other:?}"),
     }
@@ -719,17 +759,71 @@ fn statistics_missing_messages_out_is_missing_key() {
 
 #[test]
 fn statistics_unknown_extra_key_tolerated() {
-    let reply_payload = proper_list(vec![
-        Term::Tuple(vec![atom_term("start_time"), time_term()]),
-        Term::Tuple(vec![atom_term("current_time"), time_term()]),
-        stat_pair("reductions", 0),
-        stat_pair("messages_in", 0),
-        stat_pair("messages_out", 0),
-        stat_pair("future_counter", 42),
-    ]);
-    let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
-    let result = parse_statistics_reply(reply, STATISTICS).expect("statistics");
-    assert!(matches!(result, StatisticsReply::Stats(_)));
+    // Distinct non-zero values so a field-mapping regression in the
+    // extended reply cannot satisfy a variant-only predicate.
+    let baseline_payload = || {
+        proper_list(vec![
+            Term::Tuple(vec![atom_term("start_time"), start_time_term()]),
+            Term::Tuple(vec![atom_term("current_time"), current_time_term()]),
+            stat_pair("reductions", 7),
+            stat_pair("messages_in", 3),
+            stat_pair("messages_out", 9),
+        ])
+    };
+    let without = parse_statistics_reply(
+        Term::Tuple(vec![atom_term("ok"), baseline_payload()]),
+        STATISTICS,
+    )
+    .expect("statistics without extension");
+
+    let mut extended_payload = baseline_payload();
+    let proper = match &mut extended_payload {
+        Term::List { elements, .. } => std::mem::take(elements),
+        other => panic!("expected list payload, got {other:?}"),
+    };
+    let mut extended_elems = proper;
+    extended_elems.push(stat_pair("future_counter", 42));
+    let extended = parse_statistics_reply(
+        Term::Tuple(vec![atom_term("ok"), proper_list(extended_elems)]),
+        STATISTICS,
+    )
+    .expect("statistics with extension");
+
+    // The unknown property is skipped and every known field decodes to the
+    // same value as without it (StatisticsReply is not PartialEq, so
+    // compare the inner stats structs).
+    let StatisticsReply::Stats(baseline) = without else {
+        panic!("expected Stats, got {without:?}");
+    };
+    let StatisticsReply::Stats(extended_stats) = extended else {
+        panic!("expected Stats, got {extended:?}");
+    };
+    assert_eq!(baseline, extended_stats);
+    assert_eq!(baseline.reductions, 7);
+    assert_eq!(baseline.messages_in, 3);
+    assert_eq!(baseline.messages_out, 9);
+    assert_eq!(
+        baseline.start_time,
+        DateTime {
+            year: 2024,
+            month: 1,
+            day: 15,
+            hour: 8,
+            minute: 0,
+            second: 1
+        }
+    );
+    assert_eq!(
+        baseline.current_time,
+        DateTime {
+            year: 2024,
+            month: 1,
+            day: 15,
+            hour: 10,
+            minute: 30,
+            second: 0
+        }
+    );
 }
 
 #[test]
