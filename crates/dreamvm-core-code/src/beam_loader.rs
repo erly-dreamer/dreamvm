@@ -2690,7 +2690,11 @@ impl<'a> LowerCtx<'a> {
                 // Only the association form prepares a pre-sorted literal keys
                 // tuple, so the exact form skips the static-key collection.
                 let is_assoc = op == "put_map_assoc";
-                let mut all_static_keys = Vec::with_capacity(items.len() / 2);
+                let mut all_static_keys = if is_assoc {
+                    Vec::with_capacity(items.len() / 2)
+                } else {
+                    Vec::new()
+                };
                 let mut static_ok = is_assoc;
                 for [k_item, v_item] in operand_pairs(items, op)? {
                     let k_op = self.lower_operand_ref(k_item, op)?;
