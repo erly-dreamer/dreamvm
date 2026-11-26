@@ -7,7 +7,7 @@ use dreamvm_test_support::otp_harness::{
 use erly_dist::blocking::DistConnection;
 use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
-use erly_symbols::{Atom, NodeName};
+use erly_symbols::{Atom, NodeName, Pid};
 
 use erly_inspect::anchor::{Anchor, CleanupAction};
 
@@ -171,6 +171,38 @@ fn ets_table_exists(fixture: &OtpFixture, table_name: Atom) -> bool {
     )
     .unwrap_or_else(|e| panic!("ets probe failed after retries: {e}"));
     !matches!(&reply, Term::Atom(a) if a.as_str() == "undefined")
+}
+
+/// Probe whether `pid` is alive on the fixture via
+/// `erlang:is_process_alive/1`.
+///
+/// Same fresh-probe-connection + retry discipline as [`ets_table_exists`]:
+/// the caller's own connection is torn down by the time it could observe
+/// an exit, and a brand-new probe connect can briefly race the peer's
+/// net_kernel cleanup of a predecessor connection.
+fn peer_process_alive(fixture: &OtpFixture, pid: Pid) -> bool {
+    let probe_short_name = format!("aliveprobe{}", rand_suffix());
+    let reply = try_with_retry(
+        5,
+        Duration::from_millis(300),
+        |_e: &String| true, // every probe-side error is a transient worth retrying
+        || {
+            let (mut conn, mut rpc) = connect_to_fixture(fixture, &probe_short_name);
+            run_rpc_call(
+                &mut conn,
+                &mut rpc,
+                Atom::known("erlang"),
+                Atom::known("is_process_alive"),
+                proper_list(vec![Term::Pid(pid.clone())]),
+            )
+        },
+    )
+    .unwrap_or_else(|e| panic!("is_process_alive probe failed after retries: {e}"));
+    match &reply {
+        Term::Atom(a) if a.as_str() == "true" => true,
+        Term::Atom(a) if a.as_str() == "false" => false,
+        other => panic!("unexpected is_process_alive reply: {other:?}"),
+    }
 }
 
 /// Tiny per-attempt suffix so each probe uses a distinct local short
@@ -350,9 +382,9 @@ fn explicit_cleanup_now_runs_synchronously() {
 // Scenario 3: dismiss does NOT run actions
 // ---------------------------------------------------------------------------
 
-/// Install an anchor with a `DeleteEtsTable` action; call `dismiss`; assert
-/// the table STILL EXISTS afterward -- dismiss exits the anchor process
-/// without running its actions.
+/// Install an anchor with a `DeleteEtsTable` action; call `dismiss`; observe
+/// the peer-side anchor process exit, then assert the table STILL EXISTS:
+/// dismiss exits the anchor process without running its actions.
 ///
 /// Contrast with scenario 2 (explicit_cleanup_now_runs_synchronously) which
 /// proves the action DOES run when cleanup_now is called. The two scenarios
@@ -384,8 +416,9 @@ fn dismiss_does_not_run_actions() {
     );
 
     // Connect + install + dismiss. Retry past the transient post-probe
-    // handshake race (see scenario 1).
-    try_with_retry(
+    // handshake race (see scenario 1). The peer-side anchor pid is kept so
+    // its actual exit can be observed below.
+    let anchor_pid = try_with_retry(
         5,
         Duration::from_millis(300),
         |e: &erly_inspect::anchor::AnchorError<erly_dist::blocking::DistBlockingError>| {
@@ -401,13 +434,30 @@ fn dismiss_does_not_run_actions() {
                 vec![CleanupAction::DeleteEtsTable(table_name.clone())],
                 TIMEOUT,
             )?;
+            let pid = anchor.anchor_pid().clone();
             eprintln!("anchor installed, calling dismiss");
             anchor.dismiss(TIMEOUT)?;
             eprintln!("dismiss returned Ok(())");
-            Ok(())
+            Ok(pid)
         },
     )
     .unwrap_or_else(|e| panic!("Anchor::install + dismiss after retries: {e}"));
+
+    // The dismiss reply is sent from the peer owner's terminal branch, so
+    // reply receipt alone does not prove exit: wait until the anchor
+    // process is actually gone before probing the table. A still-running
+    // owner that later ran its actions must not pass this test.
+    poll_until(
+        || {
+            if peer_process_alive(&fixture, anchor_pid.clone()) {
+                PollStep::NotYet
+            } else {
+                PollStep::Found(())
+            }
+        },
+        Duration::from_secs(10),
+    )
+    .expect("peer-side anchor process should exit after dismiss");
 
     // Give the dist connection time to fully close before probing. A small
     // sleep avoids the transient case where the OTP node is still processing
