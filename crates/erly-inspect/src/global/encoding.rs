@@ -34,6 +34,26 @@ use crate::global::types::{LockId, LockRetries};
 
 pub use crate::deps::erly_rpc::RpcEnvelope;
 
+/// One call label per operation, shared by the owned wire envelopes in
+/// this module and the borrowed [`crate::rpc_call::RpcCall`] descriptors
+/// in `calls.rs`, so reply diagnostics name the same call on both routes.
+pub(crate) mod labels {
+    pub(crate) const REGISTERED_NAMES: &str = "global:registered_names";
+    pub(crate) const WHEREIS_NAME: &str = "global:whereis_name";
+    pub(crate) const REGISTER_NAME: &str = "global:register_name";
+    pub(crate) const UNREGISTER_NAME: &str = "global:unregister_name";
+    pub(crate) const RE_REGISTER_NAME: &str = "global:re_register_name";
+    pub(crate) const SET_LOCK_1: &str = "global:set_lock/1";
+    pub(crate) const SET_LOCK_2: &str = "global:set_lock/2";
+    pub(crate) const SET_LOCK_3: &str = "global:set_lock/3";
+    pub(crate) const DEL_LOCK_1: &str = "global:del_lock/1";
+    pub(crate) const DEL_LOCK_2: &str = "global:del_lock/2";
+    pub(crate) const SYNC_0: &str = "global:sync/0";
+    pub(crate) const SYNC_1: &str = "global:sync/1";
+    pub(crate) const DISCONNECT_0: &str = "global:disconnect/0";
+    pub(crate) const INFO_0: &str = "global:info/0";
+}
+
 // ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
@@ -50,7 +70,7 @@ pub fn encode_registered_names_call() -> RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("registered_names"),
         args: Term::Nil,
-        label: "global:registered_names",
+        label: labels::REGISTERED_NAMES,
     }
 }
 
@@ -70,15 +90,18 @@ pub fn encode_whereis_name_call(name: Term) -> RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("whereis_name"),
         args: list1(name),
-        label: "global:whereis_name",
+        label: labels::WHEREIS_NAME,
     }
 }
 
 /// Encode a `global:register_name(Name, Pid)` envelope.
 ///
 /// Reply is `yes` (registration succeeded) or `no` (the name is already
-/// registered, or `Pid` is already registered under a different name).
-/// Decoded by [`crate::global::parse_register_name_reply`] to `true` / `false`.
+/// registered, or -- under OTP's default duplicate-PID policy -- `Pid` is
+/// already registered under a different name; Kernel's
+/// `global_multi_name_action = allow` opts out of the duplicate-PID
+/// rejection). Decoded by [`crate::global::parse_register_name_reply`] to
+/// `true` / `false`.
 ///
 /// Uses OTP's default conflict-resolution fun internally -- see the module
 /// docs for why no fun crosses the wire.
@@ -90,7 +113,7 @@ pub fn encode_register_name_call(name: Term, pid: Pid) -> RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("register_name"),
         args: list2(name, Term::Pid(pid)),
-        label: "global:register_name",
+        label: labels::REGISTER_NAME,
     }
 }
 
@@ -108,7 +131,7 @@ pub fn encode_unregister_name_call(name: Term) -> RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("unregister_name"),
         args: list1(name),
-        label: "global:unregister_name",
+        label: labels::UNREGISTER_NAME,
     }
 }
 
@@ -130,7 +153,7 @@ pub fn encode_re_register_name_call(name: Term, pid: Pid) -> RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("re_register_name"),
         args: list2(name, Term::Pid(pid)),
-        label: "global:re_register_name",
+        label: labels::RE_REGISTER_NAME,
     }
 }
 
@@ -151,7 +174,7 @@ pub fn encode_set_lock_call(id: LockId) -> RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("set_lock"),
         args: list1(id.into_term()),
-        label: "global:set_lock/1",
+        label: labels::SET_LOCK_1,
     }
 }
 
@@ -168,7 +191,7 @@ pub fn encode_set_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelo
         module: Atom::known("global"),
         function: Atom::known("set_lock"),
         args: list2(id.into_term(), node_list(nodes)),
-        label: "global:set_lock/2",
+        label: labels::SET_LOCK_2,
     }
 }
 
@@ -198,7 +221,7 @@ pub fn encode_set_lock_retries_call(
                 LockRetries::Infinity => Term::Atom(Atom::known("infinity")),
             },
         ),
-        label: "global:set_lock/3",
+        label: labels::SET_LOCK_3,
     }
 }
 
@@ -215,7 +238,7 @@ pub fn encode_del_lock_call(id: LockId) -> RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("del_lock"),
         args: list1(id.into_term()),
-        label: "global:del_lock/1",
+        label: labels::DEL_LOCK_1,
     }
 }
 
@@ -229,7 +252,7 @@ pub fn encode_del_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelo
         module: Atom::known("global"),
         function: Atom::known("del_lock"),
         args: list2(id.into_term(), node_list(nodes)),
-        label: "global:del_lock/2",
+        label: labels::DEL_LOCK_2,
     }
 }
 
@@ -239,7 +262,7 @@ pub fn encode_sync_call() -> RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("sync"),
         args: Term::Nil,
-        label: "global:sync/0",
+        label: labels::SYNC_0,
     }
 }
 
@@ -249,7 +272,7 @@ pub fn encode_sync_nodes_call(nodes: Vec<NodeName>) -> RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("sync"),
         args: list1(node_list(nodes)),
-        label: "global:sync/1",
+        label: labels::SYNC_1,
     }
 }
 
@@ -259,7 +282,7 @@ pub fn encode_disconnect_call() -> RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("disconnect"),
         args: Term::Nil,
-        label: "global:disconnect/0",
+        label: labels::DISCONNECT_0,
     }
 }
 
@@ -269,7 +292,7 @@ pub fn encode_info_call() -> RpcEnvelope {
         module: Atom::known("global"),
         function: Atom::known("info"),
         args: Term::Nil,
-        label: "global:info/0",
+        label: labels::INFO_0,
     }
 }
 

@@ -154,6 +154,10 @@ pub use encoding::{
 pub use error::GlobalError;
 pub use types::{LockId, LockRetries};
 
+// Single-source call labels shared by the owned wire envelopes and the
+// borrowed codec descriptors in `calls.rs` (crate-private).
+pub(crate) use encoding::labels;
+
 // The workspace vocabulary this crate's own public surface hands back,
 // re-exported so a caller does not need a second dependency to name
 // something it was given.

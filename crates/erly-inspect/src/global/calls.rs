@@ -9,7 +9,7 @@ use crate::global::{
     encode_disconnect_call, encode_info_call, encode_re_register_name_call,
     encode_register_name_call, encode_registered_names_call, encode_set_lock_call,
     encode_set_lock_nodes_call, encode_set_lock_retries_call, encode_sync_call,
-    encode_sync_nodes_call, encode_unregister_name_call, encode_whereis_name_call,
+    encode_sync_nodes_call, encode_unregister_name_call, encode_whereis_name_call, labels,
     parse_del_lock_reply, parse_disconnect_reply, parse_info_reply, parse_re_register_name_reply,
     parse_register_name_reply, parse_registered_names_reply, parse_set_lock_reply,
     parse_sync_reply, parse_unregister_name_reply, parse_whereis_name_reply,
@@ -117,6 +117,13 @@ impl RpcCall for ReRegisterName {
 }
 
 /// Typed `global:set_lock(Id)` call.
+///
+/// The `bool` output is the peer's operation result. When it is `true`
+/// for a nonempty target node set, the executing BEAM process (the RPC
+/// worker that delivered this call) is the recorded lock holder: the
+/// lock's lifetime is that worker's, not the Rust caller's. An empty
+/// target node set returns `true` immediately without recording any
+/// lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetLock {
     /// Lock identity.
@@ -137,6 +144,11 @@ impl RpcCall for SetLock {
 }
 
 /// Typed `global:set_lock(Id, Nodes)` call.
+///
+/// The `bool` output is the peer's operation result (an empty `nodes`
+/// list is an immediate peer-side success with no lock operation). Lock
+/// custody matches [`SetLock`]: the executing BEAM process is the
+/// recorded holder when acquisition occurs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetLockNodes {
     /// Lock identity.
@@ -159,6 +171,10 @@ impl RpcCall for SetLockNodes {
 }
 
 /// Typed `global:set_lock(Id, Nodes, Retries)` call.
+///
+/// The `bool` output is the peer's operation result. Lock custody
+/// matches [`SetLock`]: the executing BEAM process is the recorded
+/// holder when acquisition occurs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetLockRetries {
     /// Lock identity.
@@ -312,52 +328,78 @@ macro_rules! impl_inspect_rpc_call {
     };
 }
 
+// The borrowed-route decode labels are the same single-source constants
+// the owned wire envelopes use (see `encoding::labels`), so reply
+// diagnostics agree across both codec routes.
 impl_inspect_rpc_call!(
     RegisteredNames,
     Vec<Term>,
-    "global:registered_names",
+    labels::REGISTERED_NAMES,
     parse_registered_names_reply
 );
 impl_inspect_rpc_call!(
     WhereisName,
     Option<Pid>,
-    "global:whereis_name",
+    labels::WHEREIS_NAME,
     parse_whereis_name_reply
 );
 impl_inspect_rpc_call!(
     RegisterName,
     bool,
-    "global:register_name",
+    labels::REGISTER_NAME,
     parse_register_name_reply
 );
 impl_inspect_rpc_call!(
     UnregisterName,
     (),
-    "global:unregister_name",
+    labels::UNREGISTER_NAME,
     parse_unregister_name_reply
 );
 impl_inspect_rpc_call!(
     ReRegisterName,
     (),
-    "global:re_register_name",
+    labels::RE_REGISTER_NAME,
     parse_re_register_name_reply
 );
-impl_inspect_rpc_call!(SetLock, bool, "global:set_lock", parse_set_lock_reply);
-impl_inspect_rpc_call!(SetLockNodes, bool, "global:set_lock", parse_set_lock_reply);
+impl_inspect_rpc_call!(SetLock, bool, labels::SET_LOCK_1, parse_set_lock_reply);
+impl_inspect_rpc_call!(SetLockNodes, bool, labels::SET_LOCK_2, parse_set_lock_reply);
 impl_inspect_rpc_call!(
     SetLockRetries,
     bool,
-    "global:set_lock",
+    labels::SET_LOCK_3,
     parse_set_lock_reply
 );
-impl_inspect_rpc_call!(DelLock, (), "global:del_lock", parse_del_lock_reply);
-impl_inspect_rpc_call!(DelLockNodes, (), "global:del_lock", parse_del_lock_reply);
-impl_inspect_rpc_call!(Sync, (), "global:sync", parse_sync_reply);
-impl_inspect_rpc_call!(SyncNodes, (), "global:sync", parse_sync_reply);
+impl_inspect_rpc_call!(DelLock, (), labels::DEL_LOCK_1, parse_del_lock_reply);
+impl_inspect_rpc_call!(DelLockNodes, (), labels::DEL_LOCK_2, parse_del_lock_reply);
+impl_inspect_rpc_call!(Sync, (), labels::SYNC_0, parse_sync_reply);
+impl_inspect_rpc_call!(SyncNodes, (), labels::SYNC_1, parse_sync_reply);
 impl_inspect_rpc_call!(
     Disconnect,
     Vec<NodeName>,
-    "global:disconnect",
+    labels::DISCONNECT_0,
     parse_disconnect_reply
 );
-impl_inspect_rpc_call!(Info, Term, "global:info", parse_info_reply);
+impl_inspect_rpc_call!(Info, Term, labels::INFO_0, parse_info_reply);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc_call::RpcCall as BorrowedRpcCall;
+    use erly_symbols::Atom;
+
+    /// A borrowed lock descriptor's `UnexpectedReply` names the same
+    /// arity-qualified call as the owned wire envelope's label, so reply
+    /// diagnostics agree across the two codec routes.
+    #[test]
+    fn borrowed_set_lock_replies_carry_arity_qualified_label() {
+        let reply = Term::Atom(Atom::known("maybe"));
+        let err = <SetLockRetries as BorrowedRpcCall>::decode(reply).unwrap_err();
+        match err {
+            GlobalError::UnexpectedReply {
+                call: "global:set_lock/3",
+                ..
+            } => {}
+            other => panic!("expected UnexpectedReply with /3 label, got {other:?}"),
+        }
+    }
+}
