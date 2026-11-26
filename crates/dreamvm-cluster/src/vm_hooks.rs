@@ -1035,9 +1035,13 @@ impl NodeVmHooks {
         caller_pid: RawWord,
         noconnect: bool,
         nosuspend: bool,
-        mut cmd: CorePeerCmd,
+        make_cmd: impl FnOnce() -> CorePeerCmd,
     ) -> Result<&'static str, u32> {
+        let mut cmd;
         if !self.is_up(node, peer) {
+            // The not-connected path needs the command up front: its byte
+            // estimate feeds admission and a queued send keeps it.
+            cmd = make_cmd();
             let bytes = estimate_cmd_bytes(&cmd);
             let can_wait = !nosuspend && bytes <= MAX_WIRE_FRAME_BYTES;
             let outcome = self.admit_connection(node, peer, !noconnect, cmd, |pending, cmd| {
@@ -1063,9 +1067,16 @@ impl NodeVmHooks {
                 }
                 ConnectionAdmission::Full(_) => return Err(self.dist.atoms.intern("system_limit")),
             }
-        }
-        if let Some(status) = self.busy_status(node, peer, caller_pid, nosuspend) {
-            return status;
+            if let Some(status) = self.busy_status(node, peer, caller_pid, nosuspend) {
+                return status;
+            }
+        } else {
+            // A busy connection refuses the send without it, so detach the
+            // payload only once the send can proceed.
+            if let Some(status) = self.busy_status(node, peer, caller_pid, nosuspend) {
+                return status;
+            }
+            cmd = make_cmd();
         }
         match node.send_vm_command(peer, cmd, TxAdmission::Admit) {
             Ok(()) => Ok("ok"),
@@ -1564,22 +1575,15 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Some(peer) = self.resolve_slot_peer(to_slot) else {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
-        let det = DetachedTerm::from_owner(heap, msg_word);
-        let tok = seq_token.as_ref().map(wire_seq_token);
-        self.send_remote(
-            &node,
-            &peer,
-            caller_pid,
-            noconnect,
-            nosuspend,
+        self.send_remote(&node, &peer, caller_pid, noconnect, nosuspend, || {
             CorePeerCmd::SendPid {
                 from_local_pid: Some(caller_pid),
                 to_slot,
                 remote_id_serial,
-                payload: det,
-                trace_token: tok,
-            },
-        )
+                payload: DetachedTerm::from_owner(heap, msg_word),
+                trace_token: seq_token.as_ref().map(wire_seq_token),
+            }
+        })
     }
 
     fn dist_send_remote_alias(
@@ -1600,21 +1604,14 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Some(peer) = self.resolve_slot_peer(wire_ref.node_slot) else {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
-        let det = DetachedTerm::from_owner(heap, msg_word);
-        let tok = seq_token.as_ref().map(wire_seq_token);
-        self.send_remote(
-            &node,
-            &peer,
-            caller_pid,
-            noconnect,
-            nosuspend,
+        self.send_remote(&node, &peer, caller_pid, noconnect, nosuspend, || {
             CorePeerCmd::AliasSend {
                 from_local_pid: caller_pid,
                 remote_alias_ref: wire_ref,
-                payload: det,
-                trace_token: tok,
-            },
-        )
+                payload: DetachedTerm::from_owner(heap, msg_word),
+                trace_token: seq_token.as_ref().map(wire_seq_token),
+            }
+        })
     }
 
     fn dist_send_remote_reg(
@@ -1638,21 +1635,14 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Ok(peer) = NodeName::parse(&name_str) else {
             return Ok(if noconnect { "noconnect" } else { "ok" });
         };
-        let det = DetachedTerm::from_owner(heap, msg_word);
-        let tok = seq_token.as_ref().map(wire_seq_token);
-        self.send_remote(
-            &node,
-            &peer,
-            caller_pid,
-            noconnect,
-            nosuspend,
+        self.send_remote(&node, &peer, caller_pid, noconnect, nosuspend, || {
             CorePeerCmd::RegSend {
                 from_local_pid: caller_pid,
                 to_name_atom: reg_atom,
-                payload: det,
-                trace_token: tok,
-            },
-        )
+                payload: DetachedTerm::from_owner(heap, msg_word),
+                trace_token: seq_token.as_ref().map(wire_seq_token),
+            }
+        })
     }
 
     fn dist_link_remote(
@@ -2706,11 +2696,11 @@ mod tests {
             trace_token: None,
         };
         assert_eq!(
-            hooks.send_remote(&node, &peer, other_pid, false, true, send()),
+            hooks.send_remote(&node, &peer, other_pid, false, true, send),
             Ok("nosuspend")
         );
         assert_eq!(
-            hooks.send_remote(&node, &peer, pid, false, false, send()),
+            hooks.send_remote(&node, &peer, pid, false, false, send),
             Err(ERR_SENDER_SUSPENDED)
         );
         PendingConnections::complete(&hooks.awaiting_connection, &peer, None, &hooks.dir).await;
@@ -2724,5 +2714,51 @@ mod tests {
         assert!(signals.is_empty());
         shard.slot_arc(slot_idx).unwrap().drain_into(&mut signals);
         assert!(matches!(signals.as_slice(), [SignalEnvelope::PollHome]));
+    }
+
+    #[test]
+    fn connected_busy_send_refusal_skips_command_factory() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hooks = hooks();
+        let peer = NodeName::parse("peer@localhost").unwrap();
+        let node = Arc::new(
+            CoreDreamNode::start(
+                NodeName::parse("local@localhost").unwrap(),
+                "cookie",
+                Arc::clone(&hooks.dist.atoms),
+                Arc::clone(&hooks.nodes_table),
+                Arc::clone(&hooks.dir),
+            )
+            .unwrap(),
+        );
+        let _rx = node.insert_busy_test_peer(peer.clone());
+        let (_, pid, _) = hooks.dir.reserve_pid_on(0);
+        let (_, other_pid, _) = hooks.dir.reserve_pid_on(0);
+
+        let factory_calls = AtomicUsize::new(0);
+        let send = || {
+            factory_calls.fetch_add(1, Ordering::Relaxed);
+            CorePeerCmd::RegSend {
+                from_local_pid: pid,
+                to_name_atom: 0,
+                payload: DetachedTerm::immediate(RawWord::small(1)),
+                trace_token: None,
+            }
+        };
+
+        assert_eq!(
+            hooks.send_remote(&node, &peer, other_pid, false, true, send),
+            Ok("nosuspend")
+        );
+        assert_eq!(
+            hooks.send_remote(&node, &peer, pid, false, false, send),
+            Err(ERR_SENDER_SUSPENDED)
+        );
+        assert_eq!(
+            factory_calls.load(Ordering::Relaxed),
+            0,
+            "connected busy refusal must not construct or detach the send payload"
+        );
     }
 }

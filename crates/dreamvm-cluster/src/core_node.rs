@@ -2350,6 +2350,46 @@ impl CoreDreamNode {
             .is_some_and(|handle| handle.is_busy())
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_busy_test_peer(&self, peer: NodeName) -> impl std::any::Any {
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let handle = CorePeerHandle {
+            peer_name: peer.clone(),
+            connection_id: 1,
+            peer_slot: NodeSlot(1),
+            peer_creation: 4,
+            direction: CorePeerDirection::Outbound,
+            visible: true,
+            negotiated_dflags: DFlags::default(),
+            max_tx_queue_bytes: usize::MAX,
+            wire_tx_bytes: Arc::default(),
+            pending_cmd_bytes: Arc::default(),
+            closed: Arc::default(),
+            cmd_tx,
+            busy_senders: Arc::default(),
+            #[cfg(feature = "quic")]
+            quic_stats: None,
+        };
+        handle
+            .enqueue_with(
+                CorePeerCmd::RawRoutedFrame {
+                    sender: SenderKey::Anonymous,
+                    body: vec![],
+                },
+                TxAdmission::Admit,
+            )
+            .expect("fill 1-slot test channel");
+        self.shared.peers.lock().unwrap().insert(
+            peer,
+            PeerPoolEntry {
+                handle,
+                shutdown_tx: None,
+                task: None,
+            },
+        );
+        cmd_rx
+    }
+
     fn sender_tx_handle(&self, peer: &NodeName, pid: RawWord) -> Option<CorePeerHandle> {
         self.peer_handle(peer).or_else(|| {
             if !self.should_route_via_core(peer) {
