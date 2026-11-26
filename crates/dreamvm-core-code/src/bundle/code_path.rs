@@ -1339,19 +1339,20 @@ impl CodePath {
     ///
     /// The first named path entry wins, matching code_server's name lookup.
     /// A private directory inside an application archive keeps its virtual
-    /// path. Ordinary entries match OTP's first-hyphen heuristic; an entry
-    /// under DREAM's synthetic generated-application root namespace
-    /// additionally matches the validated identity spelled with `+` in place
-    /// of each hyphen (how [`crate::EmbeddedApplication`] names its roots).
+    /// path. Ordinary entries match OTP's first-hyphen heuristic. An entry
+    /// under the generated-application root namespace matches only the
+    /// registered generated application whose validated identity that root
+    /// carries (see [`crate::EmbeddedApplication`]); the encoded `+` spelling
+    /// is neither proof of registration nor an alias for the hyphenated
+    /// identity, so it cannot shadow an ordinary application of that name.
     pub fn priv_dir(&self, application: &str) -> Option<PathBuf> {
-        let synthetic = application.replace('-', "+");
         let entry = self.dirs.iter().find(|entry| {
+            if entry.starts_with(super::application_bundle::EMBEDDED_APP_ROOT_PREFIX) {
+                return self
+                    .registered_generated_app_name(entry)
+                    .is_some_and(|name| name == application);
+            }
             let name = entry_app_name(entry);
-            let is_synthetic_root =
-                entry.starts_with(super::application_bundle::EMBEDDED_APP_ROOT_PREFIX);
-            let matches_identity = |candidate: &str| {
-                candidate == application || (is_synthetic_root && candidate == synthetic.as_str())
-            };
             if name.as_ref() == "ebin" {
                 // `entry_app_name` cannot yield `.`: `Path::file_name` never
                 // returns a current-dir component, so only a bare `ebin`
@@ -1359,9 +1360,9 @@ impl CodePath {
                 return std::env::current_dir()
                     .ok()
                     .map(|current| current.join(entry))
-                    .is_some_and(|absolute| matches_identity(entry_app_name(&absolute).as_ref()));
+                    .is_some_and(|absolute| entry_app_name(&absolute) == application);
             }
-            matches_identity(name.as_ref())
+            name == application
         })?;
         let mut directory = if entry.file_name() == Some(OsStr::new("ebin")) {
             entry.parent()?.to_path_buf()
@@ -1400,6 +1401,30 @@ impl CodePath {
             }
         }
         Some(directory.join("priv"))
+    }
+
+    /// The validated identity of a registered generated application whose
+    /// `ebin` path entry is `entry`, or `None` when no registered archive owns
+    /// that root or the root does not spell `<name>-<version>`.
+    ///
+    /// The root encodes the identity with each hyphen as `+` (the identity
+    /// grammar admits `-` but not `+`), so the first `-` separates the encoded
+    /// name from the version. A matching path prefix alone proves nothing:
+    /// the root must belong to an archive registered on this code path.
+    fn registered_generated_app_name(&self, entry: &Path) -> Option<String> {
+        let root = if entry.file_name() == Some(OsStr::new("ebin")) {
+            entry.parent()?
+        } else {
+            entry
+        };
+        let root_str = root.to_str()?;
+        let encoded_name = root_str
+            .strip_prefix(super::application_bundle::EMBEDDED_APP_ROOT_PREFIX)?
+            .split_once('-')?
+            .0;
+        self.embedded_archives()
+            .any(|archive| archive.root() == root_str)
+            .then(|| encoded_name.replace('+', "-"))
     }
 
     /// Resolve an arbitrary filename on the code path, the `code:where_is_file/1`
@@ -3154,16 +3179,14 @@ mod tests {
 
     #[test]
     fn priv_dir_finds_generated_applications_by_their_validated_identity() {
-        // `EmbeddedApplication` roots spell identity hyphens as `+` inside the
-        // synthetic namespace, so a hyphenated identity is found by its full
-        // validated name there, while ordinary entries keep OTP's
-        // first-hyphen heuristic.
-        let generated =
+        // A synthetic-root path entry alone proves nothing: without a
+        // registered generated application behind it, neither the encoded
+        // spelling nor any identity matches. Registered roots are covered by
+        // the `ApplicationBundle::install` tests in `application_bundle.rs`.
+        let unregistered =
             CodePath::from_dirs([PathBuf::from("/__dream_embedded_app__/my+app-1.0.0/ebin")]);
-        assert_eq!(
-            generated.priv_dir("my-app"),
-            Some(PathBuf::from("/__dream_embedded_app__/my+app-1.0.0/priv"))
-        );
+        assert_eq!(unregistered.priv_dir("my-app"), None);
+        assert_eq!(unregistered.priv_dir("my+app"), None);
         let ordinary = CodePath::from_dirs([PathBuf::from("/lib/kernel-10.2/ebin")]);
         assert_eq!(
             ordinary.priv_dir("kernel"),

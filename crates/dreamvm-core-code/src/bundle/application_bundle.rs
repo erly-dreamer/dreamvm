@@ -749,15 +749,36 @@ mod tests {
 
         let first = application("probe-tools", "1.0", b"first");
         let second = application("probe", "tools-1.0", b"second");
-        let mut path = crate::CodePath::from_dirs([]);
-        ApplicationBundle::new([first.clone(), second.clone()])
+        let hyphenated = application("my-app", "1.0.0", b"hyphenated");
+        let mut path = crate::CodePath::from_dirs(["/opt/my+app-9.9/ebin".into()]);
+        ApplicationBundle::new([first.clone(), second.clone(), hyphenated.clone()])
             .unwrap()
             .install(&mut path);
-        assert_eq!(path.get_path(), &[first.ebin_dir(), second.ebin_dir()]);
+        assert_eq!(
+            path.get_path(),
+            &[
+                "/opt/my+app-9.9/ebin".into(),
+                first.ebin_dir(),
+                second.ebin_dir(),
+                hyphenated.ebin_dir()
+            ]
+        );
         // Applications are looked up by the name before the first hyphen.
         assert!(
             path.priv_dir("probe")
                 .is_some_and(|dir| dir.starts_with(second.root()))
+        );
+        // A hyphenated generated application is found by its full validated
+        // identity through its registered synthetic root.
+        assert!(
+            path.priv_dir("my-app")
+                .is_some_and(|dir| dir.starts_with(hyphenated.root()))
+        );
+        // The encoded `+` spelling of that root is not an alias: an ordinary
+        // application genuinely named `my+app` keeps its own entry.
+        assert!(
+            path.priv_dir("my+app")
+                .is_some_and(|dir| dir.starts_with("/opt/my+app-9.9"))
         );
 
         let first_file = Path::new(first.root()).join("priv/message.txt");
