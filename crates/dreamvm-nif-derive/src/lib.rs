@@ -1498,11 +1498,9 @@ pub fn native_beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// early-error paths alike. Each one is retired even if an earlier argument's
 /// `Drop` panics; the first panic is re-raised afterwards, so a second one
 /// cannot abort the process mid-unwind.
-fn retire_import_arguments<'a>(
-    patterns: impl Iterator<Item = &'a Box<syn::Pat>>,
-) -> proc_macro2::TokenStream {
-    let steps = patterns.map(
-        |pat| quote!(dreamvm_nif::imports::retire_import_argument(#pat, &mut __retire_panic);),
+fn retire_import_arguments(arg_idents: impl Iterator<Item = Ident>) -> proc_macro2::TokenStream {
+    let steps = arg_idents.map(
+        |arg| quote!(dreamvm_nif::imports::retire_import_argument(#arg, &mut __retire_panic);),
     );
     quote! {
         let mut __retire_panic = ::core::option::Option::None;
@@ -1513,7 +1511,7 @@ fn retire_import_arguments<'a>(
 
 struct SubmoduleImportCtx<'a> {
     fn_vis: &'a Visibility,
-    fn_docs: &'a [&'a syn::Attribute],
+    fn_attrs: &'a [&'a syn::Attribute],
     fn_name: &'a Ident,
     reg_path: &'a TokenStream2,
     arity_usize: usize,
@@ -1529,7 +1527,7 @@ fn build_eval_submodule_items(
 ) -> TokenStream2 {
     let SubmoduleImportCtx {
         fn_vis,
-        fn_docs,
+        fn_attrs,
         fn_name,
         reg_path,
         arity_usize,
@@ -1568,7 +1566,7 @@ fn build_eval_submodule_items(
     let blocking_arg_decls = arg_decls.to_vec();
 
     quote! {
-        #(#fn_docs)*
+        #(#fn_attrs)*
         #[doc = ""]
         #[doc = "Evaluate on a crash-isolated BEAM helper process (`Node`). Borrowed arguments encode synchronously before awaiting."]
         #fn_vis fn #fn_name<'__host, __H: dreamvm_nif::imports::AsyncImportHost + ::core::marker::Sync>(
@@ -1607,7 +1605,7 @@ fn build_apply_submodule_items(
 ) -> TokenStream2 {
     let SubmoduleImportCtx {
         fn_vis,
-        fn_docs,
+        fn_attrs,
         fn_name,
         reg_path,
         arity_usize,
@@ -1662,7 +1660,7 @@ fn build_apply_submodule_items(
             ::core::result::Result::Ok(dreamvm_nif::imports::ProcessImport::new(#reg_path, __args))
         }
 
-        #(#fn_docs)*
+        #(#fn_attrs)*
         #[doc = "Run under the caller's own PID (`AsyncCtx`, `CallbackCtx`, or `SerializedServiceContext`). Arguments encode and drop before awaiting."]
         #fn_vis fn #fn_name<'__process, __H: dreamvm_nif::imports::AsyncProcessImportHost>(
             host: &'__process mut __H,
@@ -1697,7 +1695,7 @@ fn build_fiber_submodule_items(
 ) -> TokenStream2 {
     let SubmoduleImportCtx {
         fn_vis,
-        fn_docs,
+        fn_attrs,
         fn_name,
         reg_path,
         arity_usize,
@@ -1744,7 +1742,7 @@ fn build_fiber_submodule_items(
     let isolated_decls = arg_decls.to_vec();
 
     quote! {
-        #(#fn_docs)*
+        #(#fn_attrs)*
         #[doc = "Run under the cooperative [`Fiber`]'s own PID (`self()`, mailbox, and process dictionary preserved)."]
         #fn_vis fn #fn_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
             host: &mut __H,
@@ -1835,11 +1833,15 @@ fn expand_beam_module(
         let fiber_fn_name = format_ident!("{}_fiber", rust_fn_name);
         let prepare_fn_name = format_ident!("{}_prepare", rust_fn_name);
         let isolated_fn_name = format_ident!("{}_isolated", rust_fn_name);
-        for generated_name in [&blocking_fn_name]
-            .into_iter()
-            .chain(::core::iter::once(&fiber_fn_name))
-            .chain(process.then_some(&prepare_fn_name))
-        {
+        // The eval, apply, and fiber routes are always emitted, so every
+        // generated helper name (blocking, fiber, prepare, isolated) must be
+        // free of a declared declaration with the same Rust name.
+        for generated_name in [
+            &blocking_fn_name,
+            &fiber_fn_name,
+            &prepare_fn_name,
+            &isolated_fn_name,
+        ] {
             if declared_names.contains(&generated_name.to_string()) {
                 return Err(syn::Error::new_spanned(
                     fn_name,
@@ -1851,11 +1853,19 @@ fn expand_beam_module(
             }
         }
         let fn_vis = &f.vis;
-        let sub_vis: Visibility = syn::parse_quote!(pub);
-        let fn_docs: Vec<_> = f
+        // Translate the declaration's visibility for one level of module
+        // nesting: routes reach exactly what the top-level wrapper reaches.
+        let sub_vis: Visibility = match &f.vis {
+            Visibility::Public(_) => syn::parse_quote!(pub),
+            Visibility::Restricted(restricted) => Visibility::Restricted(restricted.clone()),
+            Visibility::Inherited => syn::parse_quote!(pub(super)),
+        };
+        // Everything but the consumed `#[import]` marker travels with the
+        // declaration: docs, `cfg`, `deprecated`, and lint attributes.
+        let fn_attrs: Vec<_> = f
             .attrs
             .iter()
-            .filter(|attr| attr.path().is_ident("doc"))
+            .filter(|attr| !attr.path().is_ident("import"))
             .collect();
         let fn_str = inferred_wire_name(fn_name);
         let rust_fn_str = rust_identifier(fn_name);
@@ -1875,24 +1885,28 @@ fn expand_beam_module(
         let arity_usize = args.len();
         let arity = arity_usize as u32;
 
+        // Generated macro idents bind every incoming value, so any authored
+        // parameter pattern stays a pattern and never has to work as an
+        // expression, and no authored binding shares the wrapper's scope.
         let arg_decls: Vec<_> = args
             .iter()
-            .map(|pt| {
-                let pat = &pt.pat;
+            .enumerate()
+            .map(|(idx, pt)| {
+                let arg = format_ident!("__arg_{idx}");
                 let ty = &pt.ty;
-                quote!( #pat: #ty )
+                quote!( #arg: #ty )
             })
             .collect();
-        let push_steps: Vec<_> = args
-            .iter()
-            .map(|pt| {
-                let pat = &pt.pat;
+        let push_steps: Vec<_> = (0..args.len())
+            .map(|idx| {
+                let arg = format_ident!("__arg_{idx}");
                 quote! {
-                    __pack.push(&#pat)?;
+                    __pack.push(&#arg)?;
                 }
             })
             .collect();
-        let drop_steps = retire_import_arguments(args.iter().map(|pt| &pt.pat));
+        let drop_steps =
+            retire_import_arguments((0..args.len()).map(|idx| format_ident!("__arg_{idx}")));
 
         let ret_shape = import_return_shape(&f.sig.output)?;
         let reg_name = format_ident!("{}_{}_IMPORT", rust_fn_str.to_uppercase(), arity);
@@ -1907,7 +1921,7 @@ fn expand_beam_module(
         let sub_reg_path = quote!(&super::#reg_name);
         let sub_ctx = SubmoduleImportCtx {
             fn_vis: &sub_vis,
-            fn_docs: &fn_docs,
+            fn_attrs: &fn_attrs,
             fn_name,
             reg_path: &sub_reg_path,
             arity_usize,
@@ -1955,6 +1969,7 @@ fn expand_beam_module(
             quote! {
                 #apply_top
 
+                #(#fn_attrs)*
                 #[doc = "Run under the exclusive cooperative Fiber context."]
                 #fn_vis fn #fiber_fn_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
                     host: &mut __H,
@@ -1991,6 +2006,7 @@ fn expand_beam_module(
             quote! {
                 #eval_top
 
+                #(#fn_attrs)*
                 #[doc = concat!("Call [`", stringify!(#fn_name), "`] from a scheduler fiber on an isolated BEAM process.")]
                 #fn_vis fn #fiber_fn_name<__H: dreamvm_nif::imports::FiberImportHost>(
                     host: &mut __H,
@@ -2007,43 +2023,41 @@ fn expand_beam_module(
         };
 
         items.push(quote! {
+            #(#fn_attrs)*
             #[allow(non_upper_case_globals)]
             pub(self) static #reg_name: dreamvm_nif::imports::BeamModuleImportDeclaration = #reg_init;
 
+            #(#fn_attrs)*
             dreamvm_nif::inventory::submit! { #reg_init }
 
             #wrapper
         });
     }
 
-    let submod_imports = if !declared_names.contains("eval")
-        && !declared_names.contains("apply")
-        && !declared_names.contains("fiber")
-    {
-        quote! {
-            /// Isolated helper-process entrypoints (`Node::eval` semantics with caller-supplied timeout).
-            pub mod eval {
-                #[allow(unused_imports)]
-                use super::*;
-                #(#eval_items)*
-            }
-
-            /// Same-PID caught entrypoints (`AsyncCtx`, `CallbackCtx`, `SerializedServiceContext`, `ThreadCtx`).
-            pub mod apply {
-                #[allow(unused_imports)]
-                use super::*;
-                #(#apply_items)*
-            }
-
-            /// Cooperative scheduler [`Fiber`] entrypoints (`same-PID` by default, `_isolated` with timeout).
-            pub mod fiber {
-                #[allow(unused_imports)]
-                use super::*;
-                #(#fiber_items)*
-            }
+    // The three route submodules exist for every import, including a
+    // declaration whose Rust name matches one of the module names: a module
+    // and a function live in different namespaces.
+    let submod_imports = quote! {
+        /// Isolated helper-process entrypoints (`Node::eval` semantics with caller-supplied timeout).
+        pub mod eval {
+            #[allow(unused_imports)]
+            use super::*;
+            #(#eval_items)*
         }
-    } else {
-        quote! {}
+
+        /// Same-PID caught entrypoints (`AsyncCtx`, `CallbackCtx`, `SerializedServiceContext`, `ThreadCtx`).
+        pub mod apply {
+            #[allow(unused_imports)]
+            use super::*;
+            #(#apply_items)*
+        }
+
+        /// Cooperative scheduler [`Fiber`] entrypoints (`same-PID` by default, `_isolated` with timeout).
+        pub mod fiber {
+            #[allow(unused_imports)]
+            use super::*;
+            #(#fiber_items)*
+        }
     };
 
     Ok(quote! {
@@ -2064,12 +2078,149 @@ fn expand_beam_module(
 #[cfg(test)]
 mod tests {
     use super::{
-        ExpansionTarget, compute_layout_hash_expr, expand_derive_resource, expand_service,
-        inferred_wire_name,
+        BeamModule, ExpansionTarget, compute_layout_hash_expr, expand_beam_module,
+        expand_derive_resource, expand_service, inferred_wire_name,
     };
     use proc_macro2::Span;
     use quote::quote;
-    use syn::{DeriveInput, Ident};
+    use syn::{DeriveInput, Ident, LitStr};
+
+    fn expand_module_str(module: proc_macro2::TokenStream) -> String {
+        let lit: LitStr = syn::parse_quote!("probe_target");
+        let module: BeamModule = syn::parse2(module).expect("module parses");
+        expand_beam_module(lit, module, ExpansionTarget::Component)
+            .expect("expands")
+            .to_string()
+    }
+
+    #[test]
+    fn declaration_cfg_gates_every_generated_item() {
+        let out = expand_module_str(quote! {
+            mod probe_mod {
+                #[import]
+                #[cfg(feature = "probe_on")]
+                #[deprecated]
+                fn gated(x: i64) -> i64;
+            }
+        });
+        let cfg_count = out.matches("# [cfg (feature = \"probe_on\")]").count();
+        assert!(
+            cfg_count >= 5,
+            "cfg gates static, submit, wrappers, and routes: {out}"
+        );
+        let deprecated_count = out.matches("# [deprecated]").count();
+        assert!(
+            deprecated_count >= 5,
+            "deprecated travels with the declaration: {out}"
+        );
+    }
+
+    #[test]
+    fn route_visibility_matches_declaration_visibility() {
+        let out = expand_module_str(quote! {
+            mod probe_mod {
+                #[import]
+                pub fn open_one(x: i64) -> i64;
+                #[import]
+                pub(crate) fn crate_one(x: i64) -> i64;
+                #[import]
+                fn hidden_one(x: i64) -> i64;
+            }
+        });
+        assert!(out.contains("pub fn open_one"), "got: {out}");
+        assert!(out.contains("pub (crate) fn crate_one"), "got: {out}");
+        assert!(
+            out.contains("pub (super) fn hidden_one"),
+            "private declaration must not widen its routes: {out}"
+        );
+    }
+
+    #[test]
+    fn route_submodules_survive_a_declared_route_name() {
+        let out = expand_module_str(quote! {
+            mod probe_mod {
+                #[import]
+                fn eval(x: i64) -> i64;
+                #[import]
+                fn other(x: i64) -> i64;
+            }
+        });
+        assert!(out.contains("pub mod eval"), "got: {out}");
+        assert!(out.contains("pub mod apply"), "got: {out}");
+        assert!(out.contains("pub mod fiber"), "got: {out}");
+    }
+
+    #[test]
+    fn isolated_and_prepare_route_names_cannot_collide() {
+        let error = syn::parse2::<BeamModule>(quote! {
+            mod probe_mod {
+                #[import]
+                fn probe(x: i64) -> i64;
+                #[import]
+                fn probe_isolated(x: i64) -> i64;
+            }
+        })
+        .expect("parses");
+        let lit: LitStr = syn::parse_quote!("probe_target");
+        let error = expand_beam_module(lit, error, ExpansionTarget::Component)
+            .expect_err("an isolated helper name collision must be diagnosed");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot generate `probe_isolated` for `probe`"),
+            "got: {error}"
+        );
+
+        let parsed: BeamModule = syn::parse2(quote! {
+            mod probe_mod {
+                #[import]
+                fn probe(x: i64) -> i64;
+                #[import]
+                fn probe_prepare(x: i64) -> i64;
+            }
+        })
+        .expect("parses");
+        let lit: LitStr = syn::parse_quote!("probe_target");
+        let error = expand_beam_module(lit, parsed, ExpansionTarget::Component)
+            .expect_err("a prepare helper name collision must be diagnosed");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot generate `probe_prepare` for `probe`"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn generated_wrappers_bind_arguments_with_macro_idents() {
+        let out = expand_module_str(quote! {
+            mod probe_mod {
+                #[import]
+                fn pair((left, right): (String, i64)) -> i64;
+                #[import]
+                fn ignored(_: String) -> i64;
+            }
+        });
+        assert!(out.contains("__arg_0 : (String , i64)"), "got: {out}");
+        assert!(out.contains("push (& __arg_0)"), "got: {out}");
+        assert!(
+            out.contains("retire_import_argument (__arg_0 , & mut __retire_panic)"),
+            "got: {out}"
+        );
+        assert!(
+            !out.contains("push (& (left"),
+            "patterns stay out of value position: {out}"
+        );
+        assert!(
+            !out.contains("push (& _)"),
+            "patterns stay out of value position: {out}"
+        );
+        assert!(
+            !out.contains("retire_import_argument (_,"),
+            "patterns stay out of value position: {out}"
+        );
+        assert!(out.contains("host : &"), "host parameter retained: {out}");
+    }
 
     #[test]
     fn resource_helper_attributes_must_be_single() {
@@ -2081,9 +2232,7 @@ mod tests {
         let error = expand_derive_resource(input, ExpansionTarget::Component)
             .expect_err("a repeated helper attribute must be rejected");
         assert!(
-            error
-                .to_string()
-                .contains("duplicate `#[resource(...)]`"),
+            error.to_string().contains("duplicate `#[resource(...)]`"),
             "got: {error}"
         );
     }
