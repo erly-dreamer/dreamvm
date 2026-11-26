@@ -237,7 +237,7 @@ enum Visibility {
 
 enum ModuleName {
     Literal(String),
-    Path(syn::Path),
+    Path(syn::ExprPath),
 }
 
 impl ModuleName {
@@ -260,8 +260,10 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut module: Option<ModuleName> = None;
     let mut name: Option<String> = None;
     let mut arity: Option<u32> = None;
-    let mut wants_process: bool = false;
+    let mut wants_process: Option<bool> = None;
     let mut seen_charge_owner = false;
+    let mut seen_typed = false;
+    let mut seen_visibility = false;
     let mut capability: Option<String> = None;
     let mut visibility = Visibility::Public;
     let mut typed = false;
@@ -270,6 +272,13 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     for meta in &metas {
         match meta {
             Meta::Path(path) if path.is_ident("typed") => {
+                if seen_typed {
+                    return Err(syn::Error::new_spanned(
+                        path,
+                        "duplicate #[bif] key `typed`",
+                    ));
+                }
+                seen_typed = true;
                 typed = true;
             }
             Meta::NameValue(MetaNameValue { path, .. }) if path.is_ident("cost") => {
@@ -287,6 +296,12 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 
                 match key.as_str() {
                     "module" => {
+                        if module.is_some() {
+                            return Err(syn::Error::new_spanned(
+                                path,
+                                "duplicate #[bif] key `module`",
+                            ));
+                        }
                         if let Lit::Str(s) = lit {
                             module = Some(ModuleName::Literal(s.value()));
                         } else {
@@ -297,6 +312,12 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                         }
                     }
                     "name" => {
+                        if name.is_some() {
+                            return Err(syn::Error::new_spanned(
+                                path,
+                                "duplicate #[bif] key `name`",
+                            ));
+                        }
                         if let Lit::Str(s) = lit {
                             name = Some(s.value());
                         } else {
@@ -307,6 +328,12 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                         }
                     }
                     "arity" => {
+                        if arity.is_some() {
+                            return Err(syn::Error::new_spanned(
+                                path,
+                                "duplicate #[bif] key `arity`",
+                            ));
+                        }
                         if let Lit::Int(n) = lit {
                             arity = Some(n.base10_parse::<u32>()?);
                         } else {
@@ -317,6 +344,13 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                         }
                     }
                     "typed" => {
+                        if seen_typed {
+                            return Err(syn::Error::new_spanned(
+                                path,
+                                "duplicate #[bif] key `typed`",
+                            ));
+                        }
+                        seen_typed = true;
                         if let Lit::Bool(b) = lit {
                             typed = b.value();
                         } else {
@@ -327,8 +361,14 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                         }
                     }
                     "wants_process" => {
+                        if wants_process.is_some() {
+                            return Err(syn::Error::new_spanned(
+                                path,
+                                "duplicate #[bif] key `wants_process`",
+                            ));
+                        }
                         if let Lit::Bool(b) = lit {
-                            wants_process = b.value();
+                            wants_process = Some(b.value());
                         } else {
                             return Err(syn::Error::new_spanned(
                                 lit,
@@ -337,6 +377,12 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                         }
                     }
                     "schedule" => {
+                        if schedule_raw.is_some() {
+                            return Err(syn::Error::new_spanned(
+                                path,
+                                "duplicate #[bif] key `schedule`",
+                            ));
+                        }
                         if let Lit::Str(s) = lit {
                             schedule_raw = Some((lit.clone(), s.value()));
                         } else {
@@ -376,6 +422,12 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                         }
                     }
                     "capability" => {
+                        if capability.is_some() {
+                            return Err(syn::Error::new_spanned(
+                                path,
+                                "duplicate #[bif] key `capability`",
+                            ));
+                        }
                         if let Lit::Str(s) = lit {
                             capability = Some(s.value());
                         } else {
@@ -386,6 +438,13 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                         }
                     }
                     "visibility" => {
+                        if seen_visibility {
+                            return Err(syn::Error::new_spanned(
+                                path,
+                                "duplicate #[bif] key `visibility`",
+                            ));
+                        }
+                        seen_visibility = true;
                         if let Lit::Str(s) = lit {
                             visibility = match s.value().as_str() {
                                 "public" => Visibility::Public,
@@ -419,7 +478,15 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                 value: Expr::Path(expr_path),
                 ..
             }) if path.is_ident("module") => {
-                module = Some(ModuleName::Path(expr_path.path.clone()));
+                if module.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        path,
+                        "duplicate #[bif] key `module`",
+                    ));
+                }
+                // Keep the whole path expression (including any qualified-self
+                // prefix) so the emitted constant spells what the author wrote.
+                module = Some(ModuleName::Path(expr_path.clone()));
             }
             other => {
                 return Err(syn::Error::new_spanned(
@@ -464,7 +531,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         module,
         name,
         arity,
-        wants_process,
+        wants_process: wants_process.unwrap_or(false),
         capability,
         visibility,
         typed,
@@ -1147,6 +1214,55 @@ mod tests {
         assert!(env_aware.contains(":: dreamvm_core_bif :: CoreBifRegistration"));
         assert!(env_aware.contains("wants_process : true"));
         assert!(env_aware.contains("v2_self_inner (env , args)"));
+    }
+
+    #[test]
+    fn repeated_options_are_rejected_at_their_key() {
+        let sig: ItemFn = syn::parse_quote! {
+            fn v2_probe<'call>(
+                _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
+                _args: &[::dreamvm_core_bif::BifVal<'call>],
+            ) -> ::dreamvm_core_bif::BifRet<'call> {
+                unreachable!()
+            }
+        };
+        let repeated = [
+            quote! { module = "erlang", arity = 1, module = "other" },
+            quote! { module = "erlang", arity = 1, module = crate::CONFIG, module = other::MOD },
+            quote! { module = "erlang", arity = 1, name = "a", name = "b" },
+            quote! { module = "erlang", arity = 1, arity = 2 },
+            quote! { module = "erlang", arity = 1, typed, typed = true },
+            quote! { module = "erlang", arity = 1, typed = true, typed },
+            quote! { module = "erlang", arity = 1, wants_process = true, wants_process = false },
+            quote! {
+                module = "erlang", arity = 1, typed,
+                schedule = "normal", schedule = "dirty_cpu"
+            },
+            quote! { module = "erlang", arity = 1, capability = "a", capability = "b" },
+            quote! {
+                module = "erlang", arity = 1,
+                visibility = "public", visibility = "private_nif"
+            },
+        ];
+        for attr in repeated {
+            let error = expand_bif(attr, sig.clone())
+                .expect_err("repeated #[bif] option must be rejected");
+            assert!(
+                error.to_string().contains("duplicate #[bif] key"),
+                "expected duplicate-key diagnostic, got: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn qualified_module_constant_keeps_its_self_type() {
+        let args = parse_bif_args(quote! {
+            module = <crate::config::Limits as ModuleConst>::DEFAULT, arity = 1
+        })
+        .expect("qualified module const path parses");
+        let emitted = args.module.to_token().to_string();
+        assert!(emitted.starts_with('<'), "got: {emitted}");
+        assert!(emitted.contains("as ModuleConst"), "got: {emitted}");
     }
 
     #[test]

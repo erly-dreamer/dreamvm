@@ -21,6 +21,7 @@ use syn::{Attribute, Ident, Item, LitStr, Meta, Token};
 
 /// The statement form `bif_module!("mod");`, a bare module string that emits
 /// the crate-root convention const a module-less `#[bif]` reads.
+#[derive(Debug)]
 pub(crate) struct StatementModule {
     module: LitStr,
 }
@@ -28,8 +29,11 @@ pub(crate) struct StatementModule {
 impl Parse for StatementModule {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let module: LitStr = input.parse()?;
-        // Tolerate a trailing comma; nothing else is meaningful here.
-        let _trailing: TokenStream2 = input.parse()?;
+        // A trailing comma is tolerated; anything else fails the enclosing
+        // end-of-input check instead of being silently discarded.
+        if input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+        }
         Ok(StatementModule { module })
     }
 }
@@ -49,6 +53,7 @@ impl StatementModule {
 
 /// A parsed `bif_module!` invocation: a leading `key: value,` header followed
 /// by the items whose `#[bif]` attributes the header stamps.
+#[derive(Debug)]
 pub(crate) struct BifModule {
     module: LitStr,
     capability: Option<LitStr>,
@@ -74,8 +79,24 @@ impl Parse for BifModule {
             let value: LitStr = input.parse()?;
             input.parse::<Token![,]>()?;
             match key.to_string().as_str() {
-                "module" => module = Some(value),
-                "capability" => capability = Some(value),
+                "module" => {
+                    if module.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            &key,
+                            "duplicate bif_module! header key `module`",
+                        ));
+                    }
+                    module = Some(value);
+                }
+                "capability" => {
+                    if capability.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            &key,
+                            "duplicate bif_module! header key `capability`",
+                        ));
+                    }
+                    capability = Some(value);
+                }
                 other => {
                     return Err(syn::Error::new_spanned(
                         &key,
@@ -196,6 +217,86 @@ fn stamp_bif_attr(
         rebuilt.push(meta);
     }
 
-    attr.meta = syn::parse_quote!(bif(#rebuilt));
+    // Rebuild only the payload, keeping the attribute's own path (and so its
+    // lookup identity, however it was spelled) intact.
+    let path = attr.path().clone();
+    attr.meta = syn::parse_quote!(#path(#rebuilt));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quote::{ToTokens, quote};
+
+    fn parse_ok<T: syn::parse::Parse>(tokens: proc_macro2::TokenStream) -> T {
+        match syn::parse2(tokens) {
+            Ok(parsed) => parsed,
+            Err(error) => panic!("expected parse success: {error}"),
+        }
+    }
+
+    #[test]
+    fn statement_form_tolerates_only_a_trailing_comma() {
+        let plain: StatementModule = parse_ok(quote! { "prim_socket" });
+        assert_eq!(plain.module.value(), "prim_socket");
+
+        let comma: StatementModule = parse_ok(quote! { "prim_socket", });
+        assert_eq!(comma.module.value(), "prim_socket");
+
+        let error = syn::parse2::<StatementModule>(quote! { "prim_socket" other_mod::DEFAULT })
+            .expect_err("tokens after the module string must be diagnosed");
+        assert!(error.to_string().contains("unexpected token"), "got: {error}");
+    }
+
+    #[test]
+    fn block_header_rejects_repeated_keys() {
+        let error = syn::parse2::<BifModule>(quote! {
+            module: "a_mod",
+            module: "b_mod",
+        })
+        .expect_err("repeated header key must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate bif_module! header key `module`"),
+            "got: {error}"
+        );
+
+        let error = syn::parse2::<BifModule>(quote! {
+            module: "a_mod",
+            capability: "x",
+            capability: "y",
+        })
+        .expect_err("repeated capability must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate bif_module! header key `capability`"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn stamping_preserves_a_qualified_attribute_path() {
+        let mut item: Item = parse_ok(quote! {
+            #[dreamvm_bif_macro::bif(arity = 1)]
+            fn grouped_id() {}
+        });
+        let Item::Fn(f) = &mut item else {
+            panic!("expected a fn item");
+        };
+        let module: LitStr = parse_ok(quote! { "grouped_mod" });
+        stamp_bif_attr(&mut f.attrs[0], &module, None).expect("stamps");
+
+        assert_eq!(f.attrs[0].path().segments.len(), 2, "path preserved");
+        assert_eq!(
+            f.attrs[0].path().segments[0].ident.to_string(),
+            "dreamvm_bif_macro",
+            "leading segment preserved"
+        );
+        let meta = f.attrs[0].meta.to_token_stream().to_string();
+        assert!(meta.contains("grouped_mod"), "got: {meta}");
+        assert!(meta.contains("arity"), "got: {meta}");
+    }
 }
