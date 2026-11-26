@@ -2765,6 +2765,10 @@ struct PinPage {
 }
 
 /// Opaque handle referencing a byte slice pinned inside a `BytePinSlab`.
+///
+/// A handle is only meaningful against the same live slab that produced it: `clear` (and
+/// `Drop`) release the pages a handle points into, so a stale handle resolves to `None`
+/// or, after the pages are reused for new pins, to different bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinHandle {
     page_idx: u32,
@@ -2774,6 +2778,10 @@ pub struct PinHandle {
 
 /// Result of pinning a BEAM binary for a `'call`: either zero-copy into `OffHeapBinTable`
 /// or materialized inside `BytePinSlab`.
+///
+/// Both variants borrow from context the producer owns: a `BorrowedRefc` reads through the
+/// producing turn's bin table (`TurnRead`), a `Slab` handle through its `BytePinSlab`.
+/// Resolve against exactly those.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinnedBin {
     BorrowedRefc {
@@ -2786,7 +2794,7 @@ pub enum PinnedBin {
 
 /// Call-scoped arena backed by chunked `Box<[u8], OriginAlloc<Binary>>` pages that pins
 /// materialized `HeapBin` or bit-unaligned `SubBin` slices for the `'call` lifetime with
-/// `0` `unsafe` and exact `OriginAlloc<Binary>` release (`0` live bytes on `Drop`).
+/// `0` `unsafe` and releases all slab-owned `OriginAlloc<Binary>` backing pages on `Drop`.
 pub struct BytePinSlab {
     pages: Vec<PinPage>,
     page_size: usize,
@@ -2967,6 +2975,9 @@ impl BytePinSlab {
                 if byte_len == 0 {
                     return Some(PinnedBin::Slab(self.pin_slot(&[])));
                 }
+                // Slab bytes are reserved up front; the per-byte bit reads below have no
+                // rollback, so a failed window leaves the reserved bytes pinned until this
+                // slab is dropped or cleared.
                 let (page_idx, start) = self.alloc_slice_mut(byte_len);
                 let s = start as usize;
                 let dst = self
@@ -2992,6 +3003,9 @@ impl BytePinSlab {
     }
 
     /// Resolves a previously pinned `PinnedBin` to `&'a [u8]` simultaneously for any number of handles.
+    ///
+    /// A `BorrowedRefc` reads through the given `read` and a `Slab` handle through `self`,
+    /// so keep both the slab and the read context to the ones that produced the pin.
     #[inline]
     pub fn resolve_bin<'a, 'turn>(
         &'a self,
@@ -3016,14 +3030,7 @@ impl BytePinSlab {
         word: BrandWord<'turn>,
     ) -> Option<&'a [u8]> {
         let pinned = self.pin_bin_handle(read, word)?;
-        match pinned {
-            PinnedBin::BorrowedRefc { bin_id, start, len } => {
-                let end = start.checked_add(len)?;
-                let full = read.bins().get_slice(bin_id, end)?;
-                full.get(start..end)
-            }
-            PinnedBin::Slab(handle) => self.get(handle),
-        }
+        self.resolve_bin(read, pinned)
     }
 }
 
@@ -3083,6 +3090,29 @@ mod tests {
             ),
             Err(ColdResourceLookupError::MissingOrRetired)
         ));
+    }
+
+    #[test]
+    fn take_pending_hands_retired_finalizers_to_the_caller() {
+        let called = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let mut table = ColdResourceTable::new();
+        let counter = called.clone();
+        let id = table.alloc_resource_with_dtor((), move |_| {
+            counter.fetch_add(1, AtomicOrd::Relaxed);
+        });
+        // Retirement queues the destructor; the table's own teardown must not run it.
+        assert!(table.retire(id.slot_idx, id.generation));
+        assert_eq!(table.pending_count(), 1);
+
+        // `take_pending` hands the queue to the caller, so dropping the table first
+        // leaves the destructor unrun and only dropping the extracted queue runs it,
+        // exactly once.
+        let queue = table.take_pending();
+        assert_eq!(table.pending_count(), 0);
+        drop(table);
+        assert_eq!(called.load(AtomicOrd::Relaxed), 0);
+        drop(queue);
+        assert_eq!(called.load(AtomicOrd::Relaxed), 1);
     }
 
     #[test]
