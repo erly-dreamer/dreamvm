@@ -27,33 +27,34 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
             syn::Error::new_spanned(ast, "NifRecord requires `#[tag = \"record_name\"]`")
         })?;
     let atoms_module_name = ctx.atoms_module_name(Span::call_site());
+    let atom_defs = [quote! { atom_tag = #record_tag, }];
+    let atoms_module =
+        crate::encode_decode_templates::atoms_module_decl(&atoms_module_name, &atom_defs);
     let decoder = if ctx.decode() {
-        gen_decoder(&ctx, fields, &atoms_module_name)
+        gen_decoder(&ctx, fields, &atoms_module_name, atoms_module.clone())
     } else {
         TokenStream::new()
     };
     let encoder = if ctx.encode() {
-        gen_encoder(&ctx, fields, &atoms_module_name)
+        gen_encoder(&ctx, fields, &atoms_module_name, atoms_module)
     } else {
         TokenStream::new()
     };
 
     Ok(quote! {
         const _: () = {
-            #[allow(non_snake_case)]
-            mod #atoms_module_name {
-                ::rustler::atoms! {
-                    atom_tag = #record_tag,
-                }
-            }
-
             #decoder
             #encoder
         };
     })
 }
 
-fn gen_decoder(ctx: &Context<'_>, fields: &[&Field], atoms_module_name: &Ident) -> TokenStream {
+fn gen_decoder(
+    ctx: &Context<'_>,
+    fields: &[&Field],
+    atoms_module_name: &Ident,
+    atoms_module: TokenStream,
+) -> TokenStream {
     let struct_name = ctx.ident;
     let struct_name_string = struct_name.to_string();
     let mut assignments = Vec::with_capacity(fields.len());
@@ -88,6 +89,7 @@ fn gen_decoder(ctx: &Context<'_>, fields: &[&Field], atoms_module_name: &Ident) 
 
     crate::encode_decode_templates::decoder(
         ctx,
+        atoms_module,
         quote! {
             let terms = match ::rustler::types::tuple::get_tuple(term) {
                 Err(_) => {
@@ -130,7 +132,12 @@ fn gen_decoder(ctx: &Context<'_>, fields: &[&Field], atoms_module_name: &Ident) 
     )
 }
 
-fn gen_encoder(ctx: &Context<'_>, fields: &[&Field], atoms_module_name: &Ident) -> TokenStream {
+fn gen_encoder(
+    ctx: &Context<'_>,
+    fields: &[&Field],
+    atoms_module_name: &Ident,
+    atoms_module: TokenStream,
+) -> TokenStream {
     let field_encoders = fields.iter().enumerate().map(|(index, field)| {
         let index = Index::from(index);
         let source = match field.ident.as_ref() {
@@ -142,6 +149,7 @@ fn gen_encoder(ctx: &Context<'_>, fields: &[&Field], atoms_module_name: &Ident) 
 
     crate::encode_decode_templates::encoder(
         ctx,
+        atoms_module,
         quote! {
             use ::rustler::Encoder;
             let fields = [

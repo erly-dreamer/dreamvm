@@ -1,0 +1,5 @@
+error: NifStruct cannot declare a field named `__struct__` (reserved for Elixir struct metadata)
+ --> tests/ui/derive/invalid_struct_reserved_field.rs:4:5
+  |
+4 |     __struct__: rustler::Atom,
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^

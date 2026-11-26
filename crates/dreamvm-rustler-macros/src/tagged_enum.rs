@@ -58,33 +58,31 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
             Context::ident_to_atom_fun(&variant.ident),
         );
     }
-    let atoms = atom_defs.into_iter().map(|(atom_name, atom_fun)| {
-        quote! {
-            #atom_fun = #atom_name,
-        }
-    });
+    let atoms: Vec<_> = atom_defs
+        .into_iter()
+        .map(|(atom_name, atom_fun)| {
+            quote! {
+                #atom_fun = #atom_name,
+            }
+        })
+        .collect();
 
     let atoms_module_name = ctx.atoms_module_name(Span::call_site());
+    let atoms_module =
+        crate::encode_decode_templates::atoms_module_decl(&atoms_module_name, &atoms);
     let decoder = if ctx.decode() {
-        gen_decoder(&ctx, variants, &atoms_module_name)?
+        gen_decoder(&ctx, variants, &atoms_module_name, atoms_module.clone())?
     } else {
         TokenStream::new()
     };
     let encoder = if ctx.encode() {
-        gen_encoder(&ctx, variants, &atoms_module_name)?
+        gen_encoder(&ctx, variants, &atoms_module_name, atoms_module)?
     } else {
         TokenStream::new()
     };
 
     Ok(quote! {
         const _: () = {
-            #[allow(non_snake_case)]
-            mod #atoms_module_name {
-                ::rustler::atoms! {
-                    #(#atoms)*
-                }
-            }
-
             #decoder
             #encoder
         };
@@ -95,6 +93,7 @@ fn gen_decoder(
     ctx: &Context<'_>,
     variants: &[&Variant],
     atoms_module_name: &Ident,
+    atoms_module: TokenStream,
 ) -> syn::Result<TokenStream> {
     let enum_name = ctx.ident;
     let unit_decoders = variants
@@ -135,6 +134,7 @@ fn gen_decoder(
 
     Ok(crate::encode_decode_templates::decoder(
         ctx,
+        atoms_module,
         quote! {
             fn try_decode_field<'a, T>(
                 term: ::rustler::Term<'a>,
@@ -171,6 +171,7 @@ fn gen_encoder(
     ctx: &Context<'_>,
     variants: &[&Variant],
     atoms_module_name: &Ident,
+    atoms_module: TokenStream,
 ) -> syn::Result<TokenStream> {
     let enum_name = ctx.ident;
     let mut variant_encoders = Vec::with_capacity(variants.len());
@@ -192,6 +193,7 @@ fn gen_encoder(
 
     Ok(crate::encode_decode_templates::encoder(
         ctx,
+        atoms_module,
         quote! {
             match self {
                 #(#variant_encoders)*
@@ -209,9 +211,11 @@ fn gen_unnamed_decoder(
 ) -> TokenStream {
     let decoded_fields = fields.unnamed.iter().enumerate().map(|(index, field)| {
         let tuple_index = index + 1;
-        let ty = &field.ty;
+        // The variant constructor below supplies the field type, so the body
+        // never re-splices it: a type macro expanding into a caller module
+        // named like the atom helper must resolve outside this scope.
         quote_spanned! { field.span() =>
-            <#ty as ::rustler::Decoder>::decode(tuple[#tuple_index]).map_err(|_| {
+            ::rustler::Decoder::decode(tuple[#tuple_index]).map_err(|_| {
                 ::rustler::Error::RaiseTerm(Box::new(format!(
                     "Could not decode field on position {}",
                     #tuple_index

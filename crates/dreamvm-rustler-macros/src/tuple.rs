@@ -66,6 +66,7 @@ fn gen_decoder(ctx: &Context<'_>, fields: &[&Field]) -> TokenStream {
 
     crate::encode_decode_templates::decoder(
         ctx,
+        TokenStream::new(),
         quote! {
             let terms = ::rustler::types::tuple::get_tuple(term)?;
             if terms.len() != #field_count {
@@ -107,6 +108,7 @@ fn gen_encoder(ctx: &Context<'_>, fields: &[&Field]) -> TokenStream {
 
     crate::encode_decode_templates::encoder(
         ctx,
+        TokenStream::new(),
         quote! {
             use ::rustler::Encoder;
             let fields = [#(#field_encoders),*];

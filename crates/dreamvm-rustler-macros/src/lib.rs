@@ -744,30 +744,6 @@ struct CallLifetimeRebinder {
     declared: HashSet<String>,
 }
 
-impl CallLifetimeRebinder {
-    fn with_shadowed_bound_lifetimes<F: FnOnce(&mut Self)>(
-        &mut self,
-        bound: &Option<syn::BoundLifetimes>,
-        visit: F,
-    ) {
-        let mut shadowed = Vec::new();
-        if let Some(bound) = bound {
-            for param in &bound.lifetimes {
-                if let syn::GenericParam::Lifetime(lt) = param {
-                    let name = lt.lifetime.ident.to_string();
-                    if self.declared.remove(&name) {
-                        shadowed.push(name);
-                    }
-                }
-            }
-        }
-        visit(self);
-        for name in shadowed {
-            self.declared.insert(name);
-        }
-    }
-}
-
 impl VisitMut for CallLifetimeRebinder {
     // Nested items cannot capture the enclosing function's generic lifetimes,
     // so any same-spelled lifetime inside a nested fn/struct/impl/etc. belongs
@@ -790,33 +766,6 @@ impl VisitMut for CallLifetimeRebinder {
         for attr in &mut expr.attrs {
             self.visit_attribute_mut(attr);
         }
-    }
-
-    fn visit_type_bare_fn_mut(&mut self, ty: &mut syn::TypeBareFn) {
-        self.with_shadowed_bound_lifetimes(&ty.lifetimes, |this| {
-            for input in &mut ty.inputs {
-                this.visit_bare_fn_arg_mut(input);
-            }
-            if let Some(variadic) = &mut ty.variadic {
-                this.visit_bare_variadic_mut(variadic);
-            }
-            this.visit_return_type_mut(&mut ty.output);
-        });
-    }
-
-    fn visit_trait_bound_mut(&mut self, bound: &mut syn::TraitBound) {
-        self.with_shadowed_bound_lifetimes(&bound.lifetimes, |this| {
-            this.visit_path_mut(&mut bound.path);
-        });
-    }
-
-    fn visit_predicate_type_mut(&mut self, pred: &mut syn::PredicateType) {
-        self.with_shadowed_bound_lifetimes(&pred.lifetimes, |this| {
-            this.visit_type_mut(&mut pred.bounded_ty);
-            for bound in &mut pred.bounds {
-                this.visit_type_param_bound_mut(bound);
-            }
-        });
     }
 
     fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {

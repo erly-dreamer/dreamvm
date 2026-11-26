@@ -1,20 +1,38 @@
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
-use syn::{GenericArgument, PathSegment, TraitBound};
+use syn::{GenericArgument, Ident, PathSegment, TraitBound};
 
 use crate::context::Context;
 
 fn fresh_lifetime(ctx: &Context<'_>, base: &str) -> syn::Lifetime {
     let mut candidate = base.to_owned();
     let mut suffix = 0_usize;
-    while ctx.lifetimes.iter().any(|lt| lt.ident == candidate) {
+    while ctx.used_lifetimes.contains(&candidate) {
         candidate = format!("{base}_{suffix}");
         suffix += 1;
     }
     syn::Lifetime::new(&format!("'{candidate}"), Span::call_site())
 }
 
-pub(crate) fn decoder(ctx: &Context<'_>, inner: TokenStream) -> TokenStream {
+/// The generated atom helper module, declared inside each generated `encode`
+/// or `decode` body so that impl headers and `where` clauses resolve in the
+/// caller's scope and a caller item named like the helper is never shadowed.
+pub(crate) fn atoms_module_decl(name: &Ident, atom_defs: &[TokenStream]) -> TokenStream {
+    quote! {
+        #[allow(non_snake_case)]
+        mod #name {
+            ::rustler::atoms! {
+                #(#atom_defs)*
+            }
+        }
+    }
+}
+
+pub(crate) fn decoder(
+    ctx: &Context<'_>,
+    atoms_module: TokenStream,
+    inner: TokenStream,
+) -> TokenStream {
     let ident = ctx.ident;
     let (_, ty_generics, _) = ctx.generics.split_for_impl();
 
@@ -107,13 +125,21 @@ pub(crate) fn decoder(ctx: &Context<'_>, inner: TokenStream) -> TokenStream {
             fn decode(
                 term: ::rustler::Term<#decode_lifetime>,
             ) -> ::rustler::NifResult<Self> {
+                // The atom helper module is declared inside the method body so
+                // impl headers and where clauses above resolve in the caller's
+                // scope and never see the generated module's name.
+                #atoms_module
                 #inner
             }
         }
     }
 }
 
-pub(crate) fn encoder(ctx: &Context<'_>, inner: TokenStream) -> TokenStream {
+pub(crate) fn encoder(
+    ctx: &Context<'_>,
+    atoms_module: TokenStream,
+    inner: TokenStream,
+) -> TokenStream {
     let ident = ctx.ident;
     let mut generics = ctx.generics.clone();
     let where_clause = generics.make_where_clause();
@@ -163,6 +189,10 @@ pub(crate) fn encoder(ctx: &Context<'_>, inner: TokenStream) -> TokenStream {
                 &self,
                 env: ::rustler::Env<#encode_lifetime>,
             ) -> ::rustler::Term<#encode_lifetime> {
+                // The atom helper module is declared inside the method body so
+                // impl headers and where clauses above resolve in the caller's
+                // scope and never see the generated module's name.
+                #atoms_module
                 #inner
             }
         }

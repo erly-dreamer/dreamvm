@@ -1018,6 +1018,29 @@ fn derives_isolate_helper_modules_accessors_lifetimes_and_bindings() {
             pub text: &'__rustler_encode_lifetime str,
         }
 
+        // Generic parameter matching the default helper module name and
+        // where-clause HRTB lifetimes matching the template default names.
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct GenericModuleCollision<__rustler_atoms> {
+            pub value: __rustler_atoms,
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct HrtbLifetimeCollision<T>
+        where
+            for<'__rustler_decode_lifetime> &'__rustler_decode_lifetime T: Send,
+            for<'__rustler_encode_lifetime> &'__rustler_encode_lifetime T: Send,
+        {
+            pub value: T,
+        }
+
+        // Fallback variant using fieldless NifMap inside NifUntaggedEnum.
+        #[derive(Debug, PartialEq, Eq, rustler::NifUntaggedEnum)]
+        pub enum IntOrFallback {
+            Int(i64),
+            Fallback(EmptyUnitMap),
+        }
+
         // Enum variants/fields sharing normalized names across shapes or shadowing `env`/`map`.
         #[derive(Debug, PartialEq, Eq, NifUnitEnum)]
         pub enum SeparateUnitA {
@@ -1064,7 +1087,8 @@ fn derives_isolate_helper_modules_accessors_lifetimes_and_bindings() {
         let f_b = fixtures::Foo_Bar { value: 99 };
         assert_eq!(ok(f_b.encode(env).decode::<fixtures::Foo_Bar>()), f_b);
 
-        // Fieldless NifMap accepts maps (empty or with extra keys) and rejects non-maps.
+        // Fieldless NifMap encodes `%{}` and accepts any term on decode,
+        // matching stock Rustler 0.37.4 (including NifUntaggedEnum fallbacks).
         let empty_unit = fixtures::EmptyUnitMap;
         assert_eq!(ok(empty_unit.encode(env).map_size()), 0);
         assert_eq!(
@@ -1075,23 +1099,35 @@ fn derives_isolate_helper_modules_accessors_lifetimes_and_bindings() {
             ok(encoded_fb.decode::<fixtures::EmptyUnitMap>()),
             fixtures::EmptyUnitMap
         );
-        assert!(is_badarg(
-            42_i64.encode(env).decode::<fixtures::EmptyUnitMap>()
-        ));
-        assert!(is_badarg(
-            ok(Atom::from_str(env, "not_a_map"))
-                .encode(env)
-                .decode::<fixtures::EmptyUnitMap>()
-        ));
         assert_eq!(
-            ok(fixtures::EmptyBracedMap {}
-                .encode(env)
-                .decode::<fixtures::EmptyBracedMap>()),
+            ok(42_i64.encode(env).decode::<fixtures::EmptyUnitMap>()),
+            fixtures::EmptyUnitMap
+        );
+        assert_eq!(
+            ok("anything".encode(env).decode::<fixtures::EmptyBracedMap>()),
             fixtures::EmptyBracedMap {}
         );
-        assert!(is_badarg(
-            "not_a_map".encode(env).decode::<fixtures::EmptyBracedMap>()
-        ));
+        assert_eq!(
+            ok("other".encode(env).decode::<fixtures::IntOrFallback>()),
+            fixtures::IntOrFallback::Fallback(fixtures::EmptyUnitMap)
+        );
+
+        let gmc = fixtures::GenericModuleCollision { value: 77_i64 };
+        assert_eq!(
+            ok(gmc
+                .encode(env)
+                .decode::<fixtures::GenericModuleCollision<i64>>()),
+            gmc
+        );
+        let hrtb = fixtures::HrtbLifetimeCollision {
+            value: "bound".to_owned(),
+        };
+        assert_eq!(
+            ok(hrtb
+                .encode(env)
+                .decode::<fixtures::HrtbLifetimeCollision<String>>()),
+            hrtb
+        );
 
         let ms = fixtures::MetaStruct {
             r#struct: 1,

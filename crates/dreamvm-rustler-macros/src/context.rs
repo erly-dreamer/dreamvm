@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use heck::ToSnakeCase;
-use proc_macro2::{Span, TokenStream};
-use quote::quote;
+use proc_macro2::{Spacing, Span, TokenStream, TokenTree};
+use quote::{ToTokens, quote};
 use syn::{Data, Field, Fields, Ident, Lifetime, TypeParam, Variant};
 
 use crate::RustlerAttr;
@@ -11,10 +13,39 @@ pub(crate) struct Context<'a> {
     pub ident: &'a Ident,
     pub generics: &'a syn::Generics,
     pub lifetimes: Vec<Lifetime>,
+    pub used_idents: HashSet<String>,
+    pub used_lifetimes: HashSet<String>,
     pub type_parameters: Vec<TypeParam>,
     pub variants: Option<Vec<&'a Variant>>,
     pub struct_fields: Option<Vec<&'a Field>>,
     pub is_tuple_struct: bool,
+}
+
+fn collect_idents_and_lifetimes(
+    tokens: TokenStream,
+    idents: &mut HashSet<String>,
+    lifetimes: &mut HashSet<String>,
+) {
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(tree) = iter.next() {
+        match tree {
+            TokenTree::Punct(punct)
+                if punct.as_char() == '\'' && punct.spacing() == Spacing::Joint =>
+            {
+                if let Some(TokenTree::Ident(ident)) = iter.peek() {
+                    lifetimes.insert(ident.to_string());
+                    let _ = iter.next();
+                }
+            }
+            TokenTree::Ident(ident) => {
+                idents.insert(ident.to_string());
+            }
+            TokenTree::Group(group) => {
+                collect_idents_and_lifetimes(group.stream(), idents, lifetimes);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl<'a> Context<'a> {
@@ -48,7 +79,7 @@ impl<'a> Context<'a> {
             &ast.data,
             Data::Struct(data_struct) if matches!(data_struct.fields, Fields::Unnamed(_))
         );
-        let lifetimes = ast
+        let lifetimes: Vec<Lifetime> = ast
             .generics
             .params
             .iter()
@@ -66,12 +97,17 @@ impl<'a> Context<'a> {
                 _ => None,
             })
             .collect();
+        let mut used_idents = HashSet::new();
+        let mut used_lifetimes = HashSet::new();
+        collect_idents_and_lifetimes(ast.to_token_stream(), &mut used_idents, &mut used_lifetimes);
 
         Ok(Self {
             attrs,
             ident: &ast.ident,
             generics: &ast.generics,
             lifetimes,
+            used_idents,
+            used_lifetimes,
             type_parameters,
             variants,
             struct_fields,
@@ -80,11 +116,13 @@ impl<'a> Context<'a> {
     }
 
     pub fn atoms_module_name(&self, span: Span) -> Ident {
-        if self.ident == "__rustler_atoms" {
-            Ident::new("__rustler_atoms_", span)
-        } else {
-            Ident::new("__rustler_atoms", span)
+        let mut candidate = "__rustler_atoms".to_owned();
+        let mut suffix = 0_usize;
+        while self.used_idents.contains(&candidate) {
+            candidate = format!("__rustler_atoms_{suffix}");
+            suffix += 1;
         }
+        Ident::new(&candidate, span)
     }
 
     pub fn encode(&self) -> bool {
@@ -157,7 +195,7 @@ impl<'a> Context<'a> {
         ident.to_string().to_snake_case()
     }
 
-    fn remove_raw(ident: &str) -> &str {
+    pub fn remove_raw(ident: &str) -> &str {
         ident.strip_prefix("r#").unwrap_or(ident)
     }
 

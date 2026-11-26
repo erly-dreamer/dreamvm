@@ -26,26 +26,26 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
 
     let field_atoms = ctx.field_atoms()?;
     let atoms_module_name = ctx.atoms_module_name(Span::call_site());
+    // Fieldless NifMap encoding accepts no field keys, so it declares no
+    // helper module either.
+    let atoms_module = if fields.is_empty() {
+        TokenStream::new()
+    } else {
+        crate::encode_decode_templates::atoms_module_decl(&atoms_module_name, &field_atoms)
+    };
     let decoder = if ctx.decode() {
-        gen_decoder(&ctx, fields, &atoms_module_name)?
+        gen_decoder(&ctx, fields, &atoms_module_name, atoms_module.clone())?
     } else {
         TokenStream::new()
     };
     let encoder = if ctx.encode() {
-        gen_encoder(&ctx, fields, &atoms_module_name)?
+        gen_encoder(&ctx, fields, &atoms_module_name, atoms_module)?
     } else {
         TokenStream::new()
     };
 
     Ok(quote! {
         const _: () = {
-            #[allow(non_snake_case)]
-            mod #atoms_module_name {
-                ::rustler::atoms! {
-                    #(#field_atoms)*
-                }
-            }
-
             #decoder
             #encoder
         };
@@ -56,13 +56,17 @@ fn gen_decoder(
     ctx: &Context<'_>,
     fields: &[&Field],
     atoms_module_name: &Ident,
+    atoms_module: TokenStream,
 ) -> syn::Result<TokenStream> {
     let struct_name = ctx.ident;
     if fields.is_empty() {
+        // Fieldless NifMap decoding accepts any term and references no
+        // atoms, so it declares no helper module.
         return Ok(crate::encode_decode_templates::decoder(
             ctx,
+            TokenStream::new(),
             quote! {
-                let _ = term.map_size()?;
+                let _ = term;
                 Ok(#struct_name {})
             },
         ));
@@ -85,6 +89,7 @@ fn gen_decoder(
 
     Ok(crate::encode_decode_templates::decoder(
         ctx,
+        atoms_module,
         quote! {
             fn try_decode_field<'a, T>(
                 term: ::rustler::Term<'a>,
@@ -113,6 +118,7 @@ fn gen_encoder(
     ctx: &Context<'_>,
     fields: &[&Field],
     atoms_module_name: &Ident,
+    atoms_module: TokenStream,
 ) -> syn::Result<TokenStream> {
     let mut keys = Vec::with_capacity(fields.len());
     let mut values = Vec::with_capacity(fields.len());
@@ -128,6 +134,7 @@ fn gen_encoder(
 
     Ok(crate::encode_decode_templates::encoder(
         ctx,
+        atoms_module,
         quote! {
             ::rustler::Term::map_from_term_arrays(
                 env,

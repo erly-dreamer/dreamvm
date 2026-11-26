@@ -9,7 +9,7 @@ fn echo_with_nested_lifetimes<'a>(term: rustler::Term<'a>) -> rustler::Term<'a> 
     struct Local<'a>(&'a str);
 
     let local = Local(helper("ok"));
-    let hrtb: for<'a> fn(&'a str) -> &'a str = helper;
+    let hrtb: for<'b> fn(&'b str) -> &'b str = helper;
     let _ = hrtb(local.0);
 
     'a: loop {

@@ -56,6 +56,7 @@ fn gen_decoder(ctx: &Context<'_>, variants: &[&Variant]) -> TokenStream {
 
     crate::encode_decode_templates::decoder(
         ctx,
+        TokenStream::new(),
         quote! {
             #(#variant_decoders)*
             Err(::rustler::Error::RaiseAtom("invalid_variant"))
@@ -74,6 +75,7 @@ fn gen_encoder(ctx: &Context<'_>, variants: &[&Variant]) -> TokenStream {
 
     crate::encode_decode_templates::encoder(
         ctx,
+        TokenStream::new(),
         quote! {
             match *self {
                 #(#variant_encoders)*

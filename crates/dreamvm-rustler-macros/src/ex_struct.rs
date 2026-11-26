@@ -45,36 +45,59 @@ pub(crate) fn transcoder_decorator(
                 format!("{derive_name} requires `#[module = \"Module.Name\"]`"),
             )
         })?;
-    let field_atoms = ctx.field_atoms()?;
-    let exception_atom = add_exception.then(|| {
-        quote! {
-            atom_meta_exception = "__exception__",
+    for field in fields {
+        if let Some(ident) = &field.ident {
+            let ident_string = ident.to_string();
+            let wire_key = Context::remove_raw(&ident_string);
+            if wire_key == "__struct__" {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    format!(
+                        "{derive_name} cannot declare a field named `__struct__` \
+                         (reserved for Elixir struct metadata)"
+                    ),
+                ));
+            }
+            if add_exception && wire_key == "__exception__" {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "NifException cannot declare a field named `__exception__` \
+                     (reserved for Elixir exception metadata)",
+                ));
+            }
         }
-    });
+    }
+    let field_atoms = ctx.field_atoms()?;
     let atoms_module_name = ctx.atoms_module_name(Span::call_site());
+    let mut atom_defs = vec![
+        quote! { atom_meta_struct = "__struct__", },
+        quote! { atom_meta_module = #module, },
+    ];
+    if add_exception {
+        atom_defs.push(quote! { atom_meta_exception = "__exception__", });
+    }
+    atom_defs.extend(field_atoms);
+    let atoms_module =
+        crate::encode_decode_templates::atoms_module_decl(&atoms_module_name, &atom_defs);
     let decoder = if ctx.decode() {
-        gen_decoder(&ctx, fields, &atoms_module_name)?
+        gen_decoder(&ctx, fields, &atoms_module_name, atoms_module.clone())?
     } else {
         TokenStream::new()
     };
     let encoder = if ctx.encode() {
-        gen_encoder(&ctx, fields, &atoms_module_name, add_exception)?
+        gen_encoder(
+            &ctx,
+            fields,
+            &atoms_module_name,
+            atoms_module,
+            add_exception,
+        )?
     } else {
         TokenStream::new()
     };
 
     Ok(quote! {
         const _: () = {
-            #[allow(non_snake_case)]
-            mod #atoms_module_name {
-                ::rustler::atoms! {
-                    atom_meta_struct = "__struct__",
-                    atom_meta_module = #module,
-                    #exception_atom
-                    #(#field_atoms)*
-                }
-            }
-
             #decoder
             #encoder
         };
@@ -85,6 +108,7 @@ fn gen_decoder(
     ctx: &Context<'_>,
     fields: &[&Field],
     atoms_module_name: &Ident,
+    atoms_module: TokenStream,
 ) -> syn::Result<TokenStream> {
     let struct_name = ctx.ident;
     let struct_name_string = struct_name.to_string();
@@ -104,6 +128,7 @@ fn gen_decoder(
 
     Ok(crate::encode_decode_templates::decoder(
         ctx,
+        atoms_module,
         quote! {
             use ::rustler::Encoder;
 
@@ -141,6 +166,7 @@ fn gen_encoder(
     ctx: &Context<'_>,
     fields: &[&Field],
     atoms_module_name: &Ident,
+    atoms_module: TokenStream,
     add_exception: bool,
 ) -> syn::Result<TokenStream> {
     let mut keys =
@@ -164,6 +190,7 @@ fn gen_encoder(
 
     Ok(crate::encode_decode_templates::encoder(
         ctx,
+        atoms_module,
         quote! {
             ::rustler::Term::map_from_term_arrays(
                 env,

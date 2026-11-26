@@ -38,41 +38,44 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
         }
     }
 
-    let atoms = variants.iter().map(|variant| {
-        let atom_name = Context::ident_to_atom_name(&variant.ident);
-        let atom_fun = Context::ident_to_atom_fun(&variant.ident);
-        quote! {
-            #atom_fun = #atom_name,
-        }
-    });
+    let atoms: Vec<_> = variants
+        .iter()
+        .map(|variant| {
+            let atom_name = Context::ident_to_atom_name(&variant.ident);
+            let atom_fun = Context::ident_to_atom_fun(&variant.ident);
+            quote! {
+                #atom_fun = #atom_name,
+            }
+        })
+        .collect();
     let atoms_module_name = ctx.atoms_module_name(Span::call_site());
+    let atoms_module =
+        crate::encode_decode_templates::atoms_module_decl(&atoms_module_name, &atoms);
     let decoder = if ctx.decode() {
-        gen_decoder(&ctx, variants, &atoms_module_name)
+        gen_decoder(&ctx, variants, &atoms_module_name, atoms_module.clone())
     } else {
         TokenStream::new()
     };
     let encoder = if ctx.encode() {
-        gen_encoder(&ctx, variants, &atoms_module_name)
+        gen_encoder(&ctx, variants, &atoms_module_name, atoms_module)
     } else {
         TokenStream::new()
     };
 
     Ok(quote! {
         const _: () = {
-            #[allow(non_snake_case)]
-            mod #atoms_module_name {
-                ::rustler::atoms! {
-                    #(#atoms)*
-                }
-            }
-
             #decoder
             #encoder
         };
     })
 }
 
-fn gen_decoder(ctx: &Context<'_>, variants: &[&Variant], atoms_module_name: &Ident) -> TokenStream {
+fn gen_decoder(
+    ctx: &Context<'_>,
+    variants: &[&Variant],
+    atoms_module_name: &Ident,
+    atoms_module: TokenStream,
+) -> TokenStream {
     let enum_name = ctx.ident;
     let variant_decoders = variants.iter().map(|variant| {
         let variant_ident = &variant.ident;
@@ -86,6 +89,7 @@ fn gen_decoder(ctx: &Context<'_>, variants: &[&Variant], atoms_module_name: &Ide
 
     crate::encode_decode_templates::decoder(
         ctx,
+        atoms_module,
         quote! {
             let value = ::rustler::types::atom::Atom::from_term(term)?;
             #(#variant_decoders)*
@@ -94,7 +98,12 @@ fn gen_decoder(ctx: &Context<'_>, variants: &[&Variant], atoms_module_name: &Ide
     )
 }
 
-fn gen_encoder(ctx: &Context<'_>, variants: &[&Variant], atoms_module_name: &Ident) -> TokenStream {
+fn gen_encoder(
+    ctx: &Context<'_>,
+    variants: &[&Variant],
+    atoms_module_name: &Ident,
+    atoms_module: TokenStream,
+) -> TokenStream {
     let enum_name = ctx.ident;
     let variant_encoders = variants.iter().map(|variant| {
         let variant_ident = &variant.ident;
@@ -106,6 +115,7 @@ fn gen_encoder(ctx: &Context<'_>, variants: &[&Variant], atoms_module_name: &Ide
 
     crate::encode_decode_templates::encoder(
         ctx,
+        atoms_module,
         quote! {
             match *self {
                 #(#variant_encoders)*

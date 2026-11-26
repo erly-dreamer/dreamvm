@@ -1,0 +1,5 @@
+error: NifException cannot declare a field named `__exception__` (reserved for Elixir exception metadata)
+ --> tests/ui/derive/invalid_exception_reserved_field.rs:4:5
+  |
+4 |     __exception__: bool,
+  |     ^^^^^^^^^^^^^^^^^^^
