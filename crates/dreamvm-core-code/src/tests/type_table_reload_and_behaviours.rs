@@ -6,13 +6,16 @@
 //!    Erlang (`-spec` + `"Type"` chunk), Elixir `1.20.5` (`@spec` + `defstruct` closed `FlatMap`
 //!    `StructShapeHint`), Gleam `1.19.2` (`.cache` `ModuleInterface` ADTs + cross-module refs),
 //!    and ancillary `"DrmT"` (`DreamType` v1) chunks (`beamfile_module_md5` invariant).
-//! 2. `CodeServer::export_boot_snapshot` / `from_boot_snapshot` binary round-trip and
-//!    `OriginAlloc<Code>` live-byte accounting.
+//! 2. `snapshot_codec` module-metadata round-trip (`encode_module_meta` /
+//!    `decode_module_meta`): restoring a module from active instructions keeps
+//!    the distilled Erlang and Elixir type rows, and dropping the server
+//!    returns `OriginAlloc<Code>` live bytes to their baseline.
 //! 3. Cross-module hot-reload signature verification (`strict_reload_types = false` warning +
 //!    `ExportIC` invalidation vs `strict_reload_types = true` `CodeLoadError::IncompatibleSignature`
 //!    rejection leaving active v1 intact).
-//! 4. Load-time narrow `-callback` / `@callback` behaviour verification (`<= 50 µs`) via
-//!    `erly-behaviours`.
+//! 4. Load-time narrow `-callback` / `@callback` behaviour verification via
+//!    `erly_syntax::behaviours`, timed on one valid warmed fixture (budget
+//!    asserted at 50 µs in release builds, 500 µs with debug assertions).
 
 use std::path::Path;
 use std::process::Command;

@@ -4,7 +4,7 @@
 //! time from:
 //! 1. OTP 29 `.beam` `"Type"` chunks (`beam_ssa_type` parameter/register bounds),
 //! 2. Erlang `Dbgi` `abstract_code` (`erly-erl-ast` + `erly-spec` + `erly-spec-lower` + `erly-types`
-//!    + `erly-behaviours`),
+//!    + `erly-syntax`),
 //! 3. Elixir `1.20.5+` `:elixir_v1` `Dbgi` (`erly-elixir-dbgi` + `erly-elixir-spec` `@spec`,
 //!    `%Struct{}` closed `ALL_ATOM_KEYS` shapes, and `@behaviour` / `@callback`),
 //! 4. Gleam `1.19.2+` `.cache` `ModuleInterface` (`erly-gleam-cache` custom-type ADT variant
@@ -2655,7 +2655,7 @@ mod loader_distill {
             name: mod_atom_sym,
             forms: parsed_forms,
         };
-        // Ensure `-export` reflects `.beam` `ExpT` completeness for `erly-behaviours`.
+        // Ensure `-export` reflects `.beam` `ExpT` completeness for `erly_syntax::behaviours`.
         if !exports_raw.is_empty() {
             let entries: Vec<AstFunRef> = exports_raw
                 .iter()
@@ -4903,7 +4903,7 @@ mod loader_distill {
     }
 
     // ============================================================================
-    // Load-Time Narrow `-callback` Verification (`erly-behaviours`, `<= 50 µs`)
+    // Load-Time Narrow `-callback` Verification (`erly_syntax::behaviours`)
     // ============================================================================
 
     /// Validates `module`'s declared `-behaviour` / `@behaviour` attributes against loaded custom

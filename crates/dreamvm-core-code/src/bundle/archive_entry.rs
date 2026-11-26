@@ -34,6 +34,16 @@ pub(crate) fn read_archive_entry(
     read_archive_entry_with_limit(reader, declared_size, MAX_ARCHIVE_ENTRY_BYTES)
 }
 
+/// Read one archive entry, treating `declared_size` as a capacity hint and an
+/// early reject bound rather than an integrity promise.
+///
+/// `declared_size` seeds the initial reservation and rejects entries that
+/// declare more than `limit` bytes before reading. The hard bound while
+/// reading is `limit` alone: a source that inflates past the declared size is
+/// cut off at the cap and reported as [`ArchiveEntryReadError::TooLarge`].
+/// A successful read therefore makes no claim that the returned length equals
+/// `declared_size`; callers that need declared-vs-actual or digest checks
+/// apply them to the returned bytes themselves.
 pub(super) fn read_archive_entry_with_limit(
     reader: &mut impl Read,
     declared_size: u64,

@@ -78,7 +78,10 @@ impl fmt::Display for ModuleSourceKind {
 pub enum ModuleReadErrorKind {
     /// An operating-system I/O failure. The standard error kind is preserved.
     Io(io::ErrorKind),
-    /// The source is not a valid ZIP archive.
+    /// The source is not a valid ZIP archive, or a bounded entry read
+    /// rejected it: the entry's declared or inflated size exceeds the
+    /// archive-entry cap, or reserving the entry buffer failed locally.
+    /// The exact reason is always retained in [`ModuleReadError::detail`].
     InvalidArchive,
     /// The ZIP archive uses a feature DREAM's reader does not support.
     UnsupportedArchive,
@@ -673,8 +676,10 @@ impl CodePath {
     /// The first open writes the archive bytes beneath a lazy per-code-path
     /// temporary directory. Later opens of the same content reuse the path.
     /// Replacing an archive entry with different bytes creates a new path so an
-    /// already-open file keeps its original contents. The files are removed
-    /// when the last clone of this code path is dropped.
+    /// already-open file keeps its original contents. The store never rewrites
+    /// a path it has issued, and cache hits return the issued host path without
+    /// re-reading disk; callers must treat materialized files as read-only and
+    /// preserve them until the last clone of this code path is dropped.
     ///
     /// Returns `Ok(None)` when no registered embedded archive contains `path`.
     ///

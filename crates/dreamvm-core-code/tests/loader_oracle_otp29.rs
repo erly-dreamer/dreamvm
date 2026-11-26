@@ -3,7 +3,7 @@
 
 //! Differential verification of `dreamvm-core-code`'s `load_beam_module` and `CodeServer`
 //! `SPACE_LITERAL` relocation against `tests/oracles/loader_oracle.toml`
-//! (`8` OTP 29.0.5 `.beam` fixtures: module metadata, exports, functions, imports, locals,
+//! (`8` OTP 29.1.2 `.beam` fixtures: module metadata, exports, functions, imports, locals,
 //! attributes, compile_info, and `LitT` `SPACE_LITERAL` canonical terms).
 
 use std::fmt::Write as _;
