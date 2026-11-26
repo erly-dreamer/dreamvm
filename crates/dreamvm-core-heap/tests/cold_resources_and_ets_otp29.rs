@@ -2,7 +2,6 @@
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 use core::cmp::Ordering;
-use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering as AtomicOrd};
 use std::sync::{Arc, Mutex};
@@ -14,7 +13,10 @@ use dreamvm_core_heap::cold_resources::{
     read_cold_handle, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_exact, beam_eq_exact_in_heap};
-use dreamvm_core_heap::ets_full::{CounterOp, EtsTable, EtsTableType, WalkFrom, hash_term_exact};
+use dreamvm_core_heap::ets_full::{
+    CounterOp, EtsTable, EtsTableOptions, EtsTableType, EtsWriteConcurrency, WalkFrom,
+    hash_term_exact,
+};
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
@@ -27,14 +29,13 @@ use dreamvm_core_word::{
 static ORIGIN_LOCK: Mutex<()> = Mutex::new(());
 
 fn run_erl(eval: &str) -> String {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let otp = dreamvm_test::toolchain::OtpInstallation::discover()
         .expect("pinned OTP installation required");
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erl = otp.executable("erl").expect("erl executable");
     let out = Command::new(erl)
-        .current_dir(repo_root)
+        .current_dir(std::env::temp_dir())
         .args([
             "-noshell",
             "-eval",
@@ -56,6 +57,100 @@ fn run_erl(eval: &str) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn ets_partial_bound_stops_at_a_nested_wildcard() {
+    let _guard = ORIGIN_LOCK.lock().unwrap();
+    let expected = run_erl(
+        "T = ets:new(t, [ordered_set]), \
+         ets:insert(T, [{{{1,1},2},1}, {{{1,2},0},2}, {{{1,3},2},3}]), \
+         MS = [{{{{1,'_'},2},'$1'},[],['$1']}], \
+         io:format(\"~w\", [{ets:select(T, MS), ets:select_reverse(T, MS)}]).",
+    );
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut owner = RegionOwner::with_capacity(256, 0);
+    owner
+        .with_heap_mut(|heap| {
+            let prefix = heap.alloc_tuple2(RawWord::small(1), RawWord::atom(atoms.intern("_")));
+            let pattern = heap.alloc_tuple2(prefix, RawWord::small(2));
+            let var = RawWord::atom(atoms.intern("$1"));
+            let head = heap.alloc_tuple2(pattern, var);
+            let body = heap.alloc_cons(var, RawWord::nil());
+            let clause = heap.alloc_tuple(&[head, RawWord::nil(), body]);
+            let spec = heap.alloc_cons(clause, RawWord::nil());
+            let spec = CompiledMatchSpec::compile_from_heap(heap, &atoms, spec).unwrap();
+            for write_concurrency in [EtsWriteConcurrency::Off, EtsWriteConcurrency::On] {
+                let table = EtsTable::with_options(
+                    EtsTableType::OrderedSet,
+                    1,
+                    Some(Arc::clone(&atoms)),
+                    EtsTableOptions {
+                        write_concurrency,
+                        ..EtsTableOptions::default()
+                    },
+                )
+                .unwrap();
+                for (i, suffix) in [(1, 2), (2, 0), (3, 2)] {
+                    let inner = heap.alloc_tuple2(RawWord::small(1), RawWord::small(i));
+                    let key = heap.alloc_tuple2(inner, RawWord::small(suffix));
+                    let row = heap.alloc_tuple2(key, RawWord::small(i));
+                    table.insert_in_heap(heap, row).unwrap();
+                }
+                let [forward, backward] = [false, true].map(|reverse| {
+                    let (mut found, mut got) = (Vec::new(), 0);
+                    table
+                        .ordered_select_walk(
+                            heap,
+                            &spec,
+                            &NO_PROCESS,
+                            WalkFrom::PartlyBound(pattern),
+                            reverse,
+                            Some(pattern),
+                            0,
+                            usize::MAX,
+                            Some(&mut found),
+                            &mut got,
+                        )
+                        .unwrap();
+                    found
+                        .into_iter()
+                        .map(|word| word.as_small().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                });
+                assert_eq!(format!("{{[{forward}],[{backward}]}}"), expected);
+            }
+        })
+        .unwrap();
+}
+
+#[test]
+fn ets_repeated_element_updates_keep_only_the_last_value() {
+    let _guard = ORIGIN_LOCK.lock().unwrap();
+    let expected = run_erl(
+        "T = ets:new(t, [set]), ets:insert(T, {1,0}), \
+         ets:update_element(T, 1, [{2,binary:copy(<<42>>,256)},{2,7}]), \
+         io:format(\"~w\", [ets:lookup_element(T, 1, 2)]).",
+    );
+    let table = EtsTable::new(EtsTableType::Set, 1).unwrap();
+    let mut owner = RegionOwner::with_capacity(256, 0);
+    owner
+        .with_heap_mut(|heap| {
+            let key = RawWord::small(1);
+            let row = heap.alloc_tuple2(key, RawWord::small(0));
+            table.insert_in_heap(heap, row).unwrap();
+            let binary = alloc_binary_raw(heap, &[42; 256]);
+            assert!(
+                table
+                    .update_element_in_heap(heap, key, &[(2, binary), (2, RawWord::small(7))])
+                    .unwrap()
+            );
+            let value = table.lookup_element_in_heap(heap, key, 2).unwrap();
+            assert_eq!(value.as_small().unwrap().to_string(), expected);
+            assert!(table.export_rows()[0].shared_bins.is_empty());
+        })
+        .unwrap();
 }
 
 /// These specs use neither `{self}` nor `node()`.
