@@ -1610,14 +1610,15 @@ fn bundle_supersedes(candidate: &LibraryBundle, chosen: &LibraryBundle) -> bool 
 
 /// Resolve the `ebin` directory a chosen bundle contributes, if any.
 ///
-/// OTP's `make_path/3` tries `<lib>/<bundle>/ebin` first and falls back to the
-/// archive forms `<lib>/<base>.ez/<app>/ebin` and `<lib>/<base>.ez/<base>/ebin`
-/// (`try_ebin_dirs/1`). OTP's third fallback -- the bundle directory itself --
-/// is deliberately not mirrored: `get_user_lib_dirs_1/1` filters the result to
-/// entries whose basename is `ebin`, so that candidate can never survive for a
-/// library directory.
+/// OTP's `make_path/3` tries `<lib>/<bundle>/ebin` first, then the archive
+/// forms `<lib>/<base>.ez/<app>/ebin` and `<lib>/<base>.ez/<base>/ebin`, and
+/// finally the bundle directory itself (`try_ebin_dirs/1`). Because
+/// `get_user_lib_dirs_1/1` filters the result to entries whose basename is
+/// `ebin`, that third fallback survives only when the bundle entry itself is a
+/// directory named `ebin`.
 fn bundle_ebin_dir(lib_dir: &Path, bundle: &LibraryBundle) -> Option<PathBuf> {
-    let ebin = lib_dir.join(&bundle.entry).join("ebin");
+    let entry_path = lib_dir.join(&bundle.entry);
+    let ebin = entry_path.join("ebin");
     if ebin.is_dir() {
         return Some(ebin);
     }
@@ -1632,9 +1633,13 @@ fn bundle_ebin_dir(lib_dir: &Path, bundle: &LibraryBundle) -> Option<PathBuf> {
     }
     candidates.push(archive.join(base).join("ebin"));
     let cache = ez_archive::ArchiveCache::default();
-    candidates
+    if let Some(found) = candidates
         .into_iter()
         .find(|candidate| ez_archive::archive_dir_exists(&cache, candidate))
+    {
+        return Some(found);
+    }
+    (bundle.entry == OsStr::new("ebin") && entry_path.is_dir()).then_some(entry_path)
 }
 
 /// Expand programmatic library directories into their `<app>/ebin` children.
@@ -2397,6 +2402,61 @@ mod tests {
         assert!(got.contains(&bar_ebin), "appbar/ebin must be on the path");
         assert!(got.contains(&foo_ebin), "appfoo/ebin must be on the path");
         assert_eq!(got.len(), 2, "only the two */ebin dirs, not noebin/src");
+    }
+
+    /// OTP's `code_server:make_path/3` falls back to the bundle directory itself
+    /// when neither `<bundle>/ebin` nor an `.ez` archive `ebin` exists, and
+    /// `get_user_lib_dirs_1/1` keeps any entry whose basename is `"ebin"`.
+    /// Therefore a direct `<lib>/ebin` directory survives unless `<lib>/ebin/ebin`
+    /// already shadows it, whereas a regular file named `ebin` or an unversioned
+    /// non-`ebin` directory does not.
+    #[test]
+    fn erl_libs_accepts_a_direct_ebin_child_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let direct_lib = tmp.path().join("direct");
+        let direct_ebin = direct_lib.join("ebin");
+        let app_ebin = direct_lib.join("app1").join("ebin");
+        fs::create_dir_all(&direct_ebin).unwrap();
+        fs::create_dir_all(&app_ebin).unwrap();
+
+        let direct_sources = CodePathSources {
+            erl_libs: Some(direct_lib.into_os_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            CodePath::from_sources(&direct_sources).get_path(),
+            &[app_ebin, direct_ebin]
+        );
+
+        let nested_lib = tmp.path().join("nested");
+        let nested_ebin = nested_lib.join("ebin").join("ebin");
+        fs::create_dir_all(&nested_ebin).unwrap();
+        let nested_sources = CodePathSources {
+            erl_libs: Some(nested_lib.into_os_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            CodePath::from_sources(&nested_sources).get_path(),
+            &[nested_ebin]
+        );
+
+        let versioned_lib = tmp.path().join("versioned");
+        fs::create_dir_all(versioned_lib.join("ebin-1.0").join("src")).unwrap();
+        let versioned_sources = CodePathSources {
+            erl_libs: Some(versioned_lib.into_os_string()),
+            ..Default::default()
+        };
+        assert!(CodePath::from_sources(&versioned_sources).is_empty());
+
+        let file_lib = tmp.path().join("file_only");
+        fs::create_dir_all(&file_lib).unwrap();
+        fs::write(file_lib.join("ebin"), b"not a directory").unwrap();
+        let file_sources = CodePathSources {
+            erl_libs: Some(file_lib.into_os_string()),
+            ..Default::default()
+        };
+        assert!(CodePath::from_sources(&file_sources).is_empty());
     }
 
     /// `code_server:choose_bundles/1` keeps one bundle per application name,
