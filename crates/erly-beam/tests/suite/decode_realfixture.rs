@@ -11,9 +11,12 @@
 //!
 //! Local fixtures (`crates/erly-beam/tests/fixtures/`):
 //!
-//! - `elixir_simple.beam`: Elixir module compiled from elixir_simple.ex by
-//!   Elixir 1.19.4 on OTP 28. Exercises the :elixir_erl Dbgi backend and the
-//!   `DebugInfo::Elixir` variant.
+//! - `elixir_simple.beam`: Elixir module compiled from the paired
+//!   `elixir_simple.ex` by Elixir 1.19.4 on OTP 28. Exercises the
+//!   :elixir_erl Dbgi backend and the `DebugInfo::Elixir` variant. The
+//!   committed beam predates the pinned Elixir, so recompiling that
+//!   source yields different bytes; the committed artifact is the test
+//!   input.
 //!
 //! The fixtures are embedded with `include_bytes!` rather than opened at
 //! runtime so tests stay sans-io and work in any working directory.
