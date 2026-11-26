@@ -1,9 +1,9 @@
 //! `RELEASES` registry reader / writer tests.
 //!
-//! The spine is `tests/fixtures/RELEASES`, a real registry file produced by
-//! OTP 29.0.5 (the `mise.toml` pin) using `release_handler`'s exact
-//! `do_write_release/3` `io:format` spec. See `tests/fixtures/README.md` and
-//! `tests/fixtures/gen_releases.escript`.
+//! The spine is `tests/fixtures/RELEASES`: release records hand-authored in
+//! `tests/fixtures/gen_releases.escript`, written through real OTP with
+//! `release_handler`'s exact `do_write_release/3` `io:format` spec (capture
+//! toolchain attribution in `tests/fixtures/README.md`).
 //!
 //! The correctness bar for a `file:consult/1` term file is *term equality*,
 //! not byte equality: we assert the OTP fixture parses to the expected typed
@@ -200,13 +200,19 @@ fn read_releases_reads_a_written_file() {
 #[test]
 fn read_releases_surfaces_missing_file_as_io_not_found() {
     let dir = ScratchDir::new("missing");
-    let err = read_releases(&dir.path().join("RELEASES")).unwrap_err();
+    let path = dir.path().join("RELEASES");
+    let err = read_releases(&path).unwrap_err();
+    let msg = err.to_string();
     match err {
-        ReleaseError::Io { source } => {
+        ReleaseError::Io { source, .. } => {
             assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
         }
         other => panic!("expected Io NotFound, got {other:?}"),
     }
+    assert!(
+        msg.contains("read") && msg.contains(path.to_string_lossy().as_ref()),
+        "Io error must name the failed operation and the target path, got: {msg}"
+    );
 }
 
 #[test]

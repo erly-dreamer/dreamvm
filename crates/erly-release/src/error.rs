@@ -281,11 +281,18 @@ pub enum ReleaseError {
     /// failed (`read_releases`, `write_releases`, `write_releases_atomic`,
     /// `ensure_releases`).
     ///
-    /// The typed [`io::Error`] source is preserved so callers can inspect the
-    /// kind (`NotFound`, `PermissionDenied`, ...) without string-matching.
-    #[error("RELEASES file I/O failed: {source}")]
+    /// The failed operation and target path identify the stage (read,
+    /// write, probe, stage, commit, or publish); the typed [`io::Error`]
+    /// source is preserved so callers can inspect the kind (`NotFound`,
+    /// `PermissionDenied`, ...) without string-matching.
+    #[error("RELEASES registry {op} on {} failed: {source}", path.display())]
     Io {
-        /// The typed I/O error from `std::fs`.
+        /// The failed operation: `"read"`, `"write"`, `"probe"`, `"stage"`,
+        /// `"commit"`, or `"publish"`.
+        op: &'static str,
+        /// The filesystem path the operation targeted.
+        path: std::path::PathBuf,
+        /// The typed I/O error from `std::fs` or the staging writer.
         #[source]
         source: io::Error,
     },

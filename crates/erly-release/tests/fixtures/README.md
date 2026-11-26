@@ -28,11 +28,13 @@ construct new cases using the `tar` crate.
   `.rel` shape, presence flags). Used by `realfixture.rs` to assert the walker
   produces the expected structure.
 
-## The `RELEASES` registry fixtures (OTP-produced)
+## The `RELEASES` registry fixtures
 
-Unlike the tarballs, the `RELEASES` registry file is produced directly by
-real OTP, because it does not require a full release build -- it is just a
-term file written with `release_handler`'s exact `io:format` spec.
+Unlike the tarballs, the `RELEASES` registry file does not require a full
+release build: the `#release{}` records are hand-authored in
+`gen_releases.escript`, and real OTP supplies only the authentic writer
+steps: `release_handler`'s exact `io:format` spec, plus a
+`file:consult/1` round-trip check before the file is copied in.
 
 - `RELEASES` - a registry file written by OTP 29.0.1 using the
   `do_write_release/3` format
