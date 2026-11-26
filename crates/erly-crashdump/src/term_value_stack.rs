@@ -116,12 +116,25 @@ impl DropFrame {
     }
 }
 
+/// Move a cons child into an owning drop frame unless it is `Nil`.
+///
+/// `Nil` needs no destruction, so it stays in the shell: the shell's
+/// field drop glue releases it as a leaf without another owning
+/// continuation (and without growing this walk's frame vector).
+fn take_drop_child(slot: &mut TermValue) -> Option<TermValue> {
+    match slot {
+        TermValue::Nil => None,
+        _ => Some(std::mem::replace(slot, TermValue::Nil)),
+    }
+}
+
 fn take_drop_frame(term: &mut TermValue) -> Option<DropFrame> {
     match term {
-        TermValue::Cons(head, tail) => Some(DropFrame::Cons {
-            head: Some(std::mem::replace(head.as_mut(), TermValue::Nil)),
-            tail: Some(std::mem::replace(tail.as_mut(), TermValue::Nil)),
-        }),
+        TermValue::Cons(head, tail) => {
+            let head = take_drop_child(head);
+            let tail = take_drop_child(tail);
+            (head.is_some() || tail.is_some()).then_some(DropFrame::Cons { head, tail })
+        }
         TermValue::Tuple(elements) => Some(DropFrame::Terms(std::mem::take(elements).into_iter())),
         TermValue::Map(pairs) => Some(DropFrame::Map {
             pairs: std::mem::take(pairs).into_iter(),
