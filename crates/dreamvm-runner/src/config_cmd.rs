@@ -40,6 +40,9 @@ pub enum ConfigSubcommand {
         locked: bool,
     },
     /// Resolve and print every configuration setting alongside its winning 8-rung provenance source.
+    ///
+    /// Resolution uses the daemon policy: the default profile is `prod`
+    /// unless `--profile` or `DREAM_PROFILE` selects another.
     Effective {
         /// Project directory containing `dream.toml` (defaults to `.`).
         #[arg(default_value = ".")]

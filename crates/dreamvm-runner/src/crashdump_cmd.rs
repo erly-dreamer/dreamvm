@@ -44,7 +44,7 @@ pub enum CrashdumpSubcommand {
 pub struct CrashdumpQueryArgs {
     /// Path to a DREAM CBOR crashdump or `dreamvm:snapshot/1` file.
     pub file: std::path::PathBuf,
-    /// Detail tier: `summary` (`<= 4 KiB`), `section`, or `full`.
+    /// Detail tier: `summary` (bounded item previews), `section`, or `full`.
     #[arg(long, default_value = "summary")]
     pub tier: String,
     /// Section(s) to project (`processes`, `schedulers`, `memory`, `ets`, `modules`, `ports`,

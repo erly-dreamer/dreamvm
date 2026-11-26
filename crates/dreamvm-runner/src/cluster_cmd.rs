@@ -587,11 +587,11 @@ fn decode_node_list(term: &Term) -> Vec<String> {
     }
 }
 
-/// Decode `erlang:statistics(uptime)` result: `{WallClock, Uptime}` tuple.
-/// Returns uptime in milliseconds, or `None` if the reply shape is unexpected.
+/// Decode an `erlang:statistics` reply into node-uptime milliseconds: the
+/// total-elapsed first element of `{TotalWallClockTime, TimeSinceLastCall}`,
+/// the pair `erlang:statistics(wall_clock)` reports, counted from VM boot.
+/// Returns `None` if the reply shape is unexpected.
 fn decode_uptime_ms(term: &Term) -> Option<u64> {
-    // OTP returns `{TotalWallClockTime, TimeSinceLastCall}` as two integers.
-    // The first element is the VM uptime in milliseconds since boot.
     if let Term::Tuple(elems) = term
         && let Some(first) = elems.first()
     {
@@ -643,8 +643,10 @@ fn format_uptime(ms: u64) -> String {
 /// - `erlang:nodes/1` with `connected` arg: `lib/kernel/src/net_kernel.erl`
 ///   `nodes/1` returns visible + hidden peers.
 /// - `erlang:nodes/1` with `hidden` arg: returns only hidden peers.
-/// - `erlang:statistics(uptime)`: `erts/emulator/beam/erl_bif_info.c`,
-///   returns `{WallClockMs, TimeSinceLastCallMs}`.
+/// - `erlang:statistics(wall_clock)`: returns `{TotalWallClockTime,
+///   TimeSinceLastCall}` in milliseconds (pinned OTP 29.1.2 `statistics/1`),
+///   whose total is the elapsed time since VM boot. The current RPC query
+///   below still sends `uptime` rather than `wall_clock`.
 async fn probe_status(args: ProbeArgs) -> u8 {
     // Connect as a hidden transient node (no Published flag, so the prober
     // does not pollute the peer's `nodes/0`) and drive the connection with the

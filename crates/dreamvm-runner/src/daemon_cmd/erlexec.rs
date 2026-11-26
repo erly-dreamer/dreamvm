@@ -368,10 +368,13 @@ pub(super) fn expand_args_file_in_erl_flags(
 
 /// Apply the erlexec front-end options that select process state before boot.
 ///
-/// The real launcher consumes `-env`, `-emu_type`, `-emu_flavor`, `-epmd`, and
-/// `-start_epmd` before starting the emulator; they are not visible through
-/// `init:get_arguments/0`. Preserve every other token and stop interpreting
-/// options at `-extra`, where values belong to the program.
+/// The real launcher consumes `-env`, `-emu_type`, `-emu_flavor`, and `-epmd`
+/// before starting the emulator; they are not visible through
+/// `init:get_arguments/0`. `-start_epmd` is also consumed there, but its
+/// original tokens are forwarded to the emulator and appear as the
+/// `start_epmd` argument of `init:get_arguments/0`. Preserve every other
+/// token and stop interpreting options at `-extra`, where values belong to
+/// the program.
 pub(super) struct ErlexecFrontend {
     pub(super) flags: Vec<String>,
     pub(super) environment: Vec<String>,
