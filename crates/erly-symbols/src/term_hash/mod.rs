@@ -14,6 +14,7 @@
 //! Rust call stack.
 
 use alloc::borrow::Cow;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -166,7 +167,7 @@ pub enum HashError {
         /// Number of fields whose value order cannot be reconstructed.
         field_count: usize,
     },
-    /// Legacy `phash` cannot reconstruct OTP 29's internal record definition.
+    /// The legacy streaming hasher does not accept native record events.
     LegacyNativeRecord,
     /// A `TermSource` returned a compound shape without the promised child.
     InvalidSource {
@@ -185,9 +186,9 @@ impl fmt::Display for HashError {
                 f,
                 "the {field_count}-field native record does not preserve OTP atom-table value order"
             ),
-            Self::LegacyNativeRecord => f.write_str(
-                "legacy phash for native records requires OTP's internal record-definition layout",
-            ),
+            Self::LegacyNativeRecord => {
+                f.write_str("legacy streaming phash does not accept native record events")
+            }
             Self::InvalidSource { detail } => {
                 write!(f, "term-source adapter invariant violated: {detail}")
             }
@@ -963,11 +964,7 @@ fn hash2_native_record<'a, S>(
 where
     S: TermSource<'a>,
 {
-    let mut definition = Hash2Accumulator::new();
-    definition.uint32_hash((field_count + 3) as u32, HCONST_9);
-    hash_atom(&mut definition, module);
-    hash_atom(&mut definition, name);
-    hash_atom(&mut definition, if exported { b"true" } else { b"false" });
+    let mut definition = hash2_record_definition_prefix(module, name, exported, field_count);
 
     let mut fields = Vec::with_capacity(field_count);
     for index in 0..field_count {
@@ -1008,6 +1005,20 @@ where
     Ok(())
 }
 
+fn hash2_record_definition_prefix(
+    module: &[u8],
+    name: &[u8],
+    exported: bool,
+    field_count: usize,
+) -> Hash2Accumulator {
+    let mut definition = Hash2Accumulator::new();
+    definition.uint32_hash((field_count + 3) as u32, HCONST_9);
+    hash_atom(&mut definition, module);
+    hash_atom(&mut definition, name);
+    hash_atom(&mut definition, if exported { b"true" } else { b"false" });
+    definition
+}
+
 const FUNNY_NUMBER1: u32 = 268_440_163;
 const FUNNY_NUMBER2: u32 = 268_439_161;
 const FUNNY_NUMBER3: u32 = 268_435_459;
@@ -1021,6 +1032,7 @@ const FUNNY_NUMBER11: u32 = 268_440_577;
 const FUNNY_NUMBER12: u32 = 268_440_581;
 const FUNNY_NUMBER13: u32 = 268_440_593;
 const FUNNY_NUMBER14: u32 = 268_440_611;
+const FUNNY_NUMBER15: u32 = 268_440_629;
 
 struct LegacyAccumulator {
     hash: u32,
@@ -1044,16 +1056,23 @@ impl LegacyAccumulator {
         self.uint32_hash_step(value, prime1);
         self.hash = self.hash.wrapping_mul(prime2);
     }
+
+    fn fold(&mut self, prime: u32, value: u32) {
+        self.hash = self.hash.wrapping_mul(prime).wrapping_add(value);
+    }
 }
 
 enum LegacyWork<N> {
     Term(N),
     TupleArity(u32),
+    RecordArity(u32),
     CdrPre(N),
     ListPost,
 }
 
 /// Compute the full 32-bit OTP legacy `make_hash` word.
+///
+/// Records with multiple fields require the source's VM atom-table order.
 pub fn make_hash<'a, S>(source: &'a S) -> Result<u32, HashError>
 where
     S: TermSource<'a>,
@@ -1092,7 +1111,10 @@ where
             None => return Ok(hash.hash),
             Some(LegacyWork::Term(node)) => current = Some(node),
             Some(LegacyWork::TupleArity(arity)) => {
-                hash.hash = hash.hash.wrapping_mul(FUNNY_NUMBER9).wrapping_add(arity);
+                hash.fold(FUNNY_NUMBER9, arity);
+            }
+            Some(LegacyWork::RecordArity(arity)) => {
+                hash.fold(FUNNY_NUMBER15, arity);
             }
             Some(LegacyWork::CdrPre(node)) => {
                 if matches!(source.view(node)?, TermView::Cons { .. }) {
@@ -1123,10 +1145,7 @@ where
             hash.hash = hash.hash.wrapping_mul(FUNNY_NUMBER3).wrapping_add(1);
         }
         TermView::Atom(name) => {
-            hash.hash = hash
-                .hash
-                .wrapping_mul(FUNNY_NUMBER1)
-                .wrapping_add(atom_hash(name));
+            hash.fold(FUNNY_NUMBER1, atom_hash(name));
         }
         TermView::Integer(value) => legacy_hash_integer(hash, value),
         TermView::BigInteger(integer) => {
@@ -1221,8 +1240,84 @@ where
                 .wrapping_mul(FUNNY_NUMBER1)
                 .wrapping_add(atom_hash(function));
         }
-        TermView::NativeRecord { .. } => return Err(HashError::LegacyNativeRecord),
+        TermView::NativeRecord {
+            module,
+            name,
+            exported,
+            field_count,
+            value_order,
+        } => legacy_hash_native_record(
+            source,
+            hash,
+            stack,
+            node,
+            (module, name, exported),
+            field_count,
+            value_order,
+        )?,
     }
+    Ok(())
+}
+
+fn legacy_hash_native_record<'a, S>(
+    source: &'a S,
+    hash: &mut LegacyAccumulator,
+    stack: &mut Vec<LegacyWork<S::Node>>,
+    node: S::Node,
+    identity: (&[u8], &[u8], bool),
+    field_count: usize,
+    value_order: RecordValueOrder,
+) -> Result<(), HashError>
+where
+    S: TermSource<'a>,
+{
+    if field_count > 1 && value_order != RecordValueOrder::AtomTableIndex {
+        return Err(HashError::NonPortableNativeRecordOrder { field_count });
+    }
+    let (module, name, exported) = identity;
+    let mut definition = hash2_record_definition_prefix(module, name, exported, field_count);
+    let mut fields = Vec::with_capacity(field_count);
+    for ordinal in 0..field_count {
+        let field = source
+            .record_field(node, ordinal)
+            .ok_or_else(|| invalid("native-record field missing"))?;
+        let atom_index = if value_order == RecordValueOrder::AtomTableIndex {
+            field
+                .atom_table_index
+                .ok_or_else(|| invalid("native-record atom-table index missing"))?
+        } else {
+            0
+        };
+        hash_atom(&mut definition, field.name);
+        fields.push((atom_index, ordinal, field));
+    }
+    fields.sort_unstable_by_key(|&(atom_index, ordinal, _)| (atom_index, ordinal));
+    let mut field_order = vec![0; field_count];
+    for (sorted_index, &(_, ordinal, _)) in fields.iter().enumerate() {
+        field_order[ordinal] = sorted_index;
+    }
+
+    // OTP's make_hash hashes the definition tuple before the sorted values.
+    // Its first element maps definition positions to sorted field positions.
+    for sorted_index in field_order {
+        legacy_hash_integer(hash, sorted_index as i64);
+    }
+    hash.fold(FUNNY_NUMBER9, field_count as u32);
+    legacy_hash_integer(hash, i64::from(definition.hash));
+    for atom in [module, name, if exported { b"true" } else { b"false" }] {
+        hash.fold(FUNNY_NUMBER1, atom_hash(atom));
+    }
+    for (_, _, field) in &fields {
+        hash.fold(FUNNY_NUMBER1, atom_hash(field.name));
+    }
+    hash.fold(FUNNY_NUMBER9, (field_count + 5) as u32);
+    stack.push(LegacyWork::RecordArity((field_count + 1) as u32));
+    stack.extend(
+        fields
+            .into_iter()
+            .rev()
+            .map(|(_, _, field)| LegacyWork::Term(field.value)),
+    );
     Ok(())
 }
 

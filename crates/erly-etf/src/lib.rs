@@ -174,10 +174,9 @@
 //!
 //! [`portable_hash`] computes OTP-exact `phash2` and legacy `phash` values
 //! directly over a borrowed [`Term`]. The traversal is iterative and does not
-//! clone the term graph. Multi-field OTP 29 native records return a typed
-//! order error for `phash2` because `RECORD_EXT` carries no VM atom-table
-//! order for their field values. Empty and single-field records support
-//! `phash2`. Legacy hashing rejects native records of any size.
+//! clone the term graph. Both hashes support empty and single-field OTP 29
+//! native records. Records with more than one field require VM atom-table
+//! order. `RECORD_EXT` omits that order, so these records return a typed error.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]

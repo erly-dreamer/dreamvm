@@ -1666,6 +1666,16 @@ mod tests {
 
     struct NativeRecordSource;
 
+    #[test]
+    fn legacy_native_record_matches_otp() {
+        // OTP 29.1.2: records:create(m, r, [{Late,99},{Early,22}], #{is_exported=>true}),
+        // with hash_probe_early interned before hash_probe_late.
+        assert_eq!(
+            super::super::phash_range(&NativeRecordSource, 1 << 32),
+            Ok(Some(1_002_727_028))
+        );
+    }
+
     impl<'a> TermSource<'a> for NativeRecordSource {
         type Node = u8;
 
@@ -1695,12 +1705,12 @@ mod tests {
         ) -> Option<RecordField<'a, Self::Node>> {
             match (node, index) {
                 (0, 0) => Some(RecordField {
-                    name: b"late",
+                    name: b"hash_probe_late",
                     atom_table_index: Some(9),
                     value: 1,
                 }),
                 (0, 1) => Some(RecordField {
-                    name: b"early",
+                    name: b"hash_probe_early",
                     atom_table_index: Some(2),
                     value: 2,
                 }),
@@ -1968,11 +1978,11 @@ mod tests {
                 field_count: 2,
             },
             PortableHashEvent::NativeRecordField {
-                name: b"late",
+                name: b"hash_probe_late",
                 atom_table_index: 9,
             },
             PortableHashEvent::NativeRecordField {
-                name: b"early",
+                name: b"hash_probe_early",
                 atom_table_index: 2,
             },
             PortableHashEvent::NativeRecordValue {

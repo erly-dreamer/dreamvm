@@ -275,17 +275,9 @@ fn indexed_lookup_falls_back_for_native_records() {
                 portable_hash::phash_range(&key, LEGACY_DETS_PHASH_RANGE).unwrap_err()
             }
         };
-        assert!(
-            matches!(
-                (dets.header().hash_method, hash_error),
-                (
-                    HashMethod::Phash2,
-                    portable_hash::HashError::NonPortableNativeRecordOrder { field_count: 3 }
-                ) | (
-                    HashMethod::Phash,
-                    portable_hash::HashError::LegacyNativeRecord
-                )
-            ),
+        assert_eq!(
+            hash_error,
+            portable_hash::HashError::NonPortableNativeRecordOrder { field_count: 3 },
             "{fixture}: native record must take the documented fallback"
         );
 

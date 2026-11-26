@@ -395,13 +395,11 @@ fn native_record(module: &str, name: &str, exported: bool, fields: Vec<(&str, Te
 fn native_record_portable_boundary_is_explicit() {
     let empty = native_record("phrec", "empty", false, vec![]);
     assert_hash2(&empty, 1_736_119_711);
-    assert_eq!(
-        portable_hash::make_hash(&empty),
-        Err(portable_hash::HashError::LegacyNativeRecord)
-    );
+    assert_eq!(portable_hash::make_hash(&empty), Ok(3_314_936_764));
 
     let one = native_record("phrec", "one", true, vec![("only", integer(42))]);
     assert_hash2(&one, 1_285_626_107);
+    assert_eq!(portable_hash::make_hash(&one), Ok(1_998_021_437));
 
     let multiple = native_record(
         "phrec",
