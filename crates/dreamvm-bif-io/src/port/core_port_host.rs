@@ -3705,6 +3705,51 @@ mod tests {
         (host, owner_pid, dir)
     }
 
+    #[cfg(unix)]
+    fn is_port_closed_msg(sig: &SignalEnvelope, port: RawWord, closed_atom: u32) -> bool {
+        let SignalEnvelope::Message { from, payload } = sig else {
+            return false;
+        };
+        let words: &[RawWord] = match payload {
+            DetachedTerm::InlineWords { len, words, .. } => &words[..usize::from(*len)],
+            DetachedTerm::Slab(slab) => &slab.words,
+            DetachedTerm::Immediate(_) => return false,
+        };
+        *from == port
+            && words.len() == 3
+            && words[0] == RawWord::tuple_header(2)
+            && words[1] == port
+            && words[2] == RawWord::atom(closed_atom)
+    }
+
+    /// Waits for `{Port, closed}` in `owner`'s mailbox and returns every signal
+    /// drained meanwhile. OTP removes the port from the port table before it
+    /// sends `{Port, closed}` (`terminate_port`, io.c), so the port leaving
+    /// `port_info` does not mean the acknowledgement has arrived yet.
+    #[cfg(unix)]
+    fn await_port_closed_msg(
+        owner: &dreamvm_core_actor::kernel::PidSlot,
+        port: RawWord,
+        closed_atom: u32,
+    ) -> Vec<SignalEnvelope, OriginAlloc<Processes>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut drained = Vec::new_in(OriginAlloc::new());
+        loop {
+            owner.drain_into(&mut drained);
+            if drained
+                .iter()
+                .any(|sig| is_port_closed_msg(sig, port, closed_atom))
+            {
+                return drained;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "owner must receive {{Port, closed}}, got {drained:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn spawn_command_port_checks_capacity_before_spawning_child() {
         let (host, owner_pid, _dir) = test_host(1);
@@ -5162,26 +5207,11 @@ mod tests {
         );
 
         // 3. `{Port, closed}` must NOT arrive before queued output finishes draining.
-        let is_port_closed_msg = |payload: &DetachedTerm| -> bool {
-            let words: &[RawWord] = match payload {
-                DetachedTerm::InlineWords { len, words, .. } => &words[..usize::from(*len)],
-                DetachedTerm::Slab(slab) => &slab.words,
-                DetachedTerm::Immediate(_) => return false,
-            };
-            words.len() == 3
-                && words[0] == RawWord::tuple_header(2)
-                && words[1] == port
-                && words[2] == RawWord::atom(host.atoms.closed)
-        };
         let mut while_flushing = Vec::new_in(OriginAlloc::new());
         owner_slot.drain_into(&mut while_flushing);
-        let saw_closed_early = while_flushing.iter().any(|sig| {
-            matches!(
-                sig,
-                SignalEnvelope::Message { from, payload }
-                    if *from == port && is_port_closed_msg(payload)
-            )
-        });
+        let saw_closed_early = while_flushing
+            .iter()
+            .any(|sig| is_port_closed_msg(sig, port, host.atoms.closed));
         assert!(
             !saw_closed_early,
             "{{Port, closed}} must wait until output drains, got {while_flushing:?}"
@@ -5210,19 +5240,7 @@ mod tests {
         assert!(host.table.port_info(port).is_none());
         assert!(!lock_poisoned(&host.metas).contains_key(&port.0));
 
-        let mut after_drain = Vec::new_in(OriginAlloc::new());
-        owner_slot.drain_into(&mut after_drain);
-        let saw_closed_after = after_drain.iter().any(|sig| {
-            matches!(
-                sig,
-                SignalEnvelope::Message { from, payload }
-                    if *from == port && is_port_closed_msg(payload)
-            )
-        });
-        assert!(
-            saw_closed_after,
-            "owner must receive {{Port, closed}} after output finishes draining, got {after_drain:?}"
-        );
+        await_port_closed_msg(&owner_slot, port, host.atoms.closed);
     }
 
     #[cfg(unix)]
@@ -5329,24 +5347,6 @@ mod tests {
         assert!(host.table.port_info(port).is_none());
 
         let owner_slot = dir.shards[0].slot_arc(owner_slot_idx).expect("owner slot");
-        let mut drained = Vec::new_in(OriginAlloc::new());
-        owner_slot.drain_into(&mut drained);
-        assert!(drained.iter().any(|sig| {
-            matches!(
-                sig,
-                SignalEnvelope::Message { from, payload }
-                    if *from == port && {
-                        let words: &[RawWord] = match payload {
-                            DetachedTerm::InlineWords { len, words, .. } => &words[..usize::from(*len)],
-                            DetachedTerm::Slab(slab) => &slab.words,
-                            DetachedTerm::Immediate(_) => &[],
-                        };
-                        words.len() == 3
-                            && words[0] == RawWord::tuple_header(2)
-                            && words[1] == port
-                            && words[2] == RawWord::atom(host.atoms.closed)
-                    }
-            )
-        }));
+        await_port_closed_msg(&owner_slot, port, host.atoms.closed);
     }
 }
