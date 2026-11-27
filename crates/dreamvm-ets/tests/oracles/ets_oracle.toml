@@ -15,9 +15,10 @@
 # - lib/stdlib/src/ets.erl (user-facing module)
 #
 # Each entry carries a `bif` field naming the ETS operation, a
-# `description`, an `otp_verification` script (runnable verbatim in the
-# pinned erl), and the scenario fields the harness consumes (see
-# tests/oracle.rs for the per-scenario shapes).
+# `description`, and an `otp_verification` script (runnable verbatim in
+# the pinned erl; it is the human-readable witness for the committed
+# value). Entries with `otp_expr` are re-driven from OTP on every
+# `cargo xtask gen-ets-oracle`; curated entries are read through.
 #
 # Entries with `otp_expr` are FULL REGENERATORS: the generator drives each
 # expression through the pinned OTP and authors `expected_value` from OTP's
@@ -248,9 +249,8 @@ description = "lookup_element/3 raises badarg when pos > tuple_size"
 otp_verification = """
 T = ets:new(t, [set, public]),
 ets:insert(T, {k, v}),
-try ets:lookup_element(T, k, 99)
-catch error:badarg -> ok
-end.
+ok = try ets:lookup_element(T, k, 99), error
+     catch error:badarg -> ok end.
 """
 expected_exception = "error:badarg"
 
@@ -551,7 +551,7 @@ T = ets:new(t, [set, public]),
 ets:insert(T, {1, a}),
 ets:insert(T, {2, b}),
 ets:insert(T, {3, c}),
-MS = [{{{'$1','_'},[],['$_']}}],
+MS = [{{'_','_'},[],['$_']}],
 3 = length(ets:select(T, MS)).
 """
 expected_value = "3"
@@ -1016,9 +1016,8 @@ bif = "select3_badarg"
 description = "select/3 with Limit < 1 raises error:badarg"
 otp_verification = """
 T = ets:new(f, [ordered_set, public]),
-try ets:select(T, [{'_',[],['$_']}], 0)
-catch error:badarg -> ok
-end.
+ok = try ets:select(T, [{'_',[],['$_']}], 0), error
+     catch error:badarg -> ok end.
 """
 expected_exception = "error:badarg"
 
@@ -1324,9 +1323,8 @@ description = "select/2 with a bare {'$1','$2'} body raises badarg (tuples are w
 otp_verification = """
 T = ets:new(t, [set, public]),
 ets:insert(T, {1, 2}),
-try ets:select(T, [{{'$1','$2'}, [], [{'$1','$2'}]}])
-catch error:badarg -> ok
-end.
+ok = try ets:select(T, [{{'$1','$2'}, [], [{'$1','$2'}]}]), error
+     catch error:badarg -> ok end.
 """
 expected_exception = "error:badarg"
 
@@ -1422,9 +1420,8 @@ name = "delete_no_such_table_raises_badarg"
 bif = "delete_table_badarg"
 description = "delete/1 on a non-existent Tid raises badarg"
 otp_verification = """
-try ets:delete(9999999)
-catch error:badarg -> ok
-end.
+ok = try ets:delete(9999999), error
+     catch error:badarg -> ok end.
 """
 expected_exception = "error:badarg"
 
@@ -1456,7 +1453,7 @@ otp_expr = "(fun() -> T=ets:new(b,[bag,public]), ets:insert(T,{1,a}), ets:insert
 #
 # Verified against OTP 29.0.5:
 #   T = ets:new(t, []),
-#   try ets:insert(T, oops) catch error:badarg -> ok end.
+#   ok = try ets:insert(T, oops), error catch error:badarg -> ok end.
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -1465,9 +1462,8 @@ bif = "insert_non_tuple"
 description = "insert/2 of a non-tuple raises badarg"
 otp_verification = """
 T = ets:new(t, [set, public]),
-try ets:insert(T, oops)
-catch error:badarg -> ok
-end.
+ok = try ets:insert(T, oops), error
+     catch error:badarg -> ok end.
 """
 expected_exception = "error:badarg"
 
@@ -1480,11 +1476,14 @@ Owner = self(),
 T = ets:new(t, [public]),
 Heir = spawn(fun() ->
   receive
-    {'ETS-TRANSFER', _Tid, Owner, gift_data} -> ok
-  after 1000 -> timeout
+    {'ETS-TRANSFER', Tid, Owner, gift} -> Owner ! {transferred, Tid}
+  after 1000 -> Owner ! transfer_timed_out
   end
 end),
-ets:give_away(T, Heir, gift_data).
+true = ets:give_away(T, Heir, gift),
+%% The receiver matched the exact {'ETS-TRANSFER', Tid, Owner, gift} shape
+%% and echoed the table identity back; anything else fails this match.
+{transferred, T} = receive Ack -> Ack after 1000 -> transfer_timed_out end.
 """
 expected_tag = "transfer_message_shape"
 
@@ -1574,9 +1573,8 @@ bif = "update_element"
 description = "update_element/3: bag tables are not supported; raises badarg"
 otp_verification = """
 T = ets:new(t, [bag, public]),
-try ets:update_element(T, 1, {2, new})
-catch error:badarg -> ok
-end.
+ok = try ets:update_element(T, 1, {2, new}), error
+     catch error:badarg -> ok end.
 """
 expected_exception = "error:badarg"
 
@@ -1633,9 +1631,8 @@ bif = "update_counter"
 description = "update_counter/3: raises badarg when key is absent"
 otp_verification = """
 T = ets:new(t, [set, public]),
-try ets:update_counter(T, missing, 1)
-catch error:badarg -> ok
-end.
+ok = try ets:update_counter(T, missing, 1), error
+     catch error:badarg -> ok end.
 """
 expected_exception = "error:badarg"
 
@@ -1818,9 +1815,10 @@ bif = "rename"
 description = "rename/2: non-atom NewName raises error:badarg"
 otp_verification = """
 T = ets:new(t, [named_table]),
-catch ets:rename(T, 42).
+ok = try ets:rename(T, 42), error
+     catch error:badarg -> ok end.
 """
-expected_exception = "badarg"
+expected_exception = "error:badarg"
 
 # ---------------------------------------------------------------------------
 # ets:take/2 -- remove and return objects for a key (OTP 18.0+, 29.0.5)
@@ -1879,12 +1877,13 @@ otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:safe_fixtable(T,false) end)
 [[entries]]
 name = "safe_fixtable_non_boolean_raises_badarg"
 bif = "safe_fixtable"
-description = "safe_fixtable(T, maybe) raises error:badarg"
+description = "safe_fixtable(T, perhaps) raises error:badarg"
 otp_verification = """
 T = ets:new(t, [set, public]),
-catch ets:safe_fixtable(T, maybe).
+ok = try ets:safe_fixtable(T, perhaps), error
+     catch error:badarg -> ok end.
 """
-expected_exception = "badarg"
+expected_exception = "error:badarg"
 
 # ---------------------------------------------------------------------------
 # ets:setopts/2 -- mutate table options post-creation (OTP 29.0.5)
@@ -1919,9 +1918,10 @@ bif = "setopts"
 description = "setopts(T, {unknown, foo}) raises error:badarg"
 otp_verification = """
 T = ets:new(t, [set, public]),
-catch ets:setopts(T, {unknown_opt, foo}).
+ok = try ets:setopts(T, {unknown_opt, foo}), error
+     catch error:badarg -> ok end.
 """
-expected_exception = "badarg"
+expected_exception = "error:badarg"
 
 # ---------------------------------------------------------------------------
 # ets:match_spec_compile/1 + ets:match_spec_run/2 (OTP 29.0.5)
@@ -1956,9 +1956,10 @@ name = "match_spec_compile_bad_spec_raises_badarg"
 bif = "match_spec_compile"
 description = "match_spec_compile/1 on a non-list spec raises error:badarg"
 otp_verification = """
-catch ets:match_spec_compile(not_a_list).
+ok = try ets:match_spec_compile(not_a_list), error
+     catch error:badarg -> ok end.
 """
-expected_exception = "badarg"
+expected_exception = "error:badarg"
 
 # ---------------------------------------------------------------------------
 # ets:repair_continuation/2 (OTP 29.0.5)
@@ -1978,7 +1979,7 @@ otp_expr = "(fun() -> MS=[{'_',[],['$_']}], ets:repair_continuation('$end_of_tab
 [[entries]]
 name = "repair_continuation_valid_cont_returns_cont"
 bif = "repair_continuation"
-description = "repair_continuation(Cont, MS): DREAM continuations are term-safe; returns Cont unchanged"
+description = "repair_continuation(Cont, MS): an already-valid continuation is returned unchanged, resumes with the remaining objects, and then terminates"
 otp_verification = """
 T = ets:new(t, [ordered_set, public]),
 ets:insert(T, {1, a}),
@@ -1987,11 +1988,15 @@ ets:insert(T, {3, c}),
 MS = [{'_', [], ['$_']}],
 {_Batch, Cont} = ets:select(T, MS, 2),
 Cont2 = ets:repair_continuation(Cont, MS),
-{_, '$end_of_table'} = ets:select(Cont2),
+%% An already-valid continuation is returned unchanged.
+true = Cont2 =:= Cont,
+%% It yields exactly the remaining row and then terminates -- not an empty
+%% page or an immediate end-of-table.
+{[{3, c}], '$end_of_table'} = ets:select(Cont2),
 true.
 """
 expected_value = "true"
-otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,{1,a}), ets:insert(T,{2,b}), ets:insert(T,{3,c}), MS=[{'_',[],['$_']}], {_,Cont}=ets:select(T,MS,2), Cont2=ets:repair_continuation(Cont,MS), case ets:select(Cont2) of {_,'$end_of_table'} -> true; '$end_of_table' -> true end end)()"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,{1,a}), ets:insert(T,{2,b}), ets:insert(T,{3,c}), MS=[{'_',[],['$_']}], {_,Cont}=ets:select(T,MS,2), Cont2=ets:repair_continuation(Cont,MS), Cont2 =:= Cont andalso ({[{3,c}],'$end_of_table'} =:= ets:select(Cont2)) end)()"
 
 # ---------------------------------------------------------------------------
 # Remaining guard_tab[] BIFs (the v0.6 guard-set completion chunk):
