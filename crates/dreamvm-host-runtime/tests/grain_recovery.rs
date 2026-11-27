@@ -350,3 +350,378 @@ fn dropping_standalone_core_vm_releases_wal_store() {
         FsWalGrainStore::open(tmp.path()).expect("reopen FsWalGrainStore after CoreVm drop");
     drop(reopened);
 }
+
+#[cfg(feature = "tokio")]
+mod fs_wal_schema_upcast {
+    use std::sync::Arc;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, FsWalGrainStore, GrainError, GrainKey, GrainOptions, GrainStorageAdapter,
+        JournalRecord, JournalTurnKind, ReentrancyPolicy, SnapshotPayloadKind, SnapshotRecord,
+    };
+    use dreamvm_core_word::{BrandWord, RawWord};
+    use dreamvm_host_runtime::grain_host::{
+        GrainCtx, GrainSpec, decode_grain_bytes, encode_grain_bytes,
+    };
+    use dreamvm_host_runtime::sdk::{ShutdownOutcome, Vm, VmConfig};
+    use dreamvm_nif::core_codec::{
+        BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TermSink, TurnDecoder,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct LedgerStateV1 {
+        owner: String,
+        balance_cents: i64,
+    }
+
+    impl BeamEncode for LedgerStateV1 {
+        fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+            (self.owner.clone(), self.balance_cents).encode_beam(sink)
+        }
+    }
+
+    impl<'a> BeamDecode<'a> for LedgerStateV1 {
+        fn decode_beam<'turn>(
+            dec: &TurnDecoder<'a, 'turn>,
+            word: BrandWord<'turn>,
+        ) -> Result<Self, CoreDecodeError> {
+            let (owner, balance_cents) = <(String, i64)>::decode_beam(dec, word)?;
+            Ok(Self {
+                owner,
+                balance_cents,
+            })
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct LedgerCallV1Deposit(i64);
+
+    impl BeamEncode for LedgerCallV1Deposit {
+        fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+            self.0.encode_beam(sink)
+        }
+    }
+
+    impl<'a> BeamDecode<'a> for LedgerCallV1Deposit {
+        fn decode_beam<'turn>(
+            dec: &TurnDecoder<'a, 'turn>,
+            word: BrandWord<'turn>,
+        ) -> Result<Self, CoreDecodeError> {
+            Ok(Self(i64::decode_beam(dec, word)?))
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct LedgerStateV2 {
+        owner: String,
+        balance_cents: i64,
+        vip_fee_waiver: bool,
+    }
+
+    impl BeamEncode for LedgerStateV2 {
+        fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+            (self.owner.clone(), self.balance_cents, self.vip_fee_waiver).encode_beam(sink)
+        }
+    }
+
+    impl<'a> BeamDecode<'a> for LedgerStateV2 {
+        fn decode_beam<'turn>(
+            dec: &TurnDecoder<'a, 'turn>,
+            word: BrandWord<'turn>,
+        ) -> Result<Self, CoreDecodeError> {
+            let (owner, balance_cents, vip_fee_waiver) =
+                <(String, i64, bool)>::decode_beam(dec, word)?;
+            Ok(Self {
+                owner,
+                balance_cents,
+                vip_fee_waiver,
+            })
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum LedgerCallV2 {
+        Deposit(i64),
+        VerifyStanding,
+        CreditFrom { sender: String, amount: i64 },
+        TransferTo { recipient: String, amount: i64 },
+    }
+
+    impl BeamEncode for LedgerCallV2 {
+        fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+            match self {
+                Self::Deposit(c) => (0_i64, *c, String::new()).encode_beam(sink),
+                Self::VerifyStanding => (1_i64, 0_i64, String::new()).encode_beam(sink),
+                Self::CreditFrom { sender, amount } => {
+                    (2_i64, *amount, sender.clone()).encode_beam(sink)
+                }
+                Self::TransferTo { recipient, amount } => {
+                    (3_i64, *amount, recipient.clone()).encode_beam(sink)
+                }
+            }
+        }
+    }
+
+    impl<'a> BeamDecode<'a> for LedgerCallV2 {
+        fn decode_beam<'turn>(
+            dec: &TurnDecoder<'a, 'turn>,
+            word: BrandWord<'turn>,
+        ) -> Result<Self, CoreDecodeError> {
+            let (tag, amount, peer) = <(i64, i64, String)>::decode_beam(dec, word)?;
+            match tag {
+                0 => Ok(Self::Deposit(amount)),
+                1 => Ok(Self::VerifyStanding),
+                2 => Ok(Self::CreditFrom {
+                    sender: peer,
+                    amount,
+                }),
+                3 => Ok(Self::TransferTo {
+                    recipient: peer,
+                    amount,
+                }),
+                _ => Err(CoreDecodeError::WrongType {
+                    expected: "LedgerCallV2 tag 0..=3",
+                    actual: "integer",
+                }),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum LedgerReplyV2 {
+        Balance(i64),
+        Standing(bool),
+        Settled {
+            sender_balance: i64,
+            recipient_balance: i64,
+            fee_cents: i64,
+        },
+    }
+
+    impl BeamEncode for LedgerReplyV2 {
+        fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+            match self {
+                Self::Balance(b) => (0_i64, *b, 0_i64, 0_i64).encode_beam(sink),
+                Self::Standing(v) => (1_i64, i64::from(*v), 0_i64, 0_i64).encode_beam(sink),
+                Self::Settled {
+                    sender_balance,
+                    recipient_balance,
+                    fee_cents,
+                } => (2_i64, *sender_balance, *recipient_balance, *fee_cents).encode_beam(sink),
+            }
+        }
+    }
+
+    impl<'a> BeamDecode<'a> for LedgerReplyV2 {
+        fn decode_beam<'turn>(
+            dec: &TurnDecoder<'a, 'turn>,
+            word: BrandWord<'turn>,
+        ) -> Result<Self, CoreDecodeError> {
+            let (tag, a, b, c) = <(i64, i64, i64, i64)>::decode_beam(dec, word)?;
+            match tag {
+                0 => Ok(Self::Balance(a)),
+                1 => Ok(Self::Standing(a != 0)),
+                2 => Ok(Self::Settled {
+                    sender_balance: a,
+                    recipient_balance: b,
+                    fee_cents: c,
+                }),
+                _ => Err(CoreDecodeError::WrongType {
+                    expected: "LedgerReplyV2 tag 0..=2",
+                    actual: "integer",
+                }),
+            }
+        }
+    }
+
+    struct UpcastLedgerGrain;
+
+    impl GrainSpec for UpcastLedgerGrain {
+        const GRAIN_TYPE: &'static str = "fs_wal_upcast_ledger";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Journal)
+            .reentrancy(ReentrancyPolicy::CallChain)
+            .schema(2);
+
+        type Key = String;
+        type State = LedgerStateV2;
+        type Call = LedgerCallV2;
+        type Reply = LedgerReplyV2;
+        type Cast = ();
+
+        fn initial_state(key: &String) -> Self::State {
+            LedgerStateV2 {
+                owner: key.clone(),
+                balance_cents: 0,
+                vip_fee_waiver: false,
+            }
+        }
+
+        fn upcast(from_schema: u32, raw_bytes: &[u8]) -> Result<Vec<u8>, GrainError> {
+            match from_schema {
+                1 => {
+                    let v1: LedgerStateV1 = decode_grain_bytes(raw_bytes)?;
+                    encode_grain_bytes(&LedgerStateV2 {
+                        owner: v1.owner,
+                        balance_cents: v1.balance_cents,
+                        vip_fee_waiver: v1.balance_cents >= 50_000,
+                    })
+                }
+                _ => Err(GrainError::MissingUpcast {
+                    from_schema,
+                    target_schema: Self::OPTIONS.schema,
+                }),
+            }
+        }
+
+        fn upcast_entry(from_schema: u32, entry_bytes: &[u8]) -> Result<Vec<u8>, GrainError> {
+            match from_schema {
+                1 => {
+                    let LedgerCallV1Deposit(cents) =
+                        decode_grain_bytes::<LedgerCallV1Deposit>(entry_bytes)?;
+                    encode_grain_bytes(&LedgerCallV2::Deposit(cents))
+                }
+                _ => Err(GrainError::MissingJournalUpcast {
+                    from_schema,
+                    target_schema: Self::OPTIONS.schema,
+                }),
+            }
+        }
+
+        async fn handle_call(
+            req: Self::Call,
+            ctx: &GrainCtx<Self>,
+        ) -> Result<Self::Reply, GrainError> {
+            match req {
+                LedgerCallV2::Deposit(cents) => Ok(ctx.update(|s| {
+                    s.balance_cents += cents;
+                    if s.balance_cents >= 50_000 {
+                        s.vip_fee_waiver = true;
+                    }
+                    LedgerReplyV2::Balance(s.balance_cents)
+                })),
+                LedgerCallV2::VerifyStanding => {
+                    Ok(ctx.state(|s| LedgerReplyV2::Standing(s.vip_fee_waiver)))
+                }
+                LedgerCallV2::CreditFrom { sender, amount } => {
+                    let standing = ctx
+                        .call_grain::<UpcastLedgerGrain, _>(&sender, LedgerCallV2::VerifyStanding)
+                        .await?;
+                    let fee_cents = match standing {
+                        LedgerReplyV2::Standing(true) => 0,
+                        _ => 25,
+                    };
+                    let recipient_balance = ctx.update(|s| {
+                        s.balance_cents += amount;
+                        s.balance_cents
+                    });
+                    Ok(LedgerReplyV2::Settled {
+                        sender_balance: 0,
+                        recipient_balance,
+                        fee_cents,
+                    })
+                }
+                LedgerCallV2::TransferTo { recipient, amount } => {
+                    const MAX_FEE: i64 = 25;
+                    ctx.update(|s| s.balance_cents -= amount + MAX_FEE);
+                    let sender = ctx.id().clone();
+                    let LedgerReplyV2::Settled {
+                        recipient_balance,
+                        fee_cents,
+                        ..
+                    } = ctx
+                        .call_grain::<UpcastLedgerGrain, _>(
+                            &recipient,
+                            LedgerCallV2::CreditFrom { sender, amount },
+                        )
+                        .await?
+                    else {
+                        panic!("expected Settled");
+                    };
+                    let sender_balance = ctx.update(|s| {
+                        s.balance_cents += MAX_FEE - fee_cents;
+                        s.balance_cents
+                    });
+                    Ok(LedgerReplyV2::Settled {
+                        sender_balance,
+                        recipient_balance,
+                        fee_cents,
+                    })
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fs_wal_v1_snapshot_and_journal_upcast_cleanly_to_v2() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(FsWalGrainStore::open(tmp.path()).expect("open FsWalGrainStore"));
+        let key = GrainKey::from_static("fs_wal_upcast_ledger", "acct-vip");
+
+        let loaded = store.fence_bump_and_load(&key, 1).expect("fence");
+        store
+            .put_snapshot(
+                &key,
+                loaded.epoch,
+                &SnapshotRecord {
+                    epoch: loaded.epoch,
+                    last_turn_seq: 1,
+                    schema: 1,
+                    payload_kind: SnapshotPayloadKind::PortableEtf,
+                    bytes: encode_grain_bytes(&LedgerStateV1 {
+                        owner: "acct-vip".into(),
+                        balance_cents: 50_000,
+                    })
+                    .unwrap(),
+                    dedup_entries: Vec::new(),
+                },
+                1,
+            )
+            .expect("put v1 snapshot");
+        store
+            .append_journal(
+                &key,
+                loaded.epoch,
+                &[
+                    JournalRecord::TurnStart {
+                        turn_seq: 2,
+                        schema: 1,
+                        request_id: None,
+                        kind: JournalTurnKind::Call,
+                        payload: encode_grain_bytes(&LedgerCallV1Deposit(5_000)).unwrap(),
+                    },
+                    JournalRecord::TurnCommit {
+                        turn_seq: 2,
+                        reply_bytes: encode_grain_bytes(&LedgerReplyV2::Balance(55_000)).unwrap(),
+                    },
+                ],
+            )
+            .expect("append v1 journal");
+
+        let vm = Vm::start(VmConfig::new()).await.expect("start vm");
+        vm.node()
+            .register_grain::<UpcastLedgerGrain>(store as Arc<dyn GrainStorageAdapter>)
+            .expect("register UpcastLedgerGrain");
+
+        // Waking `"acct-vip"` runs `upcast(1, ...)` + `upcast_entry(1, ...)` (`50_000 + 5_000 = 55_000`)
+        // and grants the VIP fee waiver (`fee_cents == 0`) on a reentrant `CallChain` transfer.
+        let vip = vm.node().grain::<UpcastLedgerGrain>("acct-vip");
+        let settled = vip
+            .call(LedgerCallV2::TransferTo {
+                recipient: "acct-merchant".into(),
+                amount: 1_000,
+            })
+            .await
+            .expect("vip transfer");
+        assert_eq!(
+            settled,
+            LedgerReplyV2::Settled {
+                sender_balance: 54_000,
+                recipient_balance: 1_000,
+                fee_cents: 0,
+            }
+        );
+
+        assert_eq!(vm.stop().await.unwrap(), ShutdownOutcome::Drained);
+    }
+}

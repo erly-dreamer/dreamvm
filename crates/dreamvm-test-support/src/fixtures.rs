@@ -786,6 +786,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // sources/convergence_mixed_target.erl.
     "convergence_mixed_target",
     "native_boundary_mixed",
+    "opaque_fun_probe",
+    "process_import_order_rules",
 ];
 
 /// Returns the committed `.beam` bytes for the named fixture.
