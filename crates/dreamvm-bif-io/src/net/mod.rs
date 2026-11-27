@@ -4,7 +4,7 @@
 pub mod core_inet;
 pub mod inet_drv_ctl;
 mod net_nif;
-mod raw_sockopt;
+pub(crate) mod raw_sockopt;
 #[cfg(feature = "ports")]
 pub(crate) use raw_sockopt::duplicate_descriptor;
 pub use raw_sockopt::{

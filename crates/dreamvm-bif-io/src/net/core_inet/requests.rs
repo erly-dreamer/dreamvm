@@ -320,12 +320,19 @@ pub(super) fn queued_request<'ctx, 'call, 'vm>(
     if kind == CoreRequestKind::Writer && failure == Some("einval") {
         return ret;
     }
-    let (abort, activated) =
+    let (abort, activated, invalid_waiter) =
         res.update_requests(|requests| requests.finish(kind, pid, select_ref, failure.is_some()));
     let reg = super::socket_registry_from_env(env);
     if activated {
         reg.ensure_reactor();
         reg.wake_reactor();
+    }
+    if let Some(w) = invalid_waiter {
+        reg.emit_notifications(&[CoreSocketNotification::Select {
+            target_pid: w.caller_pid,
+            sock: id,
+            select_ref: w.select_ref,
+        }]);
     }
     if let Some(reason) = failure {
         let notes: Vec<CoreSocketNotification> = abort

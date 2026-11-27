@@ -353,7 +353,10 @@ impl InetHost {
             .flatten()
             .filter_map(|key| self.reactor.port(key))
         {
-            port.with(RawWord::NIL, None, |desc, _| desc.process_exit(pid));
+            port.with(RawWord::NIL, None, |desc, _| {
+                desc.port_rev = desc.port_rev.wrapping_add(1);
+                desc.process_exit(pid);
+            });
         }
         self.reactor.wake();
     }
@@ -499,11 +502,32 @@ const SEL_WRITE: u8 = 2;
 /// number the driver selects on (`desc->event`).
 struct Selection {
     event: i32,
-    fd: Arc<OwnedFd>,
+    /// Owned socket for driver-allocated (`OPEN`) descriptors, or `None` for
+    /// `FDOPEN` donor ordinals so superseded donors do not retain extra open fds.
+    fd: Option<Arc<OwnedFd>>,
+    /// Expected `(st_dev, st_ino)` captured at `FDOPEN` admission for donor watches.
+    inode: Option<(u64, u64)>,
+    /// Monotonic socket-installation epoch (`OPEN` / `FDOPEN`) on this port.
+    epoch: u64,
     mode: u8,
     /// When a mode was last selected on. Of the ports selecting one descriptor
     /// number, only the latest is watched: `driver_select` steals it.
     stamp: u64,
+}
+
+/// Snapshot of port activity state used to lift dormant superseded-watch mutes
+/// as soon as any control, command, selection, or role transition mutates `Desc`.
+type ActivitySig = (u64, u64, u64, u32, u8, bool, bool);
+
+/// Reactor-only spin suppression for a superseded `(event, epoch)` watch that
+/// fired without progress on the current socket. Keeps `Desc.selections` intact
+/// so OTP `driver_select` subscriptions survive `FDOPEN` role switches.
+struct SupersededMute {
+    event: i32,
+    epoch: u64,
+    mode: u8,
+    until_sig: ActivitySig,
+    until_time: Option<Instant>,
 }
 
 /// Orders select-ons across every inet port.
@@ -555,8 +579,21 @@ struct Desc {
     selections: Vec<Selection>,
     /// Incremented whenever `selections` changes so the reactor knows when to rebuild.
     selections_rev: u64,
+    /// Reactor-only temporary mutes for non-progressing superseded watches.
+    superseded_mutes: Vec<SupersededMute>,
+    /// Incremented whenever `superseded_mutes` changes so the reactor rebuilds.
+    mute_rev: u64,
+    /// Incremented on host `control`, `command`, `flush`, and `process_exit`.
+    port_rev: u64,
+    /// Monotonic counter incremented when `OPEN` or `FDOPEN` installs a socket.
+    fd_epoch: u64,
+    /// Original driver-allocated socket (`OPEN`) retained until the port drops
+    /// so in-port descriptor role switches (`GETFD` + `FDOPEN`) never close `F0`.
+    original_socket: Option<Arc<OwnedFd>>,
     /// The descriptor number `FDOPEN` was given, which `GETFD` reports.
     donor_fd: Option<i32>,
+    /// Expected `(st_dev, st_ino)` of `donor_fd`'s open file description at `FDOPEN`.
+    donor_inode: Option<(u64, u64)>,
     /// `IGNOREFD`: readiness is not watched and sends only queue.
     ignored: bool,
     /// The port exited and is writing out its queue before it closes.
@@ -610,7 +647,13 @@ impl Desc {
             event_mask: 0,
             selections: Vec::new(),
             selections_rev: 0,
+            superseded_mutes: Vec::new(),
+            mute_rev: 0,
+            port_rev: 0,
+            fd_epoch: 0,
+            original_socket: None,
             donor_fd: None,
+            donor_inode: None,
             ignored: false,
             flushing: false,
             sendfile: None,
@@ -663,6 +706,12 @@ impl Desc {
         let (Some(event), Some(fd)) = (self.event(), self.socket.as_ref()) else {
             return;
         };
+        let want_fd = self.donor_fd.is_none().then(|| Arc::clone(fd));
+        let want_inode = if self.donor_fd.is_some() {
+            self.donor_inode
+        } else {
+            None
+        };
         match self.selections.iter().position(|s| s.event == event) {
             Some(at) => {
                 let mode = apply(self.selections[at].mode);
@@ -670,8 +719,21 @@ impl Desc {
                     self.selections.swap_remove(at);
                     self.selections_rev = self.selections_rev.wrapping_add(1);
                 } else {
-                    if !Arc::ptr_eq(&self.selections[at].fd, fd) {
-                        self.selections[at].fd = Arc::clone(fd);
+                    let same_fd = match (&self.selections[at].fd, &want_fd) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !same_fd {
+                        self.selections[at].fd = want_fd;
+                        self.selections_rev = self.selections_rev.wrapping_add(1);
+                    }
+                    if self.selections[at].inode != want_inode {
+                        self.selections[at].inode = want_inode;
+                        self.selections_rev = self.selections_rev.wrapping_add(1);
+                    }
+                    if self.selections[at].epoch != self.fd_epoch {
+                        self.selections[at].epoch = self.fd_epoch;
                         self.selections_rev = self.selections_rev.wrapping_add(1);
                     }
                     if self.selections[at].mode != mode {
@@ -687,7 +749,9 @@ impl Desc {
             None if on => {
                 self.selections.push(Selection {
                     event,
-                    fd: Arc::clone(fd),
+                    fd: want_fd,
+                    inode: want_inode,
+                    epoch: self.fd_epoch,
                     mode,
                     stamp: next_stamp(),
                 });
@@ -1013,6 +1077,9 @@ impl Desc {
         });
         match created {
             Ok(fd) => {
+                self.fd_epoch = self.fd_epoch.wrapping_add(1);
+                self.donor_fd = None;
+                self.donor_inode = None;
                 self.socket = Some(Arc::new(fd));
                 self.family = Some(family);
                 self.state = STATE_OPEN;
@@ -1039,7 +1106,7 @@ impl Desc {
     /// `FDOPEN`: `[Family, Type, Fd:32]` or `[Family, Type, Fd:32, Bound:32]`. The port
     /// works on its own duplicate of the descriptor and never closes the donor's
     /// (`prebound`); `GETFD` keeps answering the donor's number.
-    fn fdopen(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
+    fn fdopen(&mut self, cx: &Ctx<'_>, data: &[u8]) -> Vec<u8> {
         if data.len() != 6 && data.len() != 10 {
             return error("einval");
         }
@@ -1075,50 +1142,40 @@ impl Desc {
         if let Err(e) = rustix::io::ioctl_fionbio(&fd, true) {
             return errno_reply(e);
         }
-        // Retire the superseded socket's pending operations, accept monitors,
-        // timers, buffers, and watches before publishing the replacement.
-        if self.is_open() {
-            if self.proto == InetProto::Tcp {
-                self.tcp_close_check(cx);
-                if let Some(op) = self.op.take() {
-                    cx.async_error(op, cx.atoms().closed);
-                }
-                if self.busy {
-                    self.unbusy(cx);
-                }
-                if let Some(caller) = self.caller.take() {
-                    cx.inet_reply_error(caller, cx.atoms().closed);
-                }
-                if self.sendfile.take().is_some() {
-                    tcp::sendfile_aborted(cx, rustix::io::Errno::NOTCONN);
-                }
-            } else if let Some(op) = self.op.take() {
-                cx.async_error(op, cx.atoms().closed);
-            }
-            self.timer = None;
-            self.send_deadline = None;
-            self.input.clear();
-            self.sendfile = None;
-            self.clear_output();
-            self.subscribers.clear();
-            self.close = CloseFlags::default();
-            self.http_state = false;
-            self.deselect();
-        }
-        self.ignored = false;
         self.state = STATE_OPEN;
         if self.proto == InetProto::Tcp && peer_name(&fd).is_ok_and(|peer| !peer.is_empty()) {
             self.state = STATE_CONNECTED;
         }
-        // Drop any previous driver-owned duplicate once in-flight watches retire;
-        // the caller's donor descriptor remains untouched.
-        self.socket = Some(Arc::new(fd));
+        // `inet_ctl_fdopen` (`inet_drv.c`) overwrites `desc->s` and `desc->event`
+        // without closing the original driver-allocated socket, cancelling queued
+        // operations/timers, or arming TCP `SEL_READ`; only UDP arms
+        // `select_active_datagrams`. Retain at most the original driver-allocated
+        // socket (`OPEN`) for role switches, while polling `FDOPEN` donor ordinals
+        // directly without holding extra `OwnedFd` duplicates across superseded donors.
+        let donor_inode =
+            crate::net::raw_sockopt::fd_inode_identity(std::os::fd::AsRawFd::as_raw_fd(&fd)).ok();
+        let new_sock = Arc::new(fd);
+        self.fd_epoch = self.fd_epoch.wrapping_add(1);
+        if let Some(old) = self.socket.replace(new_sock)
+            && self.donor_fd.is_none()
+            && self.original_socket.is_none()
+        {
+            self.original_socket = Some(old);
+        }
         self.family = Some(family);
         self.donor_fd = Some(raw);
-        self.select_active_datagrams();
-        if self.proto == InetProto::Tcp && self.state == STATE_CONNECTED && self.opts.is_active() {
-            self.sock_select(SEL_READ, true);
+        self.donor_inode = donor_inode;
+        if let Some(sel) = self.selections.iter_mut().find(|s| s.event == raw) {
+            let cleared_fd = sel.fd.take().is_some();
+            let changed_inode = sel.inode != donor_inode;
+            let changed_epoch = sel.epoch != self.fd_epoch;
+            sel.inode = donor_inode;
+            sel.epoch = self.fd_epoch;
+            if cleared_fd || changed_inode || changed_epoch {
+                self.selections_rev = self.selections_rev.wrapping_add(1);
+            }
         }
+        self.select_active_datagrams();
         ok(&[])
     }
 
@@ -1148,45 +1205,240 @@ impl Desc {
     /// Appends what the reactor should wait for into `out` and returns
     /// `(earliest_deadline, has_deferred)`. A port writing out its queue before
     /// it closes takes no more input.
-    fn fill_interest(&self, port_idx: usize, out: &mut Vec<WatchSlot>) -> (Option<Instant>, bool) {
+    fn activity_sig(&self) -> ActivitySig {
+        (
+            self.port_rev,
+            self.selections_rev,
+            self.fd_epoch,
+            self.state,
+            self.event_mask,
+            self.ignored,
+            self.flushing,
+        )
+    }
+
+    fn poll_deadline(&self, now: Option<Instant>) -> Option<Instant> {
+        let mut dl = self.earliest_deadline();
+        if !self.superseded_mutes.is_empty() {
+            let now = now.unwrap_or_else(Instant::now);
+            let sig = self.activity_sig();
+            for m in &self.superseded_mutes {
+                if m.until_sig == sig
+                    && let Some(t) = m.until_time
+                    && now < t
+                {
+                    dl = Some(dl.map_or(t, |cur| cur.min(t)));
+                }
+            }
+        }
+        dl
+    }
+
+    fn upsert_superseded_mute(
+        &mut self,
+        event: i32,
+        epoch: u64,
+        mode: u8,
+        until_sig: ActivitySig,
+        until_time: Option<Instant>,
+    ) {
+        if let Some(existing) = self
+            .superseded_mutes
+            .iter_mut()
+            .find(|m| m.event == event && m.epoch == epoch && m.mode == mode)
+        {
+            if existing.until_sig != until_sig || existing.until_time != until_time {
+                existing.until_sig = until_sig;
+                existing.until_time = until_time;
+                self.mute_rev = self.mute_rev.wrapping_add(1);
+            }
+        } else {
+            self.superseded_mutes.push(SupersededMute {
+                event,
+                epoch,
+                mode,
+                until_sig,
+                until_time,
+            });
+            self.mute_rev = self.mute_rev.wrapping_add(1);
+        }
+    }
+
+    fn fill_interest(
+        &self,
+        port_idx: usize,
+        #[cfg(target_os = "linux")] port_key: u64,
+        out: &mut Vec<WatchSlot>,
+    ) -> (Option<Instant>, bool) {
+        let has_mutes = !self.superseded_mutes.is_empty();
+        let now = has_mutes.then(Instant::now);
+        let cur = self.event().map(|ev| (ev, self.fd_epoch));
+        let sig = self.activity_sig();
         for s in &self.selections {
+            let mut eff_mode = s.mode;
+            if has_mutes && Some((s.event, s.epoch)) != cur {
+                let now_ts = now.unwrap_or_else(Instant::now);
+                for m in &self.superseded_mutes {
+                    if m.event == s.event
+                        && m.epoch == s.epoch
+                        && m.until_sig == sig
+                        && m.until_time.is_none_or(|t| now_ts < t)
+                    {
+                        eff_mode &= !m.mode;
+                    }
+                }
+            }
             out.push(WatchSlot {
                 port_idx,
+                #[cfg(target_os = "linux")]
+                port_key,
                 event: s.event,
+                epoch: s.epoch,
                 stamp: s.stamp,
-                fd: Arc::clone(&s.fd),
-                read: s.mode & SEL_READ != 0 && !self.flushing,
-                write: s.mode & SEL_WRITE != 0,
+                fd: s.fd.clone(),
+                inode: s.inode,
+                read: eff_mode & SEL_READ != 0 && !self.flushing,
+                write: eff_mode & SEL_WRITE != 0,
             });
         }
-        (self.earliest_deadline(), self.has_deferred())
+        (self.poll_deadline(now), self.has_deferred())
     }
 
     /// Readiness and timeouts from the reactor.
     fn on_event(&mut self, cx: &mut Ctx<'_>, fired: &[Fired], now: Instant) {
-        // The reactor polled without the descriptor: a mode deselected since
-        // then reports nothing, as `driver_select` drops its pending events.
-        let selected = |event: i32, mode: u8| {
+        if !self.superseded_mutes.is_empty() {
+            let sig = self.activity_sig();
+            let before_mutes = self.superseded_mutes.len();
+            self.superseded_mutes
+                .retain(|m| m.until_sig == sig && m.until_time.is_none_or(|t| now < t));
+            if self.superseded_mutes.len() != before_mutes {
+                self.mute_rev = self.mute_rev.wrapping_add(1);
+            }
+        }
+        if fired.iter().any(|f| f.nval) {
+            let before_len = self.selections.len();
+            self.selections.retain(|s| {
+                !(s.fd.is_none()
+                    && fired
+                        .iter()
+                        .any(|f| f.nval && f.event == s.event && f.epoch == s.epoch))
+            });
+            if self.selections.len() != before_len {
+                self.selections_rev = self.selections_rev.wrapping_add(1);
+            }
+        }
+        // The reactor polled without the descriptor: a mode deselected or
+        // superseded by a new `(event, epoch)` since then reports nothing, as
+        // `driver_select` drops its pending events.
+        let selected = |event: i32, epoch: u64, mode: u8| {
             self.selections
                 .iter()
-                .any(|s| s.event == event && s.mode & mode != 0)
+                .any(|s| s.event == event && s.epoch == epoch && s.mode & mode != 0)
         };
         let ready = Ready {
             readable: fired
                 .iter()
-                .any(|f| f.readable && selected(f.event, SEL_READ)),
+                .any(|f| f.readable && selected(f.event, f.epoch, SEL_READ)),
             writable: fired
                 .iter()
-                .any(|f| f.writable && selected(f.event, SEL_WRITE)),
+                .any(|f| f.writable && selected(f.event, f.epoch, SEL_WRITE)),
         };
+        let prev_state = self.state;
+        let prev_recv_cnt = self.stats.recv_cnt;
+        let prev_recv_oct = self.stats.recv_oct;
+        let prev_input_len = self.input.len();
+        let prev_output_len = self.output_len;
+        let prev_send_oct = self.stats.send_oct;
+        let prev_sendfile_active = self.sendfile.is_some();
+        let prev_sends_len = cx.sends.len();
+
         match self.proto {
             InetProto::Tcp => self.tcp_event(cx, ready, now),
             InetProto::Udp => self.udp_event(cx, ready, now),
         }
+
+        let sig_after = self.activity_sig();
+        if !self.superseded_mutes.is_empty() {
+            let before_mutes = self.superseded_mutes.len();
+            self.superseded_mutes
+                .retain(|m| m.until_sig == sig_after && m.until_time.is_none_or(|t| now < t));
+            if self.superseded_mutes.len() != before_mutes {
+                self.mute_rev = self.mute_rev.wrapping_add(1);
+            }
+        }
+
+        // Suppress level-triggered reactor spin on superseded watches without
+        // mutating `self.selections` (preserving OTP `driver_select` state across
+        // `FDOPEN` role switches). If `Desc` cannot act on that readiness until
+        // mutated or `cur` already watches that mode directly, mute until
+        // `activity_sig` changes; if only the superseded watch drives an active
+        // wait on `cur` (`active_pending_accept`), back off briefly (`2ms`).
+        if !fired.is_empty() {
+            let cur = self.event().map(|ev| (ev, self.fd_epoch));
+            let cur_sel_mode = cur
+                .and_then(|(ev, ep)| {
+                    self.selections
+                        .iter()
+                        .find(|s| s.event == ev && s.epoch == ep)
+                        .map(|s| s.mode)
+                })
+                .unwrap_or(0);
+            let read_progressed = self.stats.recv_cnt != prev_recv_cnt
+                || self.stats.recv_oct != prev_recv_oct
+                || self.input.len() != prev_input_len
+                || cx.sends.len() != prev_sends_len
+                || self.state != prev_state
+                || cx.exit.is_some();
+            let write_progressed = self.output_len != prev_output_len
+                || self.stats.send_oct != prev_send_oct
+                || (self.sendfile.is_some() != prev_sendfile_active)
+                || cx.sends.len() != prev_sends_len
+                || self.state != prev_state
+                || cx.exit.is_some();
+
+            let can_act_read = !self.flushing
+                && !self.ignored
+                && match self.proto {
+                    InetProto::Tcp => {
+                        (self.state & F_ACC != 0) || (self.is_connected() && self.wants_input())
+                    }
+                    InetProto::Udp => self.is_open() && self.wants_input(),
+                };
+            let retry_read = can_act_read && (cur_sel_mode & SEL_READ) == 0;
+
+            let can_act_write = !self.ignored
+                && self.proto == InetProto::Tcp
+                && (self.state == STATE_CONNECTING
+                    || (self.is_connected() && (self.output_len > 0 || self.sendfile.is_some())));
+            let retry_write = can_act_write && (cur_sel_mode & SEL_WRITE) == 0;
+
+            for f in fired {
+                if Some((f.event, f.epoch)) == cur {
+                    continue;
+                }
+                let Some(sel_mode) = self
+                    .selections
+                    .iter()
+                    .find(|s| s.event == f.event && s.epoch == f.epoch)
+                    .map(|s| s.mode)
+                else {
+                    continue;
+                };
+                if f.readable && (sel_mode & SEL_READ != 0) && !read_progressed {
+                    let until_time = retry_read.then(|| now + std::time::Duration::from_millis(2));
+                    self.upsert_superseded_mute(f.event, f.epoch, SEL_READ, sig_after, until_time);
+                }
+                if f.writable && (sel_mode & SEL_WRITE != 0) && !write_progressed {
+                    let until_time = retry_write.then(|| now + std::time::Duration::from_millis(2));
+                    self.upsert_superseded_mute(f.event, f.epoch, SEL_WRITE, sig_after, until_time);
+                }
+            }
+        }
     }
 
-    /// `{inet_async, S, Ref, {error, closed}}` to every queued operation (port stop).
-    fn stop(&mut self, cx: &mut Ctx<'_>) {
+    /// `{inet_async, S, Ref, {error, closed}}` to every queued operation (port stop),
+    /// returning any owned/duplicated sockets so the caller drops them outside the lock.
+    fn stop(&mut self, cx: &mut Ctx<'_>) -> (Option<Arc<OwnedFd>>, Option<Arc<OwnedFd>>) {
         if self.proto == InetProto::Tcp {
             self.tcp_close_check(cx);
         } else if let Some(op) = self.op.take() {
@@ -1197,10 +1449,15 @@ impl Desc {
         self.sendfile = None;
         self.clear_output();
         self.close_socket();
+        let taken_socket = self.socket.take();
+        let taken_original = self.original_socket.take();
+        self.state = STATE_CLOSED;
         if !self.selections.is_empty() {
             self.selections.clear();
             self.selections_rev = self.selections_rev.wrapping_add(1);
         }
+        self.superseded_mutes.clear();
+        (taken_socket, taken_original)
     }
 
     fn clear_output(&mut self) {
@@ -1457,7 +1714,10 @@ impl InetPort {
         port_idx: usize,
         out: &mut Vec<WatchSlot>,
     ) -> (Option<Instant>, bool) {
-        self.lock().fill_interest(port_idx, out)
+        #[cfg(target_os = "linux")]
+        return self.lock().fill_interest(port_idx, self.port().0, out);
+        #[cfg(not(target_os = "linux"))]
+        return self.lock().fill_interest(port_idx, out);
     }
 
     /// Runs the port for the readiness in `fired`, or for its timers/deferred
@@ -1472,18 +1732,20 @@ impl InetPort {
         let changed = self.with(RawWord::NIL, None, |desc, cx| {
             let before = (
                 desc.selections_rev,
+                desc.mute_rev,
                 desc.flushing,
-                desc.earliest_deadline(),
+                desc.poll_deadline(Some(now)),
                 desc.has_deferred(),
             );
             desc.on_event(cx, fired, now);
             let after = (
                 desc.selections_rev,
+                desc.mute_rev,
                 desc.flushing,
-                desc.earliest_deadline(),
+                desc.poll_deadline(Some(now)),
                 desc.has_deferred(),
             );
-            before != after || before.3 || cx.exit.is_some() || cx.finish_close
+            before != after || before.4 || cx.exit.is_some() || cx.finish_close
         });
         if scheduled {
             table.trace_scheduled(port, false, trap);
@@ -1507,11 +1769,13 @@ impl PortDriver for InetDriver {
         data: &[u8],
         tracers: &[PortTracer],
     ) -> SyncWriteOutcome {
-        self.0
-            .with(caller, Some(tracers), |desc, cx| match desc.proto {
+        self.0.with(caller, Some(tracers), |desc, cx| {
+            desc.port_rev = desc.port_rev.wrapping_add(1);
+            match desc.proto {
                 InetProto::Tcp => desc.tcp_command(cx, data),
                 InetProto::Udp => desc.udp_command(cx, data),
-            });
+            }
+        });
         // Queued output or a send timeout changes what the reactor waits for.
         self.0.host.reactor.wake();
         SyncWriteOutcome::Completed
@@ -1530,6 +1794,7 @@ impl PortDriver for InetDriver {
     /// a `sendfile` is under way.
     fn flush(&self) -> bool {
         let mut desc = self.0.lock();
+        desc.port_rev = desc.port_rev.wrapping_add(1);
         // Output nobody selects for would never drain (OTP-7615).
         desc.flushing = desc.proto == InetProto::Tcp
             && desc.output_len > 0
@@ -1563,9 +1828,12 @@ impl PortDriver for InetDriver {
         } else {
             None
         };
-        let reply = self.0.with(caller, None, |desc, cx| match desc.proto {
-            InetProto::Tcp => desc.tcp_ctl_with_sendfile(cx, cmd, data, pre_resolved_sendfile),
-            InetProto::Udp => desc.udp_ctl(cx, cmd, data),
+        let reply = self.0.with(caller, None, |desc, cx| {
+            desc.port_rev = desc.port_rev.wrapping_add(1);
+            match desc.proto {
+                InetProto::Tcp => desc.tcp_ctl_with_sendfile(cx, cmd, data, pre_resolved_sendfile),
+                InetProto::Udp => desc.udp_ctl(cx, cmd, data),
+            }
         });
         self.0.host.reactor.wake();
         reply
@@ -1577,8 +1845,8 @@ impl PortDriver for InetDriver {
 
     fn close(&self) {
         let port = self.0.port();
-        self.0.with(RawWord::NIL, None, |desc, cx| {
-            desc.stop(cx);
+        let taken_sockets = self.0.with(RawWord::NIL, None, |desc, cx| {
+            let taken = desc.stop(cx);
             // The port is gone: retire any deferred effects so `with` does not
             // reload and apply them against the closed port.
             desc.deferred_exit = None;
@@ -1587,7 +1855,9 @@ impl PortDriver for InetDriver {
             cx.exit = None;
             cx.unbusy = false;
             cx.finish_close = false;
+            taken
         });
+        drop(taken_sockets);
         self.0.host.demonitor_port(port);
         self.0.host.reactor.deregister(port.0);
         if let Some(cb) = self.0.host.on_close.get() {
@@ -1677,7 +1947,7 @@ mod tests {
     use rustix::net::{AddressFamily, SocketFlags, SocketType};
 
     #[test]
-    fn fdopen_replacement_releases_previous_owned_duplicate_without_closing_donor() {
+    fn fdopen_replacement_retains_superseded_socket_until_drop_without_closing_donor() {
         let harness = Harness::new();
         let mut cx = harness.ctx();
         let mut desc = Desc::new(InetProto::Udp);
@@ -1713,28 +1983,31 @@ mod tests {
         );
         assert_eq!(desc.selections.len(), 1);
         assert_eq!(desc.selections[0].event, first.as_raw_fd());
+        assert!(
+            desc.selections[0].fd.is_none(),
+            "FDOPEN donor watch must poll caller ordinal without holding an extra OwnedFd"
+        );
         let first_dup_weak = Arc::downgrade(desc.socket.as_ref().expect("first socket installed"));
         assert!(first_dup_weak.upgrade().is_some());
 
-        // Replacing an `{active, true}` selected socket with a distinct donor fd
-        // must deselect the previous event and release its owned duplicate.
+        // Replacing an `{active, true}` UDP socket across distinct donors retains the
+        // earlier donor ordinal in `selections` for readiness while dropping DREAM's
+        // superseded `OwnedFd` duplicate immediately.
         assert_eq!(
             desc.inet_ctl(&mut cx, req::FDOPEN, &make_fdopen(second.as_raw_fd())),
             Ok(ok(&[]))
         );
         assert!(
             first_dup_weak.upgrade().is_none(),
-            "superseded owned socket duplicate must be released on distinct-fd replacement"
+            "superseded donor duplicate must drop immediately when self.socket is replaced"
         );
-        assert_eq!(desc.selections.len(), 1);
-        assert_eq!(desc.selections[0].event, second.as_raw_fd());
-        assert!(Arc::ptr_eq(
-            &desc.selections[0].fd,
-            desc.socket.as_ref().expect("second socket installed")
-        ));
+        assert_eq!(desc.selections.len(), 2);
+        assert_eq!(desc.selections[1].event, second.as_raw_fd());
+        assert!(desc.selections[0].fd.is_none());
+        assert!(desc.selections[1].fd.is_none());
 
-        // Replacing with the identical donor fd number must also drop the prior
-        // duplicate and refresh the selection's `Arc<OwnedFd>`.
+        // Repeating FDOPEN with the same donor fd number also drops the superseded
+        // duplicate immediately without growing `selections`.
         let second_dup_weak = Arc::downgrade(desc.socket.as_ref().expect("second socket"));
         assert_eq!(
             desc.inet_ctl(&mut cx, req::FDOPEN, &make_fdopen(second.as_raw_fd())),
@@ -1742,31 +2015,25 @@ mod tests {
         );
         assert!(
             second_dup_weak.upgrade().is_none(),
-            "superseded owned socket duplicate must be released on same-fd replacement"
+            "superseded FDOPEN duplicate must be released rather than leaked"
         );
-        assert_eq!(desc.selections.len(), 1);
-        assert_eq!(desc.selections[0].event, second.as_raw_fd());
-        assert!(Arc::ptr_eq(
-            &desc.selections[0].fd,
-            desc.socket.as_ref().expect("reinstalled second socket")
-        ));
+        assert_eq!(desc.selections.len(), 2);
+        assert!(desc.selections[1].fd.is_none());
 
-        // Even if `self.socket` is replaced directly while a selection shares the
-        // same event number, `sock_select`'s `Some(at)` branch refreshes `fd`.
-        let third_dup = Arc::new(harness.host.dup_own_fd(second.as_raw_fd()).expect("dup"));
         let prev_rev = desc.selections_rev;
-        desc.socket = Some(Arc::clone(&third_dup));
         desc.sock_select(SEL_WRITE, true);
-        assert!(Arc::ptr_eq(&desc.selections[0].fd, &third_dup));
+        assert!(desc.selections[1].fd.is_none());
         assert_ne!(desc.selections_rev, prev_rev);
 
-        // Donor descriptors must remain open and usable.
+        // Dropping `Desc` releases DREAM's current duplicate while leaving donors open.
+        let final_dup_weak = Arc::downgrade(desc.socket.as_ref().expect("current socket"));
+        drop(desc);
+        assert!(final_dup_weak.upgrade().is_none());
         assert!(rustix::fs::fcntl_getfl(&first).is_ok());
         assert!(rustix::fs::fcntl_getfl(&second).is_ok());
 
-        // Active connected TCP `FDOPEN` must arm `SEL_READ` on the replacement
-        // descriptor (matching UDP's `select_active_datagrams`) and drop any
-        // prior owned duplicate.
+        // Active connected TCP `FDOPEN` enters `STATE_CONNECTED` without arming
+        // `SEL_READ` until `SETOPTS` / `RECV`, matching OTP `inet_ctl_fdopen`.
         let (tcp_a1, _tcp_b1) = rustix::net::socketpair(
             AddressFamily::UNIX,
             SocketType::STREAM,
@@ -1774,13 +2041,6 @@ mod tests {
             None,
         )
         .expect("tcp pair 1");
-        let (tcp_a2, _tcp_b2) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("tcp pair 2");
         let make_tcp_local_fdopen = |raw: i32| {
             let mut buf = Vec::with_capacity(10);
             buf.push(5); // INET_AF_LOCAL
@@ -1800,29 +2060,8 @@ mod tests {
             Ok(ok(&[]))
         );
         assert_eq!(tcp_desc.state, STATE_CONNECTED);
-        assert_eq!(tcp_desc.event_mask, SEL_READ);
-        assert_eq!(tcp_desc.selections.len(), 1);
-        assert_eq!(tcp_desc.selections[0].event, tcp_a1.as_raw_fd());
-        assert_eq!(tcp_desc.selections[0].mode, SEL_READ);
-        let tcp_first_weak = Arc::downgrade(tcp_desc.socket.as_ref().expect("first tcp dup"));
-        assert_eq!(
-            tcp_desc.inet_ctl(
-                &mut cx,
-                req::FDOPEN,
-                &make_tcp_local_fdopen(tcp_a2.as_raw_fd())
-            ),
-            Ok(ok(&[]))
-        );
-        assert!(tcp_first_weak.upgrade().is_none());
-        assert_eq!(tcp_desc.state, STATE_CONNECTED);
-        assert_eq!(tcp_desc.event_mask, SEL_READ);
-        assert_eq!(tcp_desc.selections.len(), 1);
-        assert_eq!(tcp_desc.selections[0].event, tcp_a2.as_raw_fd());
-        assert_eq!(tcp_desc.selections[0].mode, SEL_READ);
-        assert!(Arc::ptr_eq(
-            &tcp_desc.selections[0].fd,
-            tcp_desc.socket.as_ref().expect("second tcp dup")
-        ));
+        assert_eq!(tcp_desc.event_mask, 0);
+        assert!(tcp_desc.selections.is_empty());
     }
 
     #[test]
@@ -2001,123 +2240,6 @@ mod tests {
     }
 
     #[test]
-    fn fdopen_retires_superseded_pending_accepts_and_timers() {
-        let harness = Harness::new();
-        let mut cx = harness.ctx();
-        let dir = testing::LocalDir::new("fdopen-retire-accept");
-        let listener = testing::bound_local(SocketType::STREAM, &dir.path("listen"));
-        rustix::io::ioctl_fionbio(&listener, true).expect("nonblock listener");
-        rustix::net::listen(&listener, 4).expect("listen");
-
-        let mut desc = Desc::new(InetProto::Tcp);
-        desc.socket = Some(Arc::new(listener));
-        desc.family = Some(Family::Local);
-        desc.state = STATE_LISTENING;
-
-        // Queue two finite-timeout accepts so both `STATE_ACCEPTING` (`self.timer`)
-        // and `STATE_MULTI_ACCEPTING` (`self.accepts` deadlines) are exercised.
-        let tmo = 50u32.to_be_bytes();
-        let r1 = desc.tcp_ctl(&mut cx, req::ACCEPT, &tmo).unwrap();
-        assert_eq!(r1[0], REP_OK);
-        assert_eq!(desc.state, STATE_ACCEPTING);
-        assert!(desc.timer.is_some());
-
-        let other_caller = RawWord::pid(11, 0);
-        cx.caller = other_caller;
-        let r2 = desc.tcp_ctl(&mut cx, req::ACCEPT, &tmo).unwrap();
-        assert_eq!(r2[0], REP_OK);
-        assert_eq!(desc.state, STATE_MULTI_ACCEPTING);
-        assert_eq!(desc.accepts.len(), 2);
-        assert!(desc.earliest_deadline().is_some());
-
-        // Replace the listener with a fresh unconnected Unix stream socket via FDOPEN.
-        let replacement = rustix::net::socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("replacement socket");
-        let mut fdopen_data = Vec::with_capacity(10);
-        fdopen_data.push(5); // INET_AF_LOCAL
-        fdopen_data.push(1); // INET_TYPE_STREAM
-        fdopen_data.extend_from_slice(&replacement.as_raw_fd().to_be_bytes());
-        fdopen_data.extend_from_slice(&0u32.to_be_bytes()); // bound = false
-        assert_eq!(
-            desc.inet_ctl(&mut cx, req::FDOPEN, &fdopen_data),
-            Ok(ok(&[]))
-        );
-
-        assert_eq!(desc.state, STATE_OPEN);
-        assert!(desc.op.is_none());
-        assert!(desc.accepts.is_empty());
-        assert!(desc.timer.is_none());
-        assert!(desc.send_deadline.is_none());
-        assert!(
-            desc.earliest_deadline().is_none(),
-            "superseded accept deadlines must be cleared so STATE_OPEN does not busy-poll"
-        );
-        assert!(desc.selections.is_empty());
-        {
-            let m = harness.host.monitors.lock().unwrap();
-            assert!(m.by_pid.is_empty());
-            assert!(m.by_port.is_empty());
-        }
-        let msgs = harness.take_messages(&mut cx);
-        assert_eq!(msgs.len(), 2);
-        assert!(msgs.iter().all(|m| m.contains("{error,closed}")));
-
-        // Also check single-accept (`STATE_ACCEPTING` with `self.op` + `self.timer`).
-        let listener2 = testing::bound_local(SocketType::STREAM, &dir.path("listen2"));
-        rustix::io::ioctl_fionbio(&listener2, true).expect("nonblock listener2");
-        rustix::net::listen(&listener2, 4).expect("listen2");
-        let mut desc2 = Desc::new(InetProto::Tcp);
-        desc2.socket = Some(Arc::new(listener2));
-        desc2.family = Some(Family::Local);
-        desc2.state = STATE_LISTENING;
-        cx.caller = CALLER;
-        assert_eq!(
-            desc2.tcp_ctl(&mut cx, req::ACCEPT, &tmo).unwrap()[0],
-            REP_OK
-        );
-        assert_eq!(desc2.state, STATE_ACCEPTING);
-        assert!(desc2.timer.is_some());
-        assert_eq!(
-            desc2.inet_ctl(&mut cx, req::FDOPEN, &fdopen_data),
-            Ok(ok(&[]))
-        );
-        assert_eq!(desc2.state, STATE_OPEN);
-        assert!(desc2.op.is_none());
-        assert!(desc2.timer.is_none());
-        assert!(desc2.earliest_deadline().is_none());
-        let msgs2 = harness.take_messages(&mut cx);
-        assert_eq!(msgs2.len(), 1);
-        assert!(msgs2[0].contains("{error,closed}"));
-
-        // Replacing a connected TCP socket with a queued sendfile must send
-        // `{sendfile, Port, {error, closed}}` so `prim_inet:sendfile/4` never hangs.
-        let (mut sf_desc, _sf_peer) = connected();
-        sf_desc.ignored = true;
-        let tmp_file = tempfile::tempfile().expect("temp sendfile source");
-        let mut sf_req = Vec::with_capacity(20);
-        sf_req.extend_from_slice(&tmp_file.as_raw_fd().to_ne_bytes());
-        sf_req.extend_from_slice(&0u64.to_be_bytes());
-        sf_req.extend_from_slice(&16u64.to_be_bytes());
-        assert_eq!(
-            sf_desc.tcp_ctl(&mut cx, req::TCP_SENDFILE, &sf_req),
-            Ok(ok(&[]))
-        );
-        assert!(sf_desc.sendfile.is_some());
-        assert_eq!(
-            sf_desc.inet_ctl(&mut cx, req::FDOPEN, &fdopen_data),
-            Ok(ok(&[]))
-        );
-        assert!(sf_desc.sendfile.is_none());
-        let sf_msgs = harness.take_messages(&mut cx);
-        assert_eq!(sf_msgs, vec!["owner ! {sendfile,Port,{error,closed}}"]);
-    }
-
-    #[test]
     fn send_timeout_close_delivers_timeout_reply_before_tcp_closed_and_closes_port() {
         let harness = Harness::new();
         let (_, owner, slot_idx) = harness.host.trap.dir.reserve_pid_on(0);
@@ -2288,5 +2410,1228 @@ mod tests {
         let d = port_arc.lock();
         assert!(d.deferred_exit.is_none());
         assert!(!d.deferred_unbusy);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repeated_fdopen_32_times_does_not_grow_proc_self_fd_and_retains_original_open_fd() {
+        fn count_proc_self_fds() -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .expect("/proc/self/fd")
+                .count()
+        }
+
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (donor, _peer) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("unix dgram pair");
+        let mut fdopen_req = Vec::with_capacity(10);
+        fdopen_req.push(5); // INET_AF_LOCAL
+        fdopen_req.push(2); // INET_TYPE_DGRAM
+        fdopen_req.extend_from_slice(&donor.as_raw_fd().to_be_bytes());
+        fdopen_req.extend_from_slice(&0u32.to_be_bytes());
+
+        // 1. Port starting from `FDOPEN`: 32 repeated `FDOPEN` calls must not grow `/proc/self/fd`.
+        let mut desc = Desc::new(InetProto::Udp);
+        desc.opts.active = opts::ActiveMode::True;
+        assert_eq!(
+            desc.inet_ctl(&mut cx, req::FDOPEN, &fdopen_req),
+            Ok(ok(&[]))
+        );
+        let baseline = count_proc_self_fds();
+        for _ in 0..32 {
+            assert_eq!(
+                desc.inet_ctl(&mut cx, req::FDOPEN, &fdopen_req),
+                Ok(ok(&[]))
+            );
+        }
+        assert_eq!(
+            count_proc_self_fds(),
+            baseline,
+            "repeating FDOPEN 32 times must not accumulate duplicate descriptors"
+        );
+
+        // 2. Port starting from `OPEN`: retains only the single original driver-owned
+        //    socket across 32 `FDOPEN` calls so role switches back to `F0` still succeed.
+        let mut open_desc = Desc::new(InetProto::Udp);
+        assert_eq!(open_desc.open(&[1, 2, 2]), ok(&[]));
+        let orig_fd = std::os::fd::AsRawFd::as_raw_fd(open_desc.socket.as_ref().unwrap().as_ref());
+        assert_eq!(
+            open_desc.inet_ctl(&mut cx, req::FDOPEN, &fdopen_req),
+            Ok(ok(&[]))
+        );
+        let open_baseline = count_proc_self_fds();
+        for _ in 0..32 {
+            assert_eq!(
+                open_desc.inet_ctl(&mut cx, req::FDOPEN, &fdopen_req),
+                Ok(ok(&[]))
+            );
+        }
+        assert_eq!(
+            count_proc_self_fds(),
+            open_baseline,
+            "repeating FDOPEN 32 times on an OPEN port must retain at most original_socket"
+        );
+        assert!(rustix::fs::fcntl_getfl(open_desc.original_socket.as_ref().unwrap()).is_ok());
+        let mut restore_req = Vec::with_capacity(10);
+        restore_req.push(1); // INET_AF_INET
+        restore_req.push(2); // INET_TYPE_DGRAM
+        restore_req.extend_from_slice(&orig_fd.to_be_bytes());
+        restore_req.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            open_desc.inet_ctl(&mut cx, req::FDOPEN, &restore_req),
+            Ok(ok(&[]))
+        );
+
+        // 3. 32 distinct `{active, true}` UDP donors: `/proc/self/fd` does not grow,
+        //    live superseded donor readiness continues waking the reactor, and closing
+        //    superseded donors immediately releases their kernel sockets and prunes
+        //    their `POLLNVAL` watches without spinning.
+        let mut donors: Vec<std::net::UdpSocket> = (0..32)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").expect("bind donor udp"))
+            .collect();
+        let make_inet_udp_fdopen = |raw: i32| {
+            let mut buf = Vec::with_capacity(10);
+            buf.push(1); // INET_AF_INET
+            buf.push(2); // INET_TYPE_DGRAM
+            buf.extend_from_slice(&raw.to_be_bytes());
+            buf.extend_from_slice(&1u32.to_be_bytes()); // bound = true
+            buf
+        };
+
+        let (_, owner_pid, _) = harness.host.trap.dir.reserve_pid_on(0);
+        let mut active_init = Desc::new(InetProto::Udp);
+        active_init.opts.active = opts::ActiveMode::True;
+        let port_word = harness
+            .host
+            .open_desc(
+                active_init,
+                0,
+                owner_pid,
+                true,
+                dreamvm_core_actor::io_port_driver::PortConfig::default(),
+            )
+            .expect("open udp_inet port");
+        let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
+        let driver = InetDriver(Arc::clone(&inet_port));
+
+        assert_eq!(
+            driver.control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &make_inet_udp_fdopen(donors[0].as_raw_fd()),
+            ),
+            Ok(ok(&[]))
+        );
+        // Ensure the reactor thread has started and allocated its wakeup pipe before
+        // snapshotting `/proc/self/fd`.
+        let distinct_baseline = count_proc_self_fds();
+        for donor in &donors[1..] {
+            assert_eq!(
+                driver.control(
+                    CONTROL_MAGIC + req::FDOPEN,
+                    &make_inet_udp_fdopen(donor.as_raw_fd()),
+                ),
+                Ok(ok(&[]))
+            );
+        }
+        assert_eq!(
+            count_proc_self_fds(),
+            distinct_baseline,
+            "FDOPEN across 32 distinct active UDP donors must not leak duplicate fds"
+        );
+        assert_eq!(inet_port.lock().selections.len(), 32);
+
+        // Verify live superseded donor readiness: keep `opts.active = Once`, clear
+        // `SEL_READ` on the current donor (`donors[31]`) so ONLY superseded donors
+        // (`donors[0..31]`) remain watched by the reactor, pre-stage a datagram on
+        // `donors[31]`, then trigger readiness on superseded `donors[0]`.
+        let donor0_addr = donors[0].local_addr().expect("donor0 addr");
+        let donor1_addr = donors[1].local_addr().expect("donor1 addr");
+        let donor31_addr = donors[31].local_addr().expect("donor31 addr");
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::Once;
+            d.sock_select(SEL_READ, false);
+            assert_eq!(d.selections.len(), 31);
+            assert!(
+                d.selections
+                    .iter()
+                    .any(|s| s.event == donors[0].as_raw_fd())
+            );
+            assert!(
+                !d.selections
+                    .iter()
+                    .any(|s| s.event == donors[31].as_raw_fd())
+            );
+        }
+        harness.host.reactor.wake();
+        std::thread::sleep(Duration::from_millis(15));
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("sender");
+        sender.send_to(b"via-donor31", donor31_addr).expect("stage");
+        sender.send_to(b"wake-donor0", donor0_addr).expect("wake");
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while inet_port.lock().stats.recv_cnt == 0 && Instant::now() < wait_until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            inet_port.lock().stats.recv_cnt,
+            1,
+            "readiness on live superseded donor must still trigger UDP input on current socket"
+        );
+        // Leave `"wake-donor0"` unread on `donors[0]`: once `{active, once}` cleared
+        // `SEL_READ` on `event_mask`, `Desc.selections` still retains `donors[0]` while
+        // `superseded_mutes` suppresses `donors[0]` in `epfd` so it never spins.
+
+        // Re-arm `{active, true}` on `donors[31]` so all 32 donor ordinals remain in `selections`.
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::True;
+            d.sock_select(SEL_READ, true);
+            assert_eq!(d.selections.len(), 32);
+        }
+        harness.host.reactor.wake();
+
+        // Closing superseded `donors[0..31]` while the reactor sleeps inside `epoll_wait`
+        // (with NO manual `reactor.wake()`) must immediately release all 31 donor fd slots
+        // and immediately release watched `donor1_addr` in the kernel because `epoll` holds
+        // no in-flight `fdget` reference on watched open file descriptions.
+        std::thread::sleep(Duration::from_millis(20));
+        let last_donor = donors.pop().expect("last donor");
+        assert!(
+            std::net::UdpSocket::bind(donor1_addr).is_err(),
+            "donor1 port is bound before drop"
+        );
+        let before_drop_fds = count_proc_self_fds();
+        drop(donors);
+        assert_eq!(
+            count_proc_self_fds(),
+            before_drop_fds - 31,
+            "dropping 31 superseded donors must immediately free 31 fd slots in /proc/self/fd"
+        );
+        let rebound = std::net::UdpSocket::bind(donor1_addr).expect(
+            "closing superseded donor while reactor is idle must immediately release kernel socket",
+        );
+        drop(rebound);
+
+        // Modifying watch interest (`EPOLL_CTL_MOD`) on a closed donor ordinal detects
+        // `ENOENT`/`EBADF` and prunes the closed watch without spinning or re-adding.
+        {
+            let mut d = inet_port.lock();
+            for s in &mut d.selections {
+                if s.event != last_donor.as_raw_fd() {
+                    s.mode |= SEL_WRITE;
+                }
+            }
+            d.selections_rev = d.selections_rev.wrapping_add(1);
+        }
+        harness.host.reactor.wake();
+        let prune_deadline = Instant::now() + Duration::from_secs(2);
+        while inet_port.lock().selections.len() != 1 && Instant::now() < prune_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let d = inet_port.lock();
+            assert_eq!(
+                d.selections.len(),
+                1,
+                "reactor must prune closed donor ordinals when EPOLL_CTL_MOD reports ENOENT/EBADF"
+            );
+            assert_eq!(d.selections[0].event, last_donor.as_raw_fd());
+        }
+
+        // Confirm no busy-spin (`selections_rev` stays stable while idle) and
+        // `last_donor` still delivers datagrams normally.
+        let stable_rev = inet_port.lock().selections_rev;
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(inet_port.lock().selections_rev, stable_rev);
+        sender.send_to(b"still-live", donor31_addr).expect("send");
+        let live_deadline = Instant::now() + Duration::from_secs(2);
+        while inet_port.lock().stats.recv_cnt < 2 && Instant::now() < live_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(inet_port.lock().stats.recv_cnt, 2);
+
+        driver.close();
+        drop(last_donor);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fdopen_superseded_stream_donor_closes_idle_and_ignores_recycled_pipe_fd() {
+        let harness = Harness::new();
+        let (_, owner_pid, _) = harness.host.trap.dir.reserve_pid_on(0);
+        let port_word = harness
+            .host
+            .open(
+                InetProto::Tcp,
+                0,
+                owner_pid,
+                true,
+                dreamvm_core_actor::io_port_driver::PortConfig::default(),
+            )
+            .expect("open tcp_inet port");
+        let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
+        let driver = InetDriver(Arc::clone(&inet_port));
+
+        let (donor1, peer1) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("stream pair 1");
+        let (donor2, _peer2) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("stream pair 2");
+        let donor1_raw = donor1.as_raw_fd();
+
+        let make_tcp_local_fdopen = |raw: i32| {
+            let mut buf = Vec::with_capacity(10);
+            buf.push(5); // INET_AF_LOCAL
+            buf.push(1); // INET_TYPE_STREAM
+            buf.extend_from_slice(&raw.to_be_bytes());
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf
+        };
+
+        // Install `donor1` and arm `SEL_READ` (`{active, true}`), then supersede with `donor2`
+        // so DREAM's duplicate of `donor1` drops while `(donor1_raw, SEL_READ)` stays watched.
+        assert_eq!(
+            driver.control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &make_tcp_local_fdopen(donor1_raw),
+            ),
+            Ok(ok(&[]))
+        );
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::True;
+            d.sock_select(SEL_READ, true);
+        }
+        harness.host.reactor.wake();
+        std::thread::sleep(Duration::from_millis(20));
+
+        assert_eq!(
+            driver.control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &make_tcp_local_fdopen(donor2.as_raw_fd()),
+            ),
+            Ok(ok(&[]))
+        );
+        // Let the reactor process the `FDOPEN(donor2)` wakeup and settle back into `epoll_wait`.
+        std::thread::sleep(Duration::from_millis(25));
+
+        // 1. Drop `donor1` WITHOUT calling `reactor.wake()`! `peer1` must observe `EOF` (`Ok(0)`)
+        //    within 200ms while the reactor sleeps inside `epoll_wait`.
+        rustix::io::ioctl_fionbio(&peer1, true).expect("peer1 nonblock");
+        let mut eof_buf = [0u8; 16];
+        assert_eq!(
+            rustix::io::read(&peer1, &mut eof_buf),
+            Err(rustix::io::Errno::AGAIN)
+        );
+        drop(donor1);
+
+        let eof_deadline = Instant::now() + Duration::from_millis(200);
+        let saw_eof = loop {
+            match rustix::io::read(&peer1, &mut eof_buf) {
+                Ok(0) => break true,
+                Err(rustix::io::Errno::AGAIN) if Instant::now() < eof_deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                other => panic!("expected immediate EOF on peer1 without wake(), got {other:?}"),
+            }
+        };
+        assert!(saw_eof);
+
+        // 2. Immediately open pipes until a pipe descriptor reuses `donor1_raw`, ensure the
+        //    readable end sits at `donor1_raw` with queued bytes (`POLLIN`), then wake the
+        //    reactor on an unrelated event and verify zero bogus readiness on the port.
+        let mut pipes: Vec<(OwnedFd, OwnedFd)> = Vec::new();
+        let mut recycled: Option<(OwnedFd, OwnedFd)> = None;
+        for _ in 0..64 {
+            let (rx, tx) = rustix::pipe::pipe_with(
+                rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+            )
+            .expect("pipe");
+            if rx.as_raw_fd() == donor1_raw {
+                recycled = Some((rx, tx));
+                break;
+            }
+            if tx.as_raw_fd() == donor1_raw {
+                let tx_dup = rustix::io::fcntl_dupfd_cloexec(&tx, 0).expect("dup tx");
+                let mut target = tx;
+                rustix::io::dup2(&rx, &mut target).expect("dup2 rx onto donor1_raw");
+                drop(rx);
+                recycled = Some((target, tx_dup));
+                break;
+            }
+            pipes.push((rx, tx));
+        }
+        drop(pipes);
+        let (recycled_rx, recycled_tx) =
+            recycled.expect("pipe allocation must reuse closed donor1_raw ordinal");
+        assert_eq!(recycled_rx.as_raw_fd(), donor1_raw);
+        assert_eq!(rustix::io::write(&recycled_tx, b"recycled-pipe"), Ok(13));
+
+        // Unrelated reactor wakeup must NOT call `EPOLL_CTL_ADD` on `donor1_raw` or fire
+        // bogus TCP input/close events on `inet_port`.
+        harness.host.reactor.wake();
+        std::thread::sleep(Duration::from_millis(30));
+        {
+            let d = inet_port.lock();
+            assert_eq!(d.stats.recv_cnt, 0);
+            assert!(!d.close.close_sent);
+        }
+
+        // Changing interest on `donor1_raw` uses `EPOLL_CTL_MOD`, which fails with `ENOENT`
+        // on the recycled pipe's `struct file` and prunes `donor1_raw` instead of adding it.
+        {
+            let mut d = inet_port.lock();
+            if let Some(sel) = d.selections.iter_mut().find(|s| s.event == donor1_raw) {
+                sel.mode |= SEL_WRITE;
+                d.selections_rev = d.selections_rev.wrapping_add(1);
+            }
+        }
+        harness.host.reactor.wake();
+        let prune_deadline = Instant::now() + Duration::from_secs(2);
+        while inet_port
+            .lock()
+            .selections
+            .iter()
+            .any(|s| s.event == donor1_raw)
+            && Instant::now() < prune_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !inet_port
+                .lock()
+                .selections
+                .iter()
+                .any(|s| s.event == donor1_raw),
+            "EPOLL_CTL_MOD ENOENT on recycled pipe fd must prune stale donor watch"
+        );
+        assert_eq!(inet_port.lock().stats.recv_cnt, 0);
+
+        driver.close();
+        drop((recycled_rx, recycled_tx, donor2));
+    }
+
+    #[test]
+    fn state_open_after_fdopen_consumes_expired_accept_deadlines_without_spinning() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let dir = testing::LocalDir::new("fdopen-open-accept-deadline");
+        let listener = testing::bound_local(SocketType::STREAM, &dir.path("listen"));
+        rustix::io::ioctl_fionbio(&listener, true).expect("nonblock listener");
+        rustix::net::listen(&listener, 4).expect("listen");
+
+        let mut desc = Desc::new(InetProto::Tcp);
+        desc.socket = Some(Arc::new(listener));
+        desc.family = Some(Family::Local);
+        desc.state = STATE_LISTENING;
+
+        // Queue two finite-timeout accepts (`STATE_MULTI_ACCEPTING`).
+        assert_eq!(
+            desc.tcp_ctl(&mut cx, req::ACCEPT, &20u32.to_be_bytes())
+                .unwrap()[0],
+            REP_OK
+        );
+        cx.caller = RawWord::pid(11, 0);
+        assert_eq!(
+            desc.tcp_ctl(&mut cx, req::ACCEPT, &40u32.to_be_bytes())
+                .unwrap()[0],
+            REP_OK
+        );
+        assert_eq!(desc.state, STATE_MULTI_ACCEPTING);
+        assert_eq!(desc.accepts.len(), 2);
+        let first_dl = desc.accepts[0].deadline.expect("first accept deadline");
+        let second_dl = desc.accepts[1].deadline.expect("second accept deadline");
+
+        // Replace listener with an unconnected stream socket -> `STATE_OPEN`.
+        let replacement = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("unconnected stream");
+        let mut fdopen_data = Vec::with_capacity(10);
+        fdopen_data.push(5); // INET_AF_LOCAL
+        fdopen_data.push(1); // INET_TYPE_STREAM
+        fdopen_data.extend_from_slice(&replacement.as_raw_fd().to_be_bytes());
+        fdopen_data.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            desc.inet_ctl(&mut cx, req::FDOPEN, &fdopen_data),
+            Ok(ok(&[]))
+        );
+        assert_eq!(desc.state, STATE_OPEN);
+        assert_eq!(desc.accepts.len(), 2);
+        assert_eq!(desc.earliest_deadline(), Some(first_dl));
+
+        // Advancing past both deadlines in `STATE_OPEN` preserves both pending
+        // accept operations untouched while consuming their expired deadlines so
+        // `earliest_deadline()` becomes `None` (zero reactor busy-spin).
+        desc.on_event(&mut cx, &[], first_dl);
+        assert_eq!(desc.accepts.len(), 2);
+        assert!(desc.accepts[0].deadline.is_none());
+        assert_eq!(desc.earliest_deadline(), Some(second_dl));
+        assert!(harness.take_messages(&mut cx).is_empty());
+
+        desc.on_event(&mut cx, &[], second_dl);
+        assert_eq!(desc.state, STATE_OPEN);
+        assert_eq!(desc.accepts.len(), 2);
+        assert!(desc.accepts.iter().all(|op| op.deadline.is_none()));
+        assert!(
+            desc.earliest_deadline().is_none(),
+            "expired accept deadlines in STATE_OPEN must be consumed so the reactor does not spin"
+        );
+        assert!(harness.take_messages(&mut cx).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn occupy_fd_with_pipe(target_fd: i32) -> (OwnedFd, OwnedFd) {
+        let mut pipes: Vec<(OwnedFd, OwnedFd)> = Vec::new();
+        let mut recycled: Option<(OwnedFd, OwnedFd)> = None;
+        for _ in 0..64 {
+            let (rx, tx) = rustix::pipe::pipe_with(
+                rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+            )
+            .expect("pipe");
+            if rx.as_raw_fd() == target_fd {
+                recycled = Some((rx, tx));
+                break;
+            }
+            if tx.as_raw_fd() == target_fd {
+                let tx_dup = rustix::io::fcntl_dupfd_cloexec(&tx, 0).expect("dup tx");
+                let mut target = tx;
+                rustix::io::dup2(&rx, &mut target).expect("dup2 rx onto target_fd");
+                drop(rx);
+                recycled = Some((target, tx_dup));
+                break;
+            }
+            pipes.push((rx, tx));
+        }
+        drop(pipes);
+        let pair = recycled.expect("pipe allocation must reuse closed target_fd ordinal");
+        assert_eq!(pair.0.as_raw_fd(), target_fd);
+        pair
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fdopen_epoll_del_enoent_with_kept_dup_rebuilds_epfd_without_spinning() {
+        let harness = Harness::new();
+        let (_, owner_pid, _) = harness.host.trap.dir.reserve_pid_on(0);
+        let port_word = harness
+            .host
+            .open(
+                InetProto::Tcp,
+                0,
+                owner_pid,
+                true,
+                dreamvm_core_actor::io_port_driver::PortConfig::default(),
+            )
+            .expect("open tcp_inet port");
+        let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
+        let driver = InetDriver(Arc::clone(&inet_port));
+
+        let (donor, peer) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("stream pair");
+        let kept_dup =
+            rustix::io::fcntl_dupfd_cloexec(&donor, 0).expect("dup donor keeping file_A");
+        let donor_raw = donor.as_raw_fd();
+
+        let mut fdopen_buf = Vec::with_capacity(10);
+        fdopen_buf.push(5); // INET_AF_LOCAL
+        fdopen_buf.push(1); // INET_TYPE_STREAM
+        fdopen_buf.extend_from_slice(&donor_raw.to_be_bytes());
+        fdopen_buf.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            driver.control(CONTROL_MAGIC + req::FDOPEN, &fdopen_buf),
+            Ok(ok(&[]))
+        );
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::True;
+            d.sock_select(SEL_READ, true);
+        }
+        harness.host.reactor.wake();
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Close `donor` while `kept_dup` (and `d.socket`) keeps `file_A` open, occupy
+        // `donor_raw` with a `pipe()`, then deselect `(donor_raw, SEL_READ)` so
+        // `EPOLL_CTL_DEL` returns `ENOENT` and triggers an `epfd` rebuild.
+        drop(donor);
+        let (pipe_rx, pipe_tx) = occupy_fd_with_pipe(donor_raw);
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::Passive;
+            d.sock_select(SEL_READ, false);
+        }
+        harness.host.reactor.wake();
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Make `file_A` readable via `peer`; without `epfd` rebuild, `epoll_wait` would
+        // spin continuously on the orphaned `epitem` whose token was deleted.
+        assert_eq!(rustix::io::write(&peer, b"trigger-file-a"), Ok(14));
+        std::thread::sleep(Duration::from_millis(20));
+        let wakeups_before = harness
+            .host
+            .reactor
+            .poll_wakeups
+            .load(std::sync::atomic::Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(100));
+        let wakeups_after = harness
+            .host
+            .reactor
+            .poll_wakeups
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(
+            wakeups_after, wakeups_before,
+            "rebuilt inet reactor epfd must stay idle (0 spurious wakeups over 100ms)"
+        );
+
+        driver.close();
+        drop((pipe_rx, pipe_tx, kept_dup, peer));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fdopen_inode_check_rejects_recycled_pipe_before_first_add_and_between_deselect_and_rearm() {
+        let harness = Harness::new();
+        let (_, owner_pid, _) = harness.host.trap.dir.reserve_pid_on(0);
+        let port_word = harness
+            .host
+            .open(
+                InetProto::Tcp,
+                0,
+                owner_pid,
+                true,
+                dreamvm_core_actor::io_port_driver::PortConfig::default(),
+            )
+            .expect("open tcp_inet port");
+        let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
+        let driver = InetDriver(Arc::clone(&inet_port));
+
+        let make_tcp_local_fdopen = |raw: i32| {
+            let mut buf = Vec::with_capacity(10);
+            buf.push(5); // INET_AF_LOCAL
+            buf.push(1); // INET_TYPE_STREAM
+            buf.extend_from_slice(&raw.to_be_bytes());
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf
+        };
+
+        // Case A: close + `pipe()` reuse BEFORE first reactor `EPOLL_CTL_ADD`.
+        let (donor1, _peer1) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("pair 1");
+        let donor1_raw = donor1.as_raw_fd();
+        assert_eq!(
+            driver.control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &make_tcp_local_fdopen(donor1_raw),
+            ),
+            Ok(ok(&[]))
+        );
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Arm `SEL_READ` under the port lock, then close `donor1` and replace `donor1_raw`
+        // with a readable `pipe()` BEFORE waking the reactor for the first `EPOLL_CTL_ADD`.
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::True;
+            d.sock_select(SEL_READ, true);
+        }
+        drop(donor1);
+        let (p1_rx, p1_tx) = occupy_fd_with_pipe(donor1_raw);
+        assert_eq!(rustix::io::write(&p1_tx, b"pipe-before-first-add"), Ok(21));
+
+        harness.host.reactor.wake();
+        let dl1 = Instant::now() + Duration::from_secs(2);
+        while inet_port
+            .lock()
+            .selections
+            .iter()
+            .any(|s| s.event == donor1_raw)
+            && Instant::now() < dl1
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let d = inet_port.lock();
+            assert!(!d.selections.iter().any(|s| s.event == donor1_raw));
+            assert_eq!(d.stats.recv_cnt, 0);
+            assert!(!d.close.close_sent);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let w1_before = harness
+            .host
+            .reactor
+            .poll_wakeups
+            .load(std::sync::atomic::Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            harness
+                .host
+                .reactor
+                .poll_wakeups
+                .load(std::sync::atomic::Ordering::Acquire),
+            w1_before
+        );
+        drop((p1_rx, p1_tx));
+
+        // Case B: close + `pipe()` reuse BETWEEN deselection and rearming.
+        let (donor2, _peer2) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("pair 2");
+        let donor2_raw = donor2.as_raw_fd();
+        assert_eq!(
+            driver.control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &make_tcp_local_fdopen(donor2_raw),
+            ),
+            Ok(ok(&[]))
+        );
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::True;
+            d.sock_select(SEL_READ, true);
+        }
+        harness.host.reactor.wake();
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Deselect `donor2_raw` and let the reactor remove it from `epfd`.
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::Passive;
+            d.sock_select(SEL_READ, false);
+        }
+        harness.host.reactor.wake();
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Rearm `SEL_READ` while `donor2` is open, then close `donor2` and reuse
+        // `donor2_raw` for a readable `pipe()` BEFORE waking the reactor.
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::True;
+            d.sock_select(SEL_READ, true);
+        }
+        drop(donor2);
+        let (p2_rx, p2_tx) = occupy_fd_with_pipe(donor2_raw);
+        assert_eq!(rustix::io::write(&p2_tx, b"pipe-between-rearm"), Ok(18));
+
+        harness.host.reactor.wake();
+        let dl2 = Instant::now() + Duration::from_secs(2);
+        while inet_port
+            .lock()
+            .selections
+            .iter()
+            .any(|s| s.event == donor2_raw)
+            && Instant::now() < dl2
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let d = inet_port.lock();
+            assert!(!d.selections.iter().any(|s| s.event == donor2_raw));
+            assert_eq!(d.stats.recv_cnt, 0);
+            assert!(!d.close.close_sent);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let w2_before = harness
+            .host
+            .reactor
+            .poll_wakeups
+            .load(std::sync::atomic::Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            harness
+                .host
+                .reactor
+                .poll_wakeups
+                .load(std::sync::atomic::Ordering::Acquire),
+            w2_before
+        );
+
+        driver.close();
+        drop((p2_rx, p2_tx));
+    }
+
+    #[test]
+    fn fdopen_stale_epoch_fired_event_does_not_prune_or_trigger_reinstalled_selection() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (donor1, peer1) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("pair");
+        let donor_raw = donor1.as_raw_fd();
+        assert_eq!(rustix::io::write(&peer1, b"hello"), Ok(5));
+
+        let mut fdopen_buf = Vec::with_capacity(10);
+        fdopen_buf.push(5); // INET_AF_LOCAL
+        fdopen_buf.push(1); // INET_TYPE_STREAM
+        fdopen_buf.extend_from_slice(&donor_raw.to_be_bytes());
+        fdopen_buf.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut desc = Desc::new(InetProto::Tcp);
+        assert_eq!(
+            desc.inet_ctl(&mut cx, req::FDOPEN, &fdopen_buf),
+            Ok(ok(&[]))
+        );
+        desc.opts.active = opts::ActiveMode::True;
+        desc.sock_select(SEL_READ, true);
+        let old_epoch = desc.fd_epoch;
+
+        // Reinstall `donor_raw` via a second `FDOPEN`, advancing `fd_epoch`.
+        assert_eq!(
+            desc.inet_ctl(&mut cx, req::FDOPEN, &fdopen_buf),
+            Ok(ok(&[]))
+        );
+        let new_epoch = desc.fd_epoch;
+        assert_ne!(new_epoch, old_epoch);
+        assert_eq!(desc.selections.len(), 1);
+        assert_eq!(desc.selections[0].epoch, new_epoch);
+
+        // Neither a stale `nval` nor a stale `readable` event carrying `old_epoch`
+        // may prune or trigger the newly installed `(donor_raw, new_epoch)` selection.
+        let now = Instant::now();
+        desc.on_event(
+            &mut cx,
+            &[
+                Fired {
+                    event: donor_raw,
+                    epoch: old_epoch,
+                    readable: false,
+                    writable: false,
+                    nval: true,
+                },
+                Fired {
+                    event: donor_raw,
+                    epoch: old_epoch,
+                    readable: true,
+                    writable: false,
+                    nval: false,
+                },
+            ],
+            now,
+        );
+        assert_eq!(desc.selections.len(), 1);
+        assert_eq!(desc.selections[0].epoch, new_epoch);
+        assert_eq!(desc.stats.recv_cnt, 0);
+        assert!(harness.take_messages(&mut cx).is_empty());
+
+        // Matching `new_epoch` delivers normally.
+        desc.on_event(
+            &mut cx,
+            &[Fired {
+                event: donor_raw,
+                epoch: new_epoch,
+                readable: true,
+                writable: false,
+                nval: false,
+            }],
+            now,
+        );
+        assert_eq!(desc.stats.recv_cnt, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fdopen_continuously_readable_superseded_donor_disarms_after_nonprogress_without_spinning() {
+        let harness = Harness::new();
+        let (_, owner_pid, _) = harness.host.trap.dir.reserve_pid_on(0);
+        let port_word = harness
+            .host
+            .open(
+                InetProto::Tcp,
+                0,
+                owner_pid,
+                true,
+                dreamvm_core_actor::io_port_driver::PortConfig::default(),
+            )
+            .expect("open tcp_inet port");
+        let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
+        let driver = InetDriver(Arc::clone(&inet_port));
+
+        let (donor1, peer1) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("pair 1");
+        let (donor2, peer2) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("pair 2");
+
+        let make_tcp_local_fdopen = |raw: i32| {
+            let mut buf = Vec::with_capacity(10);
+            buf.push(5); // INET_AF_LOCAL
+            buf.push(1); // INET_TYPE_STREAM
+            buf.extend_from_slice(&raw.to_be_bytes());
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf
+        };
+
+        // Install `donor1` (`{active, true}`), then supersede with idle `donor2` (`{active, true}`)
+        // while `donor1` stays open with unread bytes queued on `peer1`.
+        assert_eq!(
+            driver.control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &make_tcp_local_fdopen(donor1.as_raw_fd()),
+            ),
+            Ok(ok(&[]))
+        );
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::True;
+            d.sock_select(SEL_READ, true);
+        }
+        assert_eq!(
+            driver.control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &make_tcp_local_fdopen(donor2.as_raw_fd()),
+            ),
+            Ok(ok(&[]))
+        );
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::True;
+            d.sock_select(SEL_READ, true);
+            assert_eq!(d.selections.len(), 2);
+        }
+        harness.host.reactor.wake();
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Queue unread bytes on superseded `donor1` while current `donor2` is idle (`EAGAIN`)
+        // and already watches `SEL_READ` directly: `donor1` wakes the port once, preserves
+        // `donor1`'s OTP `driver_select` entry intact in `d.selections`, and mutes `donor1`
+        // in `epfd` until the port is mutated so `epoll_wait` stays completely idle.
+        assert_eq!(rustix::io::write(&peer1, b"stays-unread"), Ok(12));
+        let mute_dl = Instant::now() + Duration::from_secs(2);
+        while inet_port.lock().mute_rev == 0 && Instant::now() < mute_dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let d = inet_port.lock();
+            assert_eq!(
+                d.selections.len(),
+                2,
+                "Desc.selections must preserve superseded driver_select entries across FDOPEN"
+            );
+            assert!(
+                d.selections
+                    .iter()
+                    .any(|s| s.event == donor1.as_raw_fd() && (s.mode & SEL_READ != 0))
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let w_before = harness
+            .host
+            .reactor
+            .poll_wakeups
+            .load(std::sync::atomic::Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            harness
+                .host
+                .reactor
+                .poll_wakeups
+                .load(std::sync::atomic::Ordering::Acquire),
+            w_before,
+            "superseded readable donor must not spin reactor when current socket is idle"
+        );
+
+        // Current `donor2` remains selected and delivers data normally when `peer2` writes.
+        assert_eq!(rustix::io::write(&peer2, b"for-donor2"), Ok(10));
+        let recv_dl = Instant::now() + Duration::from_secs(2);
+        while inet_port.lock().stats.recv_cnt == 0 && Instant::now() < recv_dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(inet_port.lock().stats.recv_cnt, 1);
+
+        // Switching `FDOPEN` back to `donor1` re-activates its preserved `SEL_READ`
+        // selection and delivers `"stays-unread"` immediately (matching `active_open_role`).
+        assert_eq!(
+            driver.control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &make_tcp_local_fdopen(donor1.as_raw_fd()),
+            ),
+            Ok(ok(&[]))
+        );
+        let switch_dl = Instant::now() + Duration::from_secs(2);
+        while inet_port.lock().stats.recv_cnt < 2 && Instant::now() < switch_dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(inet_port.lock().stats.recv_cnt, 2);
+
+        driver.close();
+        drop((donor1, peer1, donor2, peer2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inet_reactor_survives_emfile_poller_rebuild_and_recovers_once_fd_freed() {
+        if std::env::var_os("DREAMVM_EMFILE_ISOLATED").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                .arg("--exact")
+                .arg("port::inet::tests::inet_reactor_survives_emfile_poller_rebuild_and_recovers_once_fd_freed")
+                .arg("--nocapture")
+                .env("DREAMVM_EMFILE_ISOLATED", "1")
+                .output()
+                .expect("spawn isolated EMFILE subprocess");
+            assert!(
+                out.status.success(),
+                "isolated inet EMFILE test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let harness = Harness::new();
+        let (_, owner_pid, _) = harness.host.trap.dir.reserve_pid_on(0);
+        let port_word = harness
+            .host
+            .open(
+                InetProto::Tcp,
+                0,
+                owner_pid,
+                true,
+                dreamvm_core_actor::io_port_driver::PortConfig::default(),
+            )
+            .expect("open tcp_inet port");
+        let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
+        let driver = InetDriver(Arc::clone(&inet_port));
+
+        let (donor, peer) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("donor pair");
+        let kept_dup =
+            rustix::io::fcntl_dupfd_cloexec(&donor, 0).expect("dup donor keeping file_A");
+        let (live_donor, live_peer) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("live pair");
+        let donor_raw = donor.as_raw_fd();
+
+        let make_tcp_local_fdopen = |raw: i32| {
+            let mut buf = Vec::with_capacity(10);
+            buf.push(5); // INET_AF_LOCAL
+            buf.push(1); // INET_TYPE_STREAM
+            buf.extend_from_slice(&raw.to_be_bytes());
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf
+        };
+
+        assert_eq!(
+            driver.control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &make_tcp_local_fdopen(donor_raw)
+            ),
+            Ok(ok(&[]))
+        );
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::True;
+            d.sock_select(SEL_READ, true);
+        }
+        harness.host.reactor.wake();
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Drop `donor` (`d.socket` still keeps `file_A` open!), reuse `donor_raw` for a
+        // `pipe()`, and pre-install `live_donor` while descriptors are still available,
+        // keeping `donor_raw` in `selections` until `RLIMIT_NOFILE` is clamped.
+        drop(donor);
+        let (pipe_rx, pipe_tx) = occupy_fd_with_pipe(donor_raw);
+        assert_eq!(
+            driver.control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &make_tcp_local_fdopen(live_donor.as_raw_fd()),
+            ),
+            Ok(ok(&[]))
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(rustix::io::write(&peer, b"orphan-ready"), Ok(12));
+
+        // Clamp soft `RLIMIT_NOFILE` to `0` so `EpollPoller::new()` fails with `EMFILE`,
+        // then remove `(donor_raw)` from `selections` (`EPOLL_CTL_DEL` -> `ENOENT` -> rebuild).
+        let clamp = crate::net::raw_sockopt::ScopedSoftNofileClamp::zero().expect("clamp nofile");
+        {
+            let mut d = inet_port.lock();
+            d.selections.retain(|s| s.event != donor_raw);
+            d.selections_rev = d.selections_rev.wrapping_add(1);
+        }
+        harness.host.reactor.wake();
+        let w_start = harness
+            .host
+            .reactor
+            .poll_wakeups
+            .load(std::sync::atomic::Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(25));
+        let w_end = harness
+            .host
+            .reactor
+            .poll_wakeups
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert!(
+            w_end.saturating_sub(w_start) < 60,
+            "inet reactor orphan backoff must bound wakeups during EMFILE"
+        );
+
+        // Restore `RLIMIT_NOFILE` WITHOUT calling `reactor.wake()`: the reactor thread
+        // must remain alive, finish rebuilding `epfd` automatically, go idle, and serve
+        // `live_donor` readiness afterward.
+        drop(clamp);
+        std::thread::sleep(Duration::from_millis(35));
+        let w_idle = harness
+            .host
+            .reactor
+            .poll_wakeups
+            .load(std::sync::atomic::Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            harness
+                .host
+                .reactor
+                .poll_wakeups
+                .load(std::sync::atomic::Ordering::Acquire),
+            w_idle,
+            "inet reactor must finish epfd rebuild after EMFILE clears and stay idle"
+        );
+
+        {
+            let mut d = inet_port.lock();
+            d.opts.active = opts::ActiveMode::True;
+            d.sock_select(SEL_READ, true);
+        }
+        harness.host.reactor.wake();
+        assert_eq!(rustix::io::write(&live_peer, b"alive"), Ok(5));
+        let dl = Instant::now() + Duration::from_secs(2);
+        while inet_port.lock().stats.recv_cnt == 0 && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(inet_port.lock().stats.recv_cnt, 1);
+
+        driver.close();
+        drop((pipe_rx, pipe_tx, kept_dup, peer, live_donor, live_peer));
+    }
+
+    #[test]
+    fn port_close_after_open_and_fdopen_releases_original_and_duplicate_sockets_immediately() {
+        let harness = Harness::new();
+        let (_, owner_pid, _) = harness.host.trap.dir.reserve_pid_on(0);
+        let port_word = harness
+            .host
+            .open(
+                InetProto::Tcp,
+                0,
+                owner_pid,
+                true,
+                dreamvm_core_actor::io_port_driver::PortConfig::default(),
+            )
+            .expect("open tcp_inet port");
+        let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
+        let driver = InetDriver(Arc::clone(&inet_port));
+
+        // 1. `OPEN` + `BIND` on `127.0.0.1:0` allocates `F0`, which moves to
+        //    `Desc.original_socket` on the subsequent `FDOPEN`.
+        assert_eq!(
+            driver.control(CONTROL_MAGIC + req::OPEN, &[1, 1, 1]),
+            Ok(ok(&[]))
+        );
+        let bind_reply = driver
+            .control(CONTROL_MAGIC + req::BIND, &[1, 0, 0, 127, 0, 0, 1])
+            .expect("bind F0");
+        assert_eq!(bind_reply[0], REP_OK);
+        let orig_port = u16::from_be_bytes([bind_reply[1], bind_reply[2]]);
+        let orig_addr = std::net::SocketAddr::from(([127, 0, 0, 1], orig_port));
+
+        // 2. `FDOPEN` a connected stream donor `(donor, peer)`, plus a separate
+        //    `kept_donor` pair to confirm caller-owned descriptors are never closed.
+        let (donor, peer) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("donor pair");
+        rustix::io::ioctl_fionbio(&peer, true).expect("peer nonblock");
+        let mut fdopen_buf = Vec::with_capacity(10);
+        fdopen_buf.push(5); // INET_AF_LOCAL
+        fdopen_buf.push(1); // INET_TYPE_STREAM
+        fdopen_buf.extend_from_slice(&donor.as_raw_fd().to_be_bytes());
+        fdopen_buf.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            driver.control(CONTROL_MAGIC + req::FDOPEN, &fdopen_buf),
+            Ok(ok(&[]))
+        );
+
+        // Drop the caller's `donor` handle so ONLY DREAM's `FDOPEN` duplicate keeps
+        // `peer` open, and confirm both `orig_addr` and `peer` are still held open.
+        drop(donor);
+        assert!(
+            std::net::TcpListener::bind(orig_addr).is_err(),
+            "original_socket must still hold orig_addr before port close"
+        );
+        let mut eof_buf = [0u8; 8];
+        assert_eq!(
+            rustix::io::read(&peer, &mut eof_buf),
+            Err(rustix::io::Errno::AGAIN),
+            "FDOPEN duplicate must still keep peer connected before port close"
+        );
+
+        // 3. `driver.close()` (`erlang:port_close`) must synchronously drop both
+        //    `self.socket` (FDOPEN duplicate) and `self.original_socket` (`F0`)
+        //    before returning, with zero sleep or reactor refresh race.
+        driver.close();
+        let rebound = std::net::TcpListener::bind(orig_addr)
+            .expect("orig_addr must be immediately rebindable upon port close");
+        drop(rebound);
+        assert_eq!(
+            rustix::io::read(&peer, &mut eof_buf),
+            Ok(0),
+            "peer must observe immediate EOF upon port close"
+        );
     }
 }

@@ -100,7 +100,7 @@ impl RecvBuf {
         &self.bytes[self.start..self.filled]
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.filled - self.start
     }
 
@@ -695,6 +695,11 @@ impl Desc {
             && expired(op.deadline)
         {
             op.deadline = None;
+        }
+        for op in &mut self.accepts {
+            if expired(op.deadline) {
+                op.deadline = None;
+            }
         }
         if expired(self.send_deadline) {
             self.send_deadline = None;

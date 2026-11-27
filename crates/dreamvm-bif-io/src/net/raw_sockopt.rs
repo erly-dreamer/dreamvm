@@ -133,7 +133,12 @@ pub fn raw_setsockopt(fd: impl AsFd, level: i32, optname: i32, val: &[u8]) -> io
     raw_setsockopt_ordinal(fd.as_fd().as_raw_fd(), level, optname, val)
 }
 
-fn raw_setsockopt_ordinal(fd: i32, level: i32, optname: i32, val: &[u8]) -> io::Result<()> {
+pub(crate) fn raw_setsockopt_ordinal(
+    fd: i32,
+    level: i32,
+    optname: i32,
+    val: &[u8],
+) -> io::Result<()> {
     let length = libc::socklen_t::try_from(val.len())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: the kernel validates fd and copies only the initialized slice.
@@ -166,7 +171,7 @@ pub fn raw_getsockopt_into(
     raw_getsockopt_into_ordinal(fd.as_fd().as_raw_fd(), level, optname, buf)
 }
 
-fn raw_getsockopt_into_ordinal(
+pub(crate) fn raw_getsockopt_into_ordinal(
     fd: i32,
     level: i32,
     optname: i32,
@@ -820,4 +825,458 @@ pub(crate) fn duplicate_descriptor(fd: i32) -> io::Result<std::os::fd::OwnedFd> 
     // SAFETY: the successful fcntl installed `duplicate` for this process and
     // nothing else owns it.
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) })
+}
+
+/// Best-effort `O_NONBLOCK` enable on a caller-owned descriptor ordinal for
+/// `socket:open(FD, #{dup => false})` (`OTP` `essio_open_with_fd`). Closed or
+/// non-flag descriptors are left untouched without forming `OwnedFd` or
+/// `BorrowedFd`.
+pub(crate) fn set_nonblocking_best_effort_ordinal(fd: i32) {
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: `fcntl(F_GETFL)` and `fcntl(F_SETFL)` operate solely on the
+    // integer ordinal; the kernel validates `fd` at each call.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 && (flags & libc::O_NONBLOCK) == 0 {
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+}
+
+/// Bind a raw descriptor ordinal to `sa` without forming `BorrowedFd`.
+pub(crate) fn bind_ordinal(fd: i32, sa: &socket2::SockAddr) -> io::Result<()> {
+    // SAFETY: `sa` points to `sa.len()` initialized sockaddr bytes; the kernel
+    // validates `fd` and reads `sa` synchronously.
+    let ret = unsafe { libc::bind(fd, sa.as_ptr().cast(), sa.len()) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Mark a raw descriptor ordinal passive (`listen(2)`) without `BorrowedFd`.
+pub(crate) fn listen_ordinal(fd: i32, backlog: i32) -> io::Result<()> {
+    // SAFETY: the kernel validates `fd` and `backlog`.
+    let ret = unsafe { libc::listen(fd, backlog) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Accept a new client connection from a raw listener ordinal. Only the newly
+/// created child descriptor returned by the kernel is wrapped in `Socket`.
+pub(crate) fn accept_ordinal(fd: i32) -> io::Result<socket2::Socket> {
+    use std::os::fd::FromRawFd;
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    // SAFETY: null peer-address pointers request only the child descriptor;
+    // the kernel validates `fd`.
+    let accepted = unsafe {
+        libc::accept4(
+            fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        )
+    };
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    let accepted = unsafe {
+        let child = libc::accept(fd, std::ptr::null_mut(), std::ptr::null_mut());
+        if child >= 0 {
+            let _ = libc::fcntl(child, libc::F_SETFD, libc::FD_CLOEXEC);
+            set_nonblocking_best_effort_ordinal(child);
+        }
+        child
+    };
+    if accepted < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `accepted >= 0` was freshly allocated by `accept` for this
+    // process and has no other owner.
+    Ok(unsafe { socket2::Socket::from_raw_fd(accepted) })
+}
+
+/// Initiate a connection on a raw descriptor ordinal (`connect(2)`).
+pub(crate) fn connect_ordinal(fd: i32, sa: &socket2::SockAddr) -> io::Result<()> {
+    // SAFETY: `sa` points to `sa.len()` initialized sockaddr bytes; the kernel
+    // validates `fd`.
+    let ret = unsafe { libc::connect(fd, sa.as_ptr().cast(), sa.len()) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Read and clear `SO_ERROR` on a raw descriptor ordinal.
+pub(crate) fn take_error_ordinal(fd: i32) -> io::Result<Option<io::Error>> {
+    let err = raw_getsockopt_int_ordinal(fd, libc::SOL_SOCKET, libc::SO_ERROR)?;
+    if err == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(io::Error::from_raw_os_error(err)))
+    }
+}
+
+/// Send bytes on a raw descriptor ordinal (`send(2)` with `MSG_NOSIGNAL`).
+pub(crate) fn send_ordinal(fd: i32, buf: &[u8], flags: i32) -> io::Result<usize> {
+    // SAFETY: `buf` is an initialized slice of `buf.len()` bytes; the kernel
+    // validates `fd` and reads `buf` synchronously.
+    let n = unsafe {
+        libc::send(
+            fd,
+            buf.as_ptr().cast(),
+            buf.len(),
+            flags | libc::MSG_NOSIGNAL,
+        )
+    };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+/// Vectored send on a raw descriptor ordinal (`sendmsg(2)` with `MSG_NOSIGNAL`).
+pub(crate) fn send_vectored_ordinal(fd: i32, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
+    if slices.is_empty() {
+        return send_ordinal(fd, &[], 0);
+    }
+    // SAFETY: `IoSlice<'_>` is guaranteed ABI-compatible with `libc::iovec`,
+    // and zeroing initializes `msghdr` including platform padding.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = slices.as_ptr().cast_mut().cast();
+    #[allow(clippy::useless_conversion)]
+    let iovlen = slices
+        .len()
+        .try_into()
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    message.msg_iovlen = iovlen;
+    // SAFETY: `slices` and `message` remain live for this synchronous call;
+    // the kernel validates `fd` and retains no pointers.
+    let n = unsafe { libc::sendmsg(fd, &message, libc::MSG_NOSIGNAL) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+/// Send a datagram to `sa` on a raw descriptor ordinal (`sendto(2)`).
+pub(crate) fn sendto_ordinal(
+    fd: i32,
+    buf: &[u8],
+    sa: &socket2::SockAddr,
+    flags: i32,
+) -> io::Result<usize> {
+    // SAFETY: `buf` and `sa` are initialized for their respective lengths;
+    // the kernel validates `fd`.
+    let n = unsafe {
+        libc::sendto(
+            fd,
+            buf.as_ptr().cast(),
+            buf.len(),
+            flags | libc::MSG_NOSIGNAL,
+            sa.as_ptr().cast(),
+            sa.len(),
+        )
+    };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+/// Shut down read/write halves of a raw descriptor ordinal (`shutdown(2)`).
+pub(crate) fn shutdown_ordinal(fd: i32, how: std::net::Shutdown) -> io::Result<()> {
+    let how_c = match how {
+        std::net::Shutdown::Read => libc::SHUT_RD,
+        std::net::Shutdown::Write => libc::SHUT_WR,
+        std::net::Shutdown::Both => libc::SHUT_RDWR,
+    };
+    // SAFETY: the kernel validates `fd` and `how_c`.
+    let ret = unsafe { libc::shutdown(fd, how_c) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Read `getsockname(2)` on a raw descriptor ordinal into `socket2::SockAddr`.
+pub(crate) fn local_sockaddr_ordinal(fd: i32) -> io::Result<socket2::SockAddr> {
+    // SAFETY: `socket2` provides zeroed `sockaddr_storage` and capacity;
+    // `getsockname` validates `fd` and writes at most `*length` bytes.
+    unsafe {
+        socket2::SockAddr::try_init(|storage, length| {
+            if libc::getsockname(fd, storage.cast(), length) < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        })
+        .map(|(_, sa)| sa)
+    }
+}
+
+/// Read `getpeername(2)` on a raw descriptor ordinal into `socket2::SockAddr`.
+pub(crate) fn peer_sockaddr_ordinal(fd: i32) -> io::Result<socket2::SockAddr> {
+    // SAFETY: `socket2` provides zeroed `sockaddr_storage` and capacity;
+    // `getpeername` validates `fd` and writes at most `*length` bytes.
+    unsafe {
+        socket2::SockAddr::try_init(|storage, length| {
+            if libc::getpeername(fd, storage.cast(), length) < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        })
+        .map(|(_, sa)| sa)
+    }
+}
+
+/// Kernel `sendfile(2)` onto a raw socket descriptor ordinal without forming
+/// `BorrowedFd` over an unowned output descriptor.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn sendfile_ordinal(
+    out_fd: i32,
+    in_fd: i32,
+    offset: &mut u64,
+    count: usize,
+) -> io::Result<usize> {
+    let mut off =
+        libc::off_t::try_from(*offset).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: `off` is a valid initialized `off_t`; the kernel validates both
+    // descriptor ordinals and updates `off` before returning.
+    let ret = unsafe { libc::sendfile(out_fd, in_fd, &mut off, count) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if let Ok(next) = u64::try_from(off) {
+        *offset = next;
+    }
+    Ok(ret as usize)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn sendfile_ordinal(
+    _out_fd: i32,
+    _in_fd: i32,
+    _offset: &mut u64,
+    _count: usize,
+) -> io::Result<usize> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Return the `(st_dev, st_ino)` open-file-description identity of `fd` via
+/// `fstat(2)` without forming `BorrowedFd` over a caller-owned descriptor.
+#[cfg(unix)]
+pub(crate) fn fd_inode_identity(fd: i32) -> io::Result<(u64, u64)> {
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // SAFETY: zeroed `libc::stat` is valid output storage for `fstat(2)`, and
+    // the kernel validates `fd`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
+/// One readiness event returned by [`EpollPoller::wait`].
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EpollReadyEvent {
+    pub(crate) token: u64,
+    pub(crate) events: u32,
+}
+
+/// Owned Linux `epoll(7)` instance (`EPOLL_CLOEXEC`) that watches open file
+/// descriptions without holding an in-flight `poll(2)` `fdget` reference or
+/// attaching recycled descriptor integers on unrelated rebuilds.
+#[cfg(target_os = "linux")]
+pub(crate) struct EpollPoller {
+    epfd: std::os::fd::OwnedFd,
+    buf: Vec<libc::epoll_event>,
+}
+
+#[cfg(target_os = "linux")]
+impl EpollPoller {
+    pub(crate) fn new() -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: `epoll_create1(EPOLL_CLOEXEC)` takes only flags and returns a
+        // fresh owned descriptor on non-negative return.
+        let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            // SAFETY: `fd >= 0` was just created exclusively for this caller.
+            epfd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            buf: vec![libc::epoll_event { events: 0, u64: 0 }; 64],
+        })
+    }
+
+    pub(crate) fn add(&self, fd: i32, events: u32, token: u64) -> io::Result<()> {
+        if fd < 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        let mut ev = libc::epoll_event { events, u64: token };
+        // SAFETY: `self.epfd` is a valid epoll instance, `ev` is initialized for
+        // the synchronous `epoll_ctl` call, and the kernel validates `fd`.
+        let rc =
+            unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn modify(&self, fd: i32, events: u32, token: u64) -> io::Result<()> {
+        if fd < 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        let mut ev = libc::epoll_event { events, u64: token };
+        // SAFETY: `self.epfd` is a valid epoll instance, `ev` is initialized, and
+        // `EPOLL_CTL_MOD` checks that `fd`'s open file description is registered.
+        let rc =
+            unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_MOD, fd, &mut ev) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn delete(&self, fd: i32) -> io::Result<()> {
+        if fd < 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        let mut dummy = libc::epoll_event { events: 0, u64: 0 };
+        // SAFETY: `self.epfd` is valid and `dummy` is initialized.
+        let rc =
+            unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_DEL, fd, &mut dummy) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn wait(
+        &mut self,
+        out: &mut Vec<EpollReadyEvent>,
+        timeout_ms: libc::c_int,
+    ) -> io::Result<usize> {
+        out.clear();
+        if self.buf.is_empty() {
+            self.buf.resize(64, libc::epoll_event { events: 0, u64: 0 });
+        }
+        let max_events = libc::c_int::try_from(self.buf.len()).unwrap_or(64);
+        // SAFETY: `self.epfd` is valid and `self.buf` holds `max_events`
+        // writable `epoll_event` slots for the duration of `epoll_wait`.
+        let n = unsafe {
+            libc::epoll_wait(
+                self.epfd.as_raw_fd(),
+                self.buf.as_mut_ptr(),
+                max_events,
+                timeout_ms,
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let count = n as usize;
+        out.reserve(count);
+        for ev in &self.buf[..count] {
+            out.push(EpollReadyEvent {
+                token: ev.u64,
+                events: ev.events,
+            });
+        }
+        if count == self.buf.len() && self.buf.len() < 1024 {
+            self.buf
+                .resize(self.buf.len() * 2, libc::epoll_event { events: 0, u64: 0 });
+        }
+        Ok(count)
+    }
+}
+
+/// RAII guard for isolated subprocess tests that lowers soft `RLIMIT_NOFILE` to
+/// `0` so new descriptor allocations (`epoll_create1`) fail with real `EMFILE`
+/// while existing descriptors remain open, restoring `rlim_cur` on drop.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct ScopedSoftNofileClamp {
+    orig: libc::rlimit,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl ScopedSoftNofileClamp {
+    pub(crate) fn zero() -> io::Result<Self> {
+        // SAFETY: `orig` is valid writable storage for `getrlimit`.
+        let mut orig: libc::rlimit = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let clamped = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: orig.rlim_max,
+        };
+        // SAFETY: `clamped` lowers only `rlim_cur` while preserving `rlim_max`.
+        let set_rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &clamped) };
+        if set_rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { orig })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for ScopedSoftNofileClamp {
+    fn drop(&mut self) {
+        // SAFETY: restores the original `RLIMIT_NOFILE` captured in `zero()`.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.orig) };
+    }
+}
+
+/// Poll raw file descriptor ordinals (`poll(2)`) on non-Linux Unix targets
+/// without forming `BorrowedFd` over caller-owned descriptors.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn poll_ordinals(
+    fds: &mut [libc::pollfd],
+    timeout_ms: libc::c_int,
+) -> io::Result<usize> {
+    let nfds = libc::nfds_t::try_from(fds.len())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: `fds` is a valid mutable slice of `nfds` `pollfd` entries for the
+    // duration of this synchronous call; the kernel validates each ordinal and
+    // marks closed ordinals with `POLLNVAL`.
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
 }

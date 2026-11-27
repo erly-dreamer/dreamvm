@@ -1401,3 +1401,178 @@ fn direct_young_charlist_and_single_recvmsg_scratch_fast_paths() {
         assert_eq!(close_rx, RawWord::atom(ATOM_OK));
     });
 }
+
+#[test]
+fn core_inet_otp29_nodup_negative_fd_admission_parity() {
+    let otp = OtpInstallation::discover().expect("discover OTP installation");
+    otp.require_pinned_version().expect("pinned OTP");
+
+    // Live OTP 29.1.2 oracle: `socket:open(-1, #{dup => false, domain => inet, type => dgram})`
+    // succeeds, reports `{ok, -1}` from `socket:getopt(S, {otp, fd})`, fails socket
+    // syscalls and `nowait` operations immediately with `{error, ebadf}`, and closes with `ok`.
+    let otp_stdout = run_erl_eval(
+        &otp,
+        concat!(
+            "{ok, S} = socket:open(-1, #{dup => false, domain => inet, type => dgram}), ",
+            "OptFd = socket:getopt(S, {otp, fd}), ",
+            "SockName = socket:sockname(S), ",
+            "BindRes = socket:bind(S, #{family => inet, addr => loopback, port => 0}), ",
+            "RecvRes = socket:recvfrom(S, 0, [], nowait), ",
+            "CloseRes = socket:close(S), ",
+            "io:format(\"~0p|~0p|~0p|~0p|~0p~n\", [OptFd, SockName, BindRes, RecvRes, CloseRes]), ",
+            "halt()."
+        ),
+    );
+    assert_eq!(
+        otp_stdout.trim(),
+        "{ok,-1}|{error,ebadf}|{error,ebadf}|{error,ebadf}|ok"
+    );
+
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let reg = Arc::new(CoreSocketRegistry::new());
+    let mut owner = RegionOwner::with_capacity(2_048, 128);
+
+    with_core_socket_registry(Arc::clone(&reg), || {
+        let (open_fault, opened) = call_inet(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_socket",
+            "nif_open",
+            2,
+            |ctx| {
+                let pairs = [
+                    (
+                        RawWord::atom(atoms.intern("domain")),
+                        RawWord::atom(atoms.intern("inet")),
+                    ),
+                    (
+                        RawWord::atom(atoms.intern("dup")),
+                        RawWord::atom(atoms.intern("false")),
+                    ),
+                    (
+                        RawWord::atom(atoms.intern("type")),
+                        RawWord::atom(atoms.intern("dgram")),
+                    ),
+                ];
+                let opts = alloc_flatmap_pairs_raw(&mut ctx.heap, &pairs).unwrap();
+                vec![RawWord::small(-1), opts]
+            },
+        );
+        assert!(!open_fault);
+        assert_eq!(owner.young[opened.ptr_index() + 1], RawWord::atom(ATOM_OK));
+        let sock = owner.young[opened.ptr_index() + 2];
+
+        let (fd_fault, fd_opt) = call_inet(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_socket",
+            "getopt",
+            2,
+            |ctx| {
+                let spec = ctx
+                    .tuple2(
+                        ctx.brand_raw(RawWord::atom(atoms.intern("otp"))),
+                        ctx.brand_raw(RawWord::atom(atoms.intern("fd"))),
+                    )
+                    .raw();
+                vec![sock, spec]
+            },
+        );
+        assert!(!fd_fault);
+        assert_eq!(owner.young[fd_opt.ptr_index() + 1], RawWord::atom(ATOM_OK));
+        assert_eq!(owner.young[fd_opt.ptr_index() + 2], RawWord::small(-1));
+
+        let (sn_fault, sn_res) = call_inet(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_socket",
+            "nif_sockname",
+            1,
+            |_| vec![sock],
+        );
+        assert!(!sn_fault);
+        assert_eq!(
+            owner.young[sn_res.ptr_index() + 1],
+            RawWord::atom(atoms.intern("error"))
+        );
+        assert_eq!(
+            owner.young[sn_res.ptr_index() + 2],
+            RawWord::atom(atoms.intern("ebadf"))
+        );
+
+        let (bind_fault, bind_res) = call_inet(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_socket",
+            "nif_bind",
+            2,
+            |ctx| {
+                let ip = ctx.heap.alloc_tuple(&[
+                    RawWord::small(127),
+                    RawWord::small(0),
+                    RawWord::small(0),
+                    RawWord::small(1),
+                ]);
+                let pairs = [
+                    (RawWord::atom(atoms.intern("addr")), ip),
+                    (
+                        RawWord::atom(atoms.intern("family")),
+                        RawWord::atom(atoms.intern("inet")),
+                    ),
+                    (RawWord::atom(atoms.intern("port")), RawWord::small(0)),
+                ];
+                let sa = alloc_flatmap_pairs_raw(&mut ctx.heap, &pairs).unwrap();
+                vec![sock, sa]
+            },
+        );
+        assert!(!bind_fault);
+        assert_eq!(
+            owner.young[bind_res.ptr_index() + 1],
+            RawWord::atom(atoms.intern("error"))
+        );
+        assert_eq!(
+            owner.young[bind_res.ptr_index() + 2],
+            RawWord::atom(atoms.intern("ebadf"))
+        );
+
+        let (recv_fault, recv_res) = call_inet(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_socket",
+            "nif_recvfrom",
+            4,
+            |ctx| {
+                let sel_ref = alloc_test_local_ref(ctx, 404);
+                vec![sock, RawWord::small(0), RawWord::small(0), sel_ref]
+            },
+        );
+        assert!(!recv_fault);
+        assert_eq!(
+            owner.young[recv_res.ptr_index() + 1],
+            RawWord::atom(atoms.intern("error"))
+        );
+        assert_eq!(
+            owner.young[recv_res.ptr_index() + 2],
+            RawWord::atom(atoms.intern("ebadf"))
+        );
+
+        let (close_fault, close_res) = call_inet(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_socket",
+            "nif_close",
+            1,
+            |_| vec![sock],
+        );
+        assert!(!close_fault);
+        assert_eq!(close_res, RawWord::atom(ATOM_OK));
+        assert_eq!(reg.open_socket_count(), 0);
+    });
+}

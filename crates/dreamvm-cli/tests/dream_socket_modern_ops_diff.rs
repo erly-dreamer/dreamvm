@@ -267,7 +267,14 @@ fd_adoption() ->
     {ok, A} = socket:open(F, #{}),
     p("dup_gets_own_fd", fun() -> {ok, F2} = socket:getopt(A, otp, fd), F2 =/= F end),
     p("dup_shares_binding", fun() -> socket:sockname(A) =:= socket:sockname(S) end),
+    FdCountBeforeNodup = proc_fd_count(),
     {ok, B} = socket:open(F, #{dup => false}),
+    FdCountAfterNodup = proc_fd_count(),
+    p("nodup_zero_extra_fds",
+      fun() -> case {FdCountBeforeNodup, FdCountAfterNodup} of
+                   {N0, N1} when is_integer(N0), is_integer(N1) -> N1 - N0;
+                   _ -> unsupported
+               end end),
     p("nodup_reports_callers_fd", fun() -> {ok, F} =:= socket:getopt(B, otp, fd) end),
     p("nodup_meta", fun() -> {socket:getopt(B, socket, domain),
                              socket:getopt(B, socket, type),
@@ -282,8 +289,32 @@ fd_adoption() ->
     %% fd whose options name neither reports the missing option, not `ebadf`.
     p("adopt_negative_with_hints",
       fun() -> opened(socket:open(-1, #{domain => inet, type => stream})) end),
+    p("adopt_negative_nodup_with_hints",
+      fun() ->
+          case socket:open(-1, #{dup => false, domain => inet, type => dgram}) of
+              {ok, SNeg} ->
+                  OptFd = socket:getopt(SNeg, otp, fd),
+                  Ctype = maps:get(ctype, socket:info(SNeg)),
+                  SockName = socket:sockname(SNeg),
+                  CloseRes = socket:close(SNeg),
+                  {opened, OptFd, Ctype, SockName, CloseRes};
+              Other -> Other
+          end
+      end),
     p("adopt_unused_with_hints",
       fun() -> opened(socket:open(99999, #{domain => inet, type => stream})) end),
+    p("adopt_unused_nodup_with_hints",
+      fun() ->
+          case socket:open(99999, #{dup => false, domain => inet, type => stream}) of
+              {ok, SClosed} ->
+                  OptFd = socket:getopt(SClosed, otp, fd),
+                  Ctype = maps:get(ctype, socket:info(SClosed)),
+                  SockName = socket:sockname(SClosed),
+                  CloseRes = socket:close(SClosed),
+                  {opened, OptFd, Ctype, SockName, CloseRes};
+              Other -> Other
+          end
+      end),
     p("adopt_unused_no_hints", fun() -> opened(socket:open(99999, #{})) end),
     p("adopt_unused_type_only",
       fun() -> opened(socket:open(99999, #{type => stream})) end),
@@ -326,11 +357,56 @@ fd_adoption() ->
     p("adopted_dgram_roundtrip",
       fun() -> {ok, {_, <<"dg">>}} = socket:recvfrom(AU, 2, 2000), true end),
     p("adopted_dgram_type", fun() -> socket:getopt(AU, socket, type) end),
+    {ok, WU} = socket:open(UFD, #{dup => false}),
+    {ok, SenderU} = socket:open(inet, dgram, udp),
+    DestU = #{family => inet, addr => loopback, port => UPort},
+    p("nodup_steals_select_from_orig",
+      fun() ->
+          {select, IU1} = socket:recvfrom(U, 0, [], nowait),
+          {select, IW1} = socket:recvfrom(WU, 0, [], nowait),
+          ok = socket:sendto(SenderU, <<"s1">>, DestU),
+          Winners1 = collect_select_tags(U, IU1, WU, IW1),
+          {ok, {_, <<"s1">>}} = socket:recvfrom(WU, 0, [], 1000),
+          _ = socket:cancel(U, IU1),
+          Winners1
+      end),
+    p("orig_reclaims_select_from_nodup",
+      fun() ->
+          {select, IW2} = socket:recvfrom(WU, 0, [], nowait),
+          {select, IU2} = socket:recvfrom(U, 0, [], nowait),
+          ok = socket:sendto(SenderU, <<"s2">>, DestU),
+          Winners2 = collect_select_tags(U, IU2, WU, IW2),
+          {ok, {_, <<"s2">>}} = socket:recvfrom(U, 0, [], 1000),
+          _ = socket:cancel(WU, IW2),
+          Winners2
+      end),
+    socket:close(SenderU),
+    socket:close(WU),
     socket:close(AU), socket:close(U).
+
+collect_select_tags(Orig, {select_info, _, OrigH}, Wrap, {select_info, _, WrapH}) ->
+    collect_select_tags(Orig, OrigH, Wrap, WrapH, []).
+
+collect_select_tags(Orig, OrigH, Wrap, WrapH, Acc) ->
+    Timeout = case Acc of [] -> 1000; _ -> 30 end,
+    receive
+        {'$socket', Orig, select, OrigH} ->
+            collect_select_tags(Orig, OrigH, Wrap, WrapH, [orig | Acc]);
+        {'$socket', Wrap, select, WrapH} ->
+            collect_select_tags(Orig, OrigH, Wrap, WrapH, [wrap | Acc])
+    after Timeout ->
+        lists:reverse(Acc)
+    end.
 
 %% Collapse a successful open: the handle prints differently by design.
 opened({ok, S}) -> catch socket:close(S), opened;
 opened(Other) -> Other.
+
+proc_fd_count() ->
+    case file:list_dir("/proc/self/fd") of
+        {ok, Entries} -> length(Entries);
+        _ -> unsupported
+    end.
 
 %% ---- ioctl --------------------------------------------------------------
 ioctl_requests() ->
@@ -474,12 +550,12 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// 23 ioctl probes, 10 more from the get-request sweep, 12 capability probes,
-/// 27 fd-adoption probes, 23 vectored-send probes, 9 stream-message probes,
+/// 32 fd-adoption probes, 23 vectored-send probes, 9 stream-message probes,
 /// 12 IPv4-ancillary probes, 13 IPv6-toggle probes, and 6 timeout probes.
-const PROBE_LINES: usize = 23 + 10 + 12 + 27 + 23 + 9 + 12 + 13 + 6;
+const PROBE_LINES: usize = 23 + 10 + 12 + 32 + 23 + 9 + 12 + 13 + 6;
 
 /// The modern `socket` operation surface produces byte-identical results on
-/// DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`).
+/// DREAM (`dreamvm escript`) and OTP 29.1.2 (`escript`).
 #[test]
 fn dream_socket_modern_operations_match_otp() {
     let Some(otp_root) = otp_root() else {
@@ -491,7 +567,7 @@ fn dream_socket_modern_operations_match_otp() {
     assert_eq!(
         otp_lines.len(),
         PROBE_LINES,
-        "sanity: OTP 29.0.5 modern-operations driver emitted {} lines (want \
+        "sanity: OTP 29.1.2 modern-operations driver emitted {} lines (want \
          {PROBE_LINES}); the driver likely failed before completing -- \
          output:\n{}",
         otp_lines.len(),
@@ -501,7 +577,7 @@ fn dream_socket_modern_operations_match_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM's modern socket operation surface diverged from OTP 29.0.5"
+        "DREAM's modern socket operation surface diverged from OTP 29.1.2"
     );
 }
 
