@@ -5,6 +5,8 @@
 //! `LAYOUT_HASH` can only match when the evaluated value (not the authored
 //! spelling) reached the hash at its full declared width.
 
+#![allow(unexpected_cfgs)]
+
 use dreamvm_nif::{NifResource, resource};
 
 mod wide_repr {
@@ -218,6 +220,7 @@ mod boolean_guards {
     use super::*;
 
     #[resource]
+    #[allow(dead_code)]
     pub enum BoolGated {
         // `true` guard: the nested cfg applies, so the variant is disabled
         // while `switch` is off (edition-2024 boolean predicates).

@@ -15,19 +15,20 @@ use dreamvm_test::toolchain::output_bounded;
 const BOUND: Duration = Duration::from_secs(150);
 
 fn workspace_target_dir() -> PathBuf {
-    // The test binary lives under <target>/<profile>/deps, so reusing that
-    // target dir lets the child cargo check reuse the already-built facade.
+    // Walk upwards from the test binary to the ancestor marked `CACHEDIR.TAG`:
+    // that is the real Cargo target dir root, whatever build-dir layout the
+    // running Cargo uses.
     let exe = std::env::current_exe().expect("test binary path");
-    let deps = exe.parent().expect("deps dir");
-    let profile = deps.parent().expect("profile dir");
-    let target = profile.parent().expect("target dir");
-    if target.file_name().and_then(|name| name.to_str()) == Some("target") {
-        target.to_path_buf()
-    } else {
-        std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| target.to_path_buf())
+    let mut candidate = exe.as_path();
+    while let Some(parent) = candidate.parent() {
+        if parent.join("CACHEDIR.TAG").is_file() {
+            return parent.to_path_buf();
+        }
+        candidate = parent;
     }
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target"))
 }
 
 fn write_consumer(dir: &Path, dreamvm_path: &Path) {
@@ -42,9 +43,10 @@ version = "0.0.0"
 edition = "2024"
 
 # The facade under a Cargo alias and nothing else: no dreamvm-core-bif and
-# no inventory dependency in this consumer's graph.
+# no inventory dependency in this consumer's graph. beam-core is the
+# smallest feature set exposing the bif surface.
 [dependencies]
-facade_only = {{ package = "dreamvm", path = "{}" }}
+facade_only = {{ package = "dreamvm", path = "{}", default-features = false, features = ["beam-core"] }}
 "#,
             dreamvm_path.display()
         ),

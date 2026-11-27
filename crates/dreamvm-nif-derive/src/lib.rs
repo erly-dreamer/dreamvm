@@ -2106,8 +2106,7 @@ fn expand_beam_module(
             },
         );
 
-    let mut synthetic_names: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
+    let mut synthetic_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut items = Vec::new();
     let mut eval_items = Vec::new();
     let mut apply_items = Vec::new();
@@ -2235,7 +2234,8 @@ fn expand_beam_module(
                 syn::Pat::Ident(pat_ident)
                     if pat_ident.by_ref.is_none()
                         && pat_ident.subpat.is_none()
-                        && !reserved_names.contains(&pat_ident.ident.unraw().to_string().as_str())
+                        && !reserved_names
+                            .contains(&pat_ident.ident.unraw().to_string().as_str())
                         && !pat_ident.ident.unraw().to_string().starts_with("__arg_") =>
                 {
                     Some(pat_ident.ident.unraw().to_string())
@@ -2762,8 +2762,7 @@ mod tests {
             "the false-guarded variant stays gated on its inner predicate: {emitted}"
         );
         assert!(
-            normalized
-                .contains(r#"#[cfg(all(any(not(true),any(not(false),feature="switch"))))]{"#),
+            normalized.contains(r#"#[cfg(all(any(not(true),any(not(false),feature="switch"))))]{"#),
             "the nested boolean guard recurses: {emitted}"
         );
         assert!(normalized.contains(r#"str("Kept")"#), "got: {emitted}");

@@ -12,6 +12,7 @@ use dreamvm::prelude::*;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A minimal payload type for `ref`-binding import declarations.
 #[derive(Encode, Decode)]
 #[allow(dead_code)]
 pub struct Boom;
@@ -162,8 +163,7 @@ fn an_ordinary_parameter_name_survives_a_generated_ident_binding() {
 fn parameter_hygiene_routes_still_run() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     let node = vm.node().clone();
-    let length: i64 =
-        hygiene::length_blocking(&node, vec![3, 4, 5], TIMEOUT).expect("kept route");
+    let length: i64 = hygiene::length_blocking(&node, vec![3, 4, 5], TIMEOUT).expect("kept route");
     assert_eq!(length, 3);
     let _ = vm.stop_blocking();
 }
