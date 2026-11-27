@@ -8,8 +8,8 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 
 /// Target unified monorepo crate totals when `dreamvm` exposes all four profiles at L10.
 pub(crate) const TARGET_WORKSPACE_CRATES: usize = 48;
-pub(crate) const TARGET_PUBLISHABLE_CRATES: usize = 40;
-pub(crate) const TARGET_INTERNAL_CRATES: usize = 8;
+pub(crate) const TARGET_PUBLISHABLE_CRATES: usize = 41;
+pub(crate) const TARGET_INTERNAL_CRATES: usize = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DepSpec {

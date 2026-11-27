@@ -1678,6 +1678,7 @@ dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-jit",
  "dreamvm-core-word",
+ "dreamvm-embedded-bundles",
  "dreamvm-ets",
  "dreamvm-fiber",
  "dreamvm-nif",

@@ -56,18 +56,19 @@
 //! host.
 
 pub mod aot;
-pub mod archive;
+pub mod apps;
 pub mod companion_stubs;
 pub mod notices;
 pub mod shake;
 pub mod snapshot;
 pub mod spec_check;
+pub mod toolchain;
 pub use aot::{
     AotBuildError, AotBuildMode, AotBundleReport, AotObjectArtifact, build_bundle_aot_frozen_atoms,
     compile_bundle_aot_objects, emit_aot_build_rs, emit_aot_build_rs_with_frozen_atoms,
     emit_aot_modules_rs, emit_aot_modules_rs_with_frozen_atoms, parse_aot_target_triple,
 };
-pub use archive::*;
+pub use apps::{AppBuildError, ErlangApp, GleamApp, MixApp};
 pub use companion_stubs::{
     CompanionBuildError, CompanionExportSpec, CompanionModuleInput, is_spec_verified,
     pack_application_with_companions, stamp_spec_verified, synthesize_companion_beam,

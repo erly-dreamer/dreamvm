@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::marker::PhantomData;
-#[cfg(feature = "beam-core")]
+#[cfg(any(feature = "beam-core", feature = "config"))]
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -18,12 +18,14 @@ pub use crate::fiber_types::{
     FiberSendError, NodeDownReason, NodeInfo, NodeType, ProcessExit, RecvTimeout, ReplyTo,
     TrapSignalError, classify_delivery_slab,
 };
+#[cfg(feature = "beam-core")]
+use crate::runtime_bundle::RuntimeBundle;
 pub use dreamvm_core_actor::supervisor::{AutoShutdown, ChildType, Modules, RestartType};
 use dreamvm_core_actor::{ALIAS_REF_FLAG, DetachedTerm, SentTo, ServiceHomeObj, ServiceTurnStep};
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam-core")]
 use dreamvm_core_code::{
-    ApplicationBundle, CodePath, EmbeddedArchive, RuntimeBundle, beam_loader::load_beam_module,
+    ApplicationBundle, CodePath, EmbeddedArchive, beam_loader::load_beam_module,
 };
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, Processes};
 use dreamvm_core_heap::region::RegionOwner;
@@ -10026,8 +10028,8 @@ impl VmConfig {
     /// Attaches a packed [`RuntimeBundle`] (`feature = "beam-core"`).
     #[cfg(feature = "beam-core")]
     #[must_use]
-    pub fn runtime_bundle(mut self, bundle: RuntimeBundle) -> Self {
-        self.runtime_bundle = Some(bundle);
+    pub fn runtime_bundle(mut self, bundle: impl Into<RuntimeBundle>) -> Self {
+        self.runtime_bundle = Some(bundle.into());
         self
     }
 
@@ -10054,6 +10056,532 @@ impl VmConfig {
         self.embedded_archives.push(archive);
         self
     }
+
+    /// Build a [`VmConfig`] backed by the compiled-in embedded OTP runtime
+    /// archive (`feature = "embedded-otp"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::RuntimeBundle`] if the embedded OTP archive is
+    /// missing or fails validation.
+    #[cfg(feature = "embedded-otp")]
+    pub fn with_embedded_otp() -> Result<Self, ConfigError> {
+        let bundle = RuntimeBundle::embedded_otp(ApplicationBundle::empty())?;
+        Ok(Self::new().runtime_bundle(bundle))
+    }
+
+    /// Build a [`VmConfig`] backed by the compiled-in embedded OTP and Elixir
+    /// runtime archives (`feature = "embedded-elixir"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::RuntimeBundle`] if either embedded archive is
+    /// missing or fails validation.
+    #[cfg(feature = "embedded-elixir")]
+    pub fn with_embedded_elixir() -> Result<Self, ConfigError> {
+        let bundle = RuntimeBundle::embedded_elixir(ApplicationBundle::empty())?;
+        Ok(Self::new().runtime_bundle(bundle))
+    }
+
+    /// Build a [`VmConfig`] with an Erlang/OTP runtime resolved via the
+    /// deterministic ladder (`DREAMVM_OTP_ROOT` -> `[toolchain] otp_root` ->
+    /// compiled-in `embedded-otp` -> sanctioned `PATH` discovery).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidRuntimeRoot`] if an explicit root is
+    /// invalid, or [`ConfigError::MissingRuntimeRoot`] if no OTP runtime can be
+    /// found.
+    #[cfg(feature = "beam-std")]
+    pub fn with_otp() -> Result<Self, ConfigError> {
+        let (cfg_otp, _) = toolchain_roots_from_cwd();
+        attach_otp_runtime(Self::new(), cfg_otp.as_deref())
+    }
+
+    /// Build a [`VmConfig`] with Erlang/OTP and Elixir runtimes resolved via
+    /// the deterministic ladder (`DREAMVM_OTP_ROOT` / `DREAMVM_ELIXIR_ROOT` ->
+    /// `[toolchain]` -> compiled-in `embedded-elixir` -> sanctioned `PATH`
+    /// discovery).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidRuntimeRoot`] if an explicit root is
+    /// invalid, or [`ConfigError::MissingRuntimeRoot`] if OTP or Elixir cannot
+    /// be found.
+    #[cfg(feature = "beam-std")]
+    pub fn with_elixir() -> Result<Self, ConfigError> {
+        let (cfg_otp, cfg_elixir) = toolchain_roots_from_cwd();
+        attach_elixir_runtime(Self::new(), cfg_otp.as_deref(), cfg_elixir.as_deref())
+    }
+
+    /// Load `dreamvm.toml` for the current project (honoring CLI-propagated
+    /// `DREAMVM_CONFIG`, `DREAMVM_PROFILE`, `DREAMVM_PROJECT_LOCKED`, and
+    /// `DREAMVM_BEAM_LIB_DIRS`, or walking upward from the current working
+    /// directory to `.git`) and build a configured [`VmConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if no `dreamvm.toml` is found, configuration
+    /// parsing/validation fails, a required Cargo feature (`beam-core` /
+    /// `beam-std`) is disabled, or a required OTP/Elixir runtime root cannot be
+    /// resolved.
+    #[cfg(feature = "config")]
+    pub fn from_project() -> Result<Self, ConfigError> {
+        let cwd = std::env::current_dir().map_err(|source| {
+            ConfigError::ProjectConfig(crate::config::UnifiedConfigError::Io {
+                path: std::path::PathBuf::from("."),
+                source,
+            })
+        })?;
+        Self::from_project_dir(&cwd)
+    }
+
+    /// Like [`Self::from_project`], starting upward `dreamvm.toml` discovery
+    /// from `start_dir` (when `DREAMVM_CONFIG` is not set).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] on missing manifest, invalid configuration,
+    /// missing Cargo feature, or unresolved runtime roots.
+    #[cfg(feature = "config")]
+    pub fn from_project_dir(start_dir: &Path) -> Result<Self, ConfigError> {
+        use crate::config::unified::{
+            ProjectRuntime, SubcommandKind, UnifiedCliOverrides, UnifiedDreamToml,
+            UnifiedEnvOverrides, UnifiedResolveInputs, discover_project_root, resolve_unified,
+        };
+
+        let env = UnifiedEnvOverrides::from_process_env()?;
+        let locked = std::env::var("DREAMVM_PROJECT_LOCKED")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+        let cli = UnifiedCliOverrides {
+            locked,
+            ..UnifiedCliOverrides::default()
+        };
+
+        let (manifest_dir, base_file, local_file, runtime_file) =
+            if let Some(ref explicit_path) = env.config_path {
+                let raw = std::fs::read_to_string(explicit_path).map_err(|source| {
+                    crate::config::UnifiedConfigError::MissingExplicitConfig {
+                        path: explicit_path.clone(),
+                        source,
+                    }
+                })?;
+                let parsed = UnifiedDreamToml::parse(&raw)?;
+                let dir = explicit_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| start_dir.to_path_buf());
+                let is_canonical_manifest = explicit_path
+                    .file_name()
+                    .is_some_and(|n| n == "dreamvm.toml");
+                let local_file = if !locked && SubcommandKind::Run.allows_local_override() {
+                    let local_path = dir.join("dreamvm.local.toml");
+                    if local_path.is_file() {
+                        let local_raw = std::fs::read_to_string(&local_path).map_err(|source| {
+                            crate::config::UnifiedConfigError::Io {
+                                path: local_path,
+                                source,
+                            }
+                        })?;
+                        Some(UnifiedDreamToml::parse(&local_raw)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if is_canonical_manifest {
+                    (dir, Some(parsed), local_file, None)
+                } else {
+                    (dir, None, local_file, Some((explicit_path.clone(), parsed)))
+                }
+            } else {
+                let Some(root) = discover_project_root(start_dir)? else {
+                    return Err(ConfigError::ProjectNotFound {
+                        start_dir: start_dir.to_path_buf(),
+                    });
+                };
+                let raw = std::fs::read_to_string(&root.manifest_path).map_err(|source| {
+                    crate::config::UnifiedConfigError::Io {
+                        path: root.manifest_path.clone(),
+                        source,
+                    }
+                })?;
+                let base = UnifiedDreamToml::parse(&raw)?;
+                let local_file = if !locked && SubcommandKind::Run.allows_local_override() {
+                    let local_path = root.root_dir.join("dreamvm.local.toml");
+                    if local_path.is_file() {
+                        let local_raw = std::fs::read_to_string(&local_path).map_err(|source| {
+                            crate::config::UnifiedConfigError::Io {
+                                path: local_path,
+                                source,
+                            }
+                        })?;
+                        Some(UnifiedDreamToml::parse(&local_raw)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (root.root_dir, Some(base), local_file, None)
+            };
+
+        let resolved = resolve_unified(&UnifiedResolveInputs {
+            subcommand: SubcommandKind::Run,
+            cli,
+            env,
+            runtime_file,
+            local_file,
+            base_file,
+            host_target: None,
+        })?;
+        let eff = &resolved.effective;
+
+        let mut cfg = Self::new();
+        if let Some(scheds) = eff.schedulers {
+            cfg = cfg.schedulers(scheds);
+        }
+        if let Some(ref node) = eff.node_name {
+            cfg = cfg.node_name(node.clone());
+        }
+        cfg = cfg.drain_timeout(eff.shutdown_timeout.as_duration());
+        cfg = match eff.slice_reductions {
+            crate::config::SlicePolicyConfig::Preemptive(reds) => cfg.slice_reductions(reds),
+            crate::config::SlicePolicyConfig::Cooperative => cfg.cooperative_scheduling(),
+        };
+        cfg = cfg.process_limit(ProcessLimit::new(eff.max_processes as u64)?);
+        cfg = cfg.atom_limit(AtomLimit::new(eff.max_atoms as u64)?);
+
+        let resolve_rel = |p: &Path| -> std::path::PathBuf {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                manifest_dir.join(p)
+            }
+        };
+        let cfg_otp = eff.toolchain_otp_root.as_deref().map(resolve_rel);
+        let cfg_elixir = eff.toolchain_elixir_root.as_deref().map(resolve_rel);
+
+        match eff.runtime {
+            ProjectRuntime::None => {
+                cfg = cfg.native_only();
+            }
+            ProjectRuntime::Minimal => {
+                #[cfg(not(feature = "beam-core"))]
+                {
+                    let _ = (&cfg_otp, &cfg_elixir);
+                    return Err(ConfigError::MissingCargoFeature {
+                        runtime: "minimal",
+                        feature: "beam-core",
+                    });
+                }
+                #[cfg(feature = "beam-core")]
+                {
+                    let _ = (&cfg_otp, &cfg_elixir);
+                }
+            }
+            ProjectRuntime::Otp => {
+                #[cfg(not(feature = "beam-std"))]
+                {
+                    let _ = (&cfg_otp, &cfg_elixir);
+                    return Err(ConfigError::MissingCargoFeature {
+                        runtime: "otp",
+                        feature: "beam-std",
+                    });
+                }
+                #[cfg(feature = "beam-std")]
+                {
+                    cfg = attach_otp_runtime(cfg, cfg_otp.as_deref())?;
+                }
+            }
+            ProjectRuntime::Elixir => {
+                #[cfg(not(feature = "beam-std"))]
+                {
+                    let _ = (&cfg_otp, &cfg_elixir);
+                    return Err(ConfigError::MissingCargoFeature {
+                        runtime: "elixir",
+                        feature: "beam-std",
+                    });
+                }
+                #[cfg(feature = "beam-std")]
+                {
+                    cfg = attach_elixir_runtime(cfg, cfg_otp.as_deref(), cfg_elixir.as_deref())?;
+                }
+            }
+        }
+
+        #[cfg(feature = "beam-core")]
+        if eff.runtime != ProjectRuntime::None {
+            for cp in &eff.code_paths {
+                cfg = cfg.library_dir(resolve_rel(cp));
+            }
+            if let Some(lib_dirs) = std::env::var_os("DREAMVM_BEAM_LIB_DIRS") {
+                for dir in std::env::split_paths(&lib_dirs) {
+                    if !dir.as_os_str().is_empty() {
+                        cfg = cfg.library_dir(dir);
+                    }
+                }
+            }
+            if !eff.start_apps.is_empty() {
+                cfg = cfg.start_applications(eff.start_apps.iter().cloned());
+            }
+        }
+
+        Ok(cfg)
+    }
+}
+
+/// Errors returned while constructing a [`VmConfig`] from runtime discovery,
+/// embedded runtime bundles, or a `dreamvm.toml` project manifest.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// Required OTP or Elixir runtime root could not be resolved from env,
+    /// `dreamvm.toml`, embedded archives, or `PATH`.
+    #[error(
+        "missing {runtime} runtime root: run via `dreamvm run`, enable \
+         `features = [\"embedded-{runtime}\"]`, install Erlang/Elixir \
+         (`mise install`), or set {env_var}"
+    )]
+    MissingRuntimeRoot {
+        /// `"otp"` or `"elixir"`.
+        runtime: &'static str,
+        /// Primary environment variable (`"DREAMVM_OTP_ROOT"` or `"DREAMVM_ELIXIR_ROOT"`).
+        env_var: &'static str,
+    },
+    /// An explicitly configured OTP or Elixir root directory is invalid.
+    #[error(transparent)]
+    InvalidRuntimeRoot(#[from] crate::toolchain_discovery::DiscoveryError),
+    /// Failed to assemble a compiled-in embedded [`RuntimeBundle`].
+    #[cfg(feature = "beam-core")]
+    #[error("embedded runtime bundle error: {0}")]
+    RuntimeBundle(#[from] dreamvm_core_code::RuntimeBundleError),
+    /// No `dreamvm.toml` was found in `start_dir` or any parent directory up to `.git`.
+    #[cfg(feature = "config")]
+    #[error("no `dreamvm.toml` found in `{}` or any parent directory", start_dir.display())]
+    ProjectNotFound {
+        /// Starting directory for upward discovery.
+        start_dir: std::path::PathBuf,
+    },
+    /// Failed to load, parse, or validate `dreamvm.toml`.
+    #[cfg(feature = "config")]
+    #[error(transparent)]
+    ProjectConfig(#[from] crate::config::UnifiedConfigError),
+    /// Project manifest requested a runtime tier not compiled into this binary.
+    #[cfg(feature = "config")]
+    #[error(
+        "project requires `runtime = \"{runtime}\"` but this binary was built without the `{feature}` Cargo feature"
+    )]
+    MissingCargoFeature {
+        /// Configured `[project] runtime`.
+        runtime: &'static str,
+        /// Required Cargo feature name.
+        feature: &'static str,
+    },
+    /// Configured process or atom limit was outside OTP bounds.
+    #[error("invalid VM limit: {0}")]
+    Limit(#[from] LimitError),
+}
+
+#[cfg(feature = "beam-std")]
+fn toolchain_roots_from_cwd() -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    #[cfg(feature = "config")]
+    {
+        use crate::config::unified::{
+            SubcommandKind, UnifiedCliOverrides, UnifiedDreamToml, UnifiedEnvOverrides,
+            UnifiedResolveInputs, discover_project_root, resolve_unified,
+        };
+        let Ok(cwd) = std::env::current_dir() else {
+            return (None, None);
+        };
+        let Ok(Some(root)) = discover_project_root(&cwd) else {
+            return (None, None);
+        };
+        let Ok(raw) = std::fs::read_to_string(&root.manifest_path) else {
+            return (None, None);
+        };
+        let Ok(base) = UnifiedDreamToml::parse(&raw) else {
+            return (None, None);
+        };
+        let local_path = root.root_dir.join("dreamvm.local.toml");
+        let local = if local_path.is_file() {
+            std::fs::read_to_string(&local_path)
+                .ok()
+                .and_then(|s| UnifiedDreamToml::parse(&s).ok())
+        } else {
+            None
+        };
+        let Ok(resolved) = resolve_unified(&UnifiedResolveInputs {
+            subcommand: SubcommandKind::Run,
+            cli: UnifiedCliOverrides::default(),
+            env: UnifiedEnvOverrides::default(),
+            runtime_file: None,
+            local_file: local,
+            base_file: Some(base),
+            host_target: None,
+        }) else {
+            return (None, None);
+        };
+        let resolve_rel = |p: &Path| {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.root_dir.join(p)
+            }
+        };
+        (
+            resolved
+                .effective
+                .toolchain_otp_root
+                .as_deref()
+                .map(resolve_rel),
+            resolved
+                .effective
+                .toolchain_elixir_root
+                .as_deref()
+                .map(resolve_rel),
+        )
+    }
+    #[cfg(not(feature = "config"))]
+    {
+        (None, None)
+    }
+}
+
+#[cfg(feature = "beam-std")]
+enum ResolvedRuntimeSource {
+    OnDisk(std::path::PathBuf),
+    #[cfg(feature = "embedded-otp")]
+    Embedded(EmbeddedArchive),
+}
+
+#[cfg(feature = "beam-std")]
+fn resolve_otp_source(config_root: Option<&Path>) -> Result<ResolvedRuntimeSource, ConfigError> {
+    let env_root = std::env::var_os("DREAMVM_OTP_ROOT");
+    // Steps 1 & 2: explicit env -> [toolchain] otp_root
+    if let Some(root) =
+        crate::toolchain_discovery::discover_otp_root_with(env_root.as_deref(), config_root, None)?
+    {
+        return Ok(ResolvedRuntimeSource::OnDisk(root));
+    }
+    // Step 3: compiled-in embedded OTP archive
+    #[cfg(feature = "embedded-otp")]
+    if let Some(archive) = dreamvm_embedded_bundles::embedded_otp() {
+        return Ok(ResolvedRuntimeSource::Embedded(archive));
+    }
+    // Step 4: sanctioned PATH discovery
+    let path_var = std::env::var_os("PATH");
+    if let Some(root) =
+        crate::toolchain_discovery::discover_otp_root_with(None, None, path_var.as_deref())?
+    {
+        return Ok(ResolvedRuntimeSource::OnDisk(root));
+    }
+    // Step 5: typed error
+    Err(ConfigError::MissingRuntimeRoot {
+        runtime: "otp",
+        env_var: "DREAMVM_OTP_ROOT",
+    })
+}
+
+#[cfg(feature = "beam-std")]
+fn resolve_elixir_source(config_root: Option<&Path>) -> Result<ResolvedRuntimeSource, ConfigError> {
+    let env_root = std::env::var_os("DREAMVM_ELIXIR_ROOT");
+    // Steps 1 & 2: explicit env -> [toolchain] elixir_root
+    if let Some(root) = crate::toolchain_discovery::discover_elixir_root_with(
+        env_root.as_deref(),
+        config_root,
+        None,
+    )? {
+        return Ok(ResolvedRuntimeSource::OnDisk(root));
+    }
+    // Step 3: compiled-in embedded Elixir archive
+    #[cfg(feature = "embedded-elixir")]
+    if let Some(archive) = dreamvm_embedded_bundles::embedded_elixir() {
+        return Ok(ResolvedRuntimeSource::Embedded(archive));
+    }
+    // Step 4: sanctioned PATH discovery
+    let path_var = std::env::var_os("PATH");
+    if let Some(root) =
+        crate::toolchain_discovery::discover_elixir_root_with(None, None, path_var.as_deref())?
+    {
+        return Ok(ResolvedRuntimeSource::OnDisk(root));
+    }
+    // Step 5: typed error
+    Err(ConfigError::MissingRuntimeRoot {
+        runtime: "elixir",
+        env_var: "DREAMVM_ELIXIR_ROOT",
+    })
+}
+
+#[cfg(feature = "beam-std")]
+fn attach_otp_runtime(
+    mut cfg: VmConfig,
+    config_otp: Option<&Path>,
+) -> Result<VmConfig, ConfigError> {
+    match resolve_otp_source(config_otp)? {
+        ResolvedRuntimeSource::OnDisk(root) => {
+            cfg = cfg
+                .library_dir(root.join("lib"))
+                .start_applications(["kernel", "stdlib"]);
+        }
+        #[cfg(feature = "embedded-otp")]
+        ResolvedRuntimeSource::Embedded(archive) => {
+            let bundle = RuntimeBundle::from_archives(
+                dreamvm_core_code::RuntimeProfile::Otp,
+                Some(archive),
+                None,
+                ApplicationBundle::empty(),
+            )?;
+            cfg = cfg.runtime_bundle(bundle);
+        }
+    }
+    Ok(cfg)
+}
+
+#[cfg(feature = "beam-std")]
+fn attach_elixir_runtime(
+    mut cfg: VmConfig,
+    config_otp: Option<&Path>,
+    config_elixir: Option<&Path>,
+) -> Result<VmConfig, ConfigError> {
+    let otp = resolve_otp_source(config_otp)?;
+    let elixir = resolve_elixir_source(config_elixir)?;
+    match (otp, elixir) {
+        #[cfg(feature = "embedded-elixir")]
+        (ResolvedRuntimeSource::Embedded(otp_arc), ResolvedRuntimeSource::Embedded(ex_arc)) => {
+            let bundle = RuntimeBundle::from_archives(
+                dreamvm_core_code::RuntimeProfile::Elixir,
+                Some(otp_arc),
+                Some(ex_arc),
+                ApplicationBundle::empty(),
+            )?;
+            cfg = cfg.runtime_bundle(bundle);
+        }
+        (otp_src, elixir_src) => {
+            match otp_src {
+                ResolvedRuntimeSource::OnDisk(root) => {
+                    cfg = cfg.library_dir(root.join("lib"));
+                }
+                #[cfg(feature = "embedded-otp")]
+                ResolvedRuntimeSource::Embedded(arc) => {
+                    cfg = cfg.embedded_archive(arc);
+                }
+            }
+            match elixir_src {
+                ResolvedRuntimeSource::OnDisk(root) => {
+                    cfg = cfg.library_dir(root.join("lib"));
+                }
+                #[cfg(feature = "embedded-otp")]
+                ResolvedRuntimeSource::Embedded(arc) => {
+                    cfg = cfg.embedded_archive(arc);
+                }
+            }
+            cfg = cfg.start_applications(["kernel", "stdlib", "elixir"]);
+        }
+    }
+    Ok(cfg)
 }
 
 /// A live-process limit for [`VmConfig::process_limit`], checked like `erl +P`.

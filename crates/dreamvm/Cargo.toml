@@ -82,6 +82,8 @@ beam-std = [
     "logging",
     "dreamvm-host-runtime/beam-std",
 ]
+embedded-otp = ["beam-std", "dreamvm-host-runtime/embedded-otp"]
+embedded-elixir = ["embedded-otp", "dreamvm-host-runtime/embedded-elixir"]
 mobile-aot = [
     "actors",
     "beam-std",

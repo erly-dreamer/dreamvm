@@ -73,6 +73,8 @@ mod oneshot;
 mod process_effects;
 #[cfg(feature = "runtime-base")]
 pub mod raw_gen_server;
+#[cfg(feature = "beam-core")]
+pub mod runtime_bundle;
 #[cfg(feature = "runtime-base")]
 pub mod scheduler_topology;
 #[cfg(feature = "beam-core")]
@@ -89,6 +91,7 @@ mod snapshot_bifs;
 #[cfg(feature = "runtime-base")]
 mod support_modules;
 pub mod time;
+pub mod toolchain_discovery;
 
 #[cfg(feature = "runtime-base")]
 pub(crate) mod fiber_types {
@@ -127,7 +130,7 @@ pub use core_vm::{
 #[cfg(feature = "beam-core")]
 pub use dreamvm_core_code::{
     ApplicationBundle, ApplicationBundleError, CodePath, EmbeddedApplication, EmbeddedArchive,
-    EmbeddedFileType, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+    EmbeddedFileType, RuntimeArchiveError, RuntimeBundleError, RuntimeProfile,
 };
 #[doc(hidden)]
 #[cfg(feature = "beam-core")]
@@ -165,6 +168,8 @@ pub use native_children::{
     CompiledNativeChildRegistration, NativeChildAttachment, PrepareRegisteredServiceFn,
     VmNativeChildStart, VmNativeChildren, prepare_registered_service,
 };
+#[cfg(feature = "beam-core")]
+pub use runtime_bundle::RuntimeBundle;
 #[cfg(feature = "runtime-base")]
 pub use scheduler_topology::{MAX_SCHEDULERS, SchedulerTopology, SchedulerTopologyError};
 #[cfg(all(feature = "runtime-base", feature = "fiber"))]
@@ -175,8 +180,8 @@ pub use sdk::SignalStream;
 pub use sdk::{
     AsyncCall, AsyncCallStep, AsyncCtx, AsyncHandleCall, AtomInternError, AtomLimit, AutoShutdown,
     BeamEnvironment, BeamEnvironmentError, BirthMonitorReceipt, BoundedEvalError, CallCons,
-    CallError, Child, ChildType, DEFAULT_STACK_BYTES, DeferredCallReply, Delivery, Dest,
-    DispatchTypedCalls, DownObject, EntryBudget, EvalError, FiberApplyError, FiberCallError,
+    CallError, Child, ChildType, ConfigError, DEFAULT_STACK_BYTES, DeferredCallReply, Delivery,
+    Dest, DispatchTypedCalls, DownObject, EntryBudget, EvalError, FiberApplyError, FiberCallError,
     FiberSendError, HandleCall, HibernateAfter, IntoNodeDest, IntoServiceInit, IntoStopReason,
     IntrospectionError, LimitError, MemoryStats, Modules, MultiCallOutcome, NoMessage, Node,
     NodeDest, NodeDestError, NodeDownReason, NodeInfo, NodeType, OsSignal, PidScopeError,

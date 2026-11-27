@@ -499,7 +499,7 @@ pub mod embed {
     };
     pub use dreamvm_host_runtime::{
         AtomLimit, BeamBootError, BeamBootStage, BeamEnvironment, BeamEnvironmentError, BootError,
-        ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError,
+        ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError, ConfigError,
         DEFAULT_SLICE_REDUCTIONS, LimitError, MAX_SCHEDULERS, ProcessLimit, SchedulerTopology,
         SchedulerTopologyError, ShutdownError, ShutdownOutcome, SliceBudgetHandle, SlicePolicy,
         SlicePolicyError, Vm, VmConfig,

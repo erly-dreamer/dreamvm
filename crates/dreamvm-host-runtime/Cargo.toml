@@ -137,6 +137,16 @@ beam-std = [
     "json",
     "logging",
 ]
+# Opt-in compiled-in OTP / Elixir runtime archives (excluded from bare `actors`, `beam-core`, and `full` defaults).
+embedded-otp = [
+    "beam-std",
+    "dep:dreamvm-embedded-bundles",
+    "dreamvm-embedded-bundles/embedded-otp",
+]
+embedded-elixir = [
+    "embedded-otp",
+    "dreamvm-embedded-bundles/embedded-elixir",
+]
 mobile-aot = ["beam-std", "aot", "tls"]
 full = [
     "actors",
@@ -196,6 +206,7 @@ dreamvm-core-exec = { workspace = true, optional = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-jit = { path = "../dreamvm-core-jit", version = "0.1.0-dev", default-features = false, optional = true }
 dreamvm-core-word = { workspace = true }
+dreamvm-embedded-bundles = { workspace = true, default-features = false, optional = true }
 dreamvm-ets = { path = "../dreamvm-ets", version = "0.1.0-dev", optional = true }
 dreamvm-fiber = { path = "../dreamvm-fiber", version = "0.1.0-dev", optional = true }
 dreamvm-nif = { path = "../dreamvm-nif", version = "0.1.0-dev", optional = true }
