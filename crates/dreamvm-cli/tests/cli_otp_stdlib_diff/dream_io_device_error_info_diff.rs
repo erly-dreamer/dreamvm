@@ -7,7 +7,7 @@
 //! defines, and none of its calls could be compared: the seventh entry,
 //! `io:put_chars(a)`, killed DREAM's io server outright. `write_chars/3`
 //! handed the atom to `unicode:characters_to_binary(a, unicode, utf8)`, which
-//! raises; nothing caught it; the exception took down `dreamvm_user_io`'s
+//! raises; nothing caught it; the exception took down the io server's
 //! loop, then `user_sup`, then kernel's `user` child. Every later `io:*` call
 //! in the run then waited for a reply from a device that no longer existed.
 //!

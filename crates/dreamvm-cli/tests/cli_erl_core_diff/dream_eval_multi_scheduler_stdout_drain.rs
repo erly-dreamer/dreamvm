@@ -2,7 +2,7 @@
 //! scheduler count.
 //!
 //! A scripted run (`erl -noshell -eval '... halt(0)'`, `escript`) prints
-//! through the non-interactive `dreamvm_user_io` server (the `standard_io` group
+//! through OTP's `group` server registered as `user` (the `standard_io` group
 //! leader). The producer process sends an `{io_request, ...}` to the io-server
 //! and traps for the reply; the io-server writes the bytes to the OS stdout fd
 //! and replies. At `+S 1` (the historical default) the single boot pump runs

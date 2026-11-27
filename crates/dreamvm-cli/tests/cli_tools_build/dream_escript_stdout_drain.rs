@@ -1,7 +1,7 @@
 //! A `dreamvm escript` run must drain stdout before the VM exits at every
 //! scheduler count and through both `halt/1` and `init:stop/0`.
 //!
-//! A non-interactive escript writes through the `dreamvm_user_io` process that
+//! A non-interactive escript writes through the `group` process that
 //! owns `standard_io`. With multiple physical owners, shutdown must not
 //! overtake pending io-server work. The historical race preserved an initial
 //! prefix and lost trailing lines, so this test checks every numbered line

@@ -7,8 +7,9 @@
 //! `lib/stdlib/src/io.erl` converts `~ts` to a UTF-8 binary before the io
 //! server, and the latin1 io server applies the down-code.
 //!
-//! This guards the launcher choosing the interactive UTF-8 `user_drv` instead
-//! of the non-interactive latin1 `dreamvm_user_io` server. In that case `~ts`
+//! This guards the launcher keeping OTP's `-noshell` latin1 `standard_io`
+//! default (OTP's own `group` server over `user_drv`) instead of switching it
+//! to UTF-8 from the host locale. In that case `~ts`
 //! would print UTF-8 (`[233]` -> `c3 a9`) where C
 //! BEAM down-codes to latin1 (`e9`), and `[8364]` -> `e2 82 ac` where C BEAM
 //! emits the 8-byte escape `\x{20AC}`.
@@ -116,27 +117,12 @@ fn write_escript(body: &str) -> TempFile {
 /// latin1 byte, exactly like OTP's `escript` -- which writes `0xE9` for
 /// codepoint 233, NOT the UTF-8 `c3 a9`.
 ///
-/// `dreamvm erl -noshell` already down-codes correctly (the two tests above): it
-/// routes stdout through the non-interactive latin1 `dreamvm_user_io` server. But
-/// `dreamvm escript` boots OTP's *interactive* `user_drv` / `group` / `prim_tty`
-/// output stack instead -- the escript's `group_leader()` is a `proc_lib`-spawned
-/// `group` process whose writes reach `prim_tty:write_nif/2`. OTP's
-/// `prim_tty:init/1` computes `UnicodeMode` from the host locale (true under a
-/// `*.UTF-8` `LANG`), so the rendered codepoint 233 is UTF-8-encoded (`c3 a9`)
-/// before the syscall. C BEAM's `-noshell` escript does NOT bring that stack up:
-/// it uses the non-tty latin1 standard_io server, so it writes the single byte
-/// `0xE9`.
-///
-/// DREAM therefore routes `-noshell` escript output to the same latin1 server
-/// as `erl -noshell`. The synthetic `{user, ["dreamvm_user_io"]}` entry follows
-/// the operator's command-line flags. `user_sup:check_flags/3` is a
-/// last-match-wins fold and `-noshell` maps to `{user_drv, start, [#{
-/// initial_shell => noshell, ...}]}`; with the synthetic `user` entry coming
-/// last, `dreamvm_user_io` (the non-interactive latin1 `standard_io` server)
-/// wins the fold over the shell suppressor, so the `no_dot_erlang.boot` path
-/// registers the same latin1 server `erl -noshell` already used. The
-/// interactive shell (`InitArgs::interactive_shell`) still drops the synthetic
-/// entry, keeping the unicode `user_drv`/`prim_tty` REPL.
+/// Both `dreamvm erl -noshell` (the two tests above) and `dreamvm escript` run
+/// OTP's own `user_drv` / `group` / `prim_tty` stack as `user`, with DREAM's
+/// native `prim_tty` NIFs underneath. Under `-noshell` that `group` keeps the
+/// latin1 `standard_io` default, so a rendered codepoint 233 reaches
+/// `prim_tty:write_nif/2` as the single byte `0xE9`, not the UTF-8 `c3 a9` that
+/// a locale-derived unicode mode would produce.
 #[test]
 fn dream_escript_noshell_latin1_downcodes_like_otp() {
     let Some(otp_root) = support::otp_root() else {
@@ -358,9 +344,9 @@ fn dream_io_put_chars_3_not_exported_like_otp() {
 ///   the non-printable bytes as raw latin1: `<<"caf", 195, 169>>` form, with
 ///   195 and 169 as non-printable.
 ///
-/// The launcher must use the non-interactive latin1 `dreamvm_user_io` server.
-/// An interactive `user_drv` would detect a UTF-8 locale and emit `0xc3 0xa9`
-/// instead of the required latin1 byte `0xe9`.
+/// The `-noshell` `user` must keep OTP's latin1 `standard_io` default. A
+/// locale-derived unicode mode would emit `0xc3 0xa9` instead of the required
+/// latin1 byte `0xe9`.
 #[test]
 fn dream_escript_noshell_utf8_binary_downcodes_like_otp() {
     let Some(otp_root) = support::otp_root() else {

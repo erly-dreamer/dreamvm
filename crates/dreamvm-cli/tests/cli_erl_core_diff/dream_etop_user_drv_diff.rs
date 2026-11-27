@@ -9,20 +9,14 @@
 //!   - `{noshell, raw}`    on a non-tty -> `{error, enotsup}`
 //!   - `{noshell, cooked}` on a non-tty -> `ok`
 //!
-//! In non-interactive launch modes DREAM installs `dreamvm_user_io` as `user`
-//! instead of starting the full terminal stack. Without the responder,
-//! `whereis(user_drv)` was `undefined`, so `gen_statem:call(user_drv, ...)`
-//! exits `{noproc, ...}` and crashes callers of `shell:start_interactive/1`.
-//! `etop:start/1` probes
+//! Every CLI launch mode runs OTP's own `user_drv` / `group` / `prim_tty` stack
+//! as `user`, so `gen_statem:call(user_drv, ...)` resolves and the CLI answers
+//! exactly as OTP does. `etop:start/1` probes
 //! `shell:start_interactive({noshell, raw})` and expects `{error, _}` (not a
 //! crash) so it can fall back to its non-raw text report.
 //!
-//! DREAM now installs a minimal `user_drv`-shaped responder
-//! (`dreamvm_user_io:start_user_drv/0`, wired through `ensure_kernel_io/0` in
-//! the daemon's `register_kernel_io_processes`) that speaks the `gen_statem:call`
-//! wire protocol for `{start_shell, Args}` and replies with OTP's exact value
-//! for the no-TTY case. Interactive `dreamvm erl` and `dreamvm iex` use the full
-//! `user_drv`/`group`/`prim_tty` stack instead.
+//! (Embedded SDK VMs without a terminal use a minimal `user_drv`-shaped
+//! responder in `dreamvm_user_io` that mirrors these replies.)
 //!
 //! ## Why differential, not golden
 //!
@@ -161,13 +155,10 @@ fn start_interactive_noshell_raw_matches_otp() {
 /// call and `{error, already_started}` on the second, matching OTP 29's real
 /// `user_drv` non-tty behaviour.
 ///
-/// Root cause: DREAM's no-TTY `user_drv` responder
-/// (`dreamvm_user_io:handle_start_shell/2`) had no `undefined` clause for the
-/// `initial_shell` key. When `rebar3 shell` calls `shell:start_interactive/0`,
-/// which calls `user_drv:start_shell(#{})` (no `initial_shell` key), the map
-/// lookup returns `undefined`, which the responder's `_Other` catch-all
-/// answered with `{error, enotsup}`. OTP's real `user_drv` falls back to
-/// old-shell mode on a non-tty and answers `ok`.
+/// `rebar3 shell` calls `shell:start_interactive/0`, which calls
+/// `user_drv:start_shell(#{})` (no `initial_shell` key). On a non-tty OTP's
+/// `user_drv` falls back to old-shell mode and answers `ok`, not
+/// `{error, enotsup}`.
 #[test]
 fn start_interactive_zero_arity_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
@@ -222,8 +213,8 @@ fn start_interactive_zero_arity_matches_otp() {
     assert_eq!(
         dream, otp,
         "DREAM user_drv:start_shell(#{{}}) diverged from OTP:\n  dream={dream:?}\n  otp={otp:?}\n\
-         (first={{error,enotsup}} => dreamvm_user_io handle_start_shell _Other clause \
-         fires for undefined initial_shell instead of returning ok)"
+         (first={{error,enotsup}} => user_drv:start_shell(#{{}}) treated the missing \
+         initial_shell key as unsupported instead of returning ok)"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -280,7 +271,7 @@ fn init_send_does_not_raise_badarg() {
     assert_eq!(
         dream, otp,
         "DREAM init ! Msg raised badarg -- no `init` process registered:\n  dream={dream:?}\n  otp={otp:?}\n\
-         (badarg => dreamvm_user_io:ensure_kernel_io/0 did not start the init sink)"
+         (badarg => the boot did not register the `init` process)"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
