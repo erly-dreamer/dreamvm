@@ -3,10 +3,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 use std::thread;
+use std::time::Duration;
 
 use dreamvm_core_bif::{BifCtx, BifErr, BifVal, CoreBifEntry, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::bigint::{from_i128, to_i128_in_heap};
@@ -22,7 +22,41 @@ use dreamvm_ets::core_rehost::{
     CoreEtsOwnerTransfer, CoreEtsRegistry, TableType, bind_core_ets_registry,
     with_active_core_ets_registry,
 };
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+
+/// Wall deadline for one pinned-OTP differential child. Generous against a
+/// loaded sweep (a healthy leg boots `erl` and halts in well under a second)
+/// while staying below nextest's 180s runner cap, so a wedge reports the
+/// child's own transcript instead of "test timed out".
+const OTP_LEG_WALL: Duration = Duration::from_secs(60);
+
+/// Parses the tagged `key=value` transcript an OTP leg printed on stdout.
+/// Every non-empty line must carry a `key=value` field, labels must be
+/// unique, and the transcript must contain exactly `expected_fields`
+/// entries: the fields are indexed by name below, so stray noise lines or
+/// an unexpected extra field must fail loudly rather than slip past.
+fn parse_otp_transcript(
+    stdout: &str,
+    expected_fields: usize,
+) -> std::collections::BTreeMap<&str, &str> {
+    let mut vals = std::collections::BTreeMap::new();
+    for line in stdout.lines().filter(|l| !l.is_empty()) {
+        let Some((k, v)) = line.split_once('=') else {
+            panic!("transcript line without '=': {line:?}");
+        };
+        assert!(
+            vals.insert(k, v).is_none(),
+            "duplicate transcript label {k:?}"
+        );
+    }
+    assert_eq!(
+        vals.len(),
+        expected_fields,
+        "unexpected transcript field set: {:?}",
+        vals.keys().collect::<Vec<_>>()
+    );
+    vals
+}
 
 static TEST_MEM_RWLOCK: RwLock<()> = RwLock::new(());
 
@@ -252,6 +286,10 @@ fn access_modes_enforce_public_protected_private() {
     let mut vm = TestVm::new();
     let owner = pid(10);
     let other = pid(20);
+    // A distinct live recipient so the nonowner give_away rejection below
+    // exercises the ownership check, not recipient eligibility (which the
+    // heir test covers separately with a self-recipient).
+    let recipient = pid(30);
 
     let t_pub = vm
         .call(owner, "new", 2, |h, a| {
@@ -293,7 +331,7 @@ fn access_modes_enforce_public_protected_private() {
     assert_eq!(
         vm.call(other, "give_away", 3, |_, _| vec![
             t_pub,
-            other,
+            recipient,
             RawWord::small(9)
         ]),
         Err(BifErr::BadArg)
@@ -1100,25 +1138,28 @@ fn otp29_differential_oracle_matches_core_rehost() {
         halt(0).
     "#;
 
-    let mut child = Command::new(&erl)
-        .args(["-noshell", "-eval", erl_script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn erl");
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&[]);
-    }
-    let out = child.wait_with_output().expect("wait erl");
+    let out = output_bounded(
+        Command::new(&erl)
+            .args([
+                "-noshell",
+                "-env",
+                "ERL_CRASH_DUMP",
+                "/dev/null",
+                "-eval",
+                erl_script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        OTP_LEG_WALL,
+    );
     assert!(
         out.status.success(),
         "erl failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let otp_vals: std::collections::BTreeMap<&str, &str> =
-        stdout.lines().filter_map(|l| l.split_once('=')).collect();
+    let otp_vals = parse_otp_transcript(&stdout, 12);
 
     // Now run the exact equivalent sequence against CoreEtsRegistry.
     let mut vm = TestVm::new();
@@ -1353,28 +1394,28 @@ fn carbon_remediation_otp29_edge_cases_and_stdlib_internal_bifs() {
         halt(0).
     "#;
 
-    let out = Command::new(&erl)
-        .args([
-            "-noshell",
-            "-env",
-            "ERL_CRASH_DUMP",
-            "/dev/null",
-            "-eval",
-            erl_script,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run erl");
+    let out = output_bounded(
+        Command::new(&erl)
+            .args([
+                "-noshell",
+                "-env",
+                "ERL_CRASH_DUMP",
+                "/dev/null",
+                "-eval",
+                erl_script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        OTP_LEG_WALL,
+    );
     assert!(
         out.status.success(),
         "erl failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let otp_vals: std::collections::BTreeMap<&str, &str> =
-        stdout.lines().filter_map(|l| l.split_once('=')).collect();
+    let otp_vals = parse_otp_transcript(&stdout, 24);
 
     let mut vm = TestVm::new();
     let p = pid(1);
@@ -1618,10 +1659,22 @@ fn carbon_remediation_otp29_edge_cases_and_stdlib_internal_bifs() {
         .unwrap();
     // Reentrant callback check: query registry inside heir_is_live without deadlocking!
     let ets_ref = Arc::clone(&vm.ets);
+    // Record each heir probe so the assertion below can prove the transfer
+    // decision actually consulted this callback -- silent transfer with a
+    // callback that was never called proves nothing about heir selection.
+    // The callback is synchronous, so a plain local Vec borrowed by it
+    // suffices.
+    let mut heir_probes = Vec::new();
     let silent_batch = vm.ets.handle_owner_exit(p_child, |hp| {
         let _ = ets_ref.table_count();
+        heir_probes.push(hp);
         hp == p_heir
     });
+    assert_eq!(
+        heir_probes,
+        vec![p_heir],
+        "owner-exit must consult the heir callback exactly once, with the eligible heir"
+    );
     assert_eq!(
         silent_batch.transfers.len(),
         0,
@@ -2052,7 +2105,20 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                 .into_result()
                 .expect("lookup in A")
                 .raw();
-                assert!(!got_a.is_nil());
+                // The compatibility lookup must return exactly the inserted
+                // row -- a mere non-nil result could not distinguish a wrong
+                // table's payload or a stale entry.
+                let rows = collect_list(&env_a.ctx.heap, got_a);
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "lookup in A must return exactly one row, got {rows:?}"
+                );
+                assert_eq!(
+                    tuple_elems(&env_a.ctx.heap, rows[0]),
+                    vec![RawWord::small(1), RawWord::small(111)],
+                    "lookup in A must return the inserted row's key and value"
+                );
 
                 // Verify lazy host_hooks still fires on give_away/3.
                 (compat_give_away.func)(
@@ -2104,7 +2170,11 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
 
         // Rebind a fresh VM C onto stub_a's exact address: epoch bump must invalidate stale TLS!
         let reg_c = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
-        let _guard_c = bind_core_ets_registry(&stub_a, Arc::clone(&reg_c));
+        // Hold only a `Weak` view of VM C's registry: after the worker drops
+        // C's binding guard and its own Arc below, an upgrade must fail. That
+        // directly disproves a strong one-slot registry cache in the TLS.
+        let weak_c = Arc::downgrade(&reg_c);
+        let guard_c = bind_core_ets_registry(&stub_a, Arc::clone(&reg_c));
         region
             .with_bif_ctx(|ctx| {
                 let mut env_c = CoreBifEnv::with_defaults(ctx, owner, &atoms, &stub_a);
@@ -2129,17 +2199,26 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                 );
             })
             .unwrap();
-        // Now drop `reg_a`; TLS `Weak` entries must not retain its ETS bytes.
+        // Now drop `reg_a`. Observe the allocation category INSIDE the worker,
+        // while this thread's TLS cache slots and the owning heap are still
+        // live: that is what proves the cache entries are weak ownership and
+        // not references the thread only sheds at teardown, which the post-
+        // join reading could not distinguish.
         drop(reg_a);
+        assert_eq!(
+            Ets::live_bytes(),
+            base_ets,
+            "lazy TLS Weak cache must not retain ETS bytes while the worker's TLS is still live"
+        );
+        drop(guard_c);
+        drop(reg_c);
+        assert!(
+            weak_c.upgrade().is_none(),
+            "TLS must not hold a strong reference to the bound registry"
+        );
     })
     .join()
     .expect("worker thread");
-
-    assert_eq!(
-        Ets::live_bytes(),
-        base_ets,
-        "lazy TLS Weak cache must not leak ETS bytes after VMs drop"
-    );
 }
 
 #[test]
@@ -2173,28 +2252,28 @@ fn catree_concurrent_ordered_set_and_fast_match_spec_differential_otp29() {
         halt(0).
     "#;
 
-    let out = Command::new(&erl)
-        .args([
-            "-noshell",
-            "-env",
-            "ERL_CRASH_DUMP",
-            "/dev/null",
-            "-eval",
-            erl_script,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run erl");
+    let out = output_bounded(
+        Command::new(&erl)
+            .args([
+                "-noshell",
+                "-env",
+                "ERL_CRASH_DUMP",
+                "/dev/null",
+                "-eval",
+                erl_script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        OTP_LEG_WALL,
+    );
     assert!(
         out.status.success(),
         "erl failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let otp_vals: std::collections::BTreeMap<&str, &str> =
-        stdout.lines().filter_map(|l| l.split_once('=')).collect();
+    let otp_vals = parse_otp_transcript(&stdout, 6);
 
     {
         let mut vm = TestVm::new_unlocked();
@@ -2211,7 +2290,11 @@ fn catree_concurrent_ordered_set_and_fast_match_spec_differential_otp29() {
             })
             .unwrap();
 
-        // Populate across 4 worker threads concurrently to trigger CATree contention splits/joins.
+        // Populate across 4 worker threads concurrently, then check ordered_set
+        // content and match-spec results after the writers join. Split and join
+        // transitions themselves are witnessed deterministically by
+        // `catree_cross_base_cursor_honors_pivot_after_join` in
+        // `dreamvm-core-heap/src/ets_full.rs`.
         let table = vm
             .region
             .with_bif_ctx(|ctx| vm.ets.resolve_table(&ctx.heap, t).unwrap())
@@ -2342,7 +2425,14 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
     let erl_script = r#"
         T = ets:new(cat_oob, [ordered_set, public, {write_concurrency, true}]),
         ets:insert(T, {1, {10, 20}}),
-        Oob = (catch ets:update_counter(T, 1, {4, 1})),
+        %% try/of cannot be spoofed by a thrown {'EXIT', {badarg, _}} (a throw
+        %% is not an error and escapes to crash the leg), and an ordinary
+        %% return lands in the of-branch and fails this match.
+        Oob = (try ets:update_counter(T, 1, {4, 1}) of
+                  V -> {unexpected_return, V}
+              catch error:badarg -> badarg
+              end),
+        badarg = Oob,
         AfterOob = ets:lookup(T, 1),
         ets:delete(T),
 
@@ -2368,7 +2458,7 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
         ets:delete(M),
 
         io:format("oob_badarg=~p~nafter_oob=~0p~nsel_stale=~0p~nsel_sparse=~0p~nsel_whole=~0p~nsel_binsz=~0p~nin_dup=~0p~n", [
-            is_tuple(Oob) andalso element(1, Oob) =:= 'EXIT',
+            Oob,
             AfterOob,
             SelStale,
             SelSparse,
@@ -2379,28 +2469,28 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
         halt(0).
     "#;
 
-    let out = Command::new(&erl)
-        .args([
-            "-noshell",
-            "-env",
-            "ERL_CRASH_DUMP",
-            "/dev/null",
-            "-eval",
-            erl_script,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run erl");
+    let out = output_bounded(
+        Command::new(&erl)
+            .args([
+                "-noshell",
+                "-env",
+                "ERL_CRASH_DUMP",
+                "/dev/null",
+                "-eval",
+                erl_script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        OTP_LEG_WALL,
+    );
     assert!(
         out.status.success(),
         "erl failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let otp_vals: std::collections::BTreeMap<&str, &str> =
-        stdout.lines().filter_map(|l| l.split_once('=')).collect();
+    let otp_vals = parse_otp_transcript(&stdout, 7);
 
     {
         let mut vm = TestVm::new_unlocked();
@@ -2426,11 +2516,12 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
             let op = h.alloc_tuple2(RawWord::small(4), RawWord::small(1));
             vec![t, RawWord::small(1), op]
         });
-        assert!(
-            oob_res.is_err(),
-            "out-of-bounds update_counter on OrderedCatree must fail"
+        assert_eq!(
+            oob_res,
+            Err(BifErr::BadArg),
+            "out-of-bounds update_counter on OrderedCatree must fail with badarg"
         );
-        assert_eq!(otp_vals["oob_badarg"], "true");
+        assert_eq!(otp_vals["oob_badarg"], "badarg");
         let after_oob = vm
             .call(owner, "lookup", 2, |_, _| vec![t, RawWord::small(1)])
             .unwrap();
@@ -2504,7 +2595,7 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
                 vec![s, list(h, &[c1])]
             })
             .unwrap();
-        let bin_len = vm
+        let bin_word = vm
             .region
             .with_heap_mut(|h| {
                 let rows = collect_list(h, sel_whole_bin);
@@ -2512,11 +2603,27 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
                 let elems = tuple_elems(h, rows[0]);
                 assert_eq!(elems.len(), 3);
                 assert_eq!(elems[2].ptr_space(), dreamvm_core_word::SPACE_YOUNG);
-                let bin_tail = h.object_tail(elems[2], TAG_BOXED).expect("refc bin");
-                RawWord::header_payload(bin_tail[0].0)
+                elems[2]
             })
             .unwrap()
             .0;
+        // One typed read scope decides both claims about the row's third
+        // element -- its logical byte size and its exact contents -- so a
+        // different boxed subtag or a same-length payload cannot satisfy it.
+        let bin_len = vm
+            .region
+            .with_turn_read(bin_word, |read, root| {
+                let view = dreamvm_core_heap::binary::read_binary(read, root)
+                    .expect("row 3 element is a whole-byte binary");
+                assert_eq!(
+                    view.as_slice(),
+                    [b'x'; 80].as_slice(),
+                    "binary must hold the inserted 80 'x' bytes"
+                );
+                view.as_slice().len()
+            })
+            .expect("read scope over the returned binary");
+        assert_eq!(bin_len, 80);
         assert_eq!(bin_len.to_string(), otp_vals["sel_binsz"]);
         vm.call(owner, "delete", 1, |_, _| vec![s]).unwrap();
 
@@ -2673,6 +2780,17 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
         assert_eq!(vm.decode(got_summary), otp_vals["in_dup"]);
 
         // Concurrent race test: `insert_new(m, [{101, i}, {202, i}])` racing against single-tuple `insert(m, {202, -i})`.
+        //
+        // A rejected batch must actually happen: the table is seeded with
+        // `{202, 0}` and worker 1 skips its `{202, ...}` delete on the first
+        // iteration, so the first `insert_new` is guaranteed to conflict and
+        // the rollback assertion below is provably visited rather than
+        // unreachable on a benign interleaving.
+        vm.call(owner, "insert", 2, |h, _| {
+            let row = h.alloc_tuple2(RawWord::small(202), RawWord::small(0));
+            vec![m, row]
+        })
+        .unwrap();
         let m_tab = vm
             .region
             .with_bif_ctx(|ctx| vm.ets.resolve_table(&ctx.heap, m).unwrap())
@@ -2687,12 +2805,25 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
                 for i in 1..=500_i64 {
                     reg.with_bif_ctx(|ctx| {
                     let _ = t1_tab.delete_key_in_heap(&ctx.heap, p, RawWord::small(101));
-                    let _ = t1_tab.delete_key_in_heap(&ctx.heap, p, RawWord::small(202));
+                    // Iteration 1 keeps the seeded `{202, 0}` row so the
+                    // batch is rejected; later iterations race worker 2.
+                    if i > 1 {
+                        let _ = t1_tab.delete_key_in_heap(&ctx.heap, p, RawWord::small(202));
+                    }
                     let a = ctx.heap.alloc_tuple2(RawWord::small(101), RawWord::small(i));
                     let b = ctx.heap.alloc_tuple2(RawWord::small(202), RawWord::small(i));
                     let tail = ctx.heap.alloc_cons(b, RawWord::nil());
                     let lst = ctx.heap.alloc_cons(a, tail);
                     let ok = t1_tab.insert_new_in_heap(&mut ctx.heap, p, lst).unwrap();
+                    if i == 1 {
+                        // The seeded row guarantees this batch conflicts; a
+                        // buggy always-true insert_new must not skip the
+                        // rollback check below.
+                        assert!(
+                            !ok,
+                            "seeded first-iteration insert_new must be rejected"
+                        );
+                    }
                     if !ok {
                         assert!(
                             !t1_tab.inner().member_in_heap(&ctx.heap, RawWord::small(101)),
@@ -2849,12 +2980,15 @@ fn s2b_compiled_match_spec_run_r_and_simd_prefilter_otp29_parity() {
             io:format("~w|~w", [Sel, RunR]),
             halt(0).
         "#;
-        let out = Command::new(erl)
-            .args(["-noshell", "-eval", erl_script])
-            .env("ERL_CRASH_DUMP", "/dev/null")
-            .stdin(Stdio::null())
-            .output()
-            .expect("erl must run");
+        let out = output_bounded(
+            Command::new(erl)
+                .args(["-noshell", "-eval", erl_script])
+                .env("ERL_CRASH_DUMP", "/dev/null")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+            OTP_LEG_WALL,
+        );
         assert!(out.status.success());
         let stdout = String::from_utf8(out.stdout).unwrap();
         let (exp_sel, exp_run_r) = stdout.trim().split_once('|').unwrap();
