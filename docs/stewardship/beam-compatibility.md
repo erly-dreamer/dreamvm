@@ -48,14 +48,14 @@ cover meaningful boundaries and error shapes. Property tests complement those
 cases by exploring broader input spaces; they do not replace the reference
 implementation.
 
-The oracle belongs to the observable behavior, not to each internal provider,
-feature-gated precursor, or authority layer on the path. An implementation-only
-move does not require a duplicate fixture when an existing differential case
-still reaches the changed production boundary. A newly reachable call shape,
-result, exception, ordering rule, or side effect does require reference evidence
-that covers that difference. At an integrated authority cut, show that the
-maintained comparison reaches the new authority rather than merely testing a
-helper with equivalent-looking logic.
+The oracle belongs to the observable behavior, not to every internal helper or
+layer on the path. An implementation-only move does not require a duplicate
+fixture when an existing differential case still reaches the changed production
+boundary. A newly reachable call shape, result, exception, ordering rule, or
+side effect does require reference evidence that covers that difference. When
+replacing an internal subsystem, show that the maintained comparison reaches
+the live runtime path rather than merely testing a helper with
+equivalent-looking logic.
 
 When an oracle fails:
 

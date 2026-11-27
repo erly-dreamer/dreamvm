@@ -1,7 +1,7 @@
 # Goals and non-goals
 
 This page names the outcomes DREAM optimizes for and the boundaries it does not
-cross. [What works today](../reference/what-works.md) and
+cross. [Features](../features.md) and
 [Known limitations](../reference/known-limitations.md) describe current shipped
 capabilities; this page owns the durable criteria beneath them.
 
@@ -10,7 +10,7 @@ capabilities; this page owns the durable criteria beneath them.
 - **BEAM-compatible execution.** A `.beam` file produced by the supported
   Erlang, Elixir, or Gleam toolchain observes the same behavior on DREAM and
   the pinned OTP release unless it opts into an additive DREAM extension.
-- **A first-class Rust application API.** Rust services use the same pids,
+- **A native Rust application API.** Rust services use the same pids,
   mailboxes, links, monitors, exit reasons, and supervision protocols as BEAM
   code through a small public SDK.
 - **Complete milestone outcomes.** Advertised workflows run end to end, their

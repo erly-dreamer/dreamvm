@@ -2,8 +2,9 @@
 
 DREAM is a Rust implementation of a BEAM-compatible virtual machine. This
 guide covers workspace setup, architecture boundaries, compatibility rules,
-and the checks required to land a change. For user-facing guides and reference
-contracts, see [docs/README.md](docs/README.md).
+and the checks required to land a change. For user-facing capabilities, guides,
+and reference contracts, see [docs/features.md](docs/features.md) and
+[docs/README.md](docs/README.md).
 
 ## Set up the workspace
 

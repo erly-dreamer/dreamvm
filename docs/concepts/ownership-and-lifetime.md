@@ -1,9 +1,8 @@
 # Ownership and lifetime
 
 Erlang has one VM per OS process, started by the runtime before your code runs.
-DREAM does not: a Rust application creates a VM as a value, holds it, and drops
-it. That single difference is where most of the SDK's shape comes from, and it
-is worth understanding before the API's asymmetries look arbitrary.
+DREAM does not: a Rust application creates a VM as a value, holds it, and stops
+or drops it. That single difference explains most of the SDK's shape.
 
 ## One owner, many routes
 
@@ -14,14 +13,26 @@ Three types reach a running VM, and only one of them owns it.
   calls. Cheap to clone, and clones are equal peers.
 - **`ProcessHandle`** routes to one process.
 
+```rust,ignore
+let vm = Vm::start_blocking(VmConfig::new())?; // Unique owner of threads and shutdown
+let node = vm.node();                          // Cheap, cloneable client handle
+let worker = node.spawn_service_blocking(ServiceSpec::typed(|| RateLimiter::new(10)))?;
+
+drop(node);    // Leaves the VM and worker running
+drop(worker);  // Leaves the worker running inside the VM
+
+// Graceful drain stops supervisors and waits up to each child's shutdown budget:
+assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+```
+
 `Node` and `ProcessHandle` are routes, not shares. Dropping either leaves the
 process and the VM running; cloning a `Node` a hundred times keeps nothing
 alive. Only the `Vm` value decides when the VM stops.
 
-This is the ordinary Rust distinction between an owner and a borrow, applied to
-a runtime. It matters here because the usual BEAM intuition points the other
-way: a pid does not keep an Erlang process alive either, but nothing in Erlang
-owns the VM at all, so there is no equivalent of dropping it.
+This is the ordinary Rust distinction between an owner and a handle, applied to
+a runtime. A pid does not keep an Erlang process alive either, and in DREAM the
+`Vm` value gives your host application explicit control over when the entire
+runtime drains.
 
 ## Stopping and dropping differ
 
@@ -30,17 +41,16 @@ processes get their configured shutdown budget, and the call reports a
 `ShutdownOutcome`. Dropping the `Vm` instead tears the VM down immediately.
 
 Both are legitimate. `stop` is what a service does on `SIGTERM`; drop is what a
-test does when it no longer cares. What matters is that they are different
-operations with different guarantees, so a program that needs work to finish
-must call `stop` and read its outcome rather than letting the value fall out of
-scope.
+test does when it no longer cares. Because they carry different guarantees, a
+program that needs work to finish calls `stop` and inspects its outcome rather
+than letting `Vm` fall out of scope.
 
 ## Handles remember their VM
 
 Several VMs can run in one OS process with independent state. That makes pid
 collisions across VMs possible, so a `ProcessHandle` carries which VM created
 it and refuses to route anywhere else. `pid()` preserves that provenance;
-`beam_pid()` is the deliberate projection to a canonical pid, for protocol and
+`beam_pid()` is the explicit projection to a canonical pid, for protocol and
 diagnostic boundaries that need one.
 
 Independent VM state is not isolation. VMs in one process share an allocator,
@@ -55,9 +65,8 @@ By default a VM creates and owns a Tokio runtime. An application that already
 runs Tokio can lend its own with `VmConfig::tokio_handle`.
 
 Borrowed means borrowed: the runtime must outlive the VM, and DREAM never shuts
-it down. Stopping the VM leaves your runtime running, which is the point when
-DREAM is a component inside a larger Rust program rather than the program
-itself.
+it down. Stopping the VM leaves your runtime running when DREAM is a component
+inside a larger Rust program rather than the program itself.
 
 The SDK does not re-export Tokio. A host that lends a runtime declares its own
 Tokio dependency, so the version is the host's choice rather than something the
@@ -90,11 +99,10 @@ mailbox `recv` return `None` and must return promptly; a fiber is dropped on
 its scheduler thread and unwinds normally. DREAM cannot interrupt an arbitrary
 blocking call, so a thread body stuck inside FFI runs until that call returns.
 
-The exact commit boundary for each operation family is a contract rather than a
-principle. [Failures and cancellation](../reference/rust-sdk/lifecycle.md) lists
-them per operation.
+The exact commit boundary for each operation family is listed per operation in
+[Lifecycle and cancellation](../reference/rust-sdk/lifecycle.md).
 
-## What follows from this
+## Practical defaults
 
 - Hold the `Vm` where the application's lifetime is decided, usually `main` or
   a top-level struct, and pass `Node` clones everywhere else.

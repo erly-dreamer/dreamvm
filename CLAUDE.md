@@ -10,13 +10,14 @@ the BEAM process model without needing Erlang at all. It is a ground-up
 implementation, not a port of the C BEAM.
 
 DREAM is in pre-0.1 (`0.1.0-dev`) development toward its first public release
-series (prior internal milestones are archived in `CHANGELOG.md` and annotated
-tags). Current work focuses on Rust and BEAM interoperability alongside
+series (prior internal milestones remain in Git history and annotated tags).
+Current work focuses on Rust and BEAM interoperability alongside
 sub-1.0x OTP performance: a coherent public Rust SDK, runtime ownership,
 mixed-language application assembly, executable examples, and developer
-documentation. See `docs/reference/what-works.md` and
+documentation. See `docs/features.md` and
 `docs/reference/known-limitations.md` for current user-visible capabilities
-and limits. Release history belongs in `CHANGELOG.md` and the annotated tags.
+and limits. Public release history belongs in `CHANGELOG.md` starting with the
+first public release.
 
 This workspace is the implementation home and the authoritative
 source for all design and scope decisions. Workspace docs are self-

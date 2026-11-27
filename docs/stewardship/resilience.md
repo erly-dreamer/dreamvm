@@ -101,16 +101,17 @@ scheduler thread and stalls unrelated BEAM processes.
 
 Use the synchronous standard-library operation when the syscall is actually
 synchronous, such as querying an address or closing an owned socket. Operations
-that wait (receive, send with backpressure, accept, or a database query) return a
-`BifReturn::Trap` and resume through the scheduler. Every trap must define
-completion, cancellation, owner exit, and late-result behaviour.
+that wait (receive, send with backpressure, accept, or a database query) return
+`BifRet` via `trap_to` or the runtime's caller suspension path and resume
+through the scheduler. Every trap or suspension must define completion,
+cancellation, owner exit, and late-result behaviour.
 
 Exercise those outcomes where a change introduces or moves the reachable trap
 or ownership boundary. A leaf that delegates to an unchanged, already-tested
 state machine does not need a duplicate copy of every cancellation, shutdown,
 and stress scenario. It still needs focused evidence for any new translation or
-rooting contract, and an accepted authority switch needs integrated coverage of
-the lifecycle paths it changes.
+rooting contract, and replacing an internal runtime path needs integrated
+coverage of the lifecycle paths it changes.
 
 ## `unwrap` and `panic!`
 

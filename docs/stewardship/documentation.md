@@ -28,27 +28,28 @@ Maintainers and contributors are a separate audience. They read
 
 Pick one primary audience for a page or crate and lead with that reader's goal.
 Bridge the other audience's missing vocabulary where it first matters. The
-top-level README and the documentation indexes may address all audiences
-because their job is routing.
+top-level README, features overview, and documentation indexes may address all
+audiences because their job is routing.
 
 ## Welcoming the reader
 
-The README and overview documents are the project's front door. Their job is to
-help someone who just arrived understand what DREAM is, why it exists, and what
-makes it worth their time. That means explaining the ideas, not just the API.
+The README, features overview, and index pages are the project's front door.
+Their job is to help someone who just arrived understand what DREAM is, why it
+exists, and what makes it worth their time. That means explaining the ideas,
+not just the API.
 
 A Rust developer who has never used Erlang needs to understand why the BEAM
 process model is interesting before a code example will mean much. An Elixir
 developer needs to understand what native Rust processes add beyond what NIFs
 or ports already provide. Conceptual framing, analogies to familiar tools, and
 clear statements of what makes this project different are how entry-point
-documents do their job. They are not filler.
+documents do their job.
 
-Entry-point documents (the README, Why DREAM, and documentation indexes) should
-lead with the ideas: what this is, who it helps, and why it matters. Code
-examples in these documents support the narrative. Guides and reference pages
-can lead with outcomes and examples because the reader has already decided to
-build.
+Entry-point documents (`README.md`, `docs/features.md`, and documentation
+indexes) lead with the ideas: what this is, who it helps, and why it matters.
+Code examples in these documents support the narrative. Guides and reference
+pages can lead with outcomes and examples because the reader has already
+decided to build.
 
 ## The documentation ladder
 
@@ -84,19 +85,24 @@ Public documentation has complementary surfaces:
 
 - The top-level `README.md` explains what DREAM is, who it helps, demonstrates
   one useful path, and routes readers by goal.
+- `docs/features.md` is the high-level capability showcase (lowercase
+  filename). It groups what DREAM can do by user outcome, pairs each capability
+  with a focused runnable code or CLI excerpt (sized to the excerpt), and
+  points to the best starting guide, runnable example, and reference page.
 - `docs/guides/` contains task-oriented tutorials and how-to guides. A guide
   helps a reader complete a workflow.
 - `docs/concepts/` builds mental models that apply across workflows.
 - `docs/reference/` collects precise, current contracts such as commands,
   configuration, compatibility, and supported limits.
-- Example READMEs are runnable end-to-end stories. An example should explain
-  *why* the demonstrated capability is interesting, not just *how* to run it.
-  Prefer an example that is checked by the repository over a long untested
-  snippet in prose.
+- Example READMEs are runnable end-to-end stories. An example explains *why*
+  the demonstrated capability is interesting, not just *how* to run it. Prefer
+  an example that is checked by the repository over a long untested snippet in
+  prose.
 - Crate and item rustdoc teaches the public Rust API at the point of use.
 
 The Rust SDK's contract pages live in `docs/reference/rust-sdk/`. Each pairs
-with a task-shaped guide; `docs/concepts/README.md` lists the pairings.
+with a task-shaped guide; `docs/reference/rust-sdk/README.md` lists the
+pairings.
 
 ### Moving pages
 
@@ -115,6 +121,7 @@ see: a `docs/**.md` path named in tracked source. Its ledger only shrinks.
 Repository documentation under `docs/` stays focused on long-lived reader
 surfaces:
 
+- `docs/features.md` for the high-level capability showcase;
 - `docs/guides/` for task-oriented walkthroughs;
 - `docs/concepts/` for cross-cutting mental models;
 - `docs/reference/` for exact CLI, configuration, SDK, and compatibility
@@ -127,10 +134,9 @@ Contributor setup and repository checks live in `CONTRIBUTING.md` and
 ### Numbering
 
 Number a filename only where the number is an *identifier* people cite (such as
-an ADR number). Everything else takes a descriptive filename. A number that is
-not cited implies a reading order the directory does not have, leaves a
-permanent hole when a file is deleted, and costs a rename every time a page is
-inserted.
+an ADR number or the ordered `01`..`14` progressive example tracks under
+`examples/`). Documentation pages under `docs/` take descriptive lowercase
+filenames.
 
 ## Rustdoc structure
 
@@ -172,6 +178,23 @@ side.
 
 ## Examples and claims
 
+- **Canonical configuration and environment variables:** Always use
+  `dreamvm.toml` (and gitignored `dreamvm.local.toml`) in documentation and
+  examples. Use the single canonical `DREAMVM_*` environment-variable prefix
+  (`DREAMVM_CONFIG`, `DREAMVM_NODE`, `DREAMVM_COOKIE`, `DREAMVM_LOG_LEVEL`,
+  `DREAMVM_DEV`, etc.) for all DREAM-owned settings while keeping standard
+  upstream OTP, Elixir, and Rust variables (`ERL_*`, `RELEASE_*`, `MIX_ENV`,
+  `HEX_HOME`, `RUST_LOG`, `RUST_MIN_STACK`, `CARGO_*`) verbatim.
+- **No pre-1.0 deprecation notes or migration tables:** DREAM has not shipped a
+  public release (`0.1.0-dev`). Never add deprecation callouts, `"changed
+  from ..."` notes, legacy-name cross-references, or migration tables anywhere
+  in `docs/` or `examples/`. Document the current surface directly as the only
+  surface.
+- **Zero-env runnable commands:** Guides and examples must run with plain
+  `cargo run`, `cargo test`, or `dreamvm ...` commands without requiring manual
+  `export DREAMVM_OTP_ROOT=...` or hardcoded `/opt/otp` paths. Rely on DREAM's
+  bundled stdlib, `RuntimeBundle`, or automatic toolchain discovery, and never
+  show unpublished `version = "0.1"` Cargo snippets before crates.io release.
 - Prefer snippets copied from checked examples or doctests. If prose must omit
   setup, link to the complete checked example.
 - Show expected output when it helps a reader verify success.
@@ -188,147 +211,119 @@ side.
 ## Examples architecture and storytelling
 
 Every directory under `examples/` is a runnable teaching project, not an
-unindexed scratch pad or a conformance suite. Structure each example so a first-
-time reader can separate what DREAM asks them to write from ordinary host and
-build scaffolding:
+unindexed scratch pad or a conformance suite. Structure each example so a
+first-time reader can separate what DREAM asks them to write from ordinary host
+and build scaffolding:
 
-- **Open with why this matters.** Lead `examples/<name>/README.md` with a 2 to 4
-  sentence plain-English explanation of the problem the example solves for its
-  primary reader before showing commands or code.
-- **Include a `## File Map` table.** List the project's files and label which
-  files hold **DREAM / domain code** versus **host, build, or test
-  scaffolding**. A reader evaluating DREAM should see at a glance which files
-  they would write themselves.
-- **Separate domain code from harness plumbing.** For non-trivial Rust examples,
-  keep application types and process logic distinct from `src/main.rs` entry
-  points, build scripts, and integration tests. Keep VM-internal types and
-  helper plumbing inside `crates/*` rather than leaking them into tutorials.
-- **Keep teaching scope concise.** Do not turn an `examples/` directory into a
-  multi-thousand-line conformance oracle or latency qualification harness.
-  Conformance corpora, compatibility sweeps, and benchmark qualification belong
-  under `acceptance/` or crate integration tests; example `README.md` files
-  point readers directly to the concise entry-point modules.
-- **Register every example in `examples/README.md`.** Group examples in
-  progressive tracks with their Cargo profile or language stack, what the reader
-  will see, and the exact run or test command.
+- **Use the consistent five-section `README.md` layout:** Every example README
+  uses five sections in order (`## The Everyday Problem`,
+  `## New Concepts in Plain English`, `## Step-by-Step Walkthrough`,
+  `## File Map`, and `## Run and Test`), with matching `Step 1..N` comments in
+  the walkthrough code.
+- **Label every file in `## File Map`:** List files in recommended reading
+  order and label each as **DREAM / Domain** versus **Host Support**,
+  **Build Support**, or **Test Support** so a reader evaluating DREAM can see
+  at a glance which files they would write themselves.
+- **Separate domain code from harness plumbing:** Keep application types and
+  process logic distinct from `src/main.rs` entry points, build scripts, and
+  integration tests. Keep VM-internal types and helper plumbing inside
+  `crates/*` rather than leaking them into tutorials.
+- **Keep teaching scope concise:** Conformance corpora, compatibility sweeps,
+  and benchmark qualification belong under `acceptance/` or crate integration
+  tests; example READMEs point readers directly to concise entry-point modules.
+- **Register every example in `examples/README.md` and `README.md`:** Group
+  examples in progressive tracks with their Cargo profile or language stack,
+  what the reader will see, and the exact run or test command, keeping
+  `examples/README.md` and root `README.md` synchronized in the same batch.
 
 ## Voice
 
-Write in short, concrete sentences. Start with what happens. Be friendly
-without hype, confident about what works, and straightforward about current
-limits.
+Write in plain everyday English with short, concrete sentences. Start with what
+happens. Be friendly without hype, confident about what works, and
+straightforward about current limits.
 
-State limitations plainly and offer the next useful action. Let tests,
-differential evidence, and measurements carry important claims.
-
-### Say what a thing is
-
-Define by what something *is* and does, not by what it is not. "A process is
-scheduled by the VM rather than the OS" beats "a process is not an OS process";
-"Rust services are compiled and linked in" beats "Rust is not interpreted."
-
-A negation earns its place when it states a real constraint the reader will hit
-(`Resources cannot cross distribution`), corrects a genuine false-friend
-collision between the two ecosystems, or names an error condition. It does not
-earn its place as a way to pre-empt a misreading.
-
-### Explain an idea once
-
-The first page where an idea appears carries the explanation. Every later page
-states the fact and links back. Four guides independently arguing why calls
-take an explicit timeout is four places to update and four chances to drift.
-
-When you find yourself re-deriving a rationale you know is written down
-elsewhere, link instead. If no page owns it yet, put it in the one a reader
-meets first.
+1. **Choose plain everyday words over metaphors and insider shorthand:** Say
+   directly what happens instead of reaching for indirect metaphors (such as
+   `Door A`, `Door B`, or `authoring doors`) or internal refactor labels (such
+   as `micro-core`, `next-gen`, `CoreVm`, `selected authority`,
+   `selected ownership`, or `selected runtime`). Refer to DREAM simply as DREAM
+   or the VM, and name options plainly ("Option 1: Write a DREAM-native
+   function", "Option 2: Keep existing Rustler source").
+2. **Work up to unfamiliar concepts gradually:** Never assume a newcomer
+   already knows virtual actors, consistent hash rings, tail-call frame
+   overwriting, reduction budgets, OTP applications, or Tokio executors. Start
+   from the everyday engineering problem the reader recognizes, define each new
+   term in one or two plain sentences before code uses it, and keep low-level
+   ERTS or storage internals in `docs/reference/` or an explicitly labeled
+   optional section.
+3. **Show a concrete snippet early:** Every concept page and task guide should
+   include at least one crisp 6-to-15 line Rust, Elixir, Erlang, Gleam, TOML,
+   or CLI snippet illustrating the core idea. Pair cross-language workflows
+   with both sides close together using the same names and data shapes.
+4. **Describe what code does, never a list of what it is not:** Avoid opening a
+   guide, example, or feature bullet with negative litanies or defensive
+   disclaimers ("Notice what is not...", "No Erlang, no ERTS, no shared
+   objects", "zero `.beam` engine, zero C deps", "zero Tokio"). State plainly
+   what the feature provides and how it runs; state real prerequisites or
+   capability limits once in a factual table or note.
+5. **Keep a calm, direct tone without hype or filler:** Use periods instead of
+   exclamation marks in prose and comments, avoid all-caps emphasis (`NEVER`,
+   `ONLY`, `ALWAYS`, `WITHOUT`, `BEFORE`), cut performative throat-clearing
+   ("Two consequences worth knowing", "A caveat worth planning around", "The
+   honest starting point", "That is deliberate"), and avoid hype adjectives
+   ("seamlessly", "first-class", "powerful", "superpowers",
+   "production-grade").
+6. **Describe engineering trade-offs honestly without straw-manning:** Never
+   caricature stock OTP, Tokio, or SQL to make DREAM sound better. Explain what
+   standard tools already do well (for example, Tokio's async ecosystem for
+   request-scoped I/O, or stock OTP when dynamic C NIF `.so` libraries are
+   required) and name the concrete structural problem DREAM addresses.
+7. **One canonical owner per topic, cross-linked everywhere else:** Explain an
+   idea once in its owning page (`docs/concepts/` for mental models,
+   `docs/guides/` for task walkthroughs, `docs/reference/` for exact schemas,
+   flags, and error contracts). Later pages state the one-line fact and link
+   back. Never duplicate a tutorial in a reference page or copy a reference
+   table into a guide.
 
 ### Do not argue with the reader
 
 Explain the behavior, then stop. Prose that defends a design against an
-objection nobody raised makes the design sound doubtful and teaches the reader
-to look for a problem.
-
-In particular, do not explain a misreading. Fixing the wording that invited it
-is the whole fix; a paragraph about how someone *might* misread the sentence
-plants the misreading for every reader who did not have it.
+objection nobody raised makes the design sound doubtful. Fix wording that
+invites a misreading instead of adding a paragraph explaining how someone might
+misread it.
 
 - Trim: "The `Duration` is not optional, and that is deliberate. An API with no
   timeout would make waiting forever the default."
 - Keep: "Every call takes a `Duration`. The callee may have crashed, be
   saturated, or live on a node that has gone away."
 
-### Get to the sentence
-
-Openers that announce a point delay it. Cut "Three details are worth naming",
-"One caveat worth internalising", "The catch is that", "It is worth noting
-that", and "The important thing here". The list or the sentence that follows is
-the content, and it is stronger without the throat-clearing.
-
-The same goes for closers that restate the paragraph above them in a more
-satisfied tone: "That is the honest boundary", "That is the trade that keeps it
-available", "That is exactly the point".
-
-### Common smells
-
-Remove these from public prose:
-
-- several paragraphs restating the purpose before showing the API;
-- review, audit, milestone, lane, or roadmap narration;
-- ADR numbers used as a substitute for explaining behavior;
-- filler such as *powerful*, *keystone*, *load-bearing*, *faithful*, *honest*,
-  *clear-eyed*, or *production-grade*;
-- "that is deliberate" and its relatives, used to justify rather than describe;
-- long defenses against objections the reader has not raised;
-- promises about work that is not usable yet; and
-- links to internal scope documents as the only explanation of a public
-  contract.
-
-These are patterns, not banned strings. The question for each is whether
-cutting it loses information the reader needed. If the sentence survives the
-cut with its meaning intact, it was decoration.
-
 ## Writing style
 
 Use pure 7-bit ASCII on new and edited pages across the documentation ladder
-(`README.md`, `AGENTS.md`, `docs/**.md`, and `examples/**.md`). Avoid UTF-8
-em-dashes (U+2014), smart quotes, emoji, and exotic UTF-8 unless a specific
-reason calls for them, and never commit machine-local paths (personal home
-directories or local file URIs).
+(`README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CHANGELOG.md`, `docs/**.md`, and
+`examples/**.md`). Avoid UTF-8 em-dashes (U+2014), smart quotes, arrows, emoji,
+and exotic UTF-8, and never commit machine-local paths (personal home
+directories or local `file:` URIs).
 
 Do not use `--` as a separator or em-dash substitute in the documentation
-ladder: `docs/`, `examples/`, root `*.md` (`README.md`, `AGENTS.md`, and other
-top-level markdown files), and any user-facing guide prose. Use a single `-`
-for list item separators, and reword sentences to avoid inline dashes (use
-commas, periods, colons, or parentheses instead). `--` appears only as part of
-CLI flag names (for example `--watch`, `--release`) or markdown table rules and
-no-data cells.
+ladder (`docs/`, `examples/`, and top-level `*.md` files). Use a single `-` for
+list item separators, and reword sentences to avoid inline dashes (use commas,
+periods, colons, or parentheses instead). `--` appears only as part of CLI flag
+names (for example `--watch`, `--release`) or markdown table rules and no-data
+cells.
 
-The rule is scoped to that tier deliberately, and the scope was narrowed rather
-than the rule dropped. It had read "prose, docs, comments, or bullet lists",
-which reaches every Rust comment in the workspace, but the workspace has never
-followed it there: ` -- ` appears about 14,600 times across 1,410 files under
-`crates/`, a convention the same authors used while writing this rule. The
-stewardship docs, by contrast, observe it almost exactly. A rule that its own
-tier follows and 1,410 code files ignore is two different rules; this says
-which is which rather than pretending the second one is enforced.
+This rule applies to the documentation ladder (`README.md`, `CONTRIBUTING.md`,
+`AGENTS.md`, `CHANGELOG.md`, `docs/**.md`, and `examples/**.md`); Rust source
+comments under `crates/` are out of scope.
 
-Rewording 14,600 comment sites would also be the wrong trade even if someone
-wanted it. This rule asks for rewording, not character substitution, so a
-mechanical sweep cannot satisfy it, and the value delivered is typographic
-rather than functional. Inside `crates/`, ` -- ` is the established em-dash
-substitute; leave it alone.
-
-Now that the scope is one the tier actually observes, the `--` rule is checked
-automatically. `cargo xtask check-doc-style` runs in `just gate` and scans
-every tracked markdown file under `docs/`, `examples/`, and top-level `*.md`
-for prose `--` (pure 7-bit ASCII is enforced by review on new and edited
-pages). CLI flag names, fenced and indented code blocks, inline code spans
-(including ones that wrap across a line break), table separator rows, `--`
-table cells used as no-data markers, HTML comments, and link targets are all
-exempt, because a check that flags a command example teaches people to ignore
-it. Files still carrying violations are listed with a reason in
-`crates/xtask/doc-style-baseline.txt`, a ledger that only shrinks: clean a
-listed file and the check fails until its line is deleted.
+`cargo xtask check-doc-style` runs in `just gate` and scans markdown files on
+the documentation ladder. CLI flag names, fenced and indented code blocks,
+inline code spans (including ones that wrap across a line break), table
+separator rows, `--` table cells used as no-data markers, HTML comments, and
+link targets are exempt from the prose `--` check. Files still carrying
+violations are listed with a reason in `crates/xtask/doc-style-baseline.txt`, a
+ledger that only shrinks: clean a listed file and the check fails until its
+line is deleted.
 
 Do not name commit SHAs in durable docs (scope docs, ADRs, design, stewardship,
 and process, plan, or backlog material). Reference work by what it did rather
@@ -369,8 +364,8 @@ Before merging public documentation, ask:
 - Does the page explain the first unfamiliar Rust or BEAM concept it uses?
 - Are API choices, errors, scheduling, ownership, and limitations clear at the
   level needed for this task?
-- Does every claim describe current behavior rather than project history or a
-  future intention?
+- Does every claim describe current behavior rather than project history,
+  pre-1.0 migration history, or future intention?
 - Would the page still make sense to someone who has never read the internal
   docs tree?
 - Are deeper internals optional and clearly labeled?

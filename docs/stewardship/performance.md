@@ -32,16 +32,10 @@ boot estimate from an unrelated run or compare different workload variants.
 
 ## Freeze the measured source
 
-This rule applies prospectively to decision-bearing runs opened after ADR
-0051. Earlier accepted records remain historical inputs under their stated
-limitations. They are not precedent for another external internal-authority
-experiment and gain no new production claim.
-
 Commit the source, scripts, locks, and input definitions on a coherent branch
-revision before the first
-decision-bearing run. A source change ends that measurement boundary. Rebuild
-and rerun affected rows from a new revision rather than mixing results across
-two implementations.
+revision before the first decision-bearing run. A source change ends that
+measurement boundary. Rebuild and rerun affected rows from a new revision
+rather than mixing results across two implementations.
 
 Record the measured source, replay command, relevant features and toolchain in
 a concise Markdown summary after measurement. Keep useful raw output in a

@@ -25,8 +25,8 @@ helps implement it. Reuse an existing real fixture and oracle when they already
 exercise the changed reachable route and its meaningful result or exception
 boundary. Add or extend a fixture when the change makes a new compiler-produced
 instruction or call shape reachable, or exposes behavior that the maintained
-case does not cover. An internal precursor can use constructed tests for its
-own invariants, but an accepted activation still needs evidence through the
+case does not cover. Internal helpers can use constructed tests for their own
+invariants, while user-visible runtime paths still require evidence through the
 reachable BEAM boundary.
 
 ## Differential testing

@@ -3,7 +3,7 @@
 These pages define the project-wide principles and rules used to evaluate
 features, fixes, refactors, and release work. They help readers, contributors,
 and maintainers understand what DREAM aims for and what it declines. Current
-capabilities and open gaps live in [What works today](../reference/what-works.md),
+capabilities and open gaps live in [Features](../features.md),
 [OTP parity gaps](../reference/otp-parity-gaps.md), and
 [Known limitations](../reference/known-limitations.md); contributor workflow and
 repository checks live in [CONTRIBUTING.md](../../CONTRIBUTING.md).

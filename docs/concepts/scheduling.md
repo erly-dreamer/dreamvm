@@ -1,16 +1,14 @@
 # Scheduling and fairness
 
 The BEAM runs millions of processes on a handful of OS threads and still
-answers a request that arrived a moment ago. That is not a consequence of
-processes being cheap. It is a consequence of the VM being able to take a
-thread back.
+answers a request that arrived a moment ago. That is a consequence of the VM
+being able to take a thread back.
 
 ## Preemption without cooperation
 
 Most concurrency runtimes are cooperative: a task runs until it yields, and a
 task that never yields owns its thread until it finishes. Under load, one
-expensive operation delays everything sharing that thread, and the delay lands
-on whoever was unlucky.
+expensive operation delays everything sharing that thread.
 
 The BEAM charges each process *reductions* for the work it performs and
 suspends it when the budget runs out. Nothing in the process asked to yield;
@@ -23,46 +21,12 @@ pinned OTP release and the budget used by its production scheduler. Libraries
 use this value to size work to one scheduler slot; it is a read-only runtime
 contract rather than a tuning option.
 
-This is the property that makes the rest of the model usable. Isolation stops a
-failure from spreading, and preemption stops a *slow* process from spreading
-either.
-
-## Suspending a newly spawned process
-
-`spawn/3` returns the child's pid before that child receives its first
-scheduler slot. A caller can suspend the child in that interval. DREAM retains
-the suspend hold while it prepares the child's execution state, reports the
-child as `suspended`, and runs none of its code until the matching
-`resume_process/1` clears the hold and returns the child to the run queue. This
-matches the pinned BEAM behavior and lets debugger and tracing code control a
-child from its first instruction.
-
-Signals and frame queries accepted in that interval remain attached to the
-pending child. They are not consumed as taskless process work. Once activation
-installs the execution frame, `process_info(Pid, current_function)` reports the
-child's real entry function, including when suspend and resume both happened in
-the spawning process's scheduler slot.
-
-## Suspending a process parked in receive
-
-A process already parked in an unbounded `receive` is held too. It reports
-`suspended`, accepts incoming messages without running, and preserves their
-mailbox order. Suspend holds are nested per suspending process, so only that
-process's last matching `resume_process/1` makes the target runnable again.
-
-Being held does not silence signals. A suspended process that traps exits
-still converts incoming exits and monitor `'DOWN'` messages into its mailbox
-in arrival order; `exit(Pid, kill)` still terminates it immediately; and
-`erlang:garbage_collect(Pid)` still collects it and replies, all without
-running a single instruction of its code. This matches OTP, where suspension
-blocks ordinary execution but system work and signal handling continue.
-
-Timed receives are a current limitation of this guarantee. OTP pauses the
-receive timer while the process is suspended and restores its remaining
-duration on the last resume. DREAM currently keeps the absolute deadline
-running, so a timeout that passes during the hold can be ready immediately
-after resume. This plain parked-receive hold matches OTP; code that depends on
-a paused `receive ... after` duration does not yet have parity.
+Isolation stops a failure from spreading, and preemption stops a *slow* process
+from starving its neighbours. For exact `erlang:suspend_process/1` and
+`receive ... after` parked-receive deadline details, see the
+[BEAM compatibility matrix](../reference/beam-compat-matrix.md),
+[OTP implementation differences](../reference/otp-implementation-differences.md),
+and [OTP parity gaps](../reference/otp-parity-gaps.md).
 
 ## Native code and adaptive fairness
 
@@ -80,45 +44,50 @@ opaque until they return, so DREAM monitors them at the boundary:
   scheduler, an async process, or a dedicated thread process.
 - For deterministic simulation (`dreamvm test --sim`), DREAM uses cooperative
   virtual-clock scheduling (`SimCluster` and fixed reduction rules) without
-  reading host wall clocks, and shrinks multi-node failure schedules via `ddmin`
-  and preemption coalescing. Separate in-process `SandboxedIsolate` instances
-  enforce hard reduction caps through `IsolateFuelBudget`.
+  reading host wall clocks, and shrinks multi-node failure schedules via delta
+  debugging. Separate in-process `VmIsolate` instances enforce hard reduction
+  caps through fuel budgets.
 
 ## Three homes because Rust suspends three ways
 
 The BEAM has one execution model, so an Erlang process needs no choice about
-where it runs. Rust arrives with three, and pretending otherwise would mean
-picking one and making the other two awkward.
+where it runs. Rust arrives with three ways to wait, and DREAM gives each a
+matching process home while keeping one uniform `Pid` and mailbox model:
 
-- **Async** code suspends with `.await`, on an executor that is not the VM's.
-- **Blocking** code suspends by occupying a thread, which is fine if the thread
-  is its own.
-- **Sequential** code suspends by waiting on a message, which reads naturally
-  and needs a stack to resume onto.
+| Process home | How it waits | Scheduler placement | Best fit |
+| --- | --- | --- | --- |
+| **Async** (`ProcessSpec::async_task`) | `.await` futures | Owned or borrowed Tokio executor | Network I/O, HTTP, database clients, timers |
+| **Thread** (`ProcessSpec::thread`) | Blocking syscalls or FFI | Admission-bounded OS thread pool (`thread_ceiling`) | Blocking C libraries, synchronous disk or CPU work |
+| **Fiber** (`ProcessSpec::fiber`, `fiber` feature) | Sequential mailbox `recv` | VM scheduler coroutine stack (4,000-reduction slices) | Sequential protocols and direct BEAM calls |
 
-Each process home matches one of these, and choosing correctly is mostly a
-matter of matching the home to how your code already waits. A fiber gives you a
-sequential *style*, not permission to block; a thread process makes blocking
-safe by giving it somewhere private to happen.
+```rust,ignore
+// All three homes expose the same ProcessHandle, Pid, links, and monitors:
+let io_worker = node.spawn_process(ProcessSpec::async_task(run_http_client)).await?;
+let pdf_worker = node.spawn_process(ProcessSpec::thread(run_blocking_pdf)).await?;
+let seq_worker = node.spawn_process(ProcessSpec::fiber(run_state_machine)).await?;
+```
 
-The dirty schedulers serve the same purpose for BIFs: a separate pool where
-work that would monopolize a normal scheduler thread can take as long as it
-needs.
+A fiber gives you a sequential *style*, not permission to block; a thread
+process makes blocking safe by giving it a private OS thread bounded by
+`thread_ceiling`. Dirty schedulers serve the same purpose for BIFs: a separate
+pool where work that would monopolize a normal scheduler thread can run without
+stalling other processes.
 
-## Why blocking is expensive here specifically
+## Why blocking is expensive on a scheduler thread
 
 Blocking a thread in a thread-per-request server delays one request. Blocking a
-scheduler thread delays every process assigned to it, none of which is related
-to the work being done.
+scheduler thread delays every process assigned to that scheduler, none of which
+is related to the work being done.
 
-The cost is therefore paid by the wrong party, and it shows up as tail latency
-somewhere unconnected to the code that caused it. The symptom appears far from
-the cause, which is what makes it a hazard rather than a performance note.
+The cost lands on unrelated callers as tail latency far from the code that
+caused it. Moving blocking work to `ProcessSpec::thread` or `schedule = "dirty_io"`
+keeps normal schedulers responsive.
 
 ## Related
 
-- [Process homes](../guides/process-homes.md) covers the choice in practice.
-- [Environment and suspension](../guides/env-and-suspend.md) lists what counts
-  as a yield point in each home.
+- [Process homes](../guides/process-homes.md) covers choosing a home and what
+  counts as a yield point in each home.
+- [Process homes contract](../reference/rust-sdk/process-homes.md) defines the
+  exact waiting and suspension rules.
 - [Performance and scheduling](../guides/performance.md) covers measurement and
   message-shape costs.

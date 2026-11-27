@@ -18,8 +18,8 @@ and accurate. Landed behavior must also satisfy the standing project rules:
 - performance claims meet the measured bar in
   [performance.md](performance.md).
 
-[What works today](../reference/what-works.md) summarizes verified user-visible
-workflows, while [OTP parity gaps](../reference/otp-parity-gaps.md) and
+[Features](../features.md) summarizes current user-visible capabilities, while
+[OTP parity gaps](../reference/otp-parity-gaps.md) and
 [Known limitations](../reference/known-limitations.md) record remaining gaps.
 
 ## Out of domain

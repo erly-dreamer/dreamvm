@@ -68,36 +68,29 @@ The crate that owns a native resource is responsible for documenting any
 additional thread-safety or reentrancy requirements.
 
 The `rustler` drop-in shim's module-keyed `load_nif` interception is a native
-Rust boundary, not a code-loading one. When an unmodified Rustler wrapper calls
-`erlang:load_nif(Basename, _)`, DREAM has no `.so` to load; the wrapper's
-functions are `#[bif]`s compiled into this executable. `init!` registers a
-`ModuleNifInterception` keyed on the module, and DREAM answers a direct load
-with `ok` only when the same native crate owns linked `#[bif]`s, automatic
-resource declarations, or a load callback for that module.
-The exact calling code object must also be a pending or current generation in
-that VM's code server. A same-module BIF from another crate, an unregistered
-code object, old code, or dynamic apply cannot activate the registration.
-Faking the load is sound because those functions are the developer's own
-compiled-in code, confirmed present before the fake fires; it is not an
-untrusted `.so`. No shared object is opened, no bytes from outside the build are
-trusted, loaded state is isolated per VM and code generation, and a registration
-with no owned surface still gets the honest `{error, {load, not_supported}}`.
-Resource-only and callback-only declarations are owned surfaces. Their
-registration transaction is local to the exact load attempt, the callback runs
-outside the code-server lock, and only an exact non-stale attempt token can
-publish the immutable generation set. Callback side effects remain ordinary
-host-process effects and cannot be rolled back. Registration metadata does not
-make resource values a sandbox or hostile-tenant boundary. This path is
-additive to the curated basename-keyed interceptions, whose verified versions
-are unchanged.
+Rust boundary, not dynamic `.so` loading. When an unmodified Rustler wrapper
+calls `erlang:load_nif(Basename, _)`, the wrapper's functions are `#[bif]`
+implementations compiled into the executable. The interception enforces these
+invariants:
 
-Linked presence also does not authorize dispatch before that transaction
-commits. The interpreter gates local wrapper interception, ordinary MFA calls,
-and synchronous external-fun re-entry by exact native owner, VM, and current or
-retained-old generation before decoding or entering the Rust body. A vetoed
-load, unactivated replacement, foreign module object, or same-named module in
-another VM cannot borrow an outer thread-local resource generation. Rejection
-has the wrapper's ordinary `nif_not_loaded` shape.
+- **Compiled-in ownership only:** `init!` registers a module interception, and
+  DREAM answers a direct load with `ok` only when the same native crate owns
+  linked `#[bif]` functions, resource declarations, or a load callback for that
+  module. A registration with no owned surface returns
+  `{error, {load, not_supported}}`. No shared object is opened from disk.
+- **Exact code-generation binding:** The calling code object must be a pending
+  or current generation in that VM's code server. Same-module BIFs from another
+  crate, unregistered code objects, old code, or dynamic `apply` cannot
+  activate the registration.
+- **Transactional per-VM isolation:** Load callbacks run outside the
+  code-server lock and publish immutable generation state only on a matching,
+  non-stale attempt token. Callback side effects remain ordinary host-process
+  effects and cannot be rolled back.
+- **Commit-gated dispatch:** Linked presence alone never authorizes dispatch
+  before registration commits. Local wrapper interception, ordinary MFA calls,
+  and synchronous external-fun re-entry verify native owner, VM, and retained
+  generation before entering Rust; rejected calls return the wrapper's ordinary
+  `nif_not_loaded` error.
 
 ## Sandboxing and multiple VMs
 
@@ -106,11 +99,9 @@ composition. It does not by itself create an OS security boundary: VMs in one
 process share the address space and the authority of that process.
 
 DREAM ships additive in-process BEAM isolation via `ScriptSandbox` and
-`SandboxedIsolate` (`dreamvm::sandbox`). These APIs run compiled BEAM modules
-with explicit capability surfaces (`BifVisibilityMask`), hard memory caps
-(`IsolateMemoryQuota`), bounded per-isolate atom creation
-(`IsolateAtomDeltaPolicy`), deterministic CPU reduction limits
-(`IsolateFuelBudget`), and default-deny virtual I/O (`VirtualIoRealm`). They
+`VmIsolate` (`dreamvm::sandbox`). These APIs run compiled BEAM modules with
+explicit capability rings, hard memory caps, bounded per-isolate atom creation,
+deterministic CPU reduction fuel limits, and default-deny virtual I/O. They
 contain runaway loops, excessive memory or atom growth, and unintended host
 access inside BEAM bytecode, while letting multiple isolates safely share a
 read-only `PrevalidatedBootImage`.

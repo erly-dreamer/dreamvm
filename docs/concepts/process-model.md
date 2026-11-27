@@ -5,7 +5,7 @@ decades ago: make the unit of concurrency also the unit of failure.
 
 A process runs its own code, owns its own state, and communicates only by
 sending messages. When it fails, it fails alone, and something else decides
-what happens next. Everything else here follows from taking that seriously.
+what happens next.
 
 ## Isolation is what makes it work
 
@@ -50,16 +50,28 @@ A supervisor is a process whose only job is starting children and reacting to
 their exits under a declared policy: restart always, restart only on abnormal
 exit, or never.
 
-Because it is data rather than logic, recovery becomes a property of how the
-system is *arranged* rather than something each module implements. A supervisor
-that has never heard of your failure mode still restarts your process
-correctly. This is the main reason BEAM systems tend to survive failures nobody
-anticipated.
+```rust,ignore
+// The supervisor owns the restart policy; callers address the worker by name.
+let sup = node.spawn_supervisor_blocking(
+    SupervisorSpec::new().intensity(3, Duration::from_secs(60)),
+)?;
+sup.start_child_blocking(Child::service(
+    atom("webhook_worker"),
+    ServiceSpec::typed(WebhookWorker::new).registered(atom("webhook_worker")),
+))?;
+// If webhook_worker panics on a bad payload, its private state is dropped
+// and the supervisor starts a fresh instance under the same registered name.
+```
 
-Restart budgets keep it honest. A supervisor that exceeds its intensity gives
-up and terminates, escalating to *its* supervisor. Restarting works because it
-clears transient bad state; a process that keeps dying does not have transient
-bad state, and looping forever would hide a real failure.
+Because supervision is data rather than per-call logic, recovery becomes a
+property of how the system is *arranged* rather than something each module
+implements. A supervisor that has never heard of your failure mode still
+restarts your process cleanly.
+
+Restart budgets keep supervision bounded. A supervisor that exceeds its
+intensity gives up and terminates, escalating to *its* supervisor. Restarting
+clears transient bad state; a process that keeps dying has a persistent fault,
+and looping forever would hide it.
 
 ## Messages are copied
 
@@ -68,12 +80,11 @@ guarantee: if the value were shared, the sender could mutate what the receiver
 is reading, and isolation would be a convention rather than a property.
 
 Large binaries are the pragmatic exception, shared by reference because they
-are immutable. The rule holds where it has to.
+are immutable.
 
-Mailboxes are unbounded, which trades a failure for a symptom: a process that
-receives faster than it consumes accumulates rather than crashing. That is
-usually the right default and occasionally the thing that eats your memory, so
-mailbox depth is worth watching. See
+Mailboxes are unbounded, which trades a send failure for queue growth: a
+process that receives faster than it consumes accumulates messages rather than
+crashing. Monitor mailbox depth under bursty load, and see
 [VM tuning](../reference/operations/vm-tuning.md) for `max_heap_size` limits
 and `message_queue_data` (`on_heap` vs. `off_heap`) mailbox memory controls.
 
@@ -105,12 +116,11 @@ supervisor restarting one has no special case for it.
 The extension is additive. Pure BEAM code observes BEAM semantics unchanged;
 what DREAM adds is available to code that asks for it.
 
-One caveat: isolation is a property of the *model*, and Rust lets you opt
-out. Two native processes can capture the same `Arc<Mutex<_>>`, and then a
-panic in one leaves the other holding poisoned shared state. Nothing stops you,
-and the recovery guarantees above stop applying to exactly the state you
-shared. Prefer passing values in messages, and share memory only where you
-would accept the same risk between threads.
+Isolation is a property of the *model*, and Rust still lets you opt out. Two
+native processes can capture the same `Arc<Mutex<_>>`, and then a panic in one
+leaves the other holding poisoned shared state. The recovery guarantees above
+stop applying to any state you share directly. Prefer passing values in
+messages, and share memory only where you accept the same risk between threads.
 
 ## Related
 
@@ -118,5 +128,5 @@ would accept the same risk between threads.
   [Supervision](../guides/supervision.md) put this to work.
 - [Ownership and lifetime](ownership-and-lifetime.md) covers who owns the VM
   these processes run in.
-- [Scheduling and fairness](scheduling.md) explains how thousands of them share
-  a few threads.
+- [Scheduling and fairness](scheduling.md) explains how thousands of processes
+  share a few threads.

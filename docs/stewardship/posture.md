@@ -25,8 +25,9 @@ and alternative execution homes are additive.
 ## Current stage
 
 DREAM is in pre-0.1 (`0.1.0-dev`) development toward its first public release
-series; earlier internal milestones are archived in `CHANGELOG.md` and annotated
-tags. [What works today](../reference/what-works.md) and
+series; prior internal milestones remain in Git history and annotated tags,
+while public release history begins in `CHANGELOG.md` with the first public
+release. [Features](../features.md) and
 [Known limitations](../reference/known-limitations.md) describe current
 capabilities, and ADR 0007 defines the later 1.0 stability commitment.
 
@@ -94,9 +95,10 @@ together:
 2. plain-English concept, guide, and reference documentation; and
 3. a concise, checked teaching example indexed in `examples/README.md`.
 
-Keep low-level VM plumbing (`RawWord`, `CoreBifEnv`, `BifVal`, raw storage wire
-records, and timeout-scaling boilerplate) encapsulated inside `crates/*` rather
-than leaking it into tutorials or user-facing examples.
+Keep low-level VM plumbing (`RawWord`, low-level `BifEnv` and `BifVal`
+internals, raw storage wire records, and timeout-scaling boilerplate)
+encapsulated inside `crates/*` rather than leaking it into tutorials or
+user-facing examples.
 
 ## Working disciplines
 
@@ -119,4 +121,4 @@ than leaking it into tutorials or user-facing examples.
   processes with an explicit interop contract.
 - It is not an in-process hostile-code sandbox.
 - It is not an alternative language ecosystem. Erlang, Elixir, Gleam, OTP
-  formats, and BEAM tooling remain first-class compatibility targets.
+  formats, and BEAM tooling remain native compatibility targets.
