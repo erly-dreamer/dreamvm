@@ -1571,6 +1571,30 @@ struct SlotInbox {
     quota: Option<Weak<IsolateQuotaAccount>>,
 }
 
+/// The BIF timers (`erlang:send_after/3,4`, `erlang:start_timer/3,4`) addressed
+/// to a process by pid. They belong to that process (`setup_bif_timer` in OTP's
+/// `erl_hl_timer.c`): its exit cancels them and suspending it pauses them. A
+/// timer is linked only while the process is alive, so one created for a dead
+/// pid is never armed. Lock order: this lock, then a timer stripe.
+#[derive(Default)]
+struct SlotBifTimers {
+    /// References of the armed timers, each held in its directory stripe.
+    armed: HashSet<u64>,
+    /// While the process is suspended: each paused timer's remaining time in
+    /// milliseconds and its message. OTP 29 cancels them on suspend and creates
+    /// them again with fresh references on resume (`erts_pause_bif_timers`,
+    /// `erts_resume_paused_bif_timers`).
+    paused: Option<Vec<(u64, DetachedTerm)>>,
+}
+
+/// What [`PidSlot::close_inbox`] takes from a process whose liveness ended.
+pub struct ClosedSlot {
+    /// Signals still queued, answered as signals to a dead process.
+    residual: Vec<SignalEnvelope, OriginAlloc<Processes>>,
+    /// BIF timers addressed to the process, cancelled with it.
+    bif_timers: SlotBifTimers,
+}
+
 pub struct PidSlot {
     state: AtomicU32,
     has_signals: AtomicBool,
@@ -1581,6 +1605,7 @@ pub struct PidSlot {
     /// `process_flag(scheduler, N)` moves the process; signals follow this.
     route: AtomicU64,
     inbox: Mutex<SlotInbox>,
+    bif_timers: Mutex<SlotBifTimers>,
     pub cur_mfa_packed: AtomicU64,
     /// Cached `(active_mod_id << 32) | pc` matching `cur_mfa_packed` so repeated
     /// turns parking at the same PC skip `CodeServer` lookup and binary search.
@@ -1653,6 +1678,7 @@ impl PidSlot {
                 signals: Vec::new_in(OriginAlloc::new()),
                 quota: None,
             }),
+            bif_timers: Mutex::new(SlotBifTimers::default()),
             cur_mfa_packed: AtomicU64::new(0),
             cur_mod_pc: AtomicU64::new(u64::MAX),
             total_heap_words: AtomicU64::new(0),
@@ -1917,13 +1943,10 @@ impl PidSlot {
         );
     }
 
-    /// Ends admission and drains the inbox. On final release it also consumes
-    /// the reservation, which remains held between begin-exit and final cleanup.
-    fn close_inbox(
-        &self,
-        generation: u16,
-        release: bool,
-    ) -> Option<Vec<SignalEnvelope, OriginAlloc<Processes>>> {
+    /// Ends admission and drains the inbox and the BIF timers addressed to the
+    /// process. On final release it also consumes the reservation, which remains
+    /// held between begin-exit and final cleanup.
+    fn close_inbox(&self, generation: u16, release: bool) -> Option<ClosedSlot> {
         let mut q = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
         let state = self.state.load(Ordering::Acquire);
         let reservation = u32::from(generation) | SLOT_RESERVED_BIT;
@@ -1943,7 +1966,17 @@ impl PidSlot {
         if let Some(acct) = quota.and_then(|quota| quota.upgrade()) {
             acct.release_process();
         }
-        Some(residual)
+        // Liveness ended before this lock: a timer linked later sees the process dead.
+        let bif_timers = core::mem::take(
+            &mut *self
+                .bif_timers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        Some(ClosedSlot {
+            residual,
+            bif_timers,
+        })
     }
 
     /// The owner drains the slot: whichever dirty list held it, it is queued on
@@ -2688,25 +2721,23 @@ impl SchedulerShardDir {
         self.free_slots.lock().unwrap().push((slot_idx, generation));
     }
 
-    /// Frees `pid`'s slot and returns the signals that reached it after its owner's
-    /// last drain. Returns `None` if `pid` has no current reservation here.
+    /// Frees `pid`'s slot and returns what it still held: the signals that reached
+    /// it after its owner's last drain and the BIF timers addressed to it. Returns
+    /// `None` if `pid` has no current reservation here.
     #[must_use]
-    pub fn release_slot(
-        &self,
-        pid: RawWord,
-    ) -> Option<Vec<SignalEnvelope, OriginAlloc<Processes>>> {
+    pub fn release_slot(&self, pid: RawWord) -> Option<ClosedSlot> {
         let (sched, cur_gen, slot_idx) = pid.as_pid()?;
         if sched != self.sched_id {
             return None;
         }
         let slot = self.slot_arc(slot_idx)?;
-        let residual = slot.close_inbox(cur_gen, true)?;
+        let closed = slot.close_inbox(cur_gen, true)?;
         let mut next_gen = cur_gen.wrapping_add(1) & 0x3FFF;
         if next_gen == 0 {
             next_gen = 1;
         }
         self.free_slots.lock().unwrap().push((slot_idx, next_gen));
-        Some(residual)
+        Some(closed)
     }
 
     #[inline]
@@ -3782,15 +3813,9 @@ pub struct PidSlotDirectory {
     /// Global earliest BIF timer deadline (`u64::MAX` when no BIF timers are armed).
     next_bif_timer_deadline_ms: AtomicU64,
     bif_min_lock: Mutex<()>,
+    /// Armed BIF timers by reference. Those addressed by pid are also linked
+    /// from the destination's [`PidSlot`].
     bif_timer_shards: [BifTimerShard; BIF_TIMER_SHARDS],
-    /// Published under the paused timer map lock. A clear flag skips the map
-    /// lock when arming PID timers.
-    has_paused_bif_timers: AtomicBool,
-    /// BIF timers addressed by pid to a suspended process, as `(time_left_ms, message)`.
-    /// OTP 29 cancels them on suspend and re-creates them with fresh references on
-    /// resume (`erts_pause_bif_timers`, `erts_resume_paused_bif_timers`).
-    /// When both locks are needed, take this one before the timer stripe.
-    paused_bif_timers: Mutex<HashMap<u64, Vec<(u64, DetachedTerm)>>>,
     has_subsystems: AtomicBool,
     subsystems_epoch: AtomicU64,
     subsystems: RwLock<Option<Arc<dyn CoreSubsystemHooks>>>,
@@ -3865,8 +3890,6 @@ impl PidSlotDirectory {
             next_bif_timer_deadline_ms: AtomicU64::new(u64::MAX),
             bif_min_lock: Mutex::new(()),
             bif_timer_shards: core::array::from_fn(|_| BifTimerShard::new()),
-            has_paused_bif_timers: AtomicBool::new(false),
-            paused_bif_timers: Mutex::new(HashMap::new()),
             has_subsystems: AtomicBool::new(false),
             subsystems_epoch: AtomicU64::new(0),
             subsystems: RwLock::new(None),
@@ -4119,6 +4142,10 @@ impl PidSlotDirectory {
         (prev, min)
     }
 
+    /// Arms a BIF timer. One addressed to a local pid is linked to that process:
+    /// it is never armed when the process is dead, starts paused while it is
+    /// suspended, and is cancelled when it exits. One addressed to a name stays
+    /// armed until it fires and resolves the name then.
     pub fn schedule_bif_timer(
         &self,
         ref_id: u64,
@@ -4133,58 +4160,47 @@ impl PidSlotDirectory {
         } else {
             crate::timeout::pos(now, delay_ms)
         };
-        let check_paused =
-            dest.as_pid().is_some() && self.has_paused_bif_timers.load(Ordering::Acquire);
-        self.insert_bif_timer(
-            ref_id,
-            now,
-            ScheduledBifTimer {
-                dest,
-                deadline_ms,
-                payload,
-            },
-            check_paused,
-        );
+        let timer = ScheduledBifTimer {
+            dest,
+            deadline_ms,
+            payload,
+        };
+        let Some((_, generation, _)) = dest.as_pid() else {
+            self.insert_bif_timer(ref_id, timer);
+            return;
+        };
+        let Some(slot) = self.slot_for_pid(dest) else {
+            return;
+        };
+        let mut links = slot
+            .bif_timers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Exit ends liveness before it takes the links, so this check decides
+        // whether the exit sees the timer or the timer sees the exit.
+        if !slot.matches_live(generation) {
+            return;
+        }
+        if let Some(paused) = links.paused.as_mut() {
+            paused.push((crate::timeout::left(now, deadline_ms), timer.payload));
+            return;
+        }
+        links.armed.insert(ref_id);
+        self.insert_bif_timer(ref_id, timer);
     }
 
-    fn insert_bif_timer(
-        &self,
-        ref_id: u64,
-        now: Duration,
-        timer: ScheduledBifTimer,
-        mut check_paused: bool,
-    ) {
+    fn insert_bif_timer(&self, ref_id: u64, timer: ScheduledBifTimer) {
         let dest = timer.dest;
         let deadline_ms = timer.deadline_ms;
         let shard = self.bif_timer_shard(ref_id);
-        let (prev_shard_min, live_min) = loop {
-            let mut paused = check_paused.then(|| {
-                self.paused_bif_timers
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-            });
-            if let Some(list) = paused.as_mut().and_then(|map| map.get_mut(&dest.0)) {
-                // A timer created for a suspended pid starts paused (`setup_bif_timer`).
-                list.push((crate::timeout::left(now, deadline_ms), timer.payload));
-                return;
-            }
+        let (prev_shard_min, live_min) = {
             let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
-            // A pause that already scanned this stripe published its flag before
-            // releasing the stripe. Retry under the map lock before expiry can
-            // see the new entry.
-            if !check_paused
-                && dest.as_pid().is_some()
-                && self.has_paused_bif_timers.load(Ordering::Acquire)
-            {
-                check_paused = true;
-                continue;
-            }
             let prev_shard_min = shard.next_deadline_ms.load(Ordering::Relaxed);
             guard.entries.insert(ref_id, timer);
             guard.heap.push(Reverse((deadline_ms, ref_id)));
             let live_min = guard.peek_live_deadline();
             shard.next_deadline_ms.store(live_min, Ordering::Release);
-            break (prev_shard_min, live_min);
+            (prev_shard_min, live_min)
         };
         if live_min != prev_shard_min {
             let (prev_global, new_global) = self.recompute_global_bif_min();
@@ -4209,98 +4225,104 @@ impl PidSlotDirectory {
         }
     }
 
+    /// Takes timer `ref_id` out of its stripe and republishes the stripe's
+    /// deadline. The caller recomputes the global minimum.
+    fn remove_bif_timer(&self, ref_id: u64) -> Option<ScheduledBifTimer> {
+        let shard = self.bif_timer_shard(ref_id);
+        let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entries.remove(&ref_id)?;
+        guard.compact_if_needed();
+        let live_min = guard.peek_live_deadline();
+        shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
+        Some(entry)
+    }
+
+    /// Forgets the link of a timer that fired or was cancelled. A destination
+    /// that already exited took its links with it.
+    fn unlink_bif_timer(&self, dest: RawWord, ref_id: u64) {
+        if let Some(slot) = self.slot_for_pid(dest) {
+            slot.bif_timers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .armed
+                .remove(&ref_id);
+        }
+    }
+
     /// Pauses every BIF timer addressed to `pid`. A second pause preserves
     /// the already parked timers and their remaining time.
     pub fn pause_bif_timers(&self, pid: RawWord) {
-        debug_assert!(pid.as_pid().is_some());
-        let mut paused = self
-            .paused_bif_timers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let std::collections::hash_map::Entry::Vacant(entry) = paused.entry(pid.0) else {
+        let Some(slot) = self.slot_for_pid(pid) else {
             return;
         };
-        let paused_list = entry.insert(Vec::new());
-        self.has_paused_bif_timers.store(true, Ordering::Release);
-        let now = self.clock_now();
-        let mut removed_any = false;
-        for shard in &self.bif_timer_shards {
-            // Also take empty stripes so a later insertion sees the pause flag.
-            let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let before = guard.entries.len();
-            guard.entries.retain(|_, t| {
-                if t.dest == pid {
-                    paused_list.push((
-                        crate::timeout::left(now, t.deadline_ms),
-                        core::mem::replace(&mut t.payload, DetachedTerm::immediate(RawWord::nil())),
-                    ));
-                    false
-                } else {
-                    true
-                }
-            });
-            if guard.entries.len() != before {
-                removed_any = true;
-                guard.compact_if_needed();
-                let live_min = guard.peek_live_deadline();
-                shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
-            }
+        let mut links = slot
+            .bif_timers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if links.paused.is_some() {
+            return;
         }
-        drop(paused);
+        let now = self.clock_now();
+        // Creation order, so timers due together keep their order on resume.
+        let mut refs: Vec<u64> = links.armed.drain().collect();
+        refs.sort_unstable();
+        let paused: Vec<_> = refs
+            .into_iter()
+            .filter_map(|ref_id| self.remove_bif_timer(ref_id))
+            .map(|t| (crate::timeout::left(now, t.deadline_ms), t.payload))
+            .collect();
+        let removed_any = !paused.is_empty();
+        links.paused = Some(paused);
+        drop(links);
         if removed_any {
             self.recompute_global_bif_min();
         }
     }
 
-    /// Re-arms the BIF timers paused for `pid` with their remaining time and fresh
-    /// references; with `discard` (the process exited) they are dropped instead.
-    pub fn resume_bif_timers(&self, pid: RawWord, discard: bool) {
-        let mut paused = self
-            .paused_bif_timers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(list) = paused.remove(&pid.0) else {
+    /// Re-arms the BIF timers paused for `pid` with their remaining time and
+    /// fresh references.
+    pub fn resume_bif_timers(&self, pid: RawWord) {
+        let Some(slot) = self.slot_for_pid(pid) else {
             return;
         };
-        if paused.is_empty() {
-            self.has_paused_bif_timers.store(false, Ordering::Release);
-        }
-        drop(paused);
-        if discard {
+        let mut links = slot
+            .bif_timers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(paused) = links.paused.take() else {
             return;
-        }
+        };
         let now = self.clock_now();
-        for (left_ms, payload) in list {
-            let deadline_ms = crate::timeout::pos(now, left_ms);
+        for (left_ms, payload) in paused {
+            let ref_id = alloc_kernel_ref_id();
+            links.armed.insert(ref_id);
             self.insert_bif_timer(
-                alloc_kernel_ref_id(),
-                now,
+                ref_id,
                 ScheduledBifTimer {
                     dest: pid,
-                    deadline_ms,
+                    deadline_ms: crate::timeout::pos(now, left_ms),
                     payload,
                 },
-                self.has_paused_bif_timers.load(Ordering::Acquire),
             );
         }
     }
 
     pub fn cancel_bif_timer(&self, ref_id: u64) -> Option<u64> {
         let now = self.clock_now();
-        let shard = self.bif_timer_shard(ref_id);
-        let (deadline_ms, was_earliest) = {
-            let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.entries.remove(&ref_id)?;
-            guard.compact_if_needed();
-            let prev_shard_min = shard.next_deadline_ms.load(Ordering::Relaxed);
-            let live_min = guard.peek_live_deadline();
-            shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
-            (entry.deadline_ms, entry.deadline_ms <= prev_shard_min)
-        };
-        if was_earliest && deadline_ms <= self.next_bif_timer_deadline_ms.load(Ordering::Acquire) {
+        let prev_shard_min = self
+            .bif_timer_shard(ref_id)
+            .next_deadline_ms
+            .load(Ordering::Relaxed);
+        let entry = self.remove_bif_timer(ref_id)?;
+        if entry.deadline_ms <= prev_shard_min
+            && entry.deadline_ms <= self.next_bif_timer_deadline_ms.load(Ordering::Acquire)
+        {
             self.recompute_global_bif_min();
         }
-        Some(crate::timeout::left(now, deadline_ms))
+        if entry.dest.as_pid().is_some() {
+            self.unlink_bif_timer(entry.dest, ref_id);
+        }
+        Some(crate::timeout::left(now, entry.deadline_ms))
     }
 
     pub fn read_bif_timer(&self, ref_id: u64) -> Option<u64> {
@@ -4317,26 +4339,38 @@ impl PidSlotDirectory {
         (d != u64::MAX).then_some(d)
     }
 
-    /// Drops scheduled BIF timers (`erlang:send_after` / `start_timer`), optionally scoped to `pid_filter`.
+    /// Drops armed BIF timers (`erlang:send_after` / `start_timer`): those
+    /// addressed by pid to `pid_filter`, or every one.
     pub fn clear_bif_timers(&self, pid_filter: Option<RawWord>) -> usize {
-        let mut dropped = 0usize;
-        for shard in &self.bif_timer_shards {
-            let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let before = guard.entries.len();
-            match pid_filter {
-                None => {
-                    guard.entries.clear();
-                    guard.heap.clear();
-                }
-                Some(p) => {
-                    guard.entries.retain(|_, t| t.dest != p);
-                    guard.compact_if_needed();
+        let dropped = if let Some(pid) = pid_filter {
+            let Some(slot) = self.slot_for_pid(pid) else {
+                return 0;
+            };
+            let refs: Vec<u64> = slot
+                .bif_timers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .armed
+                .drain()
+                .collect();
+            refs.into_iter()
+                .filter(|&ref_id| self.remove_bif_timer(ref_id).is_some())
+                .count()
+        } else {
+            let mut cleared = Vec::new();
+            for shard in &self.bif_timer_shards {
+                let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+                cleared.extend(guard.entries.drain().map(|(ref_id, t)| (t.dest, ref_id)));
+                guard.heap.clear();
+                shard.next_deadline_ms.store(u64::MAX, Ordering::SeqCst);
+            }
+            for &(dest, ref_id) in &cleared {
+                if dest.as_pid().is_some() {
+                    self.unlink_bif_timer(dest, ref_id);
                 }
             }
-            dropped += before.saturating_sub(guard.entries.len());
-            let live_min = guard.peek_live_deadline();
-            shard.next_deadline_ms.store(live_min, Ordering::SeqCst);
-        }
+            cleared.len()
+        };
         self.recompute_global_bif_min();
         dropped
     }
@@ -4366,7 +4400,7 @@ impl PidSlotDirectory {
         if target_ms < self.next_bif_timer_deadline_ms.load(Ordering::Acquire) {
             return 0;
         }
-        let mut expired: Vec<ScheduledBifTimer> = Vec::new();
+        let mut expired: Vec<(u64, ScheduledBifTimer)> = Vec::new();
         for shard in &self.bif_timer_shards {
             if shard.next_deadline_ms.load(Ordering::Acquire) > target_ms {
                 continue;
@@ -4381,7 +4415,7 @@ impl PidSlotDirectory {
                     && entry.deadline_ms == deadline_ms
                     && let Some(t) = guard.entries.remove(&ref_id)
                 {
-                    expired.push(t);
+                    expired.push((ref_id, t));
                 }
             }
             let live_min = guard.peek_live_deadline();
@@ -4389,8 +4423,9 @@ impl PidSlotDirectory {
         }
         self.recompute_global_bif_min();
         let count = expired.len();
-        for t in expired {
+        for (ref_id, t) in expired {
             let resolved_pid = if t.dest.as_pid().is_some() {
+                self.unlink_bif_timer(t.dest, ref_id);
                 Some(t.dest)
             } else if let Some(name_atom) = t.dest.as_atom() {
                 self.whereis_name(name_atom)
@@ -4810,13 +4845,13 @@ impl PidSlotDirectory {
         let Some((sched, generation, slot_idx)) = pid.as_pid() else {
             return;
         };
-        if let Some(residual) = self
+        if let Some(closed) = self
             .shards
             .get(sched as usize)
             .and_then(|shard| shard.slot_arc(slot_idx))
             .and_then(|slot| slot.close_inbox(generation, false))
         {
-            self.answer_signals_after_exit(pid, residual);
+            self.finish_closed_slot(pid, closed);
         }
     }
 
@@ -4825,12 +4860,29 @@ impl PidSlotDirectory {
     pub fn release_pid(&self, pid: RawWord) {
         if let Some((sched, _, _)) = pid.as_pid()
             && let Some(shard) = self.shards.get(sched as usize)
-            && let Some(residual) = shard.release_slot(pid)
+            && let Some(closed) = shard.release_slot(pid)
         {
             self.unregister_pid(pid);
             self.live_actors.fetch_sub(1, Ordering::AcqRel);
-            self.answer_signals_after_exit(pid, residual);
+            self.finish_closed_slot(pid, closed);
         }
+    }
+
+    /// Cancels the BIF timers of a process whose liveness ended
+    /// (`erts_cancel_bif_timers`) and answers the signals left in its inbox.
+    fn finish_closed_slot(&self, pid: RawWord, closed: ClosedSlot) {
+        let ClosedSlot {
+            residual,
+            bif_timers,
+        } = closed;
+        let mut removed_any = false;
+        for ref_id in bif_timers.armed {
+            removed_any |= self.remove_bif_timer(ref_id).is_some();
+        }
+        if removed_any {
+            self.recompute_global_bif_min();
+        }
+        self.answer_signals_after_exit(pid, residual);
     }
 
     /// Exports `(name_atom, pid)` pairs for boot-snapshot capture, sorted deterministically by atom ID.
@@ -6676,7 +6728,7 @@ fn fold_suspend_signal(
             {
                 actor.hot.active_timer = wheel.schedule(left_ms, pid.0);
             }
-            dir.resume_bif_timers(pid, false);
+            dir.resume_bif_timers(pid);
             if let Some(slot) = dir.slot_for_pid(pid) {
                 slot.proc_flags_bits
                     .fetch_and(!PROC_FLAG_SUSPENDED, Ordering::AcqRel);
@@ -6738,7 +6790,8 @@ pub fn send_tagged_reply(
 }
 
 /// Releases the suspend relationships of an exiting process: every process it suspends
-/// loses this hold, every suspender forgets it, and its own paused BIF timers are dropped.
+/// loses this hold and every suspender forgets it. Its paused BIF timers end with
+/// the rest of its BIF timers when its liveness ends.
 pub fn release_suspend_on_exit(actor: &mut Actor, dir: &PidSlotDirectory) {
     let Some(cold) = actor.exec.cold_suspended.as_mut() else {
         return;
@@ -6755,9 +6808,6 @@ pub fn release_suspend_on_exit(actor: &mut Actor, dir: &PidSlotDirectory) {
         );
     }
     let suspenders = core::mem::replace(&mut cold.suspended_by, Vec::new_in(OriginAlloc::new()));
-    if !suspenders.is_empty() {
-        dir.resume_bif_timers(pid, true);
-    }
     for suspender in suspenders {
         let _ = dir.send_signal(
             suspender,
@@ -7009,37 +7059,47 @@ mod kernel_tests {
         dir.pause_bif_timers(pid);
 
         assert_eq!(dir.advance_bif_timers_to(30), 0);
-        dir.resume_bif_timers(pid, false);
+        dir.resume_bif_timers(pid);
         assert_eq!(dir.earliest_bif_timer_deadline(), Some(45));
         assert_eq!(dir.advance_bif_timers_to(45), 1);
         assert_eq!(dir.advance_bif_timers_to(50), 1);
     }
 
     #[test]
-    fn timer_insertion_rechecks_pause_after_sampling_a_clear_flag() {
+    fn exit_cancels_the_bif_timers_addressed_to_the_pid() {
         let dir = PidSlotDirectory::new(1, 1, 2, 3);
-        let (_, pid, _) = dir.reserve_pid_on(0);
-        let check_paused = dir.has_paused_bif_timers.load(Ordering::Acquire);
-        assert!(!check_paused);
-        // Pause scans the stripe between the scheduler's initial check and insertion.
-        dir.pause_bif_timers(pid);
-        dir.insert_bif_timer(
-            11,
-            Duration::ZERO,
-            ScheduledBifTimer {
-                dest: pid,
-                deadline_ms: 10,
-                payload: DetachedTerm::immediate(RawWord::nil()),
-            },
-            check_paused,
-        );
-        assert_eq!(dir.read_bif_timer(11), None);
-        assert_eq!(dir.advance_bif_timers_to(20), 0);
+        let nil = || DetachedTerm::immediate(RawWord::nil());
+        let (_, exiting, _) = dir.reserve_pid_on(0);
+        let (_, native, _) = dir.reserve_pid_on(0);
+        let (_, other, _) = dir.reserve_pid_on(0);
+        dir.schedule_bif_timer(1, 10, false, exiting, nil());
+        dir.schedule_bif_timer(2, 20, false, exiting, nil());
+        dir.schedule_bif_timer(3, 15, false, native, nil());
+        dir.schedule_bif_timer(4, 40, false, other, nil());
+        dir.schedule_bif_timer(5, 30, false, RawWord::atom(7), nil());
+        dir.pause_bif_timers(native);
+        dir.schedule_bif_timer(6, 25, false, native, nil());
+        assert_eq!(dir.earliest_bif_timer_deadline(), Some(10));
 
-        dir.resume_bif_timers(pid, false);
-        assert!(!dir.has_paused_bif_timers.load(Ordering::Acquire));
+        // A BEAM exit ends liveness first; a native process may only release its pid.
+        dir.begin_exit(exiting);
+        dir.release_pid(native);
+        assert_eq!(dir.read_bif_timer(1), None);
+        assert_eq!(dir.read_bif_timer(2), None);
+        assert_eq!(dir.read_bif_timer(4), Some(40));
+        assert_eq!(dir.read_bif_timer(5), Some(30));
         assert_eq!(dir.earliest_bif_timer_deadline(), Some(30));
-        assert_eq!(dir.advance_bif_timers_to(30), 1);
+
+        // A dead pid never arms a timer, nor does a reused slot inherit one.
+        dir.release_pid(exiting);
+        dir.schedule_bif_timer(7, 5, false, exiting, nil());
+        assert_eq!(dir.read_bif_timer(7), None);
+        let (_, reused, _) = dir.reserve_pid_on(0);
+        dir.schedule_bif_timer(8, 50, false, reused, nil());
+        assert_eq!(dir.read_bif_timer(8), Some(50));
+        assert_eq!(dir.cancel_bif_timer(4), Some(40));
+        assert_eq!(dir.advance_bif_timers_to(100), 2);
+        assert_eq!(dir.earliest_bif_timer_deadline(), None);
     }
 
     #[test]
