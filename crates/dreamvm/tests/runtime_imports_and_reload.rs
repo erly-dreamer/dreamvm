@@ -72,6 +72,37 @@ mod hygiene {
     pub(super) fn pair((a, b): (i64, i64)) -> i64;
 }
 
+// Kept parameter names may collide with declared imports (`id`, `node`),
+// use raw identifiers (`r#type`), occupy the synthetic namespace
+// (`__arg_0`), match a registration static (`F_1_IMPORT`), and composite
+// patterns skip occupied synthetic spellings. Compile-only: the wire
+// targets are not real erlang exports.
+#[allow(dead_code)]
+#[deny(unused_mut)]
+#[beam_module("erlang")]
+mod occupied_names {
+    #[import]
+    pub(super) fn check(r#type: Atom) -> bool;
+
+    #[import]
+    pub(super) fn id(id: i64) -> i64;
+
+    #[import]
+    pub(super) fn node() -> Atom;
+
+    #[import]
+    pub(super) fn disconnect(node: Atom) -> bool;
+
+    #[import]
+    pub(super) fn __arg_0(x: i64) -> i64;
+
+    #[import]
+    pub(super) fn pair((a, b): (i64, i64), (c, d): (i64, i64)) -> i64;
+
+    #[import]
+    pub(super) fn f(F_1_IMPORT: String) -> i64;
+}
+
 #[beam_module("erlang")]
 mod cfg_switched {
     #[import]

@@ -25,7 +25,7 @@
 //! rename of it) supplies the component paths, while a consumer depending only
 //! on the `dreamvm`, `dreamvm-native`, or `rustler` facade routes them through
 //! the facade's `__private` module. Authored callback tokens are emitted
-//! unchanged — the macro never scans or rewrites them.
+//! unchanged - the macro never scans or rewrites them.
 
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};

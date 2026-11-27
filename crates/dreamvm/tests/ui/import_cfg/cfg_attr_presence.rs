@@ -1,6 +1,6 @@
 //! A `#[cfg_attr(pred, cfg(inner))]` gate disables its declaration exactly
 //! when both predicates hold, and a `#[cfg_attr(all(), deprecated)]` helper
-//! attribute compiles even under `deny(unused_attributes, deprecated)` —
+//! attribute compiles even under `deny(unused_attributes, deprecated)` -
 //! callable-facing attributes stay off the registration static and the
 //! inventory submission.
 #![deny(unused_attributes, deprecated)]
