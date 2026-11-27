@@ -21,7 +21,14 @@ fn make_atom(s: &str) -> erly_symbols::Atom {
 
 fn extract_list_elements(t: &Term) -> &[Term] {
     match t {
-        Term::List { elements, .. } => elements.as_slice(),
+        Term::List { elements, tail } => {
+            assert_eq!(
+                tail.as_ref(),
+                &Term::Nil,
+                "expected proper list with Nil tail, got tail {tail:?}"
+            );
+            elements.as_slice()
+        }
         Term::Nil => &[],
         _ => panic!("expected list, got {t:?}"),
     }

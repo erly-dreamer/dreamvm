@@ -965,10 +965,15 @@ fn replace_path_unknown_error_atom_is_unknown_atom_value() {
 }
 
 #[test]
-fn replace_path_malformed_badarg_tuple_reports_shape() {
+fn replace_path_unknown_tuple_tag_reports_shape() {
+    // Proper 2-element payload under an unknown tag, so this test isolates
+    // tag validation rather than payload validation.
     let reason = Term::Tuple(vec![
         atom_term("not_badarg"),
-        Term::Binary(vec![1, 2, 3, 4]),
+        Term::List {
+            elements: vec![atom_term("name"), charlist("/dir")],
+            tail: Box::new(Term::Nil),
+        },
     ]);
     let result = parse_replace_path_reply(error_tuple(reason));
 
@@ -979,6 +984,64 @@ fn replace_path_malformed_badarg_tuple_reports_shape() {
             got: TermDescription::Tuple(2),
             ..
         })
+    ));
+}
+
+#[test]
+fn replace_path_malformed_badarg_tuple_reports_shape() {
+    let non_list = Term::Tuple(vec![atom_term("badarg"), Term::Binary(vec![1, 2, 3, 4])]);
+    assert!(matches!(
+        parse_replace_path_reply(error_tuple(non_list)),
+        Err(CodeError::WrongValueType {
+            key: "reason",
+            got: TermDescription::Tuple(2),
+            ..
+        })
+    ));
+
+    // Two head elements with an improper tail: the 2-element length check
+    // alone would accept this, so only proper-list (tail) validation rejects
+    // it. Removing tail validation makes this assertion fail red.
+    let improper_list = Term::Tuple(vec![
+        atom_term("badarg"),
+        Term::List {
+            elements: vec![atom_term("name"), charlist("/dir")],
+            tail: Box::new(atom_term("tail")),
+        },
+    ]);
+    assert!(matches!(
+        parse_replace_path_reply(error_tuple(improper_list)),
+        Err(CodeError::WrongValueType {
+            key: "reason",
+            got: TermDescription::Tuple(2),
+            ..
+        })
+    ));
+
+    // OTP emits exactly {badarg, [Name, Dir]}: wrong-length proper lists are
+    // rejected too.
+    let empty = Term::Tuple(vec![atom_term("badarg"), Term::Nil]);
+    assert!(matches!(
+        parse_replace_path_reply(error_tuple(empty)),
+        Err(CodeError::WrongValueType { key: "reason", .. })
+    ));
+
+    let one_element = Term::Tuple(vec![
+        atom_term("badarg"),
+        proper_list(vec![atom_term("only_one")]),
+    ]);
+    assert!(matches!(
+        parse_replace_path_reply(error_tuple(one_element)),
+        Err(CodeError::WrongValueType { key: "reason", .. })
+    ));
+
+    let three_elements = Term::Tuple(vec![
+        atom_term("badarg"),
+        proper_list(vec![atom_term("a"), atom_term("b"), atom_term("c")]),
+    ]);
+    assert!(matches!(
+        parse_replace_path_reply(error_tuple(three_elements)),
+        Err(CodeError::WrongValueType { key: "reason", .. })
     ));
 }
 
@@ -1191,13 +1254,14 @@ fn where_is_file_rejects_unknown_atom_and_improper_charlist() {
 
 #[test]
 fn where_is_file_badrpc_preserves_reason() {
-    let reply = tuple2(atom_term("badrpc"), atom_term("nodedown"));
+    let expected_reason = atom_term("nodedown");
+    let reply = tuple2(atom_term("badrpc"), expected_reason.clone());
     assert!(matches!(
         parse_where_is_file_reply(reply),
         Err(CodeError::BadRpc {
             call: "code:where_is_file/1",
-            ..
-        })
+            reason,
+        }) if *reason == expected_reason
     ));
 }
 
@@ -1232,13 +1296,14 @@ fn is_loaded_rejects_wrong_tuple_tag_and_malformed_source() {
 
 #[test]
 fn is_loaded_badrpc_preserves_reason() {
-    let reply = tuple2(atom_term("badrpc"), atom_term("nodedown"));
+    let expected_reason = atom_term("nodedown");
+    let reply = tuple2(atom_term("badrpc"), expected_reason.clone());
     assert!(matches!(
         parse_is_loaded_reply(reply),
         Err(CodeError::BadRpc {
             call: "code:is_loaded/1",
-            ..
-        })
+            reason,
+        }) if *reason == expected_reason
     ));
 }
 

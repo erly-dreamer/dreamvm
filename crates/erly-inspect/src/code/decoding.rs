@@ -828,14 +828,28 @@ pub fn parse_replace_path_reply(mut term: Term) -> Result<ReplacePathOutcome, Co
                         call,
                     }),
                 },
-                reason @ Term::Tuple(inner) if inner.len() == 2 => match &inner[0] {
-                    Term::Atom(tag) if tag.as_str() == "badarg" => Ok(ReplacePathOutcome::BadArg),
-                    _ => Err(CodeError::WrongValueType {
-                        key: "reason",
-                        call,
-                        got: describe_term(reason),
-                    }),
-                },
+                reason @ Term::Tuple(inner) if inner.len() == 2 => {
+                    // OTP code_server.erl emits {badarg, [Name, Dir]}: the
+                    // two original replace_path arguments as a proper
+                    // 2-element list, never Nil, a 1-element list, or a
+                    // longer one.
+                    let is_badarg_tag =
+                        matches!(&inner[0], Term::Atom(tag) if tag.as_str() == "badarg");
+                    let two_args = matches!(
+                        &inner[1],
+                        Term::List { elements, tail }
+                            if elements.len() == 2 && matches!(tail.as_ref(), Term::Nil)
+                    );
+                    if is_badarg_tag && two_args {
+                        Ok(ReplacePathOutcome::BadArg)
+                    } else {
+                        Err(CodeError::WrongValueType {
+                            key: "reason",
+                            call,
+                            got: describe_term(reason),
+                        })
+                    }
+                }
                 other => Err(CodeError::WrongValueType {
                     key: "reason",
                     call,

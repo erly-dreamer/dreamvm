@@ -1,6 +1,11 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use dreamvm_test_support::otp_harness::mock::{
-    MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list,
+    MockAdapter, MockError, MockWaker, atom, atom_term, mock_peer_info, mock_rpc, proper_list,
 };
+use erly_dist::blocking::Adapter;
+use erly_dist::{DFlags, DistEvent, DistMessage};
 use erly_etf::Term;
 use erly_symbols::Atom;
 
@@ -18,6 +23,36 @@ fn build_live(replies: Vec<Term>) -> CodeClient<MockAdapter> {
 fn build_failing_live() -> CodeClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
     CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+/// Recording wrapper over [`MockAdapter`] that logs every `poll` budget the
+/// drive loop requests, so tests can assert the non-blocking final deadline
+/// drain (`Duration::ZERO`) directly instead of measuring wall-clock time.
+struct PollRecordingAdapter {
+    inner: MockAdapter,
+    poll_budgets: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl Adapter for PollRecordingAdapter {
+    type Error = MockError;
+    type Waker = MockWaker;
+
+    fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
+        self.inner.send(msg)
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
+        self.poll_budgets.lock().unwrap().push(timeout);
+        self.inner.poll(timeout)
+    }
+
+    fn waker(&self) -> MockWaker {
+        self.inner.waker()
+    }
+
+    fn negotiated_flags(&self) -> DFlags {
+        self.inner.negotiated_flags()
+    }
 }
 
 fn charlist(s: &str) -> Term {
@@ -240,17 +275,71 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     );
 }
 
-/// `RpcTimeout` surfaces when no reply arrives. A short per-call timeout
-/// (via `set_rpc_timeout`) keeps this fast so it runs by default rather
-/// than waiting the 5s production default.
+/// A zero reply-wait budget must be honored literally: the drive loop
+/// performs its single non-blocking final drain (`poll(Duration::ZERO)`) and
+/// surfaces `RpcTimeout` with the exact call label. A poll-budget fallback
+/// that substitutes a default wait (or any positive budget) for the zero
+/// budget records non-zero poll budgets and fails the recorded-budget check.
 #[test]
-fn rpc_timeout_surfaces_on_no_reply() {
-    let mut live = build_live(vec![]); // No replies queued.
-    live.set_rpc_timeout(std::time::Duration::from_millis(50));
+fn rpc_zero_budget_times_out_without_default_fallback() {
+    let (inner, _sent) = MockAdapter::new(vec![]); // No replies queued.
+    let poll_budgets = Arc::new(Mutex::new(Vec::new()));
+    let adapter = PollRecordingAdapter {
+        inner,
+        poll_budgets: Arc::clone(&poll_budgets),
+    };
+    let mut live = CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    live.set_rpc_timeout(Duration::ZERO);
+    assert_eq!(live.rpc_timeout(), Duration::ZERO);
     let err = live.all_loaded().unwrap_err();
     assert!(
-        matches!(err, CodeClientError::RpcTimeout { .. }),
-        "expected RpcTimeout, got {err:?}"
+        matches!(
+            err,
+            CodeClientError::RpcTimeout {
+                call: "code:all_loaded"
+            }
+        ),
+        "expected RpcTimeout for code:all_loaded, got {err:?}"
+    );
+    assert_eq!(
+        poll_budgets.lock().unwrap().as_slice(),
+        &[Duration::ZERO],
+        "a zero budget must poll exactly once, non-blocking"
+    );
+}
+
+/// The drive loop must actually wait for a reply: with a generous 500ms
+/// budget and an immediately-available reply, the first poll budget recorded
+/// at the adapter boundary stays large (at least 100ms) and within the
+/// configured timeout. The drive loop slices waits at an internal 200ms
+/// maximum, so the expected budget is the slice cap; the 100ms floor
+/// deterministically rejects both a forced `Duration::ZERO` and a smaller
+/// substituted budget (e.g. 25ms) while leaving ample scheduling headroom.
+#[test]
+fn rpc_first_poll_budget_is_positive_within_configured_timeout() {
+    let configured = Duration::from_millis(500);
+    let (inner, _sent) = MockAdapter::new(vec![Term::Nil]); // Immediate reply.
+    let poll_budgets = Arc::new(Mutex::new(Vec::new()));
+    let adapter = PollRecordingAdapter {
+        inner,
+        poll_budgets: Arc::clone(&poll_budgets),
+    };
+    let mut live = CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    live.set_rpc_timeout(configured);
+    assert_eq!(live.rpc_timeout(), configured);
+    let modules = live
+        .all_loaded()
+        .expect("all_loaded with an immediate reply must succeed");
+    assert!(modules.is_empty());
+    let budgets = poll_budgets.lock().unwrap();
+    assert!(
+        !budgets.is_empty(),
+        "the drive loop must poll at least once: {budgets:?}"
+    );
+    assert!(
+        budgets[0] >= Duration::from_millis(100) && budgets[0] <= configured,
+        "first poll budget must keep a substantial slice of the configured \
+         500ms budget, got {budgets:?}"
     );
 }
 

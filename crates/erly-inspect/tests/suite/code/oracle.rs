@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use erly_etf::{Term, decode_with_prefix};
 use erly_inspect::code::{
     AddPathOutcome, AtomicLoadErrorReason, AtomicLoadOutcome, CodeMode, DebugInfo, DelPathOutcome,
@@ -64,10 +66,22 @@ fn decode_reply(entry: &Entry) -> Term {
 // Oracle test
 // ---------------------------------------------------------------------------
 
+/// Expected number of scenarios in `code_oracle.toml`. The dispatch `match`
+/// below handles each label one-to-one (and rejects unknown labels), the loop
+/// rejects duplicate entries, and the final assertion requires exactly this
+/// many unique labels -- so every scenario is exercised exactly once.
+const EXPECTED_SCENARIO_COUNT: usize = 48;
+
 #[test]
 fn code_decoders_match_otp() {
     let entries = load_oracle();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     for entry in &entries {
+        assert!(
+            seen.insert(entry.bif.as_str()),
+            "duplicate oracle entry for bif {:?}",
+            entry.bif
+        );
         let reply = decode_reply(entry);
         match entry.bif.as_str() {
             "all_loaded" => assert_all_loaded(entry, reply),
@@ -179,6 +193,11 @@ fn code_decoders_match_otp() {
             other => panic!("unknown bif in oracle entry: {other:?}"),
         }
     }
+    assert_eq!(
+        seen.len(),
+        EXPECTED_SCENARIO_COUNT,
+        "code_oracle.toml must exercise every expected scenario exactly once"
+    );
 }
 
 // ---------------------------------------------------------------------------
