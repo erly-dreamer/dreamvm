@@ -35,6 +35,11 @@
          clear/0]).
 
 -define(COORD, delx_coord).
+%% The coordinator owns each phase's receive window; the caller waits that
+%% window plus a reply grace, so a phase timeout arrives as the phase's own
+%% error (e.g. `link_barrier_timeout`) rather than `coord_timeout`.
+-define(PHASE_TIMEOUT, 10000).
+-define(REPLY_GRACE, 5000).
 
 %% Ensure the registered coordinator is running. Idempotent: a second start/0
 %% (e.g. a retry, or both rpc paths racing) returns ok without respawning.
@@ -111,11 +116,19 @@ clear() ->
 %% --- request/reply plumbing ------------------------------------------------
 
 call(Msg) ->
+    %% A collect phase waits the caller-supplied window; every other phase
+    %% waits the shared ?PHASE_TIMEOUT. The caller's budget is the phase
+    %% window plus the reply grace, so the coordinator's own phase outcome
+    %% always has time to arrive.
+    PhaseBudget = case Msg of
+        {collect, _, TimeoutMs} -> TimeoutMs;
+        _ -> ?PHASE_TIMEOUT
+    end,
     Ref = make_ref(),
     ?COORD ! {req, Ref, self(), Msg},
     receive
         {reply, Ref, R} -> R
-    after 10000 ->
+    after PhaseBudget + ?REPLY_GRACE ->
         {error, coord_timeout}
     end.
 
@@ -127,7 +140,7 @@ coord_loop() ->
             Pid ! {link_barrier, self(), Barrier},
             Reply = receive
                 {link_barrier, Pid, Barrier} -> ok
-            after 10000 ->
+            after ?PHASE_TIMEOUT ->
                 {error, link_barrier_timeout}
             end,
             From ! {reply, Ref, Reply},

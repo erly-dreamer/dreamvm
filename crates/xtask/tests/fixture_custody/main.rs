@@ -25,6 +25,7 @@ use std::time::Duration;
 use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 use dreamvm_test_support::fixtures::fixture_bytes;
 
+mod coord_timeout;
 mod flag_report;
 
 /// The wall-clock bound of one `erlc` or `erl` leg.

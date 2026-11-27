@@ -47,11 +47,15 @@
 %%
 %% Run against the mise-pinned OTP:
 %%
-%%   cd crates/dreamvm-test-fixtures
+%%   cd crates/dreamvm-test-support
 %%   mise exec -- escript sources/dist_exit_link_make_oracle.escript
 
 -mode(compile).
 -compile(nowarn_deprecated_catch).
+
+%% dist_exit_link_drv's ?PHASE_TIMEOUT: every non-collect coordinator phase
+%% owns this window before reporting its own outcome.
+-define(DRV_PHASE_WINDOW, 10000).
 
 main(_) ->
     FixturesCrate = filename:dirname(filename:dirname(escript:script_name())),
@@ -93,18 +97,35 @@ main(_) ->
             _ = (catch peer:stop(Peer2))
         end,
 
-    Oracle = {exit_link_oracle, Steps},
+    ok = publish_oracle(OutDir, Steps),
+    ok.
+
+%% Publish only a complete capture: a phase that timed out or observed
+%% the wrong semantic would otherwise rewrite the committed reference
+%% with invalid data. `unlink`'s `none` is the only valid absence.
+publish_oracle(OutDir, Steps) ->
+    case Steps of
+        [{exit2, target_died},
+         {link_die, boom},
+         {unlink, none},
+         {nodedown, noconnection}] ->
+            ok;
+        _ ->
+            io:format(standard_error, "invalid oracle capture: ~p~n", [Steps]),
+            erlang:error({invalid_oracle_capture, Steps})
+    end,
     Header = io_lib:format("%% OTP (mise-pinned canonical): ~s~n", [read_otp_version()]),
-    Term = io_lib:format("~tp.~n", [Oracle]),
+    Term = io_lib:format("~tp.~n", [{exit_link_oracle, Steps}]),
     Bytes = unicode:characters_to_binary([Header, Term]),
     ok = file:write_file(filename:join(OutDir, "exit_link.oracle"), Bytes),
-    io:format("dist_exit_link oracle written to ~s: ~p~n", [OutDir, Oracle]),
+    io:format("dist_exit_link oracle written to ~s: ~p~n",
+              [OutDir, {exit_link_oracle, Steps}]),
     ok.
 
 %% step 1: N1 does exit(TargetOnN2, kill); target on N2 must die.
 step_exit2(Peer1, Peer2) ->
     Target = peer:call(Peer2, dist_exit_link_drv, spawn_target, []),
-    ok = peer:call(Peer1, dist_exit_link_drv, exit_remote, [Target, kill]),
+    ok = drv_call(Peer1, exit_remote, [Target, kill], ?DRV_PHASE_WINDOW),
     case await(fun() ->
                    peer:call(Peer2, dist_exit_link_drv, target_alive, [Target])
                        =:= false
@@ -115,34 +136,58 @@ step_exit2(Peer1, Peer2) ->
 
 %% step 2: N1 links TargetOnN2; target exits abnormally; N1 gets the EXIT.
 step_link_die(Peer1, Peer2) ->
-    ok = peer:call(Peer1, dist_exit_link_drv, clear, []),
+    ok = drv_call(Peer1, clear, [], ?DRV_PHASE_WINDOW),
     Target = peer:call(Peer2, dist_exit_link_drv, spawn_target, []),
-    ok = peer:call(Peer1, dist_exit_link_drv, link_remote, [Target]),
+    ok = drv_call(Peer1, link_remote, [Target], ?DRV_PHASE_WINDOW),
     %% Make the target exit abnormally with reason `boom`.
     ok = peer:call(Peer2, dist_exit_link_drv, kill_target, [Target]),
-    peer:call(Peer1, dist_exit_link_drv, collect_exit, [Target, 5000]).
+    drv_call(Peer1, collect_exit, [Target, 5000], 5000).
 
 %% step 3: N1 links then unlinks; target exits; N1 must NOT get the EXIT.
 step_unlink(Peer1, Peer2) ->
-    ok = peer:call(Peer1, dist_exit_link_drv, clear, []),
+    ok = drv_call(Peer1, clear, [], ?DRV_PHASE_WINDOW),
     Target = peer:call(Peer2, dist_exit_link_drv, spawn_target, []),
-    ok = peer:call(Peer1, dist_exit_link_drv, link_remote, [Target]),
-    ok = peer:call(Peer1, dist_exit_link_drv, unlink_remote, [Target]),
+    ok = drv_call(Peer1, link_remote, [Target], ?DRV_PHASE_WINDOW),
+    ok = drv_call(Peer1, unlink_remote, [Target], ?DRV_PHASE_WINDOW),
     %% Give the UNLINK_ID/ACK handshake time to drain before the target dies.
     timer:sleep(500),
     ok = peer:call(Peer2, dist_exit_link_drv, kill_target, [Target]),
-    peer:call(Peer1, dist_exit_link_drv, collect_exit, [Target, 1500]).
+    %% kill_target/1 only queues the exit, so `none` from the collect below
+    %% is trustworthy only once the target has actually died: a late EXIT
+    %% could still be in flight while it lives. Confirm its death with the
+    %% same bounded wait step_exit2/2 uses; a target alive past the bound
+    %% makes the capture invalid, so the generation fails instead.
+    case await(fun() ->
+                   peer:call(Peer2, dist_exit_link_drv, target_alive, [Target])
+                       =:= false
+               end, 40) of
+        ok -> ok;
+        {error, timeout} ->
+            io:format(standard_error, "unlink target still alive: ~p~n",
+                      [Target]),
+            erlang:error({unlink_target_still_alive, Target})
+    end,
+    drv_call(Peer1, collect_exit, [Target, 1500], 1500).
 
 %% step 4: N1 links TargetOnN2; N2 is hard-killed; N1 gets noconnection EXIT.
 step_nodedown(Peer1, Peer2, _Cookie, _Ebin) ->
-    ok = peer:call(Peer1, dist_exit_link_drv, clear, []),
+    ok = drv_call(Peer1, clear, [], ?DRV_PHASE_WINDOW),
     Target = peer:call(Peer2, dist_exit_link_drv, spawn_target, []),
-    ok = peer:call(Peer1, dist_exit_link_drv, link_remote, [Target]),
+    ok = drv_call(Peer1, link_remote, [Target], ?DRV_PHASE_WINDOW),
     %% Hard-kill N2 (abrupt, like kill -9): the dist connection drops and N1's
     %% net_kernel delivers a `noconnection` exit over the dist link.
     catch peer:call(Peer2, erlang, halt, [0]),
     catch peer:stop(Peer2),
-    peer:call(Peer1, dist_exit_link_drv, collect_exit, [Target, 15000]).
+    drv_call(Peer1, collect_exit, [Target, 15000], 15000).
+
+%% Coordinator-routed calls carry an explicit peer deadline 5000 ms ABOVE the
+%% driver's own worst-case wait: the driver's `call/1` already spends the
+%% phase window (Window) plus a 5000 ms reply grace before answering
+%% `{error, coord_timeout}`, so a peer deadline of exactly Window + 5000
+%% would race that instant instead of receiving it. `peer:call/4` would
+%% expire at its 5000 ms default first and cut the phase off entirely.
+drv_call(Peer, Fun, Args, Window) ->
+    peer:call(Peer, dist_exit_link_drv, Fun, Args, Window + 10000).
 
 %% --- node lifecycle (mirrors r6_make_oracle.escript) -----------------------
 
@@ -165,7 +210,11 @@ start_node(Node, Cookie, Ebin) ->
 
 await(_Pred, 0) -> {error, timeout};
 await(Pred, N) ->
-    case (catch Pred()) of
+    %% Let the predicate's own failures -- a failed peer:call/4 above all --
+    %% propagate: a dead or unresponsive peer is an error to report, not
+    %% "still alive" to retry for the whole bound. Only a successful call
+    %% whose answer is not yet true retries.
+    case Pred() of
         true -> ok;
         _ -> timer:sleep(250), await(Pred, N - 1)
     end.
