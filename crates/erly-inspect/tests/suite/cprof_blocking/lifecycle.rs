@@ -79,6 +79,30 @@ fn valid_analyse_reply() -> Term {
     Term::Tuple(vec![Term::SmallInteger(2), mod_list])
 }
 
+/// Build a minimal valid `{Mod, ModCallCount, FuncList}` analyse reply for
+/// the `lists` module, the shape `cprof:analyse(Mod, Limit)` returns.
+fn valid_analyse_reply_mod() -> Term {
+    let mfa = Term::Tuple(vec![
+        atom_term("lists"),
+        atom_term("seq"),
+        Term::SmallInteger(2),
+    ]);
+    let func_entry = Term::Tuple(vec![mfa, Term::SmallInteger(1)]);
+    let func_list = Term::List {
+        elements: vec![func_entry],
+        tail: Box::new(Term::Nil),
+    };
+    Term::Tuple(vec![atom_term("lists"), Term::SmallInteger(1), func_list])
+}
+
+/// The one-argument list `cprof:stop/1` carries for a module scope.
+fn one_module_arg(module: &str) -> Term {
+    Term::List {
+        elements: vec![atom_term(module)],
+        tail: Box::new(Term::Nil),
+    }
+}
+
 /// Extract the `(module, function)` pair from a RegSend RPC envelope.
 ///
 /// Asserts the shared builder's request extent (`{call, M, F, Args,
@@ -86,6 +110,14 @@ fn valid_analyse_reply() -> Term {
 /// not check the arguments themselves; exact-argument wire fidelity is
 /// covered by the `wire_encoding` tests.
 fn extract_call_target(msg: &DistMessage) -> (String, String) {
+    let (m, f, _) = extract_call_target_and_args(msg);
+    (m, f)
+}
+
+/// Extract the `(module, function, args)` triple from a RegSend RPC
+/// envelope, asserting the shared builder's request extent like
+/// [`extract_call_target`].
+fn extract_call_target_and_args(msg: &DistMessage) -> (String, String, Term) {
     let DistMessage::RegSend {
         to_name, message, ..
     } = msg
@@ -111,7 +143,11 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
     let Term::Atom(f) = &request[2] else {
         panic!("F is atom");
     };
-    (m.as_str().to_string(), f.as_str().to_string())
+    (
+        m.as_str().to_string(),
+        f.as_str().to_string(),
+        request[3].clone(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -257,6 +293,30 @@ fn invalid_window_zero_duration_sends_no_envelope() {
     );
 }
 
+/// `sample(&CprofScope::OnLoad)` is rejected client-side without sending
+/// any RPC: the scoped teardown `cprof:stop({on_load})` is only
+/// `tr(on_load, false)`, which removes no breakpoints, so every module
+/// loaded during the window would stay instrumented after the sample.
+///
+/// The zero RPC timeout keeps a regression (the rejection being dropped)
+/// failing near-instantly instead of waiting out the default deadline.
+#[test]
+fn sample_on_load_scope_is_rejected_without_sending_rpc() {
+    let (mut live, sent) = build_live(vec![]);
+    live.set_rpc_timeout(Duration::ZERO);
+    let err = live
+        .sample(&CprofScope::OnLoad, Duration::from_millis(1))
+        .unwrap_err();
+    assert!(
+        matches!(err, CprofClientError::InvalidWindow(_)),
+        "expected InvalidWindow for the OnLoad sample scope, got {err:?}"
+    );
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "the OnLoad rejection must not send any RPC"
+    );
+}
+
 /// Channel closed after send surfaces as NodeDown.
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
@@ -281,14 +341,16 @@ fn failing_adapter_returns_adapter_error() {
     );
 }
 
-/// `peer()` returns the mock peer info intact.
+/// `peer()` returns the mock peer info intact: the injected identity
+/// fields come back unchanged from the facade.
 #[test]
 fn peer_roundtrip() {
     let (live, _) = build_live(vec![]);
     let peer = live.peer();
-    // mock_peer_info() sets a known name; the exact value is the
-    // harness's own fixture. We just verify the call doesn't panic.
-    let _ = peer;
+    // mock_peer_info() fixes the identity; both fields must survive the
+    // accessor round-trip rather than being silently defaulted.
+    assert_eq!(peer.name.to_string(), "target@127.0.0.1");
+    assert_eq!(peer.creation, 7);
 }
 
 /// `start -> analyse_limit -> stop` records three envelopes in order.
@@ -324,9 +386,9 @@ fn start_analyse_module_stop_sends_three_envelopes_in_order() {
     use erly_symbols::Atom;
 
     let replies = vec![
-        Term::SmallInteger(0), // start
-        valid_analyse_reply(), // analyse_module
-        Term::SmallInteger(0), // stop
+        Term::SmallInteger(0),     // start
+        valid_analyse_reply_mod(), // analyse_module (single-module report)
+        Term::SmallInteger(0),     // stop
     ];
     let (mut live, sent) = build_live(replies);
 
@@ -523,4 +585,74 @@ fn restart_sends_restart_envelope() {
     let (m, f) = extract_call_target(&messages[0]);
     assert_eq!(m, "cprof");
     assert_eq!(f, "restart");
+}
+
+/// A module-scoped sample tears down with the scoped `cprof:stop/1`,
+/// not the node-wide `cprof:stop/0`: the cleanup stop must carry the
+/// module argument, so an unrelated scope's breakpoints and the peer's
+/// on_load selector survive the sample.
+#[test]
+fn sample_module_scope_cleanup_stop_is_scoped() {
+    use erly_symbols::Atom;
+
+    // cprof:start/1 returns an atom -> extract_count rejects it; the
+    // cleanup attempt is the observable under test.
+    let replies = vec![
+        atom_term("bad_start"), // start reply -> UnexpectedReply
+        Term::SmallInteger(0),  // cleanup stop/1
+    ];
+    let (mut live, sent) = build_live(replies);
+    let result = live.sample(
+        &CprofScope::Module(Atom::known("lists")),
+        Duration::from_millis(1),
+    );
+    assert!(
+        matches!(result, Err(CprofClientError::UnexpectedReply { .. })),
+        "expected UnexpectedReply for cprof:start/1, got {result:?}"
+    );
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected 2 envelopes: cprof:start/1 + cleanup stop"
+    );
+    let (m1, f1, a1) = extract_call_target_and_args(&messages[1]);
+    assert_eq!((m1.as_str(), f1.as_str()), ("cprof", "stop"));
+    assert_eq!(
+        a1,
+        one_module_arg("lists"),
+        "cleanup stop must be the scoped stop/1 carrying the sample's module"
+    );
+}
+
+/// A module-scoped happy path samples, analyses, and stops exactly the
+/// requested scope: the final stop carries the module argument.
+#[test]
+fn sample_module_scope_happy_path_stops_the_requested_scope() {
+    use erly_symbols::Atom;
+
+    let replies = vec![
+        Term::SmallInteger(1), // cprof:start/1
+        atom_term("ok"),       // timer:sleep
+        valid_analyse_reply(), // cprof:analyse/0 aggregate report
+        Term::SmallInteger(1), // cprof:stop/1
+    ];
+    let (mut live, sent) = build_live(replies);
+    let analysis = live
+        .sample(
+            &CprofScope::Module(Atom::known("lists")),
+            Duration::from_millis(1),
+        )
+        .expect("sample");
+    assert_eq!(analysis.modules()[0].module.as_str(), "lists");
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 4, "start + sleep + analyse + stop");
+    let (m3, f3, a3) = extract_call_target_and_args(&messages[3]);
+    assert_eq!((m3.as_str(), f3.as_str()), ("cprof", "stop"));
+    assert_eq!(
+        a3,
+        one_module_arg("lists"),
+        "final stop must be the scoped stop/1 carrying the sample's module"
+    );
 }

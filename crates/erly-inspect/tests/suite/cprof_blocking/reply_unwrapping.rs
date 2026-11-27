@@ -355,14 +355,62 @@ fn analyse_valid_all_form_returns_analysis() {
 }
 
 #[test]
-fn analyse_valid_mod_form_returns_single_module_analysis() {
+fn analyse_mod_form_reply_is_unexpected() {
+    // The global analyse() requests the aggregate family: a single-module
+    // 3-tuple reply is not the report it asked for and must surface as
+    // UnexpectedReply rather than being lifted to a one-module analysis.
+    // (The offline erly-trace parser still accepts both shapes for
+    // recorded input.)
     let (mut live, _sent) = build_live(vec![valid_analyse_reply_mod()]);
-    let result = live.analyse();
-    assert!(result.is_ok(), "expected Ok for mod-form, got {result:?}");
-    let analysis = result.unwrap();
-    assert_eq!(analysis.total_call_count(), 1);
-    assert_eq!(analysis.modules().len(), 1);
-    assert_eq!(analysis.modules()[0].module.as_str(), "lists");
+    let err = live.analyse().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "cprof:analyse/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for mod-form reply to analyse/0, got {err:?}"
+    );
+}
+
+#[test]
+fn analyse_module_aggregate_reply_is_unexpected() {
+    // analyse_module(Mod, Limit) requests the single-module family for
+    // exactly Mod: an aggregate 2-tuple reply is not that report.
+    let (mut live, _sent) = build_live(vec![valid_analyse_reply_all()]);
+    let m = Atom::known("lists");
+    let err = live.analyse_module(&m, 1).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "cprof:analyse/2",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for aggregate reply to analyse/2, got {err:?}"
+    );
+}
+
+#[test]
+fn analyse_module_foreign_module_report_is_unexpected() {
+    // A well-formed single-module report naming a different module must
+    // not pass for the requested one.
+    let (mut live, _sent) = build_live(vec![valid_analyse_reply_mod()]);
+    let m = Atom::known("ets");
+    let err = live.analyse_module(&m, 1).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "cprof:analyse/2",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for foreign-module report, got {err:?}"
+    );
 }
 
 #[test]
@@ -659,29 +707,69 @@ fn extract_count_bigint_overflow_returns_unexpected_reply() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn sample_stop_failure_after_successful_analyse_is_discarded() {
+fn sample_stop_failure_after_successful_analyse_surfaces() {
     // Happy start+sleep+analyse, then stop returns an unexpected shape.
-    // sample() must return the analyse Ok result; the stop error is
-    // silently discarded so a successful measurement is not masked by a
-    // best-effort cleanup hiccup.
+    // An unacknowledged teardown must surface: returning Ok would claim
+    // a completed window whose teardown the peer never confirmed (the
+    // counters may or may not still be installed), leaving the caller
+    // with no signal to re-check the peer.
     let replies = vec![
         Term::SmallInteger(1),     // start count
         atom_term("ok"),           // timer:sleep
         valid_analyse_reply_all(), // analyse result
-        atom_term("nope"),         // stop -- bad shape, discarded
+        atom_term("nope"),         // stop, bad shape
     ];
     let (mut live, sent) = build_live(replies);
-    let result = live.sample(&CprofScope::All, Duration::from_millis(1));
+    let err = live
+        .sample(&CprofScope::All, Duration::from_millis(1))
+        .unwrap_err();
     assert!(
-        result.is_ok(),
-        "expected Ok despite stop failure, got {result:?}"
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "cprof:stop/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for the stop leg, got {err:?}"
     );
-    assert_eq!(result.unwrap().total_call_count(), 3);
     // All four RPCs reach the wire: start, sleep, analyse, stop.
     assert_eq!(
         sent.lock().unwrap().len(),
         4,
         "start/sleep/analyse/stop should all have been sent"
+    );
+}
+
+#[test]
+fn sample_sleep_non_ok_reply_is_unexpected() {
+    // timer:sleep/1 returns the atom `ok` on completion (OTP timer.erl).
+    // Any other delivered reply is not a window acknowledgement: sample
+    // must reject it instead of advancing to analyse.
+    let replies = vec![
+        Term::SmallInteger(1), // start count
+        atom_term("done"),     // timer:sleep, not `ok`
+        Term::SmallInteger(0), // stop (cleanup)
+    ];
+    let (mut live, sent) = build_live(replies);
+    let err = live
+        .sample(&CprofScope::All, Duration::from_millis(1))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "timer:sleep/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for timer:sleep/1, got {err:?}"
+    );
+    // start + sleep + cleanup stop; the analyse leg must be skipped.
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        3,
+        "non-ok sleep must skip the analyse leg"
     );
 }
 

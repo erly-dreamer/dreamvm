@@ -146,12 +146,14 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     ///
     /// Returns a [`CprofAnalysis`] covering all loaded modules that had
     /// at least one call, sorted by descending call count. Equivalent to
-    /// `cprof:analyse(1)` on the remote (minimum call count of 1).
+    /// `cprof:analyse(1)` on the remote (minimum call count of 1). The
+    /// reply must be the aggregate report; a single-module report
+    /// surfaces as [`CprofTokioClientError::UnexpectedReply`].
     ///
     /// Reference: `cprof.erl` `analyse/0` (line 310).
     pub async fn analyse(&self) -> Result<CprofAnalysis, CprofTokioClientError> {
         let reply = self.0.run_rpc(encode_analyse0_call()).await?;
-        decode_analyse_reply(reply, "cprof:analyse/0")
+        decode_analyse_reply(reply, "cprof:analyse/0", None)
     }
 
     /// Collect call-count data via `cprof:analyse(Limit)`.
@@ -165,14 +167,16 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// [`analyse`]: CprofTokioClient::analyse
     pub async fn analyse_limit(&self, limit: u32) -> Result<CprofAnalysis, CprofTokioClientError> {
         let reply = self.0.run_rpc(encode_analyse1_call(limit)).await?;
-        decode_analyse_reply(reply, "cprof:analyse/1")
+        decode_analyse_reply(reply, "cprof:analyse/1", None)
     }
 
     /// Collect call-count data for a single module via `cprof:analyse(Mod, Limit)`.
     ///
     /// Returns a single-module [`CprofAnalysis`]. Functions with fewer than
     /// `limit` calls are excluded from the function list but included in
-    /// `mod_call_count`.
+    /// `mod_call_count`. The reply must be `analyse/2`'s report for exactly
+    /// `module`: an aggregate report, or a report naming a different
+    /// module, surfaces as [`CprofTokioClientError::UnexpectedReply`].
     ///
     /// Reference: `cprof.erl` `analyse/2` (line 373).
     pub async fn analyse_module(
@@ -181,7 +185,7 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
         limit: u32,
     ) -> Result<CprofAnalysis, CprofTokioClientError> {
         let reply = self.0.run_rpc(encode_analyse2_call(module, limit)).await?;
-        decode_analyse_reply(reply, "cprof:analyse/2")
+        decode_analyse_reply(reply, "cprof:analyse/2", Some(module))
     }
 
     /// Disable all call-count breakpoints via `cprof:stop/0`.
@@ -245,14 +249,24 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// Remove call-count breakpoints for a specific scope via
     /// `cprof:stop/1,2,3` (or `cprof:stop/0` for [`CprofScope::All`]).
     ///
-    /// The scoped counterpart of [`stop`], which is `cprof:stop/0` only.
-    /// Use this to tear down a single module or function's breakpoints
-    /// while leaving other instrumented scopes running -- the teardown
-    /// symmetry to scoped [`start`].
+    /// The scoped counterpart of [`stop`](CprofTokioClient::stop), which
+    /// is `cprof:stop/0` only. Use this to tear down a single module or
+    /// function's breakpoints, the teardown symmetry to scoped
+    /// [`start`](CprofTokioClient::start).
+    ///
+    /// Scopes share the node-wide module/MFA counters: cprof breakpoints
+    /// are `erlang:trace_pattern` call-count flags, and OTP keeps one per
+    /// function with no session state. A `Module(m)` stop runs
+    /// `tr({M,'_','_'}, false)` (OTP `cprof.erl` `stop/1`), which clears
+    /// every counter in `m`, including an `Mfa` counter previously
+    /// started inside `m` by another scope. Scopes overlap by design;
+    /// teardown is per-scope, not per-session.
     ///
     /// The scope maps to the appropriate arity, exactly as [`start`]:
-    /// - `All`              -> `cprof:stop/0`: all modules + on_load.
-    /// - `OnLoad`           -> `cprof:stop/1`: only modules loaded after this call.
+    /// - `All`              -> `cprof:stop/0`: clears every module's
+    ///   counters and the future-load (`on_load`) selector
+    ///   (`tr({'_','_','_'}, false)` + `tr(on_load, false)`).
+    /// - `OnLoad`           -> `cprof:stop/1`: only the future-load selector.
     /// - `Module(m)`        -> `cprof:stop/1`: all functions in `m`.
     /// - `Function(m, f)`   -> `cprof:stop/2`: all arities of `m:f`.
     /// - `Mfa(m, f, a)`     -> `cprof:stop/3`: exact `m:f/a`.
@@ -315,7 +329,7 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// 1. `cprof:start(scope)`: enable breakpoints.
     /// 2. `timer:sleep(duration_ms)`: let the remote accumulate counts.
     /// 3. `cprof:analyse/0`: collect the data.
-    /// 4. `cprof:stop/0`: remove breakpoints.
+    /// 4. `cprof:stop(scope)`: remove this sample's breakpoints.
     ///
     /// The remote BEAM blocks for `duration` during the sleep step; the
     /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
@@ -324,10 +338,36 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
     /// [`CprofTokioClientError::InvalidWindow`] without sending any RPC.
     ///
+    /// `CprofScope::OnLoad` is also rejected with
+    /// [`CprofTokioClientError::InvalidWindow`] without sending any RPC:
+    /// the scoped teardown would be `cprof:stop({on_load})`, which is only
+    /// `tr(on_load, false)` (OTP `cprof.erl` `stop/1`). That disables the
+    /// future-load hook but removes no breakpoints, so every module loaded
+    /// *during* the window stays instrumented. Profile an on-load window
+    /// with the fine-grained [`start`](CprofTokioClient::start) /
+    /// [`stop`](CprofTokioClient::stop) controls instead.
+    ///
     /// If an error occurs after `start` has been sent (during the
-    /// reply decode, sleep, or analyse), `cprof:stop` is still attempted
-    /// before the error is returned. If the stop call itself also fails,
-    /// the first error is returned.
+    /// reply decode, sleep, or analyse), `cprof:stop(scope)` is still
+    /// attempted before the error is returned. The teardown uses the
+    /// scoped `cprof:stop(scope)`, the counterpart of the `start(scope)`
+    /// this sample issued. The `Module`, `Function`, and `Mfa` scopes
+    /// touch only their matching counters, but scopes share the
+    /// node-wide module/MFA counters (see
+    /// [`stop_scoped`](CprofTokioClient::stop_scoped)), so a `Module(m)`
+    /// sample's teardown also clears any `Mfa` counter running inside
+    /// `m`, and an `All` sample maps to `cprof:stop/0`, which clears
+    /// every module's counters and the peer's future-load (`on_load`)
+    /// selector (`cprof.erl` `stop/0` = `tr({'_','_','_'}, false)` +
+    /// `tr(on_load, false)`).
+    ///
+    /// A failed stop after a successful analysis surfaces as the returned
+    /// error: the teardown could not be confirmed, so the scope's state
+    /// is unknown to the caller (OTP may have already removed the
+    /// counters before the reply was lost, or they may still be
+    /// installed; resolving that requires a fresh look at the peer).
+    /// When the measurement itself failed, the measurement error
+    /// outranks the stop outcome.
     // erly-no-badrpc-check: the leading match dispatches on Result<Term, _>
     // (transport error vs raw reply Term). The badrpc check on the success
     // path lives in `extract_count` (called immediately after) and in
@@ -343,6 +383,17 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
                 "sample requires a non-zero window",
             ));
         }
+        // `cprof:stop({on_load})` is only `tr(on_load, false)`: it turns the
+        // future-load hook off and removes no breakpoints, so modules loaded
+        // during the window would stay instrumented after the sample.
+        // Rejected before any RPC so the peer never enters that state.
+        if matches!(scope, CprofScope::OnLoad) {
+            return Err(CprofTokioClientError::InvalidWindow(
+                "sample cannot use CprofScope::OnLoad: the scoped teardown \
+                 cprof:stop({on_load}) leaves modules loaded during the \
+                 window instrumented",
+            ));
+        }
 
         // Step 1: start. The RPC round-trip completes before extract_count
         // inspects the reply, so breakpoints may be installed even when
@@ -350,6 +401,11 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
         // must attempt cprof:stop to avoid leaving breakpoints installed.
         let start_env = encode_start_call(scope).map_err(CprofTokioClientError::WireEncode)?;
         let start_label = start_env.label;
+        // The teardown envelope is the scoped counterpart of the start
+        // above; an unscoped stop/0 would also remove other sessions'
+        // breakpoints and the peer's on_load selector.
+        let stop_env = encode_stop_scoped_call(scope).map_err(CprofTokioClientError::WireEncode)?;
+        let stop_label = stop_env.label;
         let start_reply = match self.0.run_rpc(start_env).await {
             Ok(reply) => reply,
             Err(e) => {
@@ -365,30 +421,40 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
                 //
                 // OTP: `cprof:start/*` installs breakpoints as soon as the
                 // BIF executes on the remote; they persist until
-                // `cprof:stop/0` or BEAM restart.
+                // `cprof:stop/*` or BEAM restart.
                 if matches!(
                     e,
                     CprofTokioClientError::NodeDown { .. }
                         | CprofTokioClientError::RpcTimeout { .. }
                 ) {
-                    let _ = self.0.run_rpc(encode_stop_call()).await;
+                    let _ = self.0.run_rpc(stop_env.clone()).await;
                 }
                 return Err(e);
             }
         };
         if let Err(e) = extract_count(start_reply, start_label) {
             // Best-effort cleanup; preserve the original error.
-            let _ = self.0.run_rpc(encode_stop_call()).await;
+            let _ = self.0.run_rpc(stop_env.clone()).await;
             return Err(e);
         }
 
         // Steps 2-3: sleep and analyse.
         let analyse_result = self.sample_after_start(duration).await;
 
-        // Step 4: stop -- always attempted so breakpoints are removed.
-        let _ = self.0.run_rpc(encode_stop_call()).await;
-
-        analyse_result
+        // Step 4: stop(scope), always attempted so this sample's
+        // breakpoints are removed. The measurement error outranks the
+        // cleanup outcome; a failed stop after a successful analysis
+        // surfaces, because an unacknowledged teardown leaves the scope's
+        // state unconfirmed (the reply may have been lost after OTP
+        // already removed the counters).
+        let stop_result = self.0.run_rpc(stop_env).await;
+        match analyse_result {
+            Err(e) => Err(e),
+            Ok(analysis) => {
+                stop_result.and_then(|reply| extract_count(reply, stop_label))?;
+                Ok(analysis)
+            }
+        }
     }
 
     /// Steps 2-3 of `sample`, executed after `cprof:start` has confirmed
@@ -415,9 +481,17 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
                         call: "timer:sleep/1",
                         reason: Box::new(reason),
                     })
-                } else {
+                } else if matches!(&sleep_reply, Term::Atom(a) if a.as_str() == "ok") {
                     let reply = self.0.run_rpc(encode_analyse0_call()).await;
-                    reply.and_then(|r| decode_analyse_reply(r, "cprof:analyse/0"))
+                    reply.and_then(|r| decode_analyse_reply(r, "cprof:analyse/0", None))
+                } else {
+                    // OTP `timer:sleep/1` returns the atom `ok` when the
+                    // window elapses (`timer.erl` `sleep/1`); any other
+                    // delivered reply is not a window acknowledgement.
+                    Err(CprofTokioClientError::UnexpectedReply {
+                        call: "timer:sleep/1",
+                        term: Box::new(sleep_reply),
+                    })
                 }
             }
             Err(e) => Err(e),
@@ -448,10 +522,13 @@ fn extract_count(mut reply: Term, call: &'static str) -> Result<u64, CprofTokioC
     })
 }
 
-/// Decode the reply from `cprof:analyse/*` via `erly_trace::cprof::parse_term`.
+/// Decode the reply from a `cprof:analyse/*` call via
+/// `erly_trace::cprof::parse_term`, bound to the report family the call
+/// requested (see the blocking sibling for the full contract).
 fn decode_analyse_reply(
     mut reply: Term,
     call: &'static str,
+    expected_module: Option<&erly_symbols::Atom>,
 ) -> Result<CprofAnalysis, CprofTokioClientError> {
     if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(CprofTokioClientError::BadRpc {
@@ -459,14 +536,18 @@ fn decode_analyse_reply(
             reason: Box::new(reason),
         });
     }
-    match &reply {
-        Term::Tuple(_) => {}
-        _ => {
-            return Err(CprofTokioClientError::UnexpectedReply {
-                call,
-                term: Box::new(reply),
-            });
+    let family_matches = match (&reply, expected_module) {
+        (Term::Tuple(fields), None) => fields.len() == 2,
+        (Term::Tuple(fields), Some(want)) => {
+            fields.len() == 3 && matches!(&fields[0], Term::Atom(m) if m == want)
         }
+        _ => false,
+    };
+    if !family_matches {
+        return Err(CprofTokioClientError::UnexpectedReply {
+            call,
+            term: Box::new(reply),
+        });
     }
     parse_term(reply).map_err(|source| CprofTokioClientError::Decode { call, source })
 }

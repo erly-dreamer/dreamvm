@@ -39,6 +39,14 @@ fn build_failing_live() -> CprofTokioClient<MockAsyncAdapter> {
 /// not check the arguments themselves; exact-argument wire fidelity is
 /// covered by the `wire_encoding` tests.
 fn extract_call_target(msg: &DistMessage) -> (String, String) {
+    let (m, f, _) = extract_call_target_and_args(msg);
+    (m, f)
+}
+
+/// Extract the `(module, function, args)` triple from a RegSend RPC
+/// envelope, asserting the shared builder's request extent like
+/// [`extract_call_target`].
+fn extract_call_target_and_args(msg: &DistMessage) -> (String, String, Term) {
     let DistMessage::RegSend {
         to_name, message, ..
     } = msg
@@ -64,7 +72,19 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
     let Term::Atom(f) = &request[2] else {
         panic!("F is atom");
     };
-    (m.as_str().to_string(), f.as_str().to_string())
+    (
+        m.as_str().to_string(),
+        f.as_str().to_string(),
+        request[3].clone(),
+    )
+}
+
+/// The one-argument list `cprof:stop/1` carries for a module scope.
+fn one_module_arg(module: &str) -> Term {
+    Term::List {
+        elements: vec![atom_term(module)],
+        tail: Box::new(Term::Nil),
+    }
 }
 
 /// Build a minimal valid `{AllCallCount, ModList}` analyse reply.
@@ -89,6 +109,22 @@ fn valid_analyse_reply() -> Term {
 
 fn badrpc(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+/// Build a minimal valid `{Mod, ModCallCount, FuncList}` analyse reply for
+/// the `lists` module, the shape `cprof:analyse(Mod, Limit)` returns.
+fn valid_analyse_reply_mod() -> Term {
+    let mfa = Term::Tuple(vec![
+        atom_term("lists"),
+        atom_term("seq"),
+        Term::SmallInteger(2),
+    ]);
+    let func_entry = Term::Tuple(vec![mfa, Term::SmallInteger(1)]);
+    let func_list = Term::List {
+        elements: vec![func_entry],
+        tail: Box::new(Term::Nil),
+    };
+    Term::Tuple(vec![atom_term("lists"), Term::SmallInteger(1), func_list])
 }
 
 // ---------------------------------------------------------------------------
@@ -451,20 +487,69 @@ async fn analyse_limit_badrpc_surfaces_as_badrpc() {
 #[tokio::test]
 async fn analyse_module_valid_reply_returns_analysis() {
     // Single-module reply: {Mod, ModCallCount, FuncList}
-    let mfa = Term::Tuple(vec![
-        atom_term("lists"),
-        atom_term("sort"),
-        Term::SmallInteger(1),
-    ]);
-    let func_entry = Term::Tuple(vec![mfa, Term::SmallInteger(1)]);
-    let func_list = Term::List {
-        elements: vec![func_entry],
-        tail: Box::new(Term::Nil),
-    };
-    let mod_reply = Term::Tuple(vec![atom_term("lists"), Term::SmallInteger(1), func_list]);
-    let live = build_live(vec![mod_reply]);
+    let live = build_live(vec![valid_analyse_reply_mod()]);
     let result = live.analyse_module(&Atom::known("lists"), 1).await;
     assert!(result.is_ok(), "expected Ok(CprofAnalysis), got {result:?}");
+}
+
+#[tokio::test]
+async fn analyse_mod_form_reply_is_unexpected() {
+    // The global analyse() requests the aggregate family: a single-module
+    // 3-tuple reply is not the report it asked for.
+    let live = build_live(vec![valid_analyse_reply_mod()]);
+    let err = live.analyse().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::UnexpectedReply {
+                call: "cprof:analyse/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for mod-form reply to analyse/0, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyse_module_aggregate_reply_is_unexpected() {
+    // analyse_module(Mod, Limit) requests the single-module family for
+    // exactly Mod: an aggregate 2-tuple reply is not that report.
+    let live = build_live(vec![valid_analyse_reply()]);
+    let err = live
+        .analyse_module(&Atom::known("lists"), 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::UnexpectedReply {
+                call: "cprof:analyse/2",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for aggregate reply to analyse/2, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn analyse_module_foreign_module_report_is_unexpected() {
+    // A well-formed single-module report naming a different module must
+    // not pass for the requested one.
+    let live = build_live(vec![valid_analyse_reply_mod()]);
+    let err = live
+        .analyse_module(&Atom::known("ets"), 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::UnexpectedReply {
+                call: "cprof:analyse/2",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for foreign-module report, got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -492,7 +577,13 @@ async fn analyse_module_list_reply_is_unexpected() {
 
 #[tokio::test]
 async fn analyse_module_malformed_tuple_yields_decode_error() {
-    let bad = Term::Tuple(vec![Term::SmallInteger(1), atom_term("notalist")]);
+    // A report of the requested single-module family whose function list
+    // is not a list: the family check passes, parse_term rejects it.
+    let bad = Term::Tuple(vec![
+        atom_term("lists"),
+        Term::SmallInteger(1),
+        atom_term("notalist"),
+    ]);
     let live = build_live(vec![bad]);
     let err = live
         .analyse_module(&Atom::known("lists"), 1)
@@ -535,7 +626,7 @@ async fn analyse_module_badrpc_surfaces_as_badrpc() {
 
 #[tokio::test]
 async fn sample_zero_duration_returns_invalid_window() {
-    let live = build_live(vec![]);
+    let (live, sent) = build_live_with_sent(vec![]);
     let err = live
         .sample(&CprofScope::All, Duration::ZERO)
         .await
@@ -543,6 +634,43 @@ async fn sample_zero_duration_returns_invalid_window() {
     assert!(
         matches!(err, CprofTokioClientError::InvalidWindow(_)),
         "expected InvalidWindow, got {err:?}"
+    );
+    // Drain the driver first: awaiting close() drives the driver task
+    // to completion, so any erroneously queued command is processed
+    // into `sent` before the send-count assertion runs.
+    assert!(live.close().await.clean);
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "the early rejection must not send any RPC"
+    );
+}
+
+/// `sample(&CprofScope::OnLoad)` is rejected client-side without sending
+/// any RPC: the scoped teardown `cprof:stop({on_load})` is only
+/// `tr(on_load, false)`, which removes no breakpoints, so every module
+/// loaded during the window would stay instrumented after the sample.
+///
+/// The zero RPC timeout keeps a regression (the rejection being dropped)
+/// failing near-instantly instead of waiting out the default deadline.
+#[tokio::test]
+async fn sample_on_load_scope_is_rejected_without_sending_rpc() {
+    let (mut live, sent) = build_live_with_sent(vec![]);
+    live.set_rpc_timeout(Duration::ZERO);
+    let err = live
+        .sample(&CprofScope::OnLoad, Duration::from_millis(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CprofTokioClientError::InvalidWindow(_)),
+        "expected InvalidWindow for the OnLoad sample scope, got {err:?}"
+    );
+    // Drain the driver first: awaiting close() drives the driver task
+    // to completion, so any erroneously queued command is processed
+    // into `sent` before the send-count assertion runs.
+    assert!(live.close().await.clean);
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "the OnLoad rejection must not send any RPC"
     );
 }
 
@@ -555,11 +683,124 @@ async fn sample_happy_path_returns_analysis() {
         valid_analyse_reply(), // analyse
         Term::SmallInteger(1), // stop
     ];
-    let live = build_live(replies);
+    let (live, sent) = build_live_with_sent(replies);
     let result = live
         .sample(&CprofScope::All, Duration::from_millis(1))
         .await;
     assert!(result.is_ok(), "expected Ok(CprofAnalysis), got {result:?}");
+    // The final stop leg must actually be dispatched after the analysis,
+    // not silently skipped by an early return.
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        4,
+        "expected 4 sends (start + sleep + analyse + stop), got {}",
+        messages.len()
+    );
+    let (m3, f3) = extract_call_target(&messages[3]);
+    assert_eq!(
+        (m3.as_str(), f3.as_str()),
+        ("cprof", "stop"),
+        "fourth send must be the final cprof:stop"
+    );
+}
+
+#[tokio::test]
+async fn sample_stop_failure_after_successful_analyse_surfaces() {
+    // Happy start+sleep+analyse, then stop returns an unexpected shape.
+    // cprof's stop is the only removal of call-count breakpoints, so an
+    // unacknowledged teardown must surface instead of returning Ok.
+    let replies = vec![
+        Term::SmallInteger(1), // start
+        atom_term("ok"),       // timer:sleep
+        valid_analyse_reply(), // analyse
+        atom_term("nope"),     // stop, bad shape
+    ];
+    let (live, sent) = build_live_with_sent(replies);
+    let err = live
+        .sample(&CprofScope::All, Duration::from_millis(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::UnexpectedReply {
+                call: "cprof:stop/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for the stop leg, got {err:?}"
+    );
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        4,
+        "all four RPCs reach the wire"
+    );
+}
+
+#[tokio::test]
+async fn sample_sleep_non_ok_reply_is_unexpected() {
+    // timer:sleep/1 returns the atom `ok` on completion (OTP timer.erl).
+    // Any other delivered reply is not a window acknowledgement: sample
+    // must reject it instead of advancing to analyse.
+    let replies = vec![
+        Term::SmallInteger(1), // start
+        atom_term("done"),     // timer:sleep, not `ok`
+        Term::SmallInteger(0), // stop (cleanup)
+    ];
+    let (live, sent) = build_live_with_sent(replies);
+    let err = live
+        .sample(&CprofScope::All, Duration::from_millis(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::UnexpectedReply {
+                call: "timer:sleep/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for timer:sleep/1, got {err:?}"
+    );
+    // start + sleep + cleanup stop; the analyse leg must be skipped.
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        3,
+        "non-ok sleep must skip the analyse leg"
+    );
+}
+
+#[tokio::test]
+async fn sample_module_scope_cleanup_stop_is_scoped() {
+    use erly_symbols::Atom;
+
+    // cprof:start/1 returns an atom -> extract_count rejects it; the
+    // cleanup attempt must be the scoped stop/1 carrying the module.
+    let replies = vec![
+        atom_term("bad_start"), // start reply -> UnexpectedReply
+        Term::SmallInteger(0),  // cleanup stop/1
+    ];
+    let (live, sent) = build_live_with_sent(replies);
+    let result = live
+        .sample(
+            &CprofScope::Module(Atom::known("lists")),
+            Duration::from_millis(1),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(CprofTokioClientError::UnexpectedReply { .. })),
+        "expected UnexpectedReply for cprof:start/1, got {result:?}"
+    );
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 2, "start + cleanup stop");
+    let (m1, f1, a1) = extract_call_target_and_args(&messages[1]);
+    assert_eq!((m1.as_str(), f1.as_str()), ("cprof", "stop"));
+    assert_eq!(
+        a1,
+        one_module_arg("lists"),
+        "cleanup stop must be the scoped stop/1 carrying the sample's module"
+    );
 }
 
 #[tokio::test]
@@ -625,7 +866,11 @@ async fn failing_adapter_surfaces_as_node_down() {
 #[tokio::test]
 async fn peer_roundtrip() {
     let live = build_live(vec![]);
-    let _ = live.peer(); // must not panic
+    let peer = live.peer();
+    // mock_peer_info() fixes the identity; both fields must survive the
+    // accessor round-trip rather than being silently defaulted.
+    assert_eq!(peer.name.to_string(), "target@127.0.0.1");
+    assert_eq!(peer.creation, 7);
 }
 
 // ---------------------------------------------------------------------------

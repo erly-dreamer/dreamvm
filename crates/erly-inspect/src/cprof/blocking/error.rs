@@ -54,11 +54,12 @@ pub enum CprofClientError {
         term: Box<Term>,
     },
 
-    /// `cprof:analyse/*` reply could not be decoded by `erly-cprof`.
-    ///
-    /// The reply was a term (list or tuple) but did not match the
-    /// `{AllCallCount, ModList}` or `{Mod, ModCallCount, FuncList}`
-    /// shape.
+    /// A `cprof:analyse/*` reply of the requested report family (the
+    /// `{AllCallCount, ModList}` aggregate or the
+    /// `{Mod, ModCallCount, FuncList}` single-module shape) whose inner
+    /// module/function entries could not be parsed by `erly-cprof`. A
+    /// reply of the wrong top-level or report-family shape surfaces as
+    /// [`UnexpectedReply`](CprofClientError::UnexpectedReply) instead.
     #[error("decode failed for {call}: {source}")]
     Decode {
         /// The remote function whose reply could not be decoded.
@@ -68,11 +69,12 @@ pub enum CprofClientError {
         source: CprofError,
     },
 
-    /// Caller passed a `duration` of zero to `sample`; `timer:sleep/1`
-    /// would accept it but a zero-length window is an empty, unusable
-    /// sampling duration (call counts accrue between the separate
-    /// `start` and `stop` RPCs, not only during the sleep). Validated
-    /// client-side to save a round-trip.
+    /// `sample` rejected the request client-side without sending any RPC:
+    /// a zero-length window (`timer:sleep/1` would accept it but counts
+    /// accrue between the separate `start` and `stop` RPCs, not only
+    /// during the sleep), or `CprofScope::OnLoad`, whose scoped teardown
+    /// cannot remove the breakpoints the window installs (see
+    /// `CprofClient::sample`).
     #[error("invalid window for sample: {0}")]
     InvalidWindow(&'static str),
 
