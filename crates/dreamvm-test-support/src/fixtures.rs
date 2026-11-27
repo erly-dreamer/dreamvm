@@ -471,6 +471,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // sources/literal_reload_probe.erl and sources/literal_reload_target.erl.
     "literal_reload_probe",
     "literal_reload_target",
+    // A persistent_term binding of a resource erased while unrelated processes
+    // stay parked in receive. Source: sources/persistent_term_release_probe.erl.
+    "persistent_term_release_probe",
     // Parked-receive suspension differential: nested holds cover a process
     // already in `Waiting`, retain messages without running it, and release only
     // after the last matching resume.
