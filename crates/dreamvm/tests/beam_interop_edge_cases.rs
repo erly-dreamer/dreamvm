@@ -161,8 +161,8 @@ fn registered_service_constructor_decode_error_and_panic_leave_name_free() {
 
     let decode_err: (Atom, Atom) = node
         .eval_blocking(
-            "dreamvm",
-            "spawn_native",
+            "dreamvm_native",
+            "spawn_link",
             &[
                 atom("edge_case_counter_factory"),
                 atom("bad_init"),
@@ -170,13 +170,13 @@ fn registered_service_constructor_decode_error_and_panic_leave_name_free() {
             ],
             TIMEOUT,
         )
-        .expect("spawn_native bad_init");
+        .expect("spawn_link bad_init");
     assert_eq!(decode_err, (atom("error"), atom("badarg")));
 
     let panic_err: (Atom, (Atom, Bytes)) = node
         .eval_blocking(
-            "dreamvm",
-            "spawn_native",
+            "dreamvm_native",
+            "spawn_link",
             &[
                 atom("edge_case_counter_panics"),
                 atom("init"),
@@ -184,7 +184,7 @@ fn registered_service_constructor_decode_error_and_panic_leave_name_free() {
             ],
             TIMEOUT,
         )
-        .expect("spawn_native panicking constructor");
+        .expect("spawn_link panicking constructor");
     assert_eq!(panic_err.0, atom("error"));
     assert_eq!((panic_err.1).0, atom("rust_panic"));
     assert_eq!(&(panic_err.1).1[..], b"constructor_refused");

@@ -71,7 +71,7 @@ fn missing_otp_reports_how_to_supply_it() {
             Err(error) => error,
         };
         assert!(matches!(error, TestVmError::NoOtpRoot));
-        assert!(error.to_string().contains("DREAM_OTP_ROOT"));
+        assert!(error.to_string().contains("DREAMVM_OTP_ROOT"));
         assert!(error.to_string().contains("erl"));
         return;
     }
@@ -85,7 +85,7 @@ fn missing_otp_reports_how_to_supply_it() {
             "embedded_vm_otp::missing_otp_reports_how_to_supply_it",
         ])
         .env(CHILD, "1")
-        .env_remove("DREAM_OTP_ROOT")
+        .env_remove("DREAMVM_OTP_ROOT")
         .env_remove("DREAMVM_OTP_ROOT")
         .env("PATH", "/nonexistent");
     let output = output_bounded(&mut command, Duration::from_secs(30));

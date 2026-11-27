@@ -54,7 +54,7 @@ facade_only = {{ package = "dreamvm", path = "{}", default-features = false, fea
     .expect("consumer manifest");
     fs::write(
         src.join("main.rs"),
-        r#"use facade_only::bif::{BifErr, BifRet, BifVal, CoreBifEnv, bif};
+        r#"use facade_only::bif::{BifErr, BifRet, BifVal, BifEnv, bif};
 
 // An authored module named like a runtime crate: the expansion must emit it
 // verbatim and must not redirect it through the facade.
@@ -64,7 +64,7 @@ mod inventory {
 
 #[bif(module = crate::inventory::MOD, name = "facade_probe", arity = 1)]
 fn facade_probe<'ctx, 'call, 'vm>(
-    _env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    _env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let _ = BifErr::BadArg;

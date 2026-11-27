@@ -5044,6 +5044,30 @@ mod tests {
         assert!(main.contains("runtime_profile: \"elixir\".to_string()"));
     }
 
+    /// A real, loadable `probe` module (the packer validates `.beam` bytes);
+    /// `extra_export` makes a distinct but equally valid revision.
+    fn probe_beam(extra_export: bool) -> Vec<u8> {
+        let mut exports = vec![dreamvm_build::CompanionExportSpec {
+            name: "run".to_owned(),
+            arity: 0,
+            drmt_spec: None,
+        }];
+        if extra_export {
+            exports.push(dreamvm_build::CompanionExportSpec {
+                name: "changed".to_owned(),
+                arity: 0,
+                drmt_spec: None,
+            });
+        }
+        dreamvm_build::synthesize_companion_beam(&dreamvm_build::CompanionModuleInput {
+            module: "probe".to_owned(),
+            exports,
+            spec_verified: false,
+            rust_crate: None,
+        })
+        .expect("synthesize probe beam")
+    }
+
     #[test]
     fn application_archive_is_deterministic_and_runtime_validated() {
         let dir = cargo_test_tempdir().unwrap();
@@ -5055,7 +5079,7 @@ mod tests {
             b"{application, probe, [{vsn, \"1.0.0\"}, {modules, [probe]}]}.",
         )
         .unwrap();
-        std::fs::write(root.join("ebin/probe.beam"), b"FOR1fake").unwrap();
+        std::fs::write(root.join("ebin/probe.beam"), probe_beam(false)).unwrap();
         std::fs::write(root.join("priv/nested/message.txt"), b"hello").unwrap();
         let application = ApplicationSection {
             name: "probe".to_string(),
@@ -5121,7 +5145,7 @@ mod tests {
             b"{application, probe, [{vsn, \"1.0.0\"}, {modules, [probe]}]}.",
         )
         .unwrap();
-        std::fs::write(root.join("ebin/probe.beam"), b"FOR1fake").unwrap();
+        std::fs::write(root.join("ebin/probe.beam"), probe_beam(false)).unwrap();
         let generated = dir.path().join("generated");
         let manifest = |version: &str| BuildManifest {
             runtime: RuntimeSection {
@@ -5152,7 +5176,7 @@ mod tests {
             "byte-identical application archives must retain their metadata"
         );
 
-        std::fs::write(root.join("ebin/probe.beam"), b"FOR1changed").unwrap();
+        std::fs::write(root.join("ebin/probe.beam"), probe_beam(true)).unwrap();
         materialize_application_bundle(&manifest("1.0.0"), dir.path(), &generated).unwrap();
         assert_ne!(
             std::fs::read(&first).unwrap(),
@@ -5205,7 +5229,7 @@ mod tests {
             b"{application, probe, [{vsn, \"1.0.0\"}, {modules, [probe]}]}.",
         )
         .unwrap();
-        std::fs::write(application.join("ebin/probe.beam"), b"FOR1fake").unwrap();
+        std::fs::write(application.join("ebin/probe.beam"), probe_beam(false)).unwrap();
 
         let generated = dir.path().join("generated");
         let outside = dir.path().join("outside");

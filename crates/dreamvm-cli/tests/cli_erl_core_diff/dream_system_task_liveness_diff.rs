@@ -44,6 +44,7 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
         .arg(fixture)
         .arg("system_task_liveness:report/0")
         .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_SCHEDULERS", "1")
         .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
