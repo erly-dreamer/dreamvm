@@ -84,9 +84,8 @@ fn erasing_a_binding_releases_its_resource_past_parked_processes() {
         vm.code_server().resources.live_count()
     };
     let run = |vm: &mut VmIsolate, function: &str, args: &[Term]| {
-        let result =
-            selected_value::run_etf(vm, "persistent_term_release_probe", function, args)
-                .unwrap_or_else(|e| panic!("{function} failed: {e}"));
+        let result = selected_value::run_etf(vm, "persistent_term_release_probe", function, args)
+            .unwrap_or_else(|e| panic!("{function} failed: {e}"));
         assert!(
             matches!(&result, Term::Atom(atom) if atom.as_str() == "ok"),
             "{function} returned {result:?}"

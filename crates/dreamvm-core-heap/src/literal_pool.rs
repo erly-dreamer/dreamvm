@@ -51,6 +51,17 @@
 //! block born after the message's snapshot, and the receiver copies those words out of
 //! the message's own snapshot ([`crate::literal_release`]). The snapshot also
 //! keeps the cold carriers for its block generations alive through that copy.
+//!
+//! # Cold custody
+//!
+//! A snapshot keeps alive the cold carriers (resource handles) of the blocks it
+//! holds, except the active area's: while an area is being released the pool's block
+//! holds its carriers, and [`LiteralPool::switch_area`] publishes a snapshot that
+//! leaves them out. A process adopts that snapshot once it has copied its references
+//! out, so after the area is freed no parked process keeps what it named alive. A
+//! message that shares a literal of the active area takes the carriers into its own
+//! custody ([`LiteralSnapshot::active_area_custody`]), since it can arrive after the
+//! area is freed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -247,10 +258,12 @@ struct SnapshotColdBlock {
 }
 
 impl SnapshotColdBlock {
+    /// The carriers a snapshot of `blocks` keeps alive. The active area's stay with
+    /// the pool, so a snapshot that holds no reference into it lets them go.
     fn capture(blocks: &BTreeMap<usize, Block>) -> Box<[Self]> {
         blocks
             .iter()
-            .filter(|(_, block)| !block.cold.is_empty())
+            .filter(|(_, block)| !block.cold.is_empty() && block.state != BlockState::Active)
             .map(|(&start, block)| Self {
                 start,
                 end: start + block.len,
@@ -391,9 +404,33 @@ impl LiteralSnapshot {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    /// Carriers retained by the generation of the block visible in this snapshot.
-    pub(crate) fn cold_carriers_at(&self, idx: usize) -> Option<&[ColdRef]> {
-        SnapshotColdBlock::at(&self.0.cold_blocks, idx).map(|block| block.cold.as_ref())
+    /// Carriers for the generation of the block visible in this snapshot at `idx`:
+    /// the snapshot's own, or the pool's while that block is the active area.
+    pub(crate) fn cold_carriers_at(&self, idx: usize) -> Option<Arc<[ColdRef]>> {
+        if let Some(block) = SnapshotColdBlock::at(&self.0.cold_blocks, idx) {
+            return Some(Arc::clone(&block.cold));
+        }
+        let state = self.0.pool.as_ref()?.lock();
+        let block = state.block_at(idx)?;
+        (block.state == BlockState::Active && block.born <= self.0.version)
+            .then(|| Arc::clone(&block.cold))
+    }
+
+    /// The active area's range and carriers, when this snapshot holds its words but
+    /// leaves the carriers to the pool. A message sharing a literal in that range
+    /// keeps the carriers itself: it may be delivered after the area is freed.
+    #[must_use]
+    pub fn active_area_custody(&self) -> Option<(core::ops::Range<usize>, Arc<[ColdRef]>)> {
+        if !self.needs_release_check() {
+            return None;
+        }
+        let state = self.0.pool.as_ref()?.lock();
+        let start = state.active?;
+        let block = state.blocks.get(&start)?;
+        (!block.cold.is_empty()
+            && block.born <= self.0.version
+            && SnapshotColdBlock::at(&self.0.cold_blocks, start).is_none())
+        .then(|| (start..start + block.len, Arc::clone(&block.cold)))
     }
 
     /// Whether a holder of this snapshot may carry a pointer that is no longer safe to
@@ -844,19 +881,24 @@ impl LiteralPool {
 
     /// `release_area_switch/0`: frees the active area, whose copies are complete, and
     /// makes the next queued area active. Returns whether there is one.
+    ///
+    /// It publishes a snapshot without the freed area, and without the new active
+    /// area's carriers, for processes to adopt once they have copied out of it.
     pub fn switch_area(&self) -> bool {
         let mut state = self.shared.lock();
         if let Some(done) = state.active.take() {
             reclaim(&mut state, done, true);
-            let _ = self.publish_locked(&mut state);
         }
+        let version = state.version;
         let next = state.queue.pop_front();
         if let Some(base) = next
             && let Some(block) = state.blocks.get_mut(&base)
         {
             block.state = BlockState::Active;
+            state.dirty |= block.born <= version && !block.cold.is_empty();
             state.active = Some(base);
         }
+        let _ = self.publish_locked(&mut state);
         self.shared.update_floor(&state);
         state.active.is_some()
     }
@@ -1063,6 +1105,51 @@ mod tests {
             0,
             "the published snapshot released the handle"
         );
+    }
+
+    #[test]
+    fn the_active_area_leaves_its_carriers_to_the_pool() {
+        use crate::cold_resources::{SharedColdResourceTable, cold_handle_header};
+
+        let resources = SharedColdResourceTable::new();
+        let cold = resources.alloc_resource(17u64);
+        let id = cold.id();
+        let pool = LiteralPool::new();
+        let block = pool.insert(2, Arc::from([cold]), |_, words| {
+            words.copy_from_slice(&[
+                cold_handle_header(id.kind, id.generation),
+                RawWord(id.slot_idx as u64),
+            ]);
+        });
+        let before = pool.covering(block.version);
+        pool.retire(block.base);
+        assert!(pool.switch_area());
+
+        // A process that copied out adopts the snapshot published at the switch,
+        // which leaves the carriers to the pool.
+        let mut parked = before.clone();
+        pool.refresh(&mut parked);
+        assert!(parked.is_newer_than(&before));
+        assert!(parked.active_area_custody().is_some());
+        assert!(before.active_area_custody().is_none());
+        drop(before);
+        assert_eq!(
+            resources.live_count(),
+            1,
+            "the pool holds the active area's"
+        );
+        assert!(
+            parked.cold_carriers_at(block.base).is_some(),
+            "a holder still copying reads them from the pool"
+        );
+
+        assert!(!pool.switch_area());
+        assert_eq!(
+            resources.live_count(),
+            0,
+            "freeing the area lets go although the parked snapshot is still held"
+        );
+        assert!(parked.cold_carriers_at(block.base).is_none());
     }
 
     #[test]

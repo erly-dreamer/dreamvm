@@ -4029,7 +4029,7 @@ fn copy_resident_dag(dst: &mut RegionOwner, src: &mut RegionOwner, root: RawWord
                 if word.ptr_space() == SPACE_LITERAL
                     && let Some(carriers) = src.lit.cold_carriers_at(word.ptr_index())
                 {
-                    for cold in carriers {
+                    for cold in carriers.iter() {
                         let id = cold.id();
                         if id.slot_idx == slot && id.generation == generation {
                             dst.cold.insert_clone(cold);
@@ -4179,6 +4179,10 @@ mod tests {
         assert_eq!(dst.copy_term_from(&mut src, root), root);
         pool.retire(block.base);
         assert!(pool.switch_area());
+        // Both heaps have run since the switch: their snapshot leaves the area's
+        // carriers to the pool, which the copy reads them from.
+        src.refresh_literals(&pool);
+        dst.set_literals(src.lit.clone());
         let copied = dst.copy_term_from(&mut src, root);
         assert_eq!(copied.ptr_space(), SPACE_YOUNG);
         assert!(!pool.switch_area());

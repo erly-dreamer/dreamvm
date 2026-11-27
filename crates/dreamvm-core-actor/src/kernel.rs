@@ -199,6 +199,15 @@ impl SlabCustody {
     fn set_literals(&mut self, literals: &LiteralSnapshot) {
         self.custody_mut().literals = Some(literals.clone());
     }
+
+    /// Takes the carriers of the area being released, which `literals` leaves to the
+    /// pool, when the slab shares a literal in it: the slab may be delivered after
+    /// the area is freed ([`LiteralSnapshot::active_area_custody`]).
+    fn keep_active_area(&mut self, cold: &[ColdRef]) {
+        for cold in cold {
+            self.push_unique(cold);
+        }
+    }
 }
 
 impl IntoIterator for SlabCustody {
@@ -346,6 +355,11 @@ impl DetachedTerm {
         if share_literals && word.is_direct_ptr() && word.ptr_space() == SPACE_LITERAL {
             let mut custody = SlabCustody::default();
             custody.set_literals(&src.lit);
+            if let Some((area, cold)) = src.lit.active_area_custody()
+                && area.contains(&word.ptr_index())
+            {
+                custody.keep_active_area(&cold);
+            }
             return Ok(Self::Slab(ProcessSlab {
                 words: Vec::new_in(OriginAlloc::new()),
                 shared_bins: Vec::new_in(OriginAlloc::new()),
@@ -370,6 +384,9 @@ impl DetachedTerm {
             custody: SlabCustody::default(),
             share_literals,
             shares_literal: false,
+            active_area: share_literals
+                .then(|| src.lit.active_area_custody())
+                .flatten(),
             malformed: false,
         };
         let root = copy_owner_to_slab(src, word, &mut out);
@@ -670,6 +687,9 @@ struct SlabBuilder {
     share_literals: bool,
     /// The slab holds at least one shared literal pointer.
     shares_literal: bool,
+    /// The area being released whose carriers the sender's snapshot leaves to the
+    /// pool, until the slab shares a literal in it and takes them.
+    active_area: Option<(core::ops::Range<usize>, Arc<[ColdRef]>)>,
     /// A word did not name a valid object in `src`: an invalid header or an unknown
     /// off-heap binary.
     malformed: bool,
@@ -679,6 +699,20 @@ impl SlabBuilder {
     #[inline]
     fn shares(&self, word: RawWord) -> bool {
         self.share_literals && word.is_direct_ptr() && word.ptr_space() == SPACE_LITERAL
+    }
+
+    /// Records that the slab keeps the literal pointer `word`.
+    #[inline]
+    fn share(&mut self, word: RawWord) {
+        self.shares_literal = true;
+        if self
+            .active_area
+            .as_ref()
+            .is_some_and(|(area, _)| area.contains(&word.ptr_index()))
+            && let Some((_, cold)) = self.active_area.take()
+        {
+            self.custody.keep_active_area(&cold);
+        }
     }
 }
 
@@ -751,7 +785,7 @@ fn copy_owner_node_to_slab(
         return word;
     };
     if out.shares(word) {
-        out.shares_literal = true;
+        out.share(word);
         return word;
     }
     if ptr_tag == TAG_CONS {
@@ -771,7 +805,7 @@ fn copy_owner_node_to_slab(
             out.words.push(t);
             if is_heap_ref(h) {
                 if out.shares(h) {
-                    out.shares_literal = true;
+                    out.share(h);
                 } else {
                     work.push((dst, h));
                 }
@@ -783,7 +817,7 @@ fn copy_owner_node_to_slab(
             && is_heap_ref(cur)
         {
             if out.shares(cur) {
-                out.shares_literal = true;
+                out.share(cur);
             } else {
                 work.push((tail_slot, cur));
             }
@@ -839,7 +873,7 @@ fn copy_owner_node_to_slab(
         let field = out.words[dst_idx + off];
         if is_heap_ref(field) {
             if out.shares(field) {
-                out.shares_literal = true;
+                out.share(field);
             } else {
                 work.push((dst_idx + off, field));
             }
@@ -7182,6 +7216,47 @@ mod message_copy_tests {
             receiver.young[root.ptr_index() + 1].ptr_space(),
             SPACE_YOUNG
         );
+    }
+
+    #[test]
+    fn a_message_sharing_the_active_area_keeps_its_carriers() {
+        use dreamvm_core_heap::cold_resources::cold_handle_header;
+        use dreamvm_core_word::TAG_BOXED;
+
+        let resources = SharedColdResourceTable::new();
+        let cold = resources.alloc_resource(17u64);
+        let id = cold.id();
+        let pool = LiteralPool::new();
+        let block = pool.insert(2, Arc::from([cold]), |_, words| {
+            words.copy_from_slice(&[
+                cold_handle_header(id.kind, id.generation),
+                RawWord(id.slot_idx as u64),
+            ]);
+        });
+        let mut sender = RegionOwner::with_literals(2, 0, pool.covering(block.version));
+        pool.retire(block.base);
+        assert!(pool.switch_area());
+        // The sender has not copied out of the area yet, but has run a turn since the
+        // switch, so its snapshot leaves the carriers to the pool.
+        sender.refresh_literals(&pool);
+        sender.young[0] = RawWord::tuple_header(1);
+        sender.young[1] = RawWord::direct(TAG_BOXED, SPACE_LITERAL, block.base);
+        sender.young_top = 2;
+        let tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0);
+        let message = DetachedTerm::from_owner_sharing_literals(&mut sender, tuple);
+        drop(sender);
+
+        // Every process answers and the area is freed before the message arrives.
+        assert!(!pool.switch_area());
+        assert_eq!(resources.live_count(), 1, "the message keeps the handle");
+        let mut receiver = RegionOwner::with_capacity(8, 0);
+        let root = message.materialize_message(&mut receiver);
+        let handle = receiver.young[root.ptr_index() + 1];
+        assert_eq!(handle.ptr_space(), SPACE_YOUNG, "the literal was copied");
+        assert!(receiver.cold.contains(id.slot_idx, id.generation));
+        assert_eq!(resources.live_count(), 1);
+        drop(receiver);
+        assert_eq!(resources.live_count(), 0);
     }
 
     #[test]
