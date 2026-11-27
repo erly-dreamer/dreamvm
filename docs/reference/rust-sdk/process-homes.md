@@ -1,122 +1,63 @@
 # Choose where native Rust runs
 
-A native DREAM process has a pid, a mailbox, links, monitors, an optional
-registered name, and an exit reason, exactly like an Erlang process. Its
-*process home* decides where the Rust body executes. Changing the home does
-not change how other Rust or BEAM processes address it.
+Every native DREAM process has a `Pid`, mailbox, links, monitors, optional
+registered name, and exit reason matching standard BEAM semantics. Its *process
+home* determines where the Rust body executes and how it yields without
+blocking VM schedulers.
 
-A BIF is different. It runs as part of a BEAM function call and belongs to the
-calling process. Use a BIF for short caller-owned work; use a process when the
-Rust code needs state, a receive loop, independent failure, or supervision.
+For task-oriented walkthroughs, read the
+[process homes guide](../../guides/process-homes.md),
+[Getting started](../../guides/getting-started.md)
+([`01-rust-rate-limiter`](../../../examples/01-rust-rate-limiter/)), and the
+[Rust process homes example](../../../examples/03-rust-process-homes/).
 
-## Pick the smallest suitable home
+## Process homes and waiting mechanisms
 
-| API | Runs on | Choose it when | Main constraint |
-| --- | --- | --- | --- |
-| `#[bif]` | The calling BEAM process's scheduler | A short operation belongs inside a BEAM module API | It must not block and has no pid of its own |
-| `TypedGenServer` | A Tokio task | A long-lived service owns state and handles typed calls, casts, or info messages | Callbacks are synchronous and should stay short |
-| `ProcessSpec::async_task` | A Tokio task | A receive loop uses async Rust libraries or I/O | Await async work; do not call blocking `Node` methods |
-| `ProcessSpec::thread` | A dedicated OS thread | A library blocks, needs thread affinity, or owns blocking FFI state | Each process takes one `thread_ceiling` permit |
-| `ProcessSpec::fiber` | A coroutine stack on a VM scheduler | A receive loop reads best as sequential, blocking-looking code | Only `Fiber` methods yield to the scheduler |
+| Context | Runs on | How it waits | Continues Rust stack/body after wait? | Main constraint |
+| --- | --- | --- | --- | --- |
+| `#[bif(typed)]` / `#[bif]` | Calling BEAM process's scheduler (or dirty pool when `schedule` is set) | Does not wait on normal scheduler | Not applicable | No own pid or mailbox; normal BIFs must never block |
+| `TypedGenServer` | Scheduler-owned `RustService` process (Tokio used only for `AsyncHandleCall` / `defer`) | `AsyncHandleCall` (`.await`), `TypedCallReply::defer`, or `TypedCallReply::import` | Yes | Synchronous `HandleCall` callbacks run on the VM scheduler and must stay short |
+| `ProcessSpec::async_task` | Tokio task | `.await` (`AsyncCtx` and Tokio I/O) | Yes | Do not call `*_blocking` `Node` methods directly |
+| `ProcessSpec::thread` | Dedicated OS thread | Blocking `ThreadCtx`, `Node::*_blocking`, and OS/FFI calls | Yes | Consumes one `VmConfig::thread_ceiling` permit |
+| `ProcessSpec::fiber` | Coroutine stack on a VM scheduler (`fiber` feature) | `Fiber` methods (`recv`, `call`, `sleep`, `apply`) | Yes | Only `Fiber` methods park; OS blocking stalls the scheduler |
+| Off-VM `Node` caller | Host Tokio task or OS thread | Async `.await` or `*_blocking` `Node` methods | Yes | Non-owning route; returns `VmStopped` after shutdown |
 
-`TypedGenServer` and the `ProcessSpec` homes create ordinary DREAM processes.
-They follow BEAM process semantics even in a Rust-only `actors` (or
-`actors, fiber`) build.
+`TypedGenServer`, `ProcessSpec::async_task` (`AsyncProcessSpec`), and
+`ProcessSpec::thread` (`ThreadProcessSpec`) are included in both Rust-only
+`actors` builds and `full` BEAM builds. `ProcessSpec::fiber` (`FiberProcessSpec`)
+requires the `fiber` Cargo feature (included in `full`, or
+`features = ["actors", "fiber"]`).
 
-## Start with a typed service for state
+## Typed services (`TypedGenServer` and `AsyncHandleCall`)
 
-`TypedGenServer` is the usual choice for a stateful request/reply service. Each
-request type declares its reply type, and the service implements one
-`HandleCall<Request>` per accepted request:
+Implement `TypedGenServer` with `type Calls = calls![...]` and one
+`HandleCall<Req>` per synchronous request type, then pass a factory to
+`ServiceSpec::typed` (so supervised restarts construct fresh state) or pass a
+single-run instance to `Node::spawn_service_once`. For a complete walkthrough,
+see [Getting started](../../guides/getting-started.md).
 
-```rust
-use dreamvm::prelude::*;
-use std::time::Duration;
+Callback return types map directly onto OTP `gen_server` shapes:
 
-#[derive(Debug, PartialEq, Encode, Decode)]
-#[term(tuple)]
-struct Count {
-    value: i64,
-}
-
-#[derive(Encode, Decode, Request)]
-#[term(tuple)]
-#[reply(Count)]
-struct Increment {
-    by: i64,
-}
-
-#[derive(Encode, Decode, Request)]
-#[reply(Count)]
-struct Get;
-
-struct Counter {
-    value: i64,
-}
-
-impl TypedGenServer for Counter {
-    type Calls = calls![Increment, Get];
-    type Cast = NoMessage;
-    type Info = NoMessage;
-}
-
-impl HandleCall<Increment> for Counter {
-    fn handle_call(
-        &mut self,
-        request: Increment,
-        _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<Count, Self> {
-        self.value += request.by;
-        TypedCallReply::Reply(Count { value: self.value })
-    }
-}
-
-impl HandleCall<Get> for Counter {
-    fn handle_call(&mut self, _: Get, _: &mut ServiceContext<'_>) -> TypedCallReply<Count, Self> {
-        TypedCallReply::Reply(Count { value: self.value })
-    }
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let vm = Vm::start_blocking(VmConfig::new())?;
-    let counter = vm
-        .node()
-        .spawn_service_blocking(ServiceSpec::typed(|| Counter { value: 0 }))?;
-    let count = counter.call_blocking(Increment { by: 1 }, Duration::from_secs(2))?;
-    assert_eq!(count, Count { value: 1 });
-    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-    Ok(())
-}
-```
-
-A BEAM caller uses the same protocol: `gen_server:call(Pid, {increment, 1})`
-reaches `HandleCall<Increment>`. `ServiceSpec::typed` takes a factory, so a
-supervised restart starts again from fresh state.
-
-Callbacks run synchronously on the service's Tokio task, one at a time. Keep
-them short. The reply and action types map onto OTP's `gen_server` returns:
-
-| Rust | OTP return |
+| Rust return | OTP equivalent |
 | --- | --- |
 | `TypedCallReply::Reply(r)` | `{reply, R, State}` |
 | `TypedCallReply::ReplyHibernate(r)` | `{reply, R, State, hibernate}` |
-| `TypedCallReply::NoReply` | `{noreply, State}`; answer later |
+| `TypedCallReply::ReplyTimeout { reply, after }` | `{reply, Reply, State, Timeout}` |
+| `TypedCallReply::NoReply` | `{noreply, State}` (reply later via `ReplyTo`) |
+| `TypedCallReply::NoReplyTimeout { after }` | `{noreply, State, Timeout}` |
+| `TypedCallReply::defer(future)` | Releases `&mut self` immediately so later mailbox turns proceed while `future` computes the reply |
+| `TypedCallReply::import(import, resume)` | Runs a `ProcessImport` under the service's pid while queueing other mailbox messages |
 | `TypedCallReply::stop(r, reason)` | `{stop, Reason, R, State}` |
 | `TypedCallReply::stop_noreply(reason)` | `{stop, Reason, State}` |
 | `TypedAction::Continue` | `{noreply, State}` |
 | `TypedAction::Hibernate` | `{noreply, State, hibernate}` |
+| `TypedAction::Timeout { after }` | `{noreply, State, Timeout}` |
+| `TypedAction::import(import, resume)` | Runs a `ProcessImport` under the service's pid from `handle_cast` / `handle_info` |
 | `TypedAction::stop(reason)` | `{stop, Reason, State}` |
 
-To answer later without blocking the mailbox, return
-`TypedCallReply::defer(async move { ... })`. That releases `&mut self`
-immediately so subsequent mailbox messages keep running while the background
-future computes and sends the reply (or take the caller's `ReplyTo` manually
-with `ServiceContext::take_reply_to` and `Node::reply`).
-
-When a service handler needs to `.await` BEAM calls or async work while keeping
-exclusive `&mut self` custody and serializing subsequent mailbox messages until
-completion, list its request types with `async_calls![...]` and implement
-`AsyncHandleCall<Req>`:
+When a handler must `.await` BEAM calls or async I/O while holding exclusive
+`&mut self` custody and serializing subsequent mailbox messages, declare
+`type Calls = async_calls![...]` and implement `AsyncHandleCall<Req>`:
 
 ```rust
 use dreamvm::prelude::*;
@@ -155,11 +96,9 @@ impl AsyncHandleCall<FetchAdjusted> for Ledger {
 # fn main() {}
 ```
 
-Callbacks act as the service process through their `ServiceContext`: `send`
-and `send_self` deliver messages, `send_after`, `start_timer`, and
-`cancel_timer` follow `erlang:send_after/3`, `start_timer/3`, and
-`cancel_timer/1`, and `monitor`/`demonitor` watch another process. A timer
-that fires reaches `handle_info` like any other plain message:
+`ServiceContext` acts under the service's own pid for `send`, `send_self`,
+`send_after`, `start_timer`, `cancel_timer`, `monitor`, `demonitor`, and
+`resource_owner()`:
 
 ```rust
 # use std::time::Duration;
@@ -203,48 +142,32 @@ impl TypedGenServer for Heartbeat {
 # }
 ```
 
-An async factory can make a typed call with `ServiceInitContext::call`. The
-service is not running yet, so that call comes from a helper process rather
-than the service's own pid.
+Additional service contracts:
 
-A call that matches none of the listed request types stops the service with
-`{bad_call, Request}`, as an Erlang `gen_server` without a matching clause
-crashes. A cast or info message that does not decode as the declared `Cast` or
-`Info` type is dropped. `terminate` runs when a callback stops the service or
-`sys:terminate/2` does. An exit signal, such as a supervisor's `shutdown`, a
-`kill`, or the VM shutting the service down, ends it without `terminate`, as it
-ends an Erlang `gen_server` that does not trap exits.
+- **Async initialization (`ServiceSpec::typed_async`):** borrows a
+  `ServiceInitContext` (`ServiceInitContext::call` runs from a temporary helper
+  before the service pid is live). `typed_async_with_init_timeout` enforces a
+  startup deadline (`SpawnError::InitTimeout`).
+- **Dormant compaction (`TypedHibernate`):** started with
+  `ServiceSpec::hibernating_typed`, swaps working state for a compact dormant
+  representation on `ReplyHibernate`, `Hibernate`, or after
+  `HibernateAfter::After(idle)`, resuming before the next message.
+- **Unmatched messages and `terminate`:** an unrecognized `$gen_call` exits
+  with `{bad_call, Request}` and runs `terminate`; a `$gen_cast` whose payload
+  does not decode as `Cast` falls through to `handle_info` as the complete
+  `{'$gen_cast', Msg}` envelope, and any message that still does not decode as
+  `Info` is dropped; external `shutdown`, `kill`, or VM teardown stops an
+  untrapped service without `terminate`.
+- **OTP `sys` and `raw::GenServer`:** typed services answer `sys:suspend/1`,
+  `sys:resume/1`, `sys:get_status/1` (`dreamvm_native_service`, `'$opaque'`),
+  and `sys:terminate/2`. When callbacks need untyped `EtfTerm` protocols or
+  `{continue, Term}`, implement `dreamvm::process::raw::GenServer` via
+  `ServiceSpec::gen_server`.
 
-A service whose working state is large while it waits can implement
-`TypedHibernate` and start with `ServiceSpec::hibernating_typed`. It swaps the
-state for a smaller dormant form on `ReplyHibernate`, on `Hibernate`, or after
-`HibernateAfter::After(idle)` without messages, then resumes it before the next
-message.
+## Async receive loops (`ProcessSpec::async_task`)
 
-`ServiceSpec::typed_async` builds the state in an async factory that borrows a
-`ServiceInitContext`, so initialization can await I/O before the service is
-ready. The spawn call returns after the factory returns its state; a factory
-that fails or panics returns `SpawnError::InitFailed` or
-`SpawnError::FactoryPanicked` to the spawner.
-
-Typed services answer `sys` as an OTP `gen_server` does. `sys:suspend/1`
-holds ordinary messages until `sys:resume/1`, which handles them in arrival
-order; `sys:terminate/2` replies `ok`, runs `terminate`, and exits. The callback
-module `sys:get_status/1` reports is `dreamvm_native_service`, and the Rust
-state shows as `'$opaque'`, which is also what `sys:get_state/1` returns.
-`sys:replace_state/2` fails, because a BEAM fun cannot rebuild Rust state, and
-`sys` debug requests answer `unknown_debug`.
-
-Use the raw `gen_server` API in `dreamvm::process::raw` instead when
-callbacks should see arbitrary Erlang terms rather than typed values. It
-implements OTP's callback, timeout, `{continue, Term}`, and `sys` message
-contract and starts through `ServiceSpec::gen_server`. Raw services also run
-in a Rust-only `actors` VM; there, preparing a `#[import(process)]`
-call returns `ImportError::Unavailable`.
-
-## Use an async process for async Rust
-
-`ProcessSpec::async_task` runs an async receive loop:
+`ProcessSpec::async_task` runs an async receive loop polled inside the VM's
+owned (or `VmConfig::tokio_handle`-lent) Tokio runtime context:
 
 ```rust
 use dreamvm::prelude::*;
@@ -276,43 +199,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Waiting for mail is an ordinary await, and the body can use Tokio timers, I/O,
-and other async libraries. `AsyncCtx::recv` returns `None` once the process is
-being torn down; `recv_timeout` returns `RecvTimeout` at its deadline, and
-`try_recv` returns `TryRecvError::Empty` instead of waiting. Mail that is not
-received stays in the mailbox, where BEAM introspection sees it.
+- `AsyncCtx` provides `recv`, `recv_timeout`, `try_recv`, `send`, `call`,
+  `reply`, links, monitors, exit signals, timers, `pdict_get` / `pdict_put`,
+  and `resource_owner()`.
+- With `beam-core` (or `full`), `ctx.apply(module, function, &args).await` and
+  `ctx.apply_caught(...)` execute BEAM exports under this process's own pid,
+  mailbox, and process dictionary.
+- Call `ctx.ready()` after async setup if initialization precedes the first
+  `recv`, `sleep`, `call`, or `apply`; otherwise `init_timeout` (default 5s)
+  governs startup acknowledgement (`SpawnError::{InitFailed, InitTimeout}`).
 
-The context also sends (`send`), calls typed services under this process's pid
-(`call`), replies to a `Delivery::Call` (`reply`), links, monitors, sends exit
-signals, and arms timers. Do not call a `*_blocking` `Node` method from the
-body; use its async sibling.
+## Bounded OS threads (`ProcessSpec::thread`)
 
-With the `full` (or `beam-core`) profile, `ctx.apply(module, function, &args).await` calls
-`module:function(Args)` as `erlang:apply/3` would (a loaded or BIF export, or a
-module autoloaded from the code path) under this process's pid, mailbox, and process
-dictionary, then resumes the Rust body with the decoded result. An uncaught
-BEAM exception from `apply` ends the process. `apply_caught` returns it as
-`EvalError::Raised { class, reason }` instead. A runtime without BEAM
-execution returns `EvalError::Unavailable`.
-
-If the body initializes before its first receive, call `ctx.ready()` once
-initialization succeeds. Otherwise the first `recv`, `sleep`, `call`, or
-`apply` acknowledges readiness. The spawn call waits for that acknowledgement
-for the spec's `init_timeout` (five seconds by default). A body that returns
-`Err` first fails the spawn with `SpawnError::InitFailed`; one that never
-acknowledges fails with `SpawnError::InitTimeout`.
-
-Each `Vm` owns a Tokio runtime by default. An `async_task` body is polled on
-a DREAM scheduler inside that runtime's context, so `tokio::time`,
-`tokio::net`, and `tokio::spawn` work in it, and their wakeups schedule the
-process again. `ProcessSpec::thread` bodies also run inside the context. A
-Tokio application can lend its own with `VmConfig::tokio_handle` and must keep
-that runtime alive and driven, for example a multi-thread runtime, until the
-VM stops.
-
-## Use a bounded thread for blocking work
-
-`ProcessSpec::thread` gives a blocking integration its own OS thread:
+`ProcessSpec::thread` dedicates one OS thread to synchronous or thread-affine
+work under `VmConfig::thread_ceiling`:
 
 ```rust
 use dreamvm::prelude::*;
@@ -350,73 +250,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`ThreadCtx` has the same operations as `AsyncCtx` in blocking form, without
-`.await`: blocking blocks only this process's thread. It has no BEAM `apply`;
-use an async or fiber process when Rust must enter BEAM code under its own pid.
-Blocking `Node` methods are fine on this thread.
+`ThreadCtx` mirrors `AsyncCtx` synchronously without `.await` (permitting
+`Node::*_blocking` calls), and when `beam-core` (or `full`) is enabled,
+`ctx.apply(module, function, &args)` and `ctx.apply_caught(...)` execute BEAM
+exports under the thread process's own pid, mailbox, and process dictionary.
+Exceeding an explicit `thread_ceiling` rejects spawns immediately with
+`SpawnError::ThreadPoolSaturated { ceiling }`.
 
-Each live thread process takes one permit from `VmConfig::thread_ceiling`.
-Past the ceiling, a spawn returns `SpawnError::ThreadPoolSaturated { ceiling }`
-at once. DREAM does not queue the spawn or start an unbounded extra thread.
+## Cooperative scheduler fibers (`ProcessSpec::fiber`)
 
-## Use a fiber for scheduler-coupled control flow
-
-`ProcessSpec::fiber` runs a sequential body on a VM-owned coroutine stack:
+`ProcessSpec::fiber` (gated on the `fiber` feature) runs sequential Rust code
+on a fixed-size coroutine stack (`DEFAULT_STACK_BYTES` = 1 MiB, configurable
+via `.stack_size(...)`) pinned to its initial VM scheduler thread:
 
 ```rust
-use dreamvm::prelude::*;
 use std::time::Duration;
+use dreamvm::prelude::*;
+use dreamvm::process::FiberProcessSpec;
 
-#[derive(Encode, Decode)]
-enum Command {
-    Tick,
-    Stop,
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(i64)]
+struct Price {
+    sku: i64,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let vm = Vm::start_blocking(VmConfig::new())?;
-    let spec = ProcessSpec::fiber(|fiber| loop {
-        match fiber.recv::<Command>() {
-            Delivery::Info(Command::Stop) => return Ok(()),
-            Delivery::Info(Command::Tick) => fiber.sleep(Duration::from_millis(5)),
+fn price_checker() -> FiberProcessSpec {
+    ProcessSpec::fiber(|fiber| loop {
+        match fiber.recv::<i64>() {
+            Delivery::Info(sku) => {
+                let price = fiber
+                    .call("prices", Price { sku }, Duration::from_millis(500))
+                    .map_err(|_| ProcessExit::stop("price_unavailable"))?;
+                println!("{sku} costs {price}");
+            }
+            Delivery::Exit { .. } => return Ok(()),
             _ => {}
         }
     })
-    .stack_size(128 * 1024);
-
-    let worker = vm.node().spawn_process_blocking(spec)?;
-    worker.send_blocking(Command::Tick)?;
-    worker.send_blocking(Command::Stop)?;
-    # let _ = vm.stop_blocking();
-    Ok(())
+    .stack_size(128 * 1024)
+    .trap_exit(true)
 }
+# let _ = price_checker;
 ```
 
-`Command::Tick` travels as the atom `tick`. `Fiber` methods such as `recv`,
-`recv_timeout`, `sleep`, `send`, `call`, and `apply` park the coroutine so the
-scheduler runs other processes meanwhile. Ordinary blocking I/O,
-`std::thread::sleep`, and blocking FFI do not cooperate: they block the
-scheduler thread and every process queued on it. Put blocking work in a thread
-process and async work in an async process.
+- `Fiber` exposes `recv`, `recv_timeout`, `try_recv`, `sleep`, `self_pid`,
+  `register`, `send` (`FiberSendError`), `cast`, `call` (`FiberCallError`),
+  `reply`, links, exits, monitors, and timers (`ProcessEffectError`), plus
+  same-pid `apply` / `apply_caught` and isolated `eval` / `eval_mfa`
+  (`FiberApplyError`, reporting `BeamUnavailable` without `beam-core`).
+- Treat every `Fiber` method as a cooperative scheduling yield point. Never
+  invoke blocking OS I/O, `std::thread::sleep`, `Node::*_blocking`, or
+  condition variables on a fiber, and never move or poll a fiber across
+  threads.
 
-A fiber reports call failures as `FiberCallError`, send failures as
-`FiberSendError`, link, monitor, exit, and timer failures as
-`ProcessEffectError`, as async and thread processes do, and BEAM apply
-failures as `FiberApplyError`. `Fiber::eval` runs an isolated BEAM call with its own
-process and deadline. The fiber is ready, for the spawn's initialization wait,
-at its first receive, sleep, call, or apply.
+## Borrow a process on the caller's task (`Node::with_process`)
 
-A fiber stays on the scheduler thread that first runs it. Its stack is fixed;
-the default is `DEFAULT_STACK_BYTES` (1 MiB). Size it for recursion and large
-frames, including values kept on the stack across a wait.
-
-## Borrow a process from the calling task
-
-`Node::with_process` creates one real process, runs an async body as that
-process on the caller's own task, and retires the process when the body
-returns. The body gets an `AsyncCtx`, so it can do everything an `async_task`
-body can, and because the caller's task polls it, it may borrow local and
-non-`Send` values:
+`Node::with_process` attaches a temporary `Pid`, mailbox, and process
+dictionary (`pdict_get` / `pdict_put`) to the caller's own async task so the
+closure can borrow local and non-`Send` state, exiting `normal` on return:
 
 ```rust
 use dreamvm::prelude::*;
@@ -448,91 +340,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The process has its own pid, mailbox, and process dictionary for the body's
-duration. `pdict_put` and `pdict_get` use the same dictionary that `apply`
-code reads with `get/1`, and `call` makes a typed `gen_server` call from that
-pid. The process exits `normal` when the body returns. When the body panics,
-or the `with_process` future is dropped before the body returns, the process
-is killed, so links and monitors see `killed`. An exit signal that ends the
-process first drops the body and returns `ProcessScopeError::Closed`; a panic
-returns `ProcessScopeError::Panicked`.
+Dropping the `with_process` future early or panicking kills the temporary
+process (`killed`), reporting external termination as
+`ProcessScopeError::Closed` and panics as `ProcessScopeError::Panicked`.
 
-## Keep caller-owned work in a BIF
+## Native functions (`#[bif]`) and call-scoped values
 
-`#[bif]` exposes a Rust function through a BEAM module. It runs inside the
-calling BEAM process, charges that process's reductions, and fails with that
-process's exception. It does not create another process, and its body must not
-wait: no blocking I/O, locks held across slow work, or `Handle::block_on`.
-BIF authoring requires the `full` (or `beam-core`) profile. See
-[Native functions](native-functions.md) for the callback contract.
-
-## Process contracts shared by every home
-
-Async, thread, fiber, and typed-service processes share the same VM-visible
-identity and lifecycle:
-
-- messages are ordinary terms in one mailbox;
-- links, monitors, registered names, timers, and supervision work across
-  homes;
-- a body's return value, a stop action, a panic, a link, or VM shutdown decides
-  the exit reason. A body returning `Ok(())` exits `normal`, `Err(ProcessExit)`
-  exits with its reason, and a panic exits with `{rust_panic, Message}`;
-- dropping a `ProcessHandle` does not stop the process;
-- `ProcessHandle::wait` observes the exit reason without owning the process;
-- a call deadline ends the caller's wait, not the target process.
-
-The receive-loop contexts link, unlink, monitor (returning a
-`ProcessMonitor`), send exit signals, and arm `send_after`/`start_timer`
-timers. Their deliveries keep BEAM behavior, such as an immediate
-`{'DOWN', Ref, process, Pid, noproc}` for a monitor on a process that is
-already gone. `trap_exit(true)` on a spec turns linked exits into
-`Delivery::Exit` messages for every home, from the body's first instruction. A
-registered name on a spec also resolves before the body starts.
-On a VM that owns the OS signals, an async, thread, or fiber context's
-`trap_signal(signal)` delivers each occurrence as `Delivery::Signal` until the
-process exits.
-
-Bodies must respond to teardown. Async and thread receives return `None` once
-the process is being removed. DREAM cannot interrupt a thread blocked in
-arbitrary Rust or FFI code.
-
-[Messaging](messaging.md), [Failures and cancellation](lifecycle.md), and the
-[Rust process cookbook](../../guides/cookbook.md) cover these contracts.
-
-## Supervise long-lived processes
-
-A Rust supervisor can own any home. `Child::process` takes a factory because
-every restart needs a fresh spec and a fresh body:
+Unlike process homes, a `#[bif]` runs inside its BEAM caller without a separate
+pid or mailbox:
 
 ```rust
-use dreamvm::prelude::*;
-use dreamvm::process::{Child, RestartType, SupervisorSpec};
+use dreamvm::bif::{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let vm = Vm::start_blocking(VmConfig::new())?;
-    let child = Child::process(atom("worker"), || {
-        ProcessSpec::thread(|mut ctx| {
-            ctx.ready();
-            while ctx.recv::<OwnedTerm>().is_some() {}
-            Ok(())
-        })
-        .registered(atom("worker"))
-    })
-    .restart(RestartType::Transient);
-
-    let supervisor =
-        vm.node().spawn_supervisor_blocking(SupervisorSpec::new().child(child))?;
-    # let _ = (supervisor, vm.stop_blocking());
-    Ok(())
+#[bif(module = "demo", arity = 1)]
+fn double<'ctx, 'call, 'vm>(
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(n) = args[0].as_small() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match env.encode(&(i128::from(n) * 2)) {
+        Ok(doubled) => BifRet::ok(doubled),
+        Err(_) => BifRet::err(BifErr::SystemLimit),
+    }
 }
 ```
 
-The returned `SupervisorHandle` adds dynamic child operations to the ordinary
-process-handle methods. Start-up completes after each initial child
-acknowledges initialization; if one fails, the children already started are
-stopped and the start returns `SpecError::InitialChild`. The
-[supervision guide](../../guides/supervision.md) covers strategies and restart
-limits.
+`BifEnv` lends the caller's heap and VM tables (`atoms`, ETS, resources,
+persistent terms) for the duration of that call; `BifCtx` covers pure
+immediate/heap work. Neither is a process handle: BIFs cannot receive mail,
+link, monitor, or arm timers. When bounded CPU or I/O work must leave the
+normal scheduler without owning a mailbox, use
+`#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]` with owned parameter
+types; see [Write Rust functions that BEAM code can call](native-functions.md).
 
-Measure the real workload before moving a hot path between homes. See
-[Performance at the Rust and BEAM boundary](performance.md).
+Across any suspension or thread boundary, retain decoded Rust types or
+`OwnedTerm` rather than call-scoped `BifVal<'call>` handles.
+
+## Shared lifecycle, scheduler safety, and supervision
+
+Across async, thread, fiber, and service homes:
+
+- Returning `Ok(())` exits `normal`, `Err(ProcessExit)` exits with its atom
+  reason, and an unwinding panic exits with `{rust_panic, Message}`.
+- Dropping `ProcessHandle` never stops the process; `ProcessHandle::wait`
+  observes exit without taking ownership, and call timeouts retire only the
+  caller's wait.
+- On a VM with `VmConfig::os_signals(true)`, `trap_signal(signal)` delivers
+  `Delivery::Signal` until process exit.
+- Keep normal BIFs and `HandleCall` turns short, never block OS threads inside
+  `async_task` or `fiber` homes, and prefer async `Node` methods from Tokio
+  tasks.
+
+Any process home can be supervised under `SupervisorSpec` (`Child::service`,
+`Child::process`, `Child::supervisor`). For exact supervisor startup, restart
+intensity, shutdown policies, and error contracts, see
+[Failures, exits, and cancellation](lifecycle.md#links-monitors-and-supervisors)
+and the [supervision guide](../../guides/supervision.md). For mailbox recipes,
+see the [messaging guide](../../guides/messaging.md).

@@ -947,13 +947,11 @@ mod doc_pages {
         };
     }
 
+    #[cfg(all(feature = "actors", feature = "grains", feature = "cluster"))]
+    page!(PageFeatures, "docs/features.md");
     #[cfg(feature = "cluster")]
     page!(RefEmbedding, "docs/reference/rust-sdk/embedding.md");
     page!(RefDevReload, "docs/reference/rust-sdk/dev-reload.md");
-    page!(
-        RefEnvAndSuspend,
-        "docs/reference/rust-sdk/env-and-suspend.md"
-    );
     #[cfg(feature = "grains")]
     page!(RefGrains, "docs/reference/rust-sdk/grains.md");
     page!(RefImports, "docs/reference/rust-sdk/imports.md");
@@ -979,7 +977,6 @@ mod doc_pages {
         "docs/guides/calling-rust-from-beam.md"
     );
     page!(GuideComingFromRust, "docs/guides/coming-from-rust.md");
-    page!(GuideCookbook, "docs/guides/cookbook.md");
     page!(
         GuideDevWorkflow,
         "docs/guides/dev-workflow-and-hot-reload.md"
@@ -997,11 +994,9 @@ mod doc_pages {
         "docs/guides/errors-and-lifecycle.md"
     );
     page!(GuideGettingStarted, "docs/guides/getting-started.md");
-    page!(GuideImports, "docs/guides/imports.md");
     page!(GuideMessagesAndTerms, "docs/guides/messages-and-terms.md");
     page!(GuideMessaging, "docs/guides/messaging.md");
     page!(GuideObservability, "docs/guides/observability.md");
-    page!(GuideOtpApplications, "docs/guides/otp-applications.md");
     page!(GuidePerformance, "docs/guides/performance.md");
     page!(GuideProcessHomes, "docs/guides/process-homes.md");
     page!(GuideScriptSandbox, "docs/guides/script-sandbox.md");

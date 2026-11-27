@@ -1,82 +1,40 @@
 # Calling BEAM functions from Rust
 
-Rust code can call Erlang, Elixir, and Gleam functions through the same
-module, function, and arity convention BEAM code uses. Use a typed import for a
-stable function you call repeatedly. Use `Node::eval` when the target is
-dynamic, or when a generated wrapper would add nothing.
+This page specifies the exact contracts for calling Erlang, Elixir, and Gleam
+exports from Rust: `#[beam_module]`, `#[import]`, `#[import(process)]`,
+`Node::eval*`, `Fiber::eval*`, `verify_beam_module_exports`, and error
+handling.
 
-This page is the complete reference for that boundary: every call form, its
-arguments, and its error and cancellation contract. If you have not made a call
-from Rust before, start with
+For a task-oriented walkthrough, start with
 [Call BEAM code from Rust](../../guides/calling-beam-from-rust.md). For the term
 representation of arguments and results, see
-[Terms and the codec](terms-and-codec.md). Every call form needs the default
-`beam` feature and BEAM code on the VM's code path; a native-only runtime
-returns `Unavailable`.
+[Terms and the Rust codec](terms-and-codec.md). Every call form requires the
+`beam-core` (or default `full`) Cargo feature and BEAM code on the VM's code
+path; a Rust-only `actors` runtime returns `Unavailable`.
 
-## Declare a typed module
+## `#[beam_module]` declaration rules
 
-`beam_module` turns body-less Rust signatures into typed wrappers:
-
-```rust
-use dreamvm::imports::beam_module;
-use dreamvm::prelude::*;
-
-#[derive(Decode, Encode)]
-#[term(tuple)]
-struct Quote {
-    cents: u64,
-}
-
-#[beam_module("Elixir.MyApp.Pricing")]
-mod pricing {
-    #[import]
-    pub fn quote(sku: String, quantity: u64) -> Quote;
-}
-# fn main() {}
-```
-
-The declaration names the BEAM target `Elixir.MyApp.Pricing:quote/2`. In async
-code, call the generated function with a `Node`, the declared arguments, and a
-timeout:
-
-```rust
-# use dreamvm::imports::{ImportError, beam_module};
-# use dreamvm::prelude::*;
-# #[derive(Decode, Encode)] #[term(tuple)] struct Quote { cents: u64 }
-# #[beam_module("Elixir.MyApp.Pricing")]
-# mod pricing { #[import] pub fn quote(sku: String, quantity: u64) -> Quote; }
-async fn price(node: &Node) -> Result<Quote, ImportError> {
-    pricing::quote(node, "ABC-123".to_owned(), 2, std::time::Duration::from_secs(2)).await
-}
-# fn main() {}
-```
-
-The wrapper encodes both arguments, runs the function, and decodes the return
-term as `Quote`. Although the declaration says `-> Quote`, every generated
-function returns `Result<Quote, ImportError>`.
-
-Binary data uses `Bytes`. The macro rejects a bare `Vec<u8>` argument or return
-type, because BEAM would see a list where you probably meant a binary. Other
-`Vec<T>` types encode as ordinary lists.
-
-Use an Elixir module's full atom name, such as `"Elixir.MyApp.Pricing"`. Erlang
-and Gleam modules use their lowercase module atom, such as `"lists"` or
-`"my_app_worker"`. The Rust function name, converted to snake case, is the BEAM
-function name, and the number of parameters is the arity: `HTTPStatus` targets
-`http_status`, and a raw identifier such as `r#type` targets `type`.
-
-Every item inside the module needs `#[import]` or `#[import(process)]`. The
-declarations cannot be async, take `self`, or be generic. Visibility,
-rustdoc comments, and declaration attributes such as `#[cfg]` and
-`#[deprecated]` are preserved: a `cfg` gates the declaration's registration and
-every generated wrapper for it.
+- **Module atom:** Pass the exact BEAM module atom to `#[beam_module("...")]`
+  (full `"Elixir.MyApp.Pricing"` for Elixir modules; lowercase `"lists"` or
+  `"my_app_worker"` for Erlang and Gleam modules).
+- **Function name and arity:** Each body-less signature inside the `mod` block
+  carries `#[import]` or `#[import(process)]`. The Rust identifier converts to
+  snake case for the BEAM function name (`HTTPStatus` -> `http_status`,
+  `r#type` -> `type`), and the parameter count is the BEAM arity. Declarations
+  cannot be `async`, take `self`, or declare type parameters. Visibility,
+  rustdoc comments, and declaration attributes such as `#[cfg]` and
+  `#[deprecated]` are preserved: a `cfg` gates the declaration's registration
+  and every generated wrapper for it.
+- **Byte slices and lists:** Binary arguments and results use `Bytes` (or
+  borrowed `&str` / `&[u8]` where supported). Bare `Vec<u8>` is rejected at
+  compile time because `Vec<T>` encodes as a proper list.
 
 ## Model application results as terms
 
-`ImportError` describes failure of the call itself. It does not represent an
-application's normal error result. If the BEAM function returns `{ok, Value}` or
-`{error, Reason}`, decode that shape into a Rust enum:
+`ImportError` describes failure of the call boundary itself rather than an
+application's domain error tuple. If a BEAM function returns `{ok, Value}` or
+`{error, Reason}`, decode that shape into a Rust enum or declare a `Result`
+return type:
 
 ```rust
 # use dreamvm::imports::beam_module;
@@ -133,9 +91,8 @@ async fn check_quote(node: &Node) -> Result<Quote, ImportError<PricingError>> {
 # fn main() {}
 ```
 
-Each `#[beam_module]` also generates three explicit caller-honest submodules for
-every `#[import]` declaration so call sites state whether they run in an
-isolated process or under the caller's own PID:
+Each `#[beam_module]` generates three explicit caller-scoped submodules for
+every `#[import]` declaration:
 
 - `pricing::eval::quote(&node, sku, qty, timeout).await` runs in an isolated
   BEAM process with a timeout;
@@ -153,21 +110,18 @@ further than the top-level wrapper does.
 At startup, `node.verify_beam_module_exports()` checks every linked
 `#[beam_module]` inventory declaration against the loaded `CodeServer` exports,
 returning `BeamExportVerificationError` if any module, function, or arity is
-missing. Dynamic heterogeneous calls use `node.eval_args(&mfa!("mod", "fun", 2),
-(arg0, arg1), timeout).await`, which checks `Mfa.arity` before encoding any
-argument words.
+missing. Dynamic heterogeneous calls use
+`node.eval_args(&mfa!("mod", "fun", 2), (arg0, arg1), timeout).await`, which
+checks `Mfa.arity` before encoding argument words.
 
 ## Choose a call mode
 
-There are two kinds of call:
-
-- An **isolated** call (`#[import]`, `Node::eval`, `Fiber::eval`) runs the
-  function in a fresh BEAM process created for that call. It takes a timeout,
-  and a raise or a hang cannot harm the caller.
-- A **process** call (`#[import(process)]`, `AsyncCtx::apply`, `Fiber::apply`)
-  runs the function as the calling Rust process: same pid, mailbox, and process
-  dictionary. It takes no timeout, because it is part of that process's own
-  execution.
+- **Isolated call** (`#[import]`, `Node::eval`, `Fiber::eval`): runs the
+  function in a fresh BEAM helper process created for that call. It takes an
+  explicit timeout, and a raise or hang leaves the caller alive.
+- **Process call** (`#[import(process)]`, `AsyncCtx::apply`, `Fiber::apply`):
+  runs the function as the calling Rust process, sharing its pid, mailbox,
+  links, and process dictionary without a separate helper timeout.
 
 ### Isolated calls with `Node::eval`
 
@@ -200,22 +154,22 @@ let result: i64 = node.eval_mfa_blocking(&absolute, &[-42_i64], std::time::Durat
 `eval_mfa` and `eval_mfa_blocking` check the MFA's arity against the argument
 count first; a mismatch returns `EvalError::Undef` without running anything.
 The async forms take their arguments as an owned `Vec`; the blocking forms take
-a slice. All arguments of one call share a Rust type; give them a common enum
-or `OwnedTerm` type, or declare a typed import, when they differ.
+a slice. All arguments of one `eval` call share a Rust type; use `eval_args`,
+`OwnedTerm`, or a typed import when argument types differ.
 
-If the BEAM code raises, the helper exits and the caller receives
+If BEAM code raises, the helper exits and the caller receives
 `EvalError::Raised { class, reason }`. When the target is not exported, the
 result is `EvalError::Undef`. A raise of `undef` from deeper inside an exported
 function is `Raised`. On timeout, DREAM kills the helper and returns
 `EvalError::Timeout`. A module or function name that cannot be a BEAM atom
 returns `EvalError::InvalidModuleName` or `EvalError::InvalidFunctionName`
 before dispatch. A return value that does not decode returns
-`EvalError::Decode`, which keeps the returned term in `source`.
+`EvalError::Decode`, retaining the returned term in `source`.
 
 ### Isolated calls from a fiber
 
-A fiber calls the same kind of isolated MFA through its own handle, parking the
-coroutine instead of blocking the scheduler:
+A fiber calls an isolated MFA through its own handle, parking the coroutine
+instead of blocking the scheduler:
 
 ```rust
 use dreamvm::process::{Fiber, FiberApplyError};
@@ -232,14 +186,14 @@ runtime without BEAM execution.
 
 ### Isolated typed imports
 
-A plain `#[import]` generates three wrappers with the same isolated semantics
-as `eval`. They differ only in how the caller waits:
+A plain `#[import]` generates three top-level wrappers with the same isolated
+semantics as `eval`:
 
 | Caller | Wrapper |
 | --- | --- |
 | Async code | `quote(&node, ..., timeout).await` |
-| An ordinary OS thread, or `spawn_blocking` | `quote_blocking(&node, ..., timeout)` |
-| A fiber | `quote_fiber(fiber, ..., timeout)` |
+| Ordinary OS thread or `spawn_blocking` | `quote_blocking(&node, ..., timeout)` |
+| Fiber | `quote_fiber(fiber, ..., timeout)` |
 
 ```rust
 # use dreamvm::imports::{ImportError, beam_module};
@@ -269,16 +223,15 @@ or its timeout passes.
 
 The `*_blocking` forms run directly on an ordinary OS thread or in
 `tokio::task::spawn_blocking`. Called directly from a multi-thread Tokio task,
-they hand the worker to another thread with `block_in_place`, which stalls the
-rest of that task, so prefer the async form there. They panic on a
-current-thread Tokio runtime, and on a DREAM scheduler thread or fiber, where
-blocking would stop the VM from making progress. Use the async or `_fiber` form
-in those places.
+they hand the worker to another thread with `block_in_place`, stalling the rest
+of that task; prefer the async form there. They panic on a current-thread Tokio
+runtime and on a DREAM scheduler thread or fiber, where blocking would stall
+the scheduler. Use the async or `_fiber` form in those contexts.
 
 ### Process imports under the caller's identity
 
-Use `#[import(process)]` when BEAM code must use the caller's pid, mailbox,
-process dictionary, or links:
+Use `#[import(process)]` when BEAM code must run under the caller's pid,
+mailbox, process dictionary, or links:
 
 ```rust
 # use dreamvm::imports::{ImportError, beam_module};
@@ -301,37 +254,29 @@ Each process import generates four functions:
 
 | Caller | Wrapper |
 | --- | --- |
-| An `AsyncCtx` | `get_keys(&mut ctx).await` |
-| A `ThreadCtx` | `get_keys_blocking(&mut ctx)` |
-| A `Fiber` | `get_keys_fiber(fiber)` |
-| A typed or raw `gen_server` callback | `get_keys_prepare(&mut context)` |
+| `AsyncCtx` | `get_keys(&mut ctx).await` |
+| `ThreadCtx` | `get_keys_blocking(&mut ctx)` |
+| `Fiber` | `get_keys_fiber(fiber)` |
+| Typed or raw `gen_server` callback | `get_keys_prepare(&mut context)` |
 
-Arguments are encoded, and their Rust values dropped, when the generated
-function is called, before the returned future is first polled. Borrowed and
-non-`Send` arguments therefore never have to live across a suspension. The
-result decodes into the declared Rust type. A BEAM exception returns
-`ImportError::Raised`, or `ImportError::Undef` when the target is not exported,
-and the process keeps running.
-
-Process imports have no timeout. A fiber parks while BEAM runs and resumes on
-its original scheduler thread. A thread process blocks its own thread.
+Arguments are encoded and dropped when the generated function is called, before
+the returned future is first polled, so borrowed and non-`Send` arguments do
+not cross a suspension point. A BEAM exception returns `ImportError::Raised`,
+or `ImportError::Undef` when the target is not exported, and the process keeps
+running.
 
 A service callback cannot hold the process across a suspension, so
-`get_keys_prepare` returns an owned `ProcessImport<Vec<Atom>>` instead. A typed
+`get_keys_prepare` returns an owned `ProcessImport<Vec<Atom>>`. A typed
 callback returns it with `TypedCallReply::import(import, resume)` or
-`TypedAction::import(import, resume)`; `resume` gets `&mut self`, the decoded
-`Result<Vec<Atom>, ImportError>`, and a fresh `ServiceContext`, and returns the
-reply or action. A raw `gen_server` callback uses
-`raw::CallReply::import(state, import, resume)` or
-`raw::Action::import(state, import, resume)`, whose `resume` gets the state and
-a fresh `Context`. Either way the service runs the call as its own process and
-keeps other callbacks queued meanwhile; a caller waits for the reply `resume`
-decides, and `take_reply_to` in `resume` still defers it. Dropping an
-unused `ProcessImport` runs nothing.
+`TypedAction::import(import, resume)`; `resume` receives `&mut self`, the
+decoded `Result<Vec<Atom>, ImportError>`, and a fresh `ServiceContext`. A raw
+`gen_server` callback uses `raw::CallReply::import(state, import, resume)` or
+`raw::Action::import(state, import, resume)`. Dropping an unused
+`ProcessImport` runs nothing.
 
 ## Handle import errors
 
-Match `ImportError` rather than parsing its display text:
+Match `ImportError` directly rather than parsing its `Display` text:
 
 ```rust
 # use dreamvm::imports::{ImportError, beam_module};
@@ -353,45 +298,24 @@ match pricing::quote(node, "ABC-123".to_owned(), 2, std::time::Duration::from_se
 # fn main() {}
 ```
 
-The variants are:
+Variants:
 
-- `Undef`: the imported MFA is not exported;
-- `Raised`: the target ran and raised; the `BeamException` keeps the class,
-  reason, and stacktrace;
-- `Timeout`: an isolated call's deadline elapsed;
-- `Unavailable`: the runtime has no BEAM execution engine;
-- `Encode`: an argument could not be encoded;
-- `Decode`: the result did not decode as the declared Rust type;
-- `Dispatch`: the call could not be submitted to the VM;
-- `VmStopped`: the VM stopped before replying; and
+- `Undef`: the imported MFA is not exported.
+- `Raised(BeamException)`: the target ran and raised (`class`, `reason`, and
+  stacktrace).
+- `Domain(E)`: the target returned `{error, DomainErr}` for a `Result<Out, E>`
+  signature.
+- `ResultDecode(DecodeFailure)`: cohort-based import return term did not match
+  the declared type or `{ok, _}` / `{error, _}` shape.
+- `Timeout`: an isolated call's deadline elapsed.
+- `Unavailable`: the runtime has no BEAM execution engine.
+- `Encode` / `Decode`: argument encoding or return decoding failed.
+- `Dispatch`: the call could not be submitted to the VM.
+- `VmStopped`: the VM stopped before replying.
 - `InvalidReply`: the runtime returned a malformed reply envelope.
 
-`#[import(inline)]` does not exist; use `#[import(process)]` to run under the
-caller or `#[import]` for an isolated call.
-
-For how `ImportError`, `EvalError`, BEAM exceptions, and process exits relate,
-see [Failures, exits, and cancellation](lifecycle.md).
-
-## Code loading and reloads
-
-Imports resolve their MFA when called. A module loaded or reloaded after the
-VM starts serves the next call without rebuilding the Rust binary. If a reload
-removes an imported export, the next call returns `ImportError::Undef`.
-
-## Call a service when it owns independent state
-
-Process imports can keep state in the caller's process dictionary and wait for
-its mail. Isolated imports start a fresh process each time, so nothing persists
-between calls. Use a separately addressed service when the BEAM side:
-
-- owns state independently of any caller;
-- should be supervised and restarted on its own;
-- needs backpressure through a mailbox; or
-- has a lifecycle that Rust callers should monitor.
-
-For a stateful request/reply service, define a `Request` and use `Node::call`
-or `ProcessHandle::call` from outside the VM, or a process context's `call` to
-make the request from that process's own pid. The target may be an Elixir
-`GenServer` or a native typed service speaking the same protocol. See
-[Messaging between Rust and BEAM processes](messaging.md) and
-[Choose where native Rust runs](process-homes.md).
+Imports resolve their MFA when called, so reloading a BEAM module serves the
+new export on the next call without rebuilding the Rust binary. For stateful
+BEAM actors with independent supervision and mailboxes, use message protocols
+instead; see [Messaging](messaging.md) and
+[Failures, exits, and cancellation](lifecycle.md).

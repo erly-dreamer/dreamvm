@@ -7,7 +7,7 @@ projection, typed callbacks, and contextual template rendering.
 
 For a task-oriented walkthrough, read the
 [Phoenix and LiveView guide](../../guides/phoenix-liveview.md) and inspect the
-runnable [Tokenboard example](../../../examples/tokenboard/).
+runnable [Phoenix and Rust LiveView example](../../../examples/10-phoenix-rust-liveview/).
 
 ## Framework compatibility
 
@@ -44,7 +44,7 @@ Phase reset rules:
 - Each linked callback receives one fresh `ProjectionBudget` for its complete
   input phase and one fresh budget for its complete output phase.
 - `render_dynamics` runs under a single shared `ProjectionBudget` covering all
-  selected root slots, nested `Component<A>` / `Option<Component<A>>` subtrees,
+  changed root slots, nested `Component<A>` / `Option<Component<A>>` subtrees,
   `KeyedRows<A>` snapshots, escaping, and prepared output together. Nested
   fields and child components never reset or bypass the enclosing phase budget.
 - When a host exchange is requested, the initial callback and `resume_host`
@@ -70,9 +70,15 @@ time, reject unsupported constructs during macro expansion, and produce a
   (`&#123;` for `{`, `&#125;` for `}`). Quoted and unquoted attribute values
   reject braces either way, because a dynamic attribute must occupy the
   complete value.
-- There is no template expression language, no `if`/`for` syntax, no attribute
-  spreads, no dynamic attribute names, no dynamic `phx-*` event names, and no
-  raw-HTML escape hatch.
+- Templates contain static markup and `{@field}` slots; branching, loops, and
+  formatting run in Rust methods that populate `Assigns` fields
+  (`Option<Component<A>>`, `KeyedRows<A>`, and typed attribute values), and all
+  dynamic text is contextually escaped.
+- `phx-*` event names (`phx-click`, `phx-change`, `phx-submit`, and other
+  event bindings) must be static string literals in templates (`phx-click={@event}`
+  is rejected at compile time; only `phx-value-*` payload attributes accept
+  dynamic `{@field}` values), while Rust branches choose which markup or
+  `Component<A>` variant to render.
 - Dynamic attributes must occupy the entire unquoted attribute value
   (`attr={@field}`), never a quoted interpolation such as `class="{@field}"`.
 - `LiveView::template()` roots must have `ContentContext::Html`. Inserting a
@@ -217,6 +223,6 @@ service implement `HostProtocol` (otherwise use `NoHost`):
 ## Related reading
 
 - [Phoenix and LiveView guide](../../guides/phoenix-liveview.md)
-- [Tokenboard example](../../../examples/tokenboard/)
-- [Writing native functions](native-functions.md)
-- [Building a mixed application](assembly.md)
+- [Phoenix and Rust LiveView example](../../../examples/10-phoenix-rust-liveview/)
+- [Write Rust functions that BEAM code can call](native-functions.md)
+- [Build a mixed Rust and BEAM application](assembly.md)

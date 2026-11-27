@@ -1,181 +1,71 @@
 # Terms and the Rust codec
 
-`dreamvm` converts ordinary Rust values to ordinary BEAM terms. For most
-application protocols, derive `Encode` and `Decode` and let calls, messages, and
-replies perform the conversion.
+`dreamvm` converts Rust values directly to and from BEAM terms without an
+intermediate serialization tree. For step-by-step examples of deriving structs,
+enums, and request protocols, start with
+[Messages and terms](../../guides/messages-and-terms.md). Most code imports
+`dreamvm::prelude::*`, with specialized traits and error types under
+`dreamvm::codec`.
 
-```rust
-use dreamvm::prelude::*;
+## Derived wire-shape attributes (`#[derive(Encode, Decode)]`)
 
-#[derive(Debug, PartialEq, Encode, Decode)]
-struct User {
-    id: u64,
-    display_name: String,
-    avatar: Option<Bytes>,
-}
-```
-
-This encodes as an Erlang map with atom keys:
-
-```elixir
-%{id: 42, display_name: "Ada", avatar: <<...>>}
-```
-
-Most native code needs only `use dreamvm::prelude::*`. Less common
-codec types are available from `dreamvm::codec`.
-
-## Choose a wire shape
-
-Named structs default to maps. Maps are the forgiving choice for configuration
-and protocols that may gain fields over time:
-
-```rust
-# use dreamvm::prelude::*;
-#[derive(Encode, Decode)]
-struct User {
-    id: u64,
-    #[term(rename = "displayName")]
-    display_name: String,
-    #[term(default)]
-    retry_count: u32,
-    avatar: Option<Bytes>,
-}
-```
-
-`#[term(rename = "...")]` changes the atom key. `#[term(default)]` uses
-`Default::default()` when the key is absent. An absent `Option<T>` field decodes
-as `None`; derived `#[derive(Encode)]` map structs always omit `None` keys
-(idiomatic for optional Erlang maps). Note for Elixir callers: dot access
-(`map.field`) raises `KeyError` when a key is omitted, so Elixir consumers
-should read optional fields via `Map.get(map, :field)` or `map[:field]`, or the
-Rust side must use a custom `Encode` implementation or an explicit enum/atom
-field to emit an explicit `:nil` entry. Derived decoding looks up only the
-declared atom keys, so extra entries are ignored whatever their key type is. A
-derive also rejects two fields that resolve to the same map key, so a rename
-cannot silently overwrite another field.
-
-Use a tagged tuple when the protocol has a fixed, record-like layout:
-
-```rust
-# use dreamvm::prelude::*;
-#[derive(Encode, Decode)]
-#[term(tag = "point")]
-struct Point {
-    x: i64,
-    y: i64,
-}
-```
-
-This encodes as `{point, X, Y}`. `#[term(tuple)]` selects the same shape and
-uses the snake-case Rust type name as its tag. `tag = "..."` implies the tuple
-shape, so writing both attributes is optional. Tuple structs are tagged tuples
-by default. Tagged tuple decoding requires the exact tag and arity, which are
-checked before decoding the fields.
-
-Enums use familiar Erlang message shapes:
-
-```rust
-# use dreamvm::prelude::*;
-#[derive(Encode, Decode)]
-enum Command {
-    Stop,
-    Add(i64),
-    Configure { retries: u32, note: Option<String> },
-    #[term(tuple)]
-    Move { x: i64, y: i64 },
-    #[term(rename = "status")]
-    GetStatus,
-}
-```
-
-- A unit variant is an atom, such as `stop` or `status`.
-- An unnamed variant is a tagged tuple, such as `{add, 4}`.
-- A named variant is `{tag, Map}` by default. Its map fields follow the same
-  rename, default, optional-field, and atom-key rules as a named struct.
-- `#[term(tuple)]` on a named variant makes its fields positional, such as
-  `{move, X, Y}`.
-
-Names inferred from Rust identifiers use one canonical snake-case conversion.
-Acronyms stay together, digits stay with their surrounding word, and raw
-identifier syntax is not part of the wire name: `TCPReady` becomes
-`tcp_ready`, `HTTP2Error` becomes `http2_error`, and `r#type` becomes `type`.
-An explicit `rename` or `tag` is used exactly as written and must fit a BEAM
-atom (at most 255 characters). Two unit variants
-cannot share an atom tag, and two data variants cannot share a tagged-tuple
-tag.
-
-For generic protocol types, derives infer bounds from the fields they convert,
-not from every type parameter. This matters when a field wrapper owns a wire
-format that is independent of its marker type. Recursive generic protocols
-remain supported.
+- **Named structs** encode as atom-keyed Erlang maps (`#{field => Value}`) by
+  default, ignoring unknown keys on decode and rejecting duplicate target field
+  names at compile time:
+  - `#[term(rename = "wireName")]` overrides a field's atom key or enum
+    variant's atom tag (`<= 255` characters).
+  - `#[term(default)]` substitutes `Default::default()` when a map key is
+    absent.
+  - `Option<T>` fields decode `None` when absent and omit `None` keys on
+    encode. Elixir callers reading optional map fields should use
+    `Map.get(map, :field)` or `map[:field]` (dot syntax `map.field` raises
+    `KeyError` on omitted keys unless a custom `Encode` or explicit atom/enum
+    field emits `:nil`).
+- **Tuple structs and `#[term(tuple)]` / `#[term(tag = "...")]`** encode as
+  tagged tuples (`{tag, Field1, Field2}`), checking exact tag atom and arity
+  before decoding fields. `#[term(tuple)]` defaults the tag to the snake-case
+  type or variant name; `#[term(tag = "point")]` sets an explicit tag and
+  implies tuple layout.
+- **Enums** map unit variants to atoms (`Stop` -> `stop`), unnamed tuple
+  variants to tagged tuples (`Add(4)` -> `{add, 4}`), named variants to
+  `{tag, Map}` by default, and `#[term(tuple)]` named variants to positional
+  tagged tuples (`{move, X, Y}`).
+- **Snake-case conversion** keeps acronyms and adjacent digits intact and
+  strips `r#` raw-identifier prefixes (`TCPReady` -> `tcp_ready`, `HTTP2Error`
+  -> `http2_error`, `r#type` -> `type`).
+- **Generic derives** infer trait bounds from converted field types rather than
+  every type parameter, supporting marker types and recursive protocols.
 
 ## Built-in shapes
 
 | Rust value | BEAM term |
 | --- | --- |
-| Machine integer types through 64 bits, including `isize`/`usize` | integer |
+| Machine integer types through 64 bits, including `isize` / `usize` | integer |
+| `i128`, `u128`, `BigInt` | arbitrary-precision integer (`Encode` and `Decode`; `i128` / `u128` return `OutOfRange` outside their bounds) |
 | `bool` | atom `true` or `false` |
-| `f32`, `f64` | float |
-| `Atom`, `Pid`, `Ref`, `Port` | matching BEAM identity |
-| `String` | UTF-8 binary |
-| `Bytes` | binary |
-| `Vec<T>` | proper list |
-| `()` | empty tuple `{}` |
-| `(A, ...)` | tuple; built-in Encode supports arities 1 through 6, Decode 1 through 7 |
-| `Option<T>` | `T` or the atom `nil` |
-| `HashMap<K, V, S>` | map |
-| `Resource<T>` | local opaque resource term |
-| `OwnedTerm` | any retained BEAM term, including an opaque nested field |
-| `erly_etf::Term` | direct stack-safe term AST without byte-wire serialization |
+| `f32`, `f64` | 64-bit IEEE float (`f32` `Decode` narrows `f64` via `as f32` and returns `OutOfRange` when narrowing produces a non-finite `f32`) |
+| `Atom`, `Pid`, `Ref`, `Port` | matching canonical BEAM identity |
+| `String`, `&str` (`Decode`) | UTF-8 binary |
+| `Bytes`, `&[u8]` (`Decode`) | whole-byte binary |
+| `Vec<T>` | proper list (improper tails fail decode; `Vec<u8>` requires `#[term(byte_list)]`) |
+| `()` | empty tuple `{}` (distinct from `:nil` and `:ok`) |
+| `(A, ...)` | tuple (`Encode` and `Decode` arities `1..=16`) |
+| `Option<T>` (standalone) | `T` or the atom `nil` (`Some(vec![])` remains `[]`, distinct from `nil`) |
+| `HashMap<K, V, S>`, `BTreeMap<K, V>` | map (`Encode` and `Decode`) |
+| `Resource<T>` | VM-local opaque resource reference |
+| `OwnedTerm` | any detached BEAM term |
+| `erly_etf::Term` | stack-safe external term representation without byte-wire framing |
 
-`i128`, `u128` and `BigInt` support encoding; the built-in integer decoders
-target the machine types listed above. `BTreeMap` has no built-in codec.
-
-When working directly with `erly_etf::Term`, note that `Term::SmallInteger(u8)`,
+When inspecting `erly_etf::Term` values directly, `Term::SmallInteger(u8)`,
 `Term::Integer(i32)`, and `Term::BigInt(BigInt)` reflect the ETF wire tag
-(`SMALL_INTEGER_EXT`, `INTEGER_EXT`, and `SMALL_BIG_EXT`/`LARGE_BIG_EXT`),
-whose decoded numeric ranges can overlap when external encoders emit
-non-minimal tags (for example, `1` encoded as `SMALL_BIG_EXT` decodes as
-`Term::BigInt`). Prefer `erly_etf::term_to_i64` or `erly_etf::term_to_u64`
-instead of matching a single integer variant.
+(`SMALL_INTEGER_EXT`, `INTEGER_EXT`, and `SMALL_BIG_EXT` / `LARGE_BIG_EXT`),
+whose numeric ranges can overlap when external encoders emit non-minimal tags.
+Prefer `erly_etf::term_to_i64` or `erly_etf::term_to_u64` instead of matching
+one integer variant.
 
-BEAM floats are 64-bit. Decoding into `f32` uses Rust's ordinary lossy
-narrowing conversion, including infinity for values outside the `f32` range.
-Use `f64` when that is not acceptable.
+## Binary data (`Bytes` vs `Vec<u8>`)
 
-A bare `Option<T>` uses the `nil` atom. An optional field in a derived map is
-different: `None` means that the key is absent on decode, and derived
-`#[derive(Encode)]` map structs always omit `None` keys on encode (so Elixir
-callers using `map.field` dot syntax will raise `KeyError` unless they read via
-`Map.get(map, :field)` / `map[:field]` or the Rust side uses a custom `Encode`
-impl or explicit enum/atom field to emit `:nil`). `Some(atom("nil"))` and `None`
-have the same bare wire shape,
-so avoid that combination when the difference matters. The empty list is
-distinct from the atom: for example, `Some(Vec::<u64>::new())` decodes from and
-encodes to `[]`.
-
-Rust's unit value `()` uses the empty tuple `{}`, matching Rustler. It is not
-the atom `nil` and does not stand for an application-level `:ok`; use a fixed
-atom or protocol enum when that is the intended reply.
-
-`Vec<T>` accepts only proper lists and rejects an improper tail. Collection
-map keys are ordinary codec values supported by their Rust codec; the atom-key
-rule applies only to derived structs and named enum payloads.
-
-## Binary data and copies
-
-`Vec<u8>` is a list of integers, not a binary. Use `Bytes` for an owned binary:
-
-```rust
-# use dreamvm::prelude::*;
-let payload = Bytes::from(vec![0x44, 0x52, 0x45, 0x41, 0x4d]);
-# let _ = payload;
-```
-
-A derived field of type `Vec<u8>` is a compile error unless it says which shape
-it means: `Bytes` for a binary, or `#[term(byte_list)]` when the protocol
-really is a list of byte integers. Outside a derive, `ByteList` is the explicit
-byte-list type:
+`Vec<u8>` follows generic proper-list semantics. Use `Bytes` for BEAM binaries:
 
 ```rust
 # use dreamvm::prelude::*;
@@ -187,34 +77,29 @@ struct Payload {
 }
 ```
 
-Nested forms such as `Option<Vec<u8>>` need the same acknowledgement, and
-typed import signatures reject a bare `Vec<u8>` for the same reason.
+Derived fields containing `Vec<u8>` (including `Option<Vec<u8>>`) and
+`#[beam_module]` import signatures reject bare `Vec<u8>` at compile time unless
+`#[term(byte_list)]` or `ByteList` opts into integer-list encoding explicitly.
 
-Read `Bytes` through `as_slice()` or dereferencing. Use `into_vec()` to take
-ownership. `Bytes` implements `Borrow<[u8]>`, so a map or set keyed by it can
-be queried with an existing byte slice:
+`Bytes` dereferences to `[u8]`, converts via `into_vec()`, and implements
+`Borrow<[u8]>` for slice lookups in `HashMap` / `HashSet`:
 
 ```rust
 use std::collections::HashMap;
-
 use dreamvm::codec::Bytes;
 
 let labels = HashMap::from([(Bytes::from(b"ready".to_vec()), "ready")]);
 assert_eq!(labels.get(b"ready".as_slice()), Some(&"ready"));
 ```
 
-Use `String` for an owned UTF-8 binary. Decoding `Bytes` or `String` copies the
-binary into Rust-owned storage. A `&str` or `&[u8]` borrows the binary
-instead, for code that reads the value during one decode, such as a manual
-`Decode` implementation.
+Decoding `Bytes` or `String` copies into Rust-owned storage; `&[u8]` and `&str`
+borrow directly from the turn's binary backing without copying.
 
-## Keep an arbitrary term
+## Detached arbitrary terms (`OwnedTerm`)
 
-`OwnedTerm` holds a BEAM value whose shape you do not need to decode. It owns
-its data, so it can outlive a call or cross a thread boundary. Decoding an
-`OwnedTerm` field copies that subterm out of the message. Ask for one directly
-as an evaluation result, and inspect it later with `as_atom`, `as_i64`, or
-`decode::<T>()`:
+`OwnedTerm` retains an arbitrary BEAM value across threads or suspension points
+and implements `Encode`, `Decode`, `Eq` (matching Erlang `=:=`, where `1`
+differs from `1.0` and `0.0` differs from `-0.0`), and `Hash`:
 
 ```rust
 # use std::time::Duration;
@@ -232,29 +117,8 @@ let (status, value): (Atom, Atom) = result.decode()?;
 # }
 ```
 
-`OwnedTerm` also implements `Encode` and `Decode`, so a derived protocol can
-keep an open payload beside typed fields, and a received term can be sent on
-unchanged:
-
-```rust
-# use dreamvm::prelude::*;
-#[derive(Encode, Decode)]
-#[term(tuple)]
-struct Job {
-    id: u64,
-    payload: OwnedTerm,
-}
-```
-
-Two `OwnedTerm`s are equal exactly when the terms are `=:=` in Erlang: atoms
-compare by name, `1` differs from `1.0`, `0.0` differs from `-0.0`, and maps
-compare by their entries in any order. `OwnedTerm` also implements `Hash`
-consistently, so it can key a `HashMap`. A term with no external form, such as
-a local fun, equals only itself.
-
-Dynamic atoms use `Node::intern_atom`, and fresh references use
-`Node::make_ref`. `Ref` implements `Encode`, so a reference can be a
-correlation tag:
+Mint correlation references with `Node::make_ref`, which returns a canonical
+`Ref` implementing `Encode`:
 
 ```rust
 # use dreamvm::prelude::*;
@@ -265,11 +129,10 @@ worker.send(tag).await?;
 # }
 ```
 
-## Implement the codec by hand
+## Manual `Encode` and `Decode` implementations
 
-Most types derive both traits. A manual implementation writes into a
-`dreamvm::codec::raw::TermSink` and reads from a `TurnDecoder` lent for one
-decoding turn; both use the codec's own error types:
+Custom wire formats write directly into a `dreamvm::codec::raw::TermSink` and
+read from a turn-scoped `dreamvm::codec::raw::TurnDecoder`:
 
 ```rust
 use dreamvm::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder};
@@ -296,15 +159,11 @@ impl<'a> Decode<'a> for Millis {
 }
 ```
 
-The sink also writes atoms, binaries, tuples, lists, and maps; the decoder
-reads tuple elements, list cells, and map fields, and decodes any nested
-`Decode` value.
+## Shared Rust state behind `Resource<T>`
 
-## Share Rust state with a resource
-
-A resource puts `Send + Sync + 'static` Rust state behind an opaque BEAM term.
-Encoding, decoding, or cloning a `Resource<T>` shares one reference-counted
-allocation; it does not clone `T`.
+`#[resource(name = "...")]` registers `Send + Sync + 'static` Rust state behind
+an opaque VM-local BEAM reference handle. Cloning, encoding, or decoding
+`Resource<T>` shares one reference-counted allocation:
 
 ```rust
 use dreamvm::resources::{Resource, ResourceError, resource};
@@ -314,8 +173,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 struct SharedCounter(AtomicU64);
 
 fn increment(counter: &Resource<SharedCounter>) -> Result<u64, ResourceError> {
-    counter
-        .with_value(|state| state.0.fetch_add(1, Ordering::Relaxed) + 1)
+    counter.with_value(|state| state.0.fetch_add(1, Ordering::Relaxed) + 1)
 }
 
 fn make_counter() -> Resource<SharedCounter> {
@@ -325,13 +183,10 @@ fn make_counter() -> Resource<SharedCounter> {
 # assert_eq!(increment(&counter), Ok(1));
 ```
 
-`#[resource]` implements the type registration and host-process-wide
-live-instance counter. The resource name is a diagnostic label. If two linked
-Rust types choose the same name, their live counts are added; it does not make
-the types mutually decodable.
-
-A type that implements `OnOwnerDown` can bind its cleanup hook to a process,
-which runs when that process exits:
+Types implementing `OnOwnerDown` bind process-exit cleanup through
+`Resource::new_owned(value, owner)` (using `ctx.resource_owner()` on a native
+process or service context, and `track_owner(&new_owner)` for ownership
+handoff):
 
 ```rust
 use dreamvm::prelude::*;
@@ -344,7 +199,7 @@ struct Session;
 
 impl OnOwnerDown for Session {
     fn on_owner_down(&self, _owner: Pid) {
-        // Release state associated with the process here.
+        // Release state tied to the owning process.
     }
 }
 
@@ -353,71 +208,37 @@ fn open_session(owner: &ResourceOwner) -> Result<Resource<Session>, ResourceOwne
 }
 ```
 
-Native process and service contexts lend their owner through
-`resource_owner()`. Registration fails if the process has exited or its VM has
-stopped; none of these cases silently creates an untracked resource. Use
-`track_owner(&new_owner)` for an explicit ownership handoff.
+`with_value` and `with_value_mut` hold the resource guard while the closure
+runs, so keep closures short and non-reentrant. `close` drops the inner state
+once and causes later accesses to return `ResourceError::AlreadyClosed`; locks
+poisoned by a panic return `ResourceError::Poisoned`.
 
-Use `with_value` or `with_value_mut` to access the state. They hold the
-resource's mutex while the closure runs, so do not block or re-enter the same
-resource from that closure. `close` drops the state once and makes every
-shared handle observe the closed state; the handle remains available for
-`is_closed` or fallible access. Decoding as the wrong `Resource<T>` type
-returns a decode error.
+## Conversion errors and `dreamvm::codec::raw::BeamCohortEncode`
 
-Resources are local handles, not serialized values. Send portable data or a
-pid or reference protocol when other code needs to interact with the resource
-from outside the VM.
-
-## Conversion failures
-
-A failed typed decode is a `DecodeError`: `WrongType { expected, actual }`,
-`MissingField`, `DuplicateField`, `OutOfRange`, or `Resource` for a handle of
-another type or a closed one. Operations that decode a reply keep the term
-that failed, so the caller can inspect it or try another type without
-repeating the operation:
+`DecodeError` classifies shape mismatches (`WrongType { expected, actual }`,
+`MissingField`, `DuplicateField`, `OutOfRange`, and `Resource`). Boundary
+operations retain the raw term alongside decode errors:
 
 - `CallError::Decode { source, error }` and `EvalError::Decode { source, error }`
   keep the reply as an `OwnedTerm`.
 - Cohort-based BEAM calls (`Node::eval_args`, `AsyncCtx::apply_typed_caught`,
   `Fiber::apply_typed_caught`, and `#[beam_module]` `eval::`, `apply::`, and
-  `fiber::` wrappers) report `ResultDecode(DecodeFailure)`. `DecodeFailure`
-  formats the exact nested field and list-index path where decoding failed
-  (such as `expected i64 at .items[3].price, got atom 'nil'`) and retains
-  `raw_term()` plus `fallback_decode::<T>()` so callers can recover from
-  malformed return terms without re-executing side-effecting BEAM functions.
+  `fiber::` wrappers) return `ResultDecode(DecodeFailure)`, reporting the exact
+  field/index path (for example `expected i64 at .items[3].price, got atom 'nil'`)
+  and exposing `raw_term()` plus `fallback_decode::<T>()`.
 
-For heterogeneous multi-argument BEAM calls, `BeamCohortEncode` is implemented
-for `()` through 16-element Rust tuples (`(A0,)`, `(A0, A1)`, ..., up to 16
-arguments). The outer Rust tuple is always the argument list: pass `((x, y),)`
-for a single 2-tuple BEAM argument and `(items,)` for a single list argument.
-
-Rustler-compatible NIF argument decode failures become `error:badarg`. A
-`#[bif]` callback decodes its own arguments and chooses its exception; see
-[Native functions](native-functions.md).
+`dreamvm::codec::raw::BeamCohortEncode` is implemented for `()` through
+16-element Rust tuples (`(A0,)`, `(A0, A1)`, ..., up to 16 arguments). The
+outer tuple represents the BEAM argument list: pass `((x, y),)` for a single
+2-tuple argument and `(items,)` for a single list argument.
 
 ## Atom safety
 
-Decoding does not intern atoms from input. Derived field names and enum tags
-come from the Rust type, and incoming atoms are compared with those fixed
-names. An unknown tag fails decoding without growing the VM atom table.
+`Decode` never interns new atoms from wire input: derived field names and enum
+tags compare against fixed compile-time identifiers, and decoding `Atom` clones
+an atom identity already admitted in the VM.
 
-Decoding an arbitrary `Atom` clones the identity already present in the term;
-it does not create an atom from a string or binary.
-
-For construction, use `atom("tag")` from the prelude when the name is fixed in
-the program. The function accepts only static names and returns the canonical
-`Atom` identity. A host task creates a runtime-selected name with
-`Node::intern_atom`, which applies the owning VM's atom limit. It returns
-`AtomInternError::VmStopped` when a retained node no longer has a running VM,
-`NameTooLong` for a name over OTP's 255-character limit, and
-`TableFull { limit }` when the VM's atom table is full.
-
-## Where to go next
-
-- [Messaging](messaging.md) adds typed requests, replies, and open-mailbox
-  handling to these protocol types.
-- [Where Rust code runs](process-homes.md) explains which process home should decode
-  a message.
-- [Coming from Rust](../../guides/coming-from-rust.md) puts terms, processes, and failure
-  handling together.
+Construct compile-time atoms with `atom("tag")` from `dreamvm::prelude`
+(`<= 255` Unicode characters). For runtime-chosen names, call
+`Node::intern_atom`, which enforces the owning VM's `AtomLimit` and reports
+`AtomInternError::{VmStopped, NameTooLong, TableFull}`.

@@ -1,11 +1,9 @@
-# Files on the documentation ladder that are still allowed to use `--` as a
-# separator or em-dash substitute, one per line as `<path> # <reason>`.
+# Files on the documentation ladder (`docs/`, `examples/`, top-level `*.md`)
+# allowed to still carry transitional style violations, one per line as
+# `<path> # <reason>`.
 #
 # The ledger only shrinks. `cargo xtask check-doc-style` fails when a listed
-# file has been cleaned but its line is still here, so a fixed file cannot
-# quietly regress, and it fails when an unlisted file gains a violation.
-#
-# Fixing a file means rewording the sentence, not swapping the character: a
-# comma, a colon, a period, or parentheses. A mechanical `--` to `-` pass
-# produces worse prose than it started with, which is why the rule asks for
-# rewording and why this ledger exists rather than a one-line sed.
+# file is clean and its line remains here, and fails immediately when an
+# unlisted file introduces a prose `--` dash, non-ASCII byte, machine-local
+# path / `file:` URI, banned refactor jargon, legacy `dream.toml` / `DREAM_*`
+# token, or narrative `!` / ALL-CAPS emphasis.

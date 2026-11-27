@@ -4,15 +4,40 @@
 change before 1.0.
 
 `dreamvm::sandbox` (gated on the `beam-core` Cargo feature) provides two
-in-process isolation surfaces:
+in-process BEAM isolation surfaces:
 
-- [`ScriptSandbox`](#scriptsandbox): synchronous, single-threaded BEAM script
-  evaluator with zero Tokio dependency and zero background scheduler threads.
-- [`VmIsolate`](#vmisolate-isolates) (`VmProfile::SandboxedIsolate`): full
-  multi-process sandboxed isolate API supporting `VirtualIoRealm`,
-  `IsolateBridge`, and `IsolateSchedulerPool`.
+- [`ScriptSandbox`](#scriptsandbox): evaluates compiled `.beam` modules
+  synchronously on the calling Rust thread under bounded fuel and memory quotas.
+- [`VmIsolate`](#vmisolate-isolates): runs multi-process capability-gated BEAM
+  isolates with shared read-only boot images, `VirtualIoRealm` providers,
+  `IsolateBridge` value channels, and `IsolateSchedulerPool` scheduling.
+
+For a hands-on walkthrough, see the
+[script sandbox guide](../../guides/script-sandbox.md) and the
+[sandboxed tenant rules example](../../../examples/05-sandboxed-tenant-rules/).
+For the threat model and OS-process boundary rules, see
+[Trust and isolation boundaries](../../concepts/trust-and-isolation.md).
 
 ## `ScriptSandbox`
+
+```rust
+use dreamvm::sandbox::{CborVecAuditSink, SandboxSurface, ScriptSandbox};
+
+let fixture = "priv/beam/factorial.beam";
+# let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+#     .join("../dreamvm-test-support/fixtures/factorial.beam");
+let beam_bytes = std::fs::read(fixture)?;
+let audit = CborVecAuditSink::new();
+let mut sandbox = ScriptSandbox::builder()
+    .with_surface(SandboxSurface::PureScript)
+    .with_audit_sink(audit)
+    .with_beam_module(&beam_bytes)
+    .build()?;
+
+let fact_5: i64 = sandbox.eval_call("factorial", "fact", (5_i64,), 50_000)?;
+assert_eq!(fact_5, 120);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
 
 ### Defaults
 
@@ -45,7 +70,8 @@ in-process isolation surfaces:
   memory bounds, atom delta ceiling, and clock/RNG realm.
 - `with_jit`: request Cranelift JIT execution (returns
   `ScriptSandboxError::JitUnavailable` unless the `jit` Cargo feature is active).
-- `with_audit_sink`: attach a downstream `AuditSink`.
+- `with_audit_sink`: attach a downstream `AuditSink` (such as
+  `CborVecAuditSink`) receiving structured capability and quota audit events.
 
 ### `ScriptSandbox` methods
 
@@ -91,10 +117,76 @@ in-process isolation surfaces:
 
 ## `VmIsolate` isolates
 
-For multi-process or bridge-connected isolates that require custom
-`VirtualIoRealm` providers (`BoundedMemFs`, `EgressAllowlist`,
-`VirtualPortRegistry`) or `IsolateBridge` channels, configure `IsolateConfig`
-with `VmIsolate::new_sandboxed_isolate` or `VmIsolate::isolate_from_snapshot`,
-and schedule rounds through `IsolateSchedulerPool`. See
-[trust and isolation boundaries](../../concepts/trust-and-isolation.md) for the
-full threat model.
+When an application runs multi-process or bridge-connected BEAM isolates that
+need shared pre-warmed boot images, custom `VirtualIoRealm` providers, or
+cooperative round-robin scheduling across tenants, pass an `IsolateConfig` via
+`VmIsolateBuilder::isolate_config(cfg)`, `VmIsolate::new_sandboxed_isolate(cfg)`,
+or `VmIsolate::isolate_from_snapshot(&image, cfg)` (reporting builder startup
+failures as `IsolateBootError`). `IsolateConfig` and `IsolateMemoryQuota` hold
+per-isolate capability restrictions, `VirtualIoRealm` policies, atom-delta caps,
+fuel budgets, and memory ceilings, whereas `VmIsolateConfig` holds base VM
+scheduler, turn, process-table, and atom-table settings (passed via
+`VmIsolateBuilder::vm_config(...)` or `VmIsolate::with_config(...)`). Starting
+`VmIsolateBuilder` without `.isolate_config(...)` runs an unrestricted local VM
+without capability restrictions, default-deny `VirtualIoRealm` policies, or
+`IsolateMemoryQuota` bounds.
+
+```rust
+use dreamvm::sandbox::{
+    CborVecAuditSink, ExhaustionPolicy, IsolateConfig, IsolateId,
+    IsolateMemoryQuota, VirtualIoRealm, VmIsolate,
+};
+
+let fixture = "priv/beam/factorial.beam";
+# let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+#     .join("../dreamvm-test-support/fixtures/factorial.beam");
+let beam_bytes = std::fs::read(fixture)?;
+let audit = CborVecAuditSink::new();
+let cfg = IsolateConfig::new(IsolateId(1))
+    .with_memory_quota(IsolateMemoryQuota {
+        max_total_bytes: 16 * 1024 * 1024,
+        on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+        ..IsolateMemoryQuota::default()
+    })
+    .with_io_realm(VirtualIoRealm::strict_pure())
+    .with_audit_sink(audit);
+
+let isolate = VmIsolate::builder()
+    .isolate_config(cfg)
+    .with_beam_module(beam_bytes, "factorial.beam")
+    .build()?;
+assert_eq!(isolate.isolate_id(), Some(IsolateId(1)));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+- **Pre-warmed boot snapshots (`PrevalidatedBootImage`):** Snapshot capture at a
+  quiescent pre-listen boundary compacts live actor heaps into read-only
+  old-generation slices, seals boot atoms, and freezes module bytecode and
+  literals into a `PrevalidatedBootImage`. Multiple `VmIsolate` instances share
+  those immutable buffers while keeping private inline-cache side-tables,
+  advancing local reference IDs, and reseeding fresh OS randomness on restore.
+- **Per-isolate memory, atom, and fuel bounds:** `IsolateConfig` and
+  `IsolateMemoryQuota` bound per-isolate heap, off-heap binary, ETS, process,
+  atom-delta, and mailbox usage (`ExhaustionPolicy::RaiseSystemLimit` or
+  isolate-only termination without aborting the host process). `call_with_fuel`,
+  `resume_with_fuel`, and `IsolateSchedulerPool` preempt execution at reduction
+  boundaries and report `IsolateOutcome::Completed` or
+  `IsolateOutcome::FuelExhausted`.
+- **Default-deny I/O realm (`VirtualIoRealm`):** Host filesystem, network, OS
+  subprocess ports, clocks, and dynamic code loading remain blocked unless
+  explicitly granted through `VfsProvider` (`BoundedMemFs`), `SocketProvider`
+  (`IpCidr` egress allowlists), `PortCapability` (`VirtualPortRegistry`,
+  `VirtualPipeRegistry`), `ClockEntropyProvider`, and `CodeLoadPolicy`
+  (`SignedCodeVerifier`).
+- **Cross-isolate value bridges and redacted crashdumps:** `IsolateBridge`
+  copies value terms between `IsolateEndpoint` handles under an explicit byte
+  ceiling while recording CBOR events to an `AuditSink`. Isolate crashdumps omit
+  sibling isolates and redact processes marked with
+  `process_flag(sensitive, true)`.
+- **Decoding `EtfTerm` (`erly_etf::Term`) integer tags:** When inspecting ETF
+  results from `call_with_fuel` or `IsolateBridge`, `Term::SmallInteger(u8)`,
+  `Term::Integer(i32)`, and `Term::BigInt(BigInt)` reflect the wire tag
+  (`SMALL_INTEGER_EXT`, `INTEGER_EXT`, and `SMALL_BIG_EXT` / `LARGE_BIG_EXT`),
+  whose numeric ranges can overlap when an external encoder emits non-minimal
+  tags. Prefer `erly_etf::term_to_i64` or `erly_etf::term_to_u64` instead of
+  matching a single integer variant.

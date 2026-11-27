@@ -1,7 +1,7 @@
-# Tracked source files still naming a `docs/**.md` path that does not exist.
+# Tracked source files still naming a `docs/**.md` path that does not exist,
+# one per line as `<path> # <reason>`.
 #
-# Format: <path> # <reason>
-#
-# This ledger only shrinks. Fix a listed file and the check fails until its
-# line is deleted. It is empty, and the goal is to keep it that way: when a
-# document moves, the move and every code reference to it belong in one commit.
+# This ledger only shrinks. Fix a listed file and `cargo xtask check-doc-links`
+# fails until its line is deleted. When a documentation page moves or is
+# removed, update every source, README, guide, reference, and example link in
+# the same integration batch.

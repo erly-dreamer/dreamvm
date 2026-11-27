@@ -1,20 +1,21 @@
 # Observing native processes
 
 Native Rust processes are ordinary BEAM processes for messaging, links,
-monitors, supervision, and tracing. Start with the usual BEAM tools. Use
-`dreamvm_native:info/0,1` for native process types and cohort counts, and use
-the `dreamvm` module for resource counts, the thread pool, or the build
-manifest.
+monitors, supervision, and message tracing. Use standard OTP introspection
+first, and call `dreamvm_native` (`DreamVM.Native` in Elixir) or `dreamvm`
+(`DreamVM` in Elixir) for native process homes, per-actor Rust heap bytes,
+held resources, `#[derive(Inspect)]` state projection, thread-pool utilization,
+build provenance, and compatibility reports.
 
-The examples on this page use Erlang syntax. Elixir code can call the same
-functions through `DreamVM` and `DreamVM.Native` (or directly as
-`:erlang.process_info/2`, `:sys.get_status/2`, `:dreamvm_native.info/0`, and
-`:dreamvm.build_info/0`).
+For interactive workflows (`FlightRing`, `dreamvm top`, `dreamvm inspect
+crashdump`, `#[derive(Inspect)]`, and stitched debugging), read the
+[observability guide](../../guides/observability.md) and the
+[debugging guide](../../guides/debugging.md).
 
-## Read the BEAM process view
+## Standard BEAM `process_info/2` on native processes
 
-`process_info/2` works for native pids because every native process has a
-mailbox and an exact resident entry in its scheduler's Store:
+`process_info/2` works on native pids because every native process owns a
+resident actor slot and mailbox:
 
 ```erlang
 process_info(Pid, [
@@ -29,139 +30,42 @@ process_info(Pid, [
 ]).
 ```
 
-These fields describe the BEAM-visible process. In particular, `memory`,
-`heap_size`, and `stack_size` cover VM-managed storage. They do not include
-memory owned by the Rust service, its async task, or its OS thread.
+- `memory`, `heap_size`, and `stack_size` measure VM-managed storage (heaps,
+  mailboxes, and signals); query `dreamvm_native:info/0,1` for `OriginAlloc`
+  `rust_heap_bytes` and `held_resources`.
+- `current_function` may report `undefined` while a Rust body is executing
+  outside BEAM bytecode. Hosted services and supervisors populate `$ancestors`
+  and `$initial_call` in their process dictionary.
+- `process_info(Pid, current_stacktrace)` captures the target's active BEAM
+  continuation bounded by `erlang:system_flag(backtrace_depth, Depth)` (an
+  empty list when no BEAM continuation is active).
+- `process_flag(Pid, save_calls, Depth)` (`0..=10000`) records a bounded ring
+  of exported BEAM calls, `send`, `'receive'`, and `timeout` events readable
+  oldest-first via `process_info(Pid, last_calls)` (`false` when disabled;
+  frozen while `sensitive` is enabled).
 
-The `min_heap_size` option to `spawn_opt` is floored by the VM minimum and
-rounded up to a supported heap size. `garbage_collection` reports this effective
-minimum. The minimum controls sizing; physical capacity may be reserved later.
+For BEAM reduction-accounting and heap-sizing differences relative to ERTS, see
+[OTP implementation differences](../otp-implementation-differences.md).
 
-A BEAM process inspecting itself with `process_info(self(), Items)` reads its
-current state within the current reduction budget. Both `process_info/1` and
-`process_info/2` capture the requested values before charging the query's item
-work. Repeated atom keys in a list share one item charge; repeated dictionary
-lookups each perform their own work.
+## Native process and state introspection (`dreamvm_native` / `DreamVM.Native`)
 
-A foreign query may wait for its target through an ordinary reference reply.
-Its caller executes the actual selective receive helper, including its normal
-fetch, entry and Return work. Existing mailbox messages remain unread. As in
-OTP, an implicit query receive resets the BEAM save pointer when it consumes
-the reply; hand-written bytecode that resumes an outer receive uses that
-current cursor. Target signal-service accounting remains a separate runtime
-boundary; caller receive accounting does not establish target billing parity.
+### `dreamvm_native:info/0,1` (`DreamVM.Native.info/0,1`)
 
-`reductions` includes BEAM call entry and completed body work. Dictionary
-operations add no fixed body surcharge. Their entry follows the actual call
-route: an ordinary direct light BIF pays its entry, while a heavy BIF or an
-indirect BIF export call does not. Allocation and GC work remain visible.
-Resident lexical comparison and hash traversal can spend a process's
-scheduling budget without increasing this public counter. A wider nested
-key can therefore take more runtime slices while the operation's authored
-reduction cost stays the same. Local sends can add reductions for copying a
-message to the receiver. Ordinary on-heap self sends share the message instead,
-including when ordinary send tracing is enabled. Trace work and message copy
-work are accounted separately. Other yielding BIF semantic paths retain their
-current accounting.
-
-`binary_to_term/1,2` adds codec work for the decoded structure and payload.
-Unaligned input also adds copying work; compressed input adds produced
-inflation bytes. Private runtime slices do not each add a codec charge.
-A sizing error retains preparation and prior logical traps but adds no charge
-for its unfinished sizing invocation. Call entry and any collection remain
-visible separately.
-
-`erts_internal:term_to_string/1,2` and `erlang:display/1` each pay their
-ordinary call entry. Their bounded diagnostic rendering and output
-construction do not add reductions, and each renders the whole term within
-that one call, as OTP does.
-
-The bounded option scan in `prim_tty:tty_init/2` spends scheduling work
-without adding reductions. A large options map can therefore require more
-slices without changing the call's public receipt.
-
-The equality operators `==`, `/=`, `=:=`, and `=/=` add no reductions for
-traversing compound values. Their guards also add no traversal charge.
-Ordinary call and return charges still apply, so comparing wider equal
-values does not increase the equality operation's reduction count.
-
-A native process has no useful BEAM instruction pointer while its Rust body is
-running, so `current_function` may be `undefined`. A plain native body starts
-with an empty process dictionary. Hosted services and supervisors have their
-startup `$ancestors` and `$initial_call` metadata; BEAM calls in the original
-process can also update its dictionary. These fields describe process state,
-not a Rust stack or Rust heap profiler.
-
-`process_info/2` returns `undefined` after the process exits, as it does for any
-other pid.
-For self queries, each distinct atom key contributes one reduction to the
-request. Repeating an atom key in a list reuses that result; each
-`{dictionary, Key}` tuple is evaluated and charged separately. An empty key
-list adds no item charge. Collection-valued items add work according to the
-number of returned entries. Sensitive message and dictionary results omit
-that collection work. Memory observations also account for inspecting the
-message queue. Exact reduction accounting for foreign queries remains
-unsupported; their value and ordering behavior is preserved.
-
-To inspect the current BEAM call stack of another local process, use
-`process_info(Pid, current_stacktrace)`. Its frame limit is the VM-wide
-`backtrace_depth` setting, including zero for an empty stacktrace:
+`dreamvm_native:info/0` returns aggregated live counts, mailbox depths, VM heap
+bytes, and `OriginAlloc` `rust_heap_bytes` grouped by `(crate, type, home)`:
 
 ```erlang
-PreviousDepth = erlang:system_flag(backtrace_depth, 2),
-try process_info(Pid, current_stacktrace)
-after erlang:system_flag(backtrace_depth, PreviousDepth)
-end.
+Groups = dreamvm_native:info().
+%% [#{crate => <<"dreamvm-host-runtime@0.1.0-dev">>,
+%%    type => rate_limiter,
+%%    home => service,
+%%    count => 4,
+%%    queue_depth => 0,
+%%    vm_heap_bytes => 2048,
+%%    rust_heap_bytes => 1024}, ...]
 ```
 
-This captures the target's BEAM continuation, not its Rust stack. A native
-body without an active BEAM continuation does not fabricate BEAM frames.
-
-To retain recent BEAM calls and message events in another local process, enable
-its call history:
-
-```erlang
-PreviousDepth = process_flag(Pid, save_calls, 16),
-process_info(Pid, last_calls).
-```
-
-`process_flag/3` accepts only `save_calls`, with a depth from zero through
-10000. It returns the previous depth and replaces the history buffer; zero
-disables recording. The target processes the change in signal order. An
-invalid flag, depth, or nonlocal or exited target raises `badarg`.
-
-`last_calls` returns the retained entries from oldest to newest: `{Module,
-Function, Arity}` tuples and the atoms `send`, `'receive'`, and `timeout`.
-Accepted sends are recorded even when the destination is already gone; refused
-`noconnect` or `nosuspend` sends add no send event. Receive entries mean matched
-mailbox removal, and timeout entries mean the timeout branch actually ran.
-Setting `sensitive` freezes the existing history until sensitivity is disabled.
-This history does not represent the Rust body's stack.
-
-Enabling history in the current process takes effect at its next execution
-checkpoint. A first exported BEAM call can select its entry before that
-checkpoint and be absent from the history; light BIF calls, sends and receive
-scans reach the checkpoint before their recorded entry. Static apply and yield
-instructions do not add an outer MFA, while dynamically calling those exports
-records the actual named call.
-
-## Read the native process view
-
-`dreamvm_native:info/0` aggregates live native processes grouped by
-`(crate, type, home)`:
-
-```erlang
-Cohorts = dreamvm_native:info().
-%% [#{crate := Crate,
-%%    type := Type,
-%%    home := Home,
-%%    count := Count,
-%%    queue_depth := QueueDepth,
-%%    vm_heap_bytes := VmHeapBytes,
-%%    rust_heap_bytes := RustHeapBytes}, ...]
-```
-
-Pass a pid to `dreamvm_native:info/1` for per-process native fields:
+Pass a `Pid` to `dreamvm_native:info/1` to inspect one live native process:
 
 ```erlang
 #{
@@ -176,69 +80,75 @@ Pass a pid to `dreamvm_native:info/1` for per-process native fields:
 } = dreamvm_native:info(Pid).
 ```
 
-The fields are:
-
 | Field | Meaning |
 | --- | --- |
-| `type` | The registered native process type. A native process that was not started by type name reports its home: `async` (async task, future, or `Node::with_process` body), `gen_server` (typed or raw service), `fiber`, or `thread`. |
-| `home` | `async`, `service`, `fiber`, `thread`, or `with_process`. |
-| `crate` | Binary `<<"<crate>@<version>">>` naming the DREAM tier crate and version. |
-| `generation` | `1` (reloaded native crate generations are reported by `dreamvm:code_info/0,1` and `DreamVM.code_info/0,1`). |
-| `vm_heap_bytes` | Bytes held in the actor's BEAM heap and mailbox. |
-| `rust_heap_bytes` | Live system-heap bytes tracked by `OriginAlloc` for this process's allocation slot. |
-| `suspend_point` | Current park state: `none`, `beam_reentry`, or `await_mailbox`. |
-| `held_resources` | `{Label, Count}` tuples for resources registered under this process's `ResourceOwner`. |
+| `type` | Registered native service type atom, or fallback atom (`async`, `gen_server`, `fiber`, `thread`) when started anonymously. |
+| `home` | Execution home atom: `async`, `with_process`, `service`, `fiber`, or `thread`. |
+| `crate` | Binary naming the runtime host crate and version (`<<"dreamvm-fiber@...">>` for fibers; `<<"dreamvm-host-runtime@...">>` for other homes). |
+| `generation` | Actor snapshot generation integer (`dreamvm_native:info/1` currently emits `1` on actor snapshots; query `dreamvm:code_info/0,1` / `DreamVM.code_info/0,1` for per-crate reload generations). |
+| `vm_heap_bytes` | VM-managed actor heap bytes for this process (summed across the cohort in `info/0`). |
+| `rust_heap_bytes` | Live Rust heap bytes tracked for this actor's `OriginAlloc` slot (`dreamvm_alloc::origin_live_bytes`, deduplicated across shared slots in `info/0`). |
+| `suspend_point` | Current park state atom: `none`, `beam_reentry` (parked in a same-pid BEAM call or trap), or `await_mailbox`. |
+| `held_resources` | List of `{LabelAtom, Count}` tuples reporting `ResourceOwner`-tracked handles held by this `Pid`. |
 
-A dead pid or an ordinary BEAM pid returns `undefined`. Any non-pid argument to
-`dreamvm_native:info/1` raises `badarg`. `dreamvm_native:resource_info/0,1`
-additionally reports `#{live => Live, leaked_destructors => Leaked}` per
-registered resource label.
+Dead pids and non-native BEAM pids return `undefined`; non-pid arguments raise
+`badarg`.
 
-## Check resources, blocking work, and build provenance
+### `dreamvm_native:get_state/1,2` and `inspect_state/1,2`
 
-`dreamvm:resource_info/0` returns the current number of live allocations for
-every registered resource type in the linked executable:
+Query the live state of a `sys`-compatible native service (`TimeoutMs` defaults
+to `5000` and accepts `infinity` or a non-negative integer; calling `self()`
+exits with `{calling_self, ...}`, and invalid arguments raise `badarg`):
+
+- `dreamvm_native:get_state(Pid [, TimeoutMs])` (`DreamVM.Native.get_state/1,2`):
+  returns the rendered `#[derive(Inspect)]` map for inspectable services,
+  `'$redacted'` when marked `sensitive`, `'$opaque'` when the state type does
+  not derive `Inspect`, `'$busy'` on timeout, or `undefined` when the target has
+  exited.
+- `dreamvm_native:inspect_state(Pid [, TimeoutMs])`
+  (`DreamVM.Native.inspect_state/1,2`): returns the tagged operator form
+  `{ok, StateMap}` (or `{ok, '$redacted'}`), `{opaque, TypeAtom}`,
+  `{busy, TimeoutMs}`, or `noproc`.
+
+## Resources, blocking pool, build provenance, and compatibility
+
+### `dreamvm_native:resource_info/0,1` and `dreamvm:resource_info/0,1`
+
+`dreamvm_native:resource_info/0,1` (`DreamVM.Native.resource_info/0,1`) reports
+both live instance counts and leaked destructor counts per registered
+`#[resource]` label:
 
 ```erlang
-#{socket_handle := 12, parser_state := 0} = dreamvm:resource_info().
-
-12 = dreamvm:resource_info(socket_handle).
-undefined = dreamvm:resource_info(unregistered_type).
+#{socket_handle := #{live := 12, leaked_destructors := 0}} =
+    dreamvm_native:resource_info().
+#{live := 12, leaked_destructors := 0} =
+    dreamvm_native:resource_info(socket_handle).
+undefined = dreamvm_native:resource_info(unregistered_type).
 ```
 
-The type registry is fixed by the linked Rust binary. Types with no live
-instances remain in the map with a count of zero. `resource_info/1` expects an
-atom and raises `badarg` for other values. If separately linked Rust types use
-the same resource name, their counts are added under that name.
+`dreamvm:resource_info/0,1` (`DreamVM.resource_info/0,1` in Elixir) returns the
+compact live-count projection (`#{socket_handle => 12}` and `12` or
+`undefined`). Counts are host-process-wide across all in-process `Vm` instances
+and remain non-zero until the last typed or erased handle drops; non-atom
+arguments to `/1` raise `badarg`.
 
-The counts are shared by every DREAM VM in the host process. They are not
-node-, VM-, or process-scoped: `Resource::new` can run before a VM starts, and
-the same Rust handle can be retained independently of a VM or moved between
-VM-bound owner registries. A closed allocation remains counted until its last
-typed or erased handle is dropped. Use this surface to watch host-process-wide
-allocation leaks; it cannot attribute a resource to one VM or BEAM process.
+### `dreamvm:blocking_pool_info/0` (`DreamVM.blocking_pool_info/0`)
 
-`dreamvm:blocking_pool_info/0` reports the OS threads the VM's thread-home
-processes hold:
+Reports OS-thread permits held by `ProcessSpec::thread` processes:
 
 ```erlang
 #{in_flight := InFlight, pool_size := PoolSize} =
     dreamvm:blocking_pool_info().
 ```
 
-Work that may block an OS thread runs in a thread-home process, and each one
-holds a permit of the VM's thread pool until its body returns. `in_flight` is
-the number of permits in use and `pool_size` is the pool's ceiling (the
-`thread_ceiling` setting), so `in_flight == pool_size` means the next thread-home
-spawn is refused or waits. Async tasks, fibers and BEAM processes take no
-permit. `pool_size` is `unknown` and `in_flight` is `0` when no host runtime
-serves the VM, because such a VM has no thread homes.
+`pool_size` reflects `VmConfig::thread_ceiling` (`unknown` and `in_flight => 0`
+when no host runtime serves the VM).
 
-`dreamvm:build_info/0` identifies the inputs to an executable assembled by
-`dreamvm build`:
+### `dreamvm:build_info/0` (`DreamVM.build_info/0`)
+
+Reports provenance stamped by `dreamvm build`:
 
 ```erlang
-Info = dreamvm:build_info(),
 #{
     generated := Generated,
     runtime_profile := RuntimeProfile,
@@ -247,22 +157,19 @@ Info = dreamvm:build_info(),
     application_bundle_sha256 := BundleHash,
     applications := Applications,
     natives := NativeCrates
-} = Info.
+} = dreamvm:build_info().
 ```
 
-An assembled executable reports `generated => true` and uses binaries for
-profiles, names, versions, and hashes. A normal workspace binary reports
-`generated => false`, `undefined` for unavailable provenance fields, and empty
-application and native lists. Each native entry also carries the exact
-`rustler_shim` boolean selected by the assembly manifest. Use
-`dreamvm inspect rustler-compatibility` when you want that choice correlated
-with the Rustler modules, NIFs, and resources linked into the executable. See
-[Building mixed-language
-applications](assembly.md) for the manifest and bundle formats.
+Assembled executables report `generated => true` with binary profile, version,
+and SHA-256 fields, including each native crate's `rustler_shim` boolean
+recorded in the assembly manifest. Workspace binaries report
+`generated => false` and `undefined` digests. See
+[Build a mixed Rust and BEAM application](assembly.md).
 
-`dreamvm:compat_report/0` returns the embedded toolchain pins, compatibility
-matrix counts, active runtime capabilities, and architectural boundaries for the
-linked VM:
+### `dreamvm:compat_report/0` (`DreamVM.compat_report/0`)
+
+Returns embedded toolchain pins, compatibility matrix counts, active runtime
+capabilities, and architectural boundaries (matching `dreamvm doctor --compat --json`):
 
 ```erlang
 #{
@@ -306,91 +213,59 @@ linked VM:
 } = dreamvm:compat_report().
 ```
 
-Version strings and documentation paths are UTF-8 binaries, booleans and
-`bucket2_unspecified_orderings` entries are atoms, and counts are non-negative
-integers. On the command line, `dreamvm doctor --compat` and
-`dreamvm doctor --compat --json` render the same `CompatReport` structure.
+<a id="pause-and-inspect-a-raw-gen_server-service"></a>
 
-## Pause and inspect a raw gen_server service
+## OTP `sys` protocol on services
 
-A service started with `ServiceSpec::gen_server` follows OTP's `sys` protocol,
-so `sys:suspend/2`, `sys:resume/2`, and `sys:get_status/2` work as they do for
-an Erlang `gen_server`:
+Services started with `ServiceSpec::gen_server` or `ServiceSpec::typed` answer
+OTP `sys` requests (`sys:suspend/2`, `sys:resume/2`, `sys:get_status/2`,
+`sys:terminate/2`):
 
 ```erlang
 try
     ok = sys:suspend(ServicePid, 2000),
-    {status, ServicePid, {module, gen_server},
-     [_, suspended, Parent, [], Misc]} =
+    {status, ServicePid, {module, _}, [_, suspended, _Parent, [], _Misc]} =
         sys:get_status(ServicePid, 2000)
 after
     sys:resume(ServicePid, 2000)
 end.
 ```
 
-`Parent` is the process that started the service. `Misc` holds OTP's
-`{header, ...}` and `{data, ...}` items. The Rust state has no term form, so the
-status leaves out OTP's `{"State", State}` item unless the service answers the
-request itself from `GenServer::handle_sys`. Returning `SysReply::Ignore` keeps
-the built-in suspend, resume, status, and terminate behavior.
+While suspended, ordinary calls, casts, and info messages queue in arrival
+order until `sys:resume/2`, while system messages continue to run. Raw
+`GenServer::handle_sys` can customize status items or return `SysReply::Ignore`
+for built-in handling; typed services report callback module
+`dreamvm_native_service` and state `'$opaque'` (use `#[derive(Inspect)]` with
+`dreamvm_native:get_state/1,2` to render structured fields). Receive-loop
+`ProcessSpec` processes do not run a `sys` loop.
 
-While suspended, ordinary calls, casts, and info messages stay in the mailbox
-and are handled in arrival order after `sys:resume/2`; system requests are still
-answered. `sys:terminate/2` runs the `terminate` callback and stops the service
-with the given reason. A timed-out system request can still be queued or take
-effect later; the timeout does not revoke it.
+## Message tracing and stitched crash diagnostics
 
-Typed services (`ServiceSpec::typed`) and receive-loop processes do not answer
-`sys` requests.
-
-## Trace messages across the boundary
-
-Receive tracing works across every public native process home:
+`erlang:trace/3` `send` and `'receive'` flags trace native process homes
+alongside BEAM processes:
 
 ```erlang
-1 = erlang:trace(NativePid, true, [
-    'receive',
-    {tracer, TracerPid}
-]).
+1 = erlang:trace(NativePid, true, ['receive', {tracer, TracerPid}]).
+%% {trace, NativePid, 'receive', Message}
+
+1 = erlang:trace(SenderPid, true, [send, {tracer, TracerPid}]).
+%% {trace, SenderPid, send, Message, Dest}
 ```
 
-Receive events have the ordinary shape:
+For native homes, `'receive'` fires once when a message becomes visible in the
+mailbox before crossing to the Rust task, thread, fiber, or service, and
+sequential trace tokens update when a matched message is removed. Outbound
+sends from native contexts emit `send` with the process's real `Pid` before
+routing the payload.
 
-```erlang
-{trace, NativePid, 'receive', Message}
-```
+Message tracing observes mailbox boundaries rather than wall-clock time inside
+Rust callbacks. For stitched BEAM and native stack frames on crashes, tail-call
+`ShadowRing` history, and interactive inspection, see the
+[debugging guide](../../guides/debugging.md).
 
-For native process homes, the receive event is emitted when the message
-becomes visible in the mailbox, before it crosses to the async task, thread,
-fiber, or typed gen server. A message skipped by selective receive is therefore
-traced once when it arrives, not again when it is later selected. Sequential
-trace tokens are applied when the matched message is removed.
-The receive event is published before the native body can remove that message
-or resume with it. A temporary trace-publication delay leaves the message
-unread until tracing completes.
+## Typed Rust introspection (`ProcessSummary` and `MemoryStats`)
 
-Send tracing is attached to the sender, not the destination. A traced BEAM
-sender reports the ordinary event when it sends to a native pid:
-
-```erlang
-1 = erlang:trace(BeamSenderPid, true, [send, {tracer, TracerPid}]).
-%% {trace, BeamSenderPid, send, Message, NativePid}
-```
-
-The same event is emitted when a traced fiber, async process, thread process,
-or hosted service sends through the native effect boundary. `From` is that
-process's real pid, and `To` retains the destination form used by the send: pid,
-registered name, `{Name, Node}`, or alias. The event is queued before the
-payload is routed, matching the bytecode send path.
-
-DREAM does not yet emit a separate Rust/BEAM boundary event or provide mixed
-Rust and BEAM stack traces. Message tracing shows the shared process boundary;
-it does not profile time spent inside a Rust callback or offload.
-
-## Query from Rust
-
-An off-VM Rust caller can invoke the same BEAM functions through `Node::eval`.
-Use `OwnedTerm` when the result is intentionally open-ended:
+Rust callers can invoke `dreamvm:*` BIFs dynamically via `Node::eval`:
 
 ```rust
 use std::time::Duration;
@@ -410,13 +285,13 @@ let pool: OwnedTerm = node
 # }
 ```
 
-For common reads, stay in typed Rust:
+For common metrics, use `ProcessHandle::summary` and `Node::memory_stats`
+(and their `_blocking` twins):
 
 ```rust
 # use dreamvm::prelude::*;
 # async fn query(node: &Node, process: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
 let Some(summary) = process.summary().await? else {
-    // The process exited before the scheduler handled the query.
     return Ok(());
 };
 println!("mailbox depth: {}", summary.message_queue_len);
@@ -428,17 +303,9 @@ println!("process memory: {} bytes", memory.processes_bytes);
 # }
 ```
 
-`ProcessHandle::summary` returns a point-in-time `ProcessSummary`: the pid,
-whether it is alive, its mailbox length, heap words, minor collection count,
-and `trap_exit` flag. `None` means the process has exited. `Node::memory_stats`
-returns `MemoryStats` with live and peak bytes for process memory (heaps,
-mailboxes, and signal queues), off-heap binaries, loaded code, and ETS and
-persistent terms; `total_bytes` sums the live counts. These counters cover
-every VM in the host process, not one VM, and exclude memory owned by Rust
-code. `ProcessHandle::summary_blocking` and `Node::memory_stats_blocking` are
-the ordinary-thread forms. A process handle always queries the VM that created
-it; use `Node::try_assume_pid_scope` when all you have is a decoded pid. Both
-report `IntrospectionError::VmStopped` after the VM stops.
-
-For how Rust panics and BEAM exits appear to linked processes and monitors, see
-[Failures, exits, and cancellation](lifecycle.md).
+`ProcessHandle::summary` returns `Option<ProcessSummary>` (`None` after process
+exit) with `pid`, liveness, `message_queue_len`, `total_heap_words`, minor GC
+count, and `trap_exit`. `Node::memory_stats` returns host-process-wide VM
+`MemoryStats` (live and peak bytes for process storage, off-heap binaries,
+loaded code, and ETS / persistent terms, excluding Rust heap allocations). Both
+return `IntrospectionError::VmStopped` once the VM stops.

@@ -5,21 +5,23 @@ under `dreamvm dev` and may change before 1.0.
 
 This page specifies the exact contracts for `VmConfig::enable_dev_reload`,
 `dreamvm::dev`, compile-time `LAYOUT_HASH` survival,
-`stale_dev_resource` errors, and `dreamvm:code_info/0,1`. For a step-by-step
-walkthrough, read [Interactive development and hot reload](../../guides/dev-workflow-and-hot-reload.md)
+`stale_dev_resource` errors, and `dreamvm:code_info/0,1` (`DreamVM.code_info/0,1`
+in Elixir). For a step-by-step walkthrough, read
+[Interactive development and hot reload](../../guides/dev-workflow-and-hot-reload.md)
 first.
 
 ## Split between development and production
 
-Dynamic native library reloading (`dlopen`) is compiled only into non-release
-development builds. Production `--release` builds disable the loader at compile
-time:
+The workstation `dreamvm` CLI (`cargo install --path crates/dreamvm-cli`) keeps
+`dreamvm dev` and dynamic native library reloading (`dlopen`) enabled out of the
+box, while assembled production executables built by `dreamvm build` compile
+dynamic `dlopen` reload out:
 
 - `dreamvm build` links native crates statically into one self-contained
-  executable with zero `dlopen` symbols.
-- Calling `dreamvm dev` on a `--release` CLI binary exits with usage status `2`
-  and explains that in-process native hot-reload is restricted to development
-  builds.
+  executable without dynamic library loading.
+- If `dreamvm-cli` is compiled manually without its default `force-dev-reload`
+  feature in `--release` mode, invoking `dreamvm dev` exits with usage status
+  `2`.
 - `VmConfig::enable_dev_reload()` sets per-VM generational reload state on
   `CodeServer`. Outside `dreamvm dev`, `VmConfig::new()` leaves dev reload off
   so `@on_load` NIF upgrade behavior matches standard Erlang/OTP.
@@ -33,7 +35,7 @@ use dreamvm::dev::{
 use dreamvm::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let listener = take_or_bind_listener("127.0.0.1:0")?;
+    let listener = take_or_bind_listener("127.0.0.1:4000")?;
     let vm = Vm::start_blocking(VmConfig::new().enable_dev_reload())?;
     let _ = listener.local_addr()?;
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
@@ -55,13 +57,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `pub fn take_or_bind_listener<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener>`
 
 - Resolves the first `SocketAddr` produced by `addr`.
-- On Unix when `DREAMVM_DEV_HANDOFF_SOCK` is set by `dreamvm dev`, connects to
-  the supervisor's `SCM_RIGHTS` handoff socket and adopts a matching open
-  `TcpListener` (matching exact `ip:port`, or `:port` when `port != 0`).
-- Otherwise binds a fresh `TcpListener::bind(target)` and, when
-  `DREAMVM_DEV_REGISTER_SOCK` is set, sends a duplicate file descriptor and
-  bound `ip:port` label to the `dreamvm dev` supervisor so future outer-binary
-  rebuilds keep the port open without `ECONNREFUSED`.
+- Under `dreamvm dev` on Unix, adopts an already-open `TcpListener` transferred
+  over the development supervisor's local `SCM_RIGHTS` handoff channel when a
+  held listener matches a fixed `ip:port` (or `:port` when `port != 0`; an
+  ephemeral `:0` address binds fresh on each reload).
+- Otherwise binds a fresh `TcpListener::bind(target)` and, when supervised by
+  `dreamvm dev`, registers a duplicate file descriptor and bound `ip:port` label
+  with the supervisor so outer-binary rebuilds keep the port open without
+  `ECONNREFUSED`.
+- Outside `dreamvm dev`, behaves as an ordinary `TcpListener::bind` on the
+  resolved address.
 - Available in both default `full` and Rust-only `actors` builds.
 
 ## Compile-time `LAYOUT_HASH` and `dylib_gen` rules
@@ -96,7 +101,7 @@ slot-recycling `ColdHandleId.generation`.
 
 | Condition across `dylib_gen` `N -> N + 1` | `ResourceReloadAction` | Caller observation |
 | --- | --- | --- |
-| `old_hash == new_hash` | `Preserved { label, layout_hash, new_gen }` | Existing `Resource<T>` and Rustler `ResourceArc<T>` handles borrow `&T` directly with zero copies or restarts. |
+| `old_hash == new_hash` | `Preserved { label, layout_hash, new_gen }` | Existing `Resource<T>` and Rustler `ResourceArc<T>` handles borrow `&T` directly without copying or restarting. |
 | `old_hash != new_hash` | `QuarantinedStale { label, old_gen, new_gen, old_hash, new_hash }` | Downcast is refused before `Any::downcast_ref`. Rust callers receive `ResourceError::StaleDevResource { type_name, old_gen, new_gen }`; BEAM callers raise `error:{stale_dev_resource, TypeNameAtom, OldGen, NewGen}`. |
 
 ### Service transition matrix
@@ -115,19 +120,20 @@ slot-recycling `ColdHandleId.generation`.
    and word/ABI layout BLAKE3 digest). Any single-byte mismatch is
    rejected before `__dreamvm_dev_register` executes.
 2. **Permanent mapping (`RTLD_NODELETE`):** Loaded generations are mapped with
-   `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` and are never unloaded during the
-   development session. Active async futures, dirty NIF closures, fiber frames,
-   static string slices, and `Drop` vtables from prior generations remain valid
-   until process exit.
+   `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` and remain mapped for the duration of
+   the development session. Active async futures, dirty NIF closures, fiber
+   frames, static string slices, and `Drop` vtables from prior generations stay
+   valid until process exit.
 3. **Unified host allocator:** Leaf dev `cdylib`s route heap allocations and
    deallocations through the host's `DreamDevHostVtable`, preventing
    cross-allocator `free` mismatches when values cross threads or generations.
 
-## `dreamvm:code_info/0,1` contract
+## `dreamvm:code_info/0,1` (`DreamVM.code_info/0,1`) contract
 
-`dreamvm:code_info/0` and `dreamvm:code_info/1` inspect code and reload state
-in under `200` microseconds by reading atomic slot and registry snapshots. They
-never send `sys:get_state/2` messages or block running processes.
+`dreamvm:code_info/0` (`DreamVM.code_info/0`) and `dreamvm:code_info/1`
+(`DreamVM.code_info/1`) inspect code and reload state in under `200`
+microseconds by reading atomic slot and registry snapshots. They do not send
+`sys:get_state/2` messages or block running processes.
 
 - `dreamvm:code_info()` returns a map with keys:
   - `dev_reload`: `true` or `false`

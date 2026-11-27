@@ -18,9 +18,9 @@ rationale and workload selection, see
 
 | Cargo feature combination | Exposed `dreamvm::grain` surface |
 | --- | --- |
-| `grains` (including Tokio-free `--no-default-features --features beam-core,grains`) | `SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`, `GrainHost`, `GrainHostInfo`, `HotGrainSnapshot`, `GrainOptions`, `GrainKey`, `GrainId`, `GrainCodec`, `GrainStorageAdapter`, `InMemoryGrainStore`, `FsWalGrainStore`, `FsWalConfig`, `ReminderSchedule`, `GrainError`, `StorageError`, `StaleEpoch`, `Node::register_sync_grain`, `Node::sync_grain`, `Node::grain_host`, `Node::grain_info`, `GrainHost::top_hot_grains`, `GrainHost::rewrite_grain_type` |
+| `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`, `GrainHost`, `GrainHostInfo`, `HotGrainSnapshot`, `GrainOptions`, `GrainKey`, `GrainId`, `GrainCodec`, `GrainStorageAdapter`, `InMemoryGrainStore`, `FsWalGrainStore`, `FsWalConfig`, `ReminderSchedule`, `GrainError`, `StorageError`, `StaleEpoch`, `Node::register_sync_grain`, `Node::sync_grain`, `Node::grain_host`, `Node::grain_info`, `GrainHost::top_hot_grains`, `GrainHost::rewrite_grain_type` |
 | `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_blocking`, `Node::register_grain_in_memory`, `Node::grain`, `Node::grain_blocking`, `Node::call_dynamic_grain`, `Node::cast_dynamic_grain`, `GrainCtx::call_dynamic_grain`, `GrainCtx::cast_dynamic_grain`, `GrainHost::call_dynamic_grain`, `GrainHost::call_dynamic_grain_with_id`, `GrainHost::cast_dynamic_grain`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
-| `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `enable_cluster_grains`, `Node::enable_grain_cluster`, `GrainRef::migrate_to`, `ClusterGrainCoordinator`, `ClusterGrainResidence`, `ConsistentHashRing`, `RingMember`, `GrainCacheHint`, `TurnExecutionMode`, `cluster_node_slot` |
+| `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `enable_cluster_grains`, `GrainRef::migrate_to`, `ClusterGrainCoordinator`, `ClusterGrainResidence`, `ConsistentHashRing`, `RingMember`, `GrainCacheHint`, `TurnExecutionMode`, `cluster_node_slot` |
 
 ## Identity, tokens, and codec traits
 
@@ -50,12 +50,12 @@ Custom key types implement `GrainId` by defining `Ref<'a>`, `from_lookup`,
 ### `GrainCodec` and ETF byte helpers
 
 `GrainCodec` is automatically implemented for every `Send + 'static` type that
-implements `BeamEncode` and `for<'de> BeamDecode<'de>` (including types deriving
-`dreamvm::codec::{Encode, Decode}`).
+implements `dreamvm::codec::Encode` and `for<'de> dreamvm::codec::Decode<'de>`
+(including types deriving `#[derive(Encode, Decode)]`).
 
-- `encode_grain_bytes<T: BeamEncode>(value: &T) -> Result<Vec<u8>, GrainError>`:
+- `encode_grain_bytes<T: Encode>(value: &T) -> Result<Vec<u8>, GrainError>`:
   encodes `value` as canonical ETF v131 bytes (`131` prefix).
-- `decode_grain_bytes<T: for<'de> BeamDecode<'de>>(bytes: &[u8]) -> Result<T, GrainError>`:
+- `decode_grain_bytes<T: for<'de> Decode<'de>>(bytes: &[u8]) -> Result<T, GrainError>`:
   decodes canonical ETF v131 bytes into `T` (useful inside `upcast` and
   `upcast_entry`), returning `Err(GrainError::CorruptSnapshot(_))` on malformed
   or mismatched payloads.
@@ -126,9 +126,9 @@ Available when `features = ["grains", "tokio"]` are active.
   is `true` when hydrated from a snapshot or journal). Returning `Err` aborts
   activation.
 - `fn on_passivate<'ctx>(ctx: &'ctx GrainCtx<Self>) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self>`:
-  invoked immediately before clean passivation or live migration freeze. **Never**
-  called when a zombie incarnation is evicted due to `StaleEpoch`,
-  `MinorityPartition`, or `LeaseExpired`.
+  invoked immediately before clean passivation or live migration freeze. Skipped
+  when a zombie incarnation is evicted due to `StaleEpoch`, `MinorityPartition`,
+  or `LeaseExpired`.
 - `fn on_reminder<'ctx>(reminder: ReminderDelivery, ctx: &'ctx GrainCtx<Self>) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self>`:
   invoked when a durable `ReminderId` fires. Returning `Err` leaves the reminder
   unacknowledged for retry.
@@ -194,19 +194,22 @@ per-message replies.
 - `cast(&self, msg: G::Cast) -> Result<(), GrainError>`
 - `migrate_to(&self, target_node: &NodeName) -> Result<ClusterGrainResidence, GrainError>` (`async`, `feature = "cluster"`):
   freezes the source activation, transfers state and `RequestDedupRing` entries
-  in `<= 64 KiB` frames to `target_node` at a higher epoch, forwards concurrent
-  arrivals in strict FIFO order behind `HandoffFlushed`, and installs a
-  `GrainMoved` redirect hint on the source node.
+  in `<= 64 KiB` frames to `target_node` at a higher epoch (using compact
+  fast-lane binary snapshots for eligible pure-data BEAM heaps and portable ETF
+  otherwise), forwards concurrent arrivals in strict FIFO order behind
+  `HandoffFlushed`, and installs a `GrainMoved` redirect hint on the source node.
 
-## Synchronous Tokio-free SDK (`SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`)
+## Synchronous SDK (`SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`)
 
-Available on all `grains` builds with zero `tokio` dependency:
+Available on all `grains` builds, including synchronous `beam-core,grains`
+configurations without Tokio:
 
 - `SyncGrainSpec`: synchronous counterpart to `GrainSpec` (`handle_call`,
   `handle_cast`, `on_activate`, `on_passivate`, `on_reminder`, `upcast`,
   `upcast_entry`, `MERGE`).
 - `SyncGrainCtx<G>`: provides `key`, `id`, `epoch`, `chain_id`, `is_replaying`,
-  `state`, `update`, `now_ms`, `effect`, `persist`, `schedule_reminder`,
+  `state`, `update` (mutating guarded state synchronously without reentrancy
+  interleaving), `now_ms`, `effect`, `persist`, `schedule_reminder`,
   `cancel_reminder`, and `deactivate_on_idle`.
 - `SyncGrainRef<G>`: provides `key`, `call_blocking(req, timeout)`,
   `call_blocking_with_id(req_id, req, timeout)`, and `cast(msg)`.
@@ -227,7 +230,9 @@ Available on all `grains` builds with zero `tokio` dependency:
 - `node.sync_grain::<G: SyncGrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> Result<SyncGrainRef<G>, GrainError>`
 - `node.grain_host() -> Arc<GrainHost>`
 - `node.grain_info() -> GrainHostInfo`
-- `node.enable_grain_cluster(core_node, configured_voters) -> Result<Arc<ClusterGrainCoordinator>, GrainError>` (`async`, wrapped by `dreamvm::grain::enable_cluster_grains(vm: &NamedVm, configured_voters)`)
+- `dreamvm::grain::enable_cluster_grains(vm: &NamedVm, configured_voters) -> Result<Arc<ClusterGrainCoordinator>, GrainError>` (`async`, `features = ["grains", "cluster"]`):
+  enables distributed consistent-hash grain routing, residence caching, and live
+  migration on `vm`.
 
 ### On `GrainHost`, `GrainHostInfo`, and `HotGrainSnapshot`
 
@@ -235,8 +240,7 @@ Available on all `grains` builds with zero `tokio` dependency:
   `forwarder_stubs` (active passivation or handoff forwarding stubs within
   `drain_window`), `total_activations`, `total_passivations`,
   `stale_epoch_kills`, `active_reminders`, `activations_in_flight`,
-  `fast_lane_restores` (wakes restored via
-  `DREAM_GRAIN_SNAP_V1` fast-lane binary snapshots), and
+  `fast_lane_restores` (wakes restored via fast-lane binary snapshots), and
   `etf_fallback_restores` (wakes restored via portable ETF v131).
 - `top_hot_grains(&self, limit: usize) -> Vec<HotGrainSnapshot>`: returns up to
   `limit` active grains sorted by `(turns, mailbox_len, memory_bytes)`. Each
@@ -253,7 +257,10 @@ Available on all `grains` builds with zero `tokio` dependency:
   compacts stored old-schema snapshots and journals for a registered grain type
   to its current code schema, returning the number of rewritten grain keys.
 - `directory(&self) -> &Arc<GrainDirectory>`, `quorum(&self) -> &Arc<QuorumLease>`,
-  and `semaphore(&self) -> &Arc<ActivationSemaphore>`.
+  and `semaphore(&self) -> &Arc<ActivationSemaphore>`. Activation admission
+  checks total in-flight arbiter wakes on the node against the grain type's
+  configured `max_concurrent_activations` threshold and the shared node limit,
+  rejecting saturated wakes immediately with `GrainError::ActivationQueueFull`.
 - `tick_due_reminders(self: &Arc<Self>, now_epoch_ms: u64) -> usize`: polls due
   reminders up to `now_epoch_ms` and dispatches them, waking cold target grains
   automatically (also driven periodically by the background host ticker).
@@ -275,10 +282,11 @@ Available on all `grains` builds with zero `tokio` dependency:
 
 1. **`RequestId` coalescing and snapshot survival:** duplicate calls bearing a
    `RequestId` that is currently executing attach to the in-flight waiter rather
-   than running `handle_call` twice. Once committed, `(RequestId, reply_bytes)`
-   is stored in `RequestDedupRing` (`dedup_capacity`) and serialized inside
-   `SnapshotRecord.dedup_entries` across WAL compaction, passivation, and
-   `migrate_to`.
+   than running `handle_call` twice, staying enrolled until the primary turn
+   completes or shuts down. Once committed, `(RequestId, reply_bytes)` is stored
+   in `RequestDedupRing` (`dedup_capacity`, retaining the full serialized reply)
+   and serialized inside `SnapshotRecord.dedup_entries` across WAL compaction,
+   passivation, and `migrate_to`.
 2. **Deterministic `Journal` recovery:** `TurnStart` is appended before running
    `handle_call`, `handle_cast`, or `on_reminder` (filtered by `JournalFilter`).
    Each `effect`, `call_grain`, `call_dynamic_grain`, `now_ms`, `persist`,
@@ -328,10 +336,13 @@ Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'sta
 
 Built-in `#![forbid(unsafe_code)]` implementations:
 
-- `InMemoryGrainStore`: lock-striped in-memory adapter with `MemFaultInjector`.
-- `FsWalGrainStore`: 64-shard persistent filesystem store with `fsync_on_write`
-  enabled by default. A snapshot triggers compaction when superseded data
-  exceeds half the shard's log.
+- `InMemoryGrainStore`: lock-striped in-memory adapter with `MemFaultInjector`
+  hooks for unit tests and deterministic simulations.
+- `FsWalGrainStore`: 64 lock-striped shards backed by `CRC32`-framed append-only
+  WAL segments (`GWAL`) with `fsync_on_write` enabled by default, torn-tail
+  startup truncation, and single-frame atomic snapshot-and-prune commits. After
+  a snapshot commits, the shard compacts when superseded data (pruned journal
+  entries and replaced snapshots) exceeds half the shard's log.
 
 ## `GrainError`
 
@@ -346,7 +357,7 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `MissingUpcast { from_schema, target_schema }` | `upcast` did not handle step `from_schema -> from_schema + 1` while migrating toward `target_schema` |
 | `MissingJournalUpcast { from_schema, target_schema }` | `upcast_entry` did not handle step `from_schema -> from_schema + 1` while migrating trailing journal records |
 | `MissingMergeHandler` | `PartitionPolicy::Availability` was registered without providing `MERGE` (`merge/3`) |
-| `CorruptSnapshot(String)` | Malformed ETF bytes, `CRC32C` mismatch, or invalid `DREAM_GRAIN_SNAP_V1` fast-lane bounds |
+| `CorruptSnapshot(String)` | Malformed ETF bytes, `CRC32C` mismatch, or invalid fast-lane snapshot bounds |
 | `ActivationQueueFull` | The node's in-flight activation limit, or the grain type's threshold, was reached during a wake storm |
 | `GrainNotFound` | Grain type is unregistered or target resident exited before accepting the envelope |
 | `ReminderNotFound(ReminderId)` | Requested `ReminderId` does not exist |
