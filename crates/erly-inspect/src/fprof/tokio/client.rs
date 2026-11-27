@@ -1,6 +1,10 @@
 //! `FprofTokioClient` connection type and async BIF wrappers.
 
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+
+use tokio::sync::oneshot;
 
 use crate::deps::erly_erldist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
 use crate::deps::erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, take_badrpc_reason};
@@ -37,10 +41,15 @@ pub const FPROF_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// An async connection to a remote BEAM node for function-call profiling
 /// via `fprof:trace/1` (start/stop) and `fprof:profile/0,1`.
 ///
-/// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
-/// correlation state machine, and the per-call timeout); this type adds the
-/// typed fprof query surface. Generic over the control-plane adapter so tests
-/// can substitute a recording mock; production code uses the default
+/// A thin handle over a shared [`AsyncClient`] driver (which owns the
+/// adapter task, the RPC correlation state machine, and the reply
+/// channel); this type adds the typed fprof query surface. The driver
+/// lives behind an `Arc` so that a `sample` future dropped mid-window can
+/// leave its exclusive stop owner running on a runtime-owned task (see
+/// [`FprofTokioClient::sample`]); [`close`](FprofTokioClient::close)
+/// awaits any in-flight attempt before shutting the driver down. Generic
+/// over the control-plane adapter so tests can substitute a recording
+/// mock; production code uses the default
 /// [`erly_dist::tokio::DistConnection`] adapter via
 /// [`FprofTokioClient::connect`].
 ///
@@ -58,10 +67,140 @@ pub const FPROF_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// The trace file remains on the remote node's filesystem. The `sample` sugar
 /// combines both stages in one call.
-pub struct FprofTokioClient<A: AsyncAdapter + Send + 'static>(
-    AsyncClient<A, FprofTokioClientError>,
-    PeerInfo,
-);
+pub struct FprofTokioClient<A: AsyncAdapter + Send + 'static> {
+    /// Shared driver handle: the RPC client, the captured runtime, and
+    /// the tracker for stop-owner tasks.
+    driver: Arc<SharedDriver<A>>,
+    peer_info: PeerInfo,
+    /// The per-call timeout, stored losslessly. Also governs the
+    /// exclusive `trace_stop` attempt behind a `sample` window, which
+    /// captures it by value when the owner is created.
+    rpc_timeout: Duration,
+}
+
+/// State shared between the client handle and the stop-owner tasks an
+/// abandoned `sample` window can leave behind.
+struct SharedDriver<A: AsyncAdapter + Send + 'static> {
+    rpc: AsyncClient<A, FprofTokioClientError>,
+    /// The runtime handle captured at client construction, next to the
+    /// `AsyncClient::spawn` that requires the same runtime context.
+    /// Stop-owner tasks spawn here regardless of which thread drops the
+    /// `sample` future, so a drop on a plain OS thread still cleans up.
+    runtime: tokio::runtime::Handle,
+    /// JoinHandles of stop-owner tasks (the exclusive `trace_stop` of an
+    /// acknowledged window, whether claimed by the sample's stop leg or
+    /// handed over by a dropped future). Finished handles are reaped on
+    /// every new registration so repeated cancellations do not
+    /// accumulate them; [`close`] awaits whatever remains before
+    /// shutting the driver down so an attempt never races a shutdown.
+    stop_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl<A: AsyncAdapter + Send + 'static> SharedDriver<A> {
+    /// Run one RPC with an explicit per-call timeout.
+    ///
+    /// The timeout bounds the local reply wait after the driver admits
+    /// the request; it says nothing about whether the peer-side fprof
+    /// stopped acting on the request.
+    async fn run_rpc(
+        &self,
+        envelope: RpcEnvelope,
+        timeout: Duration,
+    ) -> Result<Term, FprofTokioClientError> {
+        self.rpc.run_rpc_with_timeout(envelope, timeout).await
+    }
+
+    /// Spawn the exclusive `trace_stop` attempt for an acknowledged
+    /// sample window.
+    ///
+    /// The request is issued on the captured runtime, bounded at the
+    /// `timeout` the window captured from the client. The task handle is
+    /// tracked (finished handles reaped) so `close` awaits it; the reply
+    /// reaches the awaiting sample, if any, through `result_tx` whose
+    /// receiver is dropped without consequence when the sample future is
+    /// gone.
+    fn spawn_stop_attempt(
+        self: &Arc<Self>,
+        timeout: Duration,
+        result_tx: oneshot::Sender<Result<Term, FprofTokioClientError>>,
+    ) {
+        let driver = Arc::clone(self);
+        let task = self.runtime.spawn(async move {
+            let result = driver.run_rpc(encode_trace_stop_call(), timeout).await;
+            let _ = result_tx.send(result);
+        });
+        self.track_stop(task);
+    }
+
+    /// Record a stop-owner task so [`close`] can await it, reaping
+    /// already-finished handles so repeated cancellations do not
+    /// accumulate them until shutdown.
+    fn track_stop(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut tasks = self.stop_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        tasks.retain(|handle| !handle.is_finished());
+        tasks.push(handle);
+    }
+
+    /// Await every remaining stop-owner task and clear the tracker.
+    ///
+    /// Called from `close` before the driver shuts down; each attempt
+    /// bounds itself at the configured timeout, so awaiting cannot hang.
+    async fn await_stops(&self) {
+        let handles = {
+            let mut tasks = self.stop_tasks.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *tasks)
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Exclusive stop custody for an acknowledged `fprof` sample window.
+///
+/// Exactly one `trace_stop` is issued per window. While armed, dropping
+/// the owner (the caller dropped the `sample` future) hands the stop to
+/// a runtime-owned task spawned on the client's captured runtime handle,
+/// so the cleanup survives a drop on any thread, including a plain OS
+/// thread outside tokio. The sample's own stop leg claims custody with
+/// [`into_stop_attempt`](SampleStopOwner::into_stop_attempt), which
+/// consumes the owner and spawns the same single task; a drop during or
+/// after that leg can therefore never re-issue the stop.
+struct SampleStopOwner<A: AsyncAdapter + Send + 'static> {
+    driver: Arc<SharedDriver<A>>,
+    /// The per-call timeout captured by value from the client when the
+    /// owner was created; it bounds the stop attempt whatever happens to
+    /// later `set_rpc_timeout` calls.
+    timeout: Duration,
+    armed: bool,
+}
+
+impl<A: AsyncAdapter + Send + 'static> SampleStopOwner<A> {
+    /// Claim custody for the sample's own stop leg: consumes the owner
+    /// and spawns the single stop attempt, returning the receiver for
+    /// the attempt's reply. Called synchronously (no await between the
+    /// claim and the spawn), so no drop can fall between handing over
+    /// and issuing the request.
+    fn into_stop_attempt(mut self) -> oneshot::Receiver<Result<Term, FprofTokioClientError>> {
+        self.armed = false;
+        let (result_tx, result_rx) = oneshot::channel();
+        self.driver.spawn_stop_attempt(self.timeout, result_tx);
+        result_rx
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> Drop for SampleStopOwner<A> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // The window is abandoned before the stop leg claimed custody:
+        // hand the stop to a runtime-owned task. The reply receiver is
+        // dropped; nobody is waiting for it.
+        let (result_tx, _result_rx) = oneshot::channel();
+        self.driver.spawn_stop_attempt(self.timeout, result_tx);
+    }
+}
 
 impl FprofTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for function-call profiling.
@@ -113,11 +252,18 @@ impl FprofTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
         // (`erly-fprof-blocking::FprofClient::connect`).
         let mut conn = conn;
         bootstrap_gleader_on_rpc(&mut conn, &mut rpc, FPROF_RPC_TIMEOUT).await?;
-        // Override the default timeout to fprof's 30s budget before spawning.
         let inner = AsyncClient::spawn(conn, rpc);
-        let mut client = Self(inner, peer_info);
-        client.0.set_rpc_timeout(FPROF_RPC_TIMEOUT);
-        Ok(client)
+        Ok(Self {
+            driver: Arc::new(SharedDriver {
+                rpc: inner,
+                // `AsyncClient::spawn` above already required a runtime
+                // context, so the capture cannot fail here.
+                runtime: tokio::runtime::Handle::current(),
+                stop_tasks: Mutex::new(Vec::new()),
+            }),
+            peer_info,
+            rpc_timeout: FPROF_RPC_TIMEOUT,
+        })
     }
 }
 
@@ -139,34 +285,61 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     /// and tests supply a pre-configured [`Rpc`].
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         let inner = AsyncClient::spawn(adapter, rpc);
-        let mut client = Self(inner, peer_info);
-        client.0.set_rpc_timeout(FPROF_RPC_TIMEOUT);
-        client
+        Self {
+            driver: Arc::new(SharedDriver {
+                rpc: inner,
+                // `AsyncClient::spawn` above already required a runtime
+                // context, so the capture cannot fail here.
+                runtime: tokio::runtime::Handle::current(),
+                stop_tasks: Mutex::new(Vec::new()),
+            }),
+            peer_info,
+            rpc_timeout: FPROF_RPC_TIMEOUT,
+        }
     }
 
     /// The per-call RPC timeout.
     /// Defaults to [`FPROF_RPC_TIMEOUT`] (30s).
     pub fn rpc_timeout(&self) -> Duration {
-        self.0.rpc_timeout()
+        self.rpc_timeout
     }
 
-    /// Set the per-call RPC timeout.
+    /// Set the per-call RPC timeout: a reply-wait budget applied after
+    /// driver admission. The full `Duration` is preserved losslessly
+    /// and also governs the exclusive `trace_stop` attempt behind a
+    /// `sample` window, whose acknowledged cleanup makes one best-effort
+    /// stop attempt on the captured runtime (a window already in flight
+    /// keeps the value it captured when the owner was created).
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
-        self.0.set_rpc_timeout(timeout);
+        self.rpc_timeout = timeout;
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.1
+        &self.peer_info
     }
 
     /// Graceful shutdown of the async driver task.
     ///
-    /// Returns [`ShutdownResult`] so callers can observe whether the driver
-    /// task exited cleanly (`clean: true`) or panicked (`clean: false`).
-    /// Callers who do not care can use `let _ = client.close().await`.
+    /// Any in-flight cancellation-time `trace_stop` attempt (spawned when
+    /// a `sample` future was dropped mid-window) is awaited first, so an
+    /// attempt never races the driver shutdown. Returns [`ShutdownResult`]
+    /// so callers can observe whether the driver task exited cleanly
+    /// (`clean: true`) or panicked (`clean: false`). Callers who do not
+    /// care can use `let _ = client.close().await`.
     pub async fn close(self) -> ShutdownResult {
-        self.0.shutdown().await
+        self.driver.await_stops().await;
+        // Every clone of the shared driver is owned by a tracked stop task,
+        // all awaited above, so the handle is unique here.
+        let shared = Arc::into_inner(self.driver)
+            .expect("cancellation-time stop task still holds the driver");
+        shared.rpc.shutdown().await
+    }
+
+    /// Run one RPC with the configured per-call timeout (a reply-wait
+    /// budget after driver admission).
+    async fn run_rpc(&self, envelope: RpcEnvelope) -> Result<Term, FprofTokioClientError> {
+        self.driver.run_rpc(envelope, self.rpc_timeout).await
     }
 
     /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
@@ -183,7 +356,7 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
             args: Term::Nil,
             label: "erlang:node/0",
         };
-        let mut reply = self.0.run_rpc(env).await?;
+        let mut reply = self.run_rpc(env).await?;
         if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(FprofTokioClientError::BadRpc {
                 call: "erlang:node/0",
@@ -216,7 +389,7 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     ///
     /// Reference: `fprof.erl` `start/0` (lines 1457-1484).
     pub async fn start(&self) -> Result<FprofStartOutcome, FprofTokioClientError> {
-        let reply = self.0.run_rpc(encode_start_call()).await?;
+        let reply = self.run_rpc(encode_start_call()).await?;
         decode_start_reply(reply)
     }
 
@@ -231,7 +404,7 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     ///
     /// [`trace_stop`]: FprofTokioClient::trace_stop
     pub async fn stop(&self) -> Result<(), FprofTokioClientError> {
-        let reply = self.0.run_rpc(encode_stop_call()).await?;
+        let reply = self.run_rpc(encode_stop_call()).await?;
         expect_ok(reply, "fprof:stop/0")
     }
 
@@ -271,7 +444,6 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
             ));
         }
         let reply = self
-            .0
             .run_rpc(encode_trace_start_call(filename, procs, cpu_time))
             .await?;
         expect_ok(reply, "fprof:trace/1 start")
@@ -279,7 +451,7 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
 
     /// Stop tracing via `fprof:trace(stop)`.
     pub async fn trace_stop(&self) -> Result<(), FprofTokioClientError> {
-        let reply = self.0.run_rpc(encode_trace_stop_call()).await?;
+        let reply = self.run_rpc(encode_trace_stop_call()).await?;
         expect_ok(reply, "fprof:trace/1 stop")
     }
 
@@ -287,7 +459,7 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     ///
     /// Reads `fprof.trace` on the remote node's filesystem.
     pub async fn profile(&self) -> Result<(), FprofTokioClientError> {
-        let reply = self.0.run_rpc(encode_profile0_call()).await?;
+        let reply = self.run_rpc(encode_profile0_call()).await?;
         expect_ok(reply, "fprof:profile/0")
     }
 
@@ -300,7 +472,7 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
                 "trace filename must not be empty",
             ));
         }
-        let reply = self.0.run_rpc(encode_profile1_call(filename)).await?;
+        let reply = self.run_rpc(encode_profile1_call(filename)).await?;
         expect_ok(reply, "fprof:profile/1")
     }
 
@@ -324,25 +496,60 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     ///
     /// **Error handling.** Failures in step 1 (`trace_start`) split by kind:
     ///
-    /// - A transport error from `run_rpc` (driver gone, RPC timeout, adapter
-    ///   failure, node down) means the RPC did not complete, so no cleanup is
-    ///   attempted and the error propagates immediately.
+    /// - A *transport* error (`NodeDown`, `RpcTimeout`, `Adapter`,
+    ///   `DriverGone`) or a *reply-shape* error leaves the acquisition
+    ///   **unresolved**: the start request may or may not have reached the
+    ///   peer and taken effect, and `sample` cannot know which. It
+    ///   therefore sends no follow-up stop and propagates the original
+    ///   error. There
+    ///   is deliberately no fallback `fprof:trace(stop)` here: fprof has
+    ///   one node-wide tracer, and `fprof:trace(stop)` switches the
+    ///   running trace off unconditionally (`fprof.erl`
+    ///   `handle_req(#trace_stop{})`): on an unconfirmed start that
+    ///   running trace is at least as likely to be another caller's as
+    ///   ours, so the cleanup could tear down a foreign session. A caller
+    ///   that cannot tolerate the ambiguity resolves it out of band (for
+    ///   example via [`trace_stop`] after confirming on the peer that the
+    ///   running trace is its own).
     /// - A typed `{error, _}` refusal (`OperationFailed`, typically
     ///   `{error, already_tracing}`) is a definite no-start: the
     ///   running trace is another caller's, so no cleanup is attempted and
     ///   the error propagates immediately.
-    /// - Any other reply-shape error means the remote may have started
-    ///   tracing despite the malformed reply. `trace_stop` is attempted
-    ///   defensively before the step-1 error is returned. If cleanup also
-    ///   fails, the original step-1 error is what the caller sees.
     ///
     /// After a successful `trace_start` there is exactly one more
-    /// `trace_stop`, attempted after the sleep result. A sleep failure
-    /// (transport or `{badrpc, _}`) is returned with the stop attempt's
+    /// `trace_stop`. It has a single exclusive owner: the stop leg
+    /// claims the stop and issues it through a runtime-owned task, so the
+    /// request is in flight even if the future is dropped while the
+    /// reply is awaited, and no drop can re-issue it (a duplicate stop
+    /// would tear down a trace another caller started afterwards). A
+    /// sleep failure (transport, `{badrpc, _}`, or a reply that is not
+    /// OTP's `ok` acknowledgement) is returned with the stop attempt's
     /// outcome ignored. A failed stop surfaces directly: it is itself a
     /// leg, not a cleanup. The profile step runs only after the stop
     /// acknowledgement decodes, so a profile error follows a completed
     /// stop; no further stop attempt is made at that point.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancellation-safe as a whole. Dropping the future before the
+    /// start request is acknowledged issues no fallback
+    /// `fprof:trace(stop)`: the start may already have reached the
+    /// driver or the peer, and the acquisition stays unresolved rather
+    /// than blindly stopping a node-wide tracer that could belong to
+    /// another caller. Each *acknowledged* sample gets exactly one
+    /// best-effort `fprof:trace(stop)` attempt: dropped before the stop
+    /// leg, the window's owner spawns the runtime-owned cleanup task
+    /// (on the runtime captured at construction, bounded at the
+    /// configured per-call timeout, from any thread including a plain
+    /// OS thread); dropped during or after the stop leg, the
+    /// already-started attempt finishes and no duplicate stop is sent.
+    /// Finished stop tasks are reaped as new ones register, and
+    /// [`close`](FprofTokioClient::close) awaits any still-running stop
+    /// task before shutting the driver down. The measurement result
+    /// itself is still lost with the dropped future.
+    ///
+    /// [`trace_stop`]: FprofTokioClient::trace_stop
+    /// [`stop`]: FprofTokioClient::stop
     // erly-no-badrpc-check: multi-leg lifecycle, not a single reply decoder.
     // Each RPC leg checks badrpc -- start/stop/profile via expect_ok, the sleep
     // leg via is_badrpc inside the Ok(sleep_reply) arm before any term-match.
@@ -364,39 +571,63 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
             ));
         }
 
-        // Step 1: trace start. See blocking sibling for the cleanup rationale.
+        // Step 1: trace start. See the doc above for the cleanup rationale.
         // `sample` always traces in wallclock time (cpu_time = false); the
         // fine-grained `trace_start(_, _, true)` path is for CPU-time runs.
-        let start_reply = self
-            .0
+        let start_reply = match self
             .run_rpc(encode_trace_start_call(filename, procs, false))
-            .await?;
+            .await
+        {
+            Ok(reply) => reply,
+            // Transport error: acquisition unresolved; no blind stop.
+            Err(e) => return Err(e),
+        };
         match expect_ok(start_reply, "fprof:trace/1 start") {
             Ok(()) => {}
             // A typed `{error, Reason}` refusal is a definite no-start: the
             // running trace (if any) is another caller's, and a stop here
             // would tear it down. Leave the server untouched.
             Err(e @ FprofTokioClientError::OperationFailed { .. }) => return Err(e),
-            // Reply shape unknown -- tracing may have started; attempt
-            // trace_stop defensively before returning the original error.
-            Err(e) => {
-                let _ = self.0.run_rpc(encode_trace_stop_call()).await;
-                return Err(e);
-            }
+            // Reply shape unknown: acquisition unresolved; no blind stop.
+            Err(e) => return Err(e),
         }
 
-        // Step 2: remote sleep for the measurement window.
+        // The start is acknowledged: the window now holds its exclusive
+        // stop owner, capturing the configured timeout by value. A drop
+        // before the stop leg claims custody hands the stop to a
+        // runtime-owned task; the claim itself consumes the owner, so
+        // the stop is issued exactly once.
+        let stop_owner = SampleStopOwner {
+            driver: Arc::clone(&self.driver),
+            timeout: self.rpc_timeout,
+            armed: true,
+        };
+
+        // Step 2: remote sleep for the measurement window. The sleep leg
+        // needs a deadline that covers the window itself; pass it per-call.
         let duration_ms = duration_to_ms(duration);
         let sleep_result = self
-            .0
+            .driver
+            .rpc
             .run_rpc_with_timeout(
                 encode_sleep_call(duration_ms),
                 sample_sleep_timeout(duration),
             )
             .await;
 
-        // Step 3: stop -- always attempted.
-        let stop_result = self.0.run_rpc(encode_trace_stop_call()).await;
+        // Step 3: stop. Claiming custody consumes the owner and spawns
+        // the single stop attempt on the captured runtime; awaiting its
+        // reply here means the request stays in flight even if the
+        // caller drops the future, and no drop can re-issue the stop.
+        let reply_rx = stop_owner.into_stop_attempt();
+        let stop_result = reply_rx.await.unwrap_or_else(|_| {
+            // The stop task's sender dropped without delivering: the
+            // captured runtime shut down while the reply was awaited.
+            // The same bucket run_rpc uses when the driver task is gone.
+            Err(FprofTokioClientError::DriverGone {
+                call: "fprof:trace/1 stop",
+            })
+        });
 
         let mut sleep_reply = match sleep_result {
             Err(e) => {
@@ -419,13 +650,23 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
                 reason: Box::new(reason),
             });
         }
+        // OTP `timer:sleep/1` returns the atom `ok` when the window
+        // elapses (`timer.erl` `sleep/1`); any other delivered reply is
+        // not a window acknowledgement.
+        if !matches!(&sleep_reply, Term::Atom(a) if a.as_str() == "ok") {
+            let _ = stop_result;
+            return Err(FprofTokioClientError::UnexpectedReply {
+                call: "timer:sleep/1",
+                term: Box::new(sleep_reply),
+            });
+        }
         match stop_result {
             Err(e) => return Err(e),
             Ok(stop_reply) => expect_ok(stop_reply, "fprof:trace/1 stop")?,
         }
 
         // Step 4: profile the trace file.
-        let profile_reply = self.0.run_rpc(encode_profile1_call(filename)).await?;
+        let profile_reply = self.run_rpc(encode_profile1_call(filename)).await?;
         expect_ok(profile_reply, "fprof:profile/1")
     }
 }
@@ -433,6 +674,32 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
 // ---------------------------------------------------------------------------
 // Connect-time gleader bootstrap (async)
 // ---------------------------------------------------------------------------
+
+/// Retire the bootstrap's pending correlation when its drive is
+/// abandoned on the borrowed `Rpc`.
+///
+/// The borrowed `Rpc` outlives the bootstrap and owns no poller that
+/// could retire the entry later, so every drop path (the outer bound
+/// elapsing, a caller cancelling the future, an error return) must cancel
+/// the pending id before the borrowed router is handed back. Cancel
+/// removes the pending entry and its alias index, so a late reply finds
+/// nothing to match and is dropped instead of lingering in the caller's
+/// correlation state; paths that already drained the entry (a processed
+/// `Closed` event, `Status::Unknown`) cancel harmlessly. The successful
+/// path disarms the guard because the reply consumed the entry.
+struct BootstrapCancel<'a> {
+    rpc: &'a mut Rpc,
+    pending_id: PendingId,
+    retired: bool,
+}
+
+impl Drop for BootstrapCancel<'_> {
+    fn drop(&mut self) {
+        if !self.retired {
+            self.rpc.cancel(self.pending_id);
+        }
+    }
+}
 
 /// Run `erlang:whereis(user)` synchronously against a raw async adapter
 /// before handing it to `AsyncClient`, then install the returned pid as
@@ -445,11 +712,24 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
 /// the adapter asynchronously via its `send` + `poll` methods rather than
 /// through `BlockingClient`.
 ///
-/// Bounded by `timeout`: the `AsyncClient` driver task (which owns the
-/// per-call deadline) does not exist yet, so the bound is applied here.
-/// On elapse a [`FprofTokioClientError::RpcTimeout`] is returned. Dropping
-/// the inner future on timeout is safe -- it owns `adapter`/`rpc` locally
-/// via `&mut` borrows, so cancellation leaves no half-built client state.
+/// Bounded by `timeout` across the whole operation: the bound covers the
+/// initial adapter submission and the reply drive together, so a peer (or
+/// adapter) that stalls the send cannot outwait the bootstrap any more
+/// than one that never replies. The `AsyncClient` driver task (which owns
+/// the per-call deadline) does not exist yet, so the bound is applied
+/// here. On elapse a [`FprofTokioClientError::RpcTimeout`] is returned.
+/// Dropping the inner future on error is safe: it owns
+/// `adapter`/`rpc` locally via `&mut` borrows, so cancellation
+/// leaves no half-built client state.
+///
+/// The pending call is retired by a local RAII guard on the borrowed
+/// `Rpc`, so every abandonment path (the outer bound elapsing, a caller
+/// cancelling `connect`, an error return) retires the correlation before
+/// the borrowed router is handed back: the bootstrap owns no poller that
+/// could retire the entry later, and a late reply must find nothing to
+/// match. Paths that already drained the entry (a processed `Closed`
+/// event, `Status::Unknown`) cancel harmlessly; the successful path
+/// disarms the guard because the reply consumed the entry.
 ///
 /// If `whereis(user)` returns the atom `undefined` (for example an embedded
 /// BEAM without the standard IO stack), the default gleader remains unset and
@@ -471,25 +751,36 @@ pub async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
         tail: Box::new(Term::Nil),
     };
 
-    let (pending_id, msg) = rpc.call(erlang_atom, whereis_atom, args);
-    adapter
-        .send(msg)
+    let reply = {
+        let (pending_id, msg) = rpc.call(erlang_atom, whereis_atom, args);
+        let mut cancel = BootstrapCancel {
+            rpc,
+            pending_id,
+            retired: false,
+        };
+        let reply = match tokio::time::timeout(timeout, async {
+            adapter
+                .send(msg)
+                .await
+                .map_err(|e| FprofTokioClientError::Adapter(Box::new(e)))?;
+            drive_one_rpc(adapter, cancel.rpc, pending_id, WHEREIS_LABEL).await
+        })
         .await
-        .map_err(|e| FprofTokioClientError::Adapter(Box::new(e)))?;
-
-    let mut reply = match tokio::time::timeout(
-        timeout,
-        drive_one_rpc(adapter, rpc, pending_id, WHEREIS_LABEL),
-    )
-    .await
-    {
-        Ok(result) => result?,
-        Err(_elapsed) => {
-            return Err(FprofTokioClientError::RpcTimeout {
+        {
+            Ok(Ok(reply)) => {
+                cancel.retired = true;
+                Ok(reply)
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_elapsed) => Err(FprofTokioClientError::RpcTimeout {
                 call: WHEREIS_LABEL,
-            });
-        }
+            }),
+        };
+        // Dropping the guard here retires the pending entry on every
+        // abandonment path before the borrowed router is handed back.
+        reply
     };
+    let mut reply = reply?;
 
     if let Some(reason) = take_badrpc_reason(&mut reply) {
         return Err(FprofTokioClientError::BadRpc {
@@ -553,7 +844,14 @@ async fn drive_one_rpc<A: AsyncAdapter>(
                     reason: ClosedReason::ConnectionClosed,
                 });
             }
-            Status::Pending => continue,
+            Status::Pending => {
+                // The adapter handed us ready events that did not resolve
+                // the correlation. Yield to the runtime before the next
+                // poll: an adapter continuously returning ready events
+                // must not monopolize the task and starve Tokio's timer
+                // driver past the bootstrap bound.
+                tokio::task::yield_now().await;
+            }
         }
     }
 }

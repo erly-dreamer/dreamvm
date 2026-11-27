@@ -288,6 +288,11 @@ fn expect_ok_ok_reply_still_succeeds_after_badrpc_guard() {
 /// measurement window is invalid. It must surface as `BadRpc`,
 /// not be treated as a successful window. trace_start succeeds,
 /// the sleep reply is `{badrpc, nodedown}`.
+///
+/// The trailing spare `ok` is the profile leg's reply: a regression
+/// that treats the badrpc as a valid window would run the stop and
+/// profile legs and fail immediately on this test's `unwrap_err`
+/// instead of blocking on a 30s profile timeout.
 #[test]
 fn sample_sleep_badrpc_surfaces_bad_rpc() {
     let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
@@ -295,6 +300,7 @@ fn sample_sleep_badrpc_surfaces_bad_rpc() {
         atom_term("ok"), // trace_start
         badrpc,          // timer:sleep -> badrpc
         atom_term("ok"), // trace_stop (best-effort cleanup)
+        atom_term("ok"), // spare: profile leg (revert fast-fail)
     ];
     let (mut live, _sent) = build_live(replies);
     let err = live
@@ -311,6 +317,49 @@ fn sample_sleep_badrpc_surfaces_bad_rpc() {
         }
         other => panic!("expected BadRpc from sleep leg, got {other:?}"),
     }
+}
+
+/// A delivered sleep reply that is neither `{badrpc, _}` nor OTP's `ok`
+/// acknowledgement is not a completed measurement window: `sample` must
+/// reject it instead of proceeding to the stop/profile legs' success
+/// path. The trace_stop leg is still attempted (its outcome ignored).
+///
+/// The trailing spare `ok` is the profile leg's reply: a regression that
+/// treats the non-ok sleep reply as a valid window would run the stop
+/// and profile legs and fail immediately on this test's assertions
+/// instead of blocking on a 30s profile timeout.
+#[test]
+fn sample_sleep_non_ok_reply_is_unexpected() {
+    let replies = vec![
+        atom_term("ok"),   // trace_start
+        Term::Integer(42), // timer:sleep, not `ok`
+        atom_term("ok"),   // trace_stop (best-effort cleanup)
+        atom_term("ok"),   // spare: profile leg (revert fast-fail)
+    ];
+    let (mut live, sent) = build_live(replies);
+    let err = live
+        .sample(
+            "test.trace",
+            &FprofProcs::CallerSpawned,
+            Duration::from_millis(1),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FprofClientError::UnexpectedReply {
+                call: "timer:sleep/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for timer:sleep/1, got {err:?}"
+    );
+    // trace_start + timer:sleep + trace_stop; the profile leg is skipped.
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        3,
+        "non-ok sleep must skip the profile leg"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -360,25 +360,31 @@ impl<A: Adapter> FprofClient<A> {
     /// **Error handling.** Failures in step 1 (`trace_start`) split by
     /// kind:
     ///
-    /// - A *transport* error: [`run_rpc`] returned `Err` (channel closed,
-    ///   RPC timeout, adapter failure). The RPC never reached the remote
-    ///   node, so no tracer was started. The error propagates
-    ///   immediately; no cleanup is attempted.
+    /// - A *transport* error (`NodeDown`, `RpcTimeout`, or an adapter
+    ///   failure) or a *reply-shape* error leaves the acquisition
+    ///   **unresolved**: the start request may or may not have reached the
+    ///   peer and taken effect, and `sample` cannot know which. It
+    ///   therefore sends no follow-up stop and propagates the original
+    ///   error. There
+    ///   is deliberately no fallback `fprof:trace(stop)` here: fprof has
+    ///   one node-wide tracer, and `fprof:trace(stop)` switches the
+    ///   running trace off unconditionally (`fprof.erl`
+    ///   `handle_req(#trace_stop{})`): on an unconfirmed start that
+    ///   running trace is at least as likely to be another caller's as
+    ///   ours, so the cleanup could tear down a foreign session. A caller
+    ///   that cannot tolerate the ambiguity resolves it out of band (for
+    ///   example via `trace_stop` after confirming on the peer that the
+    ///   running trace is its own).
     /// - A typed `{error, _}` refusal (`OperationFailed`, typically
     ///   `{error, already_tracing}`) is a definite no-start: the
     ///   running trace is another caller's, so no cleanup is attempted
     ///   and the error propagates immediately.
-    /// - Any other *reply-shape* error: the RPC round-trip completed but
-    ///   the reply term was unexpected. The remote may have started
-    ///   tracing despite the malformed reply. `trace_stop` is attempted
-    ///   defensively before the step-1 error is returned. If the cleanup
-    ///   `trace_stop` itself fails, that error is dropped and the
-    ///   original step-1 error is what the caller sees.
     ///
     /// After a successful `trace_start` there is exactly one more
     /// `trace_stop`, attempted after the sleep result. A sleep failure
-    /// (transport or `{badrpc, _}`) is returned with the stop attempt's
-    /// outcome ignored. A failed stop surfaces directly: it is itself a
+    /// (transport, `{badrpc, _}`, or a reply that is not OTP's `ok`
+    /// acknowledgement) is returned with the stop attempt's outcome
+    /// ignored. A failed stop surfaces directly: it is itself a
     /// leg, not a cleanup. The profile step runs only after the stop
     /// acknowledgement decodes, so a profile error follows a completed
     /// stop; no further stop attempt is made at that point.
@@ -388,8 +394,9 @@ impl<A: Adapter> FprofClient<A> {
     /// [`trace_start`]: FprofClient::trace_start
     // erly-no-badrpc-check: multi-leg lifecycle, not a single reply decoder.
     // Each RPC leg checks badrpc -- start/stop/profile via expect_ok, the sleep
-    // leg via is_badrpc inside the Ok(sleep_reply) arm before any term-match.
-    // The gate's first `match` is on Result<Term, _> (sleep_result), not Term.
+    // leg via is_badrpc and the `ok` acknowledgement inside the Ok(sleep_reply)
+    // arm before any term-match. The gate's first `match` is on
+    // Result<Term, _> (sleep_result), not Term.
     pub fn sample(
         &mut self,
         filename: &str,
@@ -408,17 +415,20 @@ impl<A: Adapter> FprofClient<A> {
         }
 
         // Step 1: trace start. The RPC round-trip completes before expect_ok
-        // inspects the reply. A transport error (run_rpc returning Err)
-        // means the RPC never reached the remote node, so no tracer was
-        // started; propagate immediately. A typed `{error, _}` refusal is a
-        // definite no-start (see the match below); an unexpected reply shape
-        // leaves the tracer state unknown, and trace_stop is attempted
-        // defensively before returning.
+        // inspects the reply. A transport error with sent custody means the
+        // request reached the adapter and the tracer may be running; a
+        // definite `{error, _}` refusal is a no-start (see the match below);
+        // any other reply-shape error leaves the tracer state unknown.
+        // Neither failure sends a fallback trace_stop: on an unconfirmed
+        // start the node-wide running trace is at least as likely to be
+        // another caller's as ours (see the doc above), so the error
+        // propagates with the acquisition unresolved.
         //
         // `sample` always traces in wallclock time (cpu_time = false):
         // CPU-time measurement is only reliable on a single-scheduler
         // node, which is not the ergonomic-sugar case. Callers who need
         // CPU-time timestamps use the fine-grained `trace_start(_, _, true)`.
+        // Transport error: acquisition unresolved; no blind stop.
         let start_reply = self
             .0
             .run_rpc(encode_trace_start_call(filename, procs, false))?;
@@ -432,12 +442,8 @@ impl<A: Adapter> FprofClient<A> {
             // (fprof.erl `handle_req(#trace_stop{})` switches the running
             // trace off unconditionally). Leave the server untouched.
             Err(e @ FprofClientError::OperationFailed { .. }) => return Err(e),
-            // Reply shape unknown -- tracing may have started; attempt
-            // trace_stop defensively before returning the original error.
-            Err(e) => {
-                let _ = self.0.run_rpc(encode_trace_stop_call());
-                return Err(e);
-            }
+            // Reply shape unknown: acquisition unresolved; no blind stop.
+            Err(e) => return Err(e),
         }
 
         // Step 2: sleep remotely for the measurement window. The sleep leg
@@ -473,6 +479,16 @@ impl<A: Adapter> FprofClient<A> {
             return Err(FprofClientError::BadRpc {
                 call: "timer:sleep/1",
                 reason: Box::new(reason),
+            });
+        }
+        // OTP `timer:sleep/1` returns the atom `ok` when the window
+        // elapses (`timer.erl` `sleep/1`); any other delivered reply is
+        // not a window acknowledgement.
+        if !matches!(&sleep_reply, Term::Atom(a) if a.as_str() == "ok") {
+            let _ = stop_result; // stop was attempted; ignore its outcome
+            return Err(FprofClientError::UnexpectedReply {
+                call: "timer:sleep/1",
+                term: Box::new(sleep_reply),
             });
         }
         // Sleep succeeded; surface stop errors.

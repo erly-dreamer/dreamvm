@@ -80,12 +80,26 @@
 //!
 //! ## Runtime stance
 //!
-//! Tokio. The client drives a per-peer background task. All public
-//! async methods are cancellation-safe: dropping the future leaves the
-//! client state consistent, though a cancellation mid-call may leave
-//! the peer-side fprof with an in-flight request that will eventually
-//! time out. The default per-call timeout is 30s to cover the profile
-//! step, which reads potentially large trace files on the remote node.
+//! Tokio. The client drives a per-peer background task. Dropping any
+//! in-flight future leaves the client state consistent. The per-call
+//! timeout bounds only the local reply wait after the driver admitted
+//! the request: OTP fprof does not time out an active trace on its own
+//! (`fprof.erl:1644`), so an unconfirmed start that reached the peer
+//! can remain active until stopped out of band. `sample` has a
+//! two-part cancellation contract: dropped before its start request is
+//! acknowledged, it issues no fallback `fprof:trace(stop)`, leaving the
+//! unresolved start untouched rather than blindly stopping a node-wide
+//! tracer that could belong to another caller; each *acknowledged*
+//! sample gets one best-effort node-wide `fprof:trace(stop)` attempt
+//! (a runtime-owned cleanup task when dropped before the stop leg, or
+//! the already-started attempt finishing without a duplicate stop when
+//! dropped during or after the stop leg), and `close()` awaits any
+//! still-running stop task before shutting the driver down. Because
+//! that cleanup targets the node-wide tracer, a caller about to start a
+//! replacement trace should coordinate with the abandoned window. See
+//! `sample`'s cancel-safety section for the precise guarantees. The
+//! default per-call timeout is 30s to cover the profile step, which
+//! reads potentially large trace files on the remote node.
 mod client;
 mod error;
 

@@ -350,21 +350,27 @@ fn sample_stop_failure_returns_error_without_sending_profile() {
     );
 }
 
-/// When `trace_start` returns a malformed reply (step 1 reply decode fails),
-/// `trace_stop` is still attempted before the error is returned.
+/// When `trace_start` returns a malformed reply (step 1 reply decode
+/// fails), the acquisition is unresolved: `sample` propagates the error
+/// and sends no fallback `trace_stop`.
 ///
-/// This guards the leak path where the tracer may be running on the remote
-/// node even when the reply shape is unexpected. The cleanup attempt is
-/// best-effort; the original step-1 error is what the caller sees.
+/// fprof has one node-wide tracer and `fprof:trace(stop)` switches the
+/// running trace off unconditionally (`fprof.erl`
+/// `handle_req(#trace_stop{})`). On an unconfirmed start the running
+/// trace is at least as likely to be another caller's as ours, so a
+/// fallback stop could tear down a foreign session. The caller resolves
+/// the ambiguity out of band instead.
 #[test]
-fn sample_step1_decode_failure_still_attempts_trace_stop() {
+fn sample_step1_decode_failure_sends_no_fallback_stop() {
     // trace_start returns a non-ok atom -> expect_ok rejects it.
-    // trace_stop is the cleanup attempt and returns ok.
     let replies = vec![
         atom_term("bad_start"), // trace_start reply -> UnexpectedReply
-        atom_term("ok"),        // trace_stop cleanup attempt -> ok
     ];
     let (mut live, sent) = build_live(replies);
+    // The zero timeout keeps a regression (a fallback stop running against
+    // the unconfirmed acquisition) failing near-instantly instead of
+    // waiting out the default 30s fprof budget.
+    live.set_rpc_timeout(Duration::ZERO);
     let result = live.sample(
         "test.trace",
         &FprofProcs::CallerSpawned,
@@ -375,17 +381,16 @@ fn sample_step1_decode_failure_still_attempts_trace_stop() {
         matches!(result, Err(FprofClientError::UnexpectedReply { call, .. }) if call == "fprof:trace/1 start"),
         "expected UnexpectedReply for trace_start, got {result:?}"
     );
-    // Two envelopes: trace_start + cleanup trace_stop. No sleep, no profile.
-    assert_eq!(
-        sent.lock().unwrap().len(),
-        2,
-        "expected 2 envelopes: trace_start + cleanup trace_stop"
-    );
+    // One envelope: trace_start only. A second envelope here would mean
+    // a fallback stop ran against an unconfirmed acquisition.
     let messages = sent.lock().unwrap();
-    let (m1, f1, a1) = extract_call(&messages[1]);
-    assert_eq!(m1, "fprof");
-    assert_eq!(f1, "trace", "second envelope must be trace_stop cleanup");
-    assert_eq!(a1, &proper_list(vec![atom_term("stop")]));
+    assert_eq!(
+        messages.len(),
+        1,
+        "an unconfirmed start must not send a fallback trace_stop"
+    );
+    let (m0, f0, _a0) = extract_call(&messages[0]);
+    assert_eq!((m0, f0), ("fprof", "trace"));
 }
 
 /// When the sleep RPC fails (channel closes mid-window), `sample`
@@ -442,6 +447,52 @@ fn sample_sleep_failure_does_not_reach_profile_step() {
     let (m1, f1, _a1) = extract_call(&messages[1]);
     assert_eq!(m1, "timer");
     assert_eq!(f1, "sleep");
+}
+
+/// When the start request is sent and its reply times out, the
+/// acquisition is unresolved: the remote may or may not have started
+/// tracing, and `sample` must not send a fallback `trace_stop` that
+/// could stop another caller's trace. It propagates the timeout.
+///
+/// Uses a zero-duration RPC timeout so the drive loop returns
+/// `RpcTimeout` immediately after send (without actually waiting),
+/// keeping the test near-instant.
+#[test]
+fn sample_start_rpc_timeout_sends_no_fallback_stop() {
+    // Empty reply queue: no reply ever arrives.
+    let (adapter, sent) = MockAdapter::new(vec![]);
+    let mut live = FprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    live.set_rpc_timeout(Duration::ZERO);
+
+    let result = live.sample(
+        "test.trace",
+        &FprofProcs::CallerSpawned,
+        Duration::from_millis(1),
+    );
+
+    // The timeout from the start step must propagate to the caller.
+    assert!(
+        matches!(
+            result,
+            Err(FprofClientError::RpcTimeout {
+                call: "fprof:trace/1 start"
+            })
+        ),
+        "expected RpcTimeout for fprof:trace/1 start, got {result:?}"
+    );
+
+    // One send attempt: fprof:trace start. A second send here would mean
+    // a fallback stop ran against an unconfirmed acquisition.
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        1,
+        "an unconfirmed start must not send a fallback trace_stop, got {}",
+        messages.len()
+    );
+
+    let (m0, f0, _a0) = extract_call(&messages[0]);
+    assert_eq!((m0, f0), ("fprof", "trace"));
 }
 
 /// A MockAdapter that never delivers a reply combined with a past deadline
