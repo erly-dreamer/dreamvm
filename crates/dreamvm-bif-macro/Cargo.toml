@@ -18,9 +18,11 @@ proc-macro-crate = { workspace = true }
 
 [dev-dependencies]
 trybuild = { workspace = true }
-dreamvm-core-bif = { workspace = true }
+# Renamed on purpose: the consumer fixtures compile against the resolved
+# local dependency names exactly as a renamed downstream consumer would.
+bif_runtime = { package = "dreamvm-core-bif", version = "0.1.0-dev", path = "../dreamvm-core-bif" }
 dreamvm-core-word = { workspace = true }
-inventory = { workspace = true }
+inv = { package = "inventory", version = "0.3" }
 
 [lints]
 workspace = true

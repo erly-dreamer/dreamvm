@@ -1,6 +1,11 @@
-//! Compile direct v2 `CoreBifRegistration` callbacks via `dreamvm-core-bif`.
+//! Compile direct v2 `CoreBifRegistration` callbacks via `bif_runtime`.
+//!
+//! The dev-dependencies this fixture sees are renamed (`bif_runtime`,
+//! `inv`), and one module constant lives under a local `inventory` module,
+//! so the expansion must resolve its runtime paths to the local dependency
+//! names while leaving authored paths like `crate::inventory::MOD` alone.
 use dreamvm_bif_macro::{bif, bif_module};
-use dreamvm_core_bif::{BifCtx, BifDeclaration, BifRet, BifVal, CoreBifEnv, CoreBifFn};
+use bif_runtime::{BifCtx, BifDeclaration, BifRet, BifVal, CoreBifEnv, CoreBifFn};
 
 bif_module!("default_mod");
 
@@ -9,6 +14,16 @@ fn stmt_default<'call>(ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRe
     ctx.charge_bytes(256);
     ctx.charge_items(32);
     ctx.charge_work(1);
+    BifRet::ok(args[0])
+}
+
+// An authored module named like a runtime crate: the macro must not touch it.
+mod inventory {
+    pub const MOD: &str = "inv_mod";
+}
+
+#[bif(module = crate::inventory::MOD, name = "inv_default", arity = 1)]
+fn inv_default<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
 }
 
@@ -38,11 +53,13 @@ fn v2_self<'ctx, 'call, 'vm>(
 
 fn main() {
     let _: CoreBifFn = stmt_default_shim;
+    let _: CoreBifFn = inv_default_shim;
     let _: CoreBifFn = grouped_id_shim;
     let _: CoreBifFn = v2_id_shim;
     let _: CoreBifFn = v2_self_shim;
     let _: BifDeclaration = V2_ID_BIF;
     assert_eq!(STMT_DEFAULT_MODULE, "default_mod");
+    assert_eq!(INV_DEFAULT_MODULE, inventory::MOD);
     assert_eq!(GROUPED_ID_MODULE, "grouped_mod");
     assert_eq!(V2_ID_ARITY, 1);
     assert_eq!(V2_SELF_ARITY, 0);

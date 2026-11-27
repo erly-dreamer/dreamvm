@@ -19,16 +19,17 @@
 //! }
 //! ```
 //!
-//! The runtime owns reduction accounting and panic isolation. Application
-//! crates that depend only on `dreamvm` or `rustler` have generated
-//! runtime crate paths rewritten through the facade's `__private` module,
-//! including when Cargo renames that dependency; crates with a direct
-//! `dreamvm-core-bif` dependency get generated paths resolved to each
-//! dependency's local name. Authored callback tokens are emitted unchanged.
+//! The runtime owns reduction accounting and panic isolation. Generated code
+//! interpolates runtime paths resolved from the consumer's dependency graph at
+//! expansion time: a direct `dreamvm-core-bif` dependency (including a Cargo
+//! rename of it) supplies the component paths, while a consumer depending only
+//! on the `dreamvm`, `dreamvm-native`, or `rustler` facade routes them through
+//! the facade's `__private` module. Authored callback tokens are emitted
+//! unchanged — the macro never scans or rewrites them.
 
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
-use proc_macro2::{Group, Span, TokenStream as TokenStream2, TokenTree};
+use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
@@ -67,20 +68,11 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attr2 = TokenStream2::from(attr);
     let user_fn = parse_macro_input!(item as ItemFn);
 
-    match expand_and_rewrite(attr2, user_fn) {
+    let paths = resolved_runtime_paths();
+    match expand_bif(attr2, user_fn, &paths) {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
-}
-
-/// Expand one `#[bif]` and rewrite the runtime paths of the generated half
-/// through the consumer's actual dependencies. The authored callback keeps the
-/// tokens its author wrote.
-fn expand_and_rewrite(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
-    let (authored, generated) = expand_bif(attr, user_fn)?;
-    let mut out = authored;
-    out.extend(rewrite_for_sdk_facade(generated));
-    Ok(out)
 }
 
 /// Bind a BEAM `module` (and optionally a `capability` tag) once for a
@@ -143,113 +135,62 @@ pub fn bif_module(item: TokenStream) -> TokenStream {
     parsed.expand().into()
 }
 
-/// Route generated runtime paths through the consumer's actual dependencies.
-///
-/// A crate that depends only on the `dreamvm`, `dreamvm-native`, or `rustler`
-/// facade gets its generated component paths rewritten through the facade's
-/// `__private` module, including when Cargo renames that dependency. A crate
-/// with a direct `dreamvm-core-bif` dependency keeps absolute paths, resolved
-/// to each dependency's local name so renames there stay resolvable too.
-fn rewrite_for_sdk_facade(stream: TokenStream2) -> TokenStream2 {
-    match crate_name("dreamvm-core-bif") {
-        Ok(FoundCrate::Name(_)) => {
-            return rewrite_runtime_paths(stream, &direct_runtime_resolver());
+/// The absolute runtime paths generated code references, resolved through the
+/// consumer's actual dependencies once per expansion. Generated quotes
+/// interpolate these directly, so authored callback tokens are never scanned
+/// or rewritten.
+#[derive(Clone)]
+struct RuntimePaths {
+    bif: TokenStream2,
+    nif: TokenStream2,
+    inventory: TokenStream2,
+}
+
+/// Resolves one direct dependency to its local name, falling back to the
+/// canonical crate path when the package is not a dependency. Expanding
+/// inside that crate itself also keeps the canonical path: a crate's own name
+/// resolves through the extern prelude.
+fn resolved_crate_path(package: &str, canonical: &str) -> TokenStream2 {
+    match crate_name(package) {
+        Ok(FoundCrate::Name(name)) => {
+            let ident = Ident::new(&name, Span::call_site());
+            quote!(::#ident)
         }
-        Ok(FoundCrate::Itself) => return stream,
-        Err(_) => {}
+        _ => {
+            let ident = Ident::new(canonical, Span::call_site());
+            quote!(::#ident)
+        }
+    }
+}
+
+fn resolved_runtime_paths() -> RuntimePaths {
+    // A direct `dreamvm-core-bif` dependency (possibly renamed) resolves
+    // every runtime path to its own dependency's local name.
+    if crate_name("dreamvm-core-bif").is_ok() {
+        return RuntimePaths {
+            bif: resolved_crate_path("dreamvm-core-bif", "dreamvm_core_bif"),
+            nif: resolved_crate_path("dreamvm-nif", "dreamvm_nif"),
+            inventory: resolved_crate_path("inventory", "inventory"),
+        };
     }
 
+    // Facade-only consumers route every runtime path through the facade's
+    // `__private` module, including when Cargo renames that dependency.
     for facade_pkg in ["dreamvm", "dreamvm-native", "rustler"] {
-        match crate_name(facade_pkg) {
-            Ok(FoundCrate::Name(name)) => {
-                let facade = Ident::new(&name, Span::call_site());
-                return rewrite_runtime_paths(stream, &facade_runtime_resolver(&facade));
-            }
-            Ok(FoundCrate::Itself) => return stream,
-            Err(_) => continue,
+        if let Ok(FoundCrate::Name(name)) = crate_name(facade_pkg) {
+            let facade = Ident::new(&name, Span::call_site());
+            return RuntimePaths {
+                bif: quote!(::#facade::__private::core_bif),
+                nif: quote!(::#facade::__private::nif),
+                inventory: quote!(::#facade::__private::inventory),
+            };
         }
     }
 
-    stream
-}
-
-/// Maps a canonical runtime crate name to its `::facade::__private::alias` path.
-fn facade_runtime_resolver(facade: &Ident) -> impl Fn(&str) -> Option<TokenStream2> + '_ {
-    move |canonical| {
-        facade_alias(canonical).map(|alias| {
-            let alias = Ident::new(alias, Span::call_site());
-            quote! { ::#facade::__private::#alias }
-        })
-    }
-}
-
-/// Maps a canonical runtime crate name to the consumer's resolved local
-/// dependency name (left unchanged when that crate is not a direct
-/// dependency).
-fn direct_runtime_resolver() -> impl Fn(&str) -> Option<TokenStream2> {
-    |canonical| {
-        let package = canonical.replace('_', "-");
-        match crate_name(&package) {
-            Ok(FoundCrate::Name(name)) => {
-                let ident = Ident::new(&name, Span::call_site());
-                Some(quote!(::#ident))
-            }
-            _ => None,
-        }
-    }
-}
-
-fn rewrite_runtime_paths(
-    stream: TokenStream2,
-    resolve: &impl Fn(&str) -> Option<TokenStream2>,
-) -> TokenStream2 {
-    let tokens: Vec<TokenTree> = stream.into_iter().collect();
-    let mut rewritten = TokenStream2::new();
-    let mut index = 0;
-
-    while index < tokens.len() {
-        if let Some(TokenTree::Ident(name)) = tokens.get(index + 2)
-            && is_colon(tokens.get(index))
-            && is_colon(tokens.get(index + 1))
-            && let Some(replacement) = resolve(&name.to_string())
-        {
-            rewritten.extend(replacement);
-            index += 3;
-            continue;
-        }
-
-        match &tokens[index] {
-            TokenTree::Group(group) => {
-                let mut replacement = Group::new(
-                    group.delimiter(),
-                    rewrite_runtime_paths(group.stream(), resolve),
-                );
-                replacement.set_span(group.span());
-                rewritten.extend([TokenTree::Group(replacement)]);
-            }
-            token => rewritten.extend([token.clone()]),
-        }
-        index += 1;
-    }
-
-    rewritten
-}
-
-fn is_colon(token: Option<&TokenTree>) -> bool {
-    matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == ':')
-}
-
-fn facade_alias(crate_name: &str) -> Option<&'static str> {
-    match crate_name {
-        "dreamvm_core_bif" => Some("core_bif"),
-        "dreamvm_core_heap" => Some("core_heap"),
-        "dreamvm_core_word" => Some("core_word"),
-        "dreamvm_nif" => Some("nif"),
-        "dreamvm_resources" => Some("resources"),
-        "erly_symbols" => Some("symbols"),
-        "inventory" => Some("inventory"),
-        "tokio" => Some("tokio"),
-        _ => None,
+    RuntimePaths {
+        bif: quote!(::dreamvm_core_bif),
+        nif: quote!(::dreamvm_nif),
+        inventory: quote!(::inventory),
     }
 }
 
@@ -605,7 +546,11 @@ enum CallbackShape {
     },
 }
 
-fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<(TokenStream2, TokenStream2)> {
+fn expand_bif(
+    attr: TokenStream2,
+    user_fn: ItemFn,
+    paths: &RuntimePaths,
+) -> syn::Result<TokenStream2> {
     if let Some(unsafety) = &user_fn.sig.unsafety {
         return Err(syn::Error::new_spanned(
             unsafety,
@@ -614,6 +559,15 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<(TokenStream2,
              blocks inside the body instead",
         ));
     }
+    if let Some(variadic) = &user_fn.sig.variadic {
+        return Err(syn::Error::new_spanned(
+            variadic,
+            "#[bif] callbacks cannot be variadic: the BEAM argument count is fixed \
+             by `arity` and arrives as one `&[BifVal]` slice",
+        ));
+    }
+    let bif = &paths.bif;
+    let inventory = &paths.inventory;
     let args = parse_bif_args(attr)?;
     let shape = if args.typed {
         classify_typed_callback(&user_fn, args.schedule)?
@@ -673,8 +627,10 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<(TokenStream2,
     let shim_name = format_ident!("{}_shim", orig_name);
     let inner_fn = build_inner_fn(&user_fn, &inner_name);
     let shim_fn = match shape {
-        CallbackShape::V2Stateless => build_v2_stateless_shim_fn(&shim_name, &inner_name, arity),
-        CallbackShape::V2Env => build_v2_env_shim_fn(&shim_name, &inner_name, arity),
+        CallbackShape::V2Stateless => {
+            build_v2_stateless_shim_fn(&shim_name, &inner_name, arity, paths)
+        }
+        CallbackShape::V2Env => build_v2_env_shim_fn(&shim_name, &inner_name, arity, paths),
         CallbackShape::Typed { leading_ctx, .. } => build_typed_shim_fn(
             &user_fn,
             &shim_name,
@@ -682,6 +638,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<(TokenStream2,
             arity,
             leading_ctx,
             args.schedule,
+            paths,
         ),
     };
 
@@ -707,8 +664,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<(TokenStream2,
         /// Typed BIF declaration used by native-wrapper interception checks
         /// (generated by `#[bif]`).
         #[doc(hidden)]
-        pub const #bif_const: ::dreamvm_core_bif::BifDeclaration =
-            ::dreamvm_core_bif::BifDeclaration {
+        pub const #bif_const: #bif :: BifDeclaration =
+            #bif :: BifDeclaration {
                 module: #module_str,
                 function: #bif_name_str,
                 arity: #arity_val,
@@ -717,8 +674,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<(TokenStream2,
     };
 
     let declaration_submit = quote! {
-        ::inventory::submit! {
-            ::dreamvm_core_bif::BifDeclaration {
+        #inventory :: submit! {
+            #bif :: BifDeclaration {
                 module: #module_str,
                 function: #bif_name_str,
                 arity: #arity_val,
@@ -735,8 +692,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<(TokenStream2,
     let wants_process_lit =
         args.wants_process || (args.typed && args.schedule != TypedSchedule::Normal);
     let inventory_submit = quote! {
-        ::inventory::submit! {
-            ::dreamvm_core_bif::CoreBifRegistration {
+        #inventory :: submit! {
+            #bif :: CoreBifRegistration {
                 module: #module_str,
                 function: #bif_name_str,
                 arity: #arity_val,
@@ -759,53 +716,47 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<(TokenStream2,
         };
     };
 
-    let generated = quote! {
+    Ok(quote! {
+        #inner_fn
         #shim_fn
         #metadata
         #declaration_submit
         #inventory_submit
         #dev_reload_marker
-    };
-    Ok((inner_fn, generated))
+    })
 }
 
 fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
+    let mut sig = user_fn.sig.clone();
+    sig.ident = inner_name.clone();
     let vis = &user_fn.vis;
     let attrs = &user_fn.attrs;
-    let inputs = &user_fn.sig.inputs;
-    let generics = &user_fn.sig.generics;
-    // `Generics::to_tokens` prints only the parameter list, so the authored
-    // where clause must be interpolated separately to survive the rename.
-    let where_clause = &user_fn.sig.generics.where_clause;
-    let ret = &user_fn.sig.output;
-    let constness = &user_fn.sig.constness;
-    let abi = &user_fn.sig.abi;
-    let asyncness = &user_fn.sig.asyncness;
-    let variadic = user_fn.sig.variadic.as_ref().map(|variadic| {
-        if inputs.is_empty() {
-            quote!(#variadic)
-        } else {
-            quote!(, #variadic)
-        }
-    });
     let block = &user_fn.block;
 
+    // Printing the whole `syn::Signature` keeps every authored qualifier
+    // (constness, ABI, asyncness, where clause) intact across the rename.
     quote! {
         #(#attrs)*
         #[doc(hidden)]
-        #vis #constness #asyncness #abi fn #inner_name #generics (#inputs #variadic) #ret #where_clause
+        #vis #sig
         #block
     }
 }
 
-fn build_v2_stateless_shim_fn(shim_name: &Ident, inner_name: &Ident, arity: u32) -> TokenStream2 {
+fn build_v2_stateless_shim_fn(
+    shim_name: &Ident,
+    inner_name: &Ident,
+    arity: u32,
+    paths: &RuntimePaths,
+) -> TokenStream2 {
+    let bif = &paths.bif;
     quote! {
         /// Direct v2 stateless-BIF shim generated by `#[bif]`.
         #[doc(hidden)]
         pub fn #shim_name<'ctx, 'call, 'vm>(
-            env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
-            args: &[::dreamvm_core_bif::BifVal<'call>],
-        ) -> ::dreamvm_core_bif::BifRet<'call> {
+            env: &mut #bif :: CoreBifEnv<'ctx, 'call, 'vm>,
+            args: &[#bif :: BifVal<'call>],
+        ) -> #bif :: BifRet<'call> {
             debug_assert_eq!(
                 args.len(),
                 #arity as usize,
@@ -817,14 +768,20 @@ fn build_v2_stateless_shim_fn(shim_name: &Ident, inner_name: &Ident, arity: u32)
     }
 }
 
-fn build_v2_env_shim_fn(shim_name: &Ident, inner_name: &Ident, arity: u32) -> TokenStream2 {
+fn build_v2_env_shim_fn(
+    shim_name: &Ident,
+    inner_name: &Ident,
+    arity: u32,
+    paths: &RuntimePaths,
+) -> TokenStream2 {
+    let bif = &paths.bif;
     quote! {
         /// Direct v2 `CoreBifEnv` shim generated by `#[bif]`.
         #[doc(hidden)]
         pub fn #shim_name<'ctx, 'call, 'vm>(
-            env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
-            args: &[::dreamvm_core_bif::BifVal<'call>],
-        ) -> ::dreamvm_core_bif::BifRet<'call> {
+            env: &mut #bif :: CoreBifEnv<'ctx, 'call, 'vm>,
+            args: &[#bif :: BifVal<'call>],
+        ) -> #bif :: BifRet<'call> {
             debug_assert_eq!(
                 args.len(),
                 #arity as usize,
@@ -945,7 +902,10 @@ fn build_typed_shim_fn(
     arity: u32,
     leading_ctx: Option<TypedLeadingCtx>,
     schedule: TypedSchedule,
+    paths: &RuntimePaths,
 ) -> TokenStream2 {
+    let bif = &paths.bif;
+    let nif = &paths.nif;
     let arity_usize = arity as usize;
     let skip_first = usize::from(leading_ctx.is_some());
     let beam_params: Vec<&syn::PatType> = user_fn
@@ -961,8 +921,8 @@ fn build_typed_shim_fn(
 
     if schedule != TypedSchedule::Normal {
         let sched_variant = match schedule {
-            TypedSchedule::DirtyCpu => quote!(::dreamvm_nif::typed_bif::TypedDirtySchedule::Cpu),
-            TypedSchedule::DirtyIo => quote!(::dreamvm_nif::typed_bif::TypedDirtySchedule::Io),
+            TypedSchedule::DirtyCpu => quote!(#nif :: typed_bif::TypedDirtySchedule::Cpu),
+            TypedSchedule::DirtyIo => quote!(#nif :: typed_bif::TypedDirtySchedule::Io),
             TypedSchedule::Normal => unreachable!(),
         };
         let mut decodes = Vec::with_capacity(beam_params.len());
@@ -971,14 +931,14 @@ fn build_typed_shim_fn(
             let ident = format_ident!("__arg_{idx}");
             let ty = &param.ty;
             decodes.push(quote! {
-                let #ident: #ty = match ::dreamvm_nif::typed_bif::decode_dirty_slab_arg::<#ty>(
+                let #ident: #ty = match #nif :: typed_bif::decode_dirty_slab_arg::<#ty>(
                     &__slabs[#idx],
                     __atoms,
                     __resources,
                 ) {
                     ::core::result::Result::Ok(__v) => __v,
                     ::core::result::Result::Err(__e) => {
-                        return ::dreamvm_nif::typed_bif::DirtyTypedOutcome::Err(__e);
+                        return #nif :: typed_bif::DirtyTypedOutcome::Err(__e);
                     }
                 };
             });
@@ -988,26 +948,26 @@ fn build_typed_shim_fn(
             /// Dirty `SPACE_DETACHED` typed-BIF shim generated by `#[bif(typed)]`.
             #[doc(hidden)]
             pub fn #shim_name<'ctx, 'call, 'vm>(
-                __env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
-                __args: &[::dreamvm_core_bif::BifVal<'call>],
-            ) -> ::dreamvm_core_bif::BifRet<'call> {
+                __env: &mut #bif :: CoreBifEnv<'ctx, 'call, 'vm>,
+                __args: &[#bif :: BifVal<'call>],
+            ) -> #bif :: BifRet<'call> {
                 static __CALLSITE_ID: ::std::sync::OnceLock<u64> = ::std::sync::OnceLock::new();
                 let __cid = *__CALLSITE_ID.get_or_init(|| {
-                    ::dreamvm_nif::typed_bif::register_dirty_callsite(
+                    #nif :: typed_bif::register_dirty_callsite(
                         #sched_variant,
                         #arity_usize,
                         |__slabs, __atoms, __resources| {
-                            use ::dreamvm_nif::typed_bif::{
+                            use #nif :: typed_bif::{
                                 TypedDirtyEncodeReturn as _, TypedDirtySpecialReturn as _,
                             };
                             #(#decodes)*
                             let __out = #inner_name(#(#call_args),*);
-                            let __wrap = ::dreamvm_nif::typed_bif::TypedBifOut::new(__out);
+                            let __wrap = #nif :: typed_bif::TypedBifOut::new(__out);
                             (&__wrap).lower_dirty_outcome(__atoms, __resources)
                         },
                     )
                 });
-                ::dreamvm_nif::typed_bif::run_typed_dirty_bif(__env, __args, __cid)
+                #nif :: typed_bif::run_typed_dirty_bif(__env, __args, __cid)
             }
         };
     }
@@ -1018,12 +978,12 @@ fn build_typed_shim_fn(
         let ident = format_ident!("__arg_{idx}");
         let ty = elide_anonymous_ref_lifetimes(&param.ty);
         decodes.push(quote! {
-            let #ident: #ty = match ::dreamvm_nif::typed_bif::decode_typed_bif_arg(
+            let #ident: #ty = match #nif :: typed_bif::decode_typed_bif_arg(
                 &__dec,
                 __args[#idx],
             ) {
                 ::core::result::Result::Ok(__v) => __v,
-                ::core::result::Result::Err(__e) => return ::dreamvm_core_bif::BifRet::err(__e),
+                ::core::result::Result::Err(__e) => return #bif :: BifRet::err(__e),
             };
         });
         call_args.push(ident);
@@ -1037,11 +997,11 @@ fn build_typed_shim_fn(
                 }
             } else {
                 quote! {
-                    let __scratch = ::dreamvm_nif::core_codec::TurnByteScratch::new();
-                    let __node_ctx = ::dreamvm_nif::typed_bif::TypedBifNodeCtx::from_atoms(__env.atoms);
+                    let __scratch = #nif :: core_codec::TurnByteScratch::new();
+                    let __node_ctx = #nif :: typed_bif::TypedBifNodeCtx::from_atoms(__env.atoms);
                     let __out = {
                         let __read = __env.turn_read();
-                        let __dec = ::dreamvm_nif::typed_bif::make_typed_bif_decoder(
+                        let __dec = #nif :: typed_bif::make_typed_bif_decoder(
                             &__read,
                             __env.atoms,
                             __env.resources,
@@ -1065,11 +1025,11 @@ fn build_typed_shim_fn(
                 }
             } else {
                 quote! {
-                    let __scratch = ::dreamvm_nif::core_codec::TurnByteScratch::new();
-                    let __node_ctx = ::dreamvm_nif::typed_bif::TypedBifNodeCtx::from_atoms(__env.atoms);
+                    let __scratch = #nif :: core_codec::TurnByteScratch::new();
+                    let __node_ctx = #nif :: typed_bif::TypedBifNodeCtx::from_atoms(__env.atoms);
                     let (#(#call_args,)*) = {
                         let __read = __env.turn_read();
-                        let __dec = ::dreamvm_nif::typed_bif::make_typed_bif_decoder(
+                        let __dec = #nif :: typed_bif::make_typed_bif_decoder(
                             &__read,
                             __env.atoms,
                             __env.resources,
@@ -1089,17 +1049,17 @@ fn build_typed_shim_fn(
         /// Direct zero-alloc typed-BIF shim generated by `#[bif(typed)]`.
         #[doc(hidden)]
         pub fn #shim_name<'ctx, 'call, 'vm>(
-            __env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
-            __args: &[::dreamvm_core_bif::BifVal<'call>],
-        ) -> ::dreamvm_core_bif::BifRet<'call> {
-            use ::dreamvm_nif::typed_bif::{
+            __env: &mut #bif :: CoreBifEnv<'ctx, 'call, 'vm>,
+            __args: &[#bif :: BifVal<'call>],
+        ) -> #bif :: BifRet<'call> {
+            use #nif :: typed_bif::{
                 TypedBifEncodeReturn as _, TypedBifSpecialReturn as _,
             };
             if __args.len() != #arity_usize {
-                return ::dreamvm_core_bif::BifRet::err(::dreamvm_core_bif::BifErr::BadArity);
+                return #bif :: BifRet::err(#bif :: BifErr::BadArity);
             }
             #body
-            let __wrap = ::dreamvm_nif::typed_bif::TypedBifOut::new(__out);
+            let __wrap = #nif :: typed_bif::TypedBifOut::new(__out);
             (&__wrap).lower_typed_bif_ret(__env)
         }
     }
@@ -1217,84 +1177,62 @@ fn type_path_ends_with(ty: &Type, expected: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn expand_with(attr: TokenStream2, item: ItemFn, paths: &RuntimePaths) -> String {
+        expand_bif(attr, item, paths)
+            .expect("v2 test declaration expands")
+            .to_string()
+    }
+
     fn expand(attr: TokenStream2, item: ItemFn) -> String {
-        let (authored, generated) = expand_bif(attr, item).expect("v2 test declaration expands");
-        let mut out = authored;
-        out.extend(generated);
-        out.to_string()
+        expand_with(attr, item, &resolved_runtime_paths())
+    }
+
+    fn synthetic_paths(bif: &str) -> RuntimePaths {
+        let bif: TokenStream2 = bif.parse().expect("synthetic path parses");
+        RuntimePaths {
+            bif,
+            nif: quote!(::kit_nif),
+            inventory: quote!(::kit_inventory),
+        }
     }
 
     #[test]
-    fn rewrites_component_paths_recursively_through_a_renamed_facade() {
-        let input = quote! {
-            fn generated<'ctx, 'call, 'vm>(
-                env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
-                args: &[::dreamvm_core_bif::BifVal<'call>],
-            ) -> ::dreamvm_core_bif::BifRet<'call> {
-                let _ = (
-                    env,
-                    args,
-                    ::tokio::runtime::Handle::current(),
-                    ::std::time::Duration::ZERO,
-                );
-                ::inventory::submit! { ::dreamvm_core_bif::BifDeclaration }
-                ::inventory::submit! { ::dreamvm_core_bif::CoreBifRegistration }
-            }
-        };
-
-        let facade = Ident::new("sdk", Span::call_site());
-        let output = rewrite_runtime_paths(input, &facade_runtime_resolver(&facade)).to_string();
-
-        assert!(output.contains(":: sdk :: __private :: core_bif :: CoreBifEnv"));
-        assert!(output.contains(":: sdk :: __private :: core_bif :: BifVal"));
-        assert!(output.contains(":: sdk :: __private :: core_bif :: BifRet"));
-        assert!(output.contains(":: sdk :: __private :: tokio :: runtime"));
-        assert!(output.contains(":: sdk :: __private :: inventory :: submit"));
-        assert!(output.contains(":: sdk :: __private :: core_bif :: BifDeclaration"));
-        assert!(output.contains(":: sdk :: __private :: core_bif :: CoreBifRegistration"));
-        assert!(output.contains(":: std :: time :: Duration"));
-    }
-
-    #[test]
-    fn direct_dependency_rewrites_use_resolved_local_names() {
-        let input = quote! {
-            fn generated<'ctx, 'call, 'vm>(
-                env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
-            ) -> ::dreamvm_core_bif::BifRet<'call> {
-                ::inventory::submit! { ::dreamvm_core_bif::CoreBifRegistration }
-                ::std::time::Duration::ZERO
-            }
-        };
-        let resolve = |canonical: &str| {
-            (canonical == "dreamvm_core_bif").then(|| {
-                let ident = Ident::new("bif_kit", Span::call_site());
-                quote!(::#ident)
-            })
-        };
-
-        let output = rewrite_runtime_paths(input, &resolve).to_string();
-
+    fn generated_quotes_interpolate_resolved_runtime_paths() {
+        let output = expand_with(
+            quote! { module = "erlang", arity = 1 },
+            syn::parse_quote! {
+                fn probe<'call>(
+                    _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
+                    args: &[::dreamvm_core_bif::BifVal<'call>],
+                ) -> ::dreamvm_core_bif::BifRet<'call> {
+                    ::dreamvm_core_bif::BifRet::ok(args[0])
+                }
+            },
+            &synthetic_paths("::bif_kit"),
+        );
         assert!(output.contains(":: bif_kit :: CoreBifEnv"), "got: {output}");
+        assert!(output.contains(":: bif_kit :: CoreBifRegistration"), "got: {output}");
+        assert!(output.contains(":: bif_kit :: BifDeclaration"), "got: {output}");
         assert!(
-            output.contains(":: bif_kit :: CoreBifRegistration"),
+            output.contains(":: kit_inventory :: submit"),
             "got: {output}"
         );
-        assert!(!output.contains("dreamvm_core_bif"), "got: {output}");
         assert!(
-            output.contains(":: std :: time :: Duration"),
-            "got: {output}"
+            !output.contains(":: dreamvm_core_bif :: CoreBifRegistration")
+                && !output.contains("PROBE_BIF : :: dreamvm_core_bif"),
+            "generated references must use the resolved path: {output}"
         );
-
-        // This crate's own dev-dependency graph resolves the direct runtime
-        // dependency, so the real resolver maps its canonical name.
-        let resolved = direct_runtime_resolver()("dreamvm_core_bif")
-            .expect("the direct runtime dependency resolves");
-        assert_eq!(resolved.to_string(), ":: dreamvm_core_bif");
+        // Authored callback tokens survive verbatim: the emitted inner fn
+        // keeps a path the post-hoc rewriters used to redirect.
+        assert!(
+            output.contains(":: dreamvm_core_bif :: BifCtx"),
+            "authored signature untouched: {output}"
+        );
     }
 
     #[test]
-    fn facade_rewrite_leaves_authored_callback_tokens_untouched() {
-        let (authored, generated) = expand_bif(
+    fn authored_callback_tokens_are_never_scanned() {
+        let output = expand(
             quote! { module = "erlang", arity = 1 },
             syn::parse_quote! {
                 fn probe<'call>(
@@ -1306,31 +1244,32 @@ mod tests {
                     ::dreamvm_core_bif::BifRet::ok(args[0])
                 }
             },
-        )
-        .expect("expands");
+        );
+        assert!(
+            output.contains(":: tokio :: runtime :: Handle"),
+            "authored body must survive verbatim: {output}"
+        );
+        assert!(
+            output.contains("crate :: inventory :: lint_scanner"),
+            "authored body must survive verbatim: {output}"
+        );
+        assert!(!output.contains("__private"), "got: {output}");
+        assert!(
+            output.contains("probe_inner (env . ctx , args)"),
+            "the shim still calls the authored inner fn: {output}"
+        );
+    }
 
-        let authored = authored.to_string();
-        assert!(
-            authored.contains(":: tokio :: runtime :: Handle"),
-            "authored body must survive verbatim: {authored}"
-        );
-        assert!(
-            authored.contains("crate :: inventory :: lint_scanner"),
-            "authored body must survive verbatim: {authored}"
-        );
-        assert!(!authored.contains("__private"), "got: {authored}");
-
-        let facade = Ident::new("sdk", Span::call_site());
-        let rewritten =
-            rewrite_runtime_paths(generated, &facade_runtime_resolver(&facade)).to_string();
-        assert!(
-            rewritten.contains(":: sdk :: __private :: core_bif :: CoreBifRegistration"),
-            "generated registration must be rewritten: {rewritten}"
-        );
-        assert!(
-            rewritten.contains("probe_inner (env . ctx , args)"),
-            "the shim still calls the authored inner fn: {rewritten}"
-        );
+    #[test]
+    fn resolved_paths_follow_this_crate_dependency_graph() {
+        let paths = resolved_runtime_paths();
+        // This crate's dev-dependencies rename the direct runtime packages,
+        // so the resolver emits their local identifiers.
+        assert_eq!(paths.bif.to_string(), ":: bif_runtime");
+        assert_eq!(paths.inventory.to_string(), ":: inv");
+        // `dreamvm-nif` is not a dev-dependency here, so the canonical path
+        // stands and fails visibly if a typed BIF ever needs it.
+        assert_eq!(paths.nif.to_string(), ":: dreamvm_nif");
     }
 
     #[test]
@@ -1369,10 +1308,41 @@ mod tests {
                     unreachable!()
                 }
             },
+            &synthetic_paths("::bif_kit"),
         )
         .expect_err("unsafe callbacks must be rejected");
         assert!(
             error.to_string().contains("cannot be `unsafe fn`"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn variadic_bif_callbacks_are_rejected_at_intake() {
+        let mut user_fn: ItemFn = syn::parse_quote! {
+            extern "C" fn probe<'call>(
+                _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
+                _args: &[::dreamvm_core_bif::BifVal<'call>],
+            ) -> ::dreamvm_core_bif::BifRet<'call> {
+                unreachable!()
+            }
+        };
+        let variadic_sig: syn::Signature = syn::parse_quote! {
+            extern "C" fn probe<'call>(
+                _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
+                _args: &[::dreamvm_core_bif::BifVal<'call>],
+                ...
+            ) -> ::dreamvm_core_bif::BifRet<'call>
+        };
+        user_fn.sig.variadic = variadic_sig.variadic;
+        let error = expand_bif(
+            quote! { module = "erlang", arity = 2 },
+            user_fn,
+            &synthetic_paths("::bif_kit"),
+        )
+        .expect_err("variadic callbacks must be rejected");
+        assert!(
+            error.to_string().contains("cannot be variadic"),
             "got: {error}"
         );
     }
@@ -1389,6 +1359,7 @@ mod tests {
                     unreachable!()
                 }
             },
+            &synthetic_paths("::bif_kit"),
         )
         .expect_err("arity above the BEAM bound must be rejected");
         assert!(error.to_string().contains("at most 255"), "got: {error}");
@@ -1414,7 +1385,7 @@ mod tests {
     fn unsupported_signature_is_rejected() {
         let error = expand_bif(
             quote! { module = "erlang", arity = 1 },
-            syn::parse_quote! { fn old(value: u32) -> u32 { value } },
+            syn::parse_quote! { fn old(value: u32) -> u32 { value } }, &synthetic_paths("::bif_kit"),
         )
         .expect_err("unsupported callback signature must be rejected");
         assert!(error.to_string().contains("requires a BifCtx/CoreBifEnv"));
@@ -1433,7 +1404,7 @@ mod tests {
                 }
             },
         );
-        assert!(stateless.contains(":: dreamvm_core_bif :: CoreBifRegistration"));
+        assert!(stateless.contains(":: bif_runtime :: CoreBifRegistration"));
         assert!(stateless.contains("v2_hd_inner (env . ctx , args)"));
 
         let env_aware = expand(
@@ -1447,7 +1418,7 @@ mod tests {
                 }
             },
         );
-        assert!(env_aware.contains(":: dreamvm_core_bif :: CoreBifRegistration"));
+        assert!(env_aware.contains(":: bif_runtime :: CoreBifRegistration"));
         assert!(env_aware.contains("wants_process : true"));
         assert!(env_aware.contains("v2_self_inner (env , args)"));
     }
@@ -1482,7 +1453,9 @@ mod tests {
         ];
         for attr in repeated {
             let error =
-                expand_bif(attr, sig.clone()).expect_err("repeated #[bif] option must be rejected");
+                expand_bif(attr, sig.clone(),
+            &synthetic_paths("::bif_kit"),
+        ).expect_err("repeated #[bif] option must be rejected");
             assert!(
                 error.to_string().contains("duplicate #[bif] key"),
                 "expected duplicate-key diagnostic, got: {error}"
@@ -1512,7 +1485,7 @@ mod tests {
                 ) -> ::dreamvm_core_bif::BifRet<'call> {
                     unreachable!()
                 }
-            },
+            }, &synthetic_paths("::bif_kit"),
         )
         .expect_err("explicit arity required");
         assert!(
@@ -1530,7 +1503,7 @@ mod tests {
                 ) -> ::dreamvm_core_bif::BifRet<'call> {
                     unreachable!()
                 }
-            },
+            }, &synthetic_paths("::bif_kit"),
         )
         .expect_err("unknown key rejected");
         assert!(unknown_key.to_string().contains("unknown #[bif] key"));
@@ -1544,7 +1517,7 @@ mod tests {
                 ) -> ::dreamvm_core_bif::BifRet<'call> {
                     unreachable!()
                 }
-            },
+            }, &synthetic_paths("::bif_kit"),
         )
         .expect_err("static cost attribute rejected");
         assert!(
@@ -1598,7 +1571,7 @@ mod tests {
                 pub fn bad_slice(input: &str) -> usize {
                     input.len()
                 }
-            },
+            }, &synthetic_paths("::bif_kit"),
         )
         .expect_err("dirty typed BIF must reject borrowed &str");
         assert!(
