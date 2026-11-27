@@ -141,7 +141,11 @@ fn assert_holder_keeps_resource(case: &str) {
     assert_ok(case, &otp);
 
     let mut vm = release_probe_vm();
-    assert_eq!(run_release_probe(&mut vm, case, &[]), otp, "{case} differs from OTP");
+    assert_eq!(
+        run_release_probe(&mut vm, case, &[]),
+        otp,
+        "{case} differs from OTP"
+    );
 }
 
 #[test]

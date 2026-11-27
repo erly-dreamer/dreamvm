@@ -49,19 +49,22 @@
 //! snapshot predates the last reclaim, [`LiteralSnapshot::release_hazards`] finds each
 //! of its literal pointers that falls in the active area, in a freed range, or in a
 //! block born after the message's snapshot, and the receiver copies those words out of
-//! the message's own snapshot ([`crate::literal_release`]). The snapshot also
-//! keeps the cold carriers for its block generations alive through that copy.
+//! the message's own snapshot ([`crate::literal_release`]), taking the cold carriers
+//! of those words from the pool or from the message's custody (below).
 //!
 //! # Cold custody
 //!
 //! A snapshot keeps alive the cold carriers (resource handles) of the blocks it
-//! holds, except the active area's: while an area is being released the pool's block
-//! holds its carriers, and [`LiteralPool::switch_area`] publishes a snapshot that
-//! leaves them out. A process adopts that snapshot once it has copied its references
-//! out, so after the area is freed no parked process keeps what it named alive. A
-//! message that shares a literal of the active area takes the carriers into its own
-//! custody ([`LiteralSnapshot::active_area_custody`]), since it can arrive after the
-//! area is freed.
+//! holds, except the area being released when it was published: the pool's block
+//! keeps that area's carriers until the area is freed, and the snapshot only records
+//! where the area lies. [`LiteralPool::switch_area`] publishes such a snapshot, and
+//! every process moves to it at its next turn or when it answers the collector. So
+//! once the area is freed, a process that stays parked keeps none of its carriers.
+//!
+//! Until then a process may still name the area, and a copy of one of its cold
+//! handles takes the carrier from the pool ([`LiteralSnapshot::active_area_carriers`]).
+//! A message that shares one of its literals takes the carriers into its own custody,
+//! since it can be delivered after the area is freed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -248,6 +251,8 @@ struct SnapshotInner {
     version: u64,
     pool: Option<Arc<PoolShared>>,
     cold_blocks: Box<[SnapshotColdBlock]>,
+    /// The area being released at publication, whose carriers the pool keeps.
+    active_area: Option<core::ops::Range<usize>>,
 }
 
 #[derive(Clone)]
@@ -338,6 +343,7 @@ impl LiteralSnapshot {
             version: 0,
             pool: None,
             cold_blocks: Box::default(),
+            active_area: None,
         }))
     }
 
@@ -352,6 +358,7 @@ impl LiteralSnapshot {
             version: 0,
             pool: None,
             cold_blocks: Box::default(),
+            active_area: None,
         }))
     }
 
@@ -369,6 +376,7 @@ impl LiteralSnapshot {
             version: 0,
             pool: None,
             cold_blocks: Box::default(),
+            active_area: None,
         }))
     }
 
@@ -381,6 +389,7 @@ impl LiteralSnapshot {
             version: self.0.version,
             pool: None,
             cold_blocks: self.0.cold_blocks.clone(),
+            active_area: self.0.active_area.clone(),
         }))
     }
 
@@ -405,32 +414,30 @@ impl LiteralSnapshot {
     }
 
     /// Carriers for the generation of the block visible in this snapshot at `idx`:
-    /// the snapshot's own, or the pool's while that block is the active area.
+    /// the snapshot's own, or the pool's for the area being released.
     pub(crate) fn cold_carriers_at(&self, idx: usize) -> Option<Arc<[ColdRef]>> {
-        if let Some(block) = SnapshotColdBlock::at(&self.0.cold_blocks, idx) {
-            return Some(Arc::clone(&block.cold));
+        match SnapshotColdBlock::at(&self.0.cold_blocks, idx) {
+            Some(block) => Some(Arc::clone(&block.cold)),
+            None => self.active_area_carriers(idx),
         }
-        let state = self.0.pool.as_ref()?.lock();
-        let block = state.block_at(idx)?;
-        (block.state == BlockState::Active && block.born <= self.0.version)
-            .then(|| Arc::clone(&block.cold))
     }
 
-    /// The active area's range and carriers, when this snapshot holds its words but
-    /// leaves the carriers to the pool. A message sharing a literal in that range
-    /// keeps the carriers itself: it may be delivered after the area is freed.
+    /// The carriers of the area being released, when `idx` lies in it and this
+    /// snapshot leaves them to the pool. A message sharing the literal at `idx` keeps
+    /// them itself, since it may be delivered after the area is freed. Locks the pool
+    /// only for such an index.
     #[must_use]
-    pub fn active_area_custody(&self) -> Option<(core::ops::Range<usize>, Arc<[ColdRef]>)> {
-        if !self.needs_release_check() {
-            return None;
-        }
+    pub fn active_area_carriers(&self, idx: usize) -> Option<Arc<[ColdRef]>> {
+        let area = self
+            .0
+            .active_area
+            .as_ref()
+            .filter(|area| area.contains(&idx))?;
         let state = self.0.pool.as_ref()?.lock();
-        let start = state.active?;
-        let block = state.blocks.get(&start)?;
-        (!block.cold.is_empty()
-            && block.born <= self.0.version
-            && SnapshotColdBlock::at(&self.0.cold_blocks, start).is_none())
-        .then(|| (start..start + block.len, Arc::clone(&block.cold)))
+        let block = state.blocks.get(&area.start)?;
+        // The area's block until it is freed, not a later one placed in its range.
+        (block.state == BlockState::Active && block.born <= self.0.version)
+            .then(|| Arc::clone(&block.cold))
     }
 
     /// Whether a holder of this snapshot may carry a pointer that is no longer safe to
@@ -503,7 +510,7 @@ pub struct InsertedBlock {
 pub struct ActiveLiteralArea {
     pub start: usize,
     pub end: usize,
-    /// A snapshot holding the area's words.
+    /// A snapshot holding the area's words, which leaves its carriers to the pool.
     pub snapshot: LiteralSnapshot,
     pub cold: Arc<[ColdRef]>,
     pub bins: Arc<LiteralBinCache>,
@@ -588,6 +595,7 @@ impl LiteralPool {
             version: 1,
             pool: Some(Arc::clone(&shared)),
             cold_blocks: Box::default(),
+            active_area: None,
         }));
         Self {
             shared,
@@ -702,6 +710,7 @@ impl LiteralPool {
             version: 1,
             pool: Some(Arc::clone(&shared)),
             cold_blocks,
+            active_area: None,
         }));
         Self {
             shared,
@@ -752,6 +761,10 @@ impl LiteralPool {
                 version: state.version,
                 pool: Some(Arc::clone(&self.shared)),
                 cold_blocks: SnapshotColdBlock::capture(&state.blocks),
+                active_area: state.active.and_then(|start| {
+                    let block = state.blocks.get(&start)?;
+                    (!block.cold.is_empty()).then(|| start..start + block.len)
+                }),
             }));
             self.published_version
                 .store(state.version, Ordering::Release);
@@ -874,8 +887,9 @@ impl LiteralPool {
     /// `release_area_switch/0`: frees the active area, whose copies are complete, and
     /// makes the next queued area active. Returns whether there is one.
     ///
-    /// It publishes a snapshot without the freed area, and without the new active
-    /// area's carriers, for processes to adopt once they have copied out of it.
+    /// It publishes a snapshot without the freed area, which leaves the new active
+    /// area's carriers to the pool, so a process that moves to it keeps none of them
+    /// once that area is freed in turn.
     pub fn switch_area(&self) -> bool {
         let mut state = self.shared.lock();
         if let Some(done) = state.active.take() {
@@ -890,8 +904,10 @@ impl LiteralPool {
             state.dirty |= block.born <= version && !block.cold.is_empty();
             state.active = Some(base);
         }
-        let _ = self.publish_locked(&mut state);
+        // Holders check their pointers against the new area before any snapshot that
+        // leaves its carriers to the pool is published.
         self.shared.update_floor(&state);
+        let _ = self.publish_locked(&mut state);
         state.active.is_some()
     }
 
@@ -1122,8 +1138,9 @@ mod tests {
         let mut parked = before.clone();
         pool.refresh(&mut parked);
         assert!(parked.is_newer_than(&before));
-        assert!(parked.active_area_custody().is_some());
-        assert!(before.active_area_custody().is_none());
+        assert!(parked.active_area_carriers(block.base).is_some());
+        assert!(parked.active_area_carriers(block.base + 2).is_none());
+        assert!(before.active_area_carriers(block.base).is_none());
         drop(before);
         assert_eq!(
             resources.live_count(),

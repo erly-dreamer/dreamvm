@@ -17006,8 +17006,8 @@ fn answer_copy_literals(
                 };
                 // Nothing here names a freed range now, so the newest snapshot is safe.
                 // It leaves the active area's carriers to the pool, which keeps them
-                // until every process answers, so a process that stays parked after
-                // answering holds none of them once the area is freed.
+                // until the area is freed, so a process that stays parked after
+                // answering holds none of them then.
                 env.heap.refresh_literals(pool);
                 answer
             });
