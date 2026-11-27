@@ -1078,6 +1078,7 @@ dependencies = [
  "flate2",
  "sha2",
  "thiserror",
+ "toml",
  "zip",
 ]
 
