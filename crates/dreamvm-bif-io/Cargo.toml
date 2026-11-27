@@ -71,9 +71,10 @@ harness = false
 required-features = ["fs"]
 
 # The workspace default is `unsafe_code = "forbid"`. This crate needs narrow
-# necessary-FFI blocks inside `fs/adopt_fd.rs`, `net/raw_sockopt.rs`, and
-# `net/net_nif.rs` (ADR 0021); keep the lint at `deny` and open it only in
-# those audited modules.
+# necessary-FFI blocks inside `fs/adopt_fd.rs`, `net/raw_sockopt.rs`,
+# `net/net_nif.rs` (ADR 0021), and the port child `pre_exec` hook in
+# `new_session.rs`; keep the lint at `deny` and open it only in those audited
+# modules.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

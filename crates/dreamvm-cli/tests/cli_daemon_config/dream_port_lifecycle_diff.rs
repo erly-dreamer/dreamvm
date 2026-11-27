@@ -61,6 +61,11 @@
 //!   sentinel). A reversed `{Low, High}` pair is clamped, not refused. OTP:
 //!   `erl_bif_port.c:920-975`; `erl_driver.h:320-323`.
 //!
+//! - **Port programs lead their own session.** OTP's `erl_child_setup` calls
+//!   `setsid()` in every port child before `exec`, so the program is its own
+//!   session and process-group leader, outside the VM's process group, and has
+//!   no controlling terminal. OTP: `erts/emulator/sys/unix/erl_child_setup.c`.
+//!
 //! Why differential, not golden: the message shapes + exit_status are the port
 //! contract; we assert DREAM emits the *same* bytes as OTP-29 on the same
 //! script, so the test tracks OTP if it shifts. Every spawned external program
@@ -1318,6 +1323,53 @@ bad_link(Target, Options) ->
             #{cause := Cause} -> Cause;
             _ -> badarg
         end
+    end.
+"#,
+    );
+}
+
+/// Every spawned port program leads a new session and process group, apart
+/// from the VM's, whether started through `spawn` or `spawn_executable`, with
+/// `use_stdio`, `stderr_to_stdout`, or `nouse_stdio` descriptors. The child
+/// reads `/proc` itself and reports only booleans, which are equal across
+/// runtimes.
+#[cfg(target_os = "linux")]
+#[test]
+fn port_children_lead_a_new_session_like_otp() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("skip: port_children_lead_a_new_session_like_otp requires mise OTP");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "new_session",
+        r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Report = report(os:getpid()),
+    Spawn = run(open_port({spawn, "/bin/sh -c '" ++ Report ++ "'"}, [binary, exit_status])),
+    Exec = run(open_port({spawn_executable, "/bin/sh"},
+                         [binary, exit_status, {args, ["-c", Report]}])),
+    Merged = run(open_port({spawn_executable, "/bin/sh"},
+                           [binary, exit_status, stderr_to_stdout, {args, ["-c", Report]}])),
+    NoStdio = run(open_port({spawn_executable, "/bin/sh"},
+                            [binary, exit_status, nouse_stdio,
+                             {args, ["-c", Report ++ " >&4"]}])),
+    io:format("spawn=~p~nspawn_executable=~p~nstderr_to_stdout=~p~nnouse_stdio=~p~n",
+              [Spawn, Exec, Merged, NoStdio]),
+    halt(0).
+%% Fields 5 and 6 of /proc/PID/stat are the process group and session.
+report(Vm) ->
+    "read -r _ _ _ _ pg sid _ < /proc/$$/stat; "
+    "read -r _ _ _ _ vpg vsid _ < /proc/" ++ Vm ++ "/stat; "
+    "t() { if \"$@\"; then printf \"true \"; else printf \"false \"; fi; }; "
+    "{ t [ $sid = $$ ]; t [ $pg = $$ ]; t [ $pg != $vpg ]; t [ $sid != $vsid ]; echo; }".
+run(P) -> collect(P, <<>>).
+collect(P, Acc) ->
+    receive
+        {P, {data, D}} -> collect(P, <<Acc/binary, D/binary>>);
+        {P, {exit_status, S}} -> {S, Acc}
+    after 5000 -> {timeout, Acc}
     end.
 "#,
     );

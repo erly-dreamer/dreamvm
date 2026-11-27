@@ -9,6 +9,8 @@ mod errno;
 pub mod fs;
 #[cfg(feature = "net")]
 pub mod net;
+#[cfg(all(unix, feature = "ports"))]
+mod new_session;
 #[cfg(feature = "os-mon")]
 pub mod os_mon;
 #[cfg(feature = "ports")]

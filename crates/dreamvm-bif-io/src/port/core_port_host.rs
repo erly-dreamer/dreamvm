@@ -2066,6 +2066,10 @@ impl CorePortHost {
             }
         }
 
+        // As ERTS: every port program leads its own session.
+        #[cfg(unix)]
+        crate::new_session::start_in_new_session(&mut cmd);
+
         // Reserve unpublished port-table capacity before spawning the OS child
         // process so `+Q` / `system_limit` rejections never start an orphaned
         // subprocess and concurrent callers never observe an uninitialized slot.
