@@ -1580,8 +1580,8 @@ fn stage_data_delivery(
 // ============================================================================
 
 /// The last messages a driver sends as its port ends, from
-/// [`PortTable::exit_port_after`]. The port no
-/// longer answers lookups; these deliver and trace as it would have.
+/// [`PortTable::exit_port_after`] or [`PortTable::close_port_after`]. The port
+/// no longer answers lookups; these deliver and trace as it would have.
 pub struct LastWords<'a> {
     port: RawWord,
     owner: RawWord,
@@ -2200,6 +2200,19 @@ impl PortTable {
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
         self.terminate(port, reason, true, false, host, |_| {})
+    }
+
+    /// [`Self::close_port_with_reason`] for a driver that ends its own port after
+    /// its last messages (`driver_report_exit` and the line buffer before
+    /// `driver_failure_eof`). See [`Self::exit_port_after`] for `last`.
+    pub fn close_port_after(
+        &self,
+        port: RawWord,
+        reason: &DetachedTerm,
+        host: &dyn IoTrapHost,
+        last: impl FnOnce(&LastWords<'_>),
+    ) -> Result<(), PortError> {
+        self.terminate(port, reason, true, false, host, last)
     }
 
     /// Closes `port` at once with `reason`, discarding queued output: `exit(Port, kill)`

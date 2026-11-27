@@ -25,9 +25,9 @@ use crate::port::trace_file::{TraceFileDriver, TraceFileStartError};
 use crate::port::trace_ip::TraceIpDriver;
 use dreamvm_core_actor::io_port_driver::{
     ActiveMode, DEFAULT_HIGH_WATERMARK, DEFAULT_LOW_WATERMARK, DeferredIoTrapHost,
-    DirectoryIoTrapHost, IoTrapHost, PortAtomIds, PortCmdResult, PortConfig as CoreActorPortConfig,
-    PortDriver, PortDriverKind, PortError, PortInfo, PortNotice, PortPacketFormat, PortProbeResult,
-    PortTable, SyncWriteOutcome, deliver_port_notices,
+    DirectoryIoTrapHost, IoTrapHost, LastWords, PortAtomIds, PortCmdResult,
+    PortConfig as CoreActorPortConfig, PortDriver, PortDriverKind, PortError, PortInfo, PortNotice,
+    PortPacketFormat, PortProbeResult, PortTable, SyncWriteOutcome, deliver_port_notices,
 };
 use dreamvm_core_actor::kernel::{
     DetachedTerm, PidSlotDirectory, ProcessSlab, SignalEnvelope, SlabCustody,
@@ -2997,29 +2997,36 @@ fn run_os_port_reader_loop(
             // `driver_report_exit` precedes `driver_failure_eof`, which flushes
             // the partial line buffer before `eof` or the port's normal exit
             // (`sys_drivers.c` `port_inp_failure`, `io.c` `driver_failure_term`).
+            let mut last = Vec::new();
             if meta.exit_status {
                 let code = wait_for_natural_exit(&mut child, &driver.closed)
                     .map(exit_status_code)
                     .unwrap_or(-1);
-                if !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
-                    deliver_exit_status(&table, &trap_host, port, code, atoms.exit_status);
-                }
+                last.push(exit_status_message(port, code, atoms.exit_status));
             }
-
-            for item in framer.flush_eof() {
-                if !table.lookup_probe(port).is_alive() {
-                    break;
-                }
-                deliver_framed_item(&table, &trap_host, port, item, meta.binary_mode, &atoms);
-            }
+            last.extend(
+                framer
+                    .flush_eof()
+                    .into_iter()
+                    .map(|item| Inbound::framed(port, item, meta.binary_mode, &atoms)),
+            );
 
             if !driver.closed.load(Ordering::Acquire) && table.lookup_probe(port).is_alive() {
                 if meta.eof {
+                    for msg in last {
+                        msg.deliver(&table, &trap_host, port);
+                    }
                     let _ = table.push_inbound_status(port, atoms.eof, trap_host.as_ref());
                 } else {
                     // End of output closes a port without `eof` at once, even while
                     // the child runs; keep metadata if output is still flushing.
-                    let _ = table.close_port(port, atoms.normal, trap_host.as_ref());
+                    // OTP's port is gone by the time its last messages arrive.
+                    let normal = DetachedTerm::immediate(RawWord::atom(atoms.normal));
+                    let _ = table.close_port_after(port, &normal, trap_host.as_ref(), |words| {
+                        for msg in last {
+                            msg.deliver_last(words);
+                        }
+                    });
                     retire_meta_in(&table, &metas, port);
                 }
             }
@@ -3030,12 +3037,24 @@ fn run_os_port_reader_loop(
         if driver.closed.load(Ordering::Acquire) || !table.lookup_probe(port).is_alive() {
             retire_meta_in(&table, &metas, port);
         } else {
-            if meta.exit_status {
-                let code = exit_opt.map(exit_status_code).unwrap_or(-1);
-                deliver_exit_status(&table, &trap_host, port, code, atoms.exit_status);
-            }
-            if table.lookup_probe(port).is_alive() && !meta.eof {
-                let _ = table.close_port(port, atoms.normal, trap_host.as_ref());
+            let status = meta.exit_status.then(|| {
+                exit_status_message(
+                    port,
+                    exit_opt.map_or(-1, exit_status_code),
+                    atoms.exit_status,
+                )
+            });
+            if meta.eof {
+                if let Some(msg) = status {
+                    msg.deliver(&table, &trap_host, port);
+                }
+            } else {
+                let normal = DetachedTerm::immediate(RawWord::atom(atoms.normal));
+                let _ = table.close_port_after(port, &normal, trap_host.as_ref(), |words| {
+                    if let Some(msg) = status {
+                        msg.deliver_last(words);
+                    }
+                });
                 retire_meta_in(&table, &metas, port);
             }
         }
@@ -3054,6 +3073,55 @@ fn run_os_port_reader_loop(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A message a spawned port sends its connected process.
+enum Inbound {
+    /// A binary-mode `{Port, {data, Binary}}` in the port's packet format.
+    Packet(Vec<u8>),
+    /// Any other message, with the input bytes it accounts for.
+    Message {
+        payload: DetachedTerm,
+        input: Option<usize>,
+    },
+}
+
+impl Inbound {
+    fn framed(
+        port: RawWord,
+        item: FramedInboundItem,
+        binary_mode: bool,
+        atoms: &CorePortAtoms,
+    ) -> Self {
+        match item {
+            FramedInboundItem::Data(bytes) if binary_mode => Self::Packet(bytes),
+            FramedInboundItem::Data(bytes) => Self::Message {
+                payload: port_data_list_message(port, &bytes, atoms.data),
+                input: Some(bytes.len()),
+            },
+            FramedInboundItem::Line { eol, bytes } => Self::Message {
+                payload: port_line_message(port, eol, &bytes, binary_mode, atoms),
+                input: Some(bytes.len()),
+            },
+        }
+    }
+
+    fn deliver(self, table: &PortTable, trap_host: &DirectoryIoTrapHost, port: RawWord) {
+        let _ = match self {
+            Self::Packet(bytes) => table.push_inbound_packet(port, &bytes, trap_host),
+            Self::Message { payload, input } => {
+                table.push_inbound_message(port, input, payload, trap_host)
+            }
+        };
+    }
+
+    /// Delivers the message as one of a port's last ones, after it has ended.
+    fn deliver_last(self, words: &LastWords<'_>) {
+        match self {
+            Self::Packet(bytes) => words.data(&bytes),
+            Self::Message { payload, .. } => words.message(payload),
+        }
+    }
+}
+
 fn deliver_framed_item(
     table: &PortTable,
     trap_host: &DirectoryIoTrapHost,
@@ -3062,27 +3130,11 @@ fn deliver_framed_item(
     binary_mode: bool,
     atoms: &CorePortAtoms,
 ) {
-    match item {
-        FramedInboundItem::Data(bytes) => {
-            if binary_mode {
-                let _ = table.push_inbound_packet(port, &bytes, trap_host);
-            } else {
-                deliver_port_data_list(table, trap_host, port, &bytes, atoms.data);
-            }
-        }
-        FramedInboundItem::Line { eol, bytes } => {
-            deliver_port_line_data(table, trap_host, port, eol, &bytes, binary_mode, atoms);
-        }
-    }
+    Inbound::framed(port, item, binary_mode, atoms).deliver(table, trap_host, port);
 }
 
-fn deliver_exit_status(
-    table: &PortTable,
-    trap_host: &DirectoryIoTrapHost,
-    port: RawWord,
-    code: i32,
-    exit_status_atom: u32,
-) {
+/// `{Port, {exit_status, Code}}`.
+fn exit_status_message(port: RawWord, code: i32, exit_status_atom: u32) -> Inbound {
     let mut words = Vec::with_capacity_in(6, OriginAlloc::new());
     words.push(RawWord::tuple_header(2));
     words.push(RawWord::atom(exit_status_atom));
@@ -3092,13 +3144,16 @@ fn deliver_exit_status(
     words.push(RawWord::tuple_header(2));
     words.push(port);
     words.push(inner);
-    let msg = DetachedTerm::Slab(ProcessSlab {
+    let payload = DetachedTerm::Slab(ProcessSlab {
         words,
         shared_bins: Vec::new_in(OriginAlloc::new()),
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
         custody: SlabCustody::default(),
     });
-    let _ = table.push_inbound_message(port, None, msg, trap_host);
+    Inbound::Message {
+        payload,
+        input: None,
+    }
 }
 
 /// Linked-in `ram_file_drv`: runs each `port_command/2` payload as a driver command.
@@ -3210,13 +3265,8 @@ fn deliver_ram_file_reply(
     );
 }
 
-fn deliver_port_data_list(
-    table: &PortTable,
-    host: &DirectoryIoTrapHost,
-    port: RawWord,
-    bytes: &[u8],
-    data_atom: u32,
-) {
+/// List-mode `{Port, {data, List}}`.
+fn port_data_list_message(port: RawWord, bytes: &[u8], data_atom: u32) -> DetachedTerm {
     let mut words = Vec::with_capacity_in(bytes.len() * 2 + 6, OriginAlloc::new());
     let list_w = build_byte_list_in_slab(&mut words, bytes);
     let inner_idx = words.len();
@@ -3228,25 +3278,22 @@ fn deliver_port_data_list(
     words.push(RawWord::tuple_header(2));
     words.push(port);
     words.push(inner);
-    let payload = DetachedTerm::Slab(ProcessSlab {
+    DetachedTerm::Slab(ProcessSlab {
         words,
         shared_bins: Vec::new_in(OriginAlloc::new()),
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
         custody: SlabCustody::default(),
-    });
-    let _ = table.push_inbound_message(port, Some(bytes.len()), payload, host);
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn deliver_port_line_data(
-    table: &PortTable,
-    host: &DirectoryIoTrapHost,
+/// Line-mode `{Port, {data, {eol | noeol, Line}}}`.
+fn port_line_message(
     port: RawWord,
     eol: bool,
     bytes: &[u8],
     binary_mode: bool,
     atoms: &CorePortAtoms,
-) {
+) -> DetachedTerm {
     let mut words = Vec::with_capacity_in(16, OriginAlloc::new());
     let mut shared_bins = Vec::new_in(OriginAlloc::new());
     let val_w = if binary_mode {
@@ -3283,13 +3330,12 @@ fn deliver_port_line_data(
     words.push(RawWord::tuple_header(2));
     words.push(port);
     words.push(data_tup);
-    let payload = DetachedTerm::Slab(ProcessSlab {
+    DetachedTerm::Slab(ProcessSlab {
         words,
         shared_bins,
         root: RawWord::direct(TAG_TUPLE, SPACE_DETACHED, outer_idx),
         custody: SlabCustody::default(),
-    });
-    let _ = table.push_inbound_message(port, Some(bytes.len()), payload, host);
+    })
 }
 
 fn build_byte_list_in_slab(

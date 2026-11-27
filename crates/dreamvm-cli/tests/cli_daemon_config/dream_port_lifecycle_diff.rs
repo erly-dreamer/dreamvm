@@ -557,6 +557,44 @@ fn pipe_eof_waits_for_child_only_when_exit_status_is_requested() {
     );
 }
 
+/// A port without `eof` ends in the driver callback that reports its last
+/// output and exit status (`driver_report_exit`, then `driver_failure_eof`), so
+/// a process that has received `{Port, {exit_status, S}}` finds the port gone.
+/// Repeated, because DREAM's reader thread races the receiver.
+#[test]
+fn a_port_is_gone_once_its_exit_status_arrives_like_otp() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("skip: a_port_is_gone_once_its_exit_status_arrives_like_otp requires mise OTP");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "gone_at_exit_status",
+        r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    process_flag(trap_exit, true),
+    Runs = [run(Cmd, Opts) || _ <- lists:seq(1, 25),
+                              {Cmd, Opts} <- [{"exit 3", []}, {"echo hi; exit 3", [{line, 80}]}]],
+    io:format("~p~n", [lists:usort(Runs)]),
+    halt(0).
+run(Cmd, Opts) ->
+    P = open_port({spawn_executable, "/bin/sh"}, [exit_status, {args, ["-c", Cmd]} | Opts]),
+    Msgs = collect(P),
+    Info = erlang:port_info(P, connected),
+    Close = try port_close(P) catch error:Reason -> Reason end,
+    Exit = receive {'EXIT', P, Why} -> Why after 1000 -> none end,
+    {Cmd, Msgs, Info, Close, Exit}.
+collect(P) ->
+    receive
+        {P, {exit_status, S}} -> [{exit_status, S}];
+        {P, {data, D}} -> [D | collect(P)]
+    after 2000 -> [timeout]
+    end.
+"#,
+    );
+}
+
 /// OTP reports an optional exit status before flushing the final partial line.
 /// The EOF flush still honours the configured line length, including a held
 /// trailing carriage return.
