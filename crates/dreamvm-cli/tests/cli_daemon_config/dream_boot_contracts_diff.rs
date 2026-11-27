@@ -30,9 +30,7 @@ fn launcher(otp: &Path, dream: bool) -> Command {
         Command::new(otp.join("bin/erl"))
     };
     command.args(["+S", "1"]);
-    command
-        .env_remove("DREAM_ROOT")
-        .env_remove("DREAMVM_OTP_ROOT");
+    command.env_remove("DREAMVM_OTP_ROOT");
     command
 }
 
@@ -614,7 +612,7 @@ fn embedded_installation_root_survives_code_path_prepend() {
 const USER_SOURCE: &str = r#"-module(dream_boot_user_probe).
 -export([start/0]).
 start() ->
-    ok = file:write_file(os:getenv("DREAM_BOOT_USER_LOG"), <<"start\n">>, [append]),
+    ok = file:write_file(os:getenv("DREAMVM_BOOT_USER_LOG"), <<"start\n">>, [append]),
     case whereis(user) of
         undefined -> Pid = spawn(fun loop/0), true = register(user, Pid), Pid;
         Pid -> Pid
@@ -653,7 +651,7 @@ fn boot_script_starts_selected_custom_user_once() {
                     "timer:sleep(100),erlang:display(boot_evaluated),halt().",
                 ])
                 .env("DREAMVM_OTP_ROOT", &otp)
-                .env("DREAM_BOOT_USER_LOG", &log));
+                .env("DREAMVM_BOOT_USER_LOG", &log));
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout).trim(),
                 "boot_evaluated"

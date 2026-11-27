@@ -49,13 +49,13 @@ fn erl_symlink_env_flag_is_visible_to_beam() {
     let out = Command::new(&erl_path)
         .args([
             "-env",
-            "DREAM_ENV_PROBE",
+            "DREAMVM_ENV_PROBE",
             "from-erl-flag",
             "-noshell",
             "-eval",
-            "io:format(\"~s~n\", [os:getenv(\"DREAM_ENV_PROBE\")]), halt(0).",
+            "io:format(\"~s~n\", [os:getenv(\"DREAMVM_ENV_PROBE\")]), halt(0).",
         ])
-        .env_remove("DREAM_ENV_PROBE")
+        .env_remove("DREAMVM_ENV_PROBE")
         .env("HOME", tmp.path())
         .output()
         .expect("spawn erl");

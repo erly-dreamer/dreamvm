@@ -273,6 +273,16 @@ pub enum CoreBootError {
     #[cfg(feature = "beam-core")]
     #[error("failed to load .beam module: {0:?}")]
     BeamLoad(BeamLoadError),
+    /// VM boot exceeded the configured `max_memory` byte ceiling.
+    #[error(
+        "VM memory usage ({used_bytes} bytes) exceeds configured max_memory limit ({limit_bytes} bytes)"
+    )]
+    MemoryLimitExceeded {
+        /// Sampled VM live bytes.
+        used_bytes: u64,
+        /// Configured byte ceiling.
+        limit_bytes: u64,
+    },
 }
 
 /// Outcome of [`CoreVm::stop`].
@@ -1242,9 +1252,53 @@ pub(crate) struct CoreNodeInner {
     pub(crate) initial_beam_slice_budget: u32,
     pub(crate) thread_joins: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) cohort_accounts: Mutex<HashMap<u32, Arc<dreamvm_alloc::NativeAccount>>>,
+    pub(crate) memory_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
+    pub(crate) charged_atom_bytes: core::sync::atomic::AtomicUsize,
 }
 
 impl CoreNodeInner {
+    #[cfg(feature = "beam-core")]
+    pub(crate) fn run_with_memory_quota<R>(&self, f: impl FnOnce() -> R) -> R {
+        if let Some(ref quota) = self.memory_quota
+            && !dreamvm_core_heap::quota::has_active_isolate_quota()
+        {
+            dreamvm_core_heap::quota::with_isolate_quota(Some(quota), f)
+        } else {
+            f()
+        }
+    }
+
+    pub(crate) fn check_memory_limit(&self) -> Result<(), CoreBootError> {
+        let Some(ref q) = self.memory_quota else {
+            return Ok(());
+        };
+        let cur_atom = self.atoms.memory().allocated;
+        let mut prev_atom = self.charged_atom_bytes.load(Ordering::Relaxed);
+        while cur_atom > prev_atom {
+            match self.charged_atom_bytes.compare_exchange_weak(
+                prev_atom,
+                cur_atom,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    q.record_cat_alloc(dreamvm_core_heap::quota::CAT_ATOM, cur_atom - prev_atom);
+                    break;
+                }
+                Err(actual) => prev_atom = actual,
+            }
+        }
+        let used = q.total_live_bytes();
+        let limit = q.quota().max_total_bytes;
+        if used > limit {
+            Err(CoreBootError::MemoryLimitExceeded {
+                used_bytes: used as u64,
+                limit_bytes: limit as u64,
+            })
+        } else {
+            Ok(())
+        }
+    }
     /// Leases a per-process `OriginAlloc` `NativeAccount` (`u16` slot) and publishes it
     /// on `PidSlot`, falling back to a shared cohort account keyed by `cohort_atom`
     /// when `4,094` distinct accounts are active simultaneously.
@@ -7263,6 +7317,13 @@ pub struct CoreVmConfig {
     creation: u32,
     num_schedulers: usize,
     online_schedulers: Option<usize>,
+    dirty_cpu_schedulers: Option<usize>,
+    dirty_io_schedulers: Option<usize>,
+    async_threads: Option<usize>,
+    port_limit: Option<usize>,
+    ets_limit: Option<u32>,
+    ets_quota: Option<u32>,
+    max_memory: Option<u64>,
     max_threads: usize,
     thread_acquire_timeout: Duration,
     drain_timeout: Duration,
@@ -7300,6 +7361,13 @@ impl CoreVmConfig {
             creation: 0,
             num_schedulers: 2,
             online_schedulers: None,
+            dirty_cpu_schedulers: None,
+            dirty_io_schedulers: None,
+            async_threads: None,
+            port_limit: None,
+            ets_limit: None,
+            ets_quota: None,
+            max_memory: None,
             max_threads: 16,
             thread_acquire_timeout: Duration::from_millis(200),
             drain_timeout: Duration::from_secs(2),
@@ -7418,6 +7486,52 @@ impl CoreVmConfig {
     #[must_use]
     pub const fn atom_limit(mut self, limit: dreamvm_core_word::AtomLimit) -> Self {
         self.atom_limit = limit;
+        self
+    }
+
+    /// Sets the dirty CPU scheduler count (`+SDcpu`, `1..=1024`).
+    #[must_use]
+    pub fn dirty_cpu_schedulers(mut self, count: usize) -> Self {
+        self.dirty_cpu_schedulers = Some(count.clamp(1, 1024));
+        self
+    }
+
+    /// Sets the dirty I/O scheduler count (`+SDio`, `1..=1024`).
+    #[must_use]
+    pub fn dirty_io_schedulers(mut self, count: usize) -> Self {
+        self.dirty_io_schedulers = Some(count.clamp(1, 1024));
+        self
+    }
+
+    /// Sets the async thread pool size (`+A`, `1..=1024`).
+    #[must_use]
+    pub fn async_threads(mut self, count: usize) -> Self {
+        self.async_threads = Some(count.clamp(1, 1024));
+        self
+    }
+
+    /// Sets the open port limit (`[limits] max_ports` / `DREAMVM_MAX_PORTS`).
+    #[must_use]
+    pub fn port_limit(mut self, limit: usize) -> Self {
+        self.port_limit = Some(limit.clamp(1024, 1 << 27));
+        self
+    }
+
+    /// Sets the ETS table limit and optional hard registry quota (`[limits] max_ets_tables` / `DREAMVM_MAX_ETS_TABLES`).
+    #[must_use]
+    pub fn ets_limit(mut self, limit: u32, hard_quota: bool) -> Self {
+        let clamped = limit.max(1);
+        self.ets_limit = Some(clamped);
+        if hard_quota {
+            self.ets_quota = Some(clamped);
+        }
+        self
+    }
+
+    /// Sets a VM-wide byte ceiling (`[limits] max_memory` / `DREAMVM_MAX_MEMORY`).
+    #[must_use]
+    pub const fn max_memory(mut self, bytes: u64) -> Self {
+        self.max_memory = Some(bytes);
         self
     }
 
@@ -7724,6 +7838,8 @@ pub(crate) struct HostBeamSubsystems {
     vm_context: Arc<dreamvm_resources::vm_settings::VmContext>,
     /// Bound on each scheduler thread when this VM owns the OS signals.
     os_signal_scope: Option<dreamvm_resources::os_signal::OsSignalScope>,
+    /// Optional VM-wide byte ceiling (`[limits] max_memory` / `DREAMVM_MAX_MEMORY`).
+    memory_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
     /// Process signal traps, dropped as their processes exit.
     signal_traps: ProcessSignalTraps,
     /// Where `prim_tty` writes on this VM's scheduler threads: the host writer.
@@ -7804,11 +7920,17 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         dreamvm_resources::vm_settings::install(Some(Arc::clone(&self.vm_context)));
         dreamvm_resources::os_signal::bind_thread_scope(self.os_signal_scope.clone());
         dreamvm_bif_stdlib::prim_tty_nif::bind_thread_output(Some(Arc::clone(&self.tty_output)));
+        if let Some(ref quota) = self.memory_quota {
+            dreamvm_core_heap::quota::install_thread_isolate_quota(Some(Arc::clone(quota)));
+        }
         self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
 
     fn on_scheduler_thread_stop(&self, sched_id: u16) {
         self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
+        if self.memory_quota.is_some() {
+            dreamvm_core_heap::quota::install_thread_isolate_quota(None);
+        }
         #[cfg(feature = "fs")]
         dreamvm_bif_io::core_file::set_thread_core_file_registry(None);
         #[cfg(feature = "net")]
@@ -8307,12 +8429,13 @@ pub struct CoreVm {
 #[cfg(feature = "tokio")]
 fn vm_tokio(
     lent: Option<tokio::runtime::Handle>,
+    worker_threads: usize,
 ) -> Result<(tokio::runtime::Handle, Option<tokio::runtime::Runtime>), CoreBootError> {
     if let Some(handle) = lent {
         return Ok((handle, None));
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(worker_threads.clamp(1, 1024))
         .thread_name("dream-tokio")
         .enable_all()
         .build()
@@ -8371,6 +8494,18 @@ impl CoreVm {
 
     /// Boots a [`CoreVm`] from `config`.
     pub fn start(config: CoreVmConfig) -> Result<Self, CoreBootError> {
+        let vm_quota = config
+            .max_memory
+            .map(dreamvm_core_heap::quota::IsolateQuotaAccount::with_max_total_bytes);
+        dreamvm_core_heap::quota::with_isolate_quota(vm_quota.as_ref(), || {
+            Self::start_inner(config, vm_quota.clone())
+        })
+    }
+
+    fn start_inner(
+        config: CoreVmConfig,
+        vm_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
+    ) -> Result<Self, CoreBootError> {
         let node_atom = Atom::from_utf8(config.node_name.as_bytes())
             .map_err(|_| CoreBootError::InvalidNodeName(config.node_name.clone()))?;
         let node_name_obj = NodeName::from_atom(node_atom.clone())
@@ -8381,7 +8516,10 @@ impl CoreVm {
             None => AtomTable::with_limit(config.atom_limit),
         });
         #[cfg(feature = "tokio")]
-        let (tokio_handle, tokio_runtime) = vm_tokio(config.tokio_handle.clone())?;
+        let (tokio_handle, tokio_runtime) = vm_tokio(
+            config.tokio_handle.clone(),
+            config.async_threads.unwrap_or(1),
+        )?;
         #[allow(unused_mut)]
         let mut os_signals: Option<dreamvm_resources::os_signal::OsSignalOwner> = None;
         let signal_traps = ProcessSignalTraps::default();
@@ -8474,6 +8612,10 @@ impl CoreVm {
                 Arc::clone(&atoms),
             ));
             #[cfg(feature = "ets")]
+            if let Some(ets_q) = config.ets_quota {
+                ets_registry.set_max_tables(ets_q);
+            }
+            #[cfg(feature = "ets")]
             let ets_guard =
                 dreamvm_ets::registry::bind_core_ets_registry(&cs.ets, Arc::clone(&ets_registry));
             #[cfg(not(feature = "ets"))]
@@ -8492,6 +8634,23 @@ impl CoreVm {
             pool.dir.set_process_limit(config.process_limit);
             if let Some(online) = config.online_schedulers {
                 pool.dir.set_online_schedulers(online);
+            }
+            if let Some(dcpu) = config.dirty_cpu_schedulers {
+                let d_tot = dcpu.clamp(1, 1024);
+                let d_on = d_tot.min(config.online_schedulers.unwrap_or(sched_count).max(1));
+                pool.dir.set_dirty_cpu_schedulers(d_tot, d_on);
+            }
+            if let Some(dio) = config.dirty_io_schedulers {
+                pool.dir.set_dirty_io_schedulers(dio);
+            }
+            if let Some(async_t) = config.async_threads {
+                pool.dir.set_async_threads(async_t);
+            }
+            if let Some(ets_lim) = config.ets_limit {
+                pool.dir.set_ets_limit(ets_lim as usize);
+            }
+            if let Some(p_lim) = config.port_limit {
+                pool.dir.set_port_limit(p_lim);
             }
             let dir = Arc::clone(&pool.dir);
             #[cfg(feature = "grains")]
@@ -8669,11 +8828,14 @@ impl CoreVm {
             #[cfg(feature = "ports")]
             let port_host = {
                 let port_code = pool.code_server_view();
+                let max_ports = config
+                    .port_limit
+                    .unwrap_or_else(dreamvm_core_exec::beam_ops::default_port_limit);
                 let host = dreamvm_bif_io::core_port_host::CorePortHost::new(
                     Arc::clone(&dir),
                     &atoms,
                     Arc::new(move || port_code.current()),
-                    dreamvm_core_exec::beam_ops::default_port_limit(),
+                    max_ports,
                     64 * 1024 * 1024,
                 )
                 .with_environment(Arc::clone(&env_store));
@@ -8823,6 +8985,7 @@ impl CoreVm {
                 os_signal_scope: os_signals
                     .as_ref()
                     .map(dreamvm_resources::os_signal::OsSignalOwner::scope),
+                memory_quota: vm_quota.clone(),
                 signal_traps: Arc::clone(&signal_traps),
                 tty_output: {
                     let cs = Arc::clone(&cs_arc);
@@ -8851,8 +9014,9 @@ impl CoreVm {
         #[cfg(not(feature = "beam-core"))]
         let (dir, resources, backend) = {
             let resources = Arc::new(SharedColdResourceTable::new());
+            let sched_count = config.num_schedulers.max(1);
             let pool = NativeActorPool::new(
-                config.num_schedulers,
+                sched_count,
                 Arc::clone(&atoms),
                 Arc::clone(&owners),
                 node_atom.as_str(),
@@ -8860,6 +9024,23 @@ impl CoreVm {
             pool.dir.set_process_limit(config.process_limit);
             if let Some(online) = config.online_schedulers {
                 pool.dir.set_online_schedulers(online);
+            }
+            if let Some(dcpu) = config.dirty_cpu_schedulers {
+                let d_tot = dcpu.clamp(1, 1024);
+                let d_on = d_tot.min(config.online_schedulers.unwrap_or(sched_count).max(1));
+                pool.dir.set_dirty_cpu_schedulers(d_tot, d_on);
+            }
+            if let Some(dio) = config.dirty_io_schedulers {
+                pool.dir.set_dirty_io_schedulers(dio);
+            }
+            if let Some(async_t) = config.async_threads {
+                pool.dir.set_async_threads(async_t);
+            }
+            if let Some(ets_lim) = config.ets_limit {
+                pool.dir.set_ets_limit(ets_lim as usize);
+            }
+            if let Some(p_lim) = config.port_limit {
+                pool.dir.set_port_limit(p_lim);
             }
             let dir = Arc::clone(&pool.dir);
             (
@@ -8871,6 +9052,16 @@ impl CoreVm {
 
         #[cfg(all(feature = "beam-core", not(feature = "ets")))]
         let _ = ets_guard;
+
+        let initial_atom_bytes = if let Some(ref q) = vm_quota {
+            let proc_table = dir.process_table_bytes().0;
+            let atom_alloc = atoms.memory().allocated;
+            q.record_cat_alloc(dreamvm_core_heap::quota::CAT_PROCESSES, proc_table);
+            q.record_cat_alloc(dreamvm_core_heap::quota::CAT_ATOM, atom_alloc);
+            atom_alloc
+        } else {
+            0
+        };
 
         let creation_cell = Arc::new(AtomicU32::new(config.creation));
         let vm_id = alloc_vm_id();
@@ -8926,7 +9117,10 @@ impl CoreVm {
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins: Mutex::new(Vec::new()),
             cohort_accounts: Mutex::new(HashMap::new()),
+            memory_quota: vm_quota,
+            charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
         });
+        inner.check_memory_limit()?;
         #[cfg(feature = "beam-core")]
         if let Some(ref sub) = inner.subsystems {
             let weak_inner = Arc::downgrade(&inner);
@@ -8947,6 +9141,18 @@ impl CoreVm {
     /// Boots a pure-Rust [`NativeActorPool`]-backed [`CoreVm`] (usable even when
     /// `feature = "beam-core"` is unified across a workspace).
     pub fn start_native(config: CoreVmConfig) -> Result<Self, CoreBootError> {
+        let vm_quota = config
+            .max_memory
+            .map(dreamvm_core_heap::quota::IsolateQuotaAccount::with_max_total_bytes);
+        dreamvm_core_heap::quota::with_isolate_quota(vm_quota.as_ref(), || {
+            Self::start_native_inner(config, vm_quota.clone())
+        })
+    }
+
+    fn start_native_inner(
+        config: CoreVmConfig,
+        vm_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
+    ) -> Result<Self, CoreBootError> {
         let node_atom = Atom::from_utf8(config.node_name.as_bytes())
             .map_err(|_| CoreBootError::InvalidNodeName(config.node_name.clone()))?;
         let node_name_obj = NodeName::from_atom(node_atom.clone())
@@ -8957,7 +9163,10 @@ impl CoreVm {
             None => AtomTable::with_limit(config.atom_limit),
         });
         #[cfg(feature = "tokio")]
-        let (tokio_handle, tokio_runtime) = vm_tokio(config.tokio_handle.clone())?;
+        let (tokio_handle, tokio_runtime) = vm_tokio(
+            config.tokio_handle.clone(),
+            config.async_threads.unwrap_or(1),
+        )?;
         let signal_traps = ProcessSignalTraps::default();
         // A native-only VM has no erl_signal_server; it claims for Rust traps.
         let os_signals = if config.os_signals {
@@ -8973,8 +9182,9 @@ impl CoreVm {
         let thread_pool = ThreadTierPool::new(config.max_threads);
         #[cfg(feature = "fiber")]
         let wake_queue = FiberWakeQueue::new();
+        let sched_count = config.num_schedulers.max(1);
         let pool = NativeActorPool::new(
-            config.num_schedulers,
+            sched_count,
             Arc::clone(&atoms),
             Arc::clone(&owners),
             node_atom.as_str(),
@@ -8983,7 +9193,33 @@ impl CoreVm {
         if let Some(online) = config.online_schedulers {
             pool.dir.set_online_schedulers(online);
         }
+        if let Some(dcpu) = config.dirty_cpu_schedulers {
+            let d_tot = dcpu.clamp(1, 1024);
+            let d_on = d_tot.min(config.online_schedulers.unwrap_or(sched_count).max(1));
+            pool.dir.set_dirty_cpu_schedulers(d_tot, d_on);
+        }
+        if let Some(dio) = config.dirty_io_schedulers {
+            pool.dir.set_dirty_io_schedulers(dio);
+        }
+        if let Some(async_t) = config.async_threads {
+            pool.dir.set_async_threads(async_t);
+        }
+        if let Some(ets_lim) = config.ets_limit {
+            pool.dir.set_ets_limit(ets_lim as usize);
+        }
+        if let Some(p_lim) = config.port_limit {
+            pool.dir.set_port_limit(p_lim);
+        }
         let dir = Arc::clone(&pool.dir);
+        let initial_atom_bytes = if let Some(ref q) = vm_quota {
+            let proc_table = dir.process_table_bytes().0;
+            let atom_alloc = atoms.memory().allocated;
+            q.record_cat_alloc(dreamvm_core_heap::quota::CAT_PROCESSES, proc_table);
+            q.record_cat_alloc(dreamvm_core_heap::quota::CAT_ATOM, atom_alloc);
+            atom_alloc
+        } else {
+            0
+        };
         let creation_cell = Arc::new(AtomicU32::new(config.creation));
         let vm_id = alloc_vm_id();
         let timers = HostTimerService::new(
@@ -9038,7 +9274,19 @@ impl CoreVm {
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins: Mutex::new(Vec::new()),
             cohort_accounts: Mutex::new(HashMap::new()),
+            memory_quota: vm_quota,
+            charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
         });
+        inner.check_memory_limit()?;
+        #[cfg(feature = "beam-core")]
+        if let Some(ref sub) = inner.subsystems {
+            let weak_inner = Arc::downgrade(&inner);
+            sub.vm_context.set_halt_callback(Arc::new(move |status| {
+                if let Some(inner) = weak_inner.upgrade() {
+                    inner.halt(status);
+                }
+            }));
+        }
         Ok(Self {
             node: CoreNode { inner },
             drain_timeout: config.drain_timeout,
@@ -9057,8 +9305,10 @@ impl CoreVm {
     #[cfg(feature = "beam-core")]
     pub fn attach(vm: AttachedVm) -> Result<Self, CoreBootError> {
         let config = CoreVmConfig::new();
+        let vm_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>> = None;
+        let initial_atom_bytes = 0usize;
         #[cfg(feature = "tokio")]
-        let (tokio_handle, tokio_runtime) = vm_tokio(None)?;
+        let (tokio_handle, tokio_runtime) = vm_tokio(None, 1)?;
         let os_signals = None;
         let signal_traps = ProcessSignalTraps::default();
         let node_atom = Atom::from_utf8(vm.node_name.as_bytes())
@@ -9116,7 +9366,19 @@ impl CoreVm {
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins: Mutex::new(Vec::new()),
             cohort_accounts: Mutex::new(HashMap::new()),
+            memory_quota: vm_quota,
+            charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
         });
+        inner.check_memory_limit()?;
+        #[cfg(feature = "beam-core")]
+        if let Some(ref sub) = inner.subsystems {
+            let weak_inner = Arc::downgrade(&inner);
+            sub.vm_context.set_halt_callback(Arc::new(move |status| {
+                if let Some(inner) = weak_inner.upgrade() {
+                    inner.halt(status);
+                }
+            }));
+        }
         Ok(Self {
             node: CoreNode { inner },
             drain_timeout: config.drain_timeout,

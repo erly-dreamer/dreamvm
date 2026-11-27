@@ -94,6 +94,140 @@ fn vm_config_from_project_dir_supports_native_none_and_otp_manifests() {
     assert_eq!(otp_vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+#[test]
+fn vm_config_honors_locked_local_override_standalone_dreamvm_config_and_malformed_manifest() {
+    const LOCKED_SENTINEL: &str = "DREAMVM_CONFIG_DISCOVERY_LOCKED_CHILD";
+    const STANDALONE_SENTINEL: &str = "DREAMVM_CONFIG_DISCOVERY_STANDALONE_CHILD";
+    if let Some(repo_str) = std::env::var_os(LOCKED_SENTINEL) {
+        let repo = std::path::PathBuf::from(repo_str);
+        let cfg = VmConfig::from_project_dir(&repo).expect("DREAMVM_PROJECT_LOCKED=1 succeeds");
+        let vm = Vm::start_blocking(cfg).expect("start locked native VM");
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        return;
+    }
+    if let Some(sub_str) = std::env::var_os(STANDALONE_SENTINEL) {
+        let sub = std::path::PathBuf::from(sub_str);
+        let cfg =
+            VmConfig::from_project_dir(&sub).expect("standalone DREAMVM_CONFIG ignores parent");
+        let vm = Vm::start_blocking(cfg).expect("start standalone native VM");
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("locked_proj");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join("dreamvm.toml"),
+        "[project]\nname = \"locked_demo\"\nruntime = \"none\"\n\n[vm]\nschedulers = 1\n",
+    )
+    .unwrap();
+    // Malformed local override is ignored when DREAMVM_PROJECT_LOCKED=1:
+    std::fs::write(repo.join("dreamvm.local.toml"), "broken_local = [\n").unwrap();
+
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "vm_config_honors_locked_local_override_standalone_dreamvm_config_and_malformed_manifest",
+            "--nocapture",
+        ])
+        .env(LOCKED_SENTINEL, &repo)
+        .env("DREAMVM_PROJECT_LOCKED", "1")
+        .output()
+        .expect("spawn locked child");
+    assert!(
+        out.status.success(),
+        "locked child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Malformed `dreamvm.toml` in project dir fails loudly when no explicit config is set,
+    // while explicit `DREAMVM_CONFIG=/path/settings.toml` resolves directly without walking upward:
+    let broken_repo = tmp.path().join("broken_proj");
+    let broken_sub = broken_repo.join("nested/sub");
+    std::fs::create_dir_all(&broken_sub).unwrap();
+    std::fs::create_dir_all(broken_repo.join(".git")).unwrap();
+    std::fs::write(
+        broken_repo.join("dreamvm.toml"),
+        "[unknown_section]\nx = 1\n",
+    )
+    .unwrap();
+    let res = VmConfig::from_project_dir(&broken_sub);
+    assert!(matches!(res, Err(ConfigError::ProjectConfig(_))));
+
+    let operator_cfg = tmp.path().join("settings.toml");
+    std::fs::write(
+        &operator_cfg,
+        "[project]\nruntime = \"none\"\n\n[vm]\nschedulers = 1\n",
+    )
+    .unwrap();
+    let out2 = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "vm_config_honors_locked_local_override_standalone_dreamvm_config_and_malformed_manifest",
+            "--nocapture",
+        ])
+        .env(STANDALONE_SENTINEL, &broken_sub)
+        .env("DREAMVM_CONFIG", &operator_cfg)
+        .output()
+        .expect("spawn standalone child");
+    assert!(
+        out2.status.success(),
+        "standalone DREAMVM_CONFIG child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+}
+
+#[test]
+fn vm_config_with_otp_and_elixir_honor_explicit_env_before_reading_malformed_manifest() {
+    const CHILD_SENTINEL: &str = "DREAMVM_WITH_OTP_ELIXIR_ENV_PRECEDENCE_CHILD";
+    if std::env::var_os(CHILD_SENTINEL).is_some() {
+        let otp_cfg = VmConfig::with_otp()
+            .expect("explicit DREAMVM_OTP_ROOT must succeed despite malformed dreamvm.toml")
+            .schedulers(1);
+        let otp_vm = Vm::start_blocking(otp_cfg).expect("start OTP VM");
+        assert_eq!(otp_vm.stop_blocking(), ShutdownOutcome::Drained);
+
+        let elx_cfg = VmConfig::with_elixir()
+            .expect(
+                "explicit DREAMVM_OTP_ROOT + DREAMVM_ELIXIR_ROOT must succeed despite malformed dreamvm.toml",
+            )
+            .schedulers(1);
+        let elx_vm = Vm::start_blocking(elx_cfg).expect("start Elixir VM");
+        assert_eq!(elx_vm.stop_blocking(), ShutdownOutcome::Drained);
+        return;
+    }
+
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let elixir = dreamvm_test::toolchain::ElixirInstallation::discover().expect("discover Elixir");
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    std::fs::write(tmp.path().join("dreamvm.toml"), "broken_toml = [unclosed\n").unwrap();
+
+    let exe = std::env::current_exe().expect("test binary");
+    let out = std::process::Command::new(exe)
+        .current_dir(tmp.path())
+        .args([
+            "--exact",
+            "vm_config_with_otp_and_elixir_honor_explicit_env_before_reading_malformed_manifest",
+            "--nocapture",
+        ])
+        .env(CHILD_SENTINEL, "1")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_ELIXIR_ROOT", elixir.root())
+        .output()
+        .expect("spawn child");
+    assert!(
+        out.status.success(),
+        "explicit env precedence child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[cfg(feature = "embedded-otp")]
 #[test]
 fn vm_config_with_embedded_otp_boots_from_compiled_archive() {
@@ -136,4 +270,79 @@ fn vm_config_with_embedded_elixir_boots_from_compiled_archive() {
         .expect("Enum.join/2 succeeds on embedded Elixir");
     assert_eq!(joined, "embedded:elixir");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn vm_config_from_project_dir_applies_runtime_limits_schedulers_and_max_memory() {
+    use erly_symbols::Atom;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("sdk_parity_proj");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join("dreamvm.toml"),
+        "[project]\nname = \"sdk_parity\"\nruntime = \"otp\"\n\n\
+         [vm]\nschedulers = 2\ndirty_cpu_schedulers = 1\ndirty_io_schedulers = 3\nasync_threads = 2\n\n\
+         [limits]\nmax_ports = 1234\nmax_ets_tables = 9000\nmax_memory = \"96MiB\"\n",
+    )
+    .unwrap();
+
+    // Missing directory without DREAMVM_CONFIG returns ProjectNotFound even beneath a repo:
+    let nonexistent = repo.join("does_not_exist");
+    assert!(matches!(
+        VmConfig::from_project_dir(&nonexistent),
+        Err(ConfigError::ProjectNotFound { .. })
+    ));
+
+    let cfg = VmConfig::from_project_dir(&repo).expect("load sdk_parity manifest");
+    let vm = Vm::start_blocking(cfg).expect("boot VM from manifest");
+    let sys_int = |item: &'static str| -> i64 {
+        vm.node()
+            .eval_blocking(
+                "erlang",
+                "system_info",
+                &[Atom::known(item)],
+                scaled_deadline(Duration::from_secs(5)),
+            )
+            .unwrap_or_else(|e| panic!("system_info({item}) failed: {e}"))
+    };
+    assert_eq!(sys_int("schedulers"), 2);
+    assert_eq!(sys_int("dirty_cpu_schedulers"), 1);
+    assert_eq!(sys_int("dirty_io_schedulers"), 3);
+    assert_eq!(sys_int("thread_pool_size"), 2);
+    assert_eq!(sys_int("port_limit"), 1234);
+    assert_eq!(sys_int("ets_limit"), 9000);
+
+    // Allocating a 128 MiB binary under `max_memory = "96MiB"` must raise `system_limit`:
+    let copy_args = [
+        OwnedTerm::encode(&"x".to_owned()).expect("encode 1-byte binary"),
+        OwnedTerm::encode(&(128_i64 * 1024 * 1024)).expect("encode len"),
+    ];
+    let over_err = vm
+        .node()
+        .eval_blocking::<_, OwnedTerm>(
+            "binary",
+            "copy",
+            &copy_args,
+            scaled_deadline(Duration::from_secs(5)),
+        )
+        .expect_err("128 MiB binary allocation must fail under 96 MiB max_memory");
+    assert!(
+        over_err.to_string().contains("system_limit"),
+        "expected system_limit error, got: {over_err}"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+
+    // Impossibly tiny `max_memory = 1` fails fast at boot:
+    let tiny_err = match Vm::start_blocking(VmConfig::new().native_only().max_memory(1)) {
+        Ok(unexpected_vm) => {
+            let _ = unexpected_vm.stop_blocking();
+            panic!("expected Vm::start_blocking with max_memory(1) to fail");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        tiny_err.to_string().contains("max_memory"),
+        "expected max_memory diagnostic, got: {tiny_err}"
+    );
 }

@@ -221,7 +221,7 @@ fn run_proc_maps_wx_and_drop_child() {
 #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
 #[test]
 fn proc_self_maps_proves_strict_rx_never_rwx_and_unmaps_on_drop() {
-    const CHILD_ENV: &str = "DREAMVM_MICRO_CORE_WX_PROC_MAPS_CHILD";
+    const CHILD_ENV: &str = "DREAMVM_JIT_WX_PROC_MAPS_CHILD";
     if std::env::var_os(CHILD_ENV).is_some() {
         run_proc_maps_wx_and_drop_child();
         return;

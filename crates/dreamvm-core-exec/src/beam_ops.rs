@@ -11592,19 +11592,23 @@ fn eval_system_info(
         "logical_processors" | "logical_processors_available" | "logical_processors_online" => {
             RawWord::small(std::thread::available_parallelism().map_or(2, |n| n.get() as i64))
         }
-        // One dirty CPU scheduler per scheduler, OTP's default `+SDcpu`.
-        "dirty_cpu_schedulers" => RawWord::small(kctx.map_or(2, |k| k.dir.num_schedulers() as i64)),
+        // One dirty CPU scheduler per scheduler by default (`+SDcpu` / `DREAMVM_DIRTY_CPU_SCHEDULERS` / `[vm] dirty_cpu_schedulers`).
+        "dirty_cpu_schedulers" => {
+            RawWord::small(kctx.map_or(2, |k| k.dir.dirty_cpu_schedulers() as i64))
+        }
         "dirty_cpu_schedulers_online" => {
             RawWord::small(kctx.map_or(2, |k| k.dir.dirty_cpu_schedulers_online() as i64))
         }
-        "dirty_io_schedulers" => RawWord::small(10),
+        "dirty_io_schedulers" => {
+            RawWord::small(kctx.map_or(10, |k| k.dir.dirty_io_schedulers() as i64))
+        }
         // The scheduler running the caller (`esdp->no`, erl_bif_info.c).
         "scheduler_id" => RawWord::small(
             kctx.and_then(|k| k.dir.running_scheduler(env.self_pid))
                 .or_else(|| env.self_pid.as_pid().map(|(sched, _, _)| sched))
                 .map_or(1, |sched| i64::from(sched) + 1),
         ),
-        "thread_pool_size" => RawWord::small(1),
+        "thread_pool_size" => RawWord::small(kctx.map_or(1, |k| k.dir.async_threads() as i64)),
         "creation" => RawWord::small(
             env.code_server
                 .map_or(0, |cs| i64::from(cs.local_vm_identity().creation)),
@@ -11614,8 +11618,11 @@ fn eval_system_info(
                 .map_or(0, |s| s.live_ports().len() as i64),
         ),
         "ethread_used_tse" => RawWord::small(0),
-        "port_limit" => RawWord::small(default_port_limit() as i64),
-        "ets_limit" => RawWord::small(65_536),
+        "port_limit" => RawWord::small(
+            kctx.and_then(|k| k.dir.configured_port_limit())
+                .unwrap_or_else(default_port_limit) as i64,
+        ),
+        "ets_limit" => RawWord::small(kctx.map_or(65_536, |k| k.dir.ets_limit()) as i64),
         "ets_count" => RawWord::small(0),
         "process_count" => RawWord::small(kctx.map_or(1, |k| k.dir.process_count().max(1) as i64)),
         "process_limit" => RawWord::small(i64::from(

@@ -23,7 +23,7 @@
 #   - OTP runs pinned: `+S 1:1 +sbwt none`. Unpinned, the 32 scheduler
 #     threads' busy-wait inflated OTP fib cycles 2.6x on this box.
 #   - DREAM runs its default config (idle workers park; they contribute
-#     ~0 to user-space counters). Override via DREAM_ARGS if needed.
+#     ~0 to user-space counters). Override via DREAMVM_ARGS if needed.
 #   - Boot subtraction: each VM gets a boot-only run (same flags,
 #     immediate halt). Instructions, cycles, and net CPU subtract that
 #     baseline. total_cpu keeps the full-command task-clock. Counters

@@ -70,16 +70,16 @@ fn dream_elixir_e_preserves_string_literals() {
 }
 
 /// A compat-tool launcher (`elixir`/`iex`/`mix`/`escript`) must keep stdout
-/// pristine BY DEFAULT -- without a `DREAMVM_LOG` override. `dreamvm elixir -e
+/// pristine by default, without a `DREAMVM_LOG` override. `dreamvm elixir -e
 /// 'IO.puts(:ok)'` must print exactly `ok\n` on stdout, never the daemon's
 /// `INFO dreamvm_cli::daemon_cmd: ...` boot lines.
 ///
 /// Regression: the daemon's operator notes demote to `tracing::info!` in
 /// launcher mode (`QUIET_LAUNCHER`), but the default tracing level was raised
-/// to `warn` ONLY for the interactive shell (`args.shell`); launchers fell
+/// to `warn` only for the interactive shell (`args.shell`); launchers fell
 /// through to the config default (`info`), so the demoted notes were emitted
-/// -- onto stdout, the program's output contract. The other elixir `-e` tests
-/// set `DREAMVM_LOG=warn`, which masked this; this test deliberately does NOT.
+/// onto stdout, the program's output contract. The other elixir `-e` tests
+/// set `DREAMVM_LOG=warn`, which masked this; this test deliberately does not.
 #[cfg(unix)]
 #[test]
 fn dream_elixir_launcher_keeps_stdout_clean_without_dream_log() {

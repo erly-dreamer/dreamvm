@@ -262,6 +262,15 @@ impl IsolateQuotaAccount {
         })
     }
 
+    /// Creates a VM-wide memory ceiling account (`RaiseSystemLimit` on exhaustion).
+    #[must_use]
+    pub fn with_max_total_bytes(limit_bytes: u64) -> Arc<Self> {
+        Self::new(IsolateMemoryQuota {
+            max_total_bytes: usize::try_from(limit_bytes).unwrap_or(usize::MAX),
+            ..IsolateMemoryQuota::unlimited()
+        })
+    }
+
     #[inline(always)]
     #[must_use]
     pub const fn quota(&self) -> &IsolateMemoryQuota {
@@ -774,6 +783,18 @@ impl<T> OptionReplaceExt<T> for Option<T> {
     #[inline(always)]
     fn replace_opt(&mut self, next: Option<T>) -> Option<T> {
         core::mem::replace(self, next)
+    }
+}
+
+/// Installs or clears a persistent [`IsolateQuotaAccount`] on a scheduler worker thread.
+pub fn install_thread_isolate_quota(quota: Option<Arc<IsolateQuotaAccount>>) {
+    let active = quota.is_some();
+    ACTIVE_ISOLATE_QUOTA.with(|slot| {
+        *slot.borrow_mut() = quota;
+    });
+    ACTIVE_ISOLATE_QUOTA_ACTIVE.with(|flag| flag.set(active));
+    if !active {
+        PENDING_SOFT_WATERMARK.with(|w| w.set(None));
     }
 }
 

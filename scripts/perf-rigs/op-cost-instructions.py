@@ -13,7 +13,7 @@ qualified calls to this module and to `op_cost_probe_peer`, from a native-candid
 integer loop. The `trav_*` kinds make the same calls from an interpreter-path
 list traversal, which is where export resolution, rather than the native to
 interpreter boundary, is the cost.
-and run from OUTDIR (or pass -pa through DREAM_PROBE_DIR).
+and run from OUTDIR (or pass -pa through DREAMVM_PROBE_DIR).
 """
 import os
 import subprocess
@@ -38,7 +38,7 @@ KINDS = [
 
 
 def instructions(binary, kind, n):
-    probe_dir = os.environ.get("DREAM_PROBE_DIR", ".")
+    probe_dir = os.environ.get("DREAMVM_PROBE_DIR", ".")
     cmd = ["perf", "stat", "-e", "instructions:u", "-x,", binary, "erl", "-noshell",
            "-pa", probe_dir, "-eval", f"op_cost_probe:run({kind},{n}), halt()."]
     out = subprocess.run(cmd, capture_output=True, text=True)

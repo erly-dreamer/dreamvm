@@ -411,6 +411,8 @@ pub(super) fn select_boot_cache(
         return None;
     }
     if args.otp_root.is_some()
+        || config.toolchain_otp_root.is_some()
+        || config.toolchain_elixir_root.is_some()
         || std::env::var_os("DREAMVM_OTP_ROOT").is_some_and(|v| !v.is_empty())
         || std::env::var_os("DREAMVM_ELIXIR_ROOT").is_some_and(|v| !v.is_empty())
         || std::env::var_os("ERL_LIBS").is_some_and(|v| !v.is_empty())
@@ -443,8 +445,21 @@ pub(super) fn select_boot_cache(
         || config.scheduler.scheduler_online_count.is_some()
         || config.scheduler.scheduler_percentages.is_some()
         || config.scheduler.max_processes.is_some()
-        || std::env::var_os("SCHEDULERS").is_some_and(|v| !v.is_empty())
+        || config.scheduler.max_atoms.is_some()
+        || config.scheduler.max_ets_tables.is_some()
+        || config.scheduler.max_ports.is_some()
+        || config.scheduler.max_memory.is_some()
+        || config.scheduler.dirty_cpu_schedulers.is_some()
+        || config.scheduler.dirty_cpu_schedulers_online.is_some()
+        || config.scheduler.dirty_cpu_percentages.is_some()
+        || config.scheduler.async_threads.is_some()
+        || config.dirty_io_schedulers != 10
+        || config.scheduler.slice_reductions
+            != dreamvm_host_runtime::config::SlicePolicyConfig::default()
         || std::env::var_os("DREAMVM_SCHEDULERS").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ERL_MAX_PORTS").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ERL_MAX_ETS_TABLES").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ERL_THREAD_POOL_SIZE").is_some_and(|v| !v.is_empty())
     {
         return None;
     }
@@ -452,6 +467,11 @@ pub(super) fn select_boot_cache(
         || vm_flags.debugger_line_breakpoints.is_some()
         || vm_flags.coverage_mode.is_some()
         || vm_flags.max_ports.is_some()
+        || vm_flags.max_tables.is_some()
+        || vm_flags.dirty_io_schedulers.is_some()
+        || vm_flags.dirty_cpu_schedulers.is_some()
+        || vm_flags.dirty_cpu_schedulers_online.is_some()
+        || vm_flags.dirty_cpu_percentages.is_some()
         || vm_flags.dist_buf_busy_limit.is_some()
         || vm_flags.warning_map.is_some()
         || vm_flags.filename_encoding.is_some()

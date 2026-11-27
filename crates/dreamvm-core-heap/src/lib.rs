@@ -534,7 +534,7 @@ pub use origin_alloc::{AllocCategory, Binary, Code, Ets, OriginAlloc, OriginStat
 pub use quota::{
     ExhaustionPolicy, IsolateMemoryQuota, IsolateMemorySnapshot, IsolateQuotaAccount,
     IsolateQuotaAuditEvent, IsolateQuotaAuditFn, IsolateQuotaKind, has_active_isolate_quota,
-    with_current_isolate_quota, with_isolate_quota,
+    install_thread_isolate_quota, with_current_isolate_quota, with_isolate_quota,
 };
 pub use region::{
     BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, MaxHeapSize, MinorGcStats,

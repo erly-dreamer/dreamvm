@@ -4,17 +4,17 @@
 //! constructors backed by `dreamvm-embedded-bundles`.
 
 use std::borrow::Cow;
-use std::ops::Deref;
 
 use dreamvm_core_code::{
-    ApplicationBundle, EmbeddedArchive, RuntimeBundle as CoreRuntimeBundle, RuntimeBundleError,
-    RuntimeProfile,
+    ApplicationBundle, CodePath, EmbeddedArchive, RuntimeBundle as CoreRuntimeBundle,
+    RuntimeBundleError, RuntimeBundleProvenance, RuntimeProfile,
 };
 
 /// Immutable, per-VM runtime bundle (`Minimal`, `Otp`, or `Elixir`).
 ///
-/// Wraps [`dreamvm_core_code::RuntimeBundle`] and exposes opt-in
-/// [`RuntimeBundle::embedded_otp`] and [`RuntimeBundle::embedded_elixir`]
+/// Packages the runtime profile, optional embedded OTP and Elixir archives,
+/// and bundled [`ApplicationBundle`] payloads, with opt-in
+/// `RuntimeBundle::embedded_otp` and `RuntimeBundle::embedded_elixir`
 /// constructors when the corresponding Cargo features are enabled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeBundle(CoreRuntimeBundle);
@@ -93,27 +93,72 @@ impl RuntimeBundle {
         Self::from_archives(RuntimeProfile::Elixir, otp, elixir, applications)
     }
 
-    /// Unwrap the inner [`dreamvm_core_code::RuntimeBundle`].
+    /// Selected [`RuntimeProfile`] (`Minimal`, `Otp`, or `Elixir`).
     #[must_use]
-    pub fn into_inner(self) -> CoreRuntimeBundle {
+    pub const fn profile(&self) -> RuntimeProfile {
+        self.0.profile()
+    }
+
+    /// Canonical code-affecting provenance of this bundle.
+    #[must_use]
+    pub fn provenance(&self) -> RuntimeBundleProvenance {
+        self.0.provenance()
+    }
+
+    /// Immutable assembled application payloads carried by this bundle.
+    #[must_use]
+    pub fn applications(&self) -> &ApplicationBundle {
+        self.0.applications()
+    }
+
+    /// Whether this bundle carries an OTP runtime archive.
+    #[must_use]
+    pub const fn has_otp(&self) -> bool {
+        self.0.has_otp()
+    }
+
+    /// Whether this bundle carries an Elixir runtime archive.
+    #[must_use]
+    pub const fn has_elixir(&self) -> bool {
+        self.0.has_elixir()
+    }
+
+    /// The bundled OTP archive, if present.
+    #[must_use]
+    pub fn otp_archive(&self) -> Option<&EmbeddedArchive> {
+        self.0.otp_archive()
+    }
+
+    /// The bundled Elixir archive, if present.
+    #[must_use]
+    pub fn elixir_archive(&self) -> Option<&EmbeddedArchive> {
+        self.0.elixir_archive()
+    }
+
+    /// Install bundled code paths and archive handles onto `path`.
+    pub fn install(&self, path: &mut CodePath) {
+        self.0.install(path);
+    }
+
+    /// Register bundled immutable archives onto `path` without altering directory order.
+    pub fn register_archives(&self, path: &mut CodePath) {
+        self.0.register_archives(path);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn into_inner(self) -> CoreRuntimeBundle {
         self.0
     }
 }
 
-impl Deref for RuntimeBundle {
-    type Target = CoreRuntimeBundle;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
+#[doc(hidden)]
 impl From<CoreRuntimeBundle> for RuntimeBundle {
     fn from(inner: CoreRuntimeBundle) -> Self {
         Self(inner)
     }
 }
 
+#[doc(hidden)]
 impl From<RuntimeBundle> for CoreRuntimeBundle {
     fn from(bundle: RuntimeBundle) -> Self {
         bundle.0

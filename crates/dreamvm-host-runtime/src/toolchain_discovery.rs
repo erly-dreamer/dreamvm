@@ -7,7 +7,8 @@
 //! (`dreamvm_build::toolchain`).
 //!
 //! Discovery never spawns bare `erl` / `elixir` / `mix` literals from `PATH`.
-//! Every `PATH` candidate is resolved to an absolute canonical path, validated
+//! Every `PATH` candidate is resolved to an absolute path (preserving symlink
+//! `argv[0]` basenames so `dreamvm link` shims recognize themselves), validated
 //! for required OTP/Elixir `lib/*/ebin` directories, and (for wrapper `erl`
 //! executables) probed with `DREAMVM_OTP_DISCOVERY=1` so `dreamvm` self-shims
 //! reject discovery cleanly and scanning continues across `PATH`.
@@ -156,6 +157,10 @@ fn otp_root_from_exe_layout(exe: &Path) -> Option<PathBuf> {
 /// Probe a resolved absolute `erl` executable for `code:root_dir()` with
 /// `DREAMVM_OTP_DISCOVERY=1` set so `dreamvm` self-shims reject cleanly.
 fn probe_otp_root(abs_erl: &Path) -> Option<PathBuf> {
+    probe_otp_root_with_timeout(abs_erl, PROBE_TIMEOUT)
+}
+
+fn probe_otp_root_with_timeout(abs_erl: &Path, timeout: Duration) -> Option<PathBuf> {
     let mut cmd = Command::new(abs_erl);
     cmd.env(OTP_DISCOVERY_SENTINEL_ENV, "1")
         .args([
@@ -168,55 +173,67 @@ fn probe_otp_root(abs_erl: &Path) -> Option<PathBuf> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd.spawn().ok()?;
+    #[cfg(unix)]
+    let pgid = rustix::process::Pid::from_child(&child);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let (status, stdout_bytes) = std::thread::scope(|scope| {
-        let out_handle = scope.spawn(|| {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stdout_pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let err_handle = scope.spawn(|| {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stderr_pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = out_tx.send(buf);
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+    });
 
-        let deadline = Instant::now() + PROBE_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => {
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    let _ =
+                        rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
+                std::thread::sleep(Duration::from_millis(10));
             }
-        };
-        let out = out_handle.join().unwrap_or_default();
-        let _ = err_handle.join();
-        (status, out)
-    });
+            Err(_) => {
+                #[cfg(unix)]
+                let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = out_rx.recv_timeout(remaining).ok();
+    #[cfg(unix)]
+    let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
 
     if !status.is_some_and(|s| s.success()) {
         return None;
     }
-    let trimmed = String::from_utf8(stdout_bytes).ok()?;
+    let trimmed = String::from_utf8(stdout_bytes?).ok()?;
     let trimmed = trimmed.trim();
     if trimmed.is_empty() {
         return None;
@@ -267,8 +284,9 @@ pub fn discover_otp_root_with(
         if let Some(root) = otp_root_from_exe_layout(&candidate) {
             return Ok(Some(root));
         }
-        let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-        if let Some(root) = probe_otp_root(&canonical) {
+        // Preserve `candidate`'s own path (do not canonicalize) so an `erl -> dreamvm`
+        // symlink keeps `argv[0] = ".../erl"` when probed with `DREAMVM_OTP_DISCOVERY=1`.
+        if let Some(root) = probe_otp_root(&candidate) {
             return Ok(Some(root));
         }
     }
@@ -458,5 +476,78 @@ mod tests {
             .unwrap()
             .expect("should discover elixir root directly from layout");
         assert_eq!(found, std::fs::canonicalize(&elixir).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn otp_probe_bounds_pipe_holding_descendant_and_reaps_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wrapper_erl = tmp.path().join("erl");
+        let marker = tmp.path().join("leaked_descendant");
+        // Wrapper exits immediately without writing a valid root while a backgrounded
+        // child keeps stdout/stderr open for 30s; the 200ms probe deadline must fire
+        // and kill the entire process group so the marker is never written.
+        write_exec_script(
+            &wrapper_erl,
+            &format!(
+                "#!/bin/sh\n(sleep 2; printf leaked > '{}') &\nexit 0\n",
+                marker.display()
+            ),
+        );
+
+        let started = Instant::now();
+        let res = probe_otp_root_with_timeout(&wrapper_erl, Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        assert_eq!(res, None);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "pipe-holding descendant delayed probe beyond timeout: {elapsed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            !marker.exists(),
+            "process group kill must terminate backgrounded descendant"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn otp_discovery_preserves_symlink_argv0_when_probing_erl_shim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_store = tmp.path().join("bin_store");
+        let shim_dir = tmp.path().join("shims");
+        let wrapper_dir = tmp.path().join("wrapper");
+        let trap_otp = tmp.path().join("trap_otp");
+        let real_otp = tmp.path().join("real_otp");
+        std::fs::create_dir_all(&bin_store).unwrap();
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&wrapper_dir).unwrap();
+        make_fake_otp(&trap_otp);
+        make_fake_otp(&real_otp);
+
+        // Simulates `dreamvm`: when invoked via an `erl` symlink with `DREAMVM_OTP_DISCOVERY=1`,
+        // `basename "$0"` is `"erl"` and it rejects discovery (`exit 1`). If the caller
+        // canonicalized the symlink before spawning, `basename "$0"` would be `"dreamvm"` and
+        // this binary would return `trap_otp`.
+        let fake_dreamvm = bin_store.join("dreamvm");
+        write_exec_script(
+            &fake_dreamvm,
+            &format!(
+                "#!/bin/sh\nif [ \"$(basename \"$0\")\" = \"erl\" ] && [ \"${{DREAMVM_OTP_DISCOVERY:-}}\" = \"1\" ]; then\n  exit 1\nfi\nprintf '%s' '{}'\n",
+                trap_otp.display()
+            ),
+        );
+        std::os::unix::fs::symlink(&fake_dreamvm, shim_dir.join("erl")).unwrap();
+
+        write_exec_script(
+            &wrapper_dir.join("erl"),
+            &format!("#!/bin/sh\nprintf '%s' '{}'\n", real_otp.display()),
+        );
+
+        let joined = std::env::join_paths([&shim_dir, &wrapper_dir]).unwrap();
+        let found = discover_otp_root_with(None, None, Some(&joined))
+            .unwrap()
+            .expect("must skip symlinked erl -> dreamvm and discover real_otp");
+        assert_eq!(found, real_otp);
     }
 }

@@ -1118,9 +1118,20 @@ impl VmIsolate {
     /// Creates a new [`VmIsolate`] with explicit [`VmIsolateConfig`].
     #[must_use]
     pub fn with_config(config: VmIsolateConfig) -> Self {
+        Self::with_config_and_memory_limit(config, None)
+    }
+
+    /// Creates a new [`VmIsolate`] with explicit [`VmIsolateConfig`] and an optional byte ceiling.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_config_and_memory_limit(config: VmIsolateConfig, max_memory: Option<u64>) -> Self {
         let _ = retain_core_bif_registrations();
-        let atoms = Arc::new(AtomTable::with_limit(config.atom_limit.0));
-        Self::with_config_and_atoms(config, atoms, None)
+        let vm_quota =
+            max_memory.map(dreamvm_core_heap::quota::IsolateQuotaAccount::with_max_total_bytes);
+        let atoms = dreamvm_core_heap::quota::with_isolate_quota(vm_quota.as_ref(), || {
+            Arc::new(AtomTable::with_limit(config.atom_limit.0))
+        });
+        Self::with_config_atoms_isolate_and_memory(config, atoms, None, vm_quota)
     }
 
     /// Creates a new [`VmIsolate`] with explicit [`VmIsolateConfig`] and pre-indexed [`dreamvm_core_word::FrozenAtomBase`].
@@ -1130,18 +1141,59 @@ impl VmIsolate {
         config: VmIsolateConfig,
         frozen_atoms: Arc<dreamvm_core_word::FrozenAtomBase>,
     ) -> Self {
+        Self::with_config_frozen_atoms_and_memory_limit(config, frozen_atoms, None)
+    }
+
+    /// Creates a new [`VmIsolate`] with explicit [`VmIsolateConfig`], [`dreamvm_core_word::FrozenAtomBase`],
+    /// and an optional byte ceiling.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_config_frozen_atoms_and_memory_limit(
+        config: VmIsolateConfig,
+        frozen_atoms: Arc<dreamvm_core_word::FrozenAtomBase>,
+        max_memory: Option<u64>,
+    ) -> Self {
         let _ = retain_core_bif_registrations();
-        let atoms = Arc::new(AtomTable::with_frozen_base_and_limit(
-            frozen_atoms,
-            config.atom_limit.0,
-        ));
-        Self::with_config_and_atoms(config, atoms, None)
+        let vm_quota =
+            max_memory.map(dreamvm_core_heap::quota::IsolateQuotaAccount::with_max_total_bytes);
+        let atoms = dreamvm_core_heap::quota::with_isolate_quota(vm_quota.as_ref(), || {
+            Arc::new(AtomTable::with_frozen_base_and_limit(
+                frozen_atoms,
+                config.atom_limit.0,
+            ))
+        });
+        Self::with_config_atoms_isolate_and_memory(config, atoms, None, vm_quota)
     }
 
     pub(crate) fn with_config_and_atoms(
         config: VmIsolateConfig,
         atoms: Arc<AtomTable>,
         isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
+    ) -> Self {
+        Self::with_config_atoms_isolate_and_memory(config, atoms, isolate_state, None)
+    }
+
+    pub(crate) fn with_config_atoms_isolate_and_memory(
+        config: VmIsolateConfig,
+        atoms: Arc<AtomTable>,
+        isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
+        vm_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
+    ) -> Self {
+        dreamvm_core_heap::quota::with_isolate_quota(vm_quota.as_ref(), || {
+            Self::build_with_config_atoms_isolate_and_memory(
+                config,
+                atoms,
+                isolate_state,
+                vm_quota.clone(),
+            )
+        })
+    }
+
+    fn build_with_config_atoms_isolate_and_memory(
+        config: VmIsolateConfig,
+        atoms: Arc<AtomTable>,
+        isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
+        vm_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
     ) -> Self {
         let _ = retain_core_bif_registrations();
         let code_path = Arc::new(RwLock::new(CodePath::new()));
@@ -1253,6 +1305,16 @@ impl VmIsolate {
             &shared_lits,
         );
 
+        let initial_atom_bytes = if let Some(ref q) = vm_quota {
+            let proc_table = dir.process_table_bytes().0;
+            let atom_alloc = atoms.memory().allocated;
+            q.record_cat_alloc(dreamvm_core_heap::quota::CAT_PROCESSES, proc_table);
+            q.record_cat_alloc(dreamvm_core_heap::quota::CAT_ATOM, atom_alloc);
+            atom_alloc
+        } else {
+            0
+        };
+
         let subsystems = Arc::new(CoreVmSubsystems {
             #[cfg(feature = "ports")]
             dir: Arc::downgrade(&dir),
@@ -1271,6 +1333,8 @@ impl VmIsolate {
             ext_hooks: std::sync::OnceLock::new(),
             os_signal_scope: RwLock::new(None),
             vm_context,
+            memory_quota: vm_quota,
+            charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
             tty_output: {
                 let cs = Arc::clone(&shared_cs);
                 Arc::new(move |is_stderr, bytes: &[u8]| {
@@ -1398,6 +1462,7 @@ impl VmIsolate {
             &shared_resources,
             &shared_lits,
         );
+
         let subsystems = Arc::new(CoreVmSubsystems {
             #[cfg(feature = "ports")]
             dir: Arc::downgrade(&dir),
@@ -1416,6 +1481,8 @@ impl VmIsolate {
             ext_hooks: std::sync::OnceLock::new(),
             os_signal_scope: RwLock::new(None),
             vm_context,
+            memory_quota: None,
+            charged_atom_bytes: core::sync::atomic::AtomicUsize::new(0),
             tty_output: {
                 let cs = Arc::clone(&shared_cs);
                 Arc::new(move |is_stderr, bytes: &[u8]| {
@@ -1802,6 +1869,60 @@ impl VmIsolate {
         VmMemorySnapshot::capture()
     }
 
+    /// Returns the VM-wide [`dreamvm_core_heap::quota::IsolateQuotaAccount`]
+    /// when configured with `max_memory`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn memory_quota(&self) -> Option<&Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>> {
+        self.subsystems.memory_quota.as_ref()
+    }
+
+    fn run_with_vm_quota<R>(&self, f: impl FnOnce() -> R) -> R {
+        if let Some(ref quota) = self.subsystems.memory_quota
+            && !dreamvm_core_heap::quota::has_active_isolate_quota()
+        {
+            dreamvm_core_heap::quota::with_isolate_quota(Some(quota), f)
+        } else {
+            f()
+        }
+    }
+
+    /// Refreshes atom-table byte growth into any configured `max_memory` quota and checks
+    /// whether total live bytes fit within the ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err((used_bytes, limit_bytes))` when sampled VM memory exceeds `max_memory`.
+    #[doc(hidden)]
+    pub fn check_memory_limit(&self) -> Result<(), (u64, u64)> {
+        let Some(ref q) = self.subsystems.memory_quota else {
+            return Ok(());
+        };
+        let cur_atom = self.atoms.memory().allocated;
+        let mut prev_atom = self.subsystems.charged_atom_bytes.load(Ordering::Relaxed);
+        while cur_atom > prev_atom {
+            match self.subsystems.charged_atom_bytes.compare_exchange_weak(
+                prev_atom,
+                cur_atom,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    q.record_cat_alloc(dreamvm_core_heap::quota::CAT_ATOM, cur_atom - prev_atom);
+                    break;
+                }
+                Err(actual) => prev_atom = actual,
+            }
+        }
+        let used = q.total_live_bytes();
+        let limit = q.quota().max_total_bytes;
+        if used > limit {
+            Err((used as u64, limit as u64))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Loads a `.beam` file from `path`, running its `-on_load` hook if present.
     ///
     /// # Errors
@@ -1824,12 +1945,13 @@ impl VmIsolate {
     /// Returns [`IsolateBootError`] if bytecode validation or `-on_load` execution fails.
     pub fn load_bytes(&mut self, bytes: &[u8], label: &str) -> Result<String, IsolateBootError> {
         let options = self.code_server().load_options();
-        let code_mod = load_beam_module_with(bytes, &self.atoms, options).map_err(|e| {
-            IsolateBootError::BeamLoad {
+        let atoms = Arc::clone(&self.atoms);
+        let code_mod = self
+            .run_with_vm_quota(|| load_beam_module_with(bytes, &atoms, options))
+            .map_err(|e| IsolateBootError::BeamLoad {
                 label: label.to_owned(),
                 detail: format!("{e:?}"),
-            }
-        })?;
+            })?;
         let mod_name = self
             .atoms
             .resolve(code_mod.name_atom)
@@ -1863,11 +1985,19 @@ impl VmIsolate {
                 }
             }
             CoreClusterBackend::Multi(pool) => {
-                pool.load_beam_module(code_mod, std::time::Duration::from_secs(30))
-                    .map_err(|e| IsolateBootError::BeamLoad {
-                        label: mod_name.clone(),
-                        detail: format!("{e:?}"),
-                    })?;
+                let quota = subs.memory_quota.clone();
+                let run_multi_load = || {
+                    pool.load_beam_module(code_mod, std::time::Duration::from_secs(30))
+                        .map_err(|e| IsolateBootError::BeamLoad {
+                            label: mod_name.clone(),
+                            detail: format!("{e:?}"),
+                        })
+                };
+                if quota.is_some() && !dreamvm_core_heap::quota::has_active_isolate_quota() {
+                    dreamvm_core_heap::quota::with_isolate_quota(quota.as_ref(), run_multi_load)?;
+                } else {
+                    run_multi_load()?;
+                }
             }
         }
         self.drain_resource_finalizers();
@@ -2328,13 +2458,30 @@ impl VmIsolate {
         args: &[EtfTerm],
     ) -> RawWord {
         let cs = self.code_server();
-        let det_args: Vec<DetachedTerm> = args
-            .iter()
-            .map(|t| etf_to_detached(&self.atoms, &cs.global_literals(), t))
-            .collect();
-        match &mut self.cluster {
+        let atoms = Arc::clone(&self.atoms);
+        let quota = self.subsystems.memory_quota.clone();
+        let det_args: Vec<DetachedTerm> =
+            if quota.is_some() && !dreamvm_core_heap::quota::has_active_isolate_quota() {
+                dreamvm_core_heap::quota::with_isolate_quota(quota.as_ref(), || {
+                    args.iter()
+                        .map(|t| etf_to_detached(&atoms, &cs.global_literals(), t))
+                        .collect()
+                })
+            } else {
+                args.iter()
+                    .map(|t| etf_to_detached(&atoms, &cs.global_literals(), t))
+                    .collect()
+            };
+        let spawn = |cluster: &mut CoreClusterBackend| match cluster {
             CoreClusterBackend::Single(sim) => sim.spawn_beam_mfa(module, function, &det_args),
             CoreClusterBackend::Multi(pool) => pool.spawn_beam_mfa(module, function, &det_args),
+        };
+        if quota.is_some() && !dreamvm_core_heap::quota::has_active_isolate_quota() {
+            dreamvm_core_heap::quota::with_isolate_quota(quota.as_ref(), || {
+                spawn(&mut self.cluster)
+            })
+        } else {
+            spawn(&mut self.cluster)
         }
     }
 
@@ -3963,6 +4110,10 @@ struct CoreVmSubsystems {
     os_signal_scope: RwLock<Option<dreamvm_resources::os_signal::OsSignalScope>>,
     /// Settings, services, accounting, and environment this VM's code reads.
     vm_context: Arc<dreamvm_resources::vm_settings::VmContext>,
+    /// Optional VM-wide byte ceiling (`[limits] max_memory` / `DREAMVM_MAX_MEMORY`).
+    memory_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
+    /// Atom-table bytes already charged into `memory_quota`.
+    charged_atom_bytes: core::sync::atomic::AtomicUsize,
     /// Where `prim_tty:write_nif/2` sends this VM's output: its host writer.
     tty_output: dreamvm_bif_stdlib::prim_tty_nif::TtyOutput,
 }
@@ -3976,6 +4127,17 @@ impl CoreVmSubsystems {
     }
 
     fn enter_turn_scopes<R>(&self, f: impl FnOnce() -> R) -> R {
+        if let Some(ref quota) = self.memory_quota
+            && !dreamvm_core_heap::quota::has_active_isolate_quota()
+        {
+            return dreamvm_core_heap::quota::with_isolate_quota(Some(quota), || {
+                self.enter_turn_scopes_inner(f)
+            });
+        }
+        self.enter_turn_scopes_inner(f)
+    }
+
+    fn enter_turn_scopes_inner<R>(&self, f: impl FnOnce() -> R) -> R {
         let with_net = || {
             #[cfg(feature = "net")]
             {
@@ -4066,11 +4228,17 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         dreamvm_resources::os_signal::bind_thread_scope(self.os_signal_scope());
         dreamvm_resources::vm_settings::install(Some(Arc::clone(&self.vm_context)));
         dreamvm_bif_stdlib::prim_tty_nif::bind_thread_output(Some(Arc::clone(&self.tty_output)));
+        if let Some(ref quota) = self.memory_quota {
+            dreamvm_core_heap::quota::install_thread_isolate_quota(Some(Arc::clone(quota)));
+        }
         self.with_ext((), |ext| ext.on_scheduler_thread_start(sched_id));
     }
 
     fn on_scheduler_thread_stop(&self, sched_id: u16) {
         self.with_ext((), |ext| ext.on_scheduler_thread_stop(sched_id));
+        if self.memory_quota.is_some() {
+            dreamvm_core_heap::quota::install_thread_isolate_quota(None);
+        }
         #[cfg(feature = "fs")]
         dreamvm_bif_io::core_file::set_thread_core_file_registry(None);
         #[cfg(feature = "net")]
@@ -5526,18 +5694,18 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
     fn standalone_erlang_is_alive_is_accepted_by_export_verifier_and_virtual_node_sandbox() {
         use crate::script_sandbox::{SandboxSurface, ScriptEvalError, ScriptSandboxBuilder};
 
-        let mut vm = CoreVm::new();
+        let mut vm = VmIsolate::new();
         assert!(
             vm.verify_beam_module_exports([("erlang", "is_alive", 0)])
                 .is_ok(),
-            "standalone CoreVm::verify_beam_module_exports must accept erlang:is_alive/0"
+            "standalone VmIsolate::verify_beam_module_exports must accept erlang:is_alive/0"
         );
         let bad_arity = vm
             .verify_beam_module_exports([("erlang", "is_alive", 1)])
             .expect_err("erlang:is_alive/1 must fail export verification");
         assert_eq!(
             bad_arity.mismatches,
-            vec![CoreBeamExportMismatch::ArityMismatch {
+            vec![dreamvm_nif::BeamExportMismatch::ArityMismatch {
                 module: "erlang".to_owned(),
                 function: "is_alive".to_owned(),
                 expected_arity: 1,

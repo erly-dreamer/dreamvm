@@ -87,7 +87,7 @@ pub fn init(format: Format, default_directive: &str) -> bool {
 /// - `file` is the resolved file target (built by the CLI from `VmConfig`,
 ///   which folds `DREAMVM_LOG_FILE` > `dreamvm.toml [logging] file` > stderr).
 ///   `None` falls back to reading `DREAMVM_LOG_FILE` directly so callers without
-///   a resolved config (and the legacy env-only path) still route to a file.
+///   a resolved config still route to a file.
 ///   An unwritable path warns and falls back to stderr (degrade, never crash).
 ///   When the target carries a rotation policy, the file is size-rolled.
 ///
@@ -194,17 +194,33 @@ fn open_log_file(path: &Path) -> Option<Arc<File>> {
 }
 
 /// Build the env filter: `DREAMVM_LOG` > `RUST_LOG` > `default_directive`.
-fn build_filter(default_directive: &str) -> EnvFilter {
-    if let Ok(dream_log) = std::env::var("DREAMVM_LOG")
-        && let Ok(f) = EnvFilter::try_new(&dream_log)
+///
+/// Empty or whitespace-only `DREAMVM_LOG` / `RUST_LOG` values are ignored so
+/// `DREAMVM_LOG=""` falls through to `RUST_LOG` rather than silencing it.
+fn build_filter_from(
+    dream_log: Option<&str>,
+    rust_log: Option<&str>,
+    default_directive: &str,
+) -> EnvFilter {
+    if let Some(dl) = dream_log.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(f) = EnvFilter::try_new(dl)
+    {
+        return f;
+    }
+    if let Some(rl) = rust_log.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(f) = EnvFilter::try_new(rl)
     {
         return f;
     }
     let directive = otp_level_directive(default_directive).unwrap_or(default_directive);
     let directive = default_filter_directive(directive);
-    EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(&directive))
-        .unwrap_or_else(|_| EnvFilter::new("info"))
+    EnvFilter::try_new(&directive).unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
+fn build_filter(default_directive: &str) -> EnvFilter {
+    let dream_log = std::env::var("DREAMVM_LOG").ok();
+    let rust_log = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    build_filter_from(dream_log.as_deref(), rust_log.as_deref(), default_directive)
 }
 
 /// Add default target filters for noisy third-party internals.
@@ -336,6 +352,30 @@ mod tests {
         assert_eq!(
             build_filter("dreamvm_core_exec=trace").max_level_hint(),
             Some(LevelFilter::TRACE)
+        );
+    }
+
+    #[test]
+    fn empty_dreamvm_log_falls_through_to_rust_log() {
+        use tracing_subscriber::filter::LevelFilter;
+
+        assert_eq!(
+            build_filter_from(Some(""), Some("debug"), "error").max_level_hint(),
+            Some(LevelFilter::DEBUG),
+            "empty DREAMVM_LOG=\"\" must fall through to RUST_LOG instead of silencing it"
+        );
+        assert_eq!(
+            build_filter_from(Some("   "), Some("trace"), "error").max_level_hint(),
+            Some(LevelFilter::TRACE)
+        );
+        assert_eq!(
+            build_filter_from(Some("warn"), Some("trace"), "error").max_level_hint(),
+            Some(LevelFilter::WARN),
+            "non-empty DREAMVM_LOG still overrides RUST_LOG"
+        );
+        assert_eq!(
+            build_filter_from(Some(""), Some(""), "error").max_level_hint(),
+            Some(LevelFilter::ERROR)
         );
     }
 

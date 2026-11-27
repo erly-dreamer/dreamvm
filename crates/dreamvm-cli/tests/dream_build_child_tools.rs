@@ -55,7 +55,7 @@ fn write_alias_project(project: &Path) -> PathBuf {
 
   defp child_roundtrip(_args) do
     expression = ~S"""
-    parent = System.fetch_env!("DREAM_ALIAS_PARENT_PID")
+    parent = System.fetch_env!("DREAMVM_ALIAS_PARENT_PID")
     child = System.pid()
     if parent == child, do: raise("mix alias did not start a child VM")
 
@@ -67,7 +67,7 @@ fn write_alias_project(project: &Path) -> PathBuf {
       end
 
     File.write!(
-      System.fetch_env!("DREAM_CHILD_MARKER"),
+      System.fetch_env!("DREAMVM_CHILD_MARKER"),
       Enum.join([
         "result=" <> ChildAliasProbe.result(),
         "parent=" <> parent,
@@ -79,7 +79,7 @@ fn write_alias_project(project: &Path) -> PathBuf {
 
     status =
       Mix.shell().cmd({"mix", ["run", "--no-start", "-e", expression]},
-        env: [{"DREAM_ALIAS_PARENT_PID", System.pid()}],
+        env: [{"DREAMVM_ALIAS_PARENT_PID", System.pid()}],
         stderr_to_stdout: true
       )
 
@@ -408,7 +408,7 @@ end
     let marker = write_alias_project(&alias_project);
     let alias = generated_mix(&binary, &alias_project, &empty_path)
         .arg("child_roundtrip")
-        .env("DREAM_CHILD_MARKER", &marker)
+        .env("DREAMVM_CHILD_MARKER", &marker)
         .output()
         .expect("run Mix child alias");
     assert!(

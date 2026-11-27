@@ -34,7 +34,7 @@ main() ->
     line("unloaded_path",
          filename:basename(code:which(dream_code_which_unloaded))),
     line("absent", code:which(dream_code_which_absent)),
-    BytesDir = os:getenv("DREAM_WHICH_BYTES"),
+    BytesDir = os:getenv("DREAMVM_WHICH_BYTES"),
     Beam = filename:join(BytesDir, "dream_code_which_loaded.beam"),
     {ok, Binary} = file:read_file(Beam),
     {module, dream_code_which_loaded} =
@@ -69,7 +69,7 @@ fn command(
         .args(["-noshell", "-pa"])
         .arg(code_dir)
         .args(["-eval", "dream_code_which_probe:main()."])
-        .env("DREAM_WHICH_BYTES", bytes_dir)
+        .env("DREAMVM_WHICH_BYTES", bytes_dir)
         .env("DREAMVM_OTP_ROOT", otp_root)
         .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");

@@ -312,7 +312,7 @@ const GATED_START_APP: &str = r#"-module(gated_start_app).
 -export([start/2, stop/1, init/1]).
 
 start(_Type, _Args) ->
-    Dir = os:getenv("DREAM_GATED_START_DIR"),
+    Dir = os:getenv("DREAMVM_GATED_START_DIR"),
     ok = file:write_file(filename:join(Dir, "entered"), <<>>),
     await_release(filename:join(Dir, "release")),
     supervisor:start_link(?MODULE, []).
@@ -380,7 +380,7 @@ fn daemon_start_reports_readiness_after_the_application_starts() {
         "--start",
         "gated_start_app",
     ])
-    .env("DREAM_GATED_START_DIR", &*work);
+    .env("DREAMVM_GATED_START_DIR", &*work);
     let child = support::spawn_bounded(&mut cmd);
 
     let entered_by = Instant::now() + Duration::from_secs(30);

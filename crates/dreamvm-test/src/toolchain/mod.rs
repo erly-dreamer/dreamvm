@@ -52,7 +52,7 @@
 //! - [`ElixirInstallation`] resolves an Elixir root and its application
 //!   `ebin` directories.
 //! - `discover()` on either type reads the environment and `PATH` and caches
-//!   successful results per `(DREAM_*_ROOT, PATH)` snapshot; `from_root()`
+//!   successful results per `(DREAMVM_*_ROOT, PATH)` snapshot; `from_root()`
 //!   selects an explicit root without environment access.
 //! - [`run_bounded`], [`output_bounded`], and [`spawn_bounded`] run child
 //!   processes in dedicated process groups with event-driven pipe-EOF wakeup.
@@ -119,7 +119,7 @@ fn ebin_dirs_cache() -> &'static Mutex<HashMap<EbinCacheKey, Vec<PathBuf>>> {
 /// OTP does not measure what it claims to, and silently passing is worse than
 /// not running. `cargo xtask check-version-stamps` keeps this agreeing with
 /// every other structural version reference.
-pub const PINNED_OTP_VERSION: &str = env!("DREAM_PINNED_OTP_VERSION");
+pub const PINNED_OTP_VERSION: &str = env!("DREAMVM_PINNED_OTP_VERSION");
 
 /// A discovered or explicitly selected OTP installation.
 #[derive(Clone, Debug, Eq, PartialEq)]

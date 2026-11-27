@@ -427,10 +427,72 @@ fn daemon_check_release_root_flag_beats_env_var() {
             "--release-root",
             tmp.path().to_str().unwrap(),
         ])
-        // Set DREAMVM_RELEASE_ROOT to something that does NOT exist -- if it
+        // Set DREAMVM_RELEASE_ROOT to something that does not exist: if it
         // were consulted first, discovery would fail or fall through.
         .env("DREAMVM_RELEASE_ROOT", "/nonexistent/release/root")
         .assert()
         .success()
         .stdout(predicate::str::contains("3.0.0"));
+}
+
+#[test]
+fn daemon_check_accepts_all_epmd_modes_and_rejects_partial_tls_env_without_manifest() {
+    let empty_dir = tempfile::TempDir::new().expect("tempdir");
+
+    for mode in ["auto", "embedded", "external", "private", "none"] {
+        dreamvm_cli()
+            .current_dir(empty_dir.path())
+            .args(["daemon", "--check"])
+            .env("DREAMVM_EPMD_MODE", mode)
+            .assert()
+            .success();
+    }
+
+    // Partial DREAMVM_TLS_* with no `dreamvm.toml` must fail loudly with status 2
+    // instead of silently downgrading to plaintext distribution:
+    dreamvm_cli()
+        .current_dir(empty_dir.path())
+        .args(["daemon", "--check"])
+        .env("DREAMVM_TLS_CERT", "/tmp/only_cert.pem")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "incomplete `[node.tls]` configuration",
+        ));
+
+    dreamvm_cli()
+        .current_dir(empty_dir.path())
+        .args(["daemon", "--check"])
+        .env("DREAMVM_TLS_CERT", "/tmp/cert.pem")
+        .env("DREAMVM_TLS_KEY", "/tmp/key.pem")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "incomplete `[node.tls]` configuration",
+        ));
+
+    // Complete triple via DREAMVM_TLS_{CERT,KEY,CA} without `dreamvm.toml` succeeds:
+    dreamvm_cli()
+        .current_dir(empty_dir.path())
+        .args(["daemon", "--check"])
+        .env("DREAMVM_TLS_CERT", "/tmp/cert.pem")
+        .env("DREAMVM_TLS_KEY", "/tmp/key.pem")
+        .env("DREAMVM_TLS_CA", "/tmp/ca.pem")
+        .assert()
+        .success();
+
+    // Explicit `--config FILE` succeeds even when implicit CWD `dreamvm.toml` is malformed:
+    let dirty_dir = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(dirty_dir.path().join("dreamvm.toml"), "invalid = [\n").unwrap();
+    let valid_toml = dream_toml_file("[node]\nepmd_mode = \"private\"\n");
+    dreamvm_cli()
+        .current_dir(dirty_dir.path())
+        .args([
+            "daemon",
+            "--check",
+            "--config",
+            valid_toml.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
 }

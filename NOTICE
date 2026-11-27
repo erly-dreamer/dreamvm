@@ -20,7 +20,7 @@ embedded alongside the OTP artifacts in the binary blob.
 Source: https://github.com/erlang/otp (pinned version per `mise.toml`).
 
 To build without bundling OTP, compile `dreamvm-cli` with
-`--no-default-features`. To boot the daemon with that build, set `DREAM_OTP_ROOT`
+`--no-default-features`. To boot the daemon with that build, set `DREAMVM_OTP_ROOT`
 or pass `--otp-root` with the path to an installed OTP. Use `--otp-root auto`
 to discover OTP through an installed `erl` on `PATH`.
 

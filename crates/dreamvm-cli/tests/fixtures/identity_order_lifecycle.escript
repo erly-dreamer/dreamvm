@@ -226,7 +226,7 @@ global_lookup_status(Name, Expected) ->
 
 start_isolated_mnesia() ->
     Dir =
-        case os:getenv("DREAM_IDENTITY_MNESIA_DIR") of
+        case os:getenv("DREAMVM_IDENTITY_MNESIA_DIR") of
             false -> erlang:error(missing_mnesia_scratch_directory);
             Value -> Value
         end,

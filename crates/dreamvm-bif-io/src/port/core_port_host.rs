@@ -1349,6 +1349,17 @@ impl CorePortHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
     }
 
+    /// Configures the maximum number of simultaneously open ports (`+Q`, `DREAMVM_MAX_PORTS`, `ERL_MAX_PORTS`, `[limits] max_ports`).
+    pub fn set_max_ports(&self, max_ports: usize) {
+        self.table.set_max_ports(max_ports);
+    }
+
+    /// Returns the configured maximum number of simultaneously open ports.
+    #[must_use]
+    pub fn max_ports(&self) -> usize {
+        self.table.max_ports()
+    }
+
     /// Number of currently open ports tracked in `metas` (used by `SNAP-1` pre-I/O readiness check).
     #[must_use]
     pub fn active_external_port_count(&self) -> usize {

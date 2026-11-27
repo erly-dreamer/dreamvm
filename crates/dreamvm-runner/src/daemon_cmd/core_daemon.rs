@@ -186,40 +186,41 @@ fn run_core_node_inner(
         &env_tuples,
     )?;
 
-    let (mut scheduler_total, mut scheduler_online) = {
+    let (scheduler_total, scheduler_online, dirty_cpu_total, dirty_cpu_online) = {
         let counts = resolve_scheduler_counts_with_percentages(
             config.scheduler.scheduler_count,
             config.scheduler.scheduler_online_count,
             config.scheduler.scheduler_percentages,
+            config.scheduler.dirty_cpu_schedulers,
         )?;
-        let _ = resolve_dirty_cpu_scheduler_counts(
+        let (dirty_total, dirty_online) = resolve_dirty_cpu_scheduler_counts(
             counts.total,
             counts.online,
             config.scheduler.dirty_cpu_schedulers,
             config.scheduler.dirty_cpu_schedulers_online,
             config.scheduler.dirty_cpu_percentages,
         )?;
-        (counts.total, counts.online)
+        (counts.total, counts.online, dirty_total, dirty_online)
     };
-    if config.scheduler.scheduler_count.is_none()
-        && let Ok(raw_sched) = std::env::var("SCHEDULERS")
-        && let Ok(parsed_s) = raw_sched.trim().parse::<usize>()
-        && parsed_s >= 1
-    {
-        scheduler_total = parsed_s.clamp(1, 1024);
-        scheduler_online = scheduler_total;
-    }
 
     let (vm_flags, _) = parse_effective_vm_flags(&args, effective_vm_args)?;
     let limits = CoreVmLimits {
         process: resolve_process_limit(config.scheduler.max_processes)?,
-        atom: resolve_atom_limit(&args, effective_vm_args)?,
+        atom: resolve_atom_limit(&args, effective_vm_args, config.scheduler.max_atoms)?,
         slice_policy: crate::core_engine::core_slice_policy_from_config(
             config.scheduler.slice_reductions,
         ),
+        max_memory: config.scheduler.max_memory,
     };
     // `dreamvm daemon` is the launcher; the `erl`-family tools arrive with erlexec's flags.
     let daemon = !launch_state.erlexec_prepared;
+    let async_threads = resolved_async_threads(
+        &args,
+        effective_vm_args,
+        config.scheduler.async_threads,
+        daemon,
+        config.node.is_some(),
+    )?;
     let jit_startup_grace = launch_state
         .elixir_cli_startup
         .then(|| Arc::new(AtomicBool::new(true)));
@@ -321,6 +322,22 @@ fn run_core_node_inner(
         .map_err(DaemonError::load)?
     };
     seed_vm_settings(vm.vm_context().settings(), &vm_flags);
+    vm.dir()
+        .set_dirty_cpu_schedulers(dirty_cpu_total, dirty_cpu_online);
+    vm.dir().set_dirty_io_schedulers(config.dirty_io_schedulers);
+    vm.dir().set_async_threads(async_threads);
+    if let Some(ets_quota) = config.scheduler.max_ets_tables_quota {
+        #[cfg(feature = "ets")]
+        vm.ets_registry().set_max_tables(ets_quota);
+    }
+    if let Some(ets_limit) = resolve_effective_ets_limit(&args, &vm_flags, &config) {
+        vm.dir().set_ets_limit(ets_limit as usize);
+    }
+    if let Some(port_max) = resolve_effective_port_limit(&args, &vm_flags, &config) {
+        #[cfg(feature = "ports")]
+        vm.port_host().set_max_ports(port_max);
+        vm.dir().set_port_limit(port_max);
+    }
     if let Some(bytes) = vm_flags.dist_buf_busy_limit {
         vm.dir().set_dist_buf_busy_limit(bytes as usize);
     }
@@ -383,8 +400,9 @@ fn run_core_node_inner(
         if let Some(ref qualified_name) = config.node {
             let (net_ticktime, tick_intensity) = kernel_tick_options(&env_tuples);
             // As OTP's `net_kernel:init/1` decides, only `erl_epmd` registers with an
-            // EPMD; `-no_epmd` leaves it out of `net_sup`.
-            let erl_epmd = config.dist.effective_epmd_module() == "erl_epmd"
+            // EPMD; `-no_epmd` (or `epmd_mode = "none"`) leaves it out of `net_sup`.
+            let erl_epmd = config.dist.epmd_mode != dreamvm_host_runtime::config::EpmdMode::None
+                && config.dist.effective_epmd_module() == "erl_epmd"
                 && !init_flag_groups(&boot_args)
                     .0
                     .iter()
@@ -452,6 +470,15 @@ fn run_core_node_inner(
             insert_before_start_flags(&mut boot_args, &[format!("-{key}"), port.to_string()]);
         }
     }
+    if config.dist.epmd_mode == dreamvm_host_runtime::config::EpmdMode::None
+        && config.node.is_some()
+        && !init_flag_groups(&boot_args)
+            .0
+            .iter()
+            .any(|(k, _)| k == "no_epmd")
+    {
+        insert_before_start_flags(&mut boot_args, &["-no_epmd".to_owned()]);
+    }
     // Kernel starts `net_sup` only from the `-name` / `-sname` init flag
     // (`erl_distribution:start_link/0`), so a name configured another way
     // (`--name`, `DREAMVM_NODE`, `dreamvm.toml`) reaches it as that flag. Its
@@ -483,7 +510,7 @@ fn run_core_node_inner(
         );
     }
     // DREAM's boot extensions run after OTP's boot script, before the command line's own
-    // `-s`, `-run` and `-eval` instructions: `dreamvm_boot` starts the `dreamvm.toml [boot]
+    // `-s`, `-run` and `-eval` instructions: `dreamvm_boot` starts the `dreamvm.toml [project]
     // start_apps` and `--start` applications, and for `dreamvm daemon` adds the
     // `dream_ring_buffer` logger handler. An `erl`-family tool's log output stays OTP's.
     let mut flag = vec![
@@ -573,15 +600,27 @@ fn run_core_node_inner(
                 && effective_vm_args.is_none()
                 && config.code_paths.is_empty(),
         );
+        if let Err((used, limit)) = vm.check_memory_limit() {
+            abort_and_join_task(runtime, health_listener);
+            return Err(DaemonError::load(format!(
+                "boot: VM memory usage ({used} bytes) exceeds configured max_memory limit ({limit} bytes)"
+            )));
+        }
         if let Err(e) = vm.boot_through_init(&boot_args) {
             abort_and_join_task(runtime, health_listener);
             return Err(DaemonError::load(format!("boot: {e}")));
+        }
+        if let Err((used, limit)) = vm.check_memory_limit() {
+            abort_and_join_task(runtime, health_listener);
+            return Err(DaemonError::load(format!(
+                "boot: VM memory usage ({used} bytes) exceeds configured max_memory limit ({limit} bytes)"
+            )));
         }
     }
 
     if config.node.is_none() {
         if std::env::var("RELEASE_DISTRIBUTION").as_deref() == Ok("none") {
-            daemon_enote!("note: RELEASE_DISTRIBUTION=none -- running non-distributed");
+            daemon_enote!("note: RELEASE_DISTRIBUTION=none; running non-distributed");
         } else {
             daemon_enote!("note: no node name configured; running non-distributed");
         }
@@ -789,11 +828,16 @@ fn build_core_daemon_code_path(
             .filter(|r| Path::new(r).join("bin").is_dir() || Path::new(r).join("lib").is_dir())
     });
     let configured_otp_source = explicit_root.is_some()
-        || std::env::var_os("DREAMVM_OTP_ROOT").is_some()
+        || std::env::var_os("DREAMVM_OTP_ROOT").is_some_and(|v| !v.is_empty())
+        || config.toolchain_otp_root.is_some()
         || bundle.has_otp();
 
     let otp_source = if configured_otp_source {
-        Some(resolve_otp_source(args, bundle)?)
+        Some(resolve_otp_source(
+            args,
+            config.toolchain_otp_root.as_deref(),
+            bundle,
+        )?)
     } else if let Some(root) = entries
         .iter()
         .find(|p| is_app_ebin(p, "kernel"))
@@ -806,7 +850,7 @@ fn build_core_daemon_code_path(
     } else if needs_otp_libs {
         // A boot that needs OTP and finds none fails with the resolution error rather
         // than booting a VM with no `init` to run its start instructions.
-        match resolve_otp_source(args, bundle) {
+        match resolve_otp_source(args, config.toolchain_otp_root.as_deref(), bundle) {
             Ok(source) => Some(source),
             Err(error) => Some(
                 discover_otp_root_auto()
@@ -850,7 +894,11 @@ fn build_core_daemon_code_path(
         }
     }
 
-    append_embedded_elixir_paths(&mut entries, bundle);
+    append_elixir_paths(
+        &mut entries,
+        config.toolchain_elixir_root.as_deref(),
+        bundle,
+    )?;
 
     if !entries.iter().any(|p| p.as_os_str() == ".") {
         entries.push(PathBuf::from("."));
@@ -1123,16 +1171,18 @@ fn assemble_core_init_args(
 
 /// `init:boot/1` arguments for `dreamvm run`, which boots OTP without a shell or `.erlang`,
 /// or `None` without an OTP runtime to boot. Its code path reaches OTP's code server as
-/// `erl -pa`/`-pz` would put it: `pa` first, in order, then `dreamvm.toml [code] paths` and
+/// `erl -pa`/`-pz` would put it: `pa` first, in order, then `dreamvm.toml` `[project] code_paths` and
 /// the bundled ebins, then OTP, then `pz`. The last start instruction runs the entry
 /// function where `init` runs `-run` and `-eval` (`dreamvm_boot:run_entry/0`).
 pub(crate) fn run_boot_args(
     bundle: &RuntimeBundle,
+    config_otp_root: Option<&Path>,
     pa: &[PathBuf],
     code_paths: &[PathBuf],
     pz: &[PathBuf],
 ) -> Option<Vec<String>> {
-    let (_, embedded, on_disk) = super::discover_otp_ebins_for_core_vm(None, bundle);
+    let (_, embedded, on_disk) =
+        super::discover_otp_ebins_for_core_vm(None, config_otp_root, bundle);
     let root = match (embedded, on_disk) {
         (Some(_), _) => EMBEDDED_OTP_ROOT.to_owned(),
         (None, Some(root)) => root.to_string_lossy().into_owned(),
@@ -1171,7 +1221,7 @@ pub(crate) fn run_boot_args(
     Some(boot_args)
 }
 
-/// The `-pa` groups that put `dreamvm.toml [code] paths` and an assembled executable's
+/// The `-pa` groups that put `dreamvm.toml` `[project] code_paths` and an assembled executable's
 /// bundled application ebins on OTP's code server path, below the command line's own
 /// paths and above OTP. `init` puts the last `-pa` group first (`init:path_flags/1`),
 /// so these lead the boot arguments: the bundled ebins, and an `elixir` profile's
@@ -1327,6 +1377,7 @@ pub(super) fn extract_root_from_args(args: &DaemonArgs) -> Result<Option<String>
 
 pub(super) fn resolve_otp_source(
     args: &DaemonArgs,
+    config_otp_root: Option<&Path>,
     bundle: &RuntimeBundle,
 ) -> Result<OtpSource, DaemonError> {
     let explicit_storage = extract_root_from_args(args)?;
@@ -1335,11 +1386,12 @@ pub(super) fn resolve_otp_source(
             .as_deref()
             .filter(|r| Path::new(r).join("bin").is_dir() || Path::new(r).join("lib").is_dir())
     });
-    resolve_otp_source_opt(explicit, bundle)
+    resolve_otp_source_opt(explicit, config_otp_root, bundle)
 }
 
 pub(super) fn resolve_otp_source_opt(
     otp_root: Option<&str>,
+    config_otp_root: Option<&Path>,
     bundle: &RuntimeBundle,
 ) -> Result<OtpSource, DaemonError> {
     if let Some(raw) = otp_root {
@@ -1355,21 +1407,46 @@ pub(super) fn resolve_otp_source_opt(
                 });
         }
         let p = PathBuf::from(raw);
-        if p.is_dir() {
-            return Ok(OtpSource::OnDisk(p));
+        if !p.is_dir() {
+            return Err(DaemonError::usage(format!(
+                "--otp-root {raw}: not a directory (and not the literal `auto`)"
+            )));
         }
-        return Err(DaemonError::usage(format!(
-            "--otp-root {raw}: not a directory (and not the literal `auto`)"
-        )));
+        if !dreamvm_host_runtime::toolchain_discovery::is_valid_otp_root(&p) {
+            return Err(DaemonError::usage(format!(
+                "--otp-root {raw}: not a valid OTP installation root (missing lib/kernel-*/ebin and lib/stdlib-*/ebin)"
+            )));
+        }
+        let abs = std::path::absolute(&p).unwrap_or(p);
+        return Ok(OtpSource::OnDisk(abs));
     }
 
-    if let Ok(root) = std::env::var("DREAMVM_OTP_ROOT") {
+    if let Ok(root) = std::env::var("DREAMVM_OTP_ROOT")
+        && !root.is_empty()
+    {
         let p = PathBuf::from(&root);
-        if p.is_dir() {
-            return Ok(OtpSource::OnDisk(p));
+        if !p.is_dir() {
+            return Err(DaemonError::usage(format!(
+                "DREAMVM_OTP_ROOT is set but is not a directory: {root}"
+            )));
+        }
+        if !dreamvm_host_runtime::toolchain_discovery::is_valid_otp_root(&p) {
+            return Err(DaemonError::usage(format!(
+                "DREAMVM_OTP_ROOT is not a valid OTP installation root (missing lib/kernel-*/ebin and lib/stdlib-*/ebin): {root}"
+            )));
+        }
+        let abs = std::path::absolute(&p).unwrap_or(p);
+        return Ok(OtpSource::OnDisk(abs));
+    }
+
+    if let Some(cfg_root) = config_otp_root {
+        if dreamvm_host_runtime::toolchain_discovery::is_valid_otp_root(cfg_root) {
+            let abs = std::path::absolute(cfg_root).unwrap_or_else(|_| cfg_root.to_path_buf());
+            return Ok(OtpSource::OnDisk(abs));
         }
         return Err(DaemonError::usage(format!(
-            "DREAMVM_OTP_ROOT is set but is not a directory: {root}"
+            "[toolchain] otp_root in dreamvm.toml is not a valid OTP installation root: {}",
+            cfg_root.display()
         )));
     }
 
@@ -1378,9 +1455,9 @@ pub(super) fn resolve_otp_source_opt(
     }
 
     Err(DaemonError::usage(
-        "this build has no embedded OTP; set DREAMVM_OTP_ROOT=<path>, pass \
-         --otp-root <path>, or pass --otp-root auto to discover an OTP install \
-         via the `erl` on PATH"
+        "this build has no embedded OTP; set DREAMVM_OTP_ROOT=<path>, configure [toolchain] \
+         otp_root in dreamvm.toml, pass --otp-root <path>, or pass --otp-root auto to discover \
+         an OTP install via the `erl` on PATH"
             .to_string(),
     ))
 }
@@ -1399,19 +1476,61 @@ pub(super) fn otp_lib_ebins_on_disk(root: &Path) -> Option<Vec<PathBuf>> {
     Some(ebins)
 }
 
-pub(super) fn append_embedded_elixir_paths(entries: &mut Vec<PathBuf>, bundle: &RuntimeBundle) {
+pub(super) fn append_elixir_paths(
+    entries: &mut Vec<PathBuf>,
+    config_elixir_root: Option<&Path>,
+    bundle: &RuntimeBundle,
+) -> Result<(), DaemonError> {
+    if let Some(raw_env) = std::env::var_os("DREAMVM_ELIXIR_ROOT").filter(|v| !v.is_empty()) {
+        let raw_str = raw_env
+            .into_string()
+            .map_err(|_| DaemonError::usage("DREAMVM_ELIXIR_ROOT must be valid UTF-8"))?;
+        let env_root = PathBuf::from(dreamvm_host_runtime::config::substitute_env_vars(&raw_str));
+        if !dreamvm_host_runtime::toolchain_discovery::is_valid_elixir_root(&env_root) {
+            return Err(DaemonError::load(format!(
+                "DREAMVM_ELIXIR_ROOT is not a valid Elixir installation root (missing lib/elixir/ebin): {}",
+                env_root.display()
+            )));
+        }
+        if let Some(ebins) = otp_lib_ebins_on_disk(&env_root) {
+            for ebin in ebins {
+                if !entries.contains(&ebin) {
+                    entries.push(ebin);
+                }
+            }
+        }
+        return Ok(());
+    }
+    if let Some(cfg_root) = config_elixir_root {
+        if !dreamvm_host_runtime::toolchain_discovery::is_valid_elixir_root(cfg_root) {
+            return Err(DaemonError::load(format!(
+                "[toolchain] elixir_root in dreamvm.toml is not a valid Elixir installation root (missing lib/elixir/ebin): {}",
+                cfg_root.display()
+            )));
+        }
+        if let Some(ebins) = otp_lib_ebins_on_disk(cfg_root) {
+            for ebin in ebins {
+                if !entries.contains(&ebin) {
+                    entries.push(ebin);
+                }
+            }
+        }
+        return Ok(());
+    }
     let Some(elixir) = bundle.elixir_archive() else {
-        return;
+        return Ok(());
     };
     for ebin in elixir.lib_ebin_dirs() {
         if !entries.contains(&ebin) {
             entries.push(ebin);
         }
     }
+    Ok(())
 }
 
 pub(crate) fn augment_run_code_path_with_otp_libs(
     code_path: &mut CodePath,
+    config_otp_root: Option<&Path>,
     bundle: &RuntimeBundle,
 ) {
     if code_path
@@ -1421,7 +1540,7 @@ pub(crate) fn augment_run_code_path_with_otp_libs(
     {
         return;
     }
-    match resolve_otp_source_opt(None, bundle) {
+    match resolve_otp_source_opt(None, config_otp_root, bundle) {
         Ok(OtpSource::OnDisk(root)) => {
             if let Some(ebins) = otp_lib_ebins_on_disk(&root) {
                 code_path.add_paths(ebins);
@@ -1436,39 +1555,14 @@ pub(crate) fn augment_run_code_path_with_otp_libs(
 }
 
 pub(super) fn discover_otp_root_auto() -> Option<PathBuf> {
-    let me = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
-    for erl in path_candidates("erl") {
-        if let (Ok(resolved), Some(me)) = (erl.canonicalize(), me.as_ref())
-            && resolved == *me
-        {
-            continue;
-        }
-
-        let Ok(out) = std::process::Command::new(&erl)
-            .args([
-                "-noshell",
-                "-boot",
-                "no_dot_erlang",
-                "-eval",
-                r#"io:format("~s", [code:root_dir()]), halt(0)."#,
-            ])
-            .env("DREAMVM_OTP_DISCOVERY", "1")
-            .output()
-        else {
-            continue;
-        };
-        if !out.status.success() {
-            continue;
-        }
-        let Ok(stdout) = String::from_utf8(out.stdout) else {
-            continue;
-        };
-        let root = PathBuf::from(stdout.trim());
-        if root.is_dir() {
-            return Some(root);
-        }
-    }
-    None
+    let path_var = std::env::var_os("PATH");
+    dreamvm_host_runtime::toolchain_discovery::discover_otp_root_with(
+        None,
+        None,
+        path_var.as_deref(),
+    )
+    .ok()
+    .flatten()
 }
 
 pub(crate) fn path_candidates(name: &str) -> Vec<PathBuf> {
@@ -1491,6 +1585,7 @@ pub(super) fn resolve_scheduler_counts_with_percentages(
     scheduler_count: Option<i32>,
     scheduler_online_count: Option<i32>,
     percentages: Option<(u32, u32)>,
+    dirty_cpu_schedulers: Option<i32>,
 ) -> Result<SchedulerCounts, DaemonError> {
     const DEBUG_TEST_PIN: usize = 2;
 
@@ -1498,18 +1593,22 @@ pub(super) fn resolve_scheduler_counts_with_percentages(
         .ok()
         .and_then(|v| v.trim().parse::<i32>().ok());
     let no_test_pin = std::env::var_os("DREAMVM_SCHEDULERS_NO_TEST_PIN").is_some();
+    let real_host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
     let host_default = if cfg!(debug_assertions)
         && !no_test_pin
         && scheduler_count.is_none()
         && scheduler_online_count.is_none()
         && env_count.is_none()
     {
-        DEBUG_TEST_PIN
+        match dirty_cpu_schedulers {
+            Some(d) if d > 0 => DEBUG_TEST_PIN.max((d as usize).min(real_host_cores)),
+            _ => DEBUG_TEST_PIN,
+        }
     } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .max(1)
+        real_host_cores
     };
 
     let total_spec = scheduler_count.or(env_count);
@@ -1630,9 +1729,65 @@ pub(super) fn extract_async_threads(
     Ok(vm_flags.async_threads)
 }
 
+fn beam_env_lookup(args: &DaemonArgs, key: &str) -> Option<String> {
+    if let Some(overlay) = args.beam_env_set.iter().rev().find_map(|entry| {
+        entry
+            .split_once('=')
+            .and_then(|(k, value)| (k == key).then_some(value))
+    }) {
+        return (!overlay.is_empty()).then(|| overlay.to_owned());
+    }
+    if args.beam_env == BeamEnvMode::Inherit {
+        return std::env::var(key).ok().filter(|v| !v.is_empty());
+    }
+    None
+}
+
+fn resolve_effective_ets_limit(
+    args: &DaemonArgs,
+    vm_flags: &dreamvm_host_runtime::config::VmFlags,
+    config: &VmConfig,
+) -> Option<u32> {
+    if let Some(plus_e) = vm_flags.max_tables {
+        return Some(plus_e.max(8_192));
+    }
+    if let Some(cfg_max) = config.scheduler.max_ets_tables_quota {
+        return Some(cfg_max);
+    }
+    beam_env_lookup(args, "ERL_MAX_ETS_TABLES")
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .map(|n| n.max(8_192))
+}
+
+fn resolve_effective_port_limit(
+    args: &DaemonArgs,
+    vm_flags: &dreamvm_host_runtime::config::VmFlags,
+    config: &VmConfig,
+) -> Option<usize> {
+    let round_otp_ports = |n: u64| -> usize {
+        (n.clamp(1024, (1 << 27) - 1)
+            .next_power_of_two()
+            .min(1 << 27)) as usize
+    };
+    if let Some(plus_q) = vm_flags.max_ports {
+        return Some(round_otp_ports(plus_q));
+    }
+    if let Some(cfg_max) = config.scheduler.max_ports {
+        return Some(
+            usize::try_from(cfg_max)
+                .unwrap_or(1 << 27)
+                .clamp(1024, 1 << 27),
+        );
+    }
+    beam_env_lookup(args, "ERL_MAX_PORTS")
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(round_otp_ports)
+}
+
 pub(super) fn resolved_async_threads(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
+    configured_async_threads: Option<u32>,
     is_daemon: bool,
     is_distributed: bool,
 ) -> Result<usize, DaemonError> {
@@ -1649,12 +1804,18 @@ pub(super) fn resolved_async_threads(
             .split_once('=')
             .and_then(|(key, value)| (key == "ERL_THREAD_POOL_SIZE").then_some(value))
     });
+    if let Some(configured) = overlay {
+        return Ok(otp_async_threads_from_env(configured));
+    }
+    if let Some(configured) = configured_async_threads {
+        return Ok((configured as usize).clamp(1, 1024));
+    }
     let inherited = if args.beam_env == BeamEnvMode::Inherit {
         std::env::var("ERL_THREAD_POOL_SIZE").ok()
     } else {
         None
     };
-    if let Some(configured) = overlay.or(inherited.as_deref()) {
+    if let Some(configured) = inherited.as_deref() {
         return Ok(otp_async_threads_from_env(configured));
     }
     if !is_daemon && !is_distributed {
@@ -1857,15 +2018,18 @@ fn prewarm_module_list_parallel(
     if resolved_cows.is_empty() {
         return;
     }
+    let quota = vm.memory_quota().cloned();
     let options = cs.load_options();
     if max_workers <= 1 || resolved_cows.len() < 8 {
-        let loaded: Vec<_> = resolved_cows
-            .iter()
-            .filter_map(|cow| {
-                dreamvm_core_code::beam_loader::load_beam_module_with(cow, atoms, options).ok()
-            })
-            .collect();
-        cs.insert_prelowered_modules(options, loaded);
+        dreamvm_core_heap::quota::with_isolate_quota(quota.as_ref(), || {
+            let loaded: Vec<_> = resolved_cows
+                .iter()
+                .filter_map(|cow| {
+                    dreamvm_core_code::beam_loader::load_beam_module_with(cow, atoms, options).ok()
+                })
+                .collect();
+            cs.insert_prelowered_modules(options, loaded);
+        });
         return;
     }
     let workers = (resolved_cows.len() / 8).clamp(2, max_workers.min(8));
@@ -1875,35 +2039,41 @@ fn prewarm_module_list_parallel(
         let mut handles = Vec::with_capacity(workers - 1);
         for _ in 1..workers {
             let cursor_ref = &cursor;
+            let worker_quota = quota.clone();
             handles.push(scope.spawn(move || {
                 dreamvm_alloc::use_thread_caches();
-                let mut local = Vec::with_capacity(slices_ref.len() / workers + 2);
-                loop {
-                    let idx = cursor_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    let Some(cow) = slices_ref.get(idx) else {
-                        break;
-                    };
-                    if let Ok(m) =
-                        dreamvm_core_code::beam_loader::load_beam_module_with(cow, atoms, options)
-                    {
-                        local.push(m);
+                dreamvm_core_heap::quota::with_isolate_quota(worker_quota.as_ref(), || {
+                    let mut local = Vec::with_capacity(slices_ref.len() / workers + 2);
+                    loop {
+                        let idx = cursor_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        let Some(cow) = slices_ref.get(idx) else {
+                            break;
+                        };
+                        if let Ok(m) = dreamvm_core_code::beam_loader::load_beam_module_with(
+                            cow, atoms, options,
+                        ) {
+                            local.push(m);
+                        }
                     }
-                }
-                local
+                    local
+                })
             }));
         }
-        let mut main_batch = Vec::with_capacity(slices_ref.len() / workers + 2);
-        loop {
-            let idx = cursor.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let Some(cow) = slices_ref.get(idx) else {
-                break;
-            };
-            if let Ok(m) =
-                dreamvm_core_code::beam_loader::load_beam_module_with(cow, atoms, options)
-            {
-                main_batch.push(m);
+        let main_batch = dreamvm_core_heap::quota::with_isolate_quota(quota.as_ref(), || {
+            let mut main_batch = Vec::with_capacity(slices_ref.len() / workers + 2);
+            loop {
+                let idx = cursor.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let Some(cow) = slices_ref.get(idx) else {
+                    break;
+                };
+                if let Ok(m) =
+                    dreamvm_core_code::beam_loader::load_beam_module_with(cow, atoms, options)
+                {
+                    main_batch.push(m);
+                }
             }
-        }
+            main_batch
+        });
         let mut all = Vec::with_capacity(workers);
         all.push(main_batch);
         for h in handles {
@@ -1913,7 +2083,9 @@ fn prewarm_module_list_parallel(
         }
         all
     });
-    cs.insert_prelowered_modules(options, batches.into_iter().flatten());
+    dreamvm_core_heap::quota::with_isolate_quota(quota.as_ref(), || {
+        cs.insert_prelowered_modules(options, batches.into_iter().flatten());
+    });
 }
 
 const OTP_CLI_PREWARM_COHORT: &[&str] = &[
@@ -2093,7 +2265,7 @@ fn prewarm_boot_and_elixir_modules(
     boot_args: &[String],
     include_elixir_cohort: bool,
 ) {
-    if vm.code_server().is_from_boot_snapshot() {
+    if vm.code_server().is_from_boot_snapshot() || vm.atoms().limit().capacity() < 65_536 {
         return;
     }
     let max_workers = std::thread::available_parallelism().map_or(1, usize::from);
@@ -2238,12 +2410,13 @@ fn otp_async_threads_from_env(value: &str) -> usize {
 pub(super) fn validate_preboot_vm_flags(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
+    configured_max_atoms: Option<u64>,
 ) -> Result<(), DaemonError> {
     use dreamvm_host_runtime::config::report_unrecognized_vm_flags;
 
     let (_, unknown) = parse_effective_vm_flags(args, effective_vm_args)?;
     report_unrecognized_vm_flags(&unknown).map_err(|e| DaemonError::usage(e.to_string()))?;
-    resolve_atom_limit(args, effective_vm_args).map(|_| ())
+    resolve_atom_limit(args, effective_vm_args, configured_max_atoms).map(|_| ())
 }
 
 fn parse_effective_vm_flags(
@@ -2256,15 +2429,16 @@ fn parse_effective_vm_flags(
         .map_err(|error| DaemonError::emulator_flag(error.to_string()))
 }
 
-/// `+t`, validated like `erl_init.c` (`bad atom table size`).
+/// `+t` or `[limits] max_atoms` / `DREAMVM_MAX_ATOMS`, validated like `erl_init.c` (`bad atom table size`).
 fn resolve_atom_limit(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
+    configured_max_atoms: Option<u64>,
 ) -> Result<dreamvm_core_word::AtomLimit, DaemonError> {
     use dreamvm_core_word::AtomLimit;
 
     let (vm_flags, _) = parse_effective_vm_flags(args, effective_vm_args)?;
-    match vm_flags.atom_table_size {
+    match vm_flags.atom_table_size.or(configured_max_atoms) {
         None => Ok(AtomLimit::DEFAULT),
         Some(requested) => AtomLimit::from_request(requested).ok_or_else(|| {
             DaemonError::emulator_flag(format!(
@@ -2292,6 +2466,67 @@ fn resolve_process_limit(
             ))
         }),
     }
+}
+
+/// Resolved VM topology and resource limits shared by single-call `dreamvm run` and `dreamvm erl`.
+pub(crate) struct ResolvedRunVmSettings {
+    pub(crate) scheduler_total: usize,
+    pub(crate) scheduler_online: usize,
+    pub(crate) dirty_cpu_total: usize,
+    pub(crate) dirty_cpu_online: usize,
+    pub(crate) dirty_io_schedulers: usize,
+    pub(crate) async_threads: usize,
+    pub(crate) limits: CoreVmLimits,
+    pub(crate) ets_quota: Option<u32>,
+    pub(crate) ets_limit: Option<u32>,
+    pub(crate) port_limit: Option<usize>,
+}
+
+pub(crate) fn resolve_run_vm_settings(
+    config: &VmConfig,
+) -> Result<ResolvedRunVmSettings, DaemonError> {
+    let counts = resolve_scheduler_counts_with_percentages(
+        config.scheduler.scheduler_count,
+        config.scheduler.scheduler_online_count,
+        config.scheduler.scheduler_percentages,
+        config.scheduler.dirty_cpu_schedulers,
+    )?;
+    let (dirty_cpu_total, dirty_cpu_online) = resolve_dirty_cpu_scheduler_counts(
+        counts.total,
+        counts.online,
+        config.scheduler.dirty_cpu_schedulers,
+        config.scheduler.dirty_cpu_schedulers_online,
+        config.scheduler.dirty_cpu_percentages,
+    )?;
+    let default_args = DaemonArgs::default();
+    let default_flags = dreamvm_host_runtime::config::VmFlags::default();
+    let async_threads = resolved_async_threads(
+        &default_args,
+        None,
+        config.scheduler.async_threads,
+        false,
+        false,
+    )?;
+    let limits = CoreVmLimits {
+        process: resolve_process_limit(config.scheduler.max_processes)?,
+        atom: resolve_atom_limit(&default_args, None, config.scheduler.max_atoms)?,
+        slice_policy: crate::core_engine::core_slice_policy_from_config(
+            config.scheduler.slice_reductions,
+        ),
+        max_memory: config.scheduler.max_memory,
+    };
+    Ok(ResolvedRunVmSettings {
+        scheduler_total: counts.total,
+        scheduler_online: counts.online,
+        dirty_cpu_total,
+        dirty_cpu_online,
+        dirty_io_schedulers: config.dirty_io_schedulers,
+        async_threads,
+        limits,
+        ets_quota: config.scheduler.max_ets_tables_quota,
+        ets_limit: resolve_effective_ets_limit(&default_args, &default_flags, config),
+        port_limit: resolve_effective_port_limit(&default_args, &default_flags, config),
+    })
 }
 
 /// Maps a VM halt to the process exit code. A halt that carried a crash-dump slogan prints it

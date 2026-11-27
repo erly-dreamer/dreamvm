@@ -1939,7 +1939,7 @@ impl Drop for PortReservation<'_> {
 /// `PortDriver` engine.
 pub struct PortTable {
     dir: RwLock<PortDir>,
-    max_ports: usize,
+    max_ports: AtomicUsize,
     max_buffer_bytes: usize,
     next_ticket_id: AtomicU64,
     atom_noproc: u32,
@@ -1964,12 +1964,21 @@ impl PortTable {
                 slots: Vec::new(),
                 free_slots: Vec::new(),
             }),
-            max_ports: max_ports.min(MAX_PORTS),
+            max_ports: AtomicUsize::new(max_ports.min(MAX_PORTS)),
             max_buffer_bytes: max_buffer_bytes.min(MAX_PORT_BUFFER_BYTES),
             next_ticket_id: AtomicU64::new(1),
             atom_noproc,
             atom_closed,
         }
+    }
+
+    pub fn max_ports(&self) -> usize {
+        self.max_ports.load(Ordering::Acquire)
+    }
+
+    pub fn set_max_ports(&self, max_ports: usize) {
+        self.max_ports
+            .store(max_ports.clamp(1, MAX_PORTS), Ordering::Release);
     }
 
     pub fn live_port_count(&self) -> usize {
@@ -2071,7 +2080,7 @@ impl PortTable {
                 };
                 (arc, idx, gen_val & GEN_MASK)
             } else {
-                if dir.slots.len() >= self.max_ports {
+                if dir.slots.len() >= self.max_ports() {
                     return Err(PortError::SystemLimit);
                 }
                 let idx = dir.slots.len() as u32;

@@ -33,7 +33,7 @@ fn otp_command(
             "-eval",
             &format!("os_cmd_trap_parity:{function}(), halt(0)."),
         ])
-        .env("DREAM_OS_CMD_PROBE_DIR", directory);
+        .env("DREAMVM_OS_CMD_PROBE_DIR", directory);
     command
 }
 
@@ -49,7 +49,7 @@ fn dream_command(
         .arg(fixture)
         .arg(format!("os_cmd_trap_parity:{function}/0"))
         .env("DREAMVM_OTP_ROOT", otp.root())
-        .env("DREAM_OS_CMD_PROBE_DIR", directory)
+        .env("DREAMVM_OS_CMD_PROBE_DIR", directory)
         .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command

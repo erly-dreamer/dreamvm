@@ -218,13 +218,13 @@ fn namespaced_erl_epmd_runs_only_for_a_named_node_and_never_hides_failure() {
     let command = support::executable_tempfile(
         "custom-epmd",
         ".sh",
-        "#!/bin/sh\nprintf started > \"$DREAM_EPMD_MARKER\"\n",
+        "#!/bin/sh\nprintf started > \"$DREAMVM_EPMD_MARKER\"\n",
     );
     let command = command.to_string_lossy().into_owned();
 
     dreamvm_cli()
         .args(["erl", "-epmd", &command, "-noshell", "-eval", "halt()."])
-        .env("DREAM_EPMD_MARKER", &marker)
+        .env("DREAMVM_EPMD_MARKER", &marker)
         .timeout(std::time::Duration::from_secs(30))
         .assert()
         .success()
@@ -252,7 +252,7 @@ fn namespaced_erl_epmd_runs_only_for_a_named_node_and_never_hides_failure() {
             "-eval",
             "io:format(\"FAILED_BOOT_EVAL_RAN~n\"), halt().",
         ])
-        .env("DREAM_EPMD_MARKER", &marker)
+        .env("DREAMVM_EPMD_MARKER", &marker)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .timeout(std::time::Duration::from_secs(30))
         .assert()
@@ -284,7 +284,7 @@ fn namespaced_erl_epmd_runs_only_for_a_named_node_and_never_hides_failure() {
             "-eval",
             "io:format(\"FAILED_BOOT_EVAL_RAN~n\"), halt().",
         ])
-        .env("DREAM_EPMD_MARKER", &marker)
+        .env("DREAMVM_EPMD_MARKER", &marker)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .timeout(std::time::Duration::from_secs(30))
         .assert()

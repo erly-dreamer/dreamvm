@@ -7520,6 +7520,13 @@ impl Node {
         &self.core
     }
 
+    /// The node's module search path, when it hosts BEAM code.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn code_path(&self) -> Option<&Arc<std::sync::RwLock<CodePath>>> {
+        self.core.code_path()
+    }
+
     /// Local [`NodeName`].
     #[inline]
     #[must_use]
@@ -9915,6 +9922,48 @@ impl VmConfig {
         self
     }
 
+    /// Sets the dirty CPU scheduler count (`1..=1024`), as `erl +SDcpu` does.
+    #[must_use]
+    pub fn dirty_cpu_schedulers(mut self, count: usize) -> Self {
+        self.core = self.core.dirty_cpu_schedulers(count);
+        self
+    }
+
+    /// Sets the dirty I/O scheduler count (`1..=1024`), as `erl +SDio` does.
+    #[must_use]
+    pub fn dirty_io_schedulers(mut self, count: usize) -> Self {
+        self.core = self.core.dirty_io_schedulers(count);
+        self
+    }
+
+    /// Sets the async thread pool size (`1..=1024`), as `erl +A` does.
+    #[must_use]
+    pub fn async_threads(mut self, count: usize) -> Self {
+        self.core = self.core.async_threads(count);
+        self
+    }
+
+    /// Sets the open port limit (`[limits] max_ports` / `DREAMVM_MAX_PORTS`).
+    #[must_use]
+    pub fn port_limit(mut self, limit: usize) -> Self {
+        self.core = self.core.port_limit(limit);
+        self
+    }
+
+    /// Sets the hard ETS table quota and reported `ets_limit` (`[limits] max_ets_tables` / `DREAMVM_MAX_ETS_TABLES`).
+    #[must_use]
+    pub fn ets_limit(mut self, limit: u32) -> Self {
+        self.core = self.core.ets_limit(limit, true);
+        self
+    }
+
+    /// Sets a VM-wide byte ceiling (`[limits] max_memory` / `DREAMVM_MAX_MEMORY`).
+    #[must_use]
+    pub fn max_memory(mut self, bytes: u64) -> Self {
+        self.core = self.core.max_memory(bytes);
+        self
+    }
+
     /// Configures child-command shim installation policy.
     #[must_use]
     pub fn child_command_policy(mut self, policy: ChildCommandPolicy) -> Self {
@@ -10094,7 +10143,13 @@ impl VmConfig {
     /// found.
     #[cfg(feature = "beam-std")]
     pub fn with_otp() -> Result<Self, ConfigError> {
-        let (cfg_otp, _) = toolchain_roots_from_cwd();
+        let has_explicit_otp_env =
+            std::env::var_os("DREAMVM_OTP_ROOT").is_some_and(|v| !v.is_empty());
+        let cfg_otp = if has_explicit_otp_env {
+            None
+        } else {
+            toolchain_roots_from_cwd()?.0
+        };
         attach_otp_runtime(Self::new(), cfg_otp.as_deref())
     }
 
@@ -10110,7 +10165,30 @@ impl VmConfig {
     /// be found.
     #[cfg(feature = "beam-std")]
     pub fn with_elixir() -> Result<Self, ConfigError> {
-        let (cfg_otp, cfg_elixir) = toolchain_roots_from_cwd();
+        let otp_env = std::env::var_os("DREAMVM_OTP_ROOT");
+        let elixir_env = std::env::var_os("DREAMVM_ELIXIR_ROOT");
+        let has_otp_env = otp_env.as_ref().is_some_and(|v| !v.is_empty());
+        let has_elixir_env = elixir_env.as_ref().is_some_and(|v| !v.is_empty());
+        if has_otp_env {
+            let _ =
+                crate::toolchain_discovery::discover_otp_root_with(otp_env.as_deref(), None, None)?;
+        }
+        if has_elixir_env {
+            let _ = crate::toolchain_discovery::discover_elixir_root_with(
+                elixir_env.as_deref(),
+                None,
+                None,
+            )?;
+        }
+        let (cfg_otp, cfg_elixir) = if has_otp_env && has_elixir_env {
+            (None, None)
+        } else {
+            let (co, ce) = toolchain_roots_from_cwd()?;
+            (
+                if has_otp_env { None } else { co },
+                if has_elixir_env { None } else { ce },
+            )
+        };
         attach_elixir_runtime(Self::new(), cfg_otp.as_deref(), cfg_elixir.as_deref())
     }
 
@@ -10146,8 +10224,8 @@ impl VmConfig {
     #[cfg(feature = "config")]
     pub fn from_project_dir(start_dir: &Path) -> Result<Self, ConfigError> {
         use crate::config::unified::{
-            ProjectRuntime, SubcommandKind, UnifiedCliOverrides, UnifiedDreamToml,
-            UnifiedEnvOverrides, UnifiedResolveInputs, discover_project_root, resolve_unified,
+            ProjectRuntime, SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides,
+            discover_project_root, load_and_resolve_unified_from_dir,
         };
 
         let env = UnifiedEnvOverrides::from_process_env()?;
@@ -10159,91 +10237,32 @@ impl VmConfig {
             ..UnifiedCliOverrides::default()
         };
 
-        let (manifest_dir, base_file, local_file, runtime_file) =
-            if let Some(ref explicit_path) = env.config_path {
-                let raw = std::fs::read_to_string(explicit_path).map_err(|source| {
-                    crate::config::UnifiedConfigError::MissingExplicitConfig {
-                        path: explicit_path.clone(),
-                        source,
-                    }
-                })?;
-                let parsed = UnifiedDreamToml::parse(&raw)?;
-                let dir = explicit_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| start_dir.to_path_buf());
-                let is_canonical_manifest = explicit_path
-                    .file_name()
-                    .is_some_and(|n| n == "dreamvm.toml");
-                let local_file = if !locked && SubcommandKind::Run.allows_local_override() {
-                    let local_path = dir.join("dreamvm.local.toml");
-                    if local_path.is_file() {
-                        let local_raw = std::fs::read_to_string(&local_path).map_err(|source| {
-                            crate::config::UnifiedConfigError::Io {
-                                path: local_path,
-                                source,
-                            }
-                        })?;
-                        Some(UnifiedDreamToml::parse(&local_raw)?)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if is_canonical_manifest {
-                    (dir, Some(parsed), local_file, None)
-                } else {
-                    (dir, None, local_file, Some((explicit_path.clone(), parsed)))
-                }
-            } else {
-                let Some(root) = discover_project_root(start_dir)? else {
-                    return Err(ConfigError::ProjectNotFound {
-                        start_dir: start_dir.to_path_buf(),
-                    });
-                };
-                let raw = std::fs::read_to_string(&root.manifest_path).map_err(|source| {
-                    crate::config::UnifiedConfigError::Io {
-                        path: root.manifest_path.clone(),
-                        source,
-                    }
-                })?;
-                let base = UnifiedDreamToml::parse(&raw)?;
-                let local_file = if !locked && SubcommandKind::Run.allows_local_override() {
-                    let local_path = root.root_dir.join("dreamvm.local.toml");
-                    if local_path.is_file() {
-                        let local_raw = std::fs::read_to_string(&local_path).map_err(|source| {
-                            crate::config::UnifiedConfigError::Io {
-                                path: local_path,
-                                source,
-                            }
-                        })?;
-                        Some(UnifiedDreamToml::parse(&local_raw)?)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                (root.root_dir, Some(base), local_file, None)
-            };
+        if env.config_path.is_none()
+            && (!start_dir.exists() || discover_project_root(start_dir)?.is_none())
+        {
+            return Err(ConfigError::ProjectNotFound {
+                start_dir: start_dir.to_path_buf(),
+            });
+        }
 
-        let resolved = resolve_unified(&UnifiedResolveInputs {
-            subcommand: SubcommandKind::Run,
-            cli,
-            env,
-            runtime_file,
-            local_file,
-            base_file,
-            host_target: None,
-        })?;
+        let (manifest_dir, resolved) =
+            load_and_resolve_unified_from_dir(start_dir, false, SubcommandKind::Run, &cli, &env)?;
         let eff = &resolved.effective;
+        let is_non_default = |key: &str| {
+            resolved
+                .provenance_of(key)
+                .is_some_and(|r| !matches!(r, crate::config::unified::ConfigRung::Default))
+        };
 
         let mut cfg = Self::new();
         if let Some(scheds) = eff.schedulers {
             cfg = cfg.schedulers(scheds);
         }
+        if let Some(dcpu) = eff.dirty_cpu_schedulers {
+            cfg = cfg.dirty_cpu_schedulers(dcpu);
+        }
+        cfg = cfg.dirty_io_schedulers(eff.dirty_io_schedulers);
+        cfg = cfg.async_threads(eff.async_threads);
         if let Some(ref node) = eff.node_name {
             cfg = cfg.node_name(node.clone());
         }
@@ -10254,16 +10273,24 @@ impl VmConfig {
         };
         cfg = cfg.process_limit(ProcessLimit::new(eff.max_processes as u64)?);
         cfg = cfg.atom_limit(AtomLimit::new(eff.max_atoms as u64)?);
+        if is_non_default("limits.max_ports") {
+            cfg = cfg.port_limit(eff.max_ports);
+        }
+        if is_non_default("limits.max_ets_tables") {
+            cfg = cfg.ets_limit(u32::try_from(eff.max_ets_tables).unwrap_or(u32::MAX));
+        }
+        if let Some(mem) = eff.max_memory {
+            cfg = cfg.max_memory(mem.as_bytes());
+        }
 
-        let resolve_rel = |p: &Path| -> std::path::PathBuf {
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                manifest_dir.join(p)
-            }
-        };
-        let cfg_otp = eff.toolchain_otp_root.as_deref().map(resolve_rel);
-        let cfg_elixir = eff.toolchain_elixir_root.as_deref().map(resolve_rel);
+        let cfg_otp = eff
+            .toolchain_otp_root
+            .as_deref()
+            .map(|p| resolved.anchor_path("toolchain.otp_root", p, &manifest_dir));
+        let cfg_elixir = eff
+            .toolchain_elixir_root
+            .as_deref()
+            .map(|p| resolved.anchor_path("toolchain.elixir_root", p, &manifest_dir));
 
         match eff.runtime {
             ProjectRuntime::None => {
@@ -10316,7 +10343,8 @@ impl VmConfig {
         #[cfg(feature = "beam-core")]
         if eff.runtime != ProjectRuntime::None {
             for cp in &eff.code_paths {
-                cfg = cfg.library_dir(resolve_rel(cp));
+                cfg =
+                    cfg.library_dir(resolved.anchor_path("project.code_paths", cp, &manifest_dir));
             }
             if let Some(lib_dirs) = std::env::var_os("DREAMVM_BEAM_LIB_DIRS") {
                 for dir in std::env::split_paths(&lib_dirs) {
@@ -10386,67 +10414,55 @@ pub enum ConfigError {
 }
 
 #[cfg(feature = "beam-std")]
-fn toolchain_roots_from_cwd() -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+fn toolchain_roots_from_cwd()
+-> Result<(Option<std::path::PathBuf>, Option<std::path::PathBuf>), ConfigError> {
     #[cfg(feature = "config")]
     {
         use crate::config::unified::{
-            SubcommandKind, UnifiedCliOverrides, UnifiedDreamToml, UnifiedEnvOverrides,
-            UnifiedResolveInputs, discover_project_root, resolve_unified,
+            SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides, discover_project_root,
+            load_and_resolve_unified_from_dir,
         };
-        let Ok(cwd) = std::env::current_dir() else {
-            return (None, None);
+        let env = UnifiedEnvOverrides::from_process_env()?;
+        let locked = std::env::var("DREAMVM_PROJECT_LOCKED")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+        let cli = UnifiedCliOverrides {
+            locked,
+            ..UnifiedCliOverrides::default()
         };
-        let Ok(Some(root)) = discover_project_root(&cwd) else {
-            return (None, None);
-        };
-        let Ok(raw) = std::fs::read_to_string(&root.manifest_path) else {
-            return (None, None);
-        };
-        let Ok(base) = UnifiedDreamToml::parse(&raw) else {
-            return (None, None);
-        };
-        let local_path = root.root_dir.join("dreamvm.local.toml");
-        let local = if local_path.is_file() {
-            std::fs::read_to_string(&local_path)
-                .ok()
-                .and_then(|s| UnifiedDreamToml::parse(&s).ok())
-        } else {
-            None
-        };
-        let Ok(resolved) = resolve_unified(&UnifiedResolveInputs {
-            subcommand: SubcommandKind::Run,
-            cli: UnifiedCliOverrides::default(),
-            env: UnifiedEnvOverrides::default(),
-            runtime_file: None,
-            local_file: local,
-            base_file: Some(base),
-            host_target: None,
-        }) else {
-            return (None, None);
-        };
-        let resolve_rel = |p: &Path| {
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                root.root_dir.join(p)
+        let cwd = match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(_) if env.config_path.is_none() => return Ok((None, None)),
+            Err(source) => {
+                return Err(ConfigError::ProjectConfig(
+                    crate::config::UnifiedConfigError::Io {
+                        path: std::path::PathBuf::from("."),
+                        source,
+                    },
+                ));
             }
         };
-        (
+        if env.config_path.is_none() && discover_project_root(&cwd)?.is_none() {
+            return Ok((None, None));
+        }
+        let (manifest_dir, resolved) =
+            load_and_resolve_unified_from_dir(&cwd, false, SubcommandKind::Run, &cli, &env)?;
+        Ok((
             resolved
                 .effective
                 .toolchain_otp_root
                 .as_deref()
-                .map(resolve_rel),
+                .map(|p| resolved.anchor_path("toolchain.otp_root", p, &manifest_dir)),
             resolved
                 .effective
                 .toolchain_elixir_root
                 .as_deref()
-                .map(resolve_rel),
-        )
+                .map(|p| resolved.anchor_path("toolchain.elixir_root", p, &manifest_dir)),
+        ))
     }
     #[cfg(not(feature = "config"))]
     {
-        (None, None)
+        Ok((None, None))
     }
 }
 
@@ -11043,7 +11059,11 @@ impl Vm {
             .then(|| crate::native_children::NativeChildHost::register(node.clone(), None));
         #[cfg(feature = "beam-core")]
         let host_init = if runs_beam {
-            Some(start_host_init(&node, init_arguments)?)
+            Some(
+                node.core
+                    .inner
+                    .run_with_memory_quota(|| start_host_init(&node, init_arguments))?,
+            )
         } else {
             None
         };
@@ -11056,12 +11076,15 @@ impl Vm {
                 .collect();
             match application_code_path {
                 Some(code_path) if !applications.is_empty() => {
-                    boot_applications(&node, &code_path, &applications)?;
+                    node.core.inner.run_with_memory_quota(|| {
+                        boot_applications(&node, &code_path, &applications)
+                    })?;
                     true
                 }
                 _ => false,
             }
         };
+        node.core.inner.check_memory_limit()?;
         Ok(Self {
             #[cfg(feature = "beam-core")]
             host_init,

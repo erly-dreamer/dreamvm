@@ -140,8 +140,8 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     //
     // Only the DREAM run executes on DREAM's interpreter, so only it takes
     // `scaled`, which carries the debug-vs-release build factor.
-    // `timeout_scale` deliberately does NOT cover host load -- that is
-    // `DREAMVM_TIMEOUT_SCALE`'s job -- and nothing in this workspace's sweeps
+    // `timeout_scale` deliberately does not cover host load (that is
+    // `DREAMVM_TIMEOUT_SCALE`'s job), and nothing in this workspace's sweeps
     // sets it, so the load factor has to live in the constants for the flat legs
     // regardless.
     const DEPS_GET_TIMEOUT: Duration = Duration::from_secs(45);

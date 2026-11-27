@@ -71,7 +71,7 @@ impl<'a> SourceCall<'a> {
         let Ok(mod_atom) = module.parse::<Atom>() else {
             return false;
         };
-        if let Some(code_path) = self.node.core().code_path() {
+        if let Some(code_path) = self.node.code_path() {
             let on_code_path = code_path
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

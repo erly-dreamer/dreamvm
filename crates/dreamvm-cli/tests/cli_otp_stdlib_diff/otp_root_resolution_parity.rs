@@ -22,19 +22,17 @@ fn explicit_root_flag_beats_dream_otp_root_env() {
     let explicit_str = explicit_cli_root.to_str().unwrap();
 
     let mut cmd = Command::new(support::dream_bin());
-    cmd.env("DREAMVM_OTP_ROOT", &dummy_env_root)
-        .env("DREAM_ROOT", &dummy_env_root)
-        .args([
-            "erl",
-            "-noshell",
-            "-root",
-            explicit_str,
-            "-eval",
-            "InitRoot = case init:get_argument(root) of {ok, [[R]]} -> R; Other -> Other end, \
+    cmd.env("DREAMVM_OTP_ROOT", &dummy_env_root).args([
+        "erl",
+        "-noshell",
+        "-root",
+        explicit_str,
+        "-eval",
+        "InitRoot = case init:get_argument(root) of {ok, [[R]]} -> R; Other -> Other end, \
              CodeRoot = code:root_dir(), \
              io:format(\"INIT:~ts~nCODE:~ts~n\", [InitRoot, CodeRoot]), \
              erlang:halt().",
-        ]);
+    ]);
 
     let run = support::run_bounded(cmd, Duration::from_secs(15));
     assert!(
@@ -64,13 +62,11 @@ fn explicit_root_flag_beats_dream_otp_root_env() {
 #[test]
 fn embedded_otp_archive_materializes_real_installation_tree() {
     let mut cmd = Command::new(support::dream_bin());
-    cmd.env_remove("DREAM_ROOT")
-        .env_remove("DREAMVM_OTP_ROOT")
-        .args([
-            "erl",
-            "-noshell",
-            "-eval",
-            r#"
+    cmd.env_remove("DREAMVM_OTP_ROOT").args([
+        "erl",
+        "-noshell",
+        "-eval",
+        r#"
             Root = code:root_dir(),
             case file:list_dir(Root) of
                 {ok, Entries} ->
@@ -93,7 +89,7 @@ fn embedded_otp_archive_materializes_real_installation_tree() {
                     erlang:halt(1)
             end.
             "#,
-        ]);
+    ]);
 
     let run = support::run_bounded(cmd, Duration::from_secs(15));
     assert!(

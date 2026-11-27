@@ -1,43 +1,45 @@
 #![forbid(unsafe_code)]
 
-//! Package a compiled BEAM application directory for embedding in a Rust
-//! executable.
+//! Compile and package Erlang, Gleam, and Elixir Mix applications at `cargo build`
+//! time for embedding in a Rust executable.
 //!
-//! Add `dreamvm-build` to `[build-dependencies]`, then call
-//! [`pack_application`] after `erlc`, Mix, rebar3, Gleam, or another tool has
-//! produced an OTP application directory. The archive uses the same format as
-//! `dreamvm build` and is checked with DREAM's runtime validator.
+//! Add `dreamvm-build` to `[build-dependencies]`, then invoke [`ErlangApp`],
+//! [`GleamApp`], or [`MixApp`] from `build.rs`. Each builder resolves the matching
+//! BEAM toolchain via [`toolchain`], emits `cargo:rerun-if-changed` and
+//! `cargo:rerun-if-env-changed` directives, compiles sources into an isolated
+//! staging directory, and writes a deterministic ZIP archive into `OUT_DIR`
+//! validated by `dreamvm-core-code`.
 //!
 //! # Quick start
 //!
 //! ```no_run
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use std::path::{Path, PathBuf};
-//!
-//! println!("cargo:rerun-if-changed=beam");
-//!
-//! // Compile the language project before this step. The selected directory is
-//! // the application root: it contains ebin/my_app.app and optional priv/.
-//! let application_root = Path::new("target/beam/my_app");
-//! let archive = dreamvm_build::pack_application(
-//!     "my_app",
-//!     "1.2.3",
-//!     application_root,
-//! )?;
-//! let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
-//! std::fs::write(out_dir.join("my_app.zip"), archive)?;
-//! # Ok(())
-//! # }
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     dreamvm_build::ErlangApp::new("my_app", "1.2.3")
+//!         .sources(["beam/order_rules.erl"])
+//!         .pack_to_out_dir("my_app.zip")?;
+//!     Ok(())
+//! }
 //! ```
+//!
+//! Gleam and Elixir Mix subprojects follow the same pattern via
+//! [`GleamApp::new`] and [`MixApp::new`].
 //!
 //! # Main entry points
 //!
-//! - [`pack_application`] reads an application directory and returns the
-//!   deterministic `Deflated` archive bytes validated by `dreamvm-core-code`.
-//! - [`pack_application_with_options`] selects [`ArchiveCompression::Deflated`]
-//!   or [`ArchiveCompression::Stored`] on the same archive format.
-//! - [`PackApplicationError`] and [`ArchiveValidationError`] describe packaging
-//!   and validation failures.
+//! - [`ErlangApp`], [`GleamApp`], and [`MixApp`] compile Erlang `.erl` sources,
+//!   Gleam Erlang-target projects, and Elixir Mix projects directly into
+//!   `OUT_DIR` archives with automatic Cargo rebuild tracking.
+//! - [`toolchain`] locates `erlc`, `elixirc`, `mix`, `gleam`, and `rebar3` across
+//!   explicit `DREAMVM_*_ROOT` overrides, the pinned `dreamvm` tool cache, and
+//!   sanctioned `PATH` discovery.
+//! - [`pack_application`] and [`pack_application_with_options`] package an
+//!   already-compiled OTP application directory (`ebin/<name>.app` and optional
+//!   `priv/`) into deterministic [`ArchiveCompression::Deflated`] or
+//!   [`ArchiveCompression::Stored`] archive bytes validated by
+//!   `dreamvm-core-code`.
+//! - [`AppBuildError`], [`PackApplicationError`], and
+//!   [`ArchiveValidationError`] describe toolchain, compilation, packaging, and
+//!   validation failures.
 //!
 //! # Related crates
 //!
@@ -57,6 +59,7 @@
 
 pub mod aot;
 pub mod apps;
+pub mod archive;
 pub mod companion_stubs;
 pub mod notices;
 pub mod shake;
@@ -69,6 +72,7 @@ pub use aot::{
     emit_aot_modules_rs, emit_aot_modules_rs_with_frozen_atoms, parse_aot_target_triple,
 };
 pub use apps::{AppBuildError, ErlangApp, GleamApp, MixApp};
+pub use archive::*;
 pub use companion_stubs::{
     CompanionBuildError, CompanionExportSpec, CompanionModuleInput, is_spec_verified,
     pack_application_with_companions, stamp_spec_verified, synthesize_companion_beam,

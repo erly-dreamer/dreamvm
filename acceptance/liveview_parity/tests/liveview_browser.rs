@@ -50,8 +50,8 @@ fn structural_browser_preserves_keyed_focus_dirty_forms_and_real_navigation() {
             .env("TOKENBOARD_CERT", &pki.https.cert_pem)
             .env("TOKENBOARD_KEY", &pki.https.key_pem)
             .env("DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT", &root)
-            .env("DREAM_OTP_ROOT", otp.root())
-            .env("DREAM_ELIXIR_ROOT", elixir.root())
+            .env("DREAMVM_OTP_ROOT", otp.root())
+            .env("DREAMVM_ELIXIR_ROOT", elixir.root())
             .env("ERL_FLAGS", "+S 2:2");
         drop(listener);
         let mut server = Server::start(command);

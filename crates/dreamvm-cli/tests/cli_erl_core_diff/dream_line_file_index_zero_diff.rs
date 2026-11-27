@@ -151,8 +151,8 @@ fn dream_line_file_index_zero_matches_otp() {
         .args(["erl", "-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", EVAL_PROBE])
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let dream_run = run_bounded(dream_cmd, scaled(Duration::from_secs(8)));
     assert!(

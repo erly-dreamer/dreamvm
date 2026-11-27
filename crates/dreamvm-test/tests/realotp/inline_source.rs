@@ -468,9 +468,9 @@ fn inline_source_without_otp_says_so() {
 
 fn explicit_elixir_roots() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let otp = dreamvm_test::otp_root().ok()?;
-    // `DREAMVM_ELIXIR_ROOT`, then the `elixir` on PATH -- the same order this
-    // reimplemented, but through the one resolver that also rejects DREAM's
-    // own `elixir` compatibility entry.
+    // `DREAMVM_ELIXIR_ROOT`, then the `elixir` on PATH, using the same order
+    // through the shared resolver that also rejects DREAM's own `elixir`
+    // compatibility entry.
     let elixir = dreamvm_test::toolchain::ElixirInstallation::discover().ok()?;
     Some((otp, elixir.root().to_path_buf()))
 }

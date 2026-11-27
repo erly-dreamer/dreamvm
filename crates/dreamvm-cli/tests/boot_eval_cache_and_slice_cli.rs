@@ -468,3 +468,78 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
         );
     }
 }
+
+#[test]
+fn warm_boot_cache_bypasses_embedded_snapshot_when_toolchain_otp_root_configured() {
+    let cache_home = tempfile::tempdir().expect("temp cache");
+    let warm_cwd = tempfile::tempdir().expect("warm cwd");
+
+    // 1. Populate the embedded OTP boot snapshot in `cache_home`:
+    let warm = Command::new(DREAMVM_BIN)
+        .args([
+            "erl",
+            "-noshell",
+            "-eval",
+            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
+        ])
+        .current_dir(warm_cwd.path())
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .env_remove("DREAMVM_OTP_ROOT")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
+        .output()
+        .expect("warm embedded boot cache");
+    assert!(
+        warm.status.success(),
+        "warm failed: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&warm.stdout).trim(),
+        "/__dream_embedded_otp__"
+    );
+    let snaps = find_files_with_ext(&cache_home.path().join("dreamvm/boot-cache"), "snap");
+    assert_eq!(snaps.len(), 1, "expected warm boot snapshot: {snaps:?}");
+
+    // 2. Configure `[toolchain] otp_root` in `dreamvm.toml` pointing to an on-disk OTP tree;
+    // even with a warm boot cache, `erl` must boot from the configured `[toolchain] otp_root`
+    // rather than returning the cached `/__dream_embedded_otp__` snapshot!
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let proj = tempfile::tempdir().expect("proj");
+    let custom_otp = proj.path().join("custom_otp");
+    fs::create_dir_all(&custom_otp).unwrap();
+    for entry in fs::read_dir(otp.root()).unwrap().flatten() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(entry.path(), custom_otp.join(entry.file_name())).unwrap();
+    }
+    fs::write(
+        proj.path().join("dreamvm.toml"),
+        "[project]\nname = \"warm_cache_toolchain\"\n\n[toolchain]\notp_root = \"custom_otp\"\n",
+    )
+    .unwrap();
+
+    let out = Command::new(DREAMVM_BIN)
+        .args([
+            "erl",
+            "-noshell",
+            "-eval",
+            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
+        ])
+        .current_dir(proj.path())
+        .env("XDG_CACHE_HOME", cache_home.path())
+        .env_remove("DREAMVM_OTP_ROOT")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
+        .output()
+        .expect("run with warm boot cache and [toolchain] otp_root");
+    assert!(
+        out.status.success(),
+        "toolchain run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let printed_root = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    assert_eq!(
+        fs::canonicalize(&printed_root).unwrap(),
+        fs::canonicalize(&custom_otp).unwrap(),
+        "warm boot cache must not shadow [toolchain] otp_root (got {})",
+        printed_root.display()
+    );
+}

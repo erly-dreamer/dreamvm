@@ -83,39 +83,49 @@ pub use unified::{
     UnifiedConfigError, UnifiedCrashdumpTable, UnifiedDreamToml, UnifiedEnvOverrides,
     UnifiedEpmdMode, UnifiedLoggingTable, UnifiedResolveInputs, VmRuntimeTable,
     detect_project_layout, discover_project_root, generate_starter_dream_toml, host_target_triple,
-    init_dreamvm_toml_in_dir, load_and_resolve_unified, render_starter_dream_toml, resolve_unified,
-    target_key_specificity,
+    init_dreamvm_toml_in_dir, load_and_resolve_unified, load_and_resolve_unified_from_dir,
+    render_starter_dream_toml, resolve_unified, target_key_specificity,
 };
 pub use vm_args::{
     parse_scheduler_arg, parse_scheduler_percentage_arg, parse_vm_flags, parse_vm_flags_checked,
     report_unrecognized_vm_flags, resolve_epmd_module, validate_mode_flag, vm_arg_value,
 };
 pub use vm_config::{
-    BareNameHostError, BootConfig, BootMode, BootTable, BreakMode, CliOverrides, CodeTable,
-    ConfigError, CookieMode, CrashdumpConfig, CrashdumpFormat, CrashdumpTable,
-    DEFAULT_SLICE_REDUCTIONS, DistConfig, DistTable, DistTlsParams, DistTlsVerify, DreamToml,
-    EnvOverrides, EpmdMode, FilenameEncoding, FilenameWarningMode, HealthConfig, HealthTable,
-    LoggingConfig, LoggingTable, NodeNameMode, NodeTableGcDelay, PrintableRange, SchedulerBindType,
-    SchedulerConfig, SchedulerTable, SecurityConfig, SecurityTable, SlicePolicyConfig,
-    TimeWarpMode, VmConfig, VmCoverageMode, VmFlags, WarningMap, bare_name_host_part,
-    node_name_contradicts_domain, resolve, substitute_env_vars,
+    BareNameHostError, BootConfig, BootMode, BreakMode, CliOverrides, ConfigError, CookieMode,
+    CrashdumpConfig, CrashdumpFormat, DEFAULT_SLICE_REDUCTIONS, DistConfig, DistTlsParams,
+    DistTlsVerify, EnvOverrides, EpmdMode, FilenameEncoding, FilenameWarningMode, HealthConfig,
+    LoggingConfig, NodeNameMode, NodeTableGcDelay, PrintableRange, SchedulerBindType,
+    SchedulerConfig, SecurityConfig, SlicePolicyConfig, TimeWarpMode, VmConfig, VmCoverageMode,
+    VmFlags, WarningMap, bare_name_host_part, node_name_contradicts_domain, resolve_from_unified,
+    substitute_env_vars,
 };
 
 pub use crate::config_pins::*;
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
     fn re_exports_compose_end_to_end() {
-        let file = DreamToml::parse("[logging]\nlevel = \"info\"\n").unwrap();
-        let cfg = resolve(
+        let base = UnifiedDreamToml::parse("[logging]\nlevel = \"info\"\n").unwrap();
+        let resolved = resolve_unified(&UnifiedResolveInputs {
+            subcommand: SubcommandKind::Daemon,
+            base_file: Some(base),
+            ..Default::default()
+        })
+        .unwrap();
+        let cfg = resolve_from_unified(
             &CliOverrides::default(),
             &EnvOverrides::default(),
-            &file,
+            Some((&resolved, Path::new("."))),
+            false,
+            None,
             &VmFlags::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(cfg.logging.level, "info");
     }
 }

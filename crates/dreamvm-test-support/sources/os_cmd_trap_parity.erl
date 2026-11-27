@@ -174,7 +174,7 @@ capture(Fun) ->
     end.
 
 probe_directory() ->
-    case os:getenv("DREAM_OS_CMD_PROBE_DIR") of
+    case os:getenv("DREAMVM_OS_CMD_PROBE_DIR") of
         false -> error(missing_probe_directory);
         Directory -> Directory
     end.

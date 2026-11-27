@@ -13,6 +13,7 @@ use std::process::Command;
 use dreamvm_host_runtime::toolchain_discovery::{
     DiscoveryError, discover_elixir_root_with, discover_otp_root_with, find_executables_on_path,
 };
+use sha2::{Digest, Sha256};
 
 /// Environment variable overriding the pinned build-tool cache directory.
 pub const BUILD_TOOL_CACHE_ENV: &str = "DREAMVM_BUILD_TOOL_CACHE";
@@ -30,7 +31,27 @@ pub struct ToolInvocation {
     pub path_prepend: Vec<PathBuf>,
 }
 
+fn absolutize_preserving_symlinks(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path
+    }
+}
+
 impl ToolInvocation {
+    fn into_absolute(mut self) -> Self {
+        self.program = absolutize_preserving_symlinks(self.program);
+        self.path_prepend = self
+            .path_prepend
+            .into_iter()
+            .map(absolutize_preserving_symlinks)
+            .collect();
+        self
+    }
+
     /// Build a [`Command`] configured with [`Self::program`], [`Self::prefix_args`],
     /// and [`Self::path_prepend`] on `PATH`.
     #[must_use]
@@ -74,6 +95,8 @@ pub fn emit_toolchain_rerun_hints() {
         "DREAMVM_OTP_ROOT",
         "DREAMVM_ELIXIR_ROOT",
         BUILD_TOOL_CACHE_ENV,
+        "XDG_CACHE_HOME",
+        "HOME",
         "PATH",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
@@ -119,65 +142,78 @@ fn tool_cache_dir_with(
     })
 }
 
+fn pinned_tool_version_for(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "gleam" => Some(dreamvm_core_code::MISE_PIN_GLEAM),
+        "rebar3" => Some(dreamvm_core_code::MISE_PIN_REBAR),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn is_executable_regular_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_file() && (meta.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    use std::fmt::Write as _;
+    let mut hasher = Sha256::new();
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    std::io::copy(&mut reader, &mut hasher)?;
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn resolve_cli_reference_object(
+    cache_dir: &Path,
+    tool_name: &str,
+    reference: &Path,
+) -> Option<PathBuf> {
+    let ref_meta = std::fs::symlink_metadata(reference).ok()?;
+    if !ref_meta.file_type().is_file() {
+        return None;
+    }
+    let digest = std::fs::read_to_string(reference).ok()?;
+    let digest = digest.trim();
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut exe = OsString::from(tool_name);
+    exe.push(std::env::consts::EXE_SUFFIX);
+    let object = cache_dir.join("objects/sha256").join(digest).join(exe);
+    if !is_executable_regular_file(&object) {
+        return None;
+    }
+    let actual = sha256_file_hex(&object).ok()?;
+    (actual.eq_ignore_ascii_case(digest)).then_some(object)
+}
+
 fn find_cached_tool(cache_dir: &Path, tool_name: &str) -> Option<PathBuf> {
     if !cache_dir.is_dir() {
         return None;
     }
-    let exe_names: &[&str] = if cfg!(windows) {
-        &[".exe", ".bat", ".cmd", ""]
-    } else {
-        &[""]
-    };
-    // Direct `<cache>/<tool>` or `<cache>/<tool>-*/<tool>` or `<cache>/<tool>/<version>/<tool>`.
-    for suffix in exe_names {
-        let direct = cache_dir.join(format!("{tool_name}{suffix}"));
-        if direct.is_file() {
-            return Some(direct);
-        }
-    }
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(cache_dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    dirs.reverse();
-    for dir in dirs {
-        let dir_name = dir.file_name().and_then(OsStr::to_str).unwrap_or_default();
-        if dir_name != tool_name && !dir_name.starts_with(&format!("{tool_name}-")) {
-            continue;
-        }
-        for suffix in exe_names {
-            let direct = dir.join(format!("{tool_name}{suffix}"));
-            if direct.is_file() {
-                return Some(direct);
-            }
-            let in_bin = dir.join("bin").join(format!("{tool_name}{suffix}"));
-            if in_bin.is_file() {
-                return Some(in_bin);
-            }
-        }
-        // Check `<cache>/<tool>/<version>/<tool>`.
-        if let Ok(sub) = std::fs::read_dir(&dir) {
-            let mut versions: Vec<PathBuf> = sub
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            versions.sort();
-            versions.reverse();
-            for ver in versions {
-                for suffix in exe_names {
-                    let candidate = ver.join(format!("{tool_name}{suffix}"));
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-            }
-        }
-    }
-    None
+    // Match the CLI cache producer's verified pinned-version layout strictly:
+    // `<cache>/tools/<tool>/<pinned_version>/<os>-<arch>.sha256` ->
+    // `<cache>/objects/sha256/<digest>/<tool><exe_suffix>`.
+    let pinned_ver = pinned_tool_version_for(tool_name)?;
+    let platform_ref = format!("{}-{}.sha256", std::env::consts::OS, std::env::consts::ARCH);
+    let pinned_ref = cache_dir
+        .join("tools")
+        .join(tool_name)
+        .join(pinned_ver)
+        .join(platform_ref);
+    resolve_cli_reference_object(cache_dir, tool_name, &pinned_ref)
 }
 
 /// Resolve the Erlang compiler (`erlc`).
@@ -209,7 +245,8 @@ fn resolve_erlc_with(
             program: erlc,
             prefix_args: Vec::new(),
             path_prepend: vec![root.join("bin")],
-        });
+        }
+        .into_absolute());
     }
     if let Some(root) = discover_otp_root_with(None, None, path_var)?
         && let Some(erlc) = bin_executable(&root, "erlc")
@@ -218,14 +255,16 @@ fn resolve_erlc_with(
             program: erlc,
             prefix_args: Vec::new(),
             path_prepend: vec![root.join("bin")],
-        });
+        }
+        .into_absolute());
     }
     if let Some(dreamvm) = find_dreamvm_on_path(path_var) {
         return Ok(ToolInvocation {
             program: dreamvm,
             prefix_args: vec!["erlc".to_owned()],
             path_prepend: Vec::new(),
-        });
+        }
+        .into_absolute());
     }
     if let Some(erlc) = find_executables_on_path("erlc", path_var)
         .into_iter()
@@ -235,7 +274,8 @@ fn resolve_erlc_with(
             program: erlc,
             prefix_args: Vec::new(),
             path_prepend: Vec::new(),
-        });
+        }
+        .into_absolute());
     }
     Err(ToolchainError::ToolNotFound {
         tool: "erlc",
@@ -249,10 +289,7 @@ fn resolve_elixir_tool_with(
     elixir_env: Option<&OsStr>,
     path_var: Option<&OsStr>,
 ) -> Result<ToolInvocation, ToolchainError> {
-    let otp_bin = discover_otp_root_with(otp_env, None, path_var)
-        .ok()
-        .flatten()
-        .map(|r| r.join("bin"));
+    let otp_bin = discover_otp_root_with(otp_env, None, path_var)?.map(|r| r.join("bin"));
 
     if let Some(root) = discover_elixir_root_with(elixir_env, None, None)?
         && let Some(exe) = bin_executable(&root, tool)
@@ -265,7 +302,8 @@ fn resolve_elixir_tool_with(
             program: exe,
             prefix_args: Vec::new(),
             path_prepend: prepend,
-        });
+        }
+        .into_absolute());
     }
     if let Some(root) = discover_elixir_root_with(None, None, path_var)?
         && let Some(exe) = bin_executable(&root, tool)
@@ -278,21 +316,24 @@ fn resolve_elixir_tool_with(
             program: exe,
             prefix_args: Vec::new(),
             path_prepend: prepend,
-        });
+        }
+        .into_absolute());
     }
     if let Some(dreamvm) = find_dreamvm_on_path(path_var) {
         return Ok(ToolInvocation {
             program: dreamvm,
             prefix_args: vec![tool.to_owned()],
             path_prepend: otp_bin.into_iter().collect(),
-        });
+        }
+        .into_absolute());
     }
     if let Some(exe) = find_executables_on_path(tool, path_var).into_iter().next() {
         return Ok(ToolInvocation {
             program: exe,
             prefix_args: Vec::new(),
             path_prepend: otp_bin.into_iter().collect(),
-        });
+        }
+        .into_absolute());
     }
     Err(ToolchainError::ToolNotFound {
         tool,
@@ -304,8 +345,8 @@ fn resolve_elixir_tool_with(
 ///
 /// # Errors
 ///
-/// Returns [`ToolchainError`] if `DREAMVM_ELIXIR_ROOT` is invalid or `elixirc`
-/// cannot be located.
+/// Returns [`ToolchainError`] if `DREAMVM_OTP_ROOT` or `DREAMVM_ELIXIR_ROOT` is
+/// invalid or `elixirc` cannot be located.
 pub fn resolve_elixirc() -> Result<ToolInvocation, ToolchainError> {
     let otp_env: Option<OsString> = std::env::var_os("DREAMVM_OTP_ROOT");
     let elixir_env: Option<OsString> = std::env::var_os("DREAMVM_ELIXIR_ROOT");
@@ -322,8 +363,8 @@ pub fn resolve_elixirc() -> Result<ToolInvocation, ToolchainError> {
 ///
 /// # Errors
 ///
-/// Returns [`ToolchainError`] if `DREAMVM_ELIXIR_ROOT` is invalid or `mix`
-/// cannot be located.
+/// Returns [`ToolchainError`] if `DREAMVM_OTP_ROOT` or `DREAMVM_ELIXIR_ROOT` is
+/// invalid or `mix` cannot be located.
 pub fn resolve_mix() -> Result<ToolInvocation, ToolchainError> {
     let otp_env: Option<OsString> = std::env::var_os("DREAMVM_OTP_ROOT");
     let elixir_env: Option<OsString> = std::env::var_os("DREAMVM_ELIXIR_ROOT");
@@ -365,10 +406,7 @@ fn resolve_cached_or_path_tool_with(
     home: Option<&OsStr>,
     path_var: Option<&OsStr>,
 ) -> Result<ToolInvocation, ToolchainError> {
-    let otp_bin = discover_otp_root_with(otp_env, None, path_var)
-        .ok()
-        .flatten()
-        .map(|r| r.join("bin"));
+    let otp_bin = discover_otp_root_with(otp_env, None, path_var)?.map(|r| r.join("bin"));
     if let Some(cache_dir) = tool_cache_dir_with(cache_env, xdg_cache, home)
         && let Some(cached) = find_cached_tool(&cache_dir, tool)
     {
@@ -376,14 +414,16 @@ fn resolve_cached_or_path_tool_with(
             program: cached,
             prefix_args: Vec::new(),
             path_prepend: otp_bin.into_iter().collect(),
-        });
+        }
+        .into_absolute());
     }
     if let Some(exe) = find_executables_on_path(tool, path_var).into_iter().next() {
         return Ok(ToolInvocation {
             program: exe,
             prefix_args: Vec::new(),
             path_prepend: otp_bin.into_iter().collect(),
-        });
+        }
+        .into_absolute());
     }
     Err(ToolchainError::ToolNotFound { tool, guidance })
 }
@@ -393,7 +433,8 @@ fn resolve_cached_or_path_tool_with(
 ///
 /// # Errors
 ///
-/// Returns [`ToolchainError::ToolNotFound`] if `gleam` cannot be located.
+/// Returns [`ToolchainError`] if `DREAMVM_OTP_ROOT` is invalid or `gleam` cannot
+/// be located.
 pub fn resolve_gleam() -> Result<ToolInvocation, ToolchainError> {
     resolve_cached_or_path_tool(
         "gleam",
@@ -405,7 +446,8 @@ pub fn resolve_gleam() -> Result<ToolInvocation, ToolchainError> {
 ///
 /// # Errors
 ///
-/// Returns [`ToolchainError::ToolNotFound`] if `rebar3` cannot be located.
+/// Returns [`ToolchainError`] if `DREAMVM_OTP_ROOT` is invalid or `rebar3` cannot
+/// be located.
 pub fn resolve_rebar3() -> Result<ToolInvocation, ToolchainError> {
     resolve_cached_or_path_tool(
         "rebar3",
@@ -453,18 +495,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn resolve_gleam_checks_tool_cache_before_path() {
+    fn resolve_gleam_ignores_unpinned_or_loose_cache_entries_and_uses_pinned_entry_first() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join("tool-cache");
-        let cached_gleam = cache.join("gleam/1.15.2/gleam");
-        write_exec(&cached_gleam);
+
+        // Populate both an unverified loose layout and a verified SHA-256 object
+        // for a different Gleam version (`1.15.2`); neither may hijack the build!
+        let loose_gleam = cache.join("gleam/1.15.2/gleam");
+        write_exec(&loose_gleam);
+
+        let unpinned_payload = b"#!/bin/sh\necho gleam-1.15.2\n";
+        let unpinned_digest = {
+            use std::fmt::Write as _;
+            let raw = Sha256::digest(unpinned_payload);
+            let mut hex = String::with_capacity(64);
+            for b in raw {
+                let _ = write!(hex, "{b:02x}");
+            }
+            hex
+        };
+        let mut exe_name = OsString::from("gleam");
+        exe_name.push(std::env::consts::EXE_SUFFIX);
+        let unpinned_obj = cache
+            .join("objects/sha256")
+            .join(&unpinned_digest)
+            .join(&exe_name);
+        std::fs::create_dir_all(unpinned_obj.parent().unwrap()).unwrap();
+        std::fs::write(&unpinned_obj, unpinned_payload).unwrap();
+        std::fs::set_permissions(&unpinned_obj, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let platform = format!("{}-{}.sha256", std::env::consts::OS, std::env::consts::ARCH);
+        let unpinned_ref = cache.join("tools/gleam/1.15.2").join(&platform);
+        std::fs::create_dir_all(unpinned_ref.parent().unwrap()).unwrap();
+        std::fs::write(&unpinned_ref, format!("{unpinned_digest}\n")).unwrap();
 
         let path_dir = tmp.path().join("path-bin");
         let path_gleam = path_dir.join("gleam");
         write_exec(&path_gleam);
         let path_var = std::env::join_paths([&path_dir]).unwrap();
 
-        let inv = resolve_cached_or_path_tool_with(
+        // With no pinned cache entry present, `PATH` wins over older cached versions.
+        let fallback_inv = resolve_cached_or_path_tool_with(
             "gleam",
             "install gleam",
             None,
@@ -474,6 +547,189 @@ mod tests {
             Some(&path_var),
         )
         .unwrap();
-        assert_eq!(inv.program, cached_gleam);
+        assert_eq!(fallback_inv.program, path_gleam);
+
+        // Once the exact pinned version reference is present and verified, it beats `PATH`.
+        let pinned_payload = b"#!/bin/sh\necho gleam-pinned\n";
+        let pinned_digest = {
+            use std::fmt::Write as _;
+            let raw = Sha256::digest(pinned_payload);
+            let mut hex = String::with_capacity(64);
+            for b in raw {
+                let _ = write!(hex, "{b:02x}");
+            }
+            hex
+        };
+        let pinned_obj = cache
+            .join("objects/sha256")
+            .join(&pinned_digest)
+            .join(&exe_name);
+        std::fs::create_dir_all(pinned_obj.parent().unwrap()).unwrap();
+        std::fs::write(&pinned_obj, pinned_payload).unwrap();
+        std::fs::set_permissions(&pinned_obj, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pinned_ref = cache
+            .join("tools/gleam")
+            .join(dreamvm_core_code::MISE_PIN_GLEAM)
+            .join(&platform);
+        std::fs::create_dir_all(pinned_ref.parent().unwrap()).unwrap();
+        std::fs::write(&pinned_ref, format!("{pinned_digest}\n")).unwrap();
+
+        let pinned_inv = resolve_cached_or_path_tool_with(
+            "gleam",
+            "install gleam",
+            None,
+            Some(cache.as_os_str()),
+            None,
+            None,
+            Some(&path_var),
+        )
+        .unwrap();
+        assert_eq!(pinned_inv.program, pinned_obj);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_gleam_and_rebar3_read_cli_reference_and_sha256_object_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cli-cache");
+        let payload = b"#!/bin/sh\necho gleam-cached\n";
+        let digest = {
+            use std::fmt::Write as _;
+            let raw = Sha256::digest(payload);
+            let mut hex = String::with_capacity(64);
+            for b in raw {
+                let _ = write!(hex, "{b:02x}");
+            }
+            hex
+        };
+
+        let mut exe_name = OsString::from("gleam");
+        exe_name.push(std::env::consts::EXE_SUFFIX);
+        let obj = cache.join("objects/sha256").join(&digest).join(&exe_name);
+        std::fs::create_dir_all(obj.parent().unwrap()).unwrap();
+        std::fs::write(&obj, payload).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&obj, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let platform = format!("{}-{}.sha256", std::env::consts::OS, std::env::consts::ARCH);
+        let reference = cache
+            .join("tools/gleam")
+            .join(dreamvm_core_code::MISE_PIN_GLEAM)
+            .join(&platform);
+        std::fs::create_dir_all(reference.parent().unwrap()).unwrap();
+        std::fs::write(&reference, format!("{digest}\n")).unwrap();
+
+        let inv = resolve_cached_or_path_tool_with(
+            "gleam",
+            "install gleam",
+            None,
+            Some(cache.as_os_str()),
+            None,
+            None,
+            None,
+        )
+        .expect("CLI reference-and-object layout must resolve");
+        assert_eq!(inv.program, obj);
+
+        // Tampering with the cached executable must fail closed instead of returning it.
+        std::fs::write(&obj, b"#!/bin/sh\necho tampered\n").unwrap();
+        let err = resolve_cached_or_path_tool_with(
+            "gleam",
+            "install gleam",
+            None,
+            Some(cache.as_os_str()),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ToolchainError::ToolNotFound { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_invalid_otp_root_fails_fast_in_elixir_and_gleam_resolvers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_otp = tmp.path().join("not_an_otp_root");
+        std::fs::create_dir_all(&bad_otp).unwrap();
+
+        let elixir = tmp.path().join("elixir");
+        std::fs::create_dir_all(elixir.join("lib/elixir/ebin")).unwrap();
+        write_exec(&elixir.join("bin/mix"));
+
+        let cache = tmp.path().join("tool-cache");
+        write_exec(&cache.join("gleam/1.19.2/gleam"));
+
+        let mix_err = resolve_elixir_tool_with(
+            "mix",
+            Some(bad_otp.as_os_str()),
+            Some(elixir.as_os_str()),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(mix_err, ToolchainError::InvalidRoot(_)));
+
+        let gleam_err = resolve_cached_or_path_tool_with(
+            "gleam",
+            "install gleam",
+            Some(bad_otp.as_os_str()),
+            Some(cache.as_os_str()),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(gleam_err, ToolchainError::InvalidRoot(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolvers_absolutize_relative_roots_while_preserving_symlink_leaf_names() {
+        let cwd = std::env::current_dir().unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix(".dreamvm-rel-tc-")
+            .tempdir_in(&cwd)
+            .unwrap();
+        let rel_dir = PathBuf::from(tmp.path().file_name().unwrap());
+
+        let otp_real = tmp.path().join("otp_real");
+        std::fs::create_dir_all(otp_real.join("lib/kernel-10.2/ebin")).unwrap();
+        std::fs::create_dir_all(otp_real.join("lib/stdlib-6.2/ebin")).unwrap();
+        write_exec(&otp_real.join("bin/erlc"));
+        std::os::unix::fs::symlink(&otp_real, tmp.path().join("otp-link")).unwrap();
+
+        let elixir_real = tmp.path().join("elixir_real");
+        std::fs::create_dir_all(elixir_real.join("lib/elixir/ebin")).unwrap();
+        write_exec(&elixir_real.join("bin/mix_real"));
+        std::os::unix::fs::symlink(
+            elixir_real.join("bin/mix_real"),
+            elixir_real.join("bin/mix"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&elixir_real, tmp.path().join("elixir-link")).unwrap();
+
+        let rel_otp = rel_dir.join("otp-link");
+        let rel_elixir = rel_dir.join("elixir-link");
+
+        let erlc_inv = resolve_erlc_with(Some(rel_otp.as_os_str()), None).unwrap();
+        assert!(erlc_inv.program.is_absolute(), "{:?}", erlc_inv.program);
+        assert!(erlc_inv.path_prepend.iter().all(|p| p.is_absolute()));
+
+        let mix_inv = resolve_elixir_tool_with(
+            "mix",
+            Some(rel_otp.as_os_str()),
+            Some(rel_elixir.as_os_str()),
+            None,
+        )
+        .unwrap();
+        assert!(mix_inv.program.is_absolute(), "{:?}", mix_inv.program);
+        assert_eq!(
+            mix_inv.program.file_name().and_then(|s| s.to_str()),
+            Some("mix"),
+            "must preserve symlink leaf name instead of canonicalizing to mix_real"
+        );
+        assert!(mix_inv.path_prepend.iter().all(|p| p.is_absolute()));
     }
 }

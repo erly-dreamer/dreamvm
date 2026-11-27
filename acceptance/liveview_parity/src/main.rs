@@ -110,8 +110,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     CONNECTED.set(observed).expect("single demo observer");
     let vm = Vm::start_blocking(
         VmConfig::new()
-            .library_dir(root("DREAM_OTP_ROOT")?.join("lib"))
-            .library_dir(root("DREAM_ELIXIR_ROOT")?.join("lib"))
+            .library_dir(root("DREAMVM_OTP_ROOT")?.join("lib"))
+            .library_dir(root("DREAMVM_ELIXIR_ROOT")?.join("lib"))
             .library_dir(root("DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT")?.join("lib"))
             .start_application("tokenboard"),
     )?;

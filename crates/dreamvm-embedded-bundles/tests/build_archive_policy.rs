@@ -476,3 +476,53 @@ fn real_build_script_artifacts_are_exact_and_reproducible() {
         );
     }
 }
+
+#[test]
+fn packaged_bundle_licenses_and_fallback_pins_match_workspace_sources() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ws_root = manifest_dir.parent().unwrap().parent().unwrap();
+
+    for rel in [
+        "licenses/otp/LICENSE.txt",
+        "licenses/otp/NOTICE",
+        "licenses/elixir/LICENSE",
+    ] {
+        let pkg_bytes = std::fs::read(manifest_dir.join(rel))
+            .unwrap_or_else(|e| panic!("missing packaged {rel}: {e}"));
+        let ws_bytes = std::fs::read(ws_root.join(rel))
+            .unwrap_or_else(|e| panic!("missing workspace {rel}: {e}"));
+        assert_eq!(
+            pkg_bytes.trim_ascii_end(),
+            ws_bytes.trim_ascii_end(),
+            "packaged {rel} drifted from workspace"
+        );
+    }
+
+    let build_rs = std::fs::read_to_string(manifest_dir.join("build.rs")).unwrap();
+    let mise_toml = std::fs::read_to_string(ws_root.join("mise.toml")).unwrap();
+    for (const_name, mise_key) in [
+        ("FALLBACK_OTP_PIN", "erlang"),
+        ("FALLBACK_ELIXIR_PIN", "elixir"),
+    ] {
+        let fallback_val = build_rs
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix(&format!("const {const_name}: &str = \""))
+                    .and_then(|r| r.strip_suffix("\";"))
+            })
+            .unwrap_or_else(|| panic!("missing {const_name} in build.rs"));
+        let mise_val = mise_toml
+            .lines()
+            .find_map(|l| {
+                let rest = l.trim().strip_prefix(mise_key)?.trim_start();
+                let rest = rest.strip_prefix('=')?.trim_start();
+                rest.split('"').nth(1)
+            })
+            .unwrap_or_else(|| panic!("missing {mise_key} in mise.toml"));
+        assert_eq!(
+            fallback_val, mise_val,
+            "{const_name} in build.rs drifted from mise.toml `{mise_key}`"
+        );
+    }
+}

@@ -94,7 +94,7 @@ pub(super) fn print_banner(config: &VmConfig) {
         ""
     };
     daemon_note!("DREAM {} -- node {node}{tls}", env!("CARGO_PKG_VERSION"));
-    daemon_note!("BEAM-compatible VM (OTP-compat dist; -proto_dist inet_tls when [dist] TLS set)");
+    daemon_note!("BEAM-compatible VM (OTP-compat dist; -proto_dist inet_tls when [node.tls] set)");
 }
 
 /// Decide whether to embed EPMD and, if so, bind + serve the in-process erly
@@ -107,7 +107,8 @@ pub(super) async fn acquire_epmd(
     let strategy = match mode {
         EpmdMode::Auto => EpmdStrategy::Auto,
         EpmdMode::Embedded => EpmdStrategy::Embedded,
-        EpmdMode::External => EpmdStrategy::External,
+        EpmdMode::Private => EpmdStrategy::Private,
+        EpmdMode::External | EpmdMode::None => EpmdStrategy::External,
     };
     EpmdLease::start(strategy, epmd_addr)
         .await

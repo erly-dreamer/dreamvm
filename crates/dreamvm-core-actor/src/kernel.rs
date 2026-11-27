@@ -3707,6 +3707,11 @@ pub struct PidSlotDirectory {
     per_shard_threads: AtomicBool,
     /// Online dirty CPU count in the high 16 bits, online normal count in the low 16.
     scheduler_counts: AtomicU32,
+    dirty_cpu_schedulers_total: AtomicUsize,
+    dirty_io_schedulers: AtomicUsize,
+    async_threads: AtomicUsize,
+    port_limit: AtomicUsize,
+    ets_limit: AtomicUsize,
     multi_scheduling: Mutex<MultiSchedulingBlockers>,
     /// Entries in `multi_scheduling`, so a process exit skips the lock.
     multi_scheduling_blocks: AtomicUsize,
@@ -3801,6 +3806,11 @@ impl PidSlotDirectory {
             shards,
             per_shard_threads: AtomicBool::new(false),
             scheduler_counts: AtomicU32::new(Self::pack_scheduler_counts(count, count)),
+            dirty_cpu_schedulers_total: AtomicUsize::new(count),
+            dirty_io_schedulers: AtomicUsize::new(10),
+            async_threads: AtomicUsize::new(1),
+            port_limit: AtomicUsize::new(0),
+            ets_limit: AtomicUsize::new(65_536),
             multi_scheduling: Mutex::new(MultiSchedulingBlockers::default()),
             multi_scheduling_blocks: AtomicUsize::new(0),
             rr_cursor: AtomicUsize::new(0),
@@ -4402,7 +4412,12 @@ impl PidSlotDirectory {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |counts| {
                 let normal = Self::normal_count(counts);
                 let dirty = Self::dirty_count(counts);
-                let scaled = (dirty * (online * 100 / normal) / 100).max(1);
+                let dirty_cap = self
+                    .dirty_cpu_schedulers_total
+                    .load(Ordering::Acquire)
+                    .min(online)
+                    .max(1);
+                let scaled = (dirty * (online * 100 / normal) / 100).clamp(1, dirty_cap);
                 Some(Self::pack_scheduler_counts(online, scaled))
             })
             .expect("normal scheduler changes always supply a count");
@@ -4413,6 +4428,78 @@ impl PidSlotDirectory {
         Self::normal_count(previous)
     }
 
+    /// `erlang:system_info(dirty_cpu_schedulers)`.
+    #[inline]
+    pub fn dirty_cpu_schedulers(&self) -> usize {
+        self.dirty_cpu_schedulers_total.load(Ordering::Acquire)
+    }
+
+    /// Configure startup `dirty_cpu_schedulers` and `dirty_cpu_schedulers_online`.
+    pub fn set_dirty_cpu_schedulers(&self, total: usize, online: usize) {
+        let clamped_total = total.clamp(1, self.num_schedulers());
+        self.dirty_cpu_schedulers_total
+            .store(clamped_total, Ordering::Release);
+        let _ = self
+            .scheduler_counts
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |counts| {
+                let normal = Self::normal_count(counts);
+                let clamped_online = online.clamp(1, clamped_total.min(normal));
+                Some(Self::pack_scheduler_counts(normal, clamped_online))
+            });
+    }
+
+    /// `erlang:system_info(dirty_io_schedulers)`.
+    #[inline]
+    pub fn dirty_io_schedulers(&self) -> usize {
+        self.dirty_io_schedulers.load(Ordering::Acquire)
+    }
+
+    /// Configure `dirty_io_schedulers` (`+SDio`, `DREAMVM_DIRTY_IO_SCHEDULERS`, `[vm] dirty_io_schedulers`).
+    pub fn set_dirty_io_schedulers(&self, count: usize) {
+        self.dirty_io_schedulers
+            .store(count.clamp(1, 1024), Ordering::Release);
+    }
+
+    /// `erlang:system_info(thread_pool_size)`.
+    #[inline]
+    pub fn async_threads(&self) -> usize {
+        self.async_threads.load(Ordering::Acquire)
+    }
+
+    /// Configure `async_threads` (`+A`, `DREAMVM_ASYNC_THREADS`, `ERL_THREAD_POOL_SIZE`, `[vm] async_threads`).
+    pub fn set_async_threads(&self, count: usize) {
+        self.async_threads
+            .store(count.clamp(1, 1024), Ordering::Release);
+    }
+
+    /// Explicitly configured `port_limit`, or `None` when using the OS default.
+    #[inline]
+    pub fn configured_port_limit(&self) -> Option<usize> {
+        match self.port_limit.load(Ordering::Acquire) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+
+    /// Configure `port_limit` (`+Q`, `DREAMVM_MAX_PORTS`, `ERL_MAX_PORTS`, `[limits] max_ports`).
+    pub fn set_port_limit(&self, limit: usize) {
+        self.port_limit.store(
+            limit.clamp(1024, crate::io_port_driver::MAX_PORTS),
+            Ordering::Release,
+        );
+    }
+
+    /// `erlang:system_info(ets_limit)`.
+    #[inline]
+    pub fn ets_limit(&self) -> usize {
+        self.ets_limit.load(Ordering::Acquire)
+    }
+
+    /// Configure `ets_limit` (`+e`, `DREAMVM_MAX_ETS_TABLES`, `ERL_MAX_ETS_TABLES`, `[limits] max_ets_tables`).
+    pub fn set_ets_limit(&self, limit: usize) {
+        self.ets_limit.store(limit.max(1), Ordering::Release);
+    }
+
     /// `erlang:system_info(dirty_cpu_schedulers_online)`.
     #[inline]
     pub fn dirty_cpu_schedulers_online(&self) -> usize {
@@ -4420,12 +4507,14 @@ impl PidSlotDirectory {
     }
 
     /// `erlang:system_flag(dirty_cpu_schedulers_online, N)`: `None` unless `N` is
-    /// between one and the normal schedulers online, else the previous count.
+    /// between one and `min(schedulers_online, dirty_cpu_schedulers)`, else the previous count.
     pub fn set_dirty_cpu_schedulers_online(&self, online: usize) -> Option<usize> {
+        let dirty_total = self.dirty_cpu_schedulers();
         self.scheduler_counts
             .try_update(Ordering::AcqRel, Ordering::Acquire, |counts| {
                 let normal = Self::normal_count(counts);
-                (1..=normal)
+                let cap = normal.min(dirty_total);
+                (1..=cap)
                     .contains(&online)
                     .then(|| Self::pack_scheduler_counts(normal, online))
             })

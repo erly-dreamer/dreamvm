@@ -101,9 +101,9 @@ fn immutable_and_host_sendfile_ranges_and_cursors_match_stock_otp() {
         .arg(fixture)
         .args([
             "-eval",
-            "P=os:getenv(\"DREAM_ASSET_PATH\"),lists:foreach(fun(R)->io:format(\"asset|~s~n\",[R]) end,asset_sendfile_probe:matrix(P)++asset_sendfile_probe:roles(P)++asset_sendfile_probe:ownership(P)++[asset_sendfile_probe:continuation(P)]),halt().",
+            "P=os:getenv(\"DREAMVM_ASSET_PATH\"),lists:foreach(fun(R)->io:format(\"asset|~s~n\",[R]) end,asset_sendfile_probe:matrix(P)++asset_sendfile_probe:roles(P)++asset_sendfile_probe:ownership(P)++[asset_sendfile_probe:continuation(P)]),halt().",
         ])
-        .env("DREAM_ASSET_PATH", &host_path)
+        .env("DREAMVM_ASSET_PATH", &host_path)
         .output()
         .unwrap();
     assert!(

@@ -50,12 +50,13 @@ application together.
 There are two DREAM dependencies, each with one job:
 
 - `dreamvm` is the runtime SDK used by the application.
-- `dreamvm-build` is a build dependency that packages an already-compiled OTP
-  application directory. It does not enter the runtime dependency graph.
+- `dreamvm-build` is a build dependency that compiles and packages the Erlang
+  application via `dreamvm_build::ErlangApp`. It does not enter the runtime
+  dependency graph.
 
-`build.rs` invokes `erlc` while Cargo builds the project. Set `DREAM_ERLC` to
-an explicit compiler path when `erlc` is not on `PATH`. The compiler is a build
-prerequisite, not a runtime dependency.
+`build.rs` resolves `erlc` through `dreamvm_build::ErlangApp` while Cargo builds
+the project (`DREAMVM_OTP_ROOT` overrides the Erlang installation when needed).
+The compiler is a build prerequisite, not a runtime dependency.
 
 ## Run it
 

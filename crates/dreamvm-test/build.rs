@@ -33,7 +33,7 @@ fn main() {
         )
     });
 
-    println!("cargo::rustc-env=DREAM_PINNED_OTP_VERSION={version}");
+    println!("cargo::rustc-env=DREAMVM_PINNED_OTP_VERSION={version}");
 }
 
 /// Extract the `erlang = "<version>"` value from `mise.toml` text.

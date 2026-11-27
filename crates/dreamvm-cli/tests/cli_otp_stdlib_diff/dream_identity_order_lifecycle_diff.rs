@@ -229,7 +229,7 @@ global_lookup_status(Name, Expected) ->
 
 start_isolated_mnesia() ->
     Dir =
-        case os:getenv("DREAM_IDENTITY_MNESIA_DIR") of
+        case os:getenv("DREAMVM_IDENTITY_MNESIA_DIR") of
             false -> erlang:error(missing_mnesia_scratch_directory);
             Value -> Value
         end,
@@ -413,8 +413,8 @@ project_key(K, _P, _E) ->
 "#;
 
 const COMPILE_PROBE: &str = r#"
-Source = os:getenv("DREAM_IDENTITY_SOURCE_ESCRIPT"),
-Target = os:getenv("DREAM_IDENTITY_BEAM_ESCRIPT"),
+Source = os:getenv("DREAMVM_IDENTITY_SOURCE_ESCRIPT"),
+Target = os:getenv("DREAMVM_IDENTITY_BEAM_ESCRIPT"),
 {ok, Sections} = escript:extract(Source, [compile_source]),
 {source, Beam} = lists:keyfind(source, 1, Sections),
 ok = escript:create(Target, [shebang, comment, {beam, Beam}]),
@@ -521,7 +521,7 @@ fn run_otp(otp_root: &Path, port: u16, script: &Path, mnesia_dir: &Path) -> Run 
         .env_remove("ERL_FLAGS")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_ZFLAGS")
-        .env("DREAM_IDENTITY_MNESIA_DIR", mnesia_dir)
+        .env("DREAMVM_IDENTITY_MNESIA_DIR", mnesia_dir)
         .env("LANG", "C.UTF-8")
         .env("PATH", toolchain_path(otp_root));
     run(command)
@@ -538,7 +538,7 @@ fn run_dream(otp_root: &Path, port: u16, script: &Path, mnesia_dir: &Path) -> Ru
         .env_remove("ERL_FLAGS")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_ZFLAGS")
-        .env("DREAM_IDENTITY_MNESIA_DIR", mnesia_dir)
+        .env("DREAMVM_IDENTITY_MNESIA_DIR", mnesia_dir)
         .env("LANG", "C.UTF-8")
         .env("PATH", toolchain_path(otp_root))
         .env("RUST_LOG", "off");
@@ -549,8 +549,8 @@ fn compile_probe(otp_root: &Path, source: &Path, target: &Path) {
     let mut command = Command::new(tool_bin(otp_root, "erl"));
     command
         .args(["-noshell", "-eval", COMPILE_PROBE])
-        .env("DREAM_IDENTITY_SOURCE_ESCRIPT", source)
-        .env("DREAM_IDENTITY_BEAM_ESCRIPT", target)
+        .env("DREAMVM_IDENTITY_SOURCE_ESCRIPT", source)
+        .env("DREAMVM_IDENTITY_BEAM_ESCRIPT", target)
         .env_remove("ERL_FLAGS")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_ZFLAGS")

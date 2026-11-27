@@ -65,9 +65,9 @@ fn assert_signal_cleans_up_producer(signal: Signal) {
     std::fs::write(
         &tool,
         "#!/bin/sh\n\
-         printf '%s\\n' \"$$\" > \"$DREAM_TEST_PRODUCER_PID\"\n\
-         (sleep 1; printf survived > \"$DREAM_TEST_DESCENDANT_MARKER\") &\n\
-         printf '%s\\n' \"$!\" > \"$DREAM_TEST_DESCENDANT_PID\"\n\
+         printf '%s\\n' \"$$\" > \"$DREAMVM_TEST_PRODUCER_PID\"\n\
+         (sleep 1; printf survived > \"$DREAMVM_TEST_DESCENDANT_MARKER\") &\n\
+         printf '%s\\n' \"$!\" > \"$DREAMVM_TEST_DESCENDANT_PID\"\n\
          sleep 30\n",
     )
     .expect("write blocking producer");
@@ -90,9 +90,9 @@ fn assert_signal_cleans_up_producer(signal: Signal) {
         .arg(&manifest)
         .args(["--scratch-dir"])
         .arg(&scratch)
-        .env("DREAM_TEST_PRODUCER_PID", &producer_pid_path)
-        .env("DREAM_TEST_DESCENDANT_PID", &descendant_pid_path)
-        .env("DREAM_TEST_DESCENDANT_MARKER", &descendant_marker)
+        .env("DREAMVM_TEST_PRODUCER_PID", &producer_pid_path)
+        .env("DREAMVM_TEST_DESCENDANT_PID", &descendant_pid_path)
+        .env("DREAMVM_TEST_DESCENDANT_MARKER", &descendant_marker)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

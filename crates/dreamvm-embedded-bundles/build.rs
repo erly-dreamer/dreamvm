@@ -51,15 +51,33 @@ mod build_support;
 
 use build_support::{ElixirZipPolicy, OtpZipPolicy};
 
+const FALLBACK_OTP_PIN: &str = "29.1.2";
+const FALLBACK_ELIXIR_PIN: &str = "1.20.5-otp-29";
+
 fn main() {
     // Re-run when this script, the pins, the Elixir facade source, or the license dirs change.
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support.rs");
     println!("cargo:rerun-if-changed=sources/dreamvm_elixir.ex");
-    println!("cargo:rerun-if-changed=../dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex");
-    println!("cargo:rerun-if-changed=../../mise.toml");
-    println!("cargo:rerun-if-changed=../../licenses/otp");
-    println!("cargo:rerun-if-changed=../../licenses/elixir");
+    println!("cargo:rerun-if-changed=licenses/otp");
+    println!("cargo:rerun-if-changed=licenses/elixir");
+    let workspace_grain = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex");
+    if workspace_grain.exists() {
+        println!("cargo:rerun-if-changed={}", workspace_grain.display());
+    }
+    let workspace_mise = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mise.toml");
+    if workspace_mise.exists() {
+        println!("cargo:rerun-if-changed={}", workspace_mise.display());
+    }
+    let workspace_otp_lic = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses/otp");
+    if workspace_otp_lic.exists() {
+        println!("cargo:rerun-if-changed={}", workspace_otp_lic.display());
+    }
+    let workspace_ex_lic = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses/elixir");
+    if workspace_ex_lic.exists() {
+        println!("cargo:rerun-if-changed={}", workspace_ex_lic.display());
+    }
     println!("cargo:rerun-if-env-changed=PATH");
     println!("cargo:rerun-if-env-changed=DREAMVM_BUILD_VERBOSE");
 
@@ -219,6 +237,24 @@ fn embed_elixir() {
     write_elixir_embed(&ELIXIR, &root, &version, policy);
 }
 
+fn resolve_licenses_dir(license_subdir: &str) -> PathBuf {
+    let packaged = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("licenses")
+        .join(license_subdir);
+    if packaged.is_dir() {
+        return packaged;
+    }
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../licenses")
+        .join(license_subdir);
+    assert!(
+        workspace.is_dir(),
+        "dreamvm-embedded-bundles: missing license directory for {license_subdir} at {}",
+        packaged.display()
+    );
+    workspace
+}
+
 /// Pack `root` into `cfg`'s archive, short-circuiting when the cached zip's
 /// stamp still matches `(build-script hash, root, version, licenses-mtime)`.
 ///
@@ -236,8 +272,7 @@ fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: OtpZipPoli
     let meta_out = out_dir.join(cfg.meta_name);
 
     let script_hash = build_script_hash();
-    let licenses_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../licenses/{}", cfg.license_subdir));
+    let licenses_dir = resolve_licenses_dir(cfg.license_subdir);
     let licenses_mtime = newest_mtime(&licenses_dir);
     let want_stamp =
         build_support::archive_stamp(script_hash, root, version, licenses_mtime, policy);
@@ -301,8 +336,7 @@ fn write_elixir_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: Eli
     let stamp_out = out_dir.join(cfg.stamp_name);
 
     let script_hash = build_script_hash();
-    let licenses_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../licenses/{}", cfg.license_subdir));
+    let licenses_dir = resolve_licenses_dir(cfg.license_subdir);
     let licenses_mtime = newest_mtime(&licenses_dir);
     let want_stamp = build_support::archive_stamp_named(
         script_hash,
@@ -706,20 +740,42 @@ fn emit_otp_rustc_env(name: &str, value: &str) {
     println!("cargo:rustc-env=DREAMVM_EMBED_OTP_ZIP_{name}={value}");
 }
 
-/// Resolve the OTP root at build time, mirroring (a subset of) the runtime
-/// `discover_otp_root` precedence: explicit env first, else query the `erl` on
-/// PATH for `code:root_dir()`.
-fn discover_otp_root() -> Option<PathBuf> {
-    for key in ["DREAMVM_EMBED_OTP_ROOT", "DREAMVM_OTP_ROOT"] {
-        if let Some(v) = std::env::var_os(key) {
-            let p = PathBuf::from(v);
-            if p.is_dir() {
-                return Some(p);
-            }
+fn has_app_ebin_dir(lib_dir: &Path, app: &str) -> bool {
+    if lib_dir.join(app).join("ebin").is_dir() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(lib_dir) else {
+        return false;
+    };
+    let prefix = format!("{app}-");
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && (name == app || name.starts_with(&prefix))
+            && entry.path().join("ebin").is_dir()
+        {
+            return true;
         }
     }
-    // PATH `erl` -> code:root_dir().
-    let out = std::process::Command::new("erl")
+    false
+}
+
+fn is_usable_otp_root(root: &Path) -> bool {
+    let lib = root.join("lib");
+    lib.is_dir() && has_app_ebin_dir(&lib, "kernel") && has_app_ebin_dir(&lib, "stdlib")
+}
+
+fn is_usable_elixir_root(root: &Path) -> bool {
+    let lib = root.join("lib");
+    lib.is_dir() && has_app_ebin_dir(&lib, "elixir")
+}
+
+fn probe_erl_root_bounded(candidate: &Path, timeout: std::time::Duration) -> Option<PathBuf> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = std::process::Command::new(candidate)
+        .env("DREAMVM_OTP_DISCOVERY", "1")
         .args([
             "-noshell",
             "-boot",
@@ -727,42 +783,129 @@ fn discover_otp_root() -> Option<PathBuf> {
             "-eval",
             r#"io:format("~s", [code:root_dir()]), halt(0)."#,
         ])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+
+    let stdout_pipe = child.stdout.take();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }?;
+    if !status.success() {
         return None;
     }
-    let root = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim().to_string());
-    root.is_dir().then_some(root)
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout = String::from_utf8(rx.recv_timeout(remaining).ok()?).ok()?;
+    let root = PathBuf::from(stdout.trim());
+    is_usable_otp_root(&root).then_some(root)
 }
 
-/// Resolve the Elixir install root (the directory containing `lib/elixir/ebin`)
-/// at build time, mirroring the runtime `discover_elixir_root`: explicit env
-/// first, else `elixir`/`iex`/`mix` on PATH resolved to its real path and walked
-/// up two levels (`<root>/bin/elixir` -> `<root>`).
-fn discover_elixir_root() -> Option<PathBuf> {
-    for key in ["DREAMVM_EMBED_ELIXIR_ROOT", "DREAMVM_ELIXIR_ROOT"] {
-        if let Some(v) = std::env::var_os(key) {
+/// Resolve the OTP root at build time, mirroring the runtime `discover_otp_root`
+/// precedence: explicit env first, else walk every `erl` on `PATH` with
+/// `DREAMVM_OTP_DISCOVERY=1` so `dreamvm link` shims are skipped cleanly.
+fn discover_otp_root() -> Option<PathBuf> {
+    for key in ["DREAMVM_EMBED_OTP_ROOT", "DREAMVM_OTP_ROOT"] {
+        if let Some(v) = std::env::var_os(key)
+            && !v.is_empty()
+        {
             let p = PathBuf::from(v);
-            if p.join("lib").join("elixir").join("ebin").is_dir() {
+            if is_usable_otp_root(&p) {
                 return Some(p);
             }
         }
     }
     let path_var = std::env::var_os("PATH")?;
-    for name in ["elixir", "iex", "mix"] {
-        for dir in std::env::split_paths(&path_var) {
-            let bin = dir.join(name);
-            if !bin.is_file() {
+    let exe_suffixes: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".bat", ".cmd"]
+    } else {
+        &[""]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for suffix in exe_suffixes {
+            let candidate = dir.join(format!("erl{suffix}"));
+            if !candidate.is_file() {
                 continue;
             }
-            let Ok(real) = bin.canonicalize() else {
-                continue;
-            };
-            if let Some(root) = real.parent().and_then(Path::parent)
-                && root.join("lib").join("elixir").join("ebin").is_dir()
+            if let Some(root) =
+                probe_erl_root_bounded(&candidate, std::time::Duration::from_secs(5))
             {
-                return Some(root.to_path_buf());
+                return Some(root);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the Elixir install root (the directory containing `lib/elixir/ebin`)
+/// at build time, mirroring the runtime `discover_elixir_root`: explicit env
+/// first, else `elixir`/`iex`/`mix` on PATH resolved to its real path and walked
+/// up two levels (`<root>/bin/elixir` -> `<root>`), continuing across PATH if an
+/// entry is a `dreamvm link` shim.
+fn discover_elixir_root() -> Option<PathBuf> {
+    for key in ["DREAMVM_EMBED_ELIXIR_ROOT", "DREAMVM_ELIXIR_ROOT"] {
+        if let Some(v) = std::env::var_os(key)
+            && !v.is_empty()
+        {
+            let p = PathBuf::from(v);
+            if is_usable_elixir_root(&p) {
+                return Some(p);
+            }
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    let exe_suffixes: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".bat", ".cmd"]
+    } else {
+        &[""]
+    };
+    for name in ["elixir", "iex", "mix"] {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for suffix in exe_suffixes {
+                let bin = dir.join(format!("{name}{suffix}"));
+                if !bin.is_file() {
+                    continue;
+                }
+                let Ok(real) = bin.canonicalize() else {
+                    continue;
+                };
+                if let Some(root) = real.parent().and_then(Path::parent)
+                    && is_usable_elixir_root(root)
+                {
+                    return Some(root.to_path_buf());
+                }
             }
         }
     }
@@ -835,29 +978,51 @@ fn normalize_elixir_pin(pin: &str) -> String {
 }
 
 /// Read a pinned tool version from the workspace `mise.toml` (`<key> = "X.Y.Z"`
-/// under `[tools]`). Returns `None` when the file or key is absent/unreadable,
-/// in which case the version guard downgrades to a warning. Simple line scan
-/// rather than a TOML dep; the pin is a flat `key = "value"` entry, and a
-/// trailing `# comment` is tolerated by reading the first quoted run.
+/// under `[tools]`), falling back to the checked release pin when built from a
+/// standalone packaged crate (`mise.toml` absent).
 fn pinned_tool_version(key: &str) -> Option<String> {
+    let fallback = match key {
+        "erlang" => Some(FALLBACK_OTP_PIN),
+        "elixir" => Some(FALLBACK_ELIXIR_PIN),
+        _ => None,
+    };
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mise.toml");
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return fallback.map(str::to_owned);
+        }
+        Err(err) => panic!(
+            "dreamvm-embedded-bundles: cannot read workspace {}: {err}",
+            path.display()
+        ),
+    };
+    let mut in_tools = false;
     for line in text.lines() {
-        // Require an actual `<key> = ...` assignment (not `<key>_foo = ...`).
-        let Some(rest) = line.trim().strip_prefix(key) else {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_tools = trimmed == "[tools]";
+            continue;
+        }
+        if !in_tools {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix(key) else {
             continue;
         };
         let Some(rest) = rest.trim_start().strip_prefix('=') else {
             continue;
         };
-        // The first quoted run is the version; ignores any trailing comment.
         if let Some(v) = rest.split('"').nth(1)
             && !v.is_empty()
         {
             return Some(v.to_string());
         }
     }
-    None
+    panic!(
+        "dreamvm-embedded-bundles: workspace {} carries no `[tools]` pin for `{key}`",
+        path.display()
+    );
 }
 
 /// A stable hash of the build driver and shared packer source bytes, folded

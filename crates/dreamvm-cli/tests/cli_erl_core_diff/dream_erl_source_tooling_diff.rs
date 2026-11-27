@@ -181,7 +181,7 @@ bar(X) ->\n\
     ?ASSERT(is_integer(X)),\n\
     ?MAX(X, 0).\n";
 
-/// Build the escript battery.  The `DREAM_MACRO_FILE` env var carries the
+/// Build the escript battery.  The `DREAMVM_MACRO_FILE` env var carries the
 /// path to the `.erl` file with macros (written by the Rust test harness
 /// before spawning the escript).
 fn build_battery_escript() -> String {
@@ -191,7 +191,7 @@ fn build_battery_escript() -> String {
     s.push_str("#!/usr/bin/env escript\n");
     s.push_str("%%! -noshell\n");
     s.push_str("main(_) ->\n");
-    s.push_str("    MacroFile = os:getenv(\"DREAM_MACRO_FILE\"),\n");
+    s.push_str("    MacroFile = os:getenv(\"DREAMVM_MACRO_FILE\"),\n");
     s.push_str("    run_all(MacroFile),\n");
     s.push_str("    halt(0).\n");
     s.push('\n');
@@ -347,7 +347,7 @@ fn run_battery(
     let mut cmd = Command::new(bin);
     cmd.args(prefix_args)
         .arg(script)
-        .env("DREAM_MACRO_FILE", macro_file)
+        .env("DREAMVM_MACRO_FILE", macro_file)
         .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     let out = cmd.output().expect("spawn escript battery");

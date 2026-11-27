@@ -93,7 +93,7 @@
 //! - [`introspection`] reads process and memory information.
 //! - [`imports`] calls BEAM functions from Rust through typed wrappers.
 //!
-//! With the default `full` feature (`beam-core`, `cluster`, `tls`), the [`bif`]
+//! With the default `full` feature (`beam-core`, `cluster`, `tls`), the `bif`
 //! module adds BEAM-callable Rust function authoring and [`embed`] runs a VM as
 //! a named node (`NamedVm`, `VmCluster`) that Erlang, Elixir, and other DREAM
 //! nodes connect to over TCP or TLS (and multi-stream QUIC when `quic` is

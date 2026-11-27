@@ -163,7 +163,7 @@ dreamvm new --gleam my-gleam-app
 ```
 
 These starters include the language project, a typed Rust service, and the
-`dream.toml` used to assemble them into one executable.
+`dreamvm.toml` used to assemble them into one executable.
 
 ### Four compilation profiles (`dreamvm`)
 

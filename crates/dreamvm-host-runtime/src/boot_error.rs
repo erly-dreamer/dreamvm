@@ -116,6 +116,15 @@ impl From<CoreBootError> for BootError {
                     std::io::Error::other(format!("failed to load .beam module: {load_err:?}")),
                 ))),
             )),
+            CoreBootError::MemoryLimitExceeded {
+                used_bytes,
+                limit_bytes,
+            } => Self::Beam(Box::new(BeamBootError::new(
+                BeamBootStage::RuntimeService,
+                format!(
+                    "VM memory usage ({used_bytes} bytes) exceeds configured max_memory limit ({limit_bytes} bytes)"
+                ),
+            ))),
         }
     }
 }

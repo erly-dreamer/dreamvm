@@ -26,7 +26,7 @@
 //! escript run on top of an erl boot), slow (~15-30s), and requires the
 //! `embedded-otp` feature (default ON). Run via:
 //!
-//!   DREAMVM_EMBED_OTP_ROOT=/home/devuser/.local/share/mise/installs/erlang/29.0.5 \
+//!   DREAMVM_EMBED_OTP_ROOT=/opt/mise/installs/erlang/29.1.2 \
 //!     cargo test -p dreamvm-cli -- --ignored dreamvm_link_copy_anywhere
 //!
 //! or via `just acceptance`.

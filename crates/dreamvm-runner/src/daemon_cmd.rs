@@ -9,8 +9,9 @@ use clap::Args;
 use dreamvm_cluster::{EpmdLease, EpmdStrategy};
 use dreamvm_core_code::{EmbeddedArchive, RuntimeBundle};
 use dreamvm_host_runtime::config::{
-    CliOverrides, DreamToml, EnvOverrides, EnvTuple, NodeNameMode, VmConfig, VmFlags,
-    collect_env_tuples_from_app, collect_env_tuples_from_sys_config, resolve, validate_mode_flag,
+    CliOverrides, EnvOverrides, EnvTuple, NodeNameMode, VmConfig, VmFlags,
+    collect_env_tuples_from_app, collect_env_tuples_from_sys_config, resolve_from_unified,
+    validate_mode_flag,
 };
 #[cfg(feature = "distribution")]
 use dreamvm_host_runtime::config::{CookieMode, EpmdMode};
@@ -32,7 +33,8 @@ use core_daemon::{
     resolve_otp_source_opt, resolved_async_threads, validate_preboot_vm_flags,
 };
 pub(crate) use core_daemon::{
-    augment_run_code_path_with_otp_libs, halt_code_for_exit, path_candidates, run_boot_args,
+    augment_run_code_path_with_otp_libs, halt_code_for_exit, path_candidates,
+    resolve_run_vm_settings, run_boot_args,
 };
 use erlexec::{
     check_elixir_cli_flag_support, compat_flag_support, dispatch_erlexec_man,
@@ -467,9 +469,10 @@ pub(crate) fn run_as_erl_tool_with_bundle(
 /// embedded OTP archive for [`dreamvm_host_runtime::VmIsolate`].
 pub(crate) fn discover_otp_ebins_for_core_vm(
     otp_root: Option<&str>,
+    config_otp_root: Option<&Path>,
     bundle: &RuntimeBundle,
 ) -> (Vec<PathBuf>, Option<EmbeddedArchive>, Option<PathBuf>) {
-    let source = resolve_otp_source_opt(otp_root, bundle)
+    let source = resolve_otp_source_opt(otp_root, config_otp_root, bundle)
         .ok()
         .or_else(|| discover_otp_root_auto().map(OtpSource::OnDisk));
     match source {
@@ -518,6 +521,9 @@ impl std::fmt::Display for DaemonError {
 impl std::error::Error for DaemonError {}
 
 impl DaemonError {
+    pub(crate) const fn exit_code(&self) -> u8 {
+        self.code
+    }
     fn exception(message: impl Into<String>) -> Self {
         Self {
             code: EXIT_EXCEPTION,
@@ -654,7 +660,7 @@ fn run_inner(
     let _boot_accounting = memory_accounting
         .context(dreamvm_alloc::AllocationCategory::Other)
         .enter();
-    validate_preboot_vm_flags(&args, pre_effective_vm_args)?;
+    validate_preboot_vm_flags(&args, pre_effective_vm_args, config.scheduler.max_atoms)?;
 
     {
         let format = if config.logging.format.eq_ignore_ascii_case("json") {
@@ -714,6 +720,7 @@ fn run_inner(
     let async_threads = resolved_async_threads(
         &args,
         pre_effective_vm_args,
+        config.scheduler.async_threads,
         is_daemon,
         config.node.is_some(),
     )?;

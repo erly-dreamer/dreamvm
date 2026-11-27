@@ -68,7 +68,7 @@ const PROBE_SRC: &str = r##"-module(dream_io_device_probe).
 -export([main/0]).
 
 main() ->
-    Dir = case os:getenv("DREAM_IO_PROBE_DIR") of false -> "."; Env -> Env end,
+    Dir = case os:getenv("DREAMVM_IO_PROBE_DIR") of false -> "."; Env -> Env end,
     TmpFile = filename:join(Dir, "dream_io_device_probe.tmp"),
 
     FullDev =
@@ -315,7 +315,7 @@ fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
         .arg(dir)
         .args(["-eval", "dream_io_device_probe:main()."])
         .env("DREAMVM_OTP_ROOT", otp_root)
-        .env("DREAM_IO_PROBE_DIR", dir)
+        .env("DREAMVM_IO_PROBE_DIR", dir)
         .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .output()

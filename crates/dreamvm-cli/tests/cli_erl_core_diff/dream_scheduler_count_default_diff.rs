@@ -211,3 +211,19 @@ fn online_count_above_total_is_a_startup_error() {
         "unexpected startup error:\n{stderr}"
     );
 }
+
+#[test]
+fn unprefixed_schedulers_env_is_ignored_in_favor_of_dreamvm_schedulers() {
+    let reported = reported_schedulers(
+        None,
+        &[
+            ("SCHEDULERS", "7"),
+            ("DREAMVM_SCHEDULERS", "3"),
+            ("DREAMVM_SCHEDULERS_NO_TEST_PIN", "1"),
+        ],
+    );
+    assert_eq!(
+        reported, 3,
+        "unprefixed SCHEDULERS=7 must be ignored when DREAMVM_SCHEDULERS=3 is set, got {reported}"
+    );
+}

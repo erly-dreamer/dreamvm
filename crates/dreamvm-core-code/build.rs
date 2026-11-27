@@ -43,9 +43,9 @@ fn main() {
     let rebar_pin = pinned("rebar", FALLBACK_REBAR_PIN);
     let gleam_pin = pinned("gleam", FALLBACK_GLEAM_PIN);
 
-    println!("cargo:rustc-env=DREAM_SUPPORTED_OTP_RELEASE={otp_release}");
-    println!("cargo:rustc-env=DREAM_MISE_PIN_REBAR={rebar_pin}");
-    println!("cargo:rustc-env=DREAM_MISE_PIN_GLEAM={gleam_pin}");
+    println!("cargo:rustc-env=DREAMVM_SUPPORTED_OTP_RELEASE={otp_release}");
+    println!("cargo:rustc-env=DREAMVM_MISE_PIN_REBAR={rebar_pin}");
+    println!("cargo:rustc-env=DREAMVM_MISE_PIN_GLEAM={gleam_pin}");
 }
 
 /// Reads `key = "version"` from the `[tools]` section only, so a field of

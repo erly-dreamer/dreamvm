@@ -560,12 +560,13 @@ impl CoreJitBackend for AotOnlyCoreBackend {
     }
 }
 
-/// Capacity limits and VM slice policy selected by `erl +P`, `+t`, and `--slice-reductions`.
+/// Capacity limits and VM slice policy selected by `erl +P`, `+t`, `max_memory`, and `--slice-reductions`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CoreVmLimits {
     pub process: dreamvm_core_actor::ProcessLimit,
     pub atom: dreamvm_core_word::AtomLimit,
     pub slice_policy: dreamvm_host_runtime::core_vm::SlicePolicy,
+    pub max_memory: Option<u64>,
 }
 
 pub(crate) const fn core_slice_policy_from_config(
@@ -649,8 +650,10 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
             }
         });
         match base_frozen {
-            Some(frozen) => VmIsolate::with_config_and_frozen_atoms(cfg, frozen),
-            None => VmIsolate::with_config(cfg),
+            Some(frozen) => {
+                VmIsolate::with_config_frozen_atoms_and_memory_limit(cfg, frozen, limits.max_memory)
+            }
+            None => VmIsolate::with_config_and_memory_limit(cfg, limits.max_memory),
         }
     };
     finish_core_vm_setup(vm, mode, online, jit_startup_grace)
@@ -771,58 +774,12 @@ fn finish_core_vm_setup(
             }
         }
     }
+    if let Err((used, limit)) = vm.check_memory_limit() {
+        return Err(format!(
+            "VM memory usage ({used} bytes) exceeds configured max_memory limit ({limit} bytes)"
+        ));
+    }
     Ok(vm)
-}
-
-fn parse_schedulers_from_tokens_and_env(tokens: &[String], default_single: bool) -> (usize, usize) {
-    let mut s_spec: Option<String> = None;
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i].as_str();
-        if tok == "-extra" || tok == "--" {
-            break;
-        }
-        if tok == "+S" {
-            if let Some(val) = tokens.get(i + 1) {
-                s_spec = Some(val.clone());
-                i += 2;
-                continue;
-            }
-        } else if let Some(rest) = tok.strip_prefix("+S")
-            && !rest.is_empty()
-            && rest.as_bytes()[0].is_ascii_digit()
-        {
-            s_spec = Some(rest.to_owned());
-        }
-        i += 1;
-    }
-    if s_spec.is_none() {
-        for var in ["DREAMVM_SCHEDULERS", "SCHEDULERS"] {
-            if let Ok(v) = std::env::var(var)
-                && !v.trim().is_empty()
-            {
-                s_spec = Some(v.trim().to_owned());
-                break;
-            }
-        }
-    }
-    if let Some(spec) = s_spec {
-        if let Some((tot_s, on_s)) = spec.split_once(':') {
-            let tot = tot_s.parse::<usize>().unwrap_or(1).clamp(1, 1024);
-            let on = on_s.parse::<usize>().unwrap_or(tot).clamp(1, tot);
-            return (tot, on);
-        }
-        if let Ok(n) = spec.parse::<usize>() {
-            let tot = n.clamp(1, 1024);
-            return (tot, tot);
-        }
-    }
-    if default_single {
-        (1, 1)
-    } else {
-        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 1024));
-        (cpus, cpus)
-    }
 }
 
 /// How the installed hooks reach a distribution node.
@@ -959,10 +916,10 @@ pub(crate) fn run_cmd_on_core_vm(
     arity: u32,
     args: &[erly_etf::Term],
     code_path: CodePath,
+    vm_config: &dreamvm_host_runtime::config::VmConfig,
     bundle: &RuntimeBundle,
     boot_args: Option<Vec<String>>,
     mode: CoreEngineMode,
-    slice_policy: dreamvm_host_runtime::core_vm::SlicePolicy,
 ) -> ExitCode {
     std::thread::scope(|s| {
         match std::thread::Builder::new()
@@ -971,17 +928,8 @@ pub(crate) fn run_cmd_on_core_vm(
             .spawn_scoped(s, || {
                 dreamvm_alloc::use_thread_caches();
                 run_cmd_on_core_vm_inner(
-                    run_target,
-                    resolved,
-                    module,
-                    function,
-                    arity,
-                    args,
-                    code_path,
-                    bundle,
-                    boot_args,
-                    mode,
-                    slice_policy,
+                    run_target, resolved, module, function, arity, args, code_path, vm_config,
+                    bundle, boot_args, mode,
                 )
             }) {
             Ok(h) => match h.join() {
@@ -1005,15 +953,25 @@ fn run_cmd_on_core_vm_inner(
     arity: u32,
     args: &[erly_etf::Term],
     mut code_path: CodePath,
+    vm_config: &dreamvm_host_runtime::config::VmConfig,
     bundle: &RuntimeBundle,
     boot_args: Option<Vec<String>>,
     mode: CoreEngineMode,
-    slice_policy: dreamvm_host_runtime::core_vm::SlicePolicy,
 ) -> ExitCode {
     let Ok(arity_u8) = u8::try_from(arity) else {
         eprintln!("error: MFA arity {arity} exceeds maximum BEAM arity (255)");
         return ExitCode::from(EXIT_LOAD_ERROR);
     };
+
+    let vm_settings = match daemon_cmd::resolve_run_vm_settings(vm_config) {
+        Ok(settings) => settings,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(err.exit_code());
+        }
+    };
+    let config_otp_root = vm_config.toolchain_otp_root.as_deref();
+    let max_memory = vm_settings.limits.max_memory;
 
     let has_kernel_ebin = code_path.get_path().iter().any(|p| {
         p.parent()
@@ -1022,7 +980,8 @@ fn run_cmd_on_core_vm_inner(
             .is_some_and(|n| n == "kernel" || n.starts_with("kernel-"))
     });
     if !has_kernel_ebin {
-        let (otp_ebins, embedded_otp, _) = daemon_cmd::discover_otp_ebins_for_core_vm(None, bundle);
+        let (otp_ebins, embedded_otp, _) =
+            daemon_cmd::discover_otp_ebins_for_core_vm(None, config_otp_root, bundle);
         if !otp_ebins.is_empty() {
             code_path.add_paths(otp_ebins);
         }
@@ -1031,23 +990,40 @@ fn run_cmd_on_core_vm_inner(
         }
     }
 
-    let (sched_total, sched_online) = parse_schedulers_from_tokens_and_env(&[], true);
     let mut vm = match build_core_vm_configured(
         mode,
-        sched_total,
-        sched_online,
-        CoreVmLimits {
-            slice_policy,
-            ..CoreVmLimits::default()
-        },
+        vm_settings.scheduler_total,
+        vm_settings.scheduler_online,
+        vm_settings.limits,
         std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
     ) {
         Ok(v) => v,
         Err(err) => {
             eprintln!("error: {err}");
-            return ExitCode::from(EXIT_INTERNAL);
+            return ExitCode::from(if max_memory.is_some() {
+                EXIT_LOAD_ERROR
+            } else {
+                EXIT_INTERNAL
+            });
         }
     };
+    vm.dir()
+        .set_dirty_cpu_schedulers(vm_settings.dirty_cpu_total, vm_settings.dirty_cpu_online);
+    vm.dir()
+        .set_dirty_io_schedulers(vm_settings.dirty_io_schedulers);
+    vm.dir().set_async_threads(vm_settings.async_threads);
+    if let Some(ets_quota) = vm_settings.ets_quota {
+        #[cfg(feature = "ets")]
+        vm.ets_registry().set_max_tables(ets_quota);
+    }
+    if let Some(ets_limit) = vm_settings.ets_limit {
+        vm.dir().set_ets_limit(ets_limit as usize);
+    }
+    if let Some(port_max) = vm_settings.port_limit {
+        #[cfg(feature = "ports")]
+        vm.port_host().set_max_ports(port_max);
+        vm.dir().set_port_limit(port_max);
+    }
     let _hooks = install_core_vm_subsystems(&vm, CoreDistAttachment::Unavailable, None);
     vm.configure_code_path(code_path.clone());
 

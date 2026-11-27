@@ -344,7 +344,26 @@ pub(super) fn configfd_boot_context(
         ));
     }
 
-    let otp = resolve_otp_source(args, bundle)?;
+    let cfg_otp_root = super::config::load_unified_for_runtime(
+        args.config.as_deref(),
+        args.profile.as_deref(),
+        dreamvm_host_runtime::config::unified::SubcommandKind::Daemon,
+    )
+    .ok()
+    .flatten()
+    .and_then(|(dir, res)| {
+        use dreamvm_host_runtime::config::unified::ConfigRung;
+        let is_file = res
+            .provenance_of("toolchain.otp_root")
+            .is_some_and(|r| !matches!(r, ConfigRung::Default | ConfigRung::Env(_)));
+        is_file.then(|| {
+            res.effective
+                .toolchain_otp_root
+                .as_deref()
+                .map(|p| res.anchor_path("toolchain.otp_root", p, &dir))
+        })?
+    });
+    let otp = resolve_otp_source(args, cfg_otp_root.as_deref(), bundle)?;
     let raw = args
         .boot
         .as_deref()

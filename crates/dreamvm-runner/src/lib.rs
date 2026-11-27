@@ -109,7 +109,7 @@ mod minimal_runner {
 
     #[derive(Subcommand)]
     enum MinimalCommand {
-        /// Validate `dreamvm.toml` or inspect effective 8-rung provenance.
+        /// Validate or inspect dreamvm.toml configuration.
         Config(config_cmd::ConfigArgs),
     }
 
@@ -341,6 +341,14 @@ fn elixir_erl_flags(user_args: Vec<String>) -> Vec<String> {
 }
 
 #[cfg(feature = "beam-std")]
+fn try_elixir_erl_flags_for_bundle(
+    user_args: Vec<String>,
+    bundle: &RuntimeBundle,
+) -> Result<Vec<String>, ExitCode> {
+    try_assemble_elixir_launcher(user_args, bundle.has_elixir())
+}
+
+#[cfg(all(test, feature = "beam-std"))]
 fn elixir_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
     assemble_elixir_launcher(user_args, bundle.has_elixir())
 }
@@ -353,10 +361,13 @@ fn elixirc_erl_flags(user_args: Vec<String>) -> Vec<String> {
 }
 
 #[cfg(feature = "beam-std")]
-fn elixirc_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
+fn try_elixirc_erl_flags_for_bundle(
+    user_args: Vec<String>,
+    bundle: &RuntimeBundle,
+) -> Result<Vec<String>, ExitCode> {
     let mut args = vec!["+elixirc".to_string()];
     args.extend(user_args);
-    assemble_elixir_launcher(args, bundle.has_elixir())
+    try_assemble_elixir_launcher(args, bundle.has_elixir())
 }
 
 #[cfg(all(test, feature = "beam-std"))]
@@ -386,14 +397,32 @@ pub fn iex_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) 
     assemble_elixir_launcher(args, bundle.has_elixir())
 }
 
+#[cfg(feature = "beam-std")]
+fn try_iex_erl_flags_for_bundle(
+    user_args: Vec<String>,
+    bundle: &RuntimeBundle,
+) -> Result<Vec<String>, ExitCode> {
+    let mut args = vec![
+        "--no-halt".to_string(),
+        "--erl".to_string(),
+        "-user elixir".to_string(),
+        "+iex".to_string(),
+    ];
+    args.extend(user_args);
+    try_assemble_elixir_launcher(args, bundle.has_elixir())
+}
+
 #[cfg(all(test, feature = "beam-std"))]
 fn mix_erl_flags(user_args: Vec<String>) -> Vec<String> {
     assemble_elixir_launcher(direct_mix_cli_args(user_args), true)
 }
 
 #[cfg(feature = "beam-std")]
-fn mix_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
-    assemble_elixir_launcher(direct_mix_cli_args(user_args), bundle.has_elixir())
+fn try_mix_erl_flags_for_bundle(
+    user_args: Vec<String>,
+    bundle: &RuntimeBundle,
+) -> Result<Vec<String>, ExitCode> {
+    try_assemble_elixir_launcher(direct_mix_cli_args(user_args), bundle.has_elixir())
 }
 
 #[cfg(feature = "beam-std")]
@@ -529,6 +558,26 @@ fn push_erl_set(
 
 #[cfg(feature = "beam-std")]
 fn assemble_elixir_launcher(user_args: Vec<String>, has_embedded_elixir: bool) -> Vec<String> {
+    let root_flags = elixir_root_flags(has_embedded_elixir).unwrap_or_default();
+    assemble_elixir_launcher_with_root_flags(user_args, root_flags)
+}
+
+#[cfg(feature = "beam-std")]
+fn try_assemble_elixir_launcher(
+    user_args: Vec<String>,
+    has_embedded_elixir: bool,
+) -> Result<Vec<String>, ExitCode> {
+    let root_flags = elixir_root_flags(has_embedded_elixir)?;
+    Ok(assemble_elixir_launcher_with_root_flags(
+        user_args, root_flags,
+    ))
+}
+
+#[cfg(feature = "beam-std")]
+fn assemble_elixir_launcher_with_root_flags(
+    user_args: Vec<String>,
+    root_flags: Vec<String>,
+) -> Vec<String> {
     let parsed = parse_elixir_launcher_args(user_args);
     let user_supplied_boot = parsed.erl_pre.iter().any(|f| f == "-boot");
 
@@ -537,7 +586,7 @@ fn assemble_elixir_launcher(user_args: Vec<String>, has_embedded_elixir: bool) -
         flags.push("-boot".to_string());
         flags.push("no_dot_erlang".to_string());
     }
-    flags.extend(elixir_root_flags(has_embedded_elixir));
+    flags.extend(root_flags);
     flags.extend(elixir_erl_options_env());
     if !parsed.iex_mode {
         flags.push("-s".to_string());
@@ -658,46 +707,99 @@ fn elixir_erl_options_env() -> Vec<String> {
 }
 
 #[cfg(feature = "beam-std")]
-fn elixir_root_flags(has_embedded_elixir: bool) -> Vec<String> {
-    if let Some(root) = explicit_env_elixir_root() {
+fn elixir_root_flags(has_embedded_elixir: bool) -> Result<Vec<String>, ExitCode> {
+    if let Some(root) = explicit_env_elixir_root()? {
         let lib = elixir_root_lib(&root);
-        return elixir_root_flag_pair(&lib);
+        return Ok(elixir_root_flag_pair(&lib));
+    }
+
+    if let Some(root) = configured_manifest_elixir_root()? {
+        let lib = elixir_root_lib(&root);
+        return Ok(elixir_root_flag_pair(&lib));
     }
 
     if has_embedded_elixir {
         let lib = Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT).join("lib");
-        return elixir_root_flag_pair(&lib);
+        return Ok(elixir_root_flag_pair(&lib));
     }
 
     if let Some(root) = discover_elixir_root_on_path() {
         let lib = elixir_root_lib(&root);
-        return elixir_root_flag_pair(&lib);
+        return Ok(elixir_root_flag_pair(&lib));
     }
 
     eprintln!(
-        "dreamvm: no Elixir installation found (DREAMVM_ELIXIR_ROOT is unset, no \
-         `elixir`/`iex`/`mix` with a lib/elixir/ebin is on PATH, and this build \
-         carries no embedded Elixir). Set DREAMVM_ELIXIR_ROOT to an Elixir install \
-         root."
+        "error: no Elixir installation found (DREAMVM_ELIXIR_ROOT and [toolchain] elixir_root \
+         are unset, no `elixir`/`iex`/`mix` with a lib/elixir/ebin is on PATH, and this build \
+         carries no embedded Elixir). Set DREAMVM_ELIXIR_ROOT or [toolchain] elixir_root in \
+         dreamvm.toml to an Elixir install root."
     );
-    Vec::new()
+    Err(ExitCode::from(EXIT_LOAD_ERROR))
 }
 
 #[cfg(feature = "beam-std")]
-fn explicit_env_elixir_root() -> Option<PathBuf> {
-    let root = std::env::var("DREAMVM_ELIXIR_ROOT").ok()?;
-    if root.is_empty() {
-        return None;
+fn configured_manifest_elixir_root() -> Result<Option<PathBuf>, ExitCode> {
+    use dreamvm_host_runtime::config::unified::ConfigRung;
+
+    let loaded = daemon_cmd::config::load_unified_for_runtime(
+        None,
+        None,
+        dreamvm_host_runtime::config::unified::SubcommandKind::Run,
+    )
+    .map_err(|err| {
+        eprintln!("error: {err}");
+        ExitCode::from(EXIT_USAGE)
+    })?;
+    let Some((dir, res)) = loaded else {
+        return Ok(None);
+    };
+    let is_file = res
+        .provenance_of("toolchain.elixir_root")
+        .is_some_and(|r| !matches!(r, ConfigRung::Default | ConfigRung::Env(_)));
+    if !is_file {
+        return Ok(None);
     }
-    let p = PathBuf::from(root);
-    if p.join("lib").join("elixir").join("ebin").is_dir() {
-        return Some(p);
+    let Some(raw) = res.effective.toolchain_elixir_root.as_deref() else {
+        return Ok(None);
+    };
+    let p = res.anchor_path("toolchain.elixir_root", raw, &dir);
+    if dreamvm_host_runtime::toolchain_discovery::is_valid_elixir_root(&p) {
+        return Ok(Some(std::path::absolute(&p).unwrap_or(p)));
     }
     eprintln!(
-        "dreamvm: DREAMVM_ELIXIR_ROOT is set but {}/lib/elixir/ebin is not a directory",
+        "error: [toolchain] elixir_root in dreamvm.toml is not a valid Elixir installation root (missing lib/elixir/ebin): {}",
         p.display()
     );
-    None
+    Err(ExitCode::from(EXIT_USAGE))
+}
+
+#[cfg(feature = "beam-std")]
+fn explicit_env_elixir_root() -> Result<Option<PathBuf>, ExitCode> {
+    let Some(raw) = std::env::var_os("DREAMVM_ELIXIR_ROOT") else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let root = match raw.into_string() {
+        Ok(s) => s,
+        Err(bad) => {
+            eprintln!(
+                "error: DREAMVM_ELIXIR_ROOT is not valid UTF-8: {:?}",
+                bad.to_string_lossy()
+            );
+            return Err(ExitCode::from(EXIT_USAGE));
+        }
+    };
+    let p = PathBuf::from(dreamvm_host_runtime::config::substitute_env_vars(&root));
+    if dreamvm_host_runtime::toolchain_discovery::is_valid_elixir_root(&p) {
+        return Ok(Some(std::path::absolute(&p).unwrap_or(p)));
+    }
+    eprintln!(
+        "error: DREAMVM_ELIXIR_ROOT is not a valid Elixir installation root (missing lib/elixir/ebin): {}",
+        p.display()
+    );
+    Err(ExitCode::from(EXIT_USAGE))
 }
 
 #[cfg(feature = "beam-std")]
@@ -867,7 +969,7 @@ pub enum RunnerCommand {
         #[arg(long = "slice-reductions", value_name = "N|cooperative")]
         slice_reductions: Option<String>,
     },
-    /// Validate `dreamvm.toml` or inspect effective 8-rung configuration provenance.
+    /// Validate dreamvm.toml and show each setting and where its value came from.
     Config(config_cmd::ConfigArgs),
     /// Inspect BEAM structure or metadata linked into this executable.
     Inspect {
@@ -1146,7 +1248,10 @@ fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeB
             elixir_cli_startup,
         ),
         "elixir" => {
-            let flags = elixir_erl_flags_for_bundle(user_args, bundle);
+            let flags = match try_elixir_erl_flags_for_bundle(user_args, bundle) {
+                Ok(f) => f,
+                Err(code) => return code,
+            };
             daemon_cmd::run_as_erl_tool_with_bundle(
                 "elixir",
                 flags,
@@ -1155,7 +1260,10 @@ fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeB
             )
         }
         "elixirc" => {
-            let flags = elixirc_erl_flags_for_bundle(user_args, bundle);
+            let flags = match try_elixirc_erl_flags_for_bundle(user_args, bundle) {
+                Ok(f) => f,
+                Err(code) => return code,
+            };
             daemon_cmd::run_as_erl_tool_with_bundle(
                 "elixirc",
                 flags,
@@ -1167,7 +1275,10 @@ fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeB
             if std::path::Path::new("mix.exs").is_file() {
                 core_engine::activate_implicit_mix_iex_if_registered();
             }
-            let flags = iex_erl_flags_for_bundle(user_args, bundle);
+            let flags = match try_iex_erl_flags_for_bundle(user_args, bundle) {
+                Ok(f) => f,
+                Err(code) => return code,
+            };
             daemon_cmd::run_as_erl_tool_with_bundle(
                 "iex",
                 flags,
@@ -1176,7 +1287,10 @@ fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeB
             )
         }
         "mix" => {
-            let flags = mix_erl_flags_for_bundle(user_args, bundle);
+            let flags = match try_mix_erl_flags_for_bundle(user_args, bundle) {
+                Ok(f) => f,
+                Err(code) => return code,
+            };
             daemon_cmd::run_as_erl_tool_with_bundle(
                 "mix",
                 flags,
@@ -1246,6 +1360,13 @@ pub fn intercept_pre_clap_entry(provider: &mut RuntimeBundleProvider) -> Option<
     #[cfg(unix)]
     if let Some(exit) = pipe_to::maybe_run_internal_supervisor() {
         return Some(exit);
+    }
+
+    if std::env::var_os("DREAMVM_OTP_DISCOVERY").is_some() {
+        eprintln!(
+            "dreamvm: erl on PATH resolves to dreamvm itself; cannot use it for OTP discovery"
+        );
+        return Some(ExitCode::FAILURE);
     }
 
     if let Some(argv0) = std::env::args().next() {
@@ -1585,7 +1706,7 @@ fn resolve_vm_config(
     slice_reductions: Option<String>,
 ) -> Result<dreamvm_host_runtime::config::VmConfig, String> {
     use dreamvm_host_runtime::config::{
-        CliOverrides, EnvOverrides, SlicePolicyConfig, VmFlags, resolve,
+        CliOverrides, EnvOverrides, SlicePolicyConfig, VmFlags, resolve_from_unified,
     };
 
     let slice_policy = slice_reductions
@@ -1594,7 +1715,7 @@ fn resolve_vm_config(
         .transpose()
         .map_err(|e| format!("--slice-reductions: {e}"))?;
 
-    let file = daemon_cmd::config::load_dream_toml_for_runtime(
+    let unified = daemon_cmd::config::load_unified_for_runtime(
         config,
         profile,
         dreamvm_host_runtime::config::unified::SubcommandKind::Run,
@@ -1606,7 +1727,38 @@ fn resolve_vm_config(
         ..CliOverrides::default()
     };
     let env = EnvOverrides::from_env().map_err(|error| error.to_string())?;
-    let cfg = resolve(&cli, &env, &file, &VmFlags::default());
+    let cfg = resolve_from_unified(
+        &cli,
+        &env,
+        unified.as_ref().map(|(dir, res)| (res, dir.as_path())),
+        false,
+        None,
+        &VmFlags::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    if let Ok(env_otp) = std::env::var("DREAMVM_OTP_ROOT")
+        && !env_otp.is_empty()
+    {
+        let p = PathBuf::from(&env_otp);
+        if !p.is_dir() {
+            return Err(format!(
+                "DREAMVM_OTP_ROOT is set but is not a directory: {env_otp}"
+            ));
+        }
+        if !dreamvm_host_runtime::toolchain_discovery::is_valid_otp_root(&p) {
+            return Err(format!(
+                "DREAMVM_OTP_ROOT is not a valid OTP installation root (missing lib/kernel-*/ebin and lib/stdlib-*/ebin): {env_otp}"
+            ));
+        }
+    }
+    if let Some(ref cfg_otp) = cfg.toolchain_otp_root
+        && !dreamvm_host_runtime::toolchain_discovery::is_valid_otp_root(cfg_otp)
+    {
+        return Err(format!(
+            "[toolchain] otp_root in dreamvm.toml is not a valid OTP installation root: {}",
+            cfg_otp.display()
+        ));
+    }
     if dreamvm_host_runtime::logging::Threshold::from_atom_name(&cfg.logging.level).is_none() {
         return Err(format!(
             "log level must be one of emergency|alert|critical|error|warning|notice|info|debug|all|none, got {:?}",
@@ -1733,6 +1885,7 @@ fn cmd_run(
 
     let boot_args = daemon_cmd::run_boot_args(
         &code_sources.bundle,
+        vm_config.toolchain_otp_root.as_deref(),
         &code_sources.pa,
         &vm_config.code_paths,
         &code_sources.pz,
@@ -1745,7 +1898,11 @@ fn cmd_run(
         .applications()
         .append_code_paths(&mut code_path);
 
-    daemon_cmd::augment_run_code_path_with_otp_libs(&mut code_path, &code_sources.bundle);
+    daemon_cmd::augment_run_code_path_with_otp_libs(
+        &mut code_path,
+        vm_config.toolchain_otp_root.as_deref(),
+        &code_sources.bundle,
+    );
     code_path.add_paths(pz);
     code_sources.bundle.register_archives(&mut code_path);
 
@@ -1774,10 +1931,10 @@ fn cmd_run(
         arity,
         &args,
         code_path,
+        &vm_config,
         &code_sources.bundle,
         boot_args,
         core_engine::default_engine_mode(),
-        core_engine::core_slice_policy_from_config(vm_config.scheduler.slice_reductions),
     )
 }
 

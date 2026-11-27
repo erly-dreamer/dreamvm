@@ -9,8 +9,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-27T12:57:24Z"
-git_commit       = "f8d23846c247f799546680e37ab47aaaaf42aaf8"
+generated_at     = "2026-11-27T13:15:34Z"
+git_commit       = "1166a0628e98582cc2d7fd74d9224d8cfa56b4bb"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -145,7 +145,7 @@ jit_callext_native_drv = "23d61608e452e2c440eee62ee1d87c43f549610c87f5c9a04e47b1
 jit_heap_exit_call_args = "21d6470ea012e4820b61873d69e49cfadf552574405d4e3a522a1b1349af5586"
 jit_machine_child = "a88e9a2ecca21cc16b93b770bd626ab0b423ba45bc0f44b3d71d62708251bb4f"
 jit_slot_callee = "01edad42ea480a451420f6d7f4e78299a2ca2e7c1fab98f50fba2ad7a5b00e55"
-jit_slot_caller = "b6e3c13177299f9d6d2e7eaeac51c6a8abc701717d22dda10ebcfe48b8f9dd05"
+jit_slot_caller = "de63c2df83114925939519deab0588dbd470a385a169d4358277e44f95fb64ac"
 jit_slot_drv = "4a240fa161e94f9bc1da5a6ceb970b411de56af3a9338685f967f4dc06dc32cc"
 jit_tailchain = "94965868d0a79ec3ae9bc3b8daa027e288a5ce2b91be1f5fa19443237263fbfe"
 json_decode_unicode = "4607d2d9d73db41abc3996ce0244e41931d9387b0d153067df6c7cac35f56750"
@@ -193,7 +193,7 @@ on_demand_registrar_probe = "3ddd22643e286fffa5343ebb3c865ce0d96a4d02860e1773a80
 on_load_fail = "40480c88094cf6b265913bb86ef7f4b141a8a9383b57559334947ab8b8859936"
 on_load_ok = "e6967f55890daf5273f43fb5635ba2d268282662ee2d356a1de24a1c9b176865"
 opaque_fun_probe = "ec74a95e490fa9ee5216c2e00e510f974c0eba18fb429492d4d1413a1ec89870"
-os_cmd_trap_parity = "cfbcfb4025aaf23df62e8e2e64d02242435dcac3f85f487e71721e43177517f0"
+os_cmd_trap_parity = "399a325c8c3444df2a75bcd3c1617624ef36850b94ecae53ebe6b8cadbaa2ee9"
 parallel_pool_apply_test = "d2c7a09bb874459b55763d41e6755c0b81b1e670d771fbf6cc12213c9130d58c"
 pending_spawn_suspend = "dd5a7702f3024fb8265d456a1fdd1cee33095365ed4317352c3114e3bddf5b9e"
 per_vm_state_probe = "3b98fc9aba11f49d361242de71ef0690e3ec9eedff74acff2aa7d0595fcdb292"

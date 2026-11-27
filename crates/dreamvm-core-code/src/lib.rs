@@ -8,17 +8,17 @@
 //! invalidation, and transactional `on_load` staging.
 
 /// The OTP release version pinned in the workspace `mise.toml`.
-pub const SUPPORTED_OTP_RELEASE: &str = env!("DREAM_SUPPORTED_OTP_RELEASE");
+pub const SUPPORTED_OTP_RELEASE: &str = env!("DREAMVM_SUPPORTED_OTP_RELEASE");
 
 /// The Rebar version pinned in the workspace `mise.toml`, or the checked
 /// release fallback from `build.rs` when `mise.toml` is unavailable or omits
 /// a non-empty `rebar` entry.
-pub const MISE_PIN_REBAR: &str = env!("DREAM_MISE_PIN_REBAR");
+pub const MISE_PIN_REBAR: &str = env!("DREAMVM_MISE_PIN_REBAR");
 
 /// The Gleam version pinned in the workspace `mise.toml`, or the checked
 /// release fallback from `build.rs` when `mise.toml` is unavailable or omits
 /// a non-empty `gleam` entry.
-pub const MISE_PIN_GLEAM: &str = env!("DREAM_MISE_PIN_GLEAM");
+pub const MISE_PIN_GLEAM: &str = env!("DREAMVM_MISE_PIN_GLEAM");
 
 #[cfg(feature = "loader")]
 pub mod beam_loader;

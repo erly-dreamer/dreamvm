@@ -13,7 +13,7 @@
 //! 1. `-pa` CLI flags (prepended, in given order).
 //! 2. Configured library directories and `ERL_LIBS` (`lib/*/ebin` of each
 //!    entry).
-//! 3. `dreamvm.toml` `[code] paths`.
+//! 3. `dreamvm.toml` `[project] code_paths`.
 //! 4. The `.boot` / `.script` `{path, [Dir]}` directives.
 //! 5. `-pz` CLI flags (appended, in given order).
 //!
@@ -530,7 +530,7 @@ pub struct CodePathSources {
     /// added (OTP `get_user_lib_dirs_1/1`). The platform path separator is
     /// used, matching OTP.
     pub erl_libs: Option<OsString>,
-    /// `dreamvm.toml` `[code] paths` (each is an `ebin` directory).
+    /// `dreamvm.toml` `[project] code_paths` (each is an `ebin` directory).
     pub dream_toml_paths: Vec<PathBuf>,
     /// `.boot` / `.script` `{path, [Dir]}` directives (each is an `ebin` dir).
     pub boot_paths: Vec<PathBuf>,
@@ -601,7 +601,7 @@ impl CodePath {
             dirs.extend(expand_erl_libs(libs, &archives));
         }
 
-        // 3. dreamvm.toml [code] paths.
+        // 3. dreamvm.toml [project] code_paths.
         push_checked(&mut dirs, &sources.dream_toml_paths);
 
         // 4. .boot / .script {path, [Dir]} directives.
