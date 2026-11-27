@@ -1,5 +1,3 @@
-#![cfg(feature = "epmd")]
-
 //! The in-process EPMD daemon answers the real EPMD protocol -- no external
 //! OTP `epmd` binary.
 //!
@@ -8,6 +6,8 @@
 //! resolvable through both `NAMES_REQ` and `PORT_PLEASE2_REQ`, exactly as
 //! against C `epmd`. The registration handle holds its TCP socket open; dropping
 //! it triggers the daemon's unregister-on-close, matching `epmd_srv.c:615-635`.
+
+#![cfg(feature = "epmd")]
 
 use dreamvm_test_support::epmd::EpmdGuard;
 use erly_epmd::tokio::{PortResponse, RegisterRequest};

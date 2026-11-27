@@ -1,6 +1,6 @@
-#![cfg(feature = "otp-harness")]
-
 //! Linux child lifetimes: these tests start epmd, and the fixture pair starts erl.
+
+#![cfg(feature = "otp-harness")]
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Write};

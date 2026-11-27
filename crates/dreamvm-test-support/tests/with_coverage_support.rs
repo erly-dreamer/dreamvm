@@ -1,5 +1,3 @@
-#![cfg(feature = "otp-harness")]
-
 //! Real-OTP integration test for `OtpNodeSpec::with_coverage_support`.
 //!
 //! Self-skips via `OtpFixture::start` returning `None` when
@@ -13,6 +11,8 @@
 //! BEAMASM enabled by default), the fixture starts and is `Some`.
 //! If this test skips rather than passes on a standard dev build,
 //! the coverage probe is incorrectly rejecting a viable OTP build.
+
+#![cfg(feature = "otp-harness")]
 
 use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec};
 

@@ -1,5 +1,3 @@
-#![cfg(feature = "otp-harness")]
-
 //! Real-OTP integration test for `OtpNodeSpec::with_tls`.
 //!
 //! Boots an OTP node with `inet_tls_dist` enabled via
@@ -16,6 +14,8 @@
 //!
 //! Run directly:
 //!   cargo test -p erly-otp-harness --test with_tls
+
+#![cfg(feature = "otp-harness")]
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;

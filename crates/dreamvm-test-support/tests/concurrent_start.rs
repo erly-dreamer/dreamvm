@@ -1,6 +1,6 @@
-#![cfg(feature = "otp-harness")]
-
 //! Concurrent fixtures have independent EPMD namespaces.
+
+#![cfg(feature = "otp-harness")]
 use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec};
 use std::collections::HashSet;
 use std::thread;

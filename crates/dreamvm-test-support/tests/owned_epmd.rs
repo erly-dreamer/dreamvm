@@ -1,6 +1,6 @@
-#![cfg(feature = "otp-harness")]
-
 //! Fixture-scoped EPMD ownership (starts epmd; the fixture test also starts erl).
+
+#![cfg(feature = "otp-harness")]
 use dreamvm_test_support::otp_harness::{EpmdGuard, OtpFixture, OtpNodeSpec, free_port};
 use std::net::TcpStream;
 

@@ -1,5 +1,3 @@
-#![cfg(feature = "otp-harness")]
-
 //! Real-OTP integration tests for `OtpFixture::start_cluster`.
 //!
 //! Self-skips via `OtpFixture::start_cluster` returning `None` when
@@ -12,6 +10,8 @@
 //!   `erlang:nodes()`.
 //! - Three-node cluster: every node sees both other nodes in
 //!   `erlang:nodes()`.
+
+#![cfg(feature = "otp-harness")]
 
 use std::time::{Duration, Instant};
 

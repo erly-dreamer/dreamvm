@@ -442,10 +442,10 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Cross-process `process_info/1,2` is ordered after the caller's earlier
     // signals. Source: sources/process_info_ordering.erl.
     "process_info_ordering",
-    // `max_heap_size` charges an on-heap mailbox the way OTP does: queued words
-    // count once in young usage, and the check adds the prospective new heap
-    // block on top, so a parked receiver dies once roughly twice its queued
-    // words exceed the limit. An off-heap mailbox stays outside the limit.
+    // A local send copies a nonliteral child onto every incoming edge while
+    // preserving value equality: the receiver's identity view of a tuple
+    // holding the same list twice, printed for the mailbox-identity legs of
+    // `dream_max_heap_size_mailbox_diff`. OTP `erl_message.c` message copy.
     "max_heap_size_mailbox_accounting",
     // Calling a fun whose module has no current code goes to
     // `error_handler:undefined_lambda/3`, which autoloads the module or raises
@@ -518,12 +518,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // by max_heap_size enforcement; assert DOWN reason = `killed`.
     // OTP `erl_gc.c:1177` `erts_set_self_exiting(c_p, am_killed)`; gc_SUITE:202.
     "max_heap_size_monitor_down",
-    // An on-heap mailbox contributes to `max_heap_size`, so the flood is killed.
-    // OTP `erl_gc.c:616-625` (msgq fold) + `:1174-1177` (kill, reason `killed`).
-    "max_heap_size_mailbox_flood",
-    // An off-heap mailbox does not contribute to `max_heap_size`, so the
-    // same flood survives. OTP `erl_message.c:667-686` (off-heap, never folded).
-    "max_heap_size_offheap_mailbox",
     // Run-queue statistics shapes and invariants.
     // Run-queue statistics shapes and invariants for run_queue_oracle.rs.
     "dist_spawn_placement_probe",

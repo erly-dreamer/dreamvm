@@ -1,5 +1,3 @@
-#![cfg(feature = "otp-harness")]
-
 //! Real-OTP integration test for `OtpNodeSpec::with_companion_library`.
 //!
 //! Self-skips via `OtpFixture::start` returning `None` when
@@ -11,6 +9,8 @@
 //! the atom `non_existing`. That proves the companion `.beam`
 //! landed on the peer's code path at boot time without any runtime
 //! `code:load_binary/3` step.
+
+#![cfg(feature = "otp-harness")]
 
 use std::time::{Duration, Instant};
 

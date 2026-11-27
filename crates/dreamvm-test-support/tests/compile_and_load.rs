@@ -1,5 +1,3 @@
-#![cfg(feature = "otp-harness")]
-
 //! Real-OTP integration test for `OtpFixture::compile_and_load`.
 //!
 //! Self-skips via `OtpFixture::start` returning `None` when
@@ -11,6 +9,8 @@
 //! `{module, Module}`. That is the load-bearing assertion; the
 //! consumer's own tests are responsible for calling the loaded
 //! module's functions.
+
+#![cfg(feature = "otp-harness")]
 
 use dreamvm_test_support::otp_harness::{CompileAndLoadError, OtpFixture, OtpNodeSpec};
 

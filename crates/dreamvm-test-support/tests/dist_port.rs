@@ -1,6 +1,6 @@
-#![cfg(feature = "otp-harness")]
-
 //! Live evidence that pinning a released port can lose a bind race.
+
+#![cfg(feature = "otp-harness")]
 use std::net::TcpListener;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
