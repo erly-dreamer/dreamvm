@@ -967,9 +967,9 @@ fn a_registration_after_reload_does_not_own_the_earlier_types_resources() {
 
 #[test]
 fn derives_isolate_helper_modules_accessors_lifetimes_and_bindings() {
-    #[allow(non_camel_case_types, non_snake_case)]
+    #[allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
     mod fixtures {
-        use rustler::{NifException, NifMap, NifStruct, NifTaggedEnum, NifUnitEnum};
+        use rustler::{NifException, NifMap, NifRecord, NifStruct, NifTaggedEnum, NifUnitEnum};
 
         // Distinct declarations that normalize to the same snake_case name.
         #[derive(Debug, PartialEq, Eq, NifMap)]
@@ -1018,11 +1018,105 @@ fn derives_isolate_helper_modules_accessors_lifetimes_and_bindings() {
             pub text: &'__rustler_encode_lifetime str,
         }
 
-        // Generic parameter matching the default helper module name and
-        // where-clause HRTB lifetimes matching the template default names.
+        // Generic parameter matching the default helper module name (plain and raw)
+        // and where-clause HRTB lifetimes matching the template default names.
         #[derive(Debug, PartialEq, Eq, NifMap)]
         pub struct GenericModuleCollision<__rustler_atoms> {
             pub value: __rustler_atoms,
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct RawHelper<r#__rustler_atoms> {
+            pub value: r#__rustler_atoms,
+        }
+
+        // Caller constants bearing the exact names the tagged-enum expansion
+        // generates must never capture encoder match bindings (E0004) or
+        // named decoder field bindings (E0005): the encoder shadows them with
+        // same-named local `fn` items and the decoder inlines its field
+        // expressions so it binds no locals.
+        #[allow(non_upper_case_globals, dead_code)]
+        pub const __dreamvm_rustler_field_0: i64 = 0;
+        #[allow(non_upper_case_globals, dead_code)]
+        pub const __dreamvm_rustler_field_1: i64 = 0;
+        #[allow(non_upper_case_globals, dead_code)]
+        pub const __dreamvm_rustler_inner_0: i64 = 0;
+        #[allow(non_upper_case_globals, dead_code)]
+        pub const __dreamvm_rustler_dec_field_0: i64 = 0;
+        #[allow(non_upper_case_globals, dead_code)]
+        pub const __dreamvm_rustler_dec_field_1: i64 = 0;
+
+        // Const generics matching generated local names must also never
+        // capture tagged-enum match bindings or encoder temporaries.
+        #[derive(Debug, PartialEq, Eq, NifTaggedEnum)]
+        pub enum ConstGenericAndOuterConst<
+            const __rustler_map: usize,
+            const __dreamvm_rustler_field_0: usize,
+        > {
+            Named { value: i64, extra: String },
+            Positional(i64, String),
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifTaggedEnum)]
+        pub enum CallerConstNames {
+            Carry { value: i64, extra: String },
+            Wrapped(i64),
+        }
+
+        // A caller module named like the generated atom helper must stay
+        // visible to the derive's impl headers and where clauses: generated
+        // atom modules live inside each encode/decode method body, so a type
+        // macro expanding to `__rustler_atoms::Data` resolves to this module
+        // instead of the helper.
+        mod __rustler_atoms {
+            pub type Data = i64;
+        }
+
+        macro_rules! key_type {
+            () => {
+                __rustler_atoms::Data
+            };
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct Probe<T>
+        where
+            T: Copy + Into<key_type!()>,
+        {
+            pub field: T,
+        }
+
+        // Variant and field types spelled through a type macro must be
+        // inferred from the variant/struct constructors: no generated encode
+        // or decode body re-splices the field type where the helper module
+        // shadows caller modules.
+        macro_rules! payload_type {
+            () => {
+                __rustler_atoms::Data
+            };
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifTaggedEnum)]
+        pub enum ProbeEnum {
+            Value(payload_type!()),
+            Named { x: payload_type!() },
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct ProbePayloadMap {
+            pub x: payload_type!(),
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifStruct)]
+        #[module = "Fixture.ProbePayload"]
+        pub struct ProbePayloadStruct {
+            pub x: payload_type!(),
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifRecord)]
+        #[tag = "probe_payload_record"]
+        pub struct ProbePayloadRecord {
+            pub x: payload_type!(),
         }
 
         #[derive(Debug, PartialEq, Eq, NifMap)]
@@ -1118,6 +1212,80 @@ fn derives_isolate_helper_modules_accessors_lifetimes_and_bindings() {
                 .encode(env)
                 .decode::<fixtures::GenericModuleCollision<i64>>()),
             gmc
+        );
+        let raw_helper = fixtures::RawHelper { value: 88_i64 };
+        assert_eq!(
+            ok(raw_helper.encode(env).decode::<fixtures::RawHelper<i64>>()),
+            raw_helper
+        );
+        let const_named = fixtures::ConstGenericAndOuterConst::<3, 4>::Named {
+            value: 123,
+            extra: "hi".to_owned(),
+        };
+        assert_eq!(
+            ok(const_named
+                .encode(env)
+                .decode::<fixtures::ConstGenericAndOuterConst<3, 4>>()),
+            const_named
+        );
+        let const_pos =
+            fixtures::ConstGenericAndOuterConst::<3, 4>::Positional(456, "ok".to_owned());
+        assert_eq!(
+            ok(const_pos
+                .encode(env)
+                .decode::<fixtures::ConstGenericAndOuterConst<3, 4>>()),
+            const_pos
+        );
+        let caller_named = fixtures::CallerConstNames::Carry {
+            value: 31,
+            extra: "shadow".to_owned(),
+        };
+        assert_eq!(
+            ok(caller_named
+                .encode(env)
+                .decode::<fixtures::CallerConstNames>()),
+            caller_named
+        );
+        let caller_tuple = fixtures::CallerConstNames::Wrapped(-7);
+        assert_eq!(
+            ok(caller_tuple
+                .encode(env)
+                .decode::<fixtures::CallerConstNames>()),
+            caller_tuple
+        );
+        let probe = fixtures::Probe { field: 5_i64 };
+        assert_eq!(
+            ok(probe.encode(env).decode::<fixtures::Probe<i64>>()),
+            probe
+        );
+        let probe_value = fixtures::ProbeEnum::Value(7_i64);
+        assert_eq!(
+            ok(probe_value.encode(env).decode::<fixtures::ProbeEnum>()),
+            probe_value
+        );
+        let probe_named = fixtures::ProbeEnum::Named { x: 8_i64 };
+        assert_eq!(
+            ok(probe_named.encode(env).decode::<fixtures::ProbeEnum>()),
+            probe_named
+        );
+        let probe_map = fixtures::ProbePayloadMap { x: 9_i64 };
+        assert_eq!(
+            ok(probe_map.encode(env).decode::<fixtures::ProbePayloadMap>()),
+            probe_map
+        );
+        let probe_struct = fixtures::ProbePayloadStruct { x: 10_i64 };
+        assert_eq!(
+            ok(probe_struct
+                .encode(env)
+                .decode::<fixtures::ProbePayloadStruct>()),
+            probe_struct
+        );
+        let probe_record = fixtures::ProbePayloadRecord { x: 11_i64 };
+        assert_eq!(
+            ok(probe_record
+                .encode(env)
+                .decode::<fixtures::ProbePayloadRecord>()),
+            probe_record
         );
         let hrtb = fixtures::HrtbLifetimeCollision {
             value: "bound".to_owned(),

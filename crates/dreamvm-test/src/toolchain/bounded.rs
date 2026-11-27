@@ -49,13 +49,21 @@ pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// are discarded rather than buffered without bound.
 const MAX_DRAIN_BYTES: usize = 16 * 1024 * 1024;
 
-/// What a bounded child produced. `stdout` and `stderr` are lossy UTF-8.
+/// What a bounded child produced. `stdout` and `stderr` are lossy UTF-8, each
+/// bounded to the first 16 MiB (`MAX_DRAIN_BYTES`) written to its stream.
 pub struct Run {
     /// How the child ended: `SIGKILL` when the bound ended it.
     pub status: ExitStatus,
-    /// Everything the child wrote to stdout.
+    /// Stdout converted with `String::from_utf8_lossy`; the 16 MiB
+    /// (`MAX_DRAIN_BYTES`) cap bounds the captured raw byte stream before
+    /// that conversion.
     pub stdout: String,
-    /// Everything the child wrote to stderr.
+    /// Stderr converted with `String::from_utf8_lossy`; the 16 MiB
+    /// (`MAX_DRAIN_BYTES`) cap bounds the captured raw byte stream before
+    /// that conversion. On [`BoundedChild::wait`] and [`run_bounded`], a
+    /// trailing diagnostic line is appended if either stream exceeded the
+    /// 16 MiB cap or remained open past [`DRAIN_GRACE`] (whereas
+    /// [`output_bounded`] panics).
     pub stderr: String,
     /// Whether the wall-clock bound killed the child.
     pub timed_out: bool,

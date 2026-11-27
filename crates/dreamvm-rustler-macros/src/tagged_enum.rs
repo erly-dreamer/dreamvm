@@ -123,7 +123,7 @@ fn gen_decoder(
                 atom_fun,
             )),
             Fields::Named(fields) => payload_decoders.push(gen_named_decoder(
-                enum_name,
+                ctx,
                 fields,
                 variant_ident,
                 atoms_module_name,
@@ -175,6 +175,7 @@ fn gen_encoder(
 ) -> syn::Result<TokenStream> {
     let enum_name = ctx.ident;
     let mut variant_encoders = Vec::with_capacity(variants.len());
+    let mut pattern_bindings = Vec::new();
     for variant in variants {
         let variant_ident = &variant.ident;
         let atom_fun = Context::ident_to_atom_fun(variant_ident);
@@ -183,18 +184,49 @@ fn gen_encoder(
                 #enum_name::#variant_ident => ::rustler::Encoder::encode(&#atoms_module_name::#atom_fun(), env),
             },
             Fields::Unnamed(fields) => {
-                gen_unnamed_encoder(enum_name, fields, variant_ident, atoms_module_name, atom_fun)
+                gen_unnamed_encoder(
+                    ctx,
+                    fields,
+                    variant_ident,
+                    atoms_module_name,
+                    atom_fun,
+                    &mut pattern_bindings,
+                )
             }
             Fields::Named(fields) => {
-                gen_named_encoder(enum_name, fields, variant_ident, atoms_module_name, atom_fun)?
+                gen_named_encoder(
+                    ctx,
+                    fields,
+                    variant_ident,
+                    atoms_module_name,
+                    atom_fun,
+                    &mut pattern_bindings,
+                )?
             }
         });
     }
+
+    // A caller `const` (or static, or unit struct) whose name matches a
+    // generated binding would turn that match pattern into a constant pattern
+    // (E0004). Same-named local `fn` items shadow caller items in the value
+    // namespace while never resolving as a pattern constant, so every binding
+    // below stays a fresh variable. Distinct variants may reuse a generated
+    // name (fine for patterns, not for one block's items), so keep one shadow
+    // item per name.
+    pattern_bindings.sort_by_key(|binding| binding.to_string());
+    pattern_bindings.dedup_by_key(|binding| binding.to_string());
+    let shadow_items = pattern_bindings.iter().map(|binding| {
+        quote! {
+            #[allow(dead_code, non_snake_case)]
+            fn #binding() {}
+        }
+    });
 
     Ok(crate::encode_decode_templates::encoder(
         ctx,
         atoms_module,
         quote! {
+            #(#shadow_items)*
             match self {
                 #(#variant_encoders)*
             }
@@ -240,32 +272,33 @@ fn gen_unnamed_decoder(
 }
 
 fn gen_named_decoder(
-    enum_name: &Ident,
+    ctx: &Context<'_>,
     fields: &FieldsNamed,
     variant_ident: &Ident,
     atoms_module_name: &Ident,
     atom_fun: Ident,
 ) -> syn::Result<TokenStream> {
-    let mut assignments = Vec::with_capacity(fields.named.len());
+    let enum_name = ctx.ident;
     let mut field_defs = Vec::with_capacity(fields.named.len());
-    for (index, field) in fields.named.iter().enumerate() {
+    for field in fields.named.iter() {
         let ident = field.ident.as_ref().ok_or_else(|| {
             syn::Error::new_spanned(field, "tagged enum named fields require identifiers")
         })?;
         let field_atom = Context::field_to_atom_fun(field)?;
-        let variable = Context::escape_ident_with_index(&ident.to_string(), index, "map");
         let field_name = ident.to_string();
         let enum_name_string = enum_name.to_string();
-        assignments.push(quote_spanned! { field.span() =>
-            let #variable = try_decode_field(tuple[1], #atoms_module_name::#field_atom()).map_err(|_| {
+        // The decoded expression is inlined into the struct literal so the
+        // expansion binds no locals: a caller `const` named like a would-be
+        // binding would turn its `let` into a refutable constant pattern.
+        field_defs.push(quote_spanned! { field.span() =>
+            #ident: try_decode_field(tuple[1], #atoms_module_name::#field_atom()).map_err(|_| {
                 ::rustler::Error::RaiseTerm(Box::new(format!(
                     "Could not decode field '{}' on Enum '{}'",
                     #field_name,
                     #enum_name_string
                 )))
-            })?;
+            })?
         });
-        field_defs.push(quote! { #ident: #variable });
     }
 
     Ok(quote! {
@@ -275,21 +308,29 @@ fn gen_named_decoder(
                     "The second element of the tuple must be a map"
                 ))
             })?;
-            #(#assignments)*
             return Ok(#enum_name::#variant_ident { #(#field_defs),* });
         }
     })
 }
 
 fn gen_unnamed_encoder(
-    enum_name: &Ident,
+    ctx: &Context<'_>,
     fields: &FieldsUnnamed,
     variant_ident: &Ident,
     atoms_module_name: &Ident,
     atom_fun: Ident,
+    pattern_bindings: &mut Vec<Ident>,
 ) -> TokenStream {
+    let enum_name = ctx.ident;
     let inners = (0..fields.unnamed.len())
-        .map(|index| Ident::new(&format!("inner{index}"), Span::call_site()))
+        .map(|index| {
+            let binding = ctx.fresh_ident(
+                &format!("__dreamvm_rustler_inner_{index}"),
+                Span::mixed_site(),
+            );
+            pattern_bindings.push(binding.clone());
+            binding
+        })
         .collect::<Vec<_>>();
     quote! {
         #enum_name::#variant_ident(#(#inners),*) => {
@@ -299,12 +340,14 @@ fn gen_unnamed_encoder(
 }
 
 fn gen_named_encoder(
-    enum_name: &Ident,
+    ctx: &Context<'_>,
     fields: &FieldsNamed,
     variant_ident: &Ident,
     atoms_module_name: &Ident,
     atom_fun: Ident,
+    pattern_bindings: &mut Vec<Ident>,
 ) -> syn::Result<TokenStream> {
+    let enum_name = ctx.ident;
     let mut field_patterns = Vec::with_capacity(fields.named.len());
     let mut bindings = Vec::with_capacity(fields.named.len());
     let mut keys = Vec::with_capacity(fields.named.len());
@@ -312,7 +355,11 @@ fn gen_named_encoder(
         let ident = field.ident.as_ref().ok_or_else(|| {
             syn::Error::new_spanned(field, "tagged enum named fields require identifiers")
         })?;
-        let binding = Context::escape_ident_with_index(&ident.to_string(), index, "enc");
+        let binding = ctx.fresh_ident(
+            &format!("__dreamvm_rustler_field_{index}"),
+            Span::mixed_site(),
+        );
+        pattern_bindings.push(binding.clone());
         let key = Context::field_to_atom_fun(field)?;
         field_patterns.push(quote! { #ident: #binding });
         bindings.push(binding);
@@ -321,15 +368,17 @@ fn gen_named_encoder(
 
     Ok(quote! {
         #enum_name::#variant_ident { #(#field_patterns),* } => {
-            let __rustler_map = ::rustler::Term::map_from_term_arrays(
-                env,
-                &[#(::rustler::Encoder::encode(&#atoms_module_name::#keys(), env)),*],
-                &[#(::rustler::Encoder::encode(&#bindings, env)),*],
-            )
-            .expect("Failed to create map");
             ::rustler::types::tuple::make_tuple(
                 env,
-                &[::rustler::Encoder::encode(&#atoms_module_name::#atom_fun(), env), __rustler_map],
+                &[
+                    ::rustler::Encoder::encode(&#atoms_module_name::#atom_fun(), env),
+                    ::rustler::Term::map_from_term_arrays(
+                        env,
+                        &[#(::rustler::Encoder::encode(&#atoms_module_name::#keys(), env)),*],
+                        &[#(::rustler::Encoder::encode(&#bindings, env)),*],
+                    )
+                    .expect("Failed to create map"),
+                ],
             )
         }
     })

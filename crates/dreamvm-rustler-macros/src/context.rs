@@ -33,12 +33,14 @@ fn collect_idents_and_lifetimes(
                 if punct.as_char() == '\'' && punct.spacing() == Spacing::Joint =>
             {
                 if let Some(TokenTree::Ident(ident)) = iter.peek() {
-                    lifetimes.insert(ident.to_string());
+                    let text = ident.to_string();
+                    lifetimes.insert(Context::remove_raw(&text).to_owned());
                     let _ = iter.next();
                 }
             }
             TokenTree::Ident(ident) => {
-                idents.insert(ident.to_string());
+                let text = ident.to_string();
+                idents.insert(Context::remove_raw(&text).to_owned());
             }
             TokenTree::Group(group) => {
                 collect_idents_and_lifetimes(group.stream(), idents, lifetimes);
@@ -115,14 +117,18 @@ impl<'a> Context<'a> {
         })
     }
 
-    pub fn atoms_module_name(&self, span: Span) -> Ident {
-        let mut candidate = "__rustler_atoms".to_owned();
+    pub fn fresh_ident(&self, base: &str, span: Span) -> Ident {
+        let mut candidate = base.to_owned();
         let mut suffix = 0_usize;
         while self.used_idents.contains(&candidate) {
-            candidate = format!("__rustler_atoms_{suffix}");
+            candidate = format!("{base}_{suffix}");
             suffix += 1;
         }
         Ident::new(&candidate, span)
+    }
+
+    pub fn atoms_module_name(&self, span: Span) -> Ident {
+        self.fresh_ident("__rustler_atoms", span)
     }
 
     pub fn encode(&self) -> bool {
