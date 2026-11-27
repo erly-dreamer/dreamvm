@@ -1187,15 +1187,42 @@ pub fn validate_no_match_ctx_in_old_slice(words: &[RawWord]) -> Result<(), usize
     Ok(())
 }
 
+/// Calls `f` with each carrier a heap holds for the cold handle `(slot, generation)`
+/// stored at `word`: a literal's from the heap's literal snapshot `lit`, any other
+/// from its custody table `cold`. A copy of the handle takes its own carrier from
+/// these, so it stays alive after the literal's area is released.
+pub fn for_each_cold_carrier(
+    lit: &LiteralSnapshot,
+    cold: &ColdCustodyTable,
+    word: RawWord,
+    slot: u32,
+    generation: u32,
+    mut f: impl FnMut(&ColdRef),
+) {
+    if !(word.is_direct_ptr() && word.ptr_space() == SPACE_LITERAL) {
+        cold.carriers(slot, generation).for_each(f);
+        return;
+    }
+    let Some(carriers) = lit.cold_carriers_at(word.ptr_index()) else {
+        return;
+    };
+    for carrier in carriers.iter() {
+        let id = carrier.id();
+        if id.slot_idx == slot && id.generation == generation {
+            f(carrier);
+        }
+    }
+}
+
 /// Mutable allocation and inspection context over an actor's generational heap
 /// (`Young` bump arena + `split_at_mut(young_top)` + read-only `Old` slice + cold `OverflowScratch`).
 pub struct HeapMut<'a> {
     pub young: &'a mut [RawWord],
     pub young_top: usize,
     pub old: &'a [RawWord],
-    pub lit: &'a [RawWord],
-    /// The version of the snapshot `lit` is ([`LiteralSnapshot::version`]).
-    pub lit_version: u64,
+    /// The literal snapshot this heap's `SPACE_LITERAL` pointers index, which also
+    /// holds custody of the cold handles those literals name.
+    pub lit: &'a LiteralSnapshot,
     pub bins: &'a mut OffHeapBinTable,
     /// Custody of the cold handles this heap names; see [`ColdCustodyTable`].
     pub cold: &'a mut ColdCustodyTable,
@@ -1221,7 +1248,7 @@ impl<'a> HeapMut<'a> {
         let current = self
             .lit_upgrade
             .as_ref()
-            .map_or(self.lit_version, |l| l.version().max(self.lit_version));
+            .map_or(self.lit.version(), |l| l.version().max(self.lit.version()));
         if lit.version() > current {
             self.lit_upgrade = Some(lit.clone());
         }
@@ -1257,13 +1284,12 @@ impl<'a> HeapMut<'a> {
                 *self.lit_upgrade = self.view.lit_upgrade.take();
             }
         }
-        debug_assert!(lit.version() >= self.lit_version);
+        debug_assert!(lit.version() >= self.lit.version());
         let view = HeapMut {
             young: &mut *self.young,
             young_top: self.young_top,
             old: self.old,
             lit,
-            lit_version: lit.version(),
             bins: &mut *self.bins,
             cold: &mut *self.cold,
             bin_vheap_young: self.bin_vheap_young,
@@ -2107,7 +2133,6 @@ impl RegionOwner {
             young_top: self.young_top,
             old,
             lit: &self.lit,
-            lit_version: self.lit.version(),
             bins: &mut self.bins,
             cold: &mut self.cold,
             bin_vheap_young: self.bin_vheap_young,
@@ -4026,20 +4051,9 @@ fn copy_resident_dag(dst: &mut RegionOwner, src: &mut RegionOwner, root: RawWord
                 && layout.total_words == 2
                 && let Some((slot, generation)) = cold_handle_key(tail)
             {
-                if word.ptr_space() == SPACE_LITERAL
-                    && let Some(carriers) = src.lit.cold_carriers_at(word.ptr_index())
-                {
-                    for cold in carriers.iter() {
-                        let id = cold.id();
-                        if id.slot_idx == slot && id.generation == generation {
-                            dst.cold.insert_clone(cold);
-                        }
-                    }
-                } else {
-                    for cold in src.cold.carriers(slot, generation) {
-                        dst.cold.insert_clone(cold);
-                    }
-                }
+                for_each_cold_carrier(&src.lit, &src.cold, word, slot, generation, |cold| {
+                    dst.cold.insert_clone(cold);
+                });
             }
             for offset in (layout.traced_start..layout.traced_end).rev() {
                 let child = dst.young[at + offset];

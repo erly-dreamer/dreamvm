@@ -24,6 +24,7 @@ use dreamvm_core_heap::literal_release::{
     CopyTarget, LiteralSource, copy_literal_term, literal_copy_words,
 };
 use dreamvm_core_heap::quota::{IsolateQuotaAccount, with_current_isolate_quota};
+use dreamvm_core_heap::region::for_each_cold_carrier;
 use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
 };
@@ -863,9 +864,9 @@ fn copy_owner_node_to_slab(
     if layout.total_words == 2
         && let Some((slot, generation)) = cold_handle_key(&[obj_slice[0], obj_slice[1]])
     {
-        for cold in src.cold.carriers(slot, generation) {
+        for_each_cold_carrier(&src.lit, &src.cold, word, slot, generation, |cold| {
             out.custody.push_unique(cold);
-        }
+        });
     }
     let dst_idx = out.words.len();
     out.words.extend_from_slice(obj_slice);

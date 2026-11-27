@@ -778,14 +778,6 @@ impl LiteralPool {
         state.version + u64::from(state.dirty)
     }
 
-    /// Custody for a literal read from a running heap. The collector keeps the
-    /// block in the pool until the process has copied its references out.
-    pub(crate) fn cold_carriers(&self, version: u64, idx: usize) -> Option<Arc<[ColdRef]>> {
-        let state = self.shared.lock();
-        let block = state.block_at(idx)?;
-        (block.born <= version).then(|| Arc::clone(&block.cold))
-    }
-
     /// Inserts a self-contained block of `len` words. `place(base, words)` writes the
     /// block into `words`, addressing it from `base`, and `cold` holds one carrier per
     /// cold handle it names.

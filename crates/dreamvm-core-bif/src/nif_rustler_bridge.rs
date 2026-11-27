@@ -45,7 +45,7 @@ use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeapErr, HeapMut, OffHeapBinTable, OverflowScratch,
     ProcWordVec, RegionOwner, TrackedBinBox, TurnRead, alloc_tracked_bin_box,
-    compute_flatmap_flags, decode_header_layout,
+    compute_flatmap_flags, decode_header_layout, for_each_cold_carrier,
 };
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable,
@@ -622,7 +622,6 @@ pub fn with_nif_env<'call, R>(
         young_top: *young_top_slot,
         old: ctx.heap.old,
         lit: ctx.heap.lit,
-        lit_version: ctx.heap.lit_version,
         bins: ctx.heap.bins,
         cold: ctx.heap.cold,
         bin_vheap_young: *bin_vheap_slot,
@@ -2404,7 +2403,6 @@ impl DetachedArena {
             young_top: *young_top_slot,
             old: self.old.as_slice(),
             lit: &self.lit,
-            lit_version: self.lit.version(),
             bins: &mut self.bins,
             cold: &mut self.cold,
             bin_vheap_young: *bin_vheap_slot,
@@ -2466,7 +2464,6 @@ impl DetachedArena {
             young_top: *young_top_slot,
             old: self.old.as_slice(),
             lit: &self.lit,
-            lit_version: self.lit.version(),
             bins: &mut self.bins,
             cold: &mut self.cold,
             bin_vheap_young: *bin_vheap_slot,
@@ -2644,11 +2641,22 @@ impl CopySrc<'_, '_> {
         }
     }
 
-    /// Calls `f` with each custody the source holds for `(slot_idx, generation)`.
-    fn each_cold_carrier(&self, slot_idx: u32, generation: u32, f: &mut dyn FnMut(&ColdRef)) {
+    /// Calls `f` with each custody the source holds for the handle `(slot_idx, generation)`
+    /// stored at `word`.
+    fn each_cold_carrier(
+        &self,
+        word: RawWord,
+        slot_idx: u32,
+        generation: u32,
+        f: &mut dyn FnMut(&ColdRef),
+    ) {
         match self {
-            Self::State(heap, _) => heap.cold.carriers(slot_idx, generation).for_each(f),
-            Self::Arena(arena) => arena.cold.carriers(slot_idx, generation).for_each(f),
+            Self::State(heap, _) => {
+                for_each_cold_carrier(heap.lit, heap.cold, word, slot_idx, generation, f);
+            }
+            Self::Arena(arena) => {
+                for_each_cold_carrier(&arena.lit, &arena.cold, word, slot_idx, generation, f);
+            }
             Self::Slab(slab) => slab
                 .cold_refs
                 .iter()
@@ -2954,7 +2962,7 @@ fn copy_dag_iterative(
                 {
                     let gen_id = RawWord::header_payload(hdr) as u32;
                     let slot_idx = slot_w.0 as u32;
-                    src.each_cold_carrier(slot_idx, gen_id, &mut |cold| dst.retain_cold(cold));
+                    src.each_cold_carrier(w, slot_idx, gen_id, &mut |cold| dst.retain_cold(cold));
                     if let Some(keep) = src.kept_handle(slot_idx, gen_id) {
                         dst.retain_kept(slot_idx, gen_id, keep);
                     }

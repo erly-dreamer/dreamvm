@@ -431,7 +431,7 @@ impl CoreEtsTable {
             && !heap.lit.is_empty()
         {
             let lit_ptr = heap.lit.as_ptr() as usize;
-            let lit_version = heap.lit_version;
+            let lit_version = heap.lit.version();
             let atoms_ptr = core::ptr::from_ref(atoms) as usize;
             {
                 let guard = self

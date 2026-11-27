@@ -40,7 +40,9 @@ use crate::flatmap::alloc_flatmap_pairs_raw;
 use crate::literal_pool::LiteralPool;
 use crate::literal_release::{shift_literal_block, shift_literal_ptr};
 use crate::origin_alloc::OriginAlloc;
-use crate::region::{HeapErr, HeapMut, decode_header_layout, pack_bytes_le_into_slice};
+use crate::region::{
+    HeapErr, HeapMut, decode_header_layout, for_each_cold_carrier, pack_bytes_le_into_slice,
+};
 
 /// Outcome of `CorePersistentTermTable::put_new`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,7 +206,7 @@ impl CorePersistentTermTable {
         adopt: bool,
         f: impl FnOnce(&mut HeapMut<'_>) -> R,
     ) -> R {
-        if heap.lit_version >= lit_version {
+        if heap.lit.version() >= lit_version {
             return f(heap);
         }
         let lits = self.literals.covering(lit_version);
@@ -312,23 +314,9 @@ impl CorePersistentTermTable {
                 &mut words,
                 SPACE_LITERAL,
                 &mut |word, slot, generation| {
-                    if word.is_direct_ptr() && word.ptr_space() == SPACE_LITERAL {
-                        if let Some(carriers) = self
-                            .literals
-                            .cold_carriers(heap.lit_version, word.ptr_index())
-                        {
-                            for cold in carriers.iter().filter(|cold| {
-                                let id = cold.id();
-                                id.slot_idx == slot && id.generation == generation
-                            }) {
-                                push_unique(&mut cold_refs, cold);
-                            }
-                        }
-                    } else {
-                        for cold in heap.cold.carriers(slot, generation) {
-                            push_unique(&mut cold_refs, cold);
-                        }
-                    }
+                    for_each_cold_carrier(heap.lit, heap.cold, word, slot, generation, |cold| {
+                        push_unique(&mut cold_refs, cold);
+                    });
                 },
             )?;
             let cold_refs: Arc<[ColdRef]> = Arc::from(cold_refs);

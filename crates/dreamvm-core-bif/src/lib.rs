@@ -323,7 +323,6 @@ impl RegionOwnerBifExt for RegionOwner {
                 young_top,
                 old,
                 lit: &self.lit,
-                lit_version: self.lit.version(),
                 bins: &mut self.bins,
                 cold: &mut self.cold,
                 bin_vheap_young: self.bin_vheap_young,

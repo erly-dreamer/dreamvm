@@ -28,7 +28,7 @@ use crate::compare::{
 use crate::origin_alloc::{Ets, OriginAlloc};
 use crate::region::{
     HeaderLayout, HeapErr, HeapMut, RegionOwner, TrackedBinBox, TurnRead, alloc_tracked_bin_box,
-    decode_header_layout, pack_bytes_le_into_slice,
+    decode_header_layout, for_each_cold_carrier, pack_bytes_le_into_slice,
 };
 
 pub const ETS_SHARDS: usize = 16;
@@ -867,9 +867,14 @@ fn copy_heap_to_slab_with(
                     out
                 } else {
                     if let Some((slot, generation)) = cold_handle_key(&obj) {
-                        for cold in heap.cold.carriers(slot, generation) {
-                            push_cold_carrier(cold_refs, cold);
-                        }
+                        for_each_cold_carrier(
+                            heap.lit,
+                            heap.cold,
+                            src_word,
+                            slot,
+                            generation,
+                            |cold| push_cold_carrier(cold_refs, cold),
+                        );
                     }
                     let dst_idx = words.len();
                     words.extend_from_slice(&obj);
@@ -1207,12 +1212,12 @@ impl<'a> TermSource<'a> for &'a HeapMut<'_> {
 
     fn each_cold_carrier(
         self,
-        _word: RawWord,
+        word: RawWord,
         slot_idx: u32,
         generation: u32,
         f: &mut dyn FnMut(&ColdRef),
     ) {
-        self.cold.carriers(slot_idx, generation).for_each(f);
+        for_each_cold_carrier(self.lit, self.cold, word, slot_idx, generation, f);
     }
 }
 
