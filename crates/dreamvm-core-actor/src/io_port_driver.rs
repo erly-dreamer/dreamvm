@@ -1579,6 +1579,66 @@ fn stage_data_delivery(
 // Generational `PortTable`
 // ============================================================================
 
+/// The last messages a driver sends as its port ends, from
+/// [`PortTable::exit_port_after`]. The port no
+/// longer answers lookups; these deliver and trace as it would have.
+pub struct LastWords<'a> {
+    port: RawWord,
+    owner: RawWord,
+    format: PortPacketFormat,
+    tracers: &'a [PortTracer],
+    host: &'a dyn IoTrapHost,
+}
+
+impl LastWords<'_> {
+    /// The port's trace sessions as it ended, for a driver that delivers and
+    /// traces its own messages ([`PortTable::trace_send_snapshot`]).
+    pub fn tracers(&self) -> &[PortTracer] {
+        self.tracers
+    }
+
+    /// The process the port was connected to.
+    pub fn owner(&self) -> RawWord {
+        self.owner
+    }
+
+    /// A message to the connected process, as [`PortTable::push_inbound_message`].
+    pub fn message(&self, payload: DetachedTerm) {
+        if let Some(event) = PortTraceEvent::new(
+            self.port,
+            self.tracers,
+            port_trace::flags::SEND,
+            port_trace::ATOM_SEND,
+            || vec![payload.clone(), port_trace::word(self.owner)],
+        ) {
+            self.host.deliver_port_trace(event.data_send());
+        }
+        self.host
+            .deliver_port_message(self.owner, self.port, payload);
+    }
+
+    /// `{Port, {data, Data}}` to the connected process in the port's packet
+    /// format, as [`PortTable::push_inbound_packet`] on an active port.
+    pub fn data(&self, data: &[u8]) {
+        if let Some(event) = PortTraceEvent::new(
+            self.port,
+            self.tracers,
+            port_trace::flags::SEND,
+            port_trace::ATOM_SEND,
+            || {
+                vec![
+                    port_trace::data_message(self.port, self.format, data),
+                    port_trace::word(self.owner),
+                ]
+            },
+        ) {
+            self.host.deliver_port_trace(event.data_send());
+        }
+        self.host
+            .deliver_port_data(self.owner, self.port, self.format, data);
+    }
+}
+
 struct ClosingRetirement {
     driver: Option<Arc<PortDriverKind>>,
     next_gen: u16,
@@ -2158,19 +2218,19 @@ impl PortTable {
     /// at once with `reason`, discarding queued output, and with `unlink_owner`
     /// first unlinks the connected process so only other links hear the exit.
     ///
-    /// `last` delivers the driver's messages, traced from the session snapshot it
-    /// is given. It runs after the port stops answering lookups and before the
-    /// unlink, `'EXIT'` and `'DOWN'` signals: every receiver sees the messages
-    /// first, and a process acting on one finds the port gone, as in OTP, where
-    /// the port is `EXITING` by the time the driver callback that sent them
-    /// returns. When `port` is no longer live, `last` still runs, with no sessions.
+    /// `last` delivers the driver's messages through [`LastWords`]. It runs after
+    /// the port stops answering lookups and before the unlink, `'EXIT'` and
+    /// `'DOWN'` signals: every receiver sees the messages first, and a process
+    /// acting on one finds the port gone, as in OTP, where the port is `EXITING`
+    /// by the time the driver callback that sent them returns. When `port` is no
+    /// longer live, `last` does not run and the call answers `BadArg`.
     pub fn exit_port_after(
         &self,
         port: RawWord,
         reason: &DetachedTerm,
         unlink_owner: bool,
         host: &dyn IoTrapHost,
-        last: impl FnOnce(&[PortTracer]),
+        last: impl FnOnce(&LastWords<'_>),
     ) -> Result<(), PortError> {
         self.terminate(port, reason, false, unlink_owner, host, last)
     }
@@ -2289,14 +2349,12 @@ impl PortTable {
         flush: bool,
         unlink_owner: bool,
         host: &dyn IoTrapHost,
-        last: impl FnOnce(&[PortTracer]),
+        last: impl FnOnce(&LastWords<'_>),
     ) -> Result<(), PortError> {
         let Some((generation, local_id)) = unpack_local_port(port) else {
-            last(&[]);
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
-            last(&[]);
             return Err(PortError::BadArg);
         };
 
@@ -2312,16 +2370,16 @@ impl PortTable {
             tracers,
             closing,
             unlinked,
+            format,
         ) = {
             let mut inner = lock_mutex(&slot.inner);
             let sched_home = inner.sched_home;
             if !inner.alive || inner.generation != generation {
-                drop(inner);
-                last(&[]);
                 return Err(PortError::BadArg);
             }
             inner.alive = false;
             let owner = inner.connected_owner;
+            let format = inner.packet_format;
             let unlink = unlink_owner && RawWord(owner).as_pid().is_some();
             let owner_was_linked = unlink && inner.links.contains(&owner);
             if unlink {
@@ -2366,10 +2424,17 @@ impl PortTable {
                 tracers,
                 closing,
                 unlink.then_some(owner_was_linked),
+                format,
             )
         };
 
-        last(&tracers);
+        last(&LastWords {
+            port,
+            owner: owner_pid,
+            format,
+            tracers: &tracers,
+            host,
+        });
         if let Some(was_linked) = unlinked {
             host.deliver_port_unlink(owner_pid, port);
             // `port_unlink`: only a removed link is reported.
@@ -4766,7 +4831,12 @@ mod terminal_tests {
             fn complete_io_trap(&self, _: u64, _: RawWord, _: RawWord, _: u16) {}
             fn wake_home(&self, _: u16) {}
             fn deliver_inet_reply(&self, _: RawWord, _: RawWord, _: bool, _: Option<u32>) {}
-            fn deliver_port_data(&self, _: RawWord, _: RawWord, _: PortPacketFormat, _: &[u8]) {}
+            fn deliver_port_data(&self, pid: RawWord, _: RawWord, _: PortPacketFormat, d: &[u8]) {
+                self.push(format!("data {:?} {d:?}", pid.as_pid()));
+            }
+            fn deliver_port_message(&self, pid: RawWord, _: RawWord, _: DetachedTerm) {
+                self.push(format!("message {:?}", pid.as_pid()));
+            }
             fn deliver_port_down(
                 &self,
                 pid: RawWord,
@@ -4792,6 +4862,7 @@ mod terminal_tests {
                 let what = match event.what {
                     port_trace::ATOM_GETTING_UNLINKED => "getting_unlinked",
                     port_trace::ATOM_CLOSED => "closed",
+                    port_trace::ATOM_SEND => "send",
                     _ => "other",
                 };
                 self.push(format!("trace {what}"));
@@ -4816,26 +4887,30 @@ mod terminal_tests {
             .unwrap();
         table.link_port(port, linked, &host).unwrap();
         assert!(table.monitor_port(port, watcher, 7, 0, &host));
+        let flags = port_trace::flags::PORTS | port_trace::flags::SEND;
         assert_eq!(
-            table.set_tracing(port, None, true, port_trace::flags::PORTS, tracer, |_| true),
+            table.set_tracing(port, None, true, flags, tracer, |_| true),
             Some(Ok(()))
         );
         events.lock().unwrap().clear();
 
         let reason = DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL));
         table
-            .exit_port_after(port, &reason, true, &host, |tracers| {
+            .exit_port_after(port, &reason, true, &host, |words| {
                 assert!(
                     table.port_info(port).is_none(),
                     "port still answers port_info"
                 );
                 assert!(table.lookup_probe(port).connected_owner == 0);
+                assert_eq!(words.owner(), owner);
                 assert_eq!(
-                    tracers.len(),
+                    words.tracers().len(),
                     1,
                     "the session snapshot traces the last messages"
                 );
                 host.push("last".into());
+                words.message(DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)));
+                words.data(b"x");
             })
             .unwrap();
 
@@ -4843,6 +4918,10 @@ mod terminal_tests {
             *events.lock().unwrap(),
             [
                 "last".to_string(),
+                "trace send".into(),
+                format!("message {:?}", owner.as_pid()),
+                "trace send".into(),
+                format!("data {:?} [120]", owner.as_pid()),
                 format!("unlink {:?}", owner.as_pid()),
                 "trace getting_unlinked".into(),
                 "drv_close".into(),
@@ -4852,16 +4931,13 @@ mod terminal_tests {
             ]
         );
 
-        // A port that is already gone still delivers what its driver sent.
+        // A port that is already gone sends nothing more.
         let mut ran = false;
         assert_eq!(
-            table.exit_port_after(port, &reason, true, &host, |tracers| {
-                assert!(tracers.is_empty());
-                ran = true;
-            }),
+            table.exit_port_after(port, &reason, true, &host, |_| ran = true),
             Err(PortError::BadArg)
         );
-        assert!(ran);
+        assert!(!ran);
     }
 
     #[test]

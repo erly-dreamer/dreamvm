@@ -7,6 +7,9 @@
 //! answers `{error, timeout}`. The queued bytes stay queued after a timeout;
 //! `send_timeout_close` closes the socket instead, which an active owner hears
 //! as `{tcp_closed, S}`. A zero `send_timeout` answers `timeout` at once. A
+//! send after a write shutdown that still waits for queued bytes fails at once;
+//! on an active socket the port is gone by the time that failure arrives, so
+//! the next send answers `closed` and `inet:getopts/2` answers `einval`. A
 //! writer far ahead of a slow reader goes through many partial writes, and
 //! every byte still arrives once, in order.
 
@@ -27,6 +30,7 @@ main(_) ->
     blocked(active, true),
     blocked(active, false),
     zero_timeout(),
+    shutdown_queued(),
     in_order(),
     halt(0).
 
@@ -77,6 +81,25 @@ zero_timeout() ->
     {ok, [{send_pend, Pending}]} = inet:getstat(C, [send_pend]),
     io:format("zero ~w ~w ~w ~w~n", [Sent > 0, Error, Next, Pending > 0]),
     close(S, C).
+
+%% Sends after `shutdown(C, write)` waits behind queued bytes, repeated
+%% because the port ends while the failing send's caller may already run.
+shutdown_queued() ->
+    Results = [shutdown_queued_once() || _ <- lists:seq(1, 20)],
+    io:format("shutdown_queued ~w~n", [lists:usort(Results)]).
+
+shutdown_queued_once() ->
+    {S, C} = pair([{active,true},{high_watermark,1 bsl 20},{low_watermark,1 bsl 19}]),
+    Chunk = binary:copy(<<"z">>, 65536),
+    Queued = lists:usort([gen_tcp:send(C, Chunk) || _ <- lists:seq(1, 4)]),
+    Shutdown = gen_tcp:shutdown(C, write),
+    Failed = gen_tcp:send(C, <<"x">>),
+    Next = gen_tcp:send(C, <<"y">>),
+    Opts = inet:getopts(C, [active]),
+    Msgs = receive {tcp_closed, C} -> [tcp_closed] after 1000 -> [] end,
+    More = receive {tcp_closed, C} -> again; {tcp_error, C, R} -> R after 0 -> none end,
+    close(S, C),
+    {Queued, Shutdown, Failed, Next, Opts, Msgs, More}.
 
 %% A writer 4 MiB ahead of a reader that starts late: every byte arrives in order.
 in_order() ->
@@ -140,6 +163,7 @@ fn blocked_sends_and_partial_writes_match_otp() {
             "blocked active false true {error,timeout} {error,timeout} [] \
              {ok,[{send_timeout,200},{send_timeout_close,false}]}",
             "zero true {error,timeout} {error,timeout} true",
+            "shutdown_queued [{[ok],ok,{error,closed},{error,closed},{error,einval},[tcp_closed],none}]",
             "in_order [ok] 4194304 true",
         ],
         "pinned OTP send queue baseline changed"
