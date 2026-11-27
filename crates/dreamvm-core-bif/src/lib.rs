@@ -283,6 +283,9 @@ pub struct BifCtx<'call> {
     pub reductions_remaining: u32,
     /// Additional reductions billed directly by the BIF body (`ctx.charge_*`), avoiding TLS.
     pub extra_reds: u32,
+    /// Deep input byte weight observed during a BIF traversal (such as lists or nested tuples
+    /// whose size `shallow_args_byte_weight` cannot inspect in `O(1)` before dispatch).
+    pub input_bytes_hint: u64,
     /// Optional per-VM filesystem subsystem handle (`Arc<CoreFileRegistry>`).
     pub file_subsystem: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
     /// Optional per-VM socket subsystem handle (`Arc<CoreSocketRegistry>`).
@@ -332,6 +335,7 @@ impl RegionOwnerBifExt for RegionOwner {
             },
             reductions_remaining: DEFAULT_SLICE_REDUCTIONS,
             extra_reds: 0,
+            input_bytes_hint: 0,
             file_subsystem: None,
             socket_subsystem: None,
             _brand: PhantomData,
@@ -377,6 +381,13 @@ impl<'call> BifCtx<'call> {
     #[inline(always)]
     pub fn charge_work(&mut self, reds: u32) {
         self.extra_reds = self.extra_reds.saturating_add(reds);
+    }
+
+    /// Records traversed deep input bytes so adaptive BIF calibration classifies deep list or
+    /// nested-tuple walks under `per_kb_cost` (`>= 512 B`) rather than `< 512 B` `base_cost`.
+    #[inline(always)]
+    pub fn note_input_bytes(&mut self, bytes: u64) {
+        self.input_bytes_hint = self.input_bytes_hint.saturating_add(bytes);
     }
 
     /// Binds per-VM file and socket subsystem handles onto this `'call` scope.

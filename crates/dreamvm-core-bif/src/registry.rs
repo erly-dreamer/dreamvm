@@ -1085,6 +1085,7 @@ impl AdaptiveBifSlot {
         }
     }
 
+    #[cfg(test)]
     #[cold]
     #[inline(never)]
     fn record_sample(
@@ -1092,6 +1093,18 @@ impl AdaptiveBifSlot {
         slot: usize,
         w_bytes: u64,
         elapsed_ns: u64,
+    ) -> (u16, u16, bool, Option<FairnessWarningNotice>) {
+        self.record_sample_with_metered(slot, w_bytes, elapsed_ns, 0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_sample_with_metered(
+        &self,
+        slot: usize,
+        w_bytes: u64,
+        elapsed_ns: u64,
+        metered_reds: u32,
     ) -> (u16, u16, bool, Option<FairnessWarningNotice>) {
         let cur_stage = self.warmup_stage.load(Ordering::Relaxed);
         let mut new_ewma = elapsed_ns;
@@ -1122,7 +1135,9 @@ impl AdaptiveBifSlot {
             prev_max
         };
 
-        let raw_reds = elapsed_ns / TARGET_NS_PER_RED;
+        let unmetered_ns =
+            elapsed_ns.saturating_sub(u64::from(metered_reds).saturating_mul(TARGET_NS_PER_RED));
+        let raw_reds = unmetered_ns / TARGET_NS_PER_RED;
         let packed = self.packed_cost.load(Ordering::Relaxed);
         let (old_base, old_kb) = Self::unpack_cost(packed);
 
@@ -1807,6 +1822,7 @@ impl CoreBifRegistry {
         real_sample: Option<(u32, fn() -> u64)>,
     ) -> (BifRet<'call>, u32, bool, Option<FairnessWarningNotice>) {
         env.ctx.extra_reds = 0;
+        env.ctx.input_bytes_hint = 0;
         let Some((tick, clock_fn)) = real_sample else {
             let ret = Self::call(slot, env, args);
             return (ret, 1u32.saturating_add(env.ctx.extra_reds), false, None);
@@ -1822,13 +1838,21 @@ impl CoreBifRegistry {
             if !should_sample {
                 let packed = adaptive.packed_cost.load(Ordering::Relaxed);
                 let (base_cost, per_kb_cost) = AdaptiveBifSlot::unpack_cost(packed);
+                let shallow_w = if per_kb_cost == 0 {
+                    0
+                } else {
+                    shallow_args_byte_weight(&env.ctx.heap, args)
+                };
+                let ret = Self::call(slot, env, args);
                 let adaptive_reds = if per_kb_cost == 0 {
                     u32::from(base_cost)
                 } else {
-                    let w = shallow_args_byte_weight(&env.ctx.heap, args);
-                    compute_adaptive_reds(base_cost, per_kb_cost, w)
+                    compute_adaptive_reds(
+                        base_cost,
+                        per_kb_cost,
+                        shallow_w.max(env.ctx.input_bytes_hint),
+                    )
                 };
-                let ret = Self::call(slot, env, args);
                 return (
                     ret,
                     adaptive_reds.saturating_add(env.ctx.extra_reds),
@@ -1840,9 +1864,14 @@ impl CoreBifRegistry {
             let t0 = clock_fn();
             let ret = Self::call(slot, env, args);
             let elapsed_ns = clock_fn().saturating_sub(t0);
-            let (new_base, new_kb, counted_overrun, warn) =
-                adaptive.record_sample(slot, w_bytes, elapsed_ns);
-            let adaptive_reds = compute_adaptive_reds(new_base, new_kb, w_bytes);
+            let eff_w_bytes = w_bytes.max(env.ctx.input_bytes_hint);
+            let (new_base, new_kb, counted_overrun, warn) = adaptive.record_sample_with_metered(
+                slot,
+                eff_w_bytes,
+                elapsed_ns,
+                env.ctx.extra_reds,
+            );
+            let adaptive_reds = compute_adaptive_reds(new_base, new_kb, eff_w_bytes);
             return (
                 ret,
                 adaptive_reds.saturating_add(env.ctx.extra_reds),
@@ -1875,13 +1904,14 @@ impl CoreBifRegistry {
         .unwrap_or(false);
 
         if !should_sample {
+            let ret = Self::call(slot, env, args);
+            let eff_w_bytes = w_bytes.max(env.ctx.input_bytes_hint);
             let adaptive_reds = Self::with_adaptive_slot(slot, |adaptive| {
                 let (base_cost, per_kb_cost) =
                     AdaptiveBifSlot::unpack_cost(adaptive.packed_cost.load(Ordering::Relaxed));
-                compute_adaptive_reds(base_cost, per_kb_cost, w_bytes)
+                compute_adaptive_reds(base_cost, per_kb_cost, eff_w_bytes)
             })
             .unwrap_or(1);
-            let ret = Self::call(slot, env, args);
             return (
                 ret,
                 adaptive_reds.saturating_add(env.ctx.extra_reds),
@@ -1893,9 +1923,16 @@ impl CoreBifRegistry {
         let t0 = clock_fn();
         let ret = Self::call(slot, env, args);
         let elapsed_ns = clock_fn().saturating_sub(t0);
+        let eff_w_bytes = w_bytes.max(env.ctx.input_bytes_hint);
+        let extra_reds = env.ctx.extra_reds;
         let (adaptive_reds, counted_overrun, warn) = Self::with_adaptive_slot(slot, |adaptive| {
-            let (new_base, new_kb, counted, w) = adaptive.record_sample(slot, w_bytes, elapsed_ns);
-            (compute_adaptive_reds(new_base, new_kb, w_bytes), counted, w)
+            let (new_base, new_kb, counted, w) =
+                adaptive.record_sample_with_metered(slot, eff_w_bytes, elapsed_ns, extra_reds);
+            (
+                compute_adaptive_reds(new_base, new_kb, eff_w_bytes),
+                counted,
+                w,
+            )
         })
         .unwrap_or((1, false, None));
         (
@@ -2256,6 +2293,10 @@ fn eval_phash2<'call>(
             } else {
                 0
             };
+            let traversed_bytes = u64::from(outcome.nodes)
+                .saturating_mul(16)
+                .saturating_add(u64::from(bin_bytes));
+            env.ctx.note_input_bytes(traversed_bytes);
             let extra = (outcome.nodes >> 6).saturating_add(bin_bytes >> 10);
             if extra > 0 {
                 env.ctx.charge_work(extra);
@@ -4667,6 +4708,143 @@ mod adaptive_cost_tests {
             assert!(!overrun);
             assert!(warn.is_none());
         });
+    }
+
+    #[test]
+    fn phash2_deep_term_warmup_never_inflates_base_cost_and_charges_unsampled_deep_calls() {
+        let mut owner = RegionOwner::with_capacity(65_536, 0);
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let phash2_slot = CoreBifRegistry::matching_static_slots("erlang", "phash2", 1)[0];
+        CoreBifRegistry::reset_slot_adaptive_state(phash2_slot);
+
+        let _ = owner.with_bif_ctx(|ctx| {
+            // `charge_bytes` and `charge_items` count emitted/processed units, not
+            // traversed input bytes, and must never mutate `input_bytes_hint`.
+            ctx.input_bytes_hint = 0;
+            ctx.charge_bytes(4096);
+            ctx.charge_items(128);
+            assert_eq!(ctx.input_bytes_hint, 0);
+            ctx.extra_reds = 0;
+
+            let mut small_chain = RawWord::nil();
+            for i in 1..=10 {
+                small_chain = ctx.heap.alloc_tuple2(RawWord::small(i), small_chain);
+            }
+            let mut large_chain = RawWord::nil();
+            for i in 1..=4_000 {
+                large_chain = ctx.heap.alloc_tuple2(RawWord::small(i), large_chain);
+            }
+            let mut large_list = RawWord::nil();
+            for i in (1..=4_000).rev() {
+                large_list = ctx.heap.alloc_cons(RawWord::small(i), large_list);
+            }
+            assert_eq!(shallow_args_byte_weight(&ctx.heap, &[BifVal::from_raw_unchecked_call(large_list)]), 0);
+
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            let b = |w: RawWord| BifVal::from_raw_unchecked_call(w);
+
+            // 1. Fully self-metered deep list calls (`elapsed_ns <= extra_reds * TARGET_NS_PER_RED`)
+            //    must keep `base_cost == 1` and `per_kb_cost == 0`, so an unsampled deep-list call
+            //    (`tick = 1` once `warmup_stage > 0`) charges `1 + extra_reds`.
+            TEST_CLOCK_NS.with(|c| c.set(1_000));
+            TEST_STEP_NS.with(|s| s.set(125 * TARGET_NS_PER_RED));
+            for tick in 0..8u32 {
+                let _ = CoreBifRegistry::call_adaptive(
+                    phash2_slot,
+                    &mut env,
+                    &[b(large_list)],
+                    Some((tick * 128, synthetic_clock_ns)),
+                );
+            }
+            let stats_metered = CoreBifRegistry::adaptive_stats(phash2_slot).expect("phash2 stats");
+            assert_eq!(stats_metered.base_cost, 1);
+            assert_eq!(stats_metered.per_kb_cost, 0);
+
+            TEST_STEP_NS.with(|s| s.set(0));
+            let clock_before_unsampled = TEST_CLOCK_NS.with(std::cell::Cell::get);
+            let (_, unsampled_uncalibrated_reds, _, _) = CoreBifRegistry::call_adaptive(
+                phash2_slot,
+                &mut env,
+                &[b(large_list)],
+                Some((1, synthetic_clock_ns)),
+            );
+            assert_eq!(
+                TEST_CLOCK_NS.with(std::cell::Cell::get),
+                clock_before_unsampled,
+                "tick = 1 after warmup must take the unsampled fast path"
+            );
+
+            // 2. Warm `phash2/1` on large list inputs with heavy unmetered CPU time
+            //    (`300 us = 2,000 raw reds`) so `per_kb_cost` learns a positive slope while
+            //    `< 512 B` `base_cost` stays `1`.
+            TEST_STEP_NS.with(|s| s.set(300_000));
+            for tick in 0..16u32 {
+                let _ = CoreBifRegistry::call_adaptive(
+                    phash2_slot,
+                    &mut env,
+                    &[b(large_list)],
+                    Some((tick * 4096, synthetic_clock_ns)),
+                );
+            }
+            let stats = CoreBifRegistry::adaptive_stats(phash2_slot).expect("phash2 stats");
+            assert_eq!(
+                stats.base_cost, 1,
+                "deep list traversal must classify under per_kb_cost without inflating base_cost: {stats:?}"
+            );
+            assert!(
+                stats.per_kb_cost > 0,
+                "heavy deep-list samples must train per_kb_cost: {stats:?}"
+            );
+
+            // An unsampled deep-list call (`tick = 1`) must bill the learned `per_kb_cost`
+            // against `input_bytes_hint` rather than `0` shallow weight.
+            let clock_before = TEST_CLOCK_NS.with(std::cell::Cell::get);
+            let (_, unsampled_calibrated_reds, _, _) = CoreBifRegistry::call_adaptive(
+                phash2_slot,
+                &mut env,
+                &[b(large_list)],
+                Some((1, synthetic_clock_ns)),
+            );
+            assert_eq!(
+                TEST_CLOCK_NS.with(std::cell::Cell::get),
+                clock_before,
+                "tick = 1 must stay unsampled"
+            );
+            let traversed_bytes = env.ctx.input_bytes_hint;
+            assert!(
+                traversed_bytes >= 64 * 1024,
+                "deep list must record traversed input bytes: {traversed_bytes}"
+            );
+            let expected_calibrated_reds =
+                compute_adaptive_reds(stats.base_cost, stats.per_kb_cost, traversed_bytes)
+                    + env.ctx.extra_reds;
+            assert_eq!(unsampled_calibrated_reds, expected_calibrated_reds);
+            assert!(
+                unsampled_calibrated_reds > unsampled_uncalibrated_reds,
+                "learned per_kb_cost must increase unsampled deep-list charge ({unsampled_calibrated_reds} <= {unsampled_uncalibrated_reds})"
+            );
+
+            TEST_STEP_NS.with(|s| s.set(300));
+            let (_, small_reds, _, _) = CoreBifRegistry::call_adaptive(
+                phash2_slot,
+                &mut env,
+                &[b(small_chain)],
+                Some((1, synthetic_clock_ns)),
+            );
+            TEST_STEP_NS.with(|s| s.set(180_000));
+            let (_, large_reds, _, _) = CoreBifRegistry::call_adaptive(
+                phash2_slot,
+                &mut env,
+                &[b(large_chain)],
+                Some((2, synthetic_clock_ns)),
+            );
+            assert!(
+                large_reds > small_reds && small_reds >= 1,
+                "phash2_chain must scale monotonically (small={small_reds}, large={large_reds})"
+            );
+        });
+        CoreBifRegistry::reset_slot_adaptive_state(phash2_slot);
     }
 
     impl AdaptiveBifSlot {
