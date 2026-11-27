@@ -2106,6 +2106,8 @@ fn expand_beam_module(
             },
         );
 
+    let mut synthetic_names: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut items = Vec::new();
     let mut eval_items = Vec::new();
     let mut apply_items = Vec::new();
@@ -2206,31 +2208,75 @@ fn expand_beam_module(
         let arity_usize = args.len();
         let arity = arity_usize as u32;
 
-        // Plain identifier parameters keep their authored names (unless they
-        // would collide with a generated parameter), so callers reading the
-        // generated signatures see what they wrote and enclosing bindings
-        // named like a generated ident stay legal; every other pattern
-        // binds to a generated macro ident, because it must stay a pattern
-        // and never has to work as an expression in the pack and retire
-        // steps.
-        let wrapper_param_names: [&str; 2] = ["host", "__timeout"];
+        // Plain by-value identifier parameters keep their authored names
+        // (with `mut` stripped and the identifier taken unraw, unless it
+        // would collide with a wrapper parameter or a generated local), so
+        // callers reading the generated signatures see what they wrote and
+        // enclosing bindings named like a generated ident stay legal.
+        // Everything else - `ref`/`ref mut` bindings, subpatterns, tuple,
+        // wildcard, and struct patterns - binds to a synthetic macro ident
+        // built at `Span::mixed_site`, and one explicit shadow item per
+        // synthetic name outranks any glob import, so a caller-scope binding
+        // with the same spelling never turns the parameter into a refutable
+        // constant pattern. The template-local names below are reserved for
+        // kept parameters, which is what keeps them collision-free.
+        let reserved_names: [&str; 7] = [
+            "host",
+            "__timeout",
+            "__pack",
+            "__args",
+            "__retire_panic",
+            "__reply",
+            "dreamvm_nif",
+        ];
+        let kept_names: Vec<String> = args
+            .iter()
+            .filter_map(|pt| match pt.pat.as_ref() {
+                syn::Pat::Ident(pat_ident)
+                    if pat_ident.by_ref.is_none()
+                        && pat_ident.subpat.is_none()
+                        && !reserved_names.contains(&pat_ident.ident.unraw().to_string().as_str())
+                        && !pat_ident.ident.unraw().to_string().starts_with("__arg_") =>
+                {
+                    Some(pat_ident.ident.unraw().to_string())
+                }
+                _ => None,
+            })
+            .collect();
         let arg_bindings: Vec<(TokenStream2, TokenStream2)> = args
             .iter()
             .enumerate()
             .map(|(idx, pt)| {
                 let ty = &pt.ty;
                 if let syn::Pat::Ident(pat_ident) = pt.pat.as_ref()
+                    && pat_ident.by_ref.is_none()
                     && pat_ident.subpat.is_none()
-                    && !wrapper_param_names.contains(&pat_ident.ident.to_string().as_str())
+                    && !reserved_names.contains(&pat_ident.ident.unraw().to_string().as_str())
+                    && !pat_ident.ident.unraw().to_string().starts_with("__arg_")
                 {
-                    let pat = &pt.pat;
                     let ident = &pat_ident.ident;
-                    return (quote!( #pat: #ty ), quote!(#ident));
+                    return (quote!( #ident: #ty ), quote!(#ident));
                 }
-                let arg = format_ident!("__arg_{idx}");
-                (quote!( #arg: #ty ), quote!(#arg))
+                // Pick the first synthetic spelling no kept parameter uses,
+                // created at `Span::mixed_site`.
+                let mut n = idx;
+                let ident = loop {
+                    let candidate = format!("__arg_{n}");
+                    if !kept_names.contains(&candidate) {
+                        break proc_macro2::Ident::new(&candidate, Span::mixed_site());
+                    }
+                    n += 1;
+                };
+                (quote!( #ident: #ty ), quote!(#ident))
             })
             .collect();
+        for (_, value) in &arg_bindings {
+            for token in value.clone() {
+                if let TokenTree::Ident(ident) = token {
+                    synthetic_names.insert(ident.to_string());
+                }
+            }
+        }
         let arg_decls: Vec<_> = arg_bindings.iter().map(|(decl, _)| decl.clone()).collect();
         let push_steps: Vec<_> = arg_bindings
             .iter()
@@ -2374,6 +2420,21 @@ fn expand_beam_module(
         });
     }
 
+    // Synthetic parameter idents resolve at this module's scope, so an
+    // enclosing binding with the same spelling must never turn one into a
+    // refutable constant pattern. One explicit shadow item per name outranks
+    // any glob import and makes every generated pattern a plain binding.
+    let synthetic_shadows = synthetic_names.iter().map(|name| {
+        let ident = proc_macro2::Ident::new(name, Span::call_site());
+        quote! {
+            /// Shadows same-named enclosing bindings for generated wrapper
+            /// parameters (generated by `#[beam_module]`).
+            #[doc(hidden)]
+            #[allow(dead_code, non_snake_case)]
+            fn #ident() {}
+        }
+    });
+
     // The three route submodules exist for every import, including a
     // declaration whose Rust name matches one of the module names: a module
     // and a function live in different namespaces.
@@ -2409,6 +2470,8 @@ fn expand_beam_module(
             use #nif_path as dreamvm_nif;
 
             #(#items)*
+
+            #(#synthetic_shadows)*
 
             #(#deferred_collisions)*
 
@@ -2890,15 +2953,28 @@ mod tests {
                 fn ignored(_: String) -> i64;
                 #[import]
                 fn named(ordinary: i64) -> i64;
+                #[import]
+                fn mutable(mut count: i64) -> i64;
+                #[import]
+                fn referencing(ref raw: i64) -> i64;
+                #[import]
+                fn aliased(r#host: i64) -> i64;
             }
         });
-        // Ordinary identifier parameters keep their authored names.
+        // Ordinary identifier parameters keep their authored names, with
+        // `mut` stripped so deny(unused_mut) never fires on the wrapper.
         assert!(out.contains("ordinary : i64"), "got: {out}");
         assert!(out.contains("push (& ordinary)"), "got: {out}");
         assert!(
             out.contains("retire_import_argument (ordinary , & mut __retire_panic)"),
             "got: {out}"
         );
+        assert!(out.contains("count : i64"), "kept mut stripped: {out}");
+        assert!(!out.contains("mut count"), "mut must be stripped: {out}");
+        // `ref` bindings and keyword aliases colliding with a wrapper
+        // parameter fall back to synthetic macro idents.
+        assert!(!out.contains("ref raw"), "ref bindings rename: {out}");
+        assert!(!out.contains("r#host : i64"), "aliased host renames: {out}");
         assert!(out.contains("__arg_0 : (String , i64)"), "got: {out}");
         assert!(out.contains("push (& __arg_0)"), "got: {out}");
         assert!(

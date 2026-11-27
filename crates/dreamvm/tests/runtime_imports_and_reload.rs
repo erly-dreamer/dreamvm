@@ -12,6 +12,12 @@ use dreamvm::prelude::*;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Encode, Decode)]
+#[allow(dead_code)]
+pub struct Boom;
+
+// Enclosing bindings named like generated macro idents stay legal beside
+// composite-pattern declarations.
 #[beam_module("erlang")]
 mod restricted {
     #[import]
@@ -33,6 +39,36 @@ const __arg_0: i64 = 0;
 mod ordinary_names {
     #[import]
     pub(super) fn abs(x: i64) -> i64;
+}
+
+// Parameter-name hygiene: `ref`/`ref mut` bindings and wrapper-colliding
+// names fall back to synthetic idents, kept `mut` is stripped, and a
+// caller-scope `const __arg_0` coexists with composite patterns. The module
+// denies unused mut so a kept `mut` would fail the build.
+#[allow(dead_code)]
+#[deny(unused_mut)]
+#[beam_module("erlang")]
+mod hygiene {
+    #[import]
+    pub(super) fn borrowed(ref a: Boom) -> Boom;
+
+    #[import]
+    pub(super) fn ref_mut(ref mut x: i64) -> i64;
+
+    #[import]
+    pub(super) fn mutable(mut x: i64) -> i64;
+
+    #[import]
+    pub(super) fn length(raw: Vec<i64>) -> i64;
+
+    #[import]
+    pub(super) fn clashing(host: i64, __arg_0: i64) -> i64;
+
+    #[import]
+    pub(super) fn locals(__pack: i64, __retire_panic: i64) -> i64;
+
+    #[import]
+    pub(super) fn pair((a, b): (i64, i64)) -> i64;
 }
 
 #[beam_module("erlang")]
@@ -119,5 +155,15 @@ fn an_ordinary_parameter_name_survives_a_generated_ident_binding() {
     let node = vm.node().clone();
     let magnitude: i64 = ordinary_names::abs_blocking(&node, -3, TIMEOUT).expect("eval route");
     assert_eq!(magnitude, 3);
+    let _ = vm.stop_blocking();
+}
+
+#[test]
+fn parameter_hygiene_routes_still_run() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node().clone();
+    let length: i64 =
+        hygiene::length_blocking(&node, vec![3, 4, 5], TIMEOUT).expect("kept route");
+    assert_eq!(length, 3);
     let _ = vm.stop_blocking();
 }
