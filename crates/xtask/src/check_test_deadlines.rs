@@ -280,7 +280,9 @@ pub(crate) fn test_budgets(
             continue;
         }
 
-        let is_test = attributes.iter().any(|attribute| is_test_attribute(attribute));
+        let is_test = attributes
+            .iter()
+            .any(|attribute| is_test_attribute(attribute));
         let is_ignored = attributes
             .iter()
             .any(|attribute| attribute.starts_with("#[ignore"));
@@ -937,7 +939,15 @@ fn closure_budgets(
         let Some(close_pipe) = remaining[at + 1..].find('|').map(|index| at + 1 + index) else {
             continue;
         };
-        let after_parameters = skip_whitespace(&remaining, close_pipe + 1);
+        let mut after_parameters = skip_whitespace(&remaining, close_pipe + 1);
+        // `|dream: bool| -> String { .. }`: a return type sits between the
+        // parameters and the block, and a type has no brace of its own.
+        if remaining[after_parameters..].starts_with("->") {
+            let Some(brace) = remaining[after_parameters..].find(['{', ';']) else {
+                continue;
+            };
+            after_parameters += brace;
+        }
         if remaining.as_bytes().get(after_parameters) != Some(&b'{') {
             continue;
         }
@@ -1868,6 +1878,27 @@ fn drives_two_clients() {
         let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(180));
+    }
+
+    /// A closure with a return type is a closure like any other: the httpd
+    /// differential declares `|dream: bool| -> String { .. }` and calls it
+    /// once per engine.
+    #[test]
+    fn a_closure_with_a_return_type_is_charged_once_per_call() {
+        let source = r#"
+#[test]
+fn serves_files_twice() {
+    let run = |dream: bool| -> String {
+        let out = support::run_bounded(command(dream), Duration::from_secs(40));
+        out.stdout
+    };
+    let oracle = run(false);
+    assert_eq!(run(true), oracle);
+}
+"#;
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(80));
     }
 
     /// Two helpers deep, which is `dream_erl_lineedit_diff.rs`:

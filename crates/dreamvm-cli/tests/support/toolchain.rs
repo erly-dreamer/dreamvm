@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 
@@ -68,9 +69,53 @@ pub fn erlc(erlc: &Path, out_dir: &Path, sources: &[(&str, &str)]) {
     );
 }
 
+/// The wall for one `erl -eval` probe on the pinned OTP. A flat constant: that
+/// leg does not run on DREAM's interpreter, so DREAM's build profile does not
+/// slow it. The probes boot and halt in about a second.
+const OTP_ERL_EVAL_WALL: Duration = Duration::from_secs(20);
+
+/// The release-build base for one `erl -eval` probe on DREAM, scaled by
+/// [`super::scaled`]. The slowest test that runs its probes through these
+/// helpers took 5.4 s for both legs together in a debug build on a loaded host,
+/// so one DREAM leg gets 60 s in debug, and a test running one probe pair
+/// budgets 80 s of the 180 s nextest cap.
+const DREAM_ERL_EVAL_BASE: Duration = Duration::from_secs(6);
+
 /// Run `erl <vm_args> -noshell -pa <code_dir> -eval <eval>` on the pinned OTP
-/// (`dream == false`) or on `dreamvm erl` (`dream == true`) and return the
-/// bounded run. `eval` must end the node itself (`halt(0)`).
+/// and return the bounded run. `eval` must end the node itself (`halt(0)`).
+pub fn otp_erl_eval(
+    otp_root: &Path,
+    code_dir: &Path,
+    vm_args: &[&str],
+    eval: &str,
+    env: &[(&str, &Path)],
+) -> super::Run {
+    let command = erl_eval_command(
+        Command::new(otp_root.join("bin").join("erl")),
+        otp_root,
+        code_dir,
+        vm_args,
+        eval,
+        env,
+    );
+    super::run_bounded(command, OTP_ERL_EVAL_WALL)
+}
+
+/// Run the same probe as [`otp_erl_eval`] on `dreamvm erl`.
+pub fn dream_erl_eval(
+    otp_root: &Path,
+    code_dir: &Path,
+    vm_args: &[&str],
+    eval: &str,
+    env: &[(&str, &Path)],
+) -> super::Run {
+    let mut dreamvm = Command::new(dream_bin());
+    dreamvm.arg("erl");
+    let command = erl_eval_command(dreamvm, otp_root, code_dir, vm_args, eval, env);
+    super::run_bounded(command, super::scaled(DREAM_ERL_EVAL_BASE))
+}
+
+/// [`dream_erl_eval`] when `dream`, otherwise [`otp_erl_eval`].
 pub fn run_erl_eval(
     dream: bool,
     otp_root: &Path,
@@ -79,13 +124,21 @@ pub fn run_erl_eval(
     eval: &str,
     env: &[(&str, &Path)],
 ) -> super::Run {
-    let mut command = if dream {
-        let mut command = Command::new(dream_bin());
-        command.arg("erl");
-        command
+    if dream {
+        dream_erl_eval(otp_root, code_dir, vm_args, eval, env)
     } else {
-        Command::new(otp_root.join("bin").join("erl"))
-    };
+        otp_erl_eval(otp_root, code_dir, vm_args, eval, env)
+    }
+}
+
+fn erl_eval_command(
+    mut command: Command,
+    otp_root: &Path,
+    code_dir: &Path,
+    vm_args: &[&str],
+    eval: &str,
+    env: &[(&str, &Path)],
+) -> Command {
     command
         .args(vm_args)
         .args(["-noshell", "-pa"])
@@ -97,7 +150,7 @@ pub fn run_erl_eval(
     for (key, value) in env {
         command.env(key, value);
     }
-    super::run_bounded(command, super::scaled(std::time::Duration::from_secs(50)))
+    command
 }
 
 /// Run `eval` on pinned OTP and on DREAM and require identical verdict lines
@@ -112,7 +165,7 @@ pub fn assert_erl_eval_matches_otp(
     env: &[(&str, &Path)],
     min_lines: usize,
 ) {
-    let oracle = run_erl_eval(false, otp_root, code_dir, vm_args, eval, env);
+    let oracle = otp_erl_eval(otp_root, code_dir, vm_args, eval, env);
     assert!(
         !oracle.timed_out && oracle.code() == 0,
         "{label}: pinned OTP probe failed: {}",
@@ -124,7 +177,7 @@ pub fn assert_erl_eval_matches_otp(
         "{label}: pinned OTP produced too few verdicts:\n{}",
         oracle.combined()
     );
-    let dream = run_erl_eval(true, otp_root, code_dir, vm_args, eval, env);
+    let dream = dream_erl_eval(otp_root, code_dir, vm_args, eval, env);
     assert_eq!(
         dream.code(),
         oracle.code(),
@@ -300,7 +353,8 @@ pub fn sctp_host_supported(root: &Path, api: SctpOracleApi, test: &str) -> bool 
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_ZFLAGS")
         .env("PATH", toolchain_path(root));
-    let output = super::run_bounded(command, super::scaled(std::time::Duration::from_secs(30)));
+    // The pinned OTP answers this, so its wall is flat rather than scaled.
+    let output = super::run_bounded(command, Duration::from_secs(30));
     assert!(
         !output.timed_out && output.status.success(),
         "{test}: SCTP host probe failed (exit {}): {}",

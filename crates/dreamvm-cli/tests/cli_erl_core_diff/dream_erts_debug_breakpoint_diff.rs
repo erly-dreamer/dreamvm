@@ -82,8 +82,7 @@ fn a_marked_function_without_a_breakpoint_handler_raises_undef() {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let run = support::run_erl_eval(
-        true,
+    let run = support::dream_erl_eval(
         &otp_root,
         &code_dir(),
         &[],
